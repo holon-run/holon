@@ -378,15 +378,22 @@ impl Attempt {
         }
         let lease = host.acquire_workspace_cleanup_lease(&self.root);
         let outcome = match (&self.reason, &lease) {
-            (Some(reason), _) => Err(reason.as_str()),
-            (_, Err(_)) => Err("in_use"),
+            (Some(reason), _) => Err(InspectError::Reason(reason.as_str())),
+            (_, Err(_)) => Err(InspectError::Reason("in_use")),
             _ => evidence::with_git_budget(Duration::from_secs(30), || self.inspect(host, &id)),
         };
-        let (status, reason) = match outcome {
-            Ok(status) => (status, None),
-            Err(reason) => ("retained", Some(reason)),
+        let (status, reason, clear_intent, basis_override) = match outcome {
+            Ok(status) => (status, None, false, None),
+            Err(InspectError::RefusedIntact) => (
+                "retained",
+                Some("git_failed"),
+                !self.intent,
+                Some("git_removal_refused_checkout_verified_intact"),
+            ),
+            Err(InspectError::Reason(reason)) => ("retained", Some(reason), false, None),
         };
-        let evidence_basis = outcome_evidence_basis(status, reason);
+        let evidence_basis =
+            basis_override.unwrap_or_else(|| outcome_evidence_basis(status, reason));
         host.runtime_db().transaction(|tx| {
             ensure!(
                 tx.execute(
@@ -397,6 +404,7 @@ impl Attempt {
                              CASE WHEN ?6 = 'ownership_unproven' THEN evidence_basis ELSE NULL END,
                              ?9
                          ),
+                         intent_at = CASE WHEN ?10 = 1 THEN NULL ELSE intent_at END,
                          version = version + 1,
                          updated_at = ?7,
                          checking_owner = NULL,
@@ -418,6 +426,7 @@ impl Attempt {
                         Utc::now().to_rfc3339(),
                         host.inner.deletion_worker_epoch,
                         evidence_basis,
+                        i64::from(clear_intent),
                     ]
                 )? == 1,
                 "cleanup attempt changed"
@@ -426,7 +435,11 @@ impl Attempt {
         })
     }
 
-    fn inspect(&self, host: &RuntimeHost, id: &str) -> Check {
+    fn inspect(
+        &self,
+        host: &RuntimeHost,
+        id: &str,
+    ) -> std::result::Result<&'static str, InspectError<'static>> {
         let db = host.runtime_db();
         let roots = db.execution_root_entries();
         let root = roots
@@ -436,7 +449,7 @@ impl Attempt {
         if Some(handoff::registration_hash(&root).map_err(|_| "registration_unreadable")?)
             != self.registration
         {
-            return Err("registration_changed");
+            return Err("registration_changed".into());
         }
         let tree = root.worktree.as_ref().ok_or("ownership_unproven")?;
         if tree.registered_by_agent_id.as_ref() != Some(&self.agent)
@@ -445,7 +458,7 @@ impl Attempt {
             || self.generation.is_none()
             || tree.generation.as_ref().map(|g| &g.token) != self.generation.as_ref()
         {
-            return Err("ownership_unproven");
+            return Err("ownership_unproven".into());
         }
         let workspace = db
             .workspace_entries()
@@ -470,7 +483,7 @@ impl Attempt {
             })
             .map_err(|_| "registration_unreadable")?;
         if path_reused_by_sibling {
-            return Err("registration_changed");
+            return Err("registration_changed".into());
         }
         if root.removed_at.is_some() {
             evidence::require_double_absent(&workspace, &root).map_err(git_error)?;
@@ -481,13 +494,13 @@ impl Attempt {
             });
         }
         if !tree.authorized_agent_ids.is_empty() || tree.removal_intent.is_some() {
-            return Err("shared");
+            return Err("shared".into());
         }
         if db
             .transaction(|tx| handoff::task_retained(tx, &root))
             .map_err(|_| "in_use")?
         {
-            return Err("task_retained");
+            return Err("task_retained".into());
         }
         roots
             .check_worktree_retirable(&root)
@@ -527,22 +540,47 @@ impl Attempt {
                 .filesystem_path
                 .to_str()
                 .ok_or("registration_changed")?;
-            let git_outcome = evidence::run_git(
-                &workspace.workspace_anchor,
-                &["worktree", "remove", "--", path],
-            );
+            let git_outcome = run_worktree_remove(&workspace.workspace_anchor, path);
             match git_outcome {
                 Ok(result) if result.status.success() => {}
-                Ok(_) | Err(_) => {
-                    // Git outcome is unknown or failed after `intent_at` was
-                    // committed. Verify disk + fresh Git absence first; never
-                    // blindly replay `git worktree remove` (#5602).
+                Ok(_) => {
+                    // `git worktree remove` exited non-zero after `intent_at`
+                    // was committed. Verify double-absence first in case Git
+                    // completed removal before reporting an error (#5602).
                     if evidence::require_double_absent(&workspace, &root).is_ok() {
                         evidence::archive_absent(db, &workspace, &root)
                             .map_err(|_| "removal_unconfirmed")?;
                         return Ok("removed");
                     }
-                    return Err("removal_unconfirmed");
+                    // If the immutable registration, live checkout generation,
+                    // unlocked state, and clean working tree (including
+                    // submodules) all remain provably intact, Git refused
+                    // removal synchronously without mutating the worktree.
+                    // Roll back `intent_at` at settlement and classify as
+                    // retryable `git_failed`.
+                    let registration_intact =
+                        roots.get(&self.root).ok().flatten().is_some_and(|latest| {
+                            latest.removed_at.is_none()
+                                && handoff::registration_hash(&latest).ok().as_ref()
+                                    == self.registration.as_ref()
+                                && verify(&workspace, &latest).is_ok()
+                        });
+                    if registration_intact {
+                        return Err(InspectError::RefusedIntact);
+                    }
+                    return Err(InspectError::Reason("removal_unconfirmed"));
+                }
+                Err(_) => {
+                    // Timeout or process error leaves the Git outcome unknown.
+                    // Settle as `removed` only if double-absent is confirmed;
+                    // otherwise keep `intent_at` fenced as `removal_unconfirmed`
+                    // and never blindly replay `git worktree remove` (#5602).
+                    if evidence::require_double_absent(&workspace, &root).is_ok() {
+                        evidence::archive_absent(db, &workspace, &root)
+                            .map_err(|_| "removal_unconfirmed")?;
+                        return Ok("removed");
+                    }
+                    return Err(InspectError::Reason("removal_unconfirmed"));
                 }
             }
         }
@@ -550,6 +588,68 @@ impl Attempt {
         evidence::archive_absent(db, &workspace, &root).map_err(|_| "removal_unconfirmed")?;
         Ok("removed")
     }
+}
+
+enum InspectError<'a> {
+    Reason(&'a str),
+    RefusedIntact,
+}
+
+impl<'a> From<&'a str> for InspectError<'a> {
+    fn from(reason: &'a str) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+fn run_worktree_remove(anchor: &std::path::Path, path: &str) -> Result<std::process::Output> {
+    #[cfg(all(test, holon_lib_test_shard = "d"))]
+    if let Some(hook) = take_worktree_remove_test_hook(std::path::Path::new(path)) {
+        return hook(anchor, path);
+    }
+    evidence::run_git(anchor, &["worktree", "remove", "--", path])
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+type WorktreeRemoveHook =
+    Box<dyn FnOnce(&std::path::Path, &str) -> Result<std::process::Output> + Send + 'static>;
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+fn worktree_remove_test_hooks(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, WorktreeRemoveHook>> {
+    static HOOKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, WorktreeRemoveHook>>,
+    > = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+fn take_worktree_remove_test_hook(path: &std::path::Path) -> Option<WorktreeRemoveHook> {
+    worktree_remove_test_hooks()
+        .lock()
+        .expect("worktree remove test hook mutex poisoned")
+        .remove(path)
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+pub(crate) struct WorktreeRemoveHookGuard(std::path::PathBuf);
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+impl Drop for WorktreeRemoveHookGuard {
+    fn drop(&mut self) {
+        let _ = take_worktree_remove_test_hook(&self.0);
+    }
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+pub(crate) fn install_worktree_remove_test_hook(
+    path: std::path::PathBuf,
+    hook: impl FnOnce(&std::path::Path, &str) -> Result<std::process::Output> + Send + 'static,
+) -> WorktreeRemoveHookGuard {
+    worktree_remove_test_hooks()
+        .lock()
+        .expect("worktree remove test hook mutex poisoned")
+        .insert(path.clone(), Box::new(hook));
+    WorktreeRemoveHookGuard(path)
 }
 
 type Check<T = &'static str> = std::result::Result<T, &'static str>;
