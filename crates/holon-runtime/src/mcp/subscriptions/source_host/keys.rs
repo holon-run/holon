@@ -55,6 +55,33 @@ impl ExclusiveHostKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Derive a validated, RFC 3986 percent-encoded [`ExclusiveHostKey`] from
+    /// host-verified identity components without going through `events/resolve`.
+    pub fn from_verified_parts(
+        trusted_provider_id: &str,
+        environment: &str,
+        principal_kind: &str,
+        principal_id: &str,
+    ) -> Result<Self, SourceHostError> {
+        validate_identity_segment(trusted_provider_id, "trustedProviderId")?;
+        validate_identity_segment(environment, "verifiedUpstream.environment")?;
+        validate_identity_segment(principal_kind, "verifiedUpstream.principalKind")?;
+        validate_identity_segment(principal_id, "verifiedUpstream.principalId")?;
+
+        let enc_provider = encode_key_segment(trusted_provider_id);
+        let enc_env = encode_key_segment(environment);
+        let enc_kind = encode_key_segment(principal_kind);
+        let enc_principal = encode_key_segment(principal_id);
+
+        let host_key_raw = format!("host:v1:{enc_provider}:{enc_env}:{enc_kind}:{enc_principal}");
+        if host_key_raw.len() > MAX_KEY_BYTES {
+            return Err(SourceHostError::InvalidVerifiedIdentity {
+                field: "derived_key_length",
+            });
+        }
+        Ok(Self(host_key_raw))
+    }
 }
 
 impl fmt::Display for ExclusiveHostKey {

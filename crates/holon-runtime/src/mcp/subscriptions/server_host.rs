@@ -30,24 +30,35 @@ pub mod keys;
 pub mod uxc_adapter;
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
+mod exclusive_push_tests;
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod real_multiplex_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
 
 pub use keys::{ServerInstanceKey, ServerInstanceSpec, DEFAULT_ISOLATION_CONTEXT};
 pub use uxc_adapter::UxcEventServerFactory;
+pub use uxc_mcp::EventItem;
 
 use super::{
     check_worker_authorization, commit_mcp_items, descriptor_supports_persisted_mode,
-    ensure_legacy_consumption_allowed, load_current_binding, record_health_degraded,
-    record_health_degraded_with_gap, retire_subscription, sleep_or_cancel, CommitError,
-    McpBatchProgress, PollConflictBackoff, PollFence, DEFAULT_POLL_MAX_EVENTS,
-    INITIAL_RETRY_BACKOFF, MAX_BURST_POLL_PAGES, MAX_EVENT_CATALOG_PAGES, MAX_RETRY_BACKOFF,
-    STREAM_AUTHORIZATION_INTERVAL,
+    ensure_legacy_consumption_allowed,
+    exclusive_identity::{self, ExclusivePushSourceKind, VerifiedExclusivePushIdentity},
+    exclusive_lease::{
+        ExclusiveLeaseError, ExclusiveLeaseFence, ExclusivePushAdmissionPolicy,
+        ExclusivePushLeaseGuard,
+    },
+    load_current_binding, persist_binding_gap, record_health_degraded, retire_subscription,
+    sleep_or_cancel, CommitError, McpBatchProgress, PollConflictBackoff, PollFence,
+    DEFAULT_POLL_MAX_EVENTS, INITIAL_RETRY_BACKOFF, MAX_BURST_POLL_PAGES, MAX_EVENT_CATALOG_PAGES,
+    MAX_RETRY_BACKOFF, STREAM_AUTHORIZATION_INTERVAL,
 };
 use crate::{
     host::RuntimeHost,
-    mcp::{diagnosis, load_effective_mcp_config, PersistedMcpSubscriptionConfig},
+    mcp::{
+        diagnosis, load_effective_mcp_config, ExclusiveCollectionPath,
+        PersistedMcpSubscriptionConfig,
+    },
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -70,11 +81,78 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uxc_mcp::{
-    EventDescriptor, EventItem, EventStreamEndReason, EventStreamMessage, ListEventsParams,
-    ListEventsResult, PollEventsParams, PollEventsResult, StreamEventsParams,
+    EventDescriptor, EventStreamEndReason, EventStreamMessage, ListEventsParams, ListEventsResult,
+    PollEventsParams, PollEventsResult, StreamEventsParams,
 };
 
 const DEFAULT_STREAM_QUEUE_CAPACITY: usize = 64;
+const DEFAULT_STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Closed structured scope propagated from `uxc_adapter.rs` to stream recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredStreamErrorScope {
+    Host,
+    Stream,
+    Subscription,
+    Protocol,
+}
+
+impl StructuredStreamErrorScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Stream => "stream",
+            Self::Subscription => "subscription",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
+/// Closed structured error code propagated from `uxc_adapter.rs` to stream
+/// recovery without inspecting untrusted error message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredStreamErrorCode {
+    InvalidCursor,
+    CursorExpired,
+    GetUpdatesConflict,
+    AuthenticationFailed,
+    PermissionDenied,
+    InvalidArguments,
+    IdentityUnavailable,
+    UpstreamUnavailable,
+    RateLimited,
+    UnsupportedContractVersion,
+    Unknown,
+}
+
+impl StructuredStreamErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidCursor => "INVALID_CURSOR",
+            Self::CursorExpired => "CURSOR_EXPIRED",
+            Self::GetUpdatesConflict => "GET_UPDATES_CONFLICT",
+            Self::AuthenticationFailed => "AUTHENTICATION_FAILED",
+            Self::PermissionDenied => "PERMISSION_DENIED",
+            Self::InvalidArguments => "INVALID_ARGUMENTS",
+            Self::IdentityUnavailable => "IDENTITY_UNAVAILABLE",
+            Self::UpstreamUnavailable => "UPSTREAM_UNAVAILABLE",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::UnsupportedContractVersion => "UNSUPPORTED_CONTRACT_VERSION",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// Sanitized structured termination metadata extracted strictly from closed
+/// JSON-RPC `error.data` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredStreamTermination {
+    pub json_rpc_code: Option<i64>,
+    pub code: StructuredStreamErrorCode,
+    pub scope: Option<StructuredStreamErrorScope>,
+    pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
+}
 
 /// Sanitized transport-level errors distinguishing shared connection failure
 /// from single-stream rejection or expired resume cursor.
@@ -90,9 +168,13 @@ pub enum EventTransportError {
         summary: String,
         kind: Option<McpSubscriptionFailureKind>,
         retryable: bool,
+        termination: Option<StructuredStreamTermination>,
     },
     #[error("{summary}")]
-    CursorExpired { summary: String },
+    CursorExpired {
+        summary: String,
+        termination: Option<StructuredStreamTermination>,
+    },
 }
 
 /// Sanitized read error returned by [`EventStreamReader::next`].
@@ -106,6 +188,7 @@ pub enum StreamReadError {
         kind: Option<McpSubscriptionFailureKind>,
         retryable: bool,
         cursor_expired: bool,
+        termination: Option<StructuredStreamTermination>,
     },
     #[error("{summary}")]
     ConnectionLost {
@@ -197,6 +280,14 @@ pub enum StreamHookDecision {
     CrashConnectionBeforeCommit,
 }
 
+/// Optional deterministic hook used by tests to inject gap-persistence
+/// failures and verify that gap recording is never skipped before baseline
+/// establishment.
+#[async_trait]
+pub trait GapPersistHook: Send + Sync {
+    async fn before_persist_gap(&self, binding_id: &str, reason: &str) -> Result<(), &'static str>;
+}
+
 /// Tuning parameters for [`McpServerHost`].
 #[derive(Clone)]
 pub struct ServerHostTuning {
@@ -205,8 +296,11 @@ pub struct ServerHostTuning {
     pub max_restart_backoff: Duration,
     pub idle_release_delay: Duration,
     pub auth_recheck_interval: Duration,
+    pub stop_confirm_timeout: Duration,
     pub isolation_context: String,
+    pub exclusive_push_admission: ExclusivePushAdmissionPolicy,
     pub delivery_hook: Option<Arc<dyn StreamDeliveryHook>>,
+    pub gap_persist_hook: Option<Arc<dyn GapPersistHook>>,
 }
 
 impl Default for ServerHostTuning {
@@ -217,8 +311,11 @@ impl Default for ServerHostTuning {
             max_restart_backoff: MAX_RETRY_BACKOFF,
             idle_release_delay: Duration::ZERO,
             auth_recheck_interval: STREAM_AUTHORIZATION_INTERVAL,
+            stop_confirm_timeout: DEFAULT_STOP_CONFIRM_TIMEOUT,
             isolation_context: DEFAULT_ISOLATION_CONTEXT.to_owned(),
+            exclusive_push_admission: ExclusivePushAdmissionPolicy::deny_all(),
             delivery_hook: None,
+            gap_persist_hook: None,
         }
     }
 }
@@ -281,14 +378,35 @@ impl McpServerHost {
         self.inner.tuning.lock().unwrap().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn configure_for_test(
+    /// Update the explicit opt-in admission policy for known exclusive Push
+    /// sources (defaults to denying all).
+    pub fn set_exclusive_push_admission(&self, policy: ExclusivePushAdmissionPolicy) {
+        self.inner.tuning.lock().unwrap().exclusive_push_admission = policy;
+    }
+
+    /// Update tuning parameters (used for isolated verification & tests).
+    pub fn set_tuning(&self, tuning: ServerHostTuning) {
+        *self.inner.tuning.lock().unwrap() = tuning;
+    }
+
+    /// Replace the factory and tuning (used for isolated verification & fault
+    /// injection tests).
+    pub fn configure_factory_and_tuning(
         &self,
         factory: Arc<dyn EventServerFactory>,
         tuning: ServerHostTuning,
     ) {
         *self.inner.factory.lock().unwrap() = factory;
         *self.inner.tuning.lock().unwrap() = tuning;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_for_test(
+        &self,
+        factory: Arc<dyn EventServerFactory>,
+        tuning: ServerHostTuning,
+    ) {
+        self.configure_factory_and_tuning(factory, tuning);
     }
 
     #[cfg(test)]
@@ -377,8 +495,42 @@ impl McpServerHost {
         }
     }
 
+    /// Evict and cleanly close a specific managed instance by key, bounded by
+    /// `timeout`. Returns `true` when stop was confirmed.
+    pub(crate) async fn evict_instance_confirmed(
+        &self,
+        key: &ServerInstanceKey,
+        timeout: Duration,
+    ) -> bool {
+        let evicted = {
+            let mut instances = self.inner.instances.lock().unwrap();
+            instances.remove(key).inspect(|inst| {
+                inst.retired.store(true, Ordering::Release);
+                if let Some(idle) = inst.idle_release_cancel.lock().unwrap().take() {
+                    idle.cancel();
+                }
+                inst.stop.cancel();
+            })
+        };
+        match evicted {
+            Some(inst) => inst.join_supervisor_confirmed(timeout).await,
+            None => true,
+        }
+    }
+
     /// Evict and cleanly close all managed instances belonging to `connector_id`.
     pub(crate) async fn evict_connector(&self, connector_id: &str) {
+        let timeout = self.tuning().stop_confirm_timeout;
+        let _ = self.evict_connector_confirmed(connector_id, timeout).await;
+    }
+
+    /// Evict all managed instances belonging to `connector_id` and confirm
+    /// every supervisor exits within `timeout`.
+    pub(crate) async fn evict_connector_confirmed(
+        &self,
+        connector_id: &str,
+        timeout: Duration,
+    ) -> bool {
         let evicted: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
             let keys: Vec<ServerInstanceKey> = instances
@@ -398,9 +550,13 @@ impl McpServerHost {
                 })
                 .collect()
         };
+        let mut all_confirmed = true;
         for inst in evicted {
-            inst.join_supervisor().await;
+            if !inst.join_supervisor_confirmed(timeout).await {
+                all_confirmed = false;
+            }
         }
+        all_confirmed
     }
 
     /// Stop and cleanly close every managed instance owned by this host.
@@ -481,6 +637,22 @@ impl ManagedInstance {
         }
     }
 
+    async fn join_supervisor_confirmed(&self, timeout: Duration) -> bool {
+        let mut guard = self.supervisor_handle.lock().await;
+        let Some(mut handle) = guard.take() else {
+            return true;
+        };
+        match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(_) => true,
+            Err(_) => {
+                // Re-insert the still-running supervisor handle so a later check
+                // or shutdown can still observe it.
+                *guard = Some(handle);
+                false
+            }
+        }
+    }
+
     /// Report that the shared connection at `conn_epoch` failed or exited.
     /// Idempotent across concurrent reporters for the same epoch.
     fn report_connection_lost(
@@ -538,6 +710,7 @@ pub(crate) struct StreamFence {
     pub(crate) instance_key: ServerInstanceKey,
     pub(crate) conn_epoch: u64,
     pub(crate) liveness: InstanceLiveness,
+    pub(crate) exclusive_fence: Option<ExclusiveLeaseFence>,
     pub(crate) isolation_context: String,
 }
 
@@ -552,6 +725,11 @@ impl StreamFence {
         }
         if !self.liveness.is_live(self.conn_epoch) {
             return Err(InboxError::Invalid("stream identity changed"));
+        }
+        if let Some(exclusive_fence) = &self.exclusive_fence {
+            if !exclusive_fence.is_live() {
+                return Err(InboxError::Invalid("stream identity changed"));
+            }
         }
         let cfg = load_effective_mcp_config(host)
             .map_err(|_| InboxError::Invalid(super::AUTHORIZATION_UNAVAILABLE))?;
@@ -613,6 +791,18 @@ impl InstanceLease {
         let to_close = self.decrement_ref();
         if let Some(inst) = to_close {
             inst.join_supervisor().await;
+        }
+    }
+
+    /// Release this lease and confirm supervisor exit within `timeout` when
+    /// releasing the last reference. Returns `false` if stop confirmation
+    /// timed out.
+    pub(crate) async fn release_confirmed(mut self, timeout: Duration) -> bool {
+        self.released = true;
+        let to_close = self.decrement_ref();
+        match to_close {
+            Some(inst) => inst.join_supervisor_confirmed(timeout).await,
+            None => true,
         }
     }
 
@@ -852,7 +1042,7 @@ fn transport_error_summary(
     match err {
         EventTransportError::ConnectionLost { summary, kind } => (summary.clone(), *kind),
         EventTransportError::StreamRejected { summary, kind, .. } => (summary.clone(), *kind),
-        EventTransportError::CursorExpired { summary } => (
+        EventTransportError::CursorExpired { summary, .. } => (
             summary.clone(),
             Some(McpSubscriptionFailureKind::InvalidConfiguration),
         ),
@@ -867,6 +1057,7 @@ enum StreamExitReason {
         kind: Option<McpSubscriptionFailureKind>,
         retryable: bool,
         cursor_expired: bool,
+        termination: Option<StructuredStreamTermination>,
     },
     ConnectionLost {
         summary: String,
@@ -943,11 +1134,13 @@ fn spawn_bounded_stream_pump(
                                     kind,
                                     retryable,
                                     cursor_expired,
+                                    termination,
                                 } => StreamExitReason::StreamFailed {
                                     summary,
                                     kind,
                                     retryable,
                                     cursor_expired,
+                                    termination,
                                 },
                                 StreamReadError::StreamOverflow => StreamExitReason::Overflow,
                                 StreamReadError::ConnectionLost { summary, kind } => {
@@ -1007,12 +1200,14 @@ fn spawn_bounded_stream_pump(
                     kind,
                     retryable,
                     cursor_expired,
+                    termination,
                 }) => {
                     pump_state.set_exit(StreamExitReason::StreamFailed {
                         summary,
                         kind,
                         retryable,
                         cursor_expired,
+                        termination,
                     });
                     let _ = reader.cancel().await;
                     return;
@@ -1028,9 +1223,10 @@ fn spawn_bounded_stream_pump(
     (rx, state, handle)
 }
 
-/// Entrypoint for all non-exclusive `push` and legacy `stream` MCP
-/// subscriptions, sharing an MCP server process & event connection via
-/// [`McpServerHost`] strictly within the same security boundary.
+/// Entrypoint for `push` and legacy `stream` MCP subscriptions (both
+/// non-exclusive and explicitly admitted exclusive Push sources), sharing an
+/// MCP server process & event connection via [`McpServerHost`] strictly within
+/// the same security boundary.
 pub(super) async fn run_hosted_stream_worker(
     host: RuntimeHost,
     owner_agent_id: String,
@@ -1038,6 +1234,30 @@ pub(super) async fn run_hosted_stream_worker(
     generation: u64,
     sub_cfg: PersistedMcpSubscriptionConfig,
     cancel: CancellationToken,
+) {
+    run_hosted_stream_worker_with_baseline(
+        host,
+        owner_agent_id,
+        binding_id,
+        generation,
+        sub_cfg,
+        cancel,
+        false,
+    )
+    .await;
+}
+
+/// Same as [`run_hosted_stream_worker`], with an explicit one-shot
+/// `reestablish_baseline` flag that may ONLY be set after a sanitized gap has
+/// been durably persisted in `inbox.db`.
+pub(super) async fn run_hosted_stream_worker_with_baseline(
+    host: RuntimeHost,
+    owner_agent_id: String,
+    binding_id: String,
+    generation: u64,
+    sub_cfg: PersistedMcpSubscriptionConfig,
+    cancel: CancellationToken,
+    mut reestablish_baseline: bool,
 ) {
     let server_host = host.inner.mcp_host.server_host.clone();
     let tuning = server_host.tuning();
@@ -1119,6 +1339,137 @@ pub(super) async fn run_hosted_stream_worker(
         };
 
         let tuning = server_host.tuning();
+        let trusted_provider = super::source_host::derive_trusted_provider_id(&installation);
+        let exclusive_push_source: Option<ExclusivePushSourceKind> =
+            match exclusive_identity::classify_exclusive_push_source(
+                trusted_provider.as_deref(),
+                &sub_cfg.event_name,
+            ) {
+                Ok(source) => source,
+                Err(err) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &err.to_string(),
+                        Some(err.failure_kind()),
+                    )
+                    .await;
+                    break 'host_loop;
+                }
+            };
+
+        // Fail closed if a known exclusive source reached `server_host` without
+        // explicit standard-push persistence and opt-in admission.
+        let is_admitted_exclusive_push =
+            match (exclusive_push_source, sub_cfg.exclusive_collection_path()) {
+                (Some(source), Some(ExclusiveCollectionPath::StandardPush)) => {
+                    if !source.is_admitted(tuning.exclusive_push_admission) {
+                        record_health_degraded(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            "standard push admission is disabled for this exclusive source",
+                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                        )
+                        .await;
+                        break 'host_loop;
+                    }
+                    Some(source)
+                }
+                (Some(_), _) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        "known exclusive source cannot bypass exclusive push admission",
+                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                    )
+                    .await;
+                    break 'host_loop;
+                }
+                (None, Some(ExclusiveCollectionPath::StandardPush)) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        "unknown source is not permitted on exclusive push path",
+                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                    )
+                    .await;
+                    break 'host_loop;
+                }
+                (None, _) => None,
+            };
+
+        // For admitted exclusive Push sources, perform side-effect-free host
+        // identity verification (getMe / bot/v3/info) BEFORE acquiring any
+        // exclusive lease or opening any MCP stream.
+        let verified_exclusive: Option<VerifiedExclusivePushIdentity> = if let Some(source) =
+            is_admitted_exclusive_push
+        {
+            let verified = match exclusive_identity::verify_exclusive_push_identity(
+                &host.config().home_dir,
+                &sub_cfg.connector_id,
+                &installation,
+                host.inner.mcp_host.credential_lock.clone(),
+                source,
+                tuning.exclusive_push_admission,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        exclusive_identity::ExclusiveIdentityError::UpstreamUnavailable(_)
+                    );
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &err.to_string(),
+                        Some(err.failure_kind()),
+                    )
+                    .await;
+                    if !retryable {
+                        break 'host_loop;
+                    }
+                    if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                        break 'host_loop;
+                    }
+                    outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                    continue 'host_loop;
+                }
+            };
+            if let Some(expected_host_key) = sub_cfg
+                .exclusive
+                .as_ref()
+                .map(|meta| meta.exclusive_host_key.as_str())
+            {
+                if verified.exclusive_host_key.as_str() != expected_host_key {
+                    record_health_degraded(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            "verified upstream exclusive identity does not match persisted subscription host key",
+                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                        )
+                        .await;
+                    break 'host_loop;
+                }
+            }
+            Some(verified)
+        } else {
+            None
+        };
+
         let spec = match keys::derive_server_instance_spec(
             &host.config().home_dir,
             &connector_cfg,
@@ -1147,6 +1498,62 @@ pub(super) async fn run_hosted_stream_worker(
                 outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
                 continue;
             }
+        };
+
+        // Ensure credentials did not rotate between upstream identity
+        // verification and instance spec derivation.
+        if let Some(ref verified) = verified_exclusive {
+            if verified.credential_revision != spec.credential_revision {
+                if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                    break 'host_loop;
+                }
+                continue 'host_loop;
+            }
+        }
+
+        // Acquire exclusive collector lease BEFORE acquiring McpServerHost
+        // instance or opening any stream (`先取独占权，再开流`).
+        let exclusive_lease: Option<ExclusivePushLeaseGuard> = if let Some(ref verified) =
+            verified_exclusive
+        {
+            match host
+                .inner
+                .mcp_host
+                .exclusive_coordinator
+                .acquire_standard_push(&verified.exclusive_host_key, &spec.key)
+            {
+                Ok(guard) => Some(guard),
+                Err(ExclusiveLeaseError::StopUnconfirmed) => {
+                    record_health_degraded(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            "previous exclusive collector stop is unconfirmed; refusing to open push stream",
+                            Some(McpSubscriptionFailureKind::UpstreamConflict),
+                        )
+                        .await;
+                    break 'host_loop;
+                }
+                Err(ExclusiveLeaseError::Conflict(reason)) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        reason,
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
+                    )
+                    .await;
+                    if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                        break 'host_loop;
+                    }
+                    outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                    continue 'host_loop;
+                }
+            }
+        } else {
+            None
         };
 
         outer_backoff = tuning.initial_restart_backoff;
@@ -1194,6 +1601,7 @@ pub(super) async fn run_hosted_stream_worker(
                 &connected.descriptors,
                 &installation,
                 &sub_cfg,
+                is_admitted_exclusive_push.is_some(),
             ) {
                 record_health_degraded(
                     &host,
@@ -1221,6 +1629,12 @@ pub(super) async fn run_hosted_stream_worker(
             }
             if current.remote_checkpoint.is_some() {
                 saw_replay_cursor = true;
+            }
+
+            if let Some(ref ex_lease) = exclusive_lease {
+                if !ex_lease.fence().is_live() {
+                    break 'instance_loop HostLoopAction::Rebind;
+                }
             }
 
             match check_live_boundary(
@@ -1253,7 +1667,25 @@ pub(super) async fn run_hosted_stream_worker(
             let mut stream_params = StreamEventsParams::new(sub_cfg.event_name.clone())
                 .with_buffer_capacity(tuning.stream_queue_capacity.max(1));
             stream_params.arguments = sub_cfg.arguments.clone();
-            stream_params.cursor = current.remote_checkpoint.clone();
+            if reestablish_baseline {
+                // Invariant: explicit new baseline is ONLY permitted after a
+                // sanitized gap has been durably persisted in `inbox.db`.
+                if !current.gap_detected {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        "refusing to establish new stream baseline before gap is durably persisted",
+                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                    )
+                    .await;
+                    break 'instance_loop HostLoopAction::Stop;
+                }
+                stream_params.cursor = None;
+            } else {
+                stream_params.cursor = current.remote_checkpoint.clone();
+            }
 
             let open_res = tokio::select! {
                 biased;
@@ -1271,16 +1703,23 @@ pub(super) async fn run_hosted_stream_worker(
                 Err(EventTransportError::ConnectionLost { summary, kind }) => {
                     if was_ever_active && !saw_replay_cursor {
                         pending_non_replayable_gap = true;
-                        record_health_degraded_with_gap(
+                        if persist_stream_gap(
                             &host,
+                            &tuning,
                             &owner_agent_id,
                             &binding_id,
                             generation,
                             &summary,
                             kind,
-                            true,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            // Gap persistence failed: NEVER skip gap recording
+                            // or establish a fresh baseline without durable gap.
+                            lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
                     } else {
                         record_health_degraded(
                             &host,
@@ -1295,15 +1734,20 @@ pub(super) async fn run_hosted_stream_worker(
                     lease.report_connection_lost(connected.conn_epoch, &summary, kind);
                     continue 'instance_loop;
                 }
-                Err(EventTransportError::CursorExpired { summary }) => {
-                    record_health_degraded_with_gap(
+                Err(EventTransportError::CursorExpired {
+                    summary,
+                    termination: _,
+                }) => {
+                    // Never retry an expired cursor and never clear old
+                    // progress before persisting a sanitized gap.
+                    let _ = persist_stream_gap(
                         &host,
+                        &tuning,
                         &owner_agent_id,
                         &binding_id,
                         generation,
                         &summary,
                         Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                        true,
                     )
                     .await;
                     break 'instance_loop HostLoopAction::Stop;
@@ -1312,7 +1756,30 @@ pub(super) async fn run_hosted_stream_worker(
                     summary,
                     kind,
                     retryable,
+                    termination,
                 }) => {
+                    // Branch strictly on structured termination metadata
+                    // (`code`, `scope`, `retryable`, `retry_after_ms`) — never
+                    // on untrusted error message text.
+                    let is_invalid_cursor = termination
+                        .as_ref()
+                        .is_some_and(|t| t.code == StructuredStreamErrorCode::InvalidCursor);
+                    let is_cursor_expired = termination
+                        .as_ref()
+                        .is_some_and(|t| t.code == StructuredStreamErrorCode::CursorExpired);
+                    if is_cursor_expired {
+                        let _ = persist_stream_gap(
+                            &host,
+                            &tuning,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            &summary,
+                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                        )
+                        .await;
+                        break 'instance_loop HostLoopAction::Stop;
+                    }
                     record_health_degraded(
                         &host,
                         &owner_agent_id,
@@ -1322,10 +1789,16 @@ pub(super) async fn run_hosted_stream_worker(
                         kind,
                     )
                     .await;
-                    if !retryable {
+                    if is_invalid_cursor || !retryable {
                         break 'instance_loop HostLoopAction::Stop;
                     }
-                    if sleep_or_cancel(stream_backoff, sub_cfg.expires_at, &cancel).await {
+                    let delay = termination
+                        .as_ref()
+                        .and_then(|t| t.retry_after_ms)
+                        .map(Duration::from_millis)
+                        .map(|d| d.max(stream_backoff))
+                        .unwrap_or(stream_backoff);
+                    if sleep_or_cancel(delay, sub_cfg.expires_at, &cancel).await {
                         break 'instance_loop HostLoopAction::Stop;
                     }
                     stream_backoff = (stream_backoff * 2).min(tuning.max_restart_backoff);
@@ -1355,6 +1828,7 @@ pub(super) async fn run_hosted_stream_worker(
                 instance_key: lease.key().clone(),
                 conn_epoch: connected.conn_epoch,
                 liveness: lease.liveness(),
+                exclusive_fence: exclusive_lease.as_ref().map(|g| g.fence()),
                 isolation_context: tuning.isolation_context.clone(),
             };
 
@@ -1443,6 +1917,7 @@ pub(super) async fn run_hosted_stream_worker(
                             Ok(_) => {
                                 was_ever_active = true;
                                 pending_non_replayable_gap = false;
+                                reestablish_baseline = false;
                                 stream_backoff = tuning.initial_restart_backoff;
                             }
                             Err(CommitError::StopWorker) => {
@@ -1589,12 +2064,14 @@ pub(super) async fn run_hosted_stream_worker(
                             kind,
                             retryable,
                             cursor_expired,
+                            termination,
                         }) => {
                             break 'messages StreamLoopOutcome::StreamFailed {
                                 summary,
                                 kind,
                                 retryable,
                                 cursor_expired,
+                                termination,
                             };
                         }
                         Some(StreamExitReason::Eof) | None => {
@@ -1620,32 +2097,41 @@ pub(super) async fn run_hosted_stream_worker(
                 StreamLoopOutcome::EpochLost => {
                     if was_ever_active && !saw_replay_cursor {
                         pending_non_replayable_gap = true;
-                        record_health_degraded_with_gap(
+                        if persist_stream_gap(
                             &host,
+                            &tuning,
                             &owner_agent_id,
                             &binding_id,
                             generation,
                             "MCP event server connection lost on non-replayable stream",
                             None,
-                            true,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
                     }
                     continue 'instance_loop;
                 }
                 StreamLoopOutcome::ConnectionLost { summary, kind } => {
                     if was_ever_active && !saw_replay_cursor {
                         pending_non_replayable_gap = true;
-                        record_health_degraded_with_gap(
+                        if persist_stream_gap(
                             &host,
+                            &tuning,
                             &owner_agent_id,
                             &binding_id,
                             generation,
                             &summary,
                             kind,
-                            true,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
                     } else {
                         record_health_degraded(
                             &host,
@@ -1670,16 +2156,32 @@ pub(super) async fn run_hosted_stream_worker(
                     } else {
                         "MCP event stream bounded queue overflowed; recovering from committed cursor"
                     };
-                    record_health_degraded_with_gap(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        summary,
-                        None,
-                        non_replayable,
-                    )
-                    .await;
+                    if non_replayable {
+                        if persist_stream_gap(
+                            &host,
+                            &tuning,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            summary,
+                            None,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
+                    } else {
+                        record_health_degraded(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            summary,
+                            None,
+                        )
+                        .await;
+                    }
                     if sleep_or_cancel(stream_backoff, sub_cfg.expires_at, &cancel).await {
                         break 'instance_loop HostLoopAction::Stop;
                     }
@@ -1691,21 +2193,47 @@ pub(super) async fn run_hosted_stream_worker(
                     kind,
                     retryable,
                     cursor_expired,
+                    termination,
                 } => {
-                    record_health_degraded_with_gap(
+                    let is_invalid_cursor = termination
+                        .as_ref()
+                        .is_some_and(|t| t.code == StructuredStreamErrorCode::InvalidCursor);
+                    let is_cursor_expired = cursor_expired
+                        || termination
+                            .as_ref()
+                            .is_some_and(|t| t.code == StructuredStreamErrorCode::CursorExpired);
+                    if is_cursor_expired {
+                        let _ = persist_stream_gap(
+                            &host,
+                            &tuning,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            &summary,
+                            kind.or(Some(McpSubscriptionFailureKind::InvalidConfiguration)),
+                        )
+                        .await;
+                        break 'instance_loop HostLoopAction::Stop;
+                    }
+                    record_health_degraded(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
                         &summary,
                         kind,
-                        cursor_expired,
                     )
                     .await;
-                    if !retryable || cursor_expired {
+                    if is_invalid_cursor || !retryable {
                         break 'instance_loop HostLoopAction::Stop;
                     }
-                    if sleep_or_cancel(stream_backoff, sub_cfg.expires_at, &cancel).await {
+                    let delay = termination
+                        .as_ref()
+                        .and_then(|t| t.retry_after_ms)
+                        .map(Duration::from_millis)
+                        .map(|d| d.max(stream_backoff))
+                        .unwrap_or(stream_backoff);
+                    if sleep_or_cancel(delay, sub_cfg.expires_at, &cancel).await {
                         break 'instance_loop HostLoopAction::Stop;
                     }
                     stream_backoff = (stream_backoff * 2).min(tuning.max_restart_backoff);
@@ -1714,16 +2242,20 @@ pub(super) async fn run_hosted_stream_worker(
                 StreamLoopOutcome::StreamEnded | StreamLoopOutcome::RetryStream => {
                     if was_ever_active && !saw_replay_cursor {
                         pending_non_replayable_gap = true;
-                        record_health_degraded_with_gap(
+                        if persist_stream_gap(
                             &host,
+                            &tuning,
                             &owner_agent_id,
                             &binding_id,
                             generation,
                             "MCP event stream ended on non-replayable stream",
                             None,
-                            true,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
                     }
                     if sleep_or_cancel(stream_backoff, sub_cfg.expires_at, &cancel).await {
                         break 'instance_loop HostLoopAction::Stop;
@@ -1734,7 +2266,33 @@ pub(super) async fn run_hosted_stream_worker(
             }
         };
 
-        lease.release().await;
+        // On exclusive Push rebind (e.g. credential rotation / config change),
+        // fence this generation and evict the stale instance immediately so
+        // sibling streams exit cleanly before the new generation acquires.
+        let stop_timeout = tuning.stop_confirm_timeout;
+        let stop_confirmed = if matches!(exit_reason_host_loop, HostLoopAction::Rebind)
+            && exclusive_lease.is_some()
+        {
+            if let Some(ref ex_lease) = exclusive_lease {
+                ex_lease.fence_now();
+            }
+            let evicted_ok = server_host
+                .evict_instance_confirmed(lease.key(), stop_timeout)
+                .await;
+            let lease_ok = lease.release_confirmed(stop_timeout).await;
+            evicted_ok && lease_ok
+        } else {
+            lease.release_confirmed(stop_timeout).await
+        };
+
+        if let Some(ex_lease) = exclusive_lease {
+            if stop_confirmed {
+                ex_lease.release_confirmed();
+            } else {
+                ex_lease.mark_stop_unconfirmed();
+                break 'host_loop;
+            }
+        }
 
         match exit_reason_host_loop {
             HostLoopAction::Stop => break 'host_loop,
@@ -1743,6 +2301,25 @@ pub(super) async fn run_hosted_stream_worker(
     }
 
     debug!(binding_id = %binding_id, generation, "MCP hosted stream worker exited");
+}
+
+async fn persist_stream_gap(
+    host: &RuntimeHost,
+    tuning: &ServerHostTuning,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    summary: &str,
+    kind: Option<McpSubscriptionFailureKind>,
+) -> Result<(), ()> {
+    if let Some(hook) = &tuning.gap_persist_hook {
+        if hook.before_persist_gap(binding_id, summary).await.is_err() {
+            return Err(());
+        }
+    }
+    persist_binding_gap(host, owner_agent_id, binding_id, generation, summary, kind)
+        .await
+        .map_err(|_| ())
 }
 
 enum HostLoopAction {
@@ -1762,6 +2339,7 @@ enum StreamLoopOutcome {
         kind: Option<McpSubscriptionFailureKind>,
         retryable: bool,
         cursor_expired: bool,
+        termination: Option<StructuredStreamTermination>,
     },
     ConnectionLost {
         summary: String,
@@ -1954,6 +2532,7 @@ fn verify_hosted_descriptor(
     descriptors: &[EventDescriptor],
     installation: &ConnectorInstanceConfigFile,
     sub_cfg: &PersistedMcpSubscriptionConfig,
+    admitted_exclusive_push: bool,
 ) -> Result<(), String> {
     if !discovery.events_capable {
         return Err(format!(
@@ -1967,7 +2546,31 @@ fn verify_hosted_descriptor(
             sub_cfg.event_name
         ));
     };
-    ensure_legacy_consumption_allowed(installation, descriptor, &sub_cfg.event_name)?;
+    if admitted_exclusive_push {
+        // Admitted standard Push for known exclusive sources MUST NOT declare
+        // legacy `exclusive_single_consumer` (that belongs to old Collect) and
+        // MUST advertise push/stream delivery.
+        if descriptor.consumption_declaration().is_err() {
+            return Err(format!(
+                "exclusive push event '{}' has malformed consumption metadata",
+                sub_cfg.event_name
+            ));
+        }
+        if let Ok(Some(decl)) = descriptor.consumption_declaration() {
+            return Err(format!(
+                "exclusive push event '{}' unexpectedly declared legacy consumption mode ({:?}); keep on legacy Collect or upgrade plugin",
+                sub_cfg.event_name, decl.mode
+            ));
+        }
+        if !descriptor_supports_persisted_mode(&descriptor.delivery, "push") {
+            return Err(format!(
+                "exclusive push event '{}' does not advertise push delivery (advertised={:?})",
+                sub_cfg.event_name, descriptor.delivery
+            ));
+        }
+    } else {
+        ensure_legacy_consumption_allowed(installation, descriptor, &sub_cfg.event_name)?;
+    }
     if !descriptor_supports_persisted_mode(&descriptor.delivery, &sub_cfg.delivery_mode) {
         return Err(format!(
             "persisted delivery mode '{}' for event '{}' is no longer advertised by the MCP server (advertised={:?})",
@@ -2184,6 +2787,7 @@ pub(super) async fn run_hosted_poll_worker(
                 &connected.descriptors,
                 &installation,
                 &sub_cfg,
+                false,
             ) {
                 record_health_degraded(
                     &host,

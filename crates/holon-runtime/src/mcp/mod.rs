@@ -344,6 +344,13 @@ pub struct McpSubscriptionRemoveResult {
     pub generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExclusiveCollectionPath {
+    ResolveCollect,
+    StandardPush,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedExclusiveSubscriptionMetadata {
     pub exclusive_host_key: String,
@@ -351,6 +358,8 @@ pub(crate) struct PersistedExclusiveSubscriptionMetadata {
     pub trusted_provider_id: String,
     pub recovery_mode: String,
     pub intake_scope_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_path: Option<ExclusiveCollectionPath>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +377,19 @@ pub(crate) struct PersistedMcpSubscriptionConfig {
     pub filters: Option<BindingFilters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive: Option<PersistedExclusiveSubscriptionMetadata>,
+}
+
+impl PersistedMcpSubscriptionConfig {
+    pub(crate) fn exclusive_collection_path(&self) -> Option<ExclusiveCollectionPath> {
+        self.exclusive.as_ref().map(|meta| {
+            meta.collection_path
+                .unwrap_or(ExclusiveCollectionPath::ResolveCollect)
+        })
+    }
+
+    pub(crate) fn is_exclusive_push(&self) -> bool {
+        self.exclusive_collection_path() == Some(ExclusiveCollectionPath::StandardPush)
+    }
 }
 
 fn default_true() -> bool {
@@ -393,6 +415,7 @@ pub(crate) struct McpHostState {
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) replayable_streams: subscriptions::ReplayableStreams,
     pub(crate) server_host: subscriptions::McpServerHost,
+    pub(crate) exclusive_coordinator: subscriptions::exclusive_lease::ExclusiveCollectorCoordinator,
     pub(crate) exclusive: subscriptions::ExclusiveDispatcher,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
@@ -407,6 +430,7 @@ impl Default for McpHostState {
             workers: Mutex::new(HashMap::new()),
             replayable_streams: Default::default(),
             server_host: Default::default(),
+            exclusive_coordinator: Default::default(),
             exclusive: Default::default(),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
@@ -564,6 +588,79 @@ impl RuntimeHost {
         &self,
     ) -> Result<holon_client::wire::ExclusiveEventSourcesStatus, McpHostError> {
         subscriptions::exclusive_source_diagnostics(self).await
+    }
+
+    /// Configure explicit opt-in admission policy for exclusive standard Push
+    /// sources (defaults to denying all; intended for isolated verification
+    /// and explicitly approved cutovers).
+    pub fn mcp_set_exclusive_push_admission(
+        &self,
+        policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+    ) {
+        self.inner
+            .mcp_host
+            .server_host
+            .set_exclusive_push_admission(policy);
+    }
+
+    /// Return a handle to the managed [`subscriptions::McpServerHost`] for
+    /// secret-free snapshots and isolated verification tuning.
+    pub fn mcp_server_host(&self) -> subscriptions::McpServerHost {
+        self.inner.mcp_host.server_host.clone()
+    }
+
+    /// Return a secret-free snapshot of the shared exclusive collector
+    /// coordinator (covering both legacy Collect and standard Push leases).
+    pub fn mcp_exclusive_coordinator_snapshot(
+        &self,
+    ) -> Vec<subscriptions::exclusive_lease::ExclusiveCoordinatorSlotSnapshot> {
+        self.inner.mcp_host.exclusive_coordinator.snapshot()
+    }
+
+    /// Return a clone of the shared exclusive collector coordinator (used in
+    /// isolated fault-injection and stop-unconfirmed verification).
+    pub fn mcp_exclusive_coordinator(
+        &self,
+    ) -> subscriptions::exclusive_lease::ExclusiveCollectorCoordinator {
+        self.inner.mcp_host.exclusive_coordinator.clone()
+    }
+
+    /// Explicitly establish a fresh live baseline (`cursor: None`) for a
+    /// degraded subscription ONLY after a sanitized gap has been durably
+    /// persisted in `inbox.db`.
+    pub async fn mcp_reestablish_subscription_baseline(
+        &self,
+        agent_id: &str,
+        binding_id: &str,
+    ) -> Result<McpSubscriptionSummary, McpHostError> {
+        subscriptions::exclusive_migration::reestablish_subscription_baseline(
+            self, agent_id, binding_id,
+        )
+        .await
+    }
+
+    /// Explicitly migrate legacy Resolve/Collect bindings for `connector_id`
+    /// to standard Push with confirmed stop, preserved pending deliveries,
+    /// identity/authorization recheck, and poll-parameter cleanup.
+    pub async fn mcp_migrate_exclusive_connector_to_push(
+        &self,
+        connector_id: &str,
+    ) -> Result<subscriptions::exclusive_migration::ExclusiveMigrationReport, McpHostError> {
+        subscriptions::exclusive_migration::migrate_exclusive_connector_to_push(self, connector_id)
+            .await
+    }
+
+    /// Explicitly roll back standard Push bindings for `connector_id` to a
+    /// matching legacy Resolve/Collect version after confirming Push stop.
+    pub async fn mcp_rollback_exclusive_connector_to_collect(
+        &self,
+        connector_id: &str,
+    ) -> Result<subscriptions::exclusive_migration::ExclusiveRollbackReport, McpHostError> {
+        subscriptions::exclusive_migration::rollback_exclusive_connector_to_collect(
+            self,
+            connector_id,
+        )
+        .await
     }
 
     /// Resume persisted non-revoked MCP subscriptions after host startup.
