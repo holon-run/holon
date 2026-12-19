@@ -160,6 +160,11 @@ holon (v0.61.0)
 │   │   ├── get  Get agent model override
 │   │   ├── set  Set agent model override
 │   │   └── clear Clear agent model override
+│   ├── acp-model Inspect or configure an ACP agent's harness model and thinking level
+│   │   ├── get     Inspect an ACP agent's current model, thinking level, and choices
+│   │   ├── set     Set the ACP harness model and/or thinking level override for an agent
+│   │   ├── clear   Clear ACP model and/or thinking level overrides for an agent
+│   │   └── refresh Probe the agent's ACP harness profile to refresh cached model and thinking choices
 │   ├── send     Send a direct message to another agent as the caller agent
 │   ├── invoke   Invoke an existing agent or spawn and invoke a supervised subagent
 │   └── enqueue  Enqueue an internal follow-up message for an agent
@@ -301,14 +306,64 @@ holon agent delete reviewer --yes
 > for the compatibility and removal criteria.
 
 `holon agent delete` permanently removes an agent and its associated data.
+Pass `--dry-run` for a read-only preview without writing, fencing, or waking
+the target (safe cleanup preflight by default, force-delete impact preview with
+`--force`, or policy-migration preflight with `--resolve migrate-handoff-policy`;
+cannot be combined with `--wait` or `--timeout`).
 Pass `--cascade-supervised-children` (legacy alias `--cascade-private-children`)
 to also remove attached supervised child agents (`Active` or `CleanupRequired`
 supervision with `SupervisionAttached` lifecycle; independent agents are never
 cascaded even if they retain lineage),
 `--archive` to export private history and AgentHome before cleanup, and `--wait`
 to block until the deletion job completes. It requires `--yes` in
-non-interactive mode. If a deletion job stops in `needs_attention`, run
-`holon agent delete <AGENT_ID> --resolve abandon` to abandon it and return the identity to `Active`.
+non-interactive mode (unnecessary with `--dry-run`).
+
+Pass `--force` to explicitly force-delete a currently supervised private
+ephemeral child via control-plane admission (promoted, independent, persistent,
+default, and supervision-closed agents are rejected). Force delete cancels
+unexpired sleep, timers, queued wakes or inputs, and open waits, archives user
+deliverables by default (`--no-archive` opts out; cannot combine with
+`--archive`), refuses active runs, active command tasks, or unproven running
+state with zero partial deletion, and writes a durable
+`agent_force_delete_requested` audit record queryable via
+`holon agent deletions --deletion-id <JOB>`. Preview first with
+`holon agent delete <AGENT_ID> --force --dry-run` to inspect impact and obtain
+a scope-bound `confirmation_token`, then execute with
+`--force --expected-incarnation <N> --yes --reason <REASON>` and optional
+`--confirmation-token <TOKEN>` (interactive runs preview and bind confirmation
+automatically; widened descendants or pending impact invalidate the token and
+require a fresh preview).
+
+If a deletion job stops in `needs_attention`, resolve it explicitly with
+`--resolve <DECISION>`:
+
+- `abandon`: gives up on the stopped deletion and returns the identity to `Active`.
+- `quarantine-worktree` (requires `--execution-root-id <ID>`): preserves files
+  and branches and resolves an exact blocked registration on legacy jobs or
+  completed-deletion residue.
+- `resume-workspace` (requires `--expected-incarnation <N>`, `--deletion-id <JOB>`,
+  and `--execution-root-id <ID>`): retains an unowned registration and resumes
+  one verified Workspace stop after confirming absence on disk and in Git.
+- `retain-conflicting-root` (requires `--expected-incarnation <N>`,
+  `--deletion-id <JOB>`, and `--execution-root-id <ID>`): isolates a
+  conflicting root registration as a retained resource untouched without
+  mutating Git or disk and releases only proven stopped-target references so
+  the original job can continue.
+- `reverify-workspace` (requires `--expected-incarnation <N>` and
+  `--deletion-id <JOB>`): re-verifies a stopped Workspace occupancy conflict or
+  legacy occupancy timestamp false-positive on the original job against current
+  evidence without skipping phases or resetting the retry budget.
+- `migrate-handoff-policy` (requires `--expected-incarnation <N>` and
+  `--deletion-id <JOB>`): migrates a paused pre-handoff Workspace deletion job
+  from an identifiable handoff policy version to a newer version without
+  skipping Workspace (`--from-policy-version`, default `1`;
+  `--target-policy-version`, default `2`). Run the read-only preflight first
+  with `--resolve migrate-handoff-policy --expected-incarnation <N> --deletion-id <JOB> --dry-run`
+  to obtain an evidence-bound `confirmation_token`, then submit the migration
+  with `--reason <REASON> --confirmation-token <TOKEN>`.
+- `retry-archive` (requires `--expected-incarnation <N>` and
+  `--deletion-id <JOB>`): retries a failed archive phase on the original job
+  without changing its archive destination.
 
 For new jobs, acceptance is not completion. `--wait` waits for identity deletion,
 not Git. Once the identity is deleted the name is reusable. The runtime checks
@@ -316,18 +371,30 @@ each external worktree once, keeps branches, and retains unsafe trees. A retaine
 tree becoming clean does not schedule another attempt. The original parent can
 see counts on its authorized receipt, not root details.
 
-Authenticated operators can list unresolved resources, inspect a specific
-deletion even after name reuse, or request a retry of one eligible root:
+Authenticated operators can list stopped `needs_attention` jobs, read one
+durable deletion record (including force-delete audit and policy-migration
+metadata) with `--deletion-id <JOB>`, list unresolved resources, inspect a
+specific deletion even after name reuse, or request a retry of one eligible
+root:
 
 ```bash
+holon agent deletions --deletion-id <JOB> --json
 holon agent deletions --resources --json
+holon agent deletions --resources --include-incomplete --json
+holon agent deletions --resources --execution-root-id <ROOT> --json
 holon agent deletions --resources --deletion-id <JOB> --incarnation <N>
 holon agent deletions --resources --deletion-id <JOB> --incarnation <N> --retry-root <ROOT> --expected-version <VERSION>
 ```
 
-Check `reason`, `retryable` and `next_step` first. Retry acceptance does not
-guarantee removal. There is no force option; an outdated version is rejected.
-Task-retained trees remain the task's responsibility.
+Default `--resources` queries list only unresolved resources after identity
+completion. Pass `--resources --include-incomplete` to include handed-off
+resources whose identity deletion has not yet completed; this view is strictly
+read-only, and resource disposal or retries remain forbidden until identity
+completion. Pass `--resources --execution-root-id <ROOT>` to filter the view
+to one exact execution root. Check `reason`, `retryable` and `next_step` first.
+Retry acceptance does not guarantee removal. There is no force option; an
+outdated version is rejected. Task-retained trees remain the task's
+responsibility.
 
 For legacy jobs, to **continue** a Workspace ownership stop, or resolve residue of a completed
 deletion, inspect `holon workspace reconcile <WORKSPACE_ID>` and run
@@ -359,7 +426,7 @@ cleanup path. It uses the same entry point, durable deletion job, and
 idempotency behavior as the `DeleteAgent` tool. If the target's current
 incarnation does not match `N` (for example, when the agent was deleted and
 recreated with a new incarnation), the delete is rejected instead of removing
-the newer incarnation. `--expected-incarnation` cannot be combined with
+the newer incarnation. Without `--force`, `--expected-incarnation` cannot be combined with
 `--cascade-supervised-children` or `--archive`; the CLI rejects the combination
 before sending any control-plane request. The shared path accepts only
 parent-supervised child agents, so passing `--expected-incarnation` for an
@@ -456,6 +523,39 @@ holon agent model clear reviewer
 
 On `holon agent model set`, omitting `--reasoning-effort` or `--service-tier`
 keeps the agent's current override, passing a value replaces it, and `clear` removes it.
+
+For ACP-driven agents, inspect and configure per-agent harness model and
+thinking-level overrides with `holon agent acp-model`:
+
+```bash
+holon agent acp-model get reviewer-acp
+holon agent acp-model set reviewer-acp --model <MODEL>
+holon agent acp-model set reviewer-acp --thinking-level high
+holon agent acp-model set reviewer-acp --model <MODEL> --thinking-level high
+holon agent acp-model clear reviewer-acp --target model
+holon agent acp-model clear reviewer-acp --target thinking-level
+holon agent acp-model clear reviewer-acp --target all
+holon agent acp-model refresh reviewer-acp
+```
+
+- `get [AGENT_ID]` prints the ACP agent's current model, thinking level, active
+  overrides, and advertised choices.
+- `set [AGENT_ID] --model <MODEL> --thinking-level <LEVEL>` stores a per-agent
+  ACP model and/or thinking-level override (at least one flag is required; an
+  omitted flag keeps the existing override).
+- `clear [AGENT_ID] --target all|model|thinking-level` clears the chosen
+  override (`--target` defaults to `model`).
+- `refresh [AGENT_ID]` probes the agent's configured ACP harness profile in an
+  isolated, read-only process and refreshes cached selectable model and
+  thinking-level choices without activating the agent.
+
+`[AGENT_ID]` defaults to `HOLON_CALLER_AGENT_ID` in agent mode or the
+configured default agent in operator mode. `holon agent acp-model` manages the
+same per-agent override as `--acp-model` (on `holon agent create` and
+`holon agent invoke --new-subagent`), the Web GUI composer controls, and
+`POST /api/control/agents/:id/acp-model`: an agent-level override takes
+precedence over the harness profile's `model` or `thinking_level` setting, and
+clearing falls back to the profile value or the harness default.
 
 Executable model selections use canonical
 `provider@endpoint/model` route refs. Legacy `provider/model` input remains
@@ -1199,7 +1299,7 @@ holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
-holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION] [--receive-filter JSON] [--wake-filter JSON]
+holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream|push] [--retire-on-terminal true|false] [--ttl DURATION] [--receive-filter JSON] [--wake-filter JSON]
 holon inbox sub [--agent ID] list
 holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] doctor [BINDING_ID]
@@ -1249,8 +1349,10 @@ decode path do not guarantee business keys, so `lookup` can return an empty
 page even for events that were delivered.
 
 `sub add` opens or idempotently resumes an MCP event subscription. Defaults:
-`--policy coalesced`, `--delivery auto` (prefers `stream`, otherwise `poll`),
-and `--retire-on-terminal true`. `--ttl` accepts positive durations with
+`--policy coalesced`, `--delivery auto` (prefers streaming, otherwise `poll`),
+and `--retire-on-terminal true`. On `--delivery` (both here and on
+`holon config connector bind`), `push` is accepted as a standard alias for
+`stream`; both select the JSON-RPC `events/stream` streaming delivery mode. `--ttl` accepts positive durations with
 `ms`, `s`, `m`, `h`, or `d` suffixes (for example `500ms`, `30s`, `15m`, `2h`,
 `1d`); bare numbers are interpreted as seconds. Repeating `sub add` for the
 same agent, installation, event name, and canonical arguments is idempotent and

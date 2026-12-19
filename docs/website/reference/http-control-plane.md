@@ -606,7 +606,29 @@ Response:
 
 **`DELETE /api/control/agents/:id`** — Permanently delete agent
 
-Schedules asynchronous deletion of an agent and its data. Pass `cascade_supervised_children: true` in the request body (legacy alias `cascade_private_children` is still accepted) to also delete attached supervised subagents (`Active | CleanupRequired` supervision with `SupervisionAttached` lifecycle; independent agents with lineage are never cascaded). Supplying `expected_incarnation` in the request body selects the generation-fenced safe cleanup path shared with the `DeleteAgent` tool and may return an advisory `caller_supervision_warning`. Returns a deletion job handle.
+Fences an agent and creates or returns its durable deletion job
+(`AgentDeletionResponse`). Pass `cascade_supervised_children: true` in the
+request body (legacy alias `cascade_private_children` is still accepted) to
+also delete attached supervised subagents (`Active | CleanupRequired`
+supervision with `SupervisionAttached` lifecycle; independent agents with
+lineage are never cascaded), and `archive: true` to export private history and
+AgentHome before cleanup. Supplying `expected_incarnation` without `force`
+selects the generation-fenced safe cleanup path shared with the `DeleteAgent`
+tool and may return an advisory `caller_supervision_warning`.
+
+Supplying `force: true` targets a currently supervised private ephemeral child
+via control-plane admission:
+
+- **Preview** (`"force": true, "dry_run": true`, with optional
+  `expected_incarnation`, `cascade_supervised_children`, and `no_archive`):
+  runs a read-only impact preview with zero side effects and returns
+  `ForceDeletePreviewResponse`, including a scope-bound `confirmation_token`.
+- **Execution** (`"force": true, "confirm": true, "expected_incarnation": <N>, "reason": "..."`,
+  with optional `confirmation_token`, `cascade_supervised_children`, and
+  `no_archive`): archives user deliverables by default (`no_archive: true` opts
+  out), refuses active runs, active command tasks, or unproven running state
+  with zero partial deletion, and records a durable
+  `agent_force_delete_requested` audit.
 
 **`GET /api/control/agents/:id/delete-status`** — Query deletion job status
 
@@ -617,13 +639,88 @@ decision needed.
 
 **`POST /api/control/agents/:id/deletion/resolve`** — Resolve a stopped deletion
 
-Resolves an agent deletion job stopped in `needs_attention`. The only supported
-decision is `"abandon"`, which marks the deletion job `abandoned`, returns the
-agent identity to `Active`, and returns any remaining manual `cleanup` scope.
+Resolves an agent deletion job stopped in `needs_attention` (or post-deletion
+residue for `quarantine_worktree`). Supported `decision` values:
+
+- `"abandon"`: gives up on the deletion, marks the job `abandoned`, returns the
+  agent identity to `Active`, and returns any remaining manual `cleanup` scope.
+- `{"quarantine_worktree": {"execution_root_id": "..."}}`: preserves the
+  checkout, resolves an exact blocked registration without touching files or
+  branches, and resumes a Workspace ownership stop or releases post-deletion
+  residue.
+- `{"resume_workspace": {"incarnation": <N>, "deletion_id": "...", "execution_root_id": "..."}}`:
+  retains an unowned registration and resumes only the specified deletion job
+  after verifying checkout absence on disk and in Git.
+- `{"retain_conflicting_root": {"incarnation": <N>, "deletion_id": "...", "execution_root_id": "..."}}`:
+  isolates a conflicting root registration untouched without mutating Git or
+  disk and releases only proven stopped-target references so the original job
+  can continue.
+- `{"reverify_workspace": {"incarnation": <N>, "deletion_id": "..."}}`:
+  re-verifies a stopped Workspace occupancy conflict or legacy `released_at`
+  format false-positive on the original job against current evidence without
+  skipping phases or resetting the retry budget.
+- `{"retry_archive": {"incarnation": <N>, "deletion_id": "..."}}`: retries a
+  failed archive phase on the original job without changing its sealed archive
+  destination.
+- `{"migrate_handoff_policy": {"incarnation": <N>, "deletion_id": "...", "expected_from_policy_version": 1, "target_policy_version": 2, "reason": "...", "confirmation_token": "..."}}`:
+  migrates a paused pre-handoff Workspace deletion job from `policy_version` 1
+  to 2 after read-only preflight confirmation without skipping Workspace.
 
 ```json
 { "decision": "abandon" }
 ```
+
+**`GET /api/control/agents/:id/deletion/migrate-policy-preflight`** — Preflight handoff policy migration
+
+Read-only preflight for migrating a paused pre-handoff Workspace deletion job
+from `policy_version` 1 to 2. Query parameters: required `expected_incarnation`
+and `deletion_id`, and optional `target_policy_version` (defaults to `2`).
+Returns eligibility, reason code, and the evidence-bound `confirmation_token`
+required by `decision.migrate_handoff_policy`.
+
+**`GET /api/control/agent-deletions`** — List deletions needing attention
+
+Lists deletion jobs parked in `needs_attention` with diagnostics
+(`deletion_id`, `agent_id`, `phase`, `attempts`, `failure_kind`, `last_error`,
+`workspace_conflict`). Query parameter `status` currently accepts only
+`needs_attention`.
+
+**`GET /api/control/agent-deletions/{deletion_id}`** — Get durable deletion record
+
+Returns the durable deletion record (`AgentDeletionRecordResponse`), including
+any `agent_force_delete_requested` audit, handoff policy and migration
+metadata, terminal identity status, recovery decisions, and resource counts.
+Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.
+
+**`GET /api/control/agent-deletions/resources`** — List deletion resources
+
+Authenticated operator only. Lists unresolved deletion resources after identity
+completion by default. Query parameters:
+
+- `deletion_id` and `incarnation` (supplied together): return historical
+  resources for that deletion, including settled roots.
+- `include_incomplete=true`: widen the read-only view to include handed-off
+  records before identity completion (disposal stays forbidden until identity
+  completion).
+- `execution_root_id`: optional exact filter for one execution root.
+
+**`POST /api/control/agent-deletions/resources`** — Retry one retained root
+
+Authenticated operator only. Accepts one versioned retry for an eligible
+retryable retained root after identity completion:
+
+```json
+{
+  "deletion_id": "del-abc123",
+  "incarnation": 1,
+  "execution_root_id": "git_worktree_root:ws_1:/repo/path",
+  "expected_version": 2
+}
+```
+
+Returns `202 Accepted` with `{"accepted": true}`, or `409 Conflict` for a stale
+version or ineligible resource. Never forces removal or reopens identity
+deletion.
 
 **`POST /api/control/agents/:id/timers`** — Create timer
 
@@ -936,26 +1033,54 @@ Reverts to the default model. Accepts an optional body:
 { "authority_class": "operator_instruction" }
 ```
 
-**`POST /api/control/agents/:id/acp-model`** — Set or clear ACP model request
+**`POST /api/control/agents/:id/acp-model`** — Set or clear ACP model or thinking-level request
 
-Stores or clears a persisted per-agent harness model request for an `acp`-driver
-agent without activating a sleeping agent. Requires standard control-plane
-authentication. Non-ACP agents and malformed model IDs return `400 Bad Request`.
+Stores or clears a persisted per-agent harness model and/or thinking-level
+request for an `acp`-driver agent without activating a sleeping agent or
+contacting the harness. A `200` response acknowledges storage only. Requires
+standard control-plane authentication. Non-ACP agents and malformed model IDs
+or thinking-level values return `400 Bad Request`.
 
-Request body (`set` or `clear`):
+Request body (`set` requires at least one of `model_id` or `thinking_level`; an
+omitted field keeps the existing override):
 
 ```json
-{ "action": "set", "model_id": "claude-sonnet-4-6" }
+{ "action": "set", "model_id": "claude-sonnet-4-6", "thinking_level": "high" }
 ```
 
+On `clear`, `target` accepts `"all"`, `"model"`, or `"thinking_level"` and
+defaults to `"model"` when omitted (so `{"action": "clear"}` clears only the
+model override, keeping backward compatibility):
+
 ```json
-{ "action": "clear" }
+{ "action": "clear", "target": "all" }
 ```
 
 Response:
 
 ```json
 { "ok": true, "agent_id": "main" }
+```
+
+**`POST /api/control/agents/:id/acp-model/refresh`** — Refresh ACP model and thinking-level choices
+
+Probes the agent's configured ACP harness profile in an isolated, read-only
+process to refresh cached selectable model and thinking-level choices without
+activating the agent or mutating its session state. Requires standard
+control-plane authentication. Returns `400 Bad Request` for non-ACP agents,
+`404 Not Found` if the agent does not exist, and `502 Bad Gateway` if the
+harness probe fails.
+
+Response:
+
+```json
+{
+  "ok": true,
+  "agent_id": "main",
+  "profile": "antigravity",
+  "choices": [ ... ],
+  "thinking_choices": [ ... ]
+}
 ```
 
 **`POST /api/control/agents/:id/external-triggers/ensure`** — Ensure default external trigger

@@ -156,6 +156,11 @@ holon (v0.61.0)
 │   │   ├── get  获取 Agent 模型覆盖
 │   │   ├── set  设置 Agent 模型覆盖
 │   │   └── clear 清除 Agent 模型覆盖
+│   ├── acp-model 查看或配置 ACP Agent 的 harness 模型与思考级别
+│   │   ├── get     查看 ACP Agent 的当前模型、思考级别与可选值
+│   │   ├── set     为 Agent 设置 ACP harness 模型和/或思考级别覆盖
+│   │   ├── clear   清除 Agent 的 ACP 模型和/或思考级别覆盖
+│   │   └── refresh 探测 Agent 的 ACP harness profile 以刷新缓存的模型与思考级别可选值
 │   ├── send     以调用方 Agent 身份向另一个 Agent 发送直接消息
 │   ├── invoke   调用现有 Agent，或创建并调用受监管子 Agent
 │   └── enqueue  为 Agent 入队一条内部后续消息
@@ -293,26 +298,72 @@ holon agent delete reviewer --yes
 > [CLI 稳定性策略](/zh-CN/reference/cli-stability-policy.md#deprecated-holon-control)。
 
 `holon agent delete` 会永久删除一个 Agent 及其关联数据。传入
+`--dry-run` 可执行只读预览，不会写入、围栏化或唤醒目标（默认是安全清理预检，加
+`--force` 时是强制删除影响预览，配合 `--resolve migrate-handoff-policy` 时是策略迁移
+预检；不能与 `--wait` 或 `--timeout` 组合使用）。传入
 `--cascade-supervised-children`（兼容别名 `--cascade-private-children`）可一并删除其受监督依附的子 Agent（匹配 `Active` / `CleanupRequired` 监督关系与 `SupervisionAttached` 生命周期，不会误删保留血缘但已独立的 Agent），传入 `--archive` 可在
 清理前导出私有历史与 AgentHome，传入 `--wait` 会阻塞直到删除任务完成。非交互
-模式下需要 `--yes`。如果删除任务停在 `needs_attention`，可执行
-`holon agent delete <AGENT_ID> --resolve abandon` 放弃本次删除并将身份恢复为 `Active`。
+模式下需要 `--yes`（`--dry-run` 时不需要）。
+
+传入 `--force` 可通过控制面准入强制删除当前受监管的私有临时子 Agent（已提升、独立、
+持久、默认以及监督关系已关闭的 Agent 会被拒绝）。强制删除会取消未到期的 sleep、定时器、
+已排队的唤醒或输入以及打开的等待，默认归档用户交付物（`--no-archive` 可跳过；不能与
+`--archive` 同用），若存在活跃运行、活跃命令任务或无法证明的正在运行状态则直接拒绝
+且不做部分删除，并写入一条可通过
+`holon agent deletions --deletion-id <JOB>` 查询的持久化
+`agent_force_delete_requested` 审计记录。先用
+`holon agent delete <AGENT_ID> --force --dry-run` 预览影响并获取绑定范围的
+`confirmation_token`，再以
+`--force --expected-incarnation <N> --yes --reason <REASON>` 及可选的
+`--confirmation-token <TOKEN>` 执行（交互式运行会自动预览并绑定确认；子 Agent 范围扩大
+或待处理影响变化会使令牌失效，需重新预览）。
+
+如果删除任务停在 `needs_attention`，用 `--resolve <DECISION>` 显式解决：
+
+- `abandon`：放弃本次删除，将身份恢复为 `Active`。
+- `quarantine-worktree`（需要 `--execution-root-id <ID>`）：保留文件与分支，在旧作业或
+  删除完成后的残留上解决某个确切的阻塞注册。
+- `resume-workspace`（需要 `--expected-incarnation <N>`、`--deletion-id <JOB>` 与
+  `--execution-root-id <ID>`）：保留未归属的注册，并在确认磁盘与 Git 中均不存在后继续
+  已核验的一次 Workspace 停止。
+- `retain-conflicting-root`（需要 `--expected-incarnation <N>`、`--deletion-id <JOB>` 与
+  `--execution-root-id <ID>`）：将冲突的根注册隔离为保留资源，不改动 Git 或磁盘，只释放
+  已证实属于已停止目标的引用，使原作业可以继续。
+- `reverify-workspace`（需要 `--expected-incarnation <N>` 与 `--deletion-id <JOB>`）：对原
+  作业重新核验已停止的 Workspace 占用冲突，或旧版占用时间戳误报，不跳过阶段，也不重置
+  重试预算。
+- `migrate-handoff-policy`（需要 `--expected-incarnation <N>` 与 `--deletion-id <JOB>`）：
+  将因可识别的移交策略版本而暂停的旧版移交前 Workspace 删除作业迁移到更新版本，不跳过
+  Workspace（`--from-policy-version` 默认 `1`；`--target-policy-version` 默认 `2`）。先
+  用 `--resolve migrate-handoff-policy --expected-incarnation <N> --deletion-id <JOB> --dry-run`
+  运行只读预检获取基于证据的 `confirmation_token`，再提交带
+  `--reason <REASON> --confirmation-token <TOKEN>` 的迁移。
+- `retry-archive`（需要 `--expected-incarnation <N>` 与 `--deletion-id <JOB>`）：重试原作业
+  中失败的归档阶段，不改变归档目标。
 
 新作业受理不代表已删除。`--wait` 只等身份删除，不等 Git。身份删除完成后即可
 同名重建。运行时对外部工作树逐一尝试回收一次，保留分支；不安全的树即使后来
 变干净也不会自动重试。原父方只能在有权获取的回执中查看汇总。
 
-通过认证的操作员可列出未结资源，按原作业和代次查看详情（包括同名重建后），
-或指定当前版本重试单个可重试的根：
+通过认证的操作员可列出停在 `needs_attention` 的作业，通过 `--deletion-id <JOB>`
+读取某条持久化删除记录（含强制删除审计与策略迁移元数据），列出未结资源，按原作业
+和代次查看详情（包括同名重建后），或指定当前版本重试单个可重试的根：
 
 ```bash
+holon agent deletions --deletion-id <JOB> --json
 holon agent deletions --resources --json
+holon agent deletions --resources --include-incomplete --json
+holon agent deletions --resources --execution-root-id <ROOT> --json
 holon agent deletions --resources --deletion-id <JOB> --incarnation <N>
 holon agent deletions --resources --deletion-id <JOB> --incarnation <N> --retry-root <ROOT> --expected-version <VERSION>
 ```
 
-请先核对 `reason`、`retryable` 和 `next_step`。重试受理不等于已回收，版本过期
-会被拒绝，不支持强制删除。任务保留的工作树仍由原任务处置。
+默认的 `--resources` 查询只在身份删除完成后列出未结资源。传入
+`--resources --include-incomplete` 可把身份删除尚未完成的已移交资源也纳入只读视图；
+该视图严格只读，身份删除完成前禁止资源处置或重试。传入
+`--resources --execution-root-id <ROOT>` 可将视图过滤到某个执行根。请先核对 `reason`、
+`retryable` 和 `next_step`。重试受理不等于已回收，版本过期会被拒绝，不支持强制删除。
+任务保留的工作树仍由原任务处置。
 
 对旧作业，若要**继续**因工作树归属不明而停下的删除，或处置删除完成后的残留，请先用
 `holon workspace reconcile <WORKSPACE_ID>` 查明注册，再由操作员执行
@@ -336,7 +387,7 @@ holon agent deletions --resources --deletion-id <JOB> --incarnation <N> --retry-
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
 持久化删除作业和幂等语义与 `DeleteAgent` 工具一致。若目标当前的 incarnation 与 `N`
 不符（例如 Agent 已被删除并以新的 incarnation 重建），删除会被拒绝，避免误删新的
-incarnation。`--expected-incarnation` 不能与 `--cascade-supervised-children` 或 `--archive`
+incarnation。未加 `--force` 时，`--expected-incarnation` 不能与 `--cascade-supervised-children` 或 `--archive`
 同时使用，组合时 CLI 会在发出任何控制平面请求之前报错。该共享路径只适用于父监管
 子 Agent，对独立 Agent 或其他不符合条件的 Agent 传入 `--expected-incarnation` 会
 返回 `agent_delete_forbidden`（“safe cleanup only applies to parent-supervised child agents”）。
@@ -420,6 +471,34 @@ holon agent model clear reviewer
 
 执行 `holon agent model set` 时，省略 `--reasoning-effort` 或 `--service-tier`
 会保留该 Agent 当前的覆盖配置，传入新值会替换它，传入 `clear` 则会移除。
+
+对于由 ACP 驱动的 Agent，可用 `holon agent acp-model` 查看和配置 Agent 级 harness 模型与
+思考级别覆盖：
+
+```bash
+holon agent acp-model get reviewer-acp
+holon agent acp-model set reviewer-acp --model <MODEL>
+holon agent acp-model set reviewer-acp --thinking-level high
+holon agent acp-model set reviewer-acp --model <MODEL> --thinking-level high
+holon agent acp-model clear reviewer-acp --target model
+holon agent acp-model clear reviewer-acp --target thinking-level
+holon agent acp-model clear reviewer-acp --target all
+holon agent acp-model refresh reviewer-acp
+```
+
+- `get [AGENT_ID]` 输出 ACP Agent 的当前模型、思考级别、生效覆盖与会话广告的可选值。
+- `set [AGENT_ID] --model <MODEL> --thinking-level <LEVEL>` 保存 Agent 级 ACP 模型和/或
+  思考级别覆盖（至少需要一个参数；省略的参数保留现有覆盖）。
+- `clear [AGENT_ID] --target all|model|thinking-level` 清除选定的覆盖（`--target` 默认
+  `model`）。
+- `refresh [AGENT_ID]` 在隔离的只读进程中探测该 Agent 配置的 ACP harness profile，刷新
+  缓存的模型与思考级别可选值，不激活该 Agent。
+
+`[AGENT_ID]` 在 Agent 模式下默认为 `HOLON_CALLER_AGENT_ID`，在操作员模式下默认为配置的
+默认 Agent。`holon agent acp-model` 管理的覆盖与 `--acp-model`（用于 `holon agent create`
+和 `holon agent invoke --new-subagent`）、Web GUI 输入栏控件以及
+`POST /api/control/agents/:id/acp-model` 相同：Agent 级覆盖优先于 harness profile 的
+`model` 或 `thinking_level` 设置，清除后回退到 profile 值或 harness 默认值。
 
 可执行的模型选择使用规范的 `provider@endpoint/model` 路由引用。旧的
 `provider/model` 输入仍然接受。用以下命令查看或改写已持久化的旧值：
@@ -1004,7 +1083,7 @@ holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
-holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION] [--receive-filter JSON] [--wake-filter JSON]
+holon inbox sub [--agent ID] add <EVENT_NAME> [--connector ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream|push] [--retire-on-terminal true|false] [--ttl DURATION] [--receive-filter JSON] [--wake-filter JSON]
 holon inbox sub [--agent ID] list
 holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] doctor [BINDING_ID]
@@ -1045,7 +1124,9 @@ Agent。显式目标优先；`webhook` 子命令要求目标 Agent 具备
 `lookup` 也可能返回空页。
 
 `sub add` 用于开启或幂等恢复一条 MCP 事件订阅。默认值为 `--policy coalesced`、
-`--delivery auto`（优先选择 `stream`，否则使用 `poll`）与 `--retire-on-terminal true`。
+`--delivery auto`（优先选择流式投递，否则使用 `poll`）与 `--retire-on-terminal true`。
+在 `--delivery` 上（包括此处与 `holon config connector bind`），`push` 是 `stream` 的
+标准别名；两者都选择 JSON-RPC `events/stream` 流式投递模式。
 `--ttl` 接受带 `ms`、`s`、`m`、`h` 或 `d` 后缀的正时长（例如 `500ms`、`30s`、
 `15m`、`2h`、`1d`）；不带后缀的数字按秒解释。对同一 Agent、installation、事件名与
 规范化参数重复执行 `sub add` 具有幂等性，返回 `binding_id`、`connector_id`、

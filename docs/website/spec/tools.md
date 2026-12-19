@@ -50,6 +50,22 @@ registry and machine-readable schema inventory. The legacy
 favor of Event Inbox webhooks (`holon inbox webhook`) and MCP event
 subscriptions (`holon inbox sub`).
 
+### Shell-enabled tool surface
+
+When an agent profile allows shell access (`ToolCapabilityFamily::LocalEnvironment`),
+15 CLI-backed management tools are omitted from the model-visible tool surface,
+and the equivalent `holon` CLI commands are used instead:
+
+| Domain | Hidden tools | Equivalent `holon` CLI commands |
+|--------|--------------|---------------------------------|
+| Timer | `CreateTimer`, `ListTimers`, `GetTimer`, `EditTimerContent`, `CancelTimer` | `holon timer create`, `list`, `get`, `edit`, `cancel` |
+| Workspace & worktree | `GetWorkspaceState`, `AttachWorkspace`, `DetachWorkspace`, `SwitchWorkspace`, `CreateWorktree`, `RemoveWorktree` | `holon workspace status`, `attach`, `detach`, `switch`; `holon workspace worktree create`, `remove` |
+| Agent introspection & identity | `GetAgent`, `ListSubagents`, `CreateAgent`, `DeleteAgent` | `holon agent get`, `list --parent self`, `create`, `delete` |
+
+Profiles without shell access keep the native tools allowed by their capability
+policy. All 15 tools remain registered and executable in the runtime for replay
+compatibility, with the agent's capability policy still enforced on dispatch.
+
 ## Complete tool listing
 
 ### WorkItem plane
