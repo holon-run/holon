@@ -99,6 +99,8 @@ mod force_delete_tests;
 #[cfg(holon_lib_test_shard = "d")]
 mod workspace_handoff_conflict_tests;
 #[cfg(holon_lib_test_shard = "d")]
+mod workspace_occupancy_reverify_tests;
+#[cfg(holon_lib_test_shard = "d")]
 mod workspace_resume_tests;
 include!("parent_cleanup_and_deletion_policy_tests.rs");
 include!("legacy_residue_and_deletion_recovery_tests.rs");

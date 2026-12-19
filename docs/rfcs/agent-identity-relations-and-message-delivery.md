@@ -1187,6 +1187,32 @@ general direct-message, or delivery-receipt surfaces. They may be added later
 when a concrete operator client requires them. Agent-facing HTTP would require
 the same scoped authorization model as native tools.
 
+The operator control prompt endpoint (`POST /api/control/agents/{agent_id}/prompt`)
+classifies outcomes strictly from typed per-request evidence (never error-string
+matching and never treating activation or a prior transaction's commit as
+acceptance of the current request):
+
+- Proven uncommitted transient `MutationOwnerError::Busy` or `Replaced`: `409`
+  with `retryable = true`; identity (`agent_incarnation_mismatch`) and
+  idempotency (`idempotency_conflict`) conflicts remain `409` with
+  `retryable = false`.
+- Prior recoverable `NeedsReconcile` blocking submission while this request is
+  proven uncommitted: `503 agent_reconciliation_pending` with `retryable = true`
+  and `Retry-After: 1`; no automatic server-side retry loop.
+- Same-incarnation, same-request authoritative `Accepted` receipt with only a
+  recoverable post-commit derived publication failure: preserve `200` and the
+  original `message_id`, emit a sanitized `WARN`, and wake reconciliation so
+  the durable message is consumed once after recovery (without claiming
+  execution or re-delivering).
+- Unknown commit outcome (`runtime_db_outcome_unknown` /
+  `runtime_commit_outcome_unknown`) or post-commit invariant/cross-scope
+  violation (`runtime_invariant_violation`): classified `500` with
+  `retryable = false`, preserving known `committed` vs `unknown` commit state.
+- Keyless requests never auto-resend. Materialized prompt attachments are
+  cleaned up only when newly created by the current request, proven uncommitted
+  (or rejected), and confirmed unreferenced by any accepted delivery; accepted
+  or unknown-outcome requests always preserve attachment files.
+
 ### Future Protocol Adapters
 
 MCP, ACP, A2A, or other adapters may project these services. They do not define

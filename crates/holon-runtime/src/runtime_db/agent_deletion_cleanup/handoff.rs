@@ -19,7 +19,64 @@ pub(crate) enum HandoffOutcome {
     /// Versioned handoff completed (or was already handed off).
     Completed {
         conflict_resolution_consumed_at: Option<DateTime<Utc>>,
+        reverify_consumed_at: Option<DateTime<Utc>>,
     },
+}
+
+/// Result of comparing a `workspace_occupancies.released_at` column string
+/// against the decoded `payload_json.released_at` timestamp (#5597).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OccupancyReleasedAtMatch {
+    /// Both sides are NULL, or the column equals the canonical millisecond `Z`
+    /// projection (`codec::timestamp`) of the payload timestamp.
+    Canonical,
+    /// Both sides are present, the column is not the canonical millisecond `Z`
+    /// projection, and the column equals the legacy writer's exact
+    /// full-precision UTC representation (`DateTime<Utc>::to_rfc3339()`).
+    LegacyFullPrecisionUtc,
+    /// NULL mismatch, invalid format, non-UTC offset, arbitrary truncation, or
+    /// a different instant (including same-millisecond, different-nanosecond).
+    Inconsistent,
+}
+
+impl OccupancyReleasedAtMatch {
+    pub(crate) fn is_consistent(self) -> bool {
+        !matches!(self, Self::Inconsistent)
+    }
+}
+
+/// Shared `released_at` consistency check for `handoff` and `workspace_resume`
+/// (#5597). Accepts only NULL parity, the canonical millisecond `Z` projection
+/// (`codec::timestamp`), or the exact full-precision UTC legacy writer format
+/// (`to_rfc3339()`) for the same instant. Never truncates arbitrary timestamps
+/// to milliseconds and never rewrites historical rows.
+pub(crate) fn classify_occupancy_released_at(
+    payload_released_at: Option<DateTime<Utc>>,
+    col_released_at: Option<&str>,
+) -> OccupancyReleasedAtMatch {
+    match (payload_released_at, col_released_at) {
+        (None, None) => OccupancyReleasedAtMatch::Canonical,
+        (Some(payload_ts), Some(col_raw)) => {
+            if col_raw == timestamp(payload_ts) {
+                OccupancyReleasedAtMatch::Canonical
+            } else if col_raw == payload_ts.to_rfc3339() {
+                OccupancyReleasedAtMatch::LegacyFullPrecisionUtc
+            } else {
+                OccupancyReleasedAtMatch::Inconsistent
+            }
+        }
+        (None, Some(_)) | (Some(_), None) => OccupancyReleasedAtMatch::Inconsistent,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RawOccupancyRow {
+    pub(crate) col_occ_id: String,
+    pub(crate) col_root_id: String,
+    pub(crate) col_holder: String,
+    pub(crate) col_acquired: String,
+    pub(crate) col_released: Option<String>,
+    pub(crate) payload_json: String,
 }
 
 pub(crate) struct RawRootRow {
@@ -99,8 +156,61 @@ pub(crate) struct HandoffPlan {
     pub(crate) candidates: BTreeSet<String>,
     pub(crate) occupancies_to_release: Vec<WorkspaceOccupancyRecord>,
     pub(crate) occupancy_evidence: Vec<WorkspaceOccupancyRecord>,
+    pub(crate) raw_occupancy_rows: Vec<RawOccupancyRow>,
+    pub(crate) legacy_released_at_occupancy_ids: Vec<String>,
     pub(crate) healthy_rows: Vec<DecodedRootCandidate>,
     pub(crate) isolated_conflict_row: Option<DecodedRootCandidate>,
+}
+
+pub(crate) fn reverify_evidence_digest(
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+    stopped_at: DateTime<Utc>,
+    plan: &HandoffPlan,
+) -> Result<String> {
+    let state_workspace_snapshot = plan.state.as_ref().map(|s| {
+        (
+            &s.id,
+            &s.attached_workspaces,
+            &s.active_workspace_entry,
+            &s.worktree_session,
+            &s.current_run_id,
+            &s.current_turn_id,
+            &s.current_execution_binding,
+        )
+    });
+    let relevant_roots: Vec<_> = plan
+        .healthy_rows
+        .iter()
+        .filter(|row| {
+            row.associated
+                || plan.candidates.contains(&row.raw.col_id)
+                || plan.candidates.contains(&row.root.execution_root_id)
+        })
+        .map(|row| {
+            (
+                &row.raw.col_id,
+                &row.raw.col_workspace_id,
+                &row.raw.col_path,
+                &row.raw.col_root_kind,
+                &row.raw.col_removed_at,
+                &row.raw.payload_json,
+            )
+        })
+        .collect();
+    let snapshot = serde_json::to_vec(&(
+        identity,
+        &job.deletion_id,
+        job.mode,
+        job.created_at,
+        stopped_at,
+        &plan.raw_occupancy_rows,
+        &plan.legacy_released_at_occupancy_ids,
+        &plan.candidates,
+        state_workspace_snapshot,
+        relevant_roots,
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(snapshot)))
 }
 
 pub(crate) fn conflict_evidence_digest(
@@ -152,8 +262,22 @@ fn next_step_for_unresolvable_conflict(
         .unwrap_or_default();
     format!(
         "inspect deletion job {deletion_id} (agent {agent}, incarnation {incarnation}) and its workspace records{root_hint} read-only \
-         (`holon agent status {agent}`, `holon workspace reconcile`); restore or verify missing/undecodable evidence before \
-         re-verifying the original job — do not edit the database directly, abandon as a fix, or force-delete to bypass"
+         (`holon agent deletions`, `holon agent deletions --deletion-id {deletion_id}`, `holon agent status {agent}`, `holon workspace reconcile`); \
+         restore or verify missing/undecodable evidence before re-verifying the original job — do not edit the database directly, abandon as a fix, or force-delete to bypass"
+    )
+}
+
+fn next_step_for_occupancy_conflict(
+    agent: &str,
+    incarnation: u64,
+    deletion_id: &str,
+    root_id: &str,
+) -> String {
+    format!(
+        "inspect deletion job {deletion_id} (agent {agent}, incarnation {incarnation}) and occupancy records for root {root_id} read-only \
+         (`holon agent deletions`, `holon agent deletions --deletion-id {deletion_id}`, `holon agent status {agent}`, `holon workspace reconcile`); \
+         verify occupancy consistency before re-verifying the original job (`holon agent delete {agent} --resolve reverify-workspace \
+         --expected-incarnation {incarnation} --deletion-id {deletion_id}`) — do not edit the database directly, abandon as a fix, or force-delete to bypass"
     )
 }
 
@@ -194,7 +318,10 @@ pub(crate) fn task_retained(tx: &Transaction<'_>, root: &ExecutionRootEntry) -> 
     )?)
 }
 
-fn policy(tx: &Transaction<'_>, job: &AgentDeletionJob) -> Result<Option<(u64, bool)>> {
+pub(crate) fn policy_tx(
+    tx: &Transaction<'_>,
+    job: &AgentDeletionJob,
+) -> Result<Option<(u64, bool)>> {
     let row = tx
         .query_row(
             "SELECT agent_id,incarnation,policy_version,handed_off_at IS NOT NULL
@@ -227,7 +354,7 @@ pub(crate) fn complete_tx(
     job: &AgentDeletionJob,
     identity: &AgentIdentityRecord,
 ) -> Result<()> {
-    if let Some((incarnation, handed_off)) = policy(tx, job)? {
+    if let Some((incarnation, handed_off)) = policy_tx(tx, job)? {
         ensure!(
             handed_off
                 && incarnation == identity.incarnation
@@ -383,6 +510,8 @@ pub(crate) fn plan_handoff_tx(
     // to (or cannot be excluded from) this agent is a deterministic conflict.
     let mut occupancies_to_release = Vec::new();
     let mut occupancy_evidence = Vec::new();
+    let mut raw_occupancy_rows = Vec::new();
+    let mut legacy_released_at_occupancy_ids = Vec::new();
     {
         let mut select = tx.prepare(
             "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json
@@ -420,12 +549,14 @@ pub(crate) fn plan_handoff_tx(
                         },
                     )
                 })?;
+            let released_at_match =
+                classify_occupancy_released_at(occ.released_at, col_released.as_deref());
             if occ.occupancy_id != col_occ_id
                 || occ.execution_root_id != col_root_id
                 || occ.holder_agent_id != *agent
                 || col_holder != *agent
                 || timestamp(occ.acquired_at) != col_acquired
-                || occ.released_at.map(timestamp) != col_released
+                || !released_at_match.is_consistent()
             {
                 let payload_root =
                     (occ.execution_root_id != col_root_id).then(|| occ.execution_root_id.clone());
@@ -438,15 +569,26 @@ pub(crate) fn plan_handoff_tx(
                         conflict_type: "workspace_occupancy_conflict".into(),
                         execution_root_id: Some(col_root_id.clone()),
                         payload_execution_root_id: payload_root,
-                        next_step: next_step_for_unresolvable_conflict(
+                        next_step: next_step_for_occupancy_conflict(
                             agent,
                             incarnation,
                             &job.deletion_id,
-                            Some(&col_root_id),
+                            &col_root_id,
                         ),
                     },
                 ));
             }
+            if released_at_match == OccupancyReleasedAtMatch::LegacyFullPrecisionUtc {
+                legacy_released_at_occupancy_ids.push(occ.occupancy_id.clone());
+            }
+            raw_occupancy_rows.push(RawOccupancyRow {
+                col_occ_id,
+                col_root_id,
+                col_holder,
+                col_acquired,
+                col_released,
+                payload_json,
+            });
             occupancy_evidence.push(occ.clone());
             if occ.released_at.is_some_and(|t| t < job.created_at) {
                 continue;
@@ -698,6 +840,8 @@ pub(crate) fn plan_handoff_tx(
         candidates,
         occupancies_to_release,
         occupancy_evidence,
+        raw_occupancy_rows,
+        legacy_released_at_occupancy_ids,
         healthy_rows,
         isolated_conflict_row,
     })
@@ -720,7 +864,7 @@ pub(crate) fn transfer_fixture(db: &RuntimeDb, job: &AgentDeletionJob) -> Result
 /// case uses the legacy worker.
 pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<HandoffOutcome> {
     db.transaction(|tx| {
-        let Some((incarnation, done)) = policy(tx, job)? else {
+        let Some((incarnation, done)) = policy_tx(tx, job)? else {
             return Ok(HandoffOutcome::Unversioned);
         };
         let agent = &job.agent_id;
@@ -750,6 +894,10 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                     .workspace_conflict_resolution
                     .as_ref()
                     .and_then(|r| r.consumed_at),
+                reverify_consumed_at: job
+                    .workspace_reverify
+                    .as_ref()
+                    .and_then(|r| r.consumed_at),
             });
         }
 
@@ -757,8 +905,40 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             .workspace_conflict_resolution
             .as_ref()
             .filter(|r| r.consumed_at.is_none() && r.invalidated_at.is_none());
+        let active_reverify = job
+            .workspace_reverify
+            .as_ref()
+            .filter(|r| r.consumed_at.is_none() && r.invalidated_at.is_none());
 
         let mut plan = plan_handoff_tx(tx, &identity, job, active_resolution, None)?;
+        if let Some(decision) = active_reverify {
+            let live_digest = reverify_evidence_digest(&identity, job, decision.stopped_at, &plan)?;
+            if decision.incarnation != incarnation
+                || plan.legacy_released_at_occupancy_ids.is_empty()
+                || plan.legacy_released_at_occupancy_ids != decision.legacy_occupancy_ids
+                || live_digest != decision.evidence_sha256
+            {
+                return Err(mark_workspace_conflict(
+                    format!(
+                        "workspace handoff blocked for job {} (phase workspace): workspace re-verification evidence changed before execution",
+                        job.deletion_id
+                    ),
+                    WorkspaceConflictDiagnostic {
+                        conflict_type: "workspace_reverify_evidence_changed".into(),
+                        execution_root_id: None,
+                        payload_execution_root_id: None,
+                        next_step: format!(
+                            "inspect drifted workspace evidence for job {} (agent {agent}, incarnation {incarnation}) read-only \
+                             (`holon agent deletions --deletion-id {}`, `holon agent status {agent}`, `holon workspace reconcile`); \
+                             once verified, re-submit: holon agent delete {agent} --resolve reverify-workspace \
+                             --expected-incarnation {incarnation} --deletion-id {} — \
+                             do not edit the database directly, abandon as a fix, or force-delete to bypass",
+                            job.deletion_id, job.deletion_id, job.deletion_id
+                        ),
+                    },
+                ));
+            }
+        }
         let now = Utc::now();
 
         // All validation passed; now apply mutations atomically.
@@ -794,7 +974,15 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             let removed = entry.raw.col_removed();
             let id = entry.raw.col_id;
             let mut root = entry.root;
-            let mut associated = plan.candidates.remove(&id) || entry.associated;
+            // Historical occupancies released before `job.created_at` participate
+            // in Pass 2/3 conflict provenance (`entry.associated`), but must NOT
+            // add healthy cleanup targets here (#5597).
+            let mut associated = plan.candidates.remove(&id)
+                || plan
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.worktree_session.as_ref())
+                    .is_some_and(|s| s.worktree_path == root.filesystem_path);
             let mut reason = Some("ownership_unproven");
             if let Some(tree) = &mut root.worktree {
                 let registrar = tree.registered_by_agent_id.as_ref() == Some(agent);
@@ -869,32 +1057,46 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             "workspace handoff not recorded"
         );
 
-        let consumed_at = if !isolated_root_ids.is_empty() && active_resolution.is_some() {
-            let mut next = job.clone();
-            if let Some(receipt) = &mut next.workspace_conflict_resolution {
-                receipt.consumed_at = Some(now);
-            }
-            next.updated_at = now;
-            ensure!(
-                tx.execute(
-                    "UPDATE agent_deletion_jobs SET updated_at=?1, payload_json=?2
-                     WHERE agent_id=?3 AND deletion_id=?4",
-                    params![
-                        timestamp(now),
-                        serde_json::to_string(&next)?,
-                        agent,
-                        job.deletion_id
-                    ]
-                )? == 1,
-                "lost deletion checkpoint while recording conflict resolution consumption"
-            );
-            Some(now)
-        } else {
-            None
-        };
+        let record_conflict_consumed = !isolated_root_ids.is_empty() && active_resolution.is_some();
+        let record_reverify_consumed = active_reverify.is_some();
+        let (conflict_resolution_consumed_at, reverify_consumed_at) =
+            if record_conflict_consumed || record_reverify_consumed {
+                let mut next = job.clone();
+                if record_conflict_consumed {
+                    if let Some(receipt) = &mut next.workspace_conflict_resolution {
+                        receipt.consumed_at = Some(now);
+                    }
+                }
+                if record_reverify_consumed {
+                    if let Some(receipt) = &mut next.workspace_reverify {
+                        receipt.consumed_at = Some(now);
+                    }
+                }
+                next.updated_at = now;
+                ensure!(
+                    tx.execute(
+                        "UPDATE agent_deletion_jobs SET updated_at=?1, payload_json=?2
+                         WHERE agent_id=?3 AND deletion_id=?4",
+                        params![
+                            timestamp(now),
+                            serde_json::to_string(&next)?,
+                            agent,
+                            job.deletion_id
+                        ]
+                    )? == 1,
+                    "lost deletion checkpoint while recording workspace decision consumption"
+                );
+                (
+                    record_conflict_consumed.then_some(now),
+                    record_reverify_consumed.then_some(now),
+                )
+            } else {
+                (None, None)
+            };
 
         Ok(HandoffOutcome::Completed {
-            conflict_resolution_consumed_at: consumed_at,
+            conflict_resolution_consumed_at,
+            reverify_consumed_at,
         })
     })
 }

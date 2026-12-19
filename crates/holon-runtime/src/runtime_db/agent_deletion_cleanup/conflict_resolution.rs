@@ -4,7 +4,9 @@
 //! Never rewrites ambiguous `execution_root_entries` rows and never mutates Git
 //! or disk. Only proven references belonging to the stopped target are released
 //! during handoff, and only when all remaining resources can be safely handed off.
-use super::handoff::{conflict_evidence_digest, plan_handoff_tx};
+use super::handoff::{
+    conflict_evidence_digest, plan_handoff_tx, policy_tx, reverify_evidence_digest,
+};
 use super::*;
 use crate::host::RuntimeHost;
 use crate::runtime_db::{
@@ -14,7 +16,7 @@ use crate::runtime_db::{
 use holon_domain::{
     AgentDeletionAbandonCleanup, AgentDeletionFailureKind, AgentDeletionMode,
     AgentDeletionRequiredInput, AuditEvent, ForceDeleteRecoveryDecisionSummary,
-    RetainedConflictRootDecision,
+    RetainedConflictRootDecision, WorkspaceReverifyDecision,
 };
 use serde_json::json;
 
@@ -306,6 +308,212 @@ impl RuntimeHost {
                     operator: operator.to_owned(),
                     decided_at: now,
                     execution_root_id: Some(execution_root_id.to_owned()),
+                },
+            )?;
+            Ok((next, cleanup_summary(tx, &current_job)?))
+        })
+    }
+
+    /// Explicitly re-verify a stopped Workspace occupancy conflict or legacy
+    /// `released_at` format false-positive on the original deletion job (#5597).
+    ///
+    /// Narrow scope: accepts only jobs parked at `Workspace` phase in either:
+    /// - legacy `RetryBudgetExhausted / AbandonDecision` with an
+    ///   `inconsistent workspace occupancy` error, or
+    /// - `TerminalInvariant / OwnershipResolution` explicitly marked with
+    ///   `workspace_conflict.conflict_type == "workspace_occupancy_conflict"`.
+    ///
+    /// Never relies on `last_error` alone: requires reconstructing at least one
+    /// legacy full-precision UTC `released_at` occupancy row and passing full
+    /// new-rule `plan_handoff_tx` preflight with zero other anomalies inside
+    /// the same transaction. Keeps `phase = Workspace` and preserves `attempts`.
+    pub(crate) fn reverify_workspace(
+        &self,
+        identity: &AgentIdentityRecord,
+        incarnation: u64,
+        deletion_id: &str,
+        operator: &str,
+    ) -> Result<(AgentDeletionJob, AgentDeletionAbandonCleanup)> {
+        ensure!(
+            identity.incarnation == incarnation
+                && !operator.trim().is_empty()
+                && !deletion_id.is_empty(),
+            "missing or mismatched reverify_workspace scope"
+        );
+        let db = self.runtime_db();
+        let agent = &identity.agent_id;
+
+        db.transaction(|tx| {
+            let current_job = exact_job(tx, agent, deletion_id)?;
+
+            // Idempotent replay for the exact same (incarnation, deletion_id)
+            // while the receipt is still active (already consumed, or job is
+            // Pending/Running/Completed — never silently re-returning a
+            // re-parked NeedsAttention job with an unconsumed/invalidated receipt).
+            if let Some(previous) = &current_job.workspace_reverify {
+                let receipt_active = previous.invalidated_at.is_none()
+                    && (previous.consumed_at.is_some()
+                        || current_job.status != AgentDeletionStatus::NeedsAttention);
+                if receipt_active {
+                    if previous.incarnation == incarnation {
+                        return Ok((current_job.clone(), cleanup_summary(tx, &current_job)?));
+                    }
+                    bail!(
+                        "conflicting previous workspace re-verification decision recorded for incarnation {}; inspect job {} before retrying",
+                        previous.incarnation,
+                        current_job.deletion_id
+                    );
+                }
+            }
+
+            let current_identity = fenced_identity_tx(tx, agent, incarnation)?;
+            ensure!(
+                current_identity == *identity,
+                "identity changed during workspace re-verification"
+            );
+            ensure!(
+                current_identity.status == AgentRegistryStatus::Deleting
+                    && current_job.mode != AgentDeletionMode::CleanupRepair
+                    && current_job.completed_at.is_none()
+                    && current_job.status == AgentDeletionStatus::NeedsAttention
+                    && current_job.phase == AgentDeletionPhase::Workspace,
+                "reverify_workspace requires an incomplete Deleting job parked in needs_attention at phase Workspace"
+            );
+
+            let is_legacy_retry_exhausted_class = current_job.failure_kind
+                == Some(AgentDeletionFailureKind::RetryBudgetExhausted)
+                && current_job.required_input == Some(AgentDeletionRequiredInput::AbandonDecision)
+                && current_job
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("inconsistent workspace occupancy"));
+            let is_marked_occupancy_conflict_class = current_job.failure_kind
+                == Some(AgentDeletionFailureKind::TerminalInvariant)
+                && current_job.required_input
+                    == Some(AgentDeletionRequiredInput::OwnershipResolution)
+                && current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .is_some_and(|c| c.conflict_type == "workspace_occupancy_conflict");
+            let is_reverify_drift_repark_class = current_job.failure_kind
+                == Some(AgentDeletionFailureKind::TerminalInvariant)
+                && current_job.required_input
+                    == Some(AgentDeletionRequiredInput::OwnershipResolution)
+                && current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .is_some_and(|c| c.conflict_type == "workspace_reverify_evidence_changed")
+                && current_job
+                    .workspace_reverify
+                    .as_ref()
+                    .is_some_and(|r| r.invalidated_at.is_some() && r.incarnation == incarnation);
+
+            ensure!(
+                is_legacy_retry_exhausted_class
+                    || is_marked_occupancy_conflict_class
+                    || is_reverify_drift_repark_class,
+                "job {} is not eligible for reverify_workspace (requires Workspace needs_attention in legacy RetryBudgetExhausted/AbandonDecision occupancy class, TerminalInvariant/OwnershipResolution workspace_occupancy_conflict class, or an invalidated workspace_reverify_evidence_changed re-park); \
+                 use the matching recovery action for worktree or root-registration stops",
+                current_job.deletion_id
+            );
+
+            let Some((policy_incarnation, handed_off)) = policy_tx(tx, &current_job)? else {
+                bail!(
+                    "job {} has no versioned deletion_handoffs policy; cannot reconstruct legacy workspace occupancy handoff false-positive",
+                    current_job.deletion_id
+                );
+            };
+            ensure!(
+                policy_incarnation == incarnation && !handed_off,
+                "workspace handoff policy mismatch or handoff already completed for job {}",
+                current_job.deletion_id
+            );
+            ensure!(
+                proof_tx(tx, agent)?
+                    .is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged),
+                "missing current settlement proof"
+            );
+            assert_execution_settled_tx(tx, agent)?;
+
+            // Run full new-rule handoff preflight with no conflict isolation or
+            // exemptions. Any real occupancy mismatch, undecodable payload,
+            // unproven active occupancy, or root conflict rejects here and
+            // leaves the original job parked untouched.
+            let plan = plan_handoff_tx(tx, &current_identity, &current_job, None, None).map_err(
+                |error| {
+                    anyhow::anyhow!(
+                        "reverify_workspace preflight failed for job {} ({error:#}); \
+                         inspect read-only (`holon agent deletions --deletion-id {deletion_id}`, `holon agent status {agent}`, `holon workspace reconcile`)",
+                        current_job.deletion_id
+                    )
+                },
+            )?;
+
+            // Positively reconstruct the legacy released_at format false-positive
+            // from persisted occupancy evidence; never rely on last_error alone.
+            ensure!(
+                !plan.legacy_released_at_occupancy_ids.is_empty(),
+                "cannot reconstruct legacy released_at format false-positive for job {}: \
+                 no persisted workspace_occupancies row for agent {agent} uses the legacy full-precision UTC format; \
+                 refusing unconditional retry",
+                current_job.deletion_id
+            );
+
+            let stop = current_job.updated_at;
+            let digest = reverify_evidence_digest(&current_identity, &current_job, stop, &plan)?;
+            let now = Utc::now();
+            let decision = WorkspaceReverifyDecision {
+                incarnation,
+                stopped_at: stop,
+                decided_at: now,
+                evidence_sha256: digest,
+                legacy_occupancy_ids: plan.legacy_released_at_occupancy_ids.clone(),
+                consumed_at: None,
+                invalidated_at: None,
+            };
+
+            let mut next = current_job.clone();
+            next.workspace_reverify = Some(decision.clone());
+            next.workspace_conflict = None;
+            next.status = AgentDeletionStatus::Pending;
+            // Preserve phase = Workspace and do not reset the general retry budget (`attempts`).
+            next.phase = AgentDeletionPhase::Workspace;
+            next.failure_kind = None;
+            next.required_input = None;
+            next.last_error = None;
+            next.next_attempt_at = None;
+            next.updated_at = now;
+            checkpoint_job_tx(tx, &next)?;
+
+            append_audit_event_tx(
+                tx,
+                None,
+                &AuditEvent::legacy(
+                    "agent_deletion_workspace_reverified",
+                    json!({
+                        "operator": operator,
+                        "agent_id": agent,
+                        "incarnation": incarnation,
+                        "deletion_id": deletion_id,
+                        "previous_failure_kind": current_job.failure_kind,
+                        "previous_required_input": current_job.required_input,
+                        "attempts_preserved": next.attempts,
+                        "legacy_occupancy_ids": decision.legacy_occupancy_ids,
+                        "decision": decision,
+                        "git_mutated": false,
+                        "disk_mutated": false,
+                    }),
+                ),
+            )?;
+            record_force_delete_recovery_decision_tx(
+                tx,
+                deletion_id,
+                &next,
+                ForceDeleteRecoveryDecisionSummary {
+                    decision: "reverify_workspace".into(),
+                    operator: operator.to_owned(),
+                    decided_at: now,
+                    execution_root_id: None,
                 },
             )?;
             Ok((next, cleanup_summary(tx, &current_job)?))

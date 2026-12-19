@@ -442,3 +442,49 @@ pub async fn execute_deletion_job_for_agent(host: &RuntimeHost, agent_id: &str) 
         .ok_or_else(|| anyhow::anyhow!("missing deletion job for {agent_id}"))?;
     host.execute_deletion_job(job).await
 }
+
+#[cfg(feature = "http-test-support")]
+pub fn inject_next_before_cache_update_fault(runtime: &RuntimeHandle) -> Result<()> {
+    runtime.inject_next_transition_fault_unchecked(
+        crate::runtime_db::transitions::TransitionFaultPoint::BeforeCacheUpdate,
+    )
+}
+
+#[cfg(feature = "http-test-support")]
+pub fn inject_next_before_commit_indeterminate_fault(runtime: &RuntimeHandle) -> Result<()> {
+    runtime.inject_next_transition_fault_unchecked(
+        crate::runtime_db::transitions::TransitionFaultPoint::BeforeCommitIndeterminate,
+    )
+}
+
+#[cfg(feature = "http-test-support")]
+pub fn inject_next_before_commit_busy_fault(runtime: &RuntimeHandle) -> Result<()> {
+    runtime.inject_next_transition_fault_unchecked(
+        crate::runtime_db::transitions::TransitionFaultPoint::BeforeCommitBusy,
+    )
+}
+
+#[cfg(feature = "http-test-support")]
+pub fn inject_next_post_commit_projection_fault(
+    runtime: &RuntimeHandle,
+    fault: super::PostCommitProjectionFault,
+) {
+    runtime.inject_next_post_commit_projection_fault(fault);
+}
+
+#[cfg(feature = "http-test-support")]
+pub fn replace_mutation_owner_epoch(
+    host: &RuntimeHost,
+    agent_id: &str,
+    incarnation: u64,
+) -> Result<(
+    super::mutation_owner::MutationOwner,
+    super::mutation_owner::MutationReservation,
+)> {
+    crate::host::http_fixture::claim_mutation_owner_reserved(host, agent_id, incarnation)
+}
+
+#[cfg(feature = "http-test-support")]
+pub async fn reconcile_posture_for_test(runtime: &RuntimeHandle) -> Result<()> {
+    runtime.reconcile_posture_observation().await
+}

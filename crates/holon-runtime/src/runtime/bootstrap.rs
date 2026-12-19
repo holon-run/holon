@@ -1080,6 +1080,8 @@ impl RuntimeHandle {
                 original_loop_monitor: std::sync::OnceLock::new(),
                 execution_admission: super::execution_admission::ExecutionAdmission::default(),
                 transition_faults: StdMutex::new(std::collections::VecDeque::new()),
+                #[cfg(any(test, feature = "http-test-support"))]
+                post_commit_projection_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
                 terminal_transition_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
@@ -2542,19 +2544,64 @@ fn append_bootstrap_audit_event(
 }
 
 struct StaleExecutionBinding {
-    attempt_id: String,
+    attempt_id: Option<String>,
     turn_id: String,
     reason: &'static str,
 }
 
+fn deleted_terminal_turn_has_no_unfinished_checkpoint(
+    runtime_db: &RuntimeDb,
+    scope: &super::resident_input_evidence::InputEvidenceScope,
+    turn_id: &str,
+) -> Result<bool> {
+    let connection = runtime_db.connection()?;
+    let turn_content_deleted: bool = connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM turn_records
+            WHERE agent_id = ?1
+              AND turn_id = ?2
+              AND terminal_kind IS NOT NULL
+              AND content_deleted_at IS NOT NULL
+         )",
+        rusqlite::params![scope.agent_id, turn_id],
+        |row| row.get(0),
+    )?;
+    if !turn_content_deleted {
+        return Ok(false);
+    }
+    let unfinished_checkpoint: bool = connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM dispatch_memory_checkpoints
+            WHERE agent_id = ?1
+              AND identity_incarnation = ?2
+              AND turn_id = ?3
+              AND state <> 'done'
+         )",
+        rusqlite::params![scope.agent_id, scope.identity_incarnation, turn_id],
+        |row| row.get(0),
+    )?;
+    Ok(!unfinished_checkpoint)
+}
+
 /// Activation settlement and memory completion do not retire persisted dispatch
 /// state. Keep bindings with an original checkpoint for startup recovery; clear
-/// legacy terminal bindings only when they have no checkpoint.
+/// legacy terminal bindings only when they have no checkpoint, or clear idle
+/// terminal bindings whose turn content was already deleted.
 fn stale_execution_binding_on(
     runtime_db: &RuntimeDb,
     scope: &super::resident_input_evidence::InputEvidenceScope,
     binding: &crate::types::WorkItemExecutionBinding,
+    current_run_active: bool,
 ) -> Result<Option<StaleExecutionBinding>> {
+    if !current_run_active
+        && deleted_terminal_turn_has_no_unfinished_checkpoint(runtime_db, scope, &binding.turn_id)?
+    {
+        return Ok(Some(StaleExecutionBinding {
+            attempt_id: binding.activation_id.clone(),
+            turn_id: binding.turn_id.clone(),
+            reason: "turn_content_deleted",
+        }));
+    }
     let Some(attempt_id) = binding.activation_id.as_deref() else {
         return Ok(None);
     };
@@ -2581,7 +2628,7 @@ fn stale_execution_binding_on(
         None => "attempt_missing",
     };
     Ok(Some(StaleExecutionBinding {
-        attempt_id: attempt_id.to_string(),
+        attempt_id: Some(attempt_id.to_string()),
         turn_id: binding.turn_id.clone(),
         reason,
     }))
@@ -3136,7 +3183,12 @@ fn prepare_runtime_storage_owned(
     // Do not confuse terminal activation state with completion of the actual
     // dispatch: its immutable memory Start may still require startup recovery.
     if let Some(binding) = state.current_execution_binding.clone() {
-        if let Some(stale) = stale_execution_binding_on(&runtime_db, &input_scope, &binding)? {
+        if let Some(stale) = stale_execution_binding_on(
+            &runtime_db,
+            &input_scope,
+            &binding,
+            state.current_run_id.is_some(),
+        )? {
             append_bootstrap_audit_event(
                 &storage,
                 &runtime_db,
@@ -3155,6 +3207,17 @@ fn prepare_runtime_storage_owned(
                 ),
             )?;
             state.current_execution_binding = None;
+        }
+    }
+    if state.current_run_id.is_none() {
+        if let Some(turn_id) = state.current_turn_id.clone() {
+            if deleted_terminal_turn_has_no_unfinished_checkpoint(
+                &runtime_db,
+                &input_scope,
+                &turn_id,
+            )? {
+                state.current_turn_id = None;
+            }
         }
     }
     if let Some(legacy_fallback) = state.pending_fallback_model.take() {

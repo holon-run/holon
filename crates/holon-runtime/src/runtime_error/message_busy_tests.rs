@@ -174,3 +174,48 @@ fn recovery_write_is_not_evidence_for_the_original_attempt() {
         "recovery"
     );
 }
+
+#[test]
+fn observer_busy_wrapper_takes_precedence_over_inner_mutation_owner_error() {
+    use crate::runtime::mutation_owner::{MutationOwnerError, RecoveryKey};
+
+    let key = RecoveryKey {
+        agent_id: "default".into(),
+        identity_incarnation: 1,
+        operation_id: "op_secret_123".into(),
+    };
+    let wrapped_reconcile: AnyhowError = AnyhowError::new(MutationOwnerError::NeedsReconcile(
+        key.clone(),
+    ))
+    .context(RuntimeDbRetryableError::new(
+        "observer publication",
+        std::path::Path::new("runtime.sqlite"),
+        "agent mutation requires reconciliation",
+    ));
+    let wrapped_desc = describe_runtime_error(&wrapped_reconcile);
+    assert_eq!(wrapped_desc.domain, RuntimeErrorDomain::Storage);
+    assert_eq!(wrapped_desc.code, "runtime_db_busy");
+    assert!(wrapped_desc.retryable);
+    assert_eq!(
+        wrapped_desc.safe_context["operation"],
+        "observer publication"
+    );
+
+    let wrapped_busy: AnyhowError =
+        AnyhowError::new(MutationOwnerError::Busy).context(RuntimeDbRetryableError::new(
+            "cold observer publication",
+            std::path::Path::new("runtime.sqlite"),
+            "agent mutation owner is busy",
+        ));
+    let busy_desc = describe_runtime_error(&wrapped_busy);
+    assert_eq!(busy_desc.domain, RuntimeErrorDomain::Storage);
+    assert_eq!(busy_desc.code, "runtime_db_busy");
+    assert!(busy_desc.retryable);
+
+    let bare_reconcile = AnyhowError::new(MutationOwnerError::NeedsReconcile(key));
+    let bare_desc = describe_runtime_error(&bare_reconcile);
+    assert_eq!(bare_desc.domain, RuntimeErrorDomain::Runtime);
+    assert_eq!(bare_desc.code, "agent_reconciliation_pending");
+    assert!(bare_desc.retryable);
+    assert!(!format!("{bare_desc:?}").contains("op_secret_123"));
+}

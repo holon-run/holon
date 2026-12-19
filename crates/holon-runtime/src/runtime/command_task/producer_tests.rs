@@ -412,6 +412,7 @@ fn set_original_command_deleting(
                 workspace_resume: None,
                 workspace_conflict: None,
                 workspace_conflict_resolution: None,
+                workspace_reverify: None,
                 force_delete_audit: None,
             },
         )

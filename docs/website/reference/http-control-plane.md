@@ -433,6 +433,33 @@ Sends a prompt that enters the agent queue as an operator message with
 { "text": "What is the current status?" }
 ```
 
+Optional fields include `client_request_id`, `expected_incarnation`,
+`work_item_id`, and `attachments`. Responses are classified from typed
+per-request commit evidence:
+
+- `200 OK`: durably accepted (`disposition: "accepted"` or `"duplicate"` when
+  `client_request_id` is supplied). If the SQL commit succeeded with an
+  authoritative `Accepted` receipt for this incarnation and request but only a
+  recoverable derived projection/publication step failed, the endpoint still
+  returns `200` with the original `message_id`, emits a sanitized `WARN`, and
+  wakes reconciliation so the message is consumed once after recovery.
+- `409 Conflict`: transient pre-commit owner contention (`agent_mutation_busy`,
+  `agent_mutation_owner_replaced`) returns `retryable: true`; identity
+  (`agent_incarnation_mismatch`) and idempotency (`idempotency_conflict`)
+  conflicts return `retryable: false`.
+- `503 Service Unavailable`: a prior recoverable reconciliation block
+  (`agent_reconciliation_pending`) or quarantine (`agent_quarantined`) prevented
+  this request before commit (`retryable: true`, `Retry-After: 1`).
+- `500 Internal Server Error`: unknown commit outcome
+  (`runtime_db_outcome_unknown`, `runtime_commit_outcome_unknown`) or
+  post-commit invariant violation (`runtime_invariant_violation`) with
+  `retryable: false` and explicit `context.commit_state`.
+
+All HTTP responses include an `x-request-id` correlation header, and the
+unified response layer emits one sanitized structured `ERROR` log per `5xx`
+response (using the static route template and safe reason/commit metadata,
+without raw URIs, bodies, credentials, attachments, or unfiltered error chains).
+
 **`POST /api/control/agents/:id/send-message`** — Send agent message
 
 Sends a direct agent-to-agent message as the path agent using the shared agent

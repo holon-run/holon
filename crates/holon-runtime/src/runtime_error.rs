@@ -362,6 +362,111 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         };
     }
 
+    if let Some(post_commit) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<crate::runtime::StateMutationPostCommitError>())
+    {
+        let mut safe_context = BTreeMap::from([
+            (
+                "commit_state".into(),
+                post_commit.commit_certainty.as_str().into(),
+            ),
+            ("stage".into(), post_commit.phase.as_str().into()),
+            ("agent_id".into(), post_commit.scope.agent_id.clone()),
+            (
+                "identity_incarnation".into(),
+                post_commit.scope.identity_incarnation.to_string(),
+            ),
+            (
+                "recoverable".into(),
+                post_commit.recoverable_derived_publication.to_string(),
+            ),
+        ]);
+        if !post_commit.failed_domains.is_empty() {
+            let domains = post_commit
+                .failed_domains
+                .iter()
+                .map(|domain| domain.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            safe_context.insert("failed_domains".into(), domains);
+        }
+        if let Some(receipt) = post_commit.delivery_receipt.as_ref() {
+            safe_context.insert("delivery_id".into(), receipt.delivery_id.clone());
+            if let Some(message_id) = receipt.message_id.as_ref() {
+                safe_context.insert("message_id".into(), message_id.clone());
+            }
+        }
+        let (code, operator_message) =
+            if post_commit.invariant_violated || post_commit.cross_scope_detected {
+                (
+                    "runtime_invariant_violation",
+                    "runtime mutation committed but invariant verification failed",
+                )
+            } else {
+                (
+                    "runtime_post_commit_publication_failed",
+                    "runtime mutation committed but derived publication failed",
+                )
+            };
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Runtime,
+            code: code.into(),
+            retryable: false,
+            operator_message: operator_message.into(),
+            recovery_hint: Some(
+                "do not blindly retry; inspect durable receipt and reconcile derived projections"
+                    .into(),
+            ),
+            safe_context,
+            source_chain: Vec::new(),
+        };
+    }
+
+    if let Some(unknown) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime::StateMutationReconcileUnknownError>()
+    }) {
+        let safe_context = BTreeMap::from([
+            ("commit_state".into(), "unknown".into()),
+            ("stage".into(), "prior_reconciliation".into()),
+            ("agent_id".into(), unknown.key.agent_id.clone()),
+            (
+                "identity_incarnation".into(),
+                unknown.key.identity_incarnation.to_string(),
+            ),
+        ]);
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Runtime,
+            code: "runtime_commit_outcome_unknown".into(),
+            retryable: false,
+            operator_message: "prior runtime mutation commit outcome is unknown".into(),
+            recovery_hint: Some(
+                "reconcile durable state before retrying; do not blindly resubmit".into(),
+            ),
+            safe_context,
+            source_chain: Vec::new(),
+        };
+    }
+
+    if let Some(retired) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<crate::runtime::RuntimeMutationIdentityRetired>())
+    {
+        let safe_context = BTreeMap::from([
+            ("agent_id".into(), retired.agent_id.clone()),
+            ("commit_state".into(), "definitely_not_committed".into()),
+        ]);
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Conflict,
+            code: "agent_incarnation_mismatch".into(),
+            retryable: false,
+            operator_message: "target agent identity changed; reload the conversation".into(),
+            recovery_hint: Some("reload agent identity before retrying".into()),
+            safe_context,
+            source_chain: Vec::new(),
+        };
+    }
+
     if let Some(tool_error) = error.downcast_ref::<ToolError>() {
         return descriptor_from_tool_error(tool_error, source_chain);
     }
@@ -543,6 +648,64 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             recovery_hint: Some("retry the operation".into()),
             safe_context,
             source_chain,
+        };
+    }
+
+    if let Some(owner_error) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime::mutation_owner::MutationOwnerError>()
+    }) {
+        use crate::runtime::mutation_owner::MutationOwnerError;
+        return match owner_error {
+            MutationOwnerError::Busy => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Conflict,
+                code: "agent_mutation_busy".into(),
+                retryable: true,
+                operator_message: "target agent mutation owner is temporarily busy".into(),
+                recovery_hint: Some("retry the request".into()),
+                safe_context: BTreeMap::from([(
+                    "commit_state".into(),
+                    "definitely_not_committed".into(),
+                )]),
+                source_chain: Vec::new(),
+            },
+            MutationOwnerError::Replaced => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Conflict,
+                code: "agent_mutation_owner_replaced".into(),
+                retryable: true,
+                operator_message: "target agent mutation owner was replaced".into(),
+                recovery_hint: Some("retry the request".into()),
+                safe_context: BTreeMap::from([(
+                    "commit_state".into(),
+                    "definitely_not_committed".into(),
+                )]),
+                source_chain: Vec::new(),
+            },
+            MutationOwnerError::NeedsReconcile(key) => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Runtime,
+                code: "agent_reconciliation_pending".into(),
+                retryable: true,
+                operator_message: "target agent is awaiting reconciliation of a prior mutation"
+                    .into(),
+                recovery_hint: Some("retry after reconciliation completes".into()),
+                safe_context: BTreeMap::from([
+                    ("agent_id".into(), key.agent_id.clone()),
+                    (
+                        "identity_incarnation".into(),
+                        key.identity_incarnation.to_string(),
+                    ),
+                    ("commit_state".into(), "definitely_not_committed".into()),
+                ]),
+                source_chain: Vec::new(),
+            },
+            MutationOwnerError::TicketMismatch => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Runtime,
+                code: "runtime_invariant_violation".into(),
+                retryable: false,
+                operator_message: "agent mutation publication ticket mismatch".into(),
+                recovery_hint: Some("do not blindly retry; inspect agent state and recover".into()),
+                safe_context: BTreeMap::from([("commit_state".into(), "unknown".into())]),
+                source_chain: Vec::new(),
+            },
         };
     }
 
@@ -1098,6 +1261,12 @@ fn is_safe_context_key(key: &str) -> bool {
             | "round"
             | "managed_tool_calls"
             | "next_retry_at"
+            | "commit_state"
+            | "prior_commit_state"
+            | "failed_domains"
+            | "identity_incarnation"
+            | "delivery_id"
+            | "recoverable"
     )
 }
 

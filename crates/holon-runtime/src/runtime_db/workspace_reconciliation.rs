@@ -7,7 +7,10 @@ use holon_domain::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::{evidence::append_audit_event_tx, ExecutionRootEntryRepository, RuntimeDb};
+use super::{
+    evidence::append_audit_event_tx, repositories::timestamp, ExecutionRootEntryRepository,
+    RuntimeDb,
+};
 
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod tests;
@@ -78,7 +81,7 @@ impl RuntimeDb {
                      WHERE occupancy_id = ?3 AND execution_root_id = ?4
                        AND workspace_id = ?5 AND holder_agent_id = ?6 AND released_at IS NULL",
                     params![
-                        now.to_rfc3339(),
+                        timestamp(now),
                         serde_json::to_string(&record)?,
                         record.occupancy_id,
                         root.execution_root_id,

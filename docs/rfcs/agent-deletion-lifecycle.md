@@ -312,6 +312,105 @@ holon agent deletions --resources --deletion-id <job> --incarnation <n>
    re-verification steps for the original job—never suggesting direct DB edits,
    abandoning as a fix, or force-deleting to bypass.
 
+### Workspace Occupancy `released_at` Compatibility and Per-Job Re-Verification (#5597)
+
+Historical releases wrote `workspace_occupancies.released_at` with
+`DateTime::<Utc>::to_rfc3339()` (full nanosecond precision with `+00:00`) from
+`projection_recovery` and `workspace_reconciliation`, whereas `evidence` and
+`worktree_resolution` write `codec::timestamp` (millisecond precision with `Z`).
+
+1. **Canonical writes**: `projection_recovery` and `workspace_reconciliation`
+   now write `workspace_occupancies.released_at` using `codec::timestamp`
+   (canonical millisecond `Z` projection). Historical rows are not bulk-rewritten.
+2. **Shared `released_at` validation (`handoff` and `workspace_resume`)**:
+   both sides validate `workspace_occupancies.released_at` with one shared rule:
+   - `(None, None)` is consistent; single-sided `NULL` is rejected.
+   - `(Some(payload_ts), Some(col))` is consistent iff `col == codec::timestamp(payload_ts)`
+     (canonical millisecond `Z` projection) **or** `col == payload_ts.to_rfc3339()`
+     (the legacy writer's exact full-precision UTC representation of the same
+     instant). Arbitrary millisecond truncation, same-millisecond
+     different-nanosecond values, non-UTC offsets, and malformed timestamps are
+     rejected.
+3. **Historical time boundary and true conflicts**:
+   - Consistent historical occupancies with `released_at < job.created_at`
+     remain retained as evidence, do not block handoff merely because of legacy
+     `+00:00` formatting, and do not add healthy `deletion_resources` cleanup
+     targets. Occupancies with `released_at >= job.created_at` or active
+     occupancies (`released_at IS NULL`) keep their original candidate,
+     incarnation (`acquired_at >= identity.created_at`), holder, occupancy ID,
+     execution root, and `acquired_at` checks.
+   - Genuine occupancy mismatches continue to fail closed on the first attempt
+     with `workspace_occupancy_conflict` in
+     `needs_attention / terminal_invariant / ownership_resolution`,
+     `next_attempt_at = None`, zero partial handoff, and sanitized read-only
+     diagnostics; transient DB/IO failures keep exponential backoff.
+4. **Explicit per-job re-verification (`reverify_workspace`)**:
+   Upgrading the daemon never auto-reopens `needs_attention` jobs. For jobs
+   parked at `Workspace` due to the legacy `released_at` format guard, operators
+   use the existing deletion decision entrypoint without inventing a worktree
+   and without relaxing `resume-workspace`, `retain-conflicting-root`, or adding
+   unconditional retries:
+   - **Narrow eligibility**: accepts only incomplete `Deleting` jobs parked at
+     `Workspace` in either:
+     1. the legacy `RetryBudgetExhausted / AbandonDecision` occupancy sample
+        class (`last_error` recording `inconsistent workspace occupancy`), or
+     2. `TerminalInvariant / OwnershipResolution` explicitly marked with
+        `workspace_conflict.conflict_type == "workspace_occupancy_conflict"`.
+     Unrelated parked jobs (including `#5450`/`#5453` worktree stops, root
+     registration conflicts, or other phases) are rejected with `409`.
+   - **Evidence reconstruction & full preflight**: inside one transaction (after
+     confirming runtime absence, original `Deleting` incarnation, versioned
+     `deletion_handoffs` not yet handed off, settlement proof, and execution
+     quiescence), `reverify_workspace` runs full new-rule `plan_handoff_tx`
+     preflight with zero exemptions and requires positively reconstructing at
+     least one legacy full-precision UTC `released_at` row from persisted
+     `workspace_occupancies` — never matching `last_error` alone.
+   - **Receipt, non-skipping, budget preservation, and worker re-check**:
+     records an idempotent `workspace_reverify` digest receipt and
+     `agent_deletion_workspace_reverified` audit event, transitions the original
+     job to `Pending` **without skipping `Workspace` and without resetting
+     `attempts`**, and re-verifies the live evidence digest in `handoff::transfer`
+     before mutating any row. Identical replays (including concurrent or
+     post-completion replays for the same incarnation/deletion ID) return the
+     existing job without duplicate side effects; mismatched job/incarnation,
+     missing evidence, or other conflicts return `409` leaving state unchanged;
+     evidence drift before worker execution invalidates the receipt and safely
+     re-parks the job in `needs_attention / terminal_invariant / ownership_resolution`
+     (`workspace_reverify_evidence_changed`), after which the operator may
+     inspect the drifted evidence read-only and re-submit `reverify_workspace`
+     to run full preflight and legacy reconstruction again against a fresh digest.
+
+#### Post-Upgrade Per-Job Inspection, Re-Verification, and Verification Steps
+
+Do not edit SQLite directly, run bulk startup unparking, abandon as a fix, or
+force-delete to bypass. Handle each parked job individually:
+
+```sh
+# 1. Inspect parked jobs and confirm phase=Workspace, deletion_id, and incarnation read-only
+holon agent deletions
+holon agent deletions --deletion-id <deletion_id> --json
+holon agent status <agent_id> --json
+
+# 2. Explicitly re-verify one eligible original job (reuses identity, expected incarnation, deletion ID)
+holon agent delete <agent_id> --resolve reverify-workspace \
+  --expected-incarnation <n> --deletion-id <deletion_id>
+
+# 3. Confirm completion on the original deletion_id and verify no unexpected parked jobs remain
+holon agent deletions --deletion-id <deletion_id> --json
+holon agent deletions
+```
+
+HTTP equivalent (operator control-plane auth):
+
+```sh
+curl -sS "$HOLON_URL/api/control/agent-deletions?status=needs_attention"
+curl -sS "$HOLON_URL/api/control/agents/<agent_id>/delete-status"
+curl -sS -X POST "$HOLON_URL/api/control/agents/<agent_id>/deletion/resolve" \
+  -H 'Content-Type: application/json' \
+  -d '{"decision":{"reverify_workspace":{"incarnation":<n>,"deletion_id":"<deletion_id>"}}}'
+curl -sS "$HOLON_URL/api/control/agent-deletions/<deletion_id>"
+```
+
 ## Explicit Control-Plane Force Delete for Supervised Children (#5575)
 
 Explicit force delete provides a control-plane escape hatch for currently
@@ -425,6 +524,7 @@ The authenticated operator control plane exposes:
 - `POST /api/control/agents/{agent_id}/deletion/resolve` for an explicit
   decision: `abandon`, `quarantine_worktree`, `resume_workspace`,
   `retain_conflicting_root` (`{"decision":{"retain_conflicting_root":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`),
+  `reverify_workspace` (`{"decision":{"reverify_workspace":{"incarnation":1,"deletion_id":"job"}}}`),
   or `retry_archive` (`{"decision":{"retry_archive":{"incarnation":1,"deletion_id":"job"}}}`);
 - `GET /api/control/agents/{agent_id}/delete-status` to read identity and job;
 - `GET /api/control/agent-deletions?status=needs_attention` to list parked jobs;

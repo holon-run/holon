@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     extract::{rejection::JsonRejection, FromRequest, Request},
@@ -9,6 +12,218 @@ use holon_domain::{RuntimeErrorContext, RuntimeErrorDescriptor, RuntimeErrorDoma
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpErrorCommitState {
+    DefinitelyNotCommitted,
+    Committed,
+    Unknown,
+    NotApplicable,
+}
+
+impl HttpErrorCommitState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefinitelyNotCommitted => "definitely_not_committed",
+            Self::Committed => "committed",
+            Self::Unknown => "unknown",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+
+    pub fn from_context_str(value: &str) -> Option<Self> {
+        match value {
+            "definitely_not_committed" => Some(Self::DefinitelyNotCommitted),
+            "committed" => Some(Self::Committed),
+            "unknown" | "indeterminate" => Some(Self::Unknown),
+            "not_applicable" => Some(Self::NotApplicable),
+            _ => None,
+        }
+    }
+}
+
+pub fn runtime_error_domain_str(domain: RuntimeErrorDomain) -> &'static str {
+    match domain {
+        RuntimeErrorDomain::Runtime => "runtime",
+        RuntimeErrorDomain::Storage => "storage",
+        RuntimeErrorDomain::Policy => "policy",
+        RuntimeErrorDomain::Io => "io",
+        RuntimeErrorDomain::Conflict => "conflict",
+        RuntimeErrorDomain::NotFound => "not_found",
+        RuntimeErrorDomain::Validation => "validation",
+        RuntimeErrorDomain::Provider => "provider",
+        RuntimeErrorDomain::Tool => "tool",
+        RuntimeErrorDomain::Task => "task",
+        RuntimeErrorDomain::Http => "http",
+        RuntimeErrorDomain::Unknown => "unknown",
+    }
+}
+
+/// Sanitized, bounded metadata attached by upstream error paths so the unified
+/// HTTP response layer can emit exactly one structured ERROR per 5xx response
+/// without printing raw URIs, bodies, credentials, or unfiltered error chains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpServerErrorMetadata {
+    pub stage: String,
+    pub domain: RuntimeErrorDomain,
+    pub reason_code: String,
+    pub retryable: bool,
+    pub commit_state: HttpErrorCommitState,
+    pub agent_id: Option<String>,
+    pub identity_incarnation: Option<u64>,
+    pub message_id: Option<String>,
+    pub delivery_id: Option<String>,
+}
+
+impl HttpServerErrorMetadata {
+    pub fn new(
+        stage: impl Into<String>,
+        domain: RuntimeErrorDomain,
+        reason_code: impl Into<String>,
+        retryable: bool,
+        commit_state: HttpErrorCommitState,
+    ) -> Self {
+        Self {
+            stage: sanitize_safe_log_token(&stage.into()).unwrap_or_else(|| "unknown".into()),
+            domain,
+            reason_code: sanitize_safe_log_token(&reason_code.into())
+                .unwrap_or_else(|| "unclassified_server_error".into()),
+            retryable,
+            commit_state,
+            agent_id: None,
+            identity_incarnation: None,
+            message_id: None,
+            delivery_id: None,
+        }
+    }
+
+    pub fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = sanitize_safe_log_token(&agent_id.into());
+        self
+    }
+
+    pub fn with_identity_incarnation(mut self, incarnation: u64) -> Self {
+        self.identity_incarnation = Some(incarnation);
+        self
+    }
+
+    pub fn with_message_id(mut self, message_id: impl Into<String>) -> Self {
+        self.message_id = sanitize_safe_log_token(&message_id.into());
+        self
+    }
+
+    pub fn with_delivery_id(mut self, delivery_id: impl Into<String>) -> Self {
+        self.delivery_id = sanitize_safe_log_token(&delivery_id.into());
+        self
+    }
+
+    pub fn from_envelope(envelope: &HttpErrorEnvelope) -> Self {
+        let stage = envelope
+            .context
+            .get("stage")
+            .and_then(|value| sanitize_safe_log_token(value))
+            .unwrap_or_else(|| "handler".into());
+        let commit_state = envelope
+            .context
+            .get("commit_state")
+            .or_else(|| envelope.context.get("persistence_certainty"))
+            .or_else(|| envelope.context.get("certainty"))
+            .and_then(|value| HttpErrorCommitState::from_context_str(value))
+            .unwrap_or(HttpErrorCommitState::Unknown);
+        let agent_id = envelope
+            .context
+            .get("agent_id")
+            .map(String::as_str)
+            .or_else(|| envelope.extensions.get("agent_id").and_then(Value::as_str))
+            .and_then(sanitize_safe_log_token);
+        let identity_incarnation = envelope
+            .context
+            .get("identity_incarnation")
+            .and_then(|value| value.parse::<u64>().ok());
+        let message_id = envelope
+            .correlation
+            .message_id
+            .as_deref()
+            .or_else(|| envelope.context.get("message_id").map(String::as_str))
+            .and_then(sanitize_safe_log_token);
+        let delivery_id = envelope
+            .context
+            .get("delivery_id")
+            .map(String::as_str)
+            .and_then(sanitize_safe_log_token);
+        Self {
+            stage,
+            domain: envelope.domain.unwrap_or(RuntimeErrorDomain::Unknown),
+            reason_code: sanitize_safe_log_token(&envelope.code)
+                .unwrap_or_else(|| "unclassified_server_error".into()),
+            retryable: envelope.retryable.unwrap_or(false),
+            commit_state,
+            agent_id,
+            identity_incarnation,
+            message_id,
+            delivery_id,
+        }
+    }
+
+    pub fn fallback_for_status(status: StatusCode) -> Self {
+        let reason_code = match status {
+            StatusCode::BAD_GATEWAY => "bad_gateway",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+            StatusCode::GATEWAY_TIMEOUT => "gateway_timeout",
+            _ => "unclassified_server_error",
+        };
+        Self {
+            stage: "unknown".into(),
+            domain: RuntimeErrorDomain::Unknown,
+            reason_code: reason_code.into(),
+            retryable: false,
+            commit_state: HttpErrorCommitState::Unknown,
+            agent_id: None,
+            identity_incarnation: None,
+            message_id: None,
+            delivery_id: None,
+        }
+    }
+}
+
+fn sanitize_safe_log_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+tokio::task_local! {
+    static HTTP_ERROR_METADATA_SLOT: Arc<Mutex<Option<HttpServerErrorMetadata>>>;
+}
+
+pub(crate) async fn scope_http_error_metadata<F, T>(
+    slot: Arc<Mutex<Option<HttpServerErrorMetadata>>>,
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    HTTP_ERROR_METADATA_SLOT.scope(slot, future).await
+}
+
+/// Record sanitized 5xx error metadata for the active HTTP request so the
+/// unified response layer logs it once without upstream duplicate ERROR logs.
+pub fn record_http_error_metadata(metadata: HttpServerErrorMetadata) {
+    let _ = HTTP_ERROR_METADATA_SLOT.try_with(|slot| {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(metadata);
+        }
+    });
+}
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct HttpErrorEnvelope {
@@ -143,6 +358,7 @@ pub fn runtime_error_status(descriptor: &RuntimeErrorDescriptor) -> StatusCode {
                 StatusCode::BAD_GATEWAY
             }
         }
+        RuntimeErrorDomain::Runtime if descriptor.retryable => StatusCode::SERVICE_UNAVAILABLE,
         RuntimeErrorDomain::Storage | RuntimeErrorDomain::Io if descriptor.retryable => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -151,6 +367,9 @@ pub fn runtime_error_status(descriptor: &RuntimeErrorDescriptor) -> StatusCode {
 }
 
 pub fn http_error(status: StatusCode, envelope: HttpErrorEnvelope) -> (StatusCode, Json<Value>) {
+    if status.is_server_error() {
+        record_http_error_metadata(HttpServerErrorMetadata::from_envelope(&envelope));
+    }
     let value = serde_json::to_value(envelope).expect("HTTP error envelope serializes");
     (status, Json(value))
 }

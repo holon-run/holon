@@ -249,7 +249,20 @@ impl RuntimeHost {
                 .await?
             {
                 Ok(mut reservations) => {
-                    self.reconcile_external_mutations(&mut reservations).await?;
+                    if let Err(error) = self.reconcile_external_mutations(&mut reservations).await {
+                        if let Some(MutationOwnerError::NeedsReconcile(key)) =
+                            error.downcast_ref::<MutationOwnerError>()
+                        {
+                            if !MutationReservation::has_recoverable_pending_recovery(&reservations)
+                            {
+                                return Err(crate::runtime::StateMutationReconcileUnknownError {
+                                    key: key.clone(),
+                                }
+                                .into());
+                            }
+                        }
+                        return Err(error);
+                    }
                 }
                 Err(MutationOwnerError::Replaced) => continue,
                 Err(error) => return Err(error.into()),

@@ -290,21 +290,25 @@ fn recovery_candidate_request_tx(
         }
     }
     if let Some(binding) = &state.current_execution_binding {
-        let (id, agent, kind, payload_id, payload_agent, task_id, origin_task) =
+        if let Some((id, agent, kind, payload_id, payload_agent, task_id, origin_task)) =
             current_source_header_tx(tx, &binding.source_message_id)?
-                .context("current Task binding source is missing")?;
-        ensure!(
-            id == binding.source_message_id
-                && agent == scope.agent_id
-                && payload_id.as_deref() == Some(id.as_str())
-                && payload_agent.as_deref() == Some(agent.as_str()),
-            "current Task binding source normalized scope differs"
-        );
-        if matches!(kind.as_str(), "task_result" | "task_status") {
-            if let Some(task_id) = origin_task.filter(|id| task_id.as_deref() == Some(id.as_str()))
-            {
-                current.insert(TaskKey::new(TaskFamily::Task, task_id));
+        {
+            ensure!(
+                id == binding.source_message_id
+                    && agent == scope.agent_id
+                    && payload_id.as_deref() == Some(id.as_str())
+                    && payload_agent.as_deref() == Some(agent.as_str()),
+                "current Task binding source normalized scope differs"
+            );
+            if matches!(kind.as_str(), "task_result" | "task_status") {
+                if let Some(task_id) =
+                    origin_task.filter(|id| task_id.as_deref() == Some(id.as_str()))
+                {
+                    current.insert(TaskKey::new(TaskFamily::Task, task_id));
+                }
             }
+        } else if !is_pruned_deleted_turn_binding_tx(tx, scope, state, binding)? {
+            anyhow::bail!("current Task binding source is missing");
         }
     }
     capture.required_keys.extend(current.iter().cloned());
@@ -354,6 +358,63 @@ fn current_source_header_tx(
         "SELECT message_id,agent_id,kind,json_extract(payload_json,'$.id'),json_extract(payload_json,'$.agent_id'),json_extract(payload_json,'$.task_id'),CASE WHEN json_extract(payload_json,'$.origin.kind')='task' THEN json_extract(payload_json,'$.origin.task_id') END FROM messages WHERE message_id=?1",
         [source_id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
     ).optional().map_err(Into::into)
+}
+
+/// Canonical proof that an idle terminal binding's source message was removed
+/// by turn-content deletion (for pre-fix databases that retained the binding).
+fn is_pruned_deleted_turn_binding_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    state: &AgentState,
+    binding: &crate::types::WorkItemExecutionBinding,
+) -> Result<bool> {
+    if state.current_run_id.is_some() {
+        return Ok(false);
+    }
+    let deleted_terminal_turn: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM turn_records
+            WHERE agent_id = ?1
+              AND turn_id = ?2
+              AND terminal_kind IS NOT NULL
+              AND content_deleted_at IS NOT NULL
+         )",
+        rusqlite::params![scope.agent_id, binding.turn_id],
+        |row| row.get(0),
+    )?;
+    if !deleted_terminal_turn {
+        return Ok(false);
+    }
+    let pruned_message: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_prune_tombstones
+            WHERE agent_id = ?1
+              AND identity_incarnation = ?2
+              AND family = 'message'
+              AND record_id = ?3
+         )",
+        rusqlite::params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            binding.source_message_id
+        ],
+        |row| row.get(0),
+    )?;
+    if !pruned_message {
+        return Ok(false);
+    }
+    let unfinished_checkpoint: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM dispatch_memory_checkpoints
+            WHERE agent_id = ?1
+              AND identity_incarnation = ?2
+              AND turn_id = ?3
+              AND state <> 'done'
+         )",
+        rusqlite::params![scope.agent_id, scope.identity_incarnation, binding.turn_id],
+        |row| row.get(0),
+    )?;
+    Ok(!unfinished_checkpoint)
 }
 
 pub(crate) fn prepare_bootstrap_task_domains_tx(
@@ -509,22 +570,25 @@ fn prepare(
     if let Some(binding) = &state.current_execution_binding {
         // Metadata only. Input preparation independently validates the complete
         // original Message/body/assignment and current execution relation.
-        let header = current_source_header_tx(tx, &binding.source_message_id)?;
-        let (id, agent, kind, payload_id, payload_agent, task_id, origin_task) =
-            header.context("current Task binding source is missing")?;
-        ensure!(
-            id == binding.source_message_id
-                && agent == scope.agent_id
-                && payload_id.as_deref() == Some(id.as_str())
-                && payload_agent.as_deref() == Some(agent.as_str()),
-            "current Task binding source normalized scope differs"
-        );
-        if matches!(kind.as_str(), "task_result" | "task_status") {
-            if let Some(origin_task) = origin_task {
-                if task_id.as_deref() == Some(origin_task.as_str()) {
-                    current_task_keys.insert(TaskKey::new(TaskFamily::Task, origin_task));
+        if let Some((id, agent, kind, payload_id, payload_agent, task_id, origin_task)) =
+            current_source_header_tx(tx, &binding.source_message_id)?
+        {
+            ensure!(
+                id == binding.source_message_id
+                    && agent == scope.agent_id
+                    && payload_id.as_deref() == Some(id.as_str())
+                    && payload_agent.as_deref() == Some(agent.as_str()),
+                "current Task binding source normalized scope differs"
+            );
+            if matches!(kind.as_str(), "task_result" | "task_status") {
+                if let Some(origin_task) = origin_task {
+                    if task_id.as_deref() == Some(origin_task.as_str()) {
+                        current_task_keys.insert(TaskKey::new(TaskFamily::Task, origin_task));
+                    }
                 }
             }
+        } else if !is_pruned_deleted_turn_binding_tx(tx, scope, state, binding)? {
+            anyhow::bail!("current Task binding source is missing");
         }
     }
     // The selected Result carries its exact predicate observation. Only a

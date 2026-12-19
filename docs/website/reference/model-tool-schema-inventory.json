@@ -1575,6 +1575,58 @@
                     "object",
                     "null"
                   ]
+                },
+                "workspace_reverify": {
+                  "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                  "properties": {
+                    "consumed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "decided_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "evidence_sha256": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "invalidated_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "legacy_occupancy_ids": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "stopped_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "incarnation",
+                    "stopped_at",
+                    "decided_at",
+                    "evidence_sha256",
+                    "legacy_occupancy_ids"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2105,6 +2157,58 @@
                         "stopped_at",
                         "decided_at",
                         "evidence_sha256"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "workspace_reverify": {
+                      "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                      "properties": {
+                        "consumed_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "decided_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "evidence_sha256": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "invalidated_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "legacy_occupancy_ids": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "stopped_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "incarnation",
+                        "stopped_at",
+                        "decided_at",
+                        "evidence_sha256",
+                        "legacy_occupancy_ids"
                       ],
                       "type": [
                         "object",

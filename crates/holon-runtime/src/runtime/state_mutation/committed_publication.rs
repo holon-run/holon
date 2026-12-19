@@ -309,7 +309,13 @@ impl CommittedPublicationRequiresPreparation {
 pub(crate) fn classify_error_unsafe_reason(
     error: &anyhow::Error,
 ) -> Option<CommittedPublicationUnsafeReason> {
-    if persistence_certainty(error) == Some(PersistenceCertainty::Indeterminate) {
+    if persistence_certainty(error) == Some(PersistenceCertainty::Indeterminate)
+        || error.chain().any(|source| {
+            source
+                .downcast_ref::<super::StateMutationReconcileUnknownError>()
+                .is_some()
+        })
+    {
         return Some(CommittedPublicationUnsafeReason::UnknownCommitOutcome);
     }
     if holon_storage::persistence::persistence_failure(error).is_some()

@@ -3495,7 +3495,8 @@ pub async fn control_prompt(
         .host
         .get_agent_for_operator_prompt(&agent_id)
         .await
-        .map_err(agent_access_error)?;
+        .map_err(|error| control_prompt_activation_error(&agent_id, error))?;
+    let target_incarnation = runtime.instance_incarnation();
     let client_request_id = request
         .client_request_id
         .as_deref()
@@ -3575,6 +3576,7 @@ pub async fn control_prompt(
             return Err(bad_request(error.to_string()));
         }
     };
+    let delivery_id = prepared.delivery_id().to_owned();
     let delivery = runtime
         .agent_message_delivery_service()
         .deliver(&prepared)
@@ -3582,68 +3584,41 @@ pub async fn control_prompt(
     let receipt = match delivery {
         Ok(receipt) => receipt,
         Err(error) => {
-            remove_materialized_control_prompt_attachments(&created_attachment_paths);
-            if let Some(crate::types::AgentMessageDeliveryError::StaleIncarnation {
+            return control_prompt_delivery_error(
+                &runtime,
+                &agent_id,
+                target_incarnation,
                 expected_incarnation,
-                actual_incarnation,
-            }) = error.downcast_ref::<crate::types::AgentMessageDeliveryError>()
-            {
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "ok": false,
-                        "code": "agent_incarnation_mismatch",
-                        "error": "target agent identity changed; reload the conversation",
-                        "expected_incarnation": expected_incarnation,
-                        "actual_incarnation": actual_incarnation,
-                        "retryable": false,
-                    })),
-                ));
-            } else if error
-                .downcast_ref::<crate::types::AgentMessageDeliveryError>()
-                .is_some()
-            {
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "ok": false,
-                        "code": "idempotency_conflict",
-                        "error": "client_request_id was reused with different prompt content",
-                        "retryable": false,
-                    })),
-                ));
-            } else {
-                return Err(error_response(error));
-            }
+                client_request_id,
+                &delivery_id,
+                &created_attachment_paths,
+                error,
+            );
         }
     };
     if receipt.outcome != crate::types::AgentMessageDeliveryOutcome::Accepted {
-        remove_materialized_control_prompt_attachments(&created_attachment_paths);
-        use crate::types::AgentMessageDeliveryRejectionCode as Rejection;
-        return Err(match receipt.rejection_code {
-            Some(Rejection::AgentStopped) => {
-                stopped_agent_conflict("target agent is stopped", &agent_id)
-            }
-            Some(Rejection::AgentDeleting) => agent_access_error(PublicAgentError::Deleting {
-                agent_id: agent_id.clone(),
-            }),
-            Some(Rejection::AgentDeleted) => agent_access_error(PublicAgentError::Deleted {
-                agent_id: agent_id.clone(),
-            }),
-            Some(Rejection::TargetNotFound) => not_found("target agent was not found"),
-            Some(Rejection::MessageNotAuthorized) => http_error(
-                StatusCode::FORBIDDEN,
-                HttpErrorEnvelope::new(
-                    "message_not_authorized",
-                    "operator input is denied by the target message policy",
-                ),
-            ),
-            _ => error_response(anyhow!("operator prompt admission rejected")),
-        });
+        cleanup_unreferenced_control_prompt_attachments(
+            &runtime,
+            Some(&delivery_id),
+            &created_attachment_paths,
+        );
+        return Err(control_prompt_rejection_response(
+            &agent_id,
+            receipt.rejection_code,
+            Some(target_incarnation),
+            Some(&delivery_id),
+        ));
     }
-    let message_id = receipt
-        .message_id
-        .ok_or_else(|| error_response(anyhow!("accepted prompt receipt omitted message_id")))?;
+    let message_id = receipt.message_id.ok_or_else(|| {
+        error_response_with_context(
+            anyhow!("accepted prompt receipt omitted message_id"),
+            "admission",
+            Some(HttpErrorCommitState::Committed),
+            Some(&agent_id),
+            Some(target_incarnation),
+            Some(&delivery_id),
+        )
+    })?;
     Ok(Json(EnqueueResponse {
         ok: true,
         agent_id,
@@ -3656,6 +3631,775 @@ pub async fn control_prompt(
             }
         }),
     }))
+}
+
+fn control_prompt_activation_error(
+    agent_id: &str,
+    error: PublicAgentError,
+) -> (StatusCode, Json<Value>) {
+    use crate::runtime::{
+        mutation_owner::MutationOwnerError, RuntimeMutationIdentityRetired,
+        StateMutationPostCommitError, StateMutationReconcileUnknownError,
+    };
+
+    match error {
+        PublicAgentError::ShuttingDown => {
+            let response = http_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                HttpErrorEnvelope::new("runtime_shutting_down", "runtime is shutting down")
+                    .domain(RuntimeErrorDomain::Runtime)
+                    .retryable(true),
+            );
+            holon_server::error::record_http_error_metadata(
+                HttpServerErrorMetadata::new(
+                    "activation",
+                    RuntimeErrorDomain::Runtime,
+                    "runtime_shutting_down",
+                    true,
+                    HttpErrorCommitState::DefinitelyNotCommitted,
+                )
+                .with_agent_id(agent_id),
+            );
+            response
+        }
+        PublicAgentError::Runtime(error) => {
+            use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
+
+            // Activation runs before this prompt is submitted; an activation or
+            // prior transaction's commit must never be treated as acceptance of
+            // this prompt request.
+            if let Some(post_commit) = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<StateMutationPostCommitError>())
+            {
+                if post_commit.recoverable_derived_publication {
+                    let response = http_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        HttpErrorEnvelope::new(
+                            "agent_reconciliation_pending",
+                            "target agent is awaiting reconciliation of a prior mutation",
+                        )
+                        .domain(RuntimeErrorDomain::Runtime)
+                        .retryable(true)
+                        .context("stage", "activation")
+                        .context("commit_state", "definitely_not_committed")
+                        .hint("retry after reconciliation completes"),
+                    );
+                    holon_server::error::record_http_error_metadata(
+                        HttpServerErrorMetadata::new(
+                            "activation",
+                            RuntimeErrorDomain::Runtime,
+                            "agent_reconciliation_pending",
+                            true,
+                            HttpErrorCommitState::DefinitelyNotCommitted,
+                        )
+                        .with_agent_id(agent_id)
+                        .with_identity_incarnation(post_commit.scope.identity_incarnation),
+                    );
+                    return response;
+                }
+                let code = if post_commit.invariant_violated || post_commit.cross_scope_detected {
+                    "runtime_invariant_violation"
+                } else {
+                    "runtime_post_commit_publication_failed"
+                };
+                let response = http_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HttpErrorEnvelope::new(
+                        code,
+                        "agent activation failed after a prior commit invariant or publication error",
+                    )
+                    .domain(RuntimeErrorDomain::Runtime)
+                    .retryable(false)
+                    .context("stage", "activation")
+                    .context("commit_state", "definitely_not_committed"),
+                );
+                holon_server::error::record_http_error_metadata(
+                    HttpServerErrorMetadata::new(
+                        "activation",
+                        RuntimeErrorDomain::Runtime,
+                        code,
+                        false,
+                        HttpErrorCommitState::DefinitelyNotCommitted,
+                    )
+                    .with_agent_id(agent_id)
+                    .with_identity_incarnation(post_commit.scope.identity_incarnation),
+                );
+                return response;
+            }
+            if let Some(unknown) = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<StateMutationReconcileUnknownError>())
+            {
+                let response = http_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HttpErrorEnvelope::new(
+                        "runtime_commit_outcome_unknown",
+                        "prior runtime mutation commit outcome is unknown",
+                    )
+                    .domain(RuntimeErrorDomain::Runtime)
+                    .retryable(false)
+                    .context("stage", "activation")
+                    .context("commit_state", "definitely_not_committed")
+                    .context("prior_commit_state", "unknown"),
+                );
+                holon_server::error::record_http_error_metadata(
+                    HttpServerErrorMetadata::new(
+                        "activation",
+                        RuntimeErrorDomain::Runtime,
+                        "runtime_commit_outcome_unknown",
+                        false,
+                        HttpErrorCommitState::DefinitelyNotCommitted,
+                    )
+                    .with_agent_id(agent_id)
+                    .with_identity_incarnation(unknown.key.identity_incarnation),
+                );
+                return response;
+            }
+            if persistence_certainty(&error) == Some(PersistenceCertainty::Indeterminate) {
+                return error_response_with_context(
+                    error,
+                    "activation",
+                    Some(HttpErrorCommitState::DefinitelyNotCommitted),
+                    Some(agent_id),
+                    None,
+                    None,
+                );
+            }
+            if let Some(retired) = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<RuntimeMutationIdentityRetired>())
+            {
+                return http_error(
+                    StatusCode::CONFLICT,
+                    HttpErrorEnvelope::new(
+                        "agent_incarnation_mismatch",
+                        "target agent identity changed; reload the conversation",
+                    )
+                    .domain(RuntimeErrorDomain::Conflict)
+                    .retryable(false)
+                    .extension("expected_incarnation", retired.expected_incarnation)
+                    .extension("actual_incarnation", retired.actual_incarnation),
+                );
+            }
+            if let Some(runtime_err) = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<crate::runtime_error::RuntimeError>())
+                .filter(|err| err.descriptor().code == "agent_incarnation_mismatch")
+            {
+                return http_error(
+                    StatusCode::CONFLICT,
+                    HttpErrorEnvelope::new(
+                        "agent_incarnation_mismatch",
+                        runtime_err.descriptor().operator_message.clone(),
+                    )
+                    .domain(RuntimeErrorDomain::Conflict)
+                    .retryable(false),
+                );
+            }
+            if let Some(owner_error) = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<MutationOwnerError>())
+            {
+                return match owner_error {
+                    MutationOwnerError::Busy => http_error(
+                        StatusCode::CONFLICT,
+                        HttpErrorEnvelope::new(
+                            "agent_mutation_busy",
+                            "target agent mutation owner is temporarily busy",
+                        )
+                        .domain(RuntimeErrorDomain::Conflict)
+                        .retryable(true)
+                        .context("stage", "activation")
+                        .context("commit_state", "definitely_not_committed")
+                        .hint("retry the request"),
+                    ),
+                    MutationOwnerError::Replaced => http_error(
+                        StatusCode::CONFLICT,
+                        HttpErrorEnvelope::new(
+                            "agent_mutation_owner_replaced",
+                            "target agent mutation owner was replaced",
+                        )
+                        .domain(RuntimeErrorDomain::Conflict)
+                        .retryable(true)
+                        .context("stage", "activation")
+                        .context("commit_state", "definitely_not_committed")
+                        .hint("retry the request"),
+                    ),
+                    MutationOwnerError::NeedsReconcile(key) => {
+                        let response = http_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            HttpErrorEnvelope::new(
+                                "agent_reconciliation_pending",
+                                "target agent is awaiting reconciliation of a prior mutation",
+                            )
+                            .domain(RuntimeErrorDomain::Runtime)
+                            .retryable(true)
+                            .context("stage", "activation")
+                            .context("commit_state", "definitely_not_committed")
+                            .hint("retry after reconciliation completes"),
+                        );
+                        holon_server::error::record_http_error_metadata(
+                            HttpServerErrorMetadata::new(
+                                "activation",
+                                RuntimeErrorDomain::Runtime,
+                                "agent_reconciliation_pending",
+                                true,
+                                HttpErrorCommitState::DefinitelyNotCommitted,
+                            )
+                            .with_agent_id(agent_id)
+                            .with_identity_incarnation(key.identity_incarnation),
+                        );
+                        response
+                    }
+                    MutationOwnerError::TicketMismatch => {
+                        let response = http_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            HttpErrorEnvelope::new(
+                                "runtime_invariant_violation",
+                                "agent mutation publication ticket mismatch",
+                            )
+                            .domain(RuntimeErrorDomain::Runtime)
+                            .retryable(false)
+                            .context("stage", "activation")
+                            .context("commit_state", "definitely_not_committed"),
+                        );
+                        holon_server::error::record_http_error_metadata(
+                            HttpServerErrorMetadata::new(
+                                "activation",
+                                RuntimeErrorDomain::Runtime,
+                                "runtime_invariant_violation",
+                                false,
+                                HttpErrorCommitState::DefinitelyNotCommitted,
+                            )
+                            .with_agent_id(agent_id),
+                        );
+                        response
+                    }
+                };
+            }
+            error_response_with_context(
+                error,
+                "activation",
+                Some(HttpErrorCommitState::DefinitelyNotCommitted),
+                Some(agent_id),
+                None,
+                None,
+            )
+        }
+        other => agent_access_error(other),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control_prompt_delivery_error(
+    runtime: &crate::runtime::RuntimeHandle,
+    agent_id: &str,
+    target_incarnation: u64,
+    expected_incarnation: Option<u64>,
+    client_request_id: Option<String>,
+    delivery_id: &str,
+    created_attachment_paths: &[std::path::PathBuf],
+    error: anyhow::Error,
+) -> Result<Json<EnqueueResponse>, (StatusCode, Json<Value>)> {
+    use crate::runtime::{
+        mutation_owner::MutationOwnerError, RuntimeMutationIdentityRetired,
+        StateMutationCommitCertainty, StateMutationPostCommitError,
+        StateMutationReconcileUnknownError,
+    };
+    use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
+
+    // 1. Typed post-commit failure carries authoritative commit facts and any
+    // delivery receipt produced by THIS request's SQL commit.
+    if let Some(post_commit) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<StateMutationPostCommitError>())
+    {
+        let same_incarnation = post_commit.scope.agent_id == agent_id
+            && post_commit.scope.identity_incarnation == target_incarnation
+            && expected_incarnation.is_none_or(|expected| expected == target_incarnation);
+        let matching_receipt = post_commit.delivery_receipt.as_ref().filter(|receipt| {
+            receipt.delivery_id == delivery_id && receipt.target_agent_id == agent_id
+        });
+        if post_commit.commit_certainty == StateMutationCommitCertainty::Committed
+            && post_commit.recoverable_derived_publication
+            && same_incarnation
+        {
+            if let Some(receipt) = matching_receipt {
+                if receipt.outcome == crate::types::AgentMessageDeliveryOutcome::Accepted {
+                    if let Some(message_id) = receipt.message_id.as_ref() {
+                        // Durably accepted in SQL: protect attachments, wake
+                        // reconciliation/scheduler, emit sanitized WARN, and
+                        // return 200 with the original message_id.
+                        runtime.wake_for_post_commit_reconciliation();
+                        let failed_domains = post_commit
+                            .failed_domains
+                            .iter()
+                            .map(|domain| domain.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        tracing::warn!(
+                            target: "holon::http",
+                            agent_id = %agent_id,
+                            identity_incarnation = target_incarnation,
+                            message_id = %message_id,
+                            delivery_id = %delivery_id,
+                            stage = post_commit.phase.as_str(),
+                            commit_state = "committed",
+                            failed_domains = %failed_domains,
+                            idempotent_replay = receipt.idempotent_replay,
+                            "operator prompt durably accepted; derived publication deferred for reconciliation"
+                        );
+                        return Ok(Json(EnqueueResponse {
+                            ok: true,
+                            agent_id: agent_id.to_owned(),
+                            message_id: message_id.clone(),
+                            disposition: client_request_id.map(|_| {
+                                if receipt.idempotent_replay {
+                                    "duplicate".into()
+                                } else {
+                                    "accepted".into()
+                                }
+                            }),
+                        }));
+                    }
+                } else {
+                    runtime.wake_for_post_commit_reconciliation();
+                    cleanup_unreferenced_control_prompt_attachments(
+                        runtime,
+                        Some(delivery_id),
+                        created_attachment_paths,
+                    );
+                    return Err(control_prompt_rejection_response(
+                        agent_id,
+                        receipt.rejection_code,
+                        Some(target_incarnation),
+                        Some(delivery_id),
+                    ));
+                }
+            }
+        }
+        // Known commit with invariant corruption, cross-scope error, or missing
+        // authoritative receipt: never delete attachments, never pretend
+        // uncommitted or successful, classify as non-retryable 500.
+        let code = if post_commit.invariant_violated || post_commit.cross_scope_detected {
+            "runtime_invariant_violation"
+        } else {
+            "runtime_post_commit_publication_failed"
+        };
+        let failed_domains = post_commit
+            .failed_domains
+            .iter()
+            .map(|domain| domain.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let written_agent_id = post_commit.scope.agent_id.as_str();
+        let written_incarnation = post_commit.scope.identity_incarnation;
+        let mut envelope = HttpErrorEnvelope::new(
+            code,
+            if post_commit.invariant_violated || post_commit.cross_scope_detected {
+                "runtime mutation committed but invariant verification failed"
+            } else {
+                "runtime mutation committed but derived publication failed"
+            },
+        )
+        .domain(RuntimeErrorDomain::Runtime)
+        .retryable(false)
+        .context("stage", post_commit.phase.as_str())
+        .context("commit_state", post_commit.commit_certainty.as_str())
+        .context("agent_id", written_agent_id)
+        .context("identity_incarnation", written_incarnation.to_string())
+        .context("delivery_id", delivery_id)
+        .hint("do not blindly retry; inspect durable receipt and reconcile derived state");
+        if !failed_domains.is_empty() {
+            envelope = envelope.context("failed_domains", failed_domains);
+        }
+        let committed_message_id = matching_receipt.and_then(|r| r.message_id.clone());
+        if let Some(message_id) = committed_message_id.as_deref() {
+            envelope = envelope.context("message_id", message_id);
+        }
+        let response = http_error(StatusCode::INTERNAL_SERVER_ERROR, envelope);
+        let mut metadata = HttpServerErrorMetadata::new(
+            post_commit.phase.as_str(),
+            RuntimeErrorDomain::Runtime,
+            code,
+            false,
+            match post_commit.commit_certainty {
+                StateMutationCommitCertainty::Committed => HttpErrorCommitState::Committed,
+                StateMutationCommitCertainty::DefinitelyNotCommitted => {
+                    HttpErrorCommitState::DefinitelyNotCommitted
+                }
+                StateMutationCommitCertainty::Unknown => HttpErrorCommitState::Unknown,
+            },
+        )
+        .with_agent_id(written_agent_id)
+        .with_identity_incarnation(written_incarnation)
+        .with_delivery_id(delivery_id);
+        if let Some(message_id) = committed_message_id {
+            metadata = metadata.with_message_id(message_id);
+        }
+        holon_server::error::record_http_error_metadata(metadata);
+        return Err(response);
+    }
+
+    // 2. Indeterminate persistence outcome: commit state is unknown; protect
+    // attachments and forbid blind retry.
+    if persistence_certainty(&error) == Some(PersistenceCertainty::Indeterminate) {
+        return Err(error_response_with_context(
+            error,
+            "commit",
+            Some(HttpErrorCommitState::Unknown),
+            Some(agent_id),
+            Some(target_incarnation),
+            Some(delivery_id),
+        ));
+    }
+
+    // 3. Typed non-retryable identity & idempotency conflicts (proven uncommitted).
+    if let Some(crate::types::AgentMessageDeliveryError::StaleIncarnation {
+        expected_incarnation,
+        actual_incarnation,
+    }) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<crate::types::AgentMessageDeliveryError>())
+    {
+        cleanup_unreferenced_control_prompt_attachments(
+            runtime,
+            Some(delivery_id),
+            created_attachment_paths,
+        );
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "agent_incarnation_mismatch",
+                "domain": "conflict",
+                "error": "target agent identity changed; reload the conversation",
+                "expected_incarnation": expected_incarnation,
+                "actual_incarnation": actual_incarnation,
+                "retryable": false,
+            })),
+        ));
+    }
+    if let Some(retired) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<RuntimeMutationIdentityRetired>())
+    {
+        cleanup_unreferenced_control_prompt_attachments(
+            runtime,
+            Some(delivery_id),
+            created_attachment_paths,
+        );
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "agent_incarnation_mismatch",
+                "domain": "conflict",
+                "error": "target agent identity changed; reload the conversation",
+                "expected_incarnation": retired.expected_incarnation,
+                "actual_incarnation": retired.actual_incarnation,
+                "retryable": false,
+            })),
+        ));
+    }
+    if error
+        .chain()
+        .any(|source| source.is::<crate::types::AgentMessageDeliveryError>())
+    {
+        cleanup_unreferenced_control_prompt_attachments(
+            runtime,
+            Some(delivery_id),
+            created_attachment_paths,
+        );
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "idempotency_conflict",
+                "domain": "conflict",
+                "error": "client_request_id was reused with different prompt content",
+                "retryable": false,
+            })),
+        ));
+    }
+
+    // 4. Pre-commit unrecoverable unknown prior commit (blocks this request;
+    // this request itself never entered SQL).
+    if let Some(unknown) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<StateMutationReconcileUnknownError>())
+    {
+        cleanup_unreferenced_control_prompt_attachments(
+            runtime,
+            Some(delivery_id),
+            created_attachment_paths,
+        );
+        let response = http_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            HttpErrorEnvelope::new(
+                "runtime_commit_outcome_unknown",
+                "prior runtime mutation commit outcome is unknown",
+            )
+            .domain(RuntimeErrorDomain::Runtime)
+            .retryable(false)
+            .context("stage", "admission")
+            .context("commit_state", "definitely_not_committed")
+            .context("prior_commit_state", "unknown")
+            .hint("reconcile durable state before retrying; do not blindly resubmit"),
+        );
+        holon_server::error::record_http_error_metadata(
+            HttpServerErrorMetadata::new(
+                "admission",
+                RuntimeErrorDomain::Runtime,
+                "runtime_commit_outcome_unknown",
+                false,
+                HttpErrorCommitState::DefinitelyNotCommitted,
+            )
+            .with_agent_id(agent_id)
+            .with_identity_incarnation(unknown.key.identity_incarnation)
+            .with_delivery_id(delivery_id),
+        );
+        return Err(response);
+    }
+
+    // 5. Typed pre-commit MutationOwnerError (transient Busy/Replaced -> 409
+    // retryable; recoverable NeedsReconcile -> 503 retryable; TicketMismatch ->
+    // 500 non-retryable invariant violation).
+    if let Some(owner_error) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<MutationOwnerError>())
+    {
+        return match owner_error {
+            MutationOwnerError::Busy => {
+                cleanup_unreferenced_control_prompt_attachments(
+                    runtime,
+                    Some(delivery_id),
+                    created_attachment_paths,
+                );
+                Err(http_error(
+                    StatusCode::CONFLICT,
+                    HttpErrorEnvelope::new(
+                        "agent_mutation_busy",
+                        "target agent mutation owner is temporarily busy",
+                    )
+                    .domain(RuntimeErrorDomain::Conflict)
+                    .retryable(true)
+                    .context("stage", "admission")
+                    .context("commit_state", "definitely_not_committed")
+                    .hint("retry the request"),
+                ))
+            }
+            MutationOwnerError::Replaced => {
+                cleanup_unreferenced_control_prompt_attachments(
+                    runtime,
+                    Some(delivery_id),
+                    created_attachment_paths,
+                );
+                Err(http_error(
+                    StatusCode::CONFLICT,
+                    HttpErrorEnvelope::new(
+                        "agent_mutation_owner_replaced",
+                        "target agent mutation owner was replaced",
+                    )
+                    .domain(RuntimeErrorDomain::Conflict)
+                    .retryable(true)
+                    .context("stage", "admission")
+                    .context("commit_state", "definitely_not_committed")
+                    .hint("retry the request"),
+                ))
+            }
+            MutationOwnerError::NeedsReconcile(key) => {
+                cleanup_unreferenced_control_prompt_attachments(
+                    runtime,
+                    Some(delivery_id),
+                    created_attachment_paths,
+                );
+                let response = http_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    HttpErrorEnvelope::new(
+                        "agent_reconciliation_pending",
+                        "target agent is awaiting reconciliation of a prior mutation",
+                    )
+                    .domain(RuntimeErrorDomain::Runtime)
+                    .retryable(true)
+                    .context("stage", "admission")
+                    .context("commit_state", "definitely_not_committed")
+                    .hint("retry after reconciliation completes"),
+                );
+                holon_server::error::record_http_error_metadata(
+                    HttpServerErrorMetadata::new(
+                        "admission",
+                        RuntimeErrorDomain::Runtime,
+                        "agent_reconciliation_pending",
+                        true,
+                        HttpErrorCommitState::DefinitelyNotCommitted,
+                    )
+                    .with_agent_id(agent_id)
+                    .with_identity_incarnation(key.identity_incarnation)
+                    .with_delivery_id(delivery_id),
+                );
+                Err(response)
+            }
+            MutationOwnerError::TicketMismatch => {
+                // Invariant failure without proven non-commit: protect attachments.
+                let response = http_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HttpErrorEnvelope::new(
+                        "runtime_invariant_violation",
+                        "agent mutation publication ticket mismatch",
+                    )
+                    .domain(RuntimeErrorDomain::Runtime)
+                    .retryable(false)
+                    .context("stage", "admission")
+                    .context("commit_state", "unknown"),
+                );
+                holon_server::error::record_http_error_metadata(
+                    HttpServerErrorMetadata::new(
+                        "admission",
+                        RuntimeErrorDomain::Runtime,
+                        "runtime_invariant_violation",
+                        false,
+                        HttpErrorCommitState::Unknown,
+                    )
+                    .with_agent_id(agent_id)
+                    .with_identity_incarnation(target_incarnation)
+                    .with_delivery_id(delivery_id),
+                );
+                Err(response)
+            }
+        };
+    }
+
+    // 6. All other errors: clean up newly created attachments ONLY when proven
+    // DefinitelyNotCommitted; otherwise protect references.
+    let commit_state =
+        if persistence_certainty(&error) == Some(PersistenceCertainty::DefinitelyNotCommitted) {
+            cleanup_unreferenced_control_prompt_attachments(
+                runtime,
+                Some(delivery_id),
+                created_attachment_paths,
+            );
+            HttpErrorCommitState::DefinitelyNotCommitted
+        } else {
+            HttpErrorCommitState::Unknown
+        };
+    Err(error_response_with_context(
+        error,
+        "admission",
+        Some(commit_state),
+        Some(agent_id),
+        Some(target_incarnation),
+        Some(delivery_id),
+    ))
+}
+
+fn control_prompt_rejection_response(
+    agent_id: &str,
+    rejection_code: Option<crate::types::AgentMessageDeliveryRejectionCode>,
+    identity_incarnation: Option<u64>,
+    delivery_id: Option<&str>,
+) -> (StatusCode, Json<Value>) {
+    use crate::types::AgentMessageDeliveryRejectionCode as Rejection;
+    match rejection_code {
+        Some(Rejection::AgentStopped) => {
+            stopped_agent_conflict("target agent is stopped", agent_id)
+        }
+        Some(Rejection::AgentDeleting) => agent_access_error(PublicAgentError::Deleting {
+            agent_id: agent_id.to_owned(),
+        }),
+        Some(Rejection::AgentDeleted) => agent_access_error(PublicAgentError::Deleted {
+            agent_id: agent_id.to_owned(),
+        }),
+        Some(Rejection::TargetNotFound) => not_found("target agent was not found"),
+        Some(Rejection::MessageNotAuthorized) => http_error(
+            StatusCode::FORBIDDEN,
+            HttpErrorEnvelope::new(
+                "message_not_authorized",
+                "operator input is denied by the target message policy",
+            )
+            .domain(RuntimeErrorDomain::Policy)
+            .retryable(false),
+        ),
+        _ => error_response_with_context(
+            anyhow!("operator prompt admission rejected"),
+            "admission",
+            Some(HttpErrorCommitState::DefinitelyNotCommitted),
+            Some(agent_id),
+            identity_incarnation,
+            delivery_id,
+        ),
+    }
+}
+
+fn cleanup_unreferenced_control_prompt_attachments(
+    runtime: &crate::runtime::RuntimeHandle,
+    delivery_id: Option<&str>,
+    created_paths: &[std::path::PathBuf],
+) {
+    if created_paths.is_empty() {
+        return;
+    }
+    let mut referenced_files = std::collections::BTreeSet::new();
+    if let Some(delivery_id) = delivery_id {
+        match runtime
+            .runtime_db()
+            .agent_message_deliveries()
+            .latest(delivery_id)
+        {
+            Ok(Some(existing))
+                if existing.outcome == crate::types::AgentMessageDeliveryOutcome::Accepted =>
+            {
+                let Some(message_id) = existing.message_id.as_deref() else {
+                    return;
+                };
+                let Ok(Some(message)) = runtime.storage().read_message_by_id(message_id) else {
+                    // Fail closed when the accepted message's references cannot be verified.
+                    return;
+                };
+                if let Some(attachments) = message
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("materialized_attachments"))
+                    .and_then(Value::as_array)
+                {
+                    for item in attachments {
+                        if let Some(relative) = item.get("relative_path").and_then(Value::as_str) {
+                            if let Some(file_name) = std::path::Path::new(relative)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                            {
+                                referenced_files.insert(file_name.to_owned());
+                            }
+                        }
+                    }
+                }
+                if let MessageBody::Text { text } = &message.body {
+                    for path in created_paths {
+                        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+                            if text.contains(file_name) {
+                                referenced_files.insert(file_name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                // Fail closed when reference status cannot be verified.
+                return;
+            }
+            Ok(_) => {}
+        }
+    }
+    for path in created_paths {
+        let is_referenced = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| referenced_files.contains(name));
+        if !is_referenced {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn validate_control_provenance_field(
@@ -4304,7 +5048,13 @@ fn write_control_prompt_attachment(
 
     let stem = safe_media_stem(name).unwrap_or_else(|| label.to_string());
     let prefix = stable_request_id.map_or_else(
-        || Utc::now().format("%Y%m%dT%H%M%S%3fZ").to_string(),
+        || {
+            format!(
+                "{}-{}",
+                Utc::now().format("%Y%m%dT%H%M%S%3fZ"),
+                crate::ids::runtime_id("att")
+            )
+        },
         |request_id| {
             let mut digest = Sha256::new();
             digest.update(b"holon.control-prompt-attachment.v1\0");
