@@ -2,9 +2,10 @@
 //! for Telegram exclusive Push (`#5619`).
 //!
 //! Point `HOLON_TEST_TELEGRAM_PUSH_MCP_JS` at a built `agentinbox`
-//! `plugins/telegram-mcp/dist/src/server.js` (e.g. `agentinbox#389`) to run the
-//! full real-plugin verification matrix. When unset, tests exit early so offline
-//! CI runs without an `agentinbox` checkout remain green.
+//! `plugins/telegram-mcp/dist/src/server.js` pinned in
+//! `tests/mcp_event_plugin/fixtures/exclusive-push/plugin-pin.json` to run the
+//! full real-plugin verification matrix. Missing env fails closed (never skips
+//! silently).
 
 use super::*;
 use anyhow::{ensure, Context, Result};
@@ -14,7 +15,7 @@ use chrono::Utc;
 use holon::host::RuntimeHost;
 use holon::mcp::{
     subscriptions::{
-        exclusive_lease::{ExclusiveCollectorMode, ExclusivePushAdmissionPolicy},
+        exclusive_lease::ExclusivePushAdmissionPolicy,
         server_host::{
             EventItem, GapPersistHook, ServerHostTuning, StreamDeliveryHook, StreamHookDecision,
         },
@@ -439,6 +440,7 @@ async fn build_tg_push_host(
     inbox_cfg: Option<InboxConfig>,
 ) -> Result<RuntimeHost> {
     let mut config_file = HolonConfigFile::default();
+    config_file.model.default = Some("openai/gpt-5.4".to_owned());
     config_file.connectors = connectors;
     save_persisted_config_at(&persisted_config_path(home), &config_file)?;
 
@@ -751,6 +753,56 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     let rpcs = read_rpc_method_counts(&rpc_log);
     assert_eq!(rpcs.get("events/resolve").copied().unwrap_or(0), 0);
     assert_eq!(rpcs.get("events/stream").copied().unwrap_or(0), 0);
+
+    // 2d. Live admission revocation (S7): once a Push stream is Active,
+    //     revoking exclusive Push admission MUST stop the active stream on the
+    //     auth-recheck loop and release the exclusive lease cleanly!
+    let sub_live = host
+        .mcp_add_subscription(
+            "default",
+            McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".to_owned(),
+                connector_id: Some("tg-main".to_owned()),
+                arguments: serde_json::from_value(json!({ "chatId": -1001 }))?,
+                delivery: Some(McpDeliveryPreference::Stream),
+                ..Default::default()
+            },
+        )
+        .await?;
+    wait_for_cond(
+        "live Telegram Push stream active before admission revocation",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = sub_live.binding_id.clone();
+            async move {
+                Ok(host.mcp_subscription_status("default", &bid).await?.status
+                    == BindingStatus::Active)
+            }
+        },
+    )
+    .await?;
+    host.mcp_try_set_exclusive_push_admission(ExclusivePushAdmissionPolicy::deny_all())?;
+    wait_for_cond(
+        "live admission revocation stops active Push stream and releases lease",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = sub_live.binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                Ok(s.status == BindingStatus::Degraded
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("admission is disabled"))
+                    && host
+                        .mcp_exclusive_coordinator_snapshot()
+                        .iter()
+                        .all(|c| c.state == "vacant"))
+            }
+        },
+    )
+    .await?;
 
     host.shutdown_mcp_host().await;
     api_task.abort();
@@ -1880,6 +1932,34 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         .expect("active collect slot")
         .exclusive_host_key
         .clone();
+
+    // 3a. R2-B1 preflight preservation: calling migration while `tg-mig` still
+    //     points at the legacy Collect plugin (no Push `events/stream` support)
+    //     MUST refuse BEFORE stopping the active legacy Collect host!
+    let preflight_mig_err = host
+        .mcp_migrate_exclusive_connector_to_push("tg-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(preflight_mig_err, McpHostError::UnsupportedCapability(_)),
+        "migration against legacy non-push plugin must fail preflight: {preflight_mig_err:?}"
+    );
+    mock.enqueue(tg_push_message(
+        70020,
+        -3001,
+        "supergroup",
+        "legacy alive after failed migration preflight",
+    ));
+    wait_for_cond(
+        "legacy Collect remains alive after failed migration preflight",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 2) }
+        },
+    )
+    .await?;
+
     // Update connector config to candidate Push plugin:
     let mut cfg_file = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_file.connectors.instances.insert(
@@ -1930,19 +2010,19 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         "migration must preserve binding_generation so committed/pending data stay intact"
     );
 
-    // Deliver a fresh event on Push and verify old committed event 7001 is STILL preserved!
+    // Deliver a fresh event on Push and verify old committed events are STILL preserved!
     mock.enqueue(tg_push_message(
-        7003,
+        70030,
         -3001,
         "supergroup",
         "post-migration push event",
     ));
     wait_for_cond(
-        "Push delivers 7003 preserving 7001",
+        "Push delivers 70030 preserving prior events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 2) }
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 3) }
         },
     )
     .await?;
@@ -2008,17 +2088,44 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     )
     .await?;
     mock.enqueue(tg_push_message(
-        7004,
+        70040,
         -3001,
         "supergroup",
         "post-restart push event",
     ));
     wait_for_cond(
-        "restarted Push delivers 7004 preserving 7001+7003",
+        "restarted Push delivers 70040 preserving prior events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 3) }
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 4) }
+        },
+    )
+    .await?;
+
+    // 3c. R2-B2 rollback preflight preservation: calling rollback while `tg-mig`
+    //     still points at the Push plugin (not yet downgraded to legacy Collect)
+    //     MUST refuse BEFORE stopping the active Push worker!
+    let preflight_rb_err = host
+        .mcp_rollback_exclusive_connector_to_collect("tg-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(preflight_rb_err, McpHostError::UnsupportedCapability(_)),
+        "rollback against non-legacy push plugin must fail preflight: {preflight_rb_err:?}"
+    );
+    mock.enqueue(tg_push_message(
+        70045,
+        -3001,
+        "supergroup",
+        "push alive after failed rollback preflight",
+    ));
+    wait_for_cond(
+        "Push remains alive after failed rollback preflight",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 5) }
         },
     )
     .await?;
@@ -2030,13 +2137,9 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     host.mcp_pause_subscription("default", &sub_legacy.binding_id)
         .await?;
     let coord = host.mcp_exclusive_coordinator();
-    let active_gen = coord.last_generation(&host_key_str);
-    coord.mark_stop_unconfirmed(
-        &host_key_str,
-        active_gen,
-        ExclusiveCollectorMode::StandardPush,
-        None,
-    );
+    let unconfirmed_lease = coord.acquire_legacy_collect(&host_key_str)?;
+    let active_gen = unconfirmed_lease.generation();
+    unconfirmed_lease.mark_stop_unconfirmed();
     let rb_blocked = host
         .mcp_rollback_exclusive_connector_to_collect("tg-mig")
         .await
@@ -2089,17 +2192,17 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     );
 
     mock.enqueue(tg_push_message(
-        7005,
+        70050,
         -3001,
         "supergroup",
         "post-rollback collect event",
     ));
     wait_for_cond(
-        "rolled-back Collect delivers 7005 preserving 7001+7003+7004",
+        "rolled-back Collect delivers 70050 preserving all prior events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 4) }
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 6) }
         },
     )
     .await?;

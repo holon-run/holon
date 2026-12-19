@@ -234,21 +234,56 @@ fn commit_fence_linearizes_lock_live_against_fence_active_lease() {
     let coord_clone = coord.clone();
     let bot_clone = bot.clone();
     let gen = guard.generation();
-    let fenced_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let fenced_clone = fenced_flag.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
         coord_clone.fence_active_lease(&bot_clone, gen);
-        fenced_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        done_tx.send(()).unwrap();
     });
-    // While commit_guard is held, fence_active_lease cannot complete.
-    std::thread::sleep(std::time::Duration::from_millis(25));
-    assert!(!fenced_flag.load(std::sync::atomic::Ordering::SeqCst));
+    // Wait deterministically until the worker thread is about to enter fence_active_lease;
+    // while commit_guard is held, fence_active_lease cannot complete.
+    started_rx.recv().unwrap();
+    assert!(matches!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     drop(commit_guard);
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("fence_active_lease completes once commit_guard drops");
     handle.join().unwrap();
-    assert!(fenced_flag.load(std::sync::atomic::Ordering::SeqCst));
     // Once fence_active_lease returned, lock_live must reject immediately.
     assert!(fence.lock_live().is_none());
     assert!(guard.release_confirmed());
+}
+
+#[test]
+fn mark_stop_unconfirmed_does_not_resurrect_vacant_slot() {
+    let coord = ExclusiveCollectorCoordinator::new();
+    let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "666666");
+    let k1 = instance_key("tg-vacant", 4);
+
+    // Calling mark_stop_unconfirmed on a Vacant slot (e.g., after the lease
+    // already released cleanly) MUST NOT poison the slot into StopUnconfirmed.
+    coord.mark_stop_unconfirmed(
+        &bot,
+        1,
+        ExclusiveCollectorMode::StandardPush,
+        Some(k1.clone()),
+    );
+    assert!(!coord.is_stop_unconfirmed(&bot));
+    let guard = coord.acquire_standard_push(&bot, &k1).unwrap();
+    assert_eq!(guard.generation(), 1);
+    assert!(guard.release_confirmed());
+
+    // Even after a real lease has cleanly released back to Vacant, a stale
+    // mark_stop_unconfirmed must NOT resurrect StopUnconfirmed.
+    coord.mark_stop_unconfirmed(&bot, 1, ExclusiveCollectorMode::StandardPush, Some(k1));
+    assert!(!coord.is_stop_unconfirmed(&bot));
+    let next = coord.acquire_legacy_collect(&bot).unwrap();
+    assert_eq!(next.generation(), 2);
+    next.release_confirmed();
 }
 
 #[test]

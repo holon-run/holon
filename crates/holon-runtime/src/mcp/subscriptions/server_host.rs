@@ -471,6 +471,23 @@ impl McpServerHost {
     /// `spec.key`. Concurrent initial acquisitions share a single instance and
     /// single-flight connection startup.
     pub(crate) fn acquire(&self, spec: ServerInstanceSpec) -> InstanceLease {
+        self.acquire_inner(spec, false)
+            .expect("unchecked acquire never fails")
+    }
+
+    /// Atomically acquire a reference-counted lease on `spec.key` ONLY when no
+    /// retired tombstone for `spec.key` is still stopping (`instances` ->
+    /// `stopping` lock order). Returns `Err(())` if a stopping tombstone is
+    /// still active, preventing concurrent duplicate instances.
+    pub(crate) fn try_acquire(&self, spec: ServerInstanceSpec) -> Result<InstanceLease, ()> {
+        self.acquire_inner(spec, true)
+    }
+
+    fn acquire_inner(
+        &self,
+        spec: ServerInstanceSpec,
+        reject_if_stopping: bool,
+    ) -> Result<InstanceLease, ()> {
         let mut instances = self.inner.instances.lock().unwrap();
         if let Some(existing) = instances.get(&spec.key) {
             if !existing.retired.load(Ordering::Acquire) {
@@ -478,11 +495,22 @@ impl McpServerHost {
                 if let Some(idle_cancel) = existing.idle_release_cancel.lock().unwrap().take() {
                     idle_cancel.cancel();
                 }
-                return InstanceLease {
+                return Ok(InstanceLease {
                     host: self.clone(),
                     instance: existing.clone(),
                     released: false,
-                };
+                });
+            }
+        }
+
+        if reject_if_stopping {
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            if let Some(entries) = stopping.get_mut(&spec.key) {
+                entries.retain(|inst| !inst.is_stopped());
+                if !entries.is_empty() {
+                    return Err(());
+                }
+                stopping.remove(&spec.key);
             }
         }
 
@@ -500,6 +528,7 @@ impl McpServerHost {
             ref_count: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
             active_epoch: AtomicU64::new(0),
+            healthy_epoch: AtomicU64::new(0),
             stop: stop.clone(),
             conn_tx: tx,
             conn_watch: rx,
@@ -514,11 +543,11 @@ impl McpServerHost {
         tokio::spawn(run_instance_supervisor(supervisor_inner, supervisor_inst));
 
         instances.insert(instance.key.clone(), instance.clone());
-        InstanceLease {
+        Ok(InstanceLease {
             host: self.clone(),
             instance,
             released: false,
-        }
+        })
     }
 
     fn record_stopping(&self, inst: Arc<ManagedInstance>) {
@@ -753,6 +782,7 @@ struct ActiveEpochState {
     epoch: u64,
     epoch_cancel: Option<CancellationToken>,
     loss_reason: Option<(String, Option<McpSubscriptionFailureKind>)>,
+    min_reconnect_delay: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -788,6 +818,10 @@ struct ManagedInstance {
     ref_count: AtomicUsize,
     retired: AtomicBool,
     active_epoch: AtomicU64,
+    /// Last connection epoch that reached active stream delivery (used so
+    /// supervisor backoff only resets after real stream progress, never on
+    /// mere connect+discover followed by immediate host-scope rejection).
+    healthy_epoch: AtomicU64,
     stop: CancellationToken,
     conn_tx: watch::Sender<ConnSnapshot>,
     conn_watch: watch::Receiver<ConnSnapshot>,
@@ -829,11 +863,28 @@ impl ManagedInstance {
         summary: &str,
         kind: Option<McpSubscriptionFailureKind>,
     ) {
+        self.report_connection_lost_with_delay(conn_epoch, summary, kind, None);
+    }
+
+    fn report_connection_lost_with_delay(
+        &self,
+        conn_epoch: u64,
+        summary: &str,
+        kind: Option<McpSubscriptionFailureKind>,
+        min_reconnect_delay: Option<Duration>,
+    ) {
         let to_cancel = {
             let mut state = self.epoch_state.lock().unwrap();
             if state.epoch == conn_epoch {
                 if state.loss_reason.is_none() {
                     state.loss_reason = Some((summary.to_owned(), kind));
+                }
+                if let Some(delay) = min_reconnect_delay {
+                    state.min_reconnect_delay = Some(
+                        state
+                            .min_reconnect_delay
+                            .map_or(delay, |prev| prev.max(delay)),
+                    );
                 }
                 state.epoch_cancel.take()
             } else {
@@ -842,6 +893,12 @@ impl ManagedInstance {
         };
         if let Some(token) = to_cancel {
             token.cancel();
+        }
+    }
+
+    fn mark_epoch_healthy(&self, conn_epoch: u64) {
+        if conn_epoch > 0 && self.active_epoch.load(Ordering::Acquire) == conn_epoch {
+            self.healthy_epoch.store(conn_epoch, Ordering::Release);
         }
     }
 }
@@ -930,13 +987,16 @@ impl StreamFence {
         // exclusive commit fence -> SQLite transaction. Keeping this guard held
         // across `ingest_stream_batch_if_current` linearizes commits against
         // `fence_active_lease`, lease release, and `mark_stop_unconfirmed`.
-        let exclusive_guard = match &self.exclusive_fence {
-            Some(exclusive_fence) => Some(
+        let exclusive_guard = match (&self.exclusive_source, &self.exclusive_fence) {
+            (_, Some(exclusive_fence)) => Some(
                 exclusive_fence
                     .lock_live()
                     .ok_or(InboxError::Invalid("stream identity changed"))?,
             ),
-            None => None,
+            // Defensive fail-closed: an admitted exclusive Push fence MUST
+            // carry its `ExclusiveLeaseFence`.
+            (Some(_), None) => return Err(InboxError::Invalid("stream identity changed")),
+            (None, None) => None,
         };
         Ok((cred_guard, exclusive_guard))
     }
@@ -971,6 +1031,25 @@ impl InstanceLease {
     ) {
         self.instance
             .report_connection_lost(conn_epoch, summary, kind);
+    }
+
+    fn report_connection_lost_with_delay(
+        &self,
+        conn_epoch: u64,
+        summary: &str,
+        kind: Option<McpSubscriptionFailureKind>,
+        min_reconnect_delay: Option<Duration>,
+    ) {
+        self.instance.report_connection_lost_with_delay(
+            conn_epoch,
+            summary,
+            kind,
+            min_reconnect_delay,
+        );
+    }
+
+    fn mark_epoch_healthy(&self, conn_epoch: u64) {
+        self.instance.mark_epoch_healthy(conn_epoch);
     }
 
     /// Release this lease and, if this was the last reference (and no idle
@@ -1201,9 +1280,9 @@ async fn run_instance_supervisor(inner: Arc<ServerHostInner>, instance: Arc<Mana
             state.epoch = epoch;
             state.epoch_cancel = Some(epoch_cancel.clone());
             state.loss_reason = None;
+            state.min_reconnect_delay = None;
         }
         instance.active_epoch.store(epoch, Ordering::Release);
-        backoff = inner.tuning.lock().unwrap().initial_restart_backoff;
 
         let conn_arc: Arc<dyn MultiplexedEventConnection> = Arc::from(conn);
         let snapshot = ConnectedInstance {
@@ -1225,10 +1304,10 @@ async fn run_instance_supervisor(inner: Arc<ServerHostInner>, instance: Arc<Mana
 
         // Invalidate this epoch before closing so no late commits slip through.
         instance.active_epoch.store(0, Ordering::Release);
-        let loss_reason = {
+        let (loss_reason, min_reconnect_delay) = {
             let mut state = instance.epoch_state.lock().unwrap();
             state.epoch_cancel.take();
-            state.loss_reason.take()
+            (state.loss_reason.take(), state.min_reconnect_delay.take())
         };
 
         let _ = conn_arc.close().await;
@@ -1246,11 +1325,18 @@ async fn run_instance_supervisor(inner: Arc<ServerHostInner>, instance: Arc<Mana
             kind,
         });
 
-        let max_backoff = inner.tuning.lock().unwrap().max_restart_backoff;
+        let (initial_backoff, max_backoff) = {
+            let t = inner.tuning.lock().unwrap();
+            (t.initial_restart_backoff, t.max_restart_backoff)
+        };
+        if instance.healthy_epoch.load(Ordering::Acquire) == epoch {
+            backoff = initial_backoff;
+        }
+        let sleep_delay = min_reconnect_delay.map_or(backoff, |d| d.max(backoff));
         tokio::select! {
             biased;
             _ = instance.stop.cancelled() => break,
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(sleep_delay) => {}
         }
         backoff = (backoff * 2).min(max_backoff);
     }
@@ -1848,8 +1934,35 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
             None
         };
 
+        let lease = if verified_exclusive.is_some() {
+            match server_host.try_acquire(spec) {
+                Ok(lease) => lease,
+                Err(()) => {
+                    // Stopping tombstone still active: release newly acquired
+                    // exclusive lease (no instance was created) and retry.
+                    if let Some(ex_lease) = exclusive_lease {
+                        ex_lease.release_confirmed();
+                    }
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        "previous exclusive push instance stop is unconfirmed; refusing to open duplicate instance",
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
+                    )
+                    .await;
+                    if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                        break 'host_loop;
+                    }
+                    outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                    continue 'host_loop;
+                }
+            }
+        } else {
+            server_host.acquire(spec)
+        };
         outer_backoff = tuning.initial_restart_backoff;
-        let lease = server_host.acquire(spec);
         let mut conn_watch = lease.watch();
         let mut last_failed_attempt = 0u64;
         let mut last_disconnected_epoch = 0u64;
@@ -2090,8 +2203,17 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         kind,
                     )
                     .await;
+                    let retry_after = termination
+                        .as_ref()
+                        .and_then(|t| t.retry_after_ms)
+                        .map(Duration::from_millis);
                     if is_host_scope {
-                        lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                        lease.report_connection_lost_with_delay(
+                            connected.conn_epoch,
+                            &summary,
+                            kind,
+                            retry_after,
+                        );
                     }
                     if is_invalid_cursor || !retryable {
                         break 'instance_loop HostLoopAction::Stop;
@@ -2099,10 +2221,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     if is_host_scope {
                         continue 'instance_loop;
                     }
-                    let delay = termination
-                        .as_ref()
-                        .and_then(|t| t.retry_after_ms)
-                        .map(Duration::from_millis)
+                    let delay = retry_after
                         .map(|d| d.max(stream_backoff))
                         .unwrap_or(stream_backoff);
                     if sleep_or_cancel(delay, sub_cfg.expires_at, &cancel).await {
@@ -2227,6 +2346,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 pending_non_replayable_gap = false;
                                 reestablish_baseline = false;
                                 stream_backoff = tuning.initial_restart_backoff;
+                                lease.mark_epoch_healthy(connected.conn_epoch);
                             }
                             Err(CommitError::StopWorker) => {
                                 break 'messages StreamLoopOutcome::Stop;
@@ -2537,8 +2657,17 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         kind,
                     )
                     .await;
+                    let retry_after = termination
+                        .as_ref()
+                        .and_then(|t| t.retry_after_ms)
+                        .map(Duration::from_millis);
                     if is_host_scope {
-                        lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                        lease.report_connection_lost_with_delay(
+                            connected.conn_epoch,
+                            &summary,
+                            kind,
+                            retry_after,
+                        );
                     }
                     if is_invalid_cursor || !retryable {
                         break 'instance_loop HostLoopAction::Stop;
@@ -2546,10 +2675,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     if is_host_scope {
                         continue 'instance_loop;
                     }
-                    let delay = termination
-                        .as_ref()
-                        .and_then(|t| t.retry_after_ms)
-                        .map(Duration::from_millis)
+                    let delay = retry_after
                         .map(|d| d.max(stream_backoff))
                         .unwrap_or(stream_backoff);
                     if sleep_or_cancel(delay, sub_cfg.expires_at, &cancel).await {
@@ -2660,6 +2786,21 @@ async fn persist_cursor_expired_gap_until_saved(
 ) {
     let mut backoff = tuning.initial_restart_backoff;
     loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if expires_at.is_some_and(|exp| Utc::now() >= exp) {
+            retire_subscription(
+                host,
+                owner_agent_id,
+                binding_id,
+                generation,
+                Some(BindingStopReason::Expired),
+                None,
+            )
+            .await;
+            return;
+        }
         if persist_stream_gap(
             host,
             tuning,
@@ -2684,6 +2825,18 @@ async fn persist_cursor_expired_gap_until_saved(
         )
         .await;
         if sleep_or_cancel(backoff, expires_at, cancel).await {
+            return;
+        }
+        if expires_at.is_some_and(|exp| Utc::now() >= exp) {
+            retire_subscription(
+                host,
+                owner_agent_id,
+                binding_id,
+                generation,
+                Some(BindingStopReason::Expired),
+                None,
+            )
+            .await;
             return;
         }
         backoff = (backoff * 2).min(tuning.max_restart_backoff);
@@ -3132,8 +3285,8 @@ pub(super) async fn run_hosted_poll_worker(
             }
         };
 
-        outer_backoff = tuning.initial_restart_backoff;
         let lease = server_host.acquire(spec);
+        outer_backoff = tuning.initial_restart_backoff;
         let mut conn_watch = lease.watch();
         let mut last_failed_attempt = 0u64;
         let mut last_disconnected_epoch = 0u64;

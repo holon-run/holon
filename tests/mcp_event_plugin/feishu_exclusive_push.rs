@@ -16,7 +16,7 @@ use chrono::Utc;
 use holon::host::RuntimeHost;
 use holon::mcp::{
     subscriptions::{
-        exclusive_lease::{ExclusiveCollectorMode, ExclusivePushAdmissionPolicy},
+        exclusive_lease::ExclusivePushAdmissionPolicy,
         server_host::{
             EventItem, GapPersistHook, ServerHostTuning, StreamDeliveryHook, StreamHookDecision,
         },
@@ -677,6 +677,7 @@ async fn build_fs_push_host(
     inbox_cfg: Option<InboxConfig>,
 ) -> Result<RuntimeHost> {
     let mut config_file = HolonConfigFile::default();
+    config_file.model.default = Some("openai/gpt-5.4".to_owned());
     config_file.connectors = connectors;
     save_persisted_config_at(&persisted_config_path(home), &config_file)?;
 
@@ -1442,7 +1443,10 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
     assert_eq!(rpcs_a.get("events/resolve").copied().unwrap_or(0), 0);
     assert_eq!(rpcs_a.get("events/collect").copied().unwrap_or(0), 0);
     assert_eq!(rpcs_a.get("events/poll").copied().unwrap_or(0), 0);
-    assert!(rpcs_a.get("events/stream").copied().unwrap_or(0) >= 10);
+    assert!(
+        rpcs_a.get("events/stream").copied().unwrap_or(0) > 10,
+        "slow-consumer overflow must reopen only the stalled stream while sharing 1 WS: {rpcs_a:?}"
+    );
     assert_eq!(mock_a.total_ws_connections(), 1);
     assert_eq!(mock_b.total_ws_connections(), 1);
 
@@ -1839,6 +1843,31 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
 #[tokio::test]
 async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Result<()> {
     let (node_bin, push_server_js) = resolve_fs_push_plugin().await?;
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_event_plugin/fixtures/feishu-mcp");
+    let pin: Value = serde_json::from_str(&std::fs::read_to_string(
+        fixture_dir.join("plugin-pin.json"),
+    )?)?;
+    let expected_name = pin["packageName"]
+        .as_str()
+        .context("feishu-mcp plugin-pin.json packageName missing")?;
+    let expected_version = pin["packageVersion"]
+        .as_str()
+        .context("feishu-mcp plugin-pin.json packageVersion missing")?;
+    let expected_integrity = pin["integrity"]
+        .as_str()
+        .context("feishu-mcp plugin-pin.json integrity missing")?;
+    let lockfile: Value = serde_json::from_str(&std::fs::read_to_string(
+        fixture_dir.join("package-lock.json"),
+    )?)?;
+    let lock_pkg_key = format!("node_modules/{expected_name}");
+    ensure!(
+        lockfile["packages"][&lock_pkg_key]["version"].as_str() == Some(expected_version)
+            && lockfile["packages"][&lock_pkg_key]["integrity"].as_str()
+                == Some(expected_integrity),
+        "feishu-mcp package-lock.json must match pinned {expected_name}@{expected_version} integrity"
+    );
+
     let legacy_bin = match std::env::var_os("HOLON_TEST_FEISHU_MCP_BIN") {
         Some(path) => PathBuf::from(path),
         None => Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1846,10 +1875,54 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     };
     ensure!(
         legacy_bin.is_file(),
-        "HOLON_TEST_FEISHU_MCP_BIN does not exist at {} (install pinned npm package from \
-         tests/mcp_event_plugin/fixtures/feishu-mcp/; never skips silently)",
+        "HOLON_TEST_FEISHU_MCP_BIN does not exist at {} (install pinned {expected_name}@{expected_version} \
+         from tests/mcp_event_plugin/fixtures/feishu-mcp/; never skips silently)",
         legacy_bin.display()
     );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&legacy_bin)?.permissions().mode();
+        ensure!(
+            mode & 0o111 != 0,
+            "installed Feishu legacy binary is not executable: {}",
+            legacy_bin.display()
+        );
+        let node_modules_dir = legacy_bin
+            .parent()
+            .and_then(Path::parent)
+            .with_context(|| {
+                format!(
+                    "expected installed binary under node_modules/.bin/, got {}",
+                    legacy_bin.display()
+                )
+            })?;
+        let pkg_dir = expected_name
+            .split('/')
+            .fold(node_modules_dir.to_path_buf(), |acc, seg| acc.join(seg));
+        let installed_pkg: Value = serde_json::from_str(
+            &std::fs::read_to_string(pkg_dir.join("package.json")).with_context(|| {
+                format!(
+                    "installed Feishu legacy package manifest missing under {}",
+                    pkg_dir.display()
+                )
+            })?,
+        )?;
+        ensure!(
+            installed_pkg["name"].as_str() == Some(expected_name)
+                && installed_pkg["version"].as_str() == Some(expected_version),
+            "installed Feishu legacy package mismatch: expected {expected_name}@{expected_version}, got {:?}@{:?}",
+            installed_pkg["name"],
+            installed_pkg["version"]
+        );
+        let canonical_pkg = std::fs::canonicalize(&pkg_dir)?;
+        let canonical_bin = std::fs::canonicalize(&legacy_bin)?;
+        ensure!(
+            canonical_bin != canonical_pkg && canonical_bin.starts_with(&canonical_pkg),
+            "installed Feishu legacy binary {} resolves outside package directory ({})",
+            legacy_bin.display(),
+            canonical_bin.display()
+        );
+    }
 
     let tmp = tempfile::tempdir()?;
     let legacy_rpc_log = tmp.path().join("rpc-fs-legacy.jsonl");
@@ -2022,6 +2095,37 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     host.mcp_remove_subscription("peer-alias-agent", &sub_peer.binding_id)
         .await?;
 
+    // 3a. R2-B1 preflight preservation: migration against legacy non-push plugin
+    //     MUST refuse BEFORE stopping the active legacy Collect WS!
+    let preflight_mig_err = host
+        .mcp_migrate_exclusive_connector_to_push("fs-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(preflight_mig_err, McpHostError::UnsupportedCapability(_)),
+        "Feishu migration against legacy non-push plugin must fail preflight: {preflight_mig_err:?}"
+    );
+    mock.push_event(
+        "mig-1b",
+        &fs_message_envelope(
+            "ev_mig_1b",
+            "om_mig_1b",
+            "oc_mig",
+            "group",
+            "legacy alive after failed preflight",
+            &[],
+        ),
+    );
+    fs_wait_for(
+        "legacy Collect remains alive after failed Feishu migration preflight",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 2) }
+        },
+    )
+    .await?;
+
     // Explicit Collect -> Push migration!
     let mut cfg_file = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_file.connectors.instances.insert(
@@ -2065,11 +2169,11 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         &fs_message_envelope("ev_mig_2", "om_mig_2", "oc_mig", "group", "new push", &[]),
     );
     fs_wait_for(
-        "Push delivers ev_mig_2 preserving ev_mig_1",
+        "Push delivers ev_mig_2 preserving ev_mig_1+ev_mig_1b",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 2) }
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 3) }
         },
     )
     .await?;
@@ -2153,11 +2257,43 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         ),
     );
     fs_wait_for(
-        "restarted Feishu Push delivers ev_mig_2b preserving ev_mig_1+ev_mig_2",
+        "restarted Feishu Push delivers ev_mig_2b preserving prior events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 3) }
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 4) }
+        },
+    )
+    .await?;
+
+    // 3c. R2-B2 rollback preflight preservation: calling rollback while `fs-mig`
+    //     still points at the Push plugin (not yet downgraded to legacy Collect)
+    //     MUST refuse BEFORE stopping the active Push WS!
+    let preflight_rb_err = host
+        .mcp_rollback_exclusive_connector_to_collect("fs-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(preflight_rb_err, McpHostError::UnsupportedCapability(_)),
+        "Feishu rollback against non-legacy push plugin must fail preflight: {preflight_rb_err:?}"
+    );
+    mock.push_event(
+        "mig-2c",
+        &fs_message_envelope(
+            "ev_mig_2c",
+            "om_mig_2c",
+            "oc_mig",
+            "group",
+            "push alive after failed rollback preflight",
+            &[],
+        ),
+    );
+    fs_wait_for(
+        "Push remains alive after failed Feishu rollback preflight",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 5) }
         },
     )
     .await?;
@@ -2168,8 +2304,9 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     host.mcp_pause_subscription("default", &sub_legacy.binding_id)
         .await?;
     let coord = host.mcp_exclusive_coordinator();
-    let gen = coord.last_generation(&host_key);
-    coord.mark_stop_unconfirmed(&host_key, gen, ExclusiveCollectorMode::StandardPush, None);
+    let unconfirmed_lease = coord.acquire_legacy_collect(&host_key)?;
+    let gen = unconfirmed_lease.generation();
+    unconfirmed_lease.mark_stop_unconfirmed();
     let rb_blocked = host
         .mcp_rollback_exclusive_connector_to_collect("fs-mig")
         .await
@@ -2265,11 +2402,11 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         ),
     );
     fs_wait_for(
-        "rolled-back Collect delivers ev_mig_3 preserving ev_mig_1+ev_mig_2+ev_mig_2b",
+        "rolled-back Collect delivers ev_mig_3 preserving all prior events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 4) }
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 6) }
         },
     )
     .await?;

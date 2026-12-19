@@ -427,8 +427,8 @@ async fn verify_feishu_identity(
     // verify it matches `FEISHU_APP_ID`.
     if let Some(reported_app_id) = bot_obj
         .get("app_id")
-        .or_else(|| info_body.get("app_id"))
         .and_then(Value::as_str)
+        .or_else(|| info_body.get("app_id").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {

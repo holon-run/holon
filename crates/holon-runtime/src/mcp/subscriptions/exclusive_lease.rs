@@ -371,20 +371,22 @@ impl ExclusiveCollectorCoordinator {
     /// Mark an exclusive host key as `StopUnconfirmed` for `expected_generation`,
     /// refusing any new collector until stop is confirmed for that generation.
     ///
-    /// Never clobbers a newer generation and never erases live `StandardPush`
-    /// holder counts (increments `unconfirmed_exits` while holders remain).
+    /// Never clobbers a newer generation, never resurrects an already-released
+    /// `Vacant` slot (preventing late/stale calls from creating permanent
+    /// deadlocks), and never erases live `StandardPush` holder counts.
     pub fn mark_stop_unconfirmed(
         &self,
         host_key: &ExclusiveHostKey,
         expected_generation: u64,
-        previous_mode: ExclusiveCollectorMode,
+        _previous_mode: ExclusiveCollectorMode,
         instance_key: Option<ServerInstanceKey>,
     ) {
         let fence = self.commit_fence_for(host_key);
         let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
-        let entry = slots.entry(host_key.clone()).or_insert_with(SlotEntry::new);
-        let current_last_gen = entry.next_generation.saturating_sub(1);
+        let Some(entry) = slots.get_mut(host_key) else {
+            return;
+        };
         match &mut entry.state {
             SlotState::LegacyCollect { generation, .. } if *generation == expected_generation => {
                 entry.state = SlotState::StopUnconfirmed {
@@ -411,16 +413,6 @@ impl ExclusiveCollectorCoordinator {
                     };
                 }
             }
-            SlotState::Vacant if current_last_gen <= expected_generation => {
-                if entry.next_generation <= expected_generation {
-                    entry.next_generation = expected_generation.saturating_add(1);
-                }
-                entry.state = SlotState::StopUnconfirmed {
-                    generation: expected_generation,
-                    previous_mode,
-                    instance_key,
-                };
-            }
             SlotState::StopUnconfirmed {
                 generation,
                 instance_key: existing_key,
@@ -436,12 +428,16 @@ impl ExclusiveCollectorCoordinator {
 
     /// Clear `StopUnconfirmed` back to `Vacant` ONLY when the slot is in
     /// `StopUnconfirmed` (all holders exited) AND its generation matches
-    /// `expected_generation`. Returns `true` if cleared.
+    /// `expected_generation`. Acquires the per-host-key `commit_fence` before
+    /// `slots` so late `mark_stop_unconfirmed` calls cannot race with or
+    /// overwrite confirmation. Returns `true` if cleared.
     pub fn confirm_unconfirmed_stop(
         &self,
         host_key: &ExclusiveHostKey,
         expected_generation: u64,
     ) -> bool {
+        let fence = self.commit_fence_for(host_key);
+        let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         if let Some(entry) = slots.get_mut(host_key) {
             if matches!(
@@ -457,22 +453,42 @@ impl ExclusiveCollectorCoordinator {
 
     /// Automatically confirm any `StopUnconfirmed` StandardPush slot bound to
     /// `instance_key` once all stopping supervisors for `instance_key` have
-    /// exited. Returns the number of slots cleared.
+    /// exited. Serializes via each matching slot's `commit_fence` before
+    /// mutating `slots`. Returns the number of slots cleared.
     pub fn confirm_unconfirmed_stop_for_instance(&self, instance_key: &ServerInstanceKey) -> usize {
-        let mut slots = self.slots.lock().unwrap();
+        let candidates: Vec<(ExclusiveHostKey, u64, Arc<Mutex<()>>)> = {
+            let slots = self.slots.lock().unwrap();
+            slots
+                .iter()
+                .filter_map(|(host_key, entry)| match &entry.state {
+                    SlotState::StopUnconfirmed {
+                        generation,
+                        previous_mode: ExclusiveCollectorMode::StandardPush,
+                        instance_key: Some(k),
+                    } if k == instance_key => {
+                        Some((host_key.clone(), *generation, entry.commit_fence.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         let mut cleared = 0usize;
-        for entry in slots.values_mut() {
-            let matches_inst = matches!(
-                &entry.state,
-                SlotState::StopUnconfirmed {
-                    previous_mode: ExclusiveCollectorMode::StandardPush,
-                    instance_key: Some(k),
-                    ..
-                } if k == instance_key
-            );
-            if matches_inst {
-                entry.state = SlotState::Vacant;
-                cleared += 1;
+        for (host_key, expected_gen, fence) in candidates {
+            let _fence_guard = fence.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(entry) = slots.get_mut(&host_key) {
+                let still_matches = matches!(
+                    &entry.state,
+                    SlotState::StopUnconfirmed {
+                        generation,
+                        previous_mode: ExclusiveCollectorMode::StandardPush,
+                        instance_key: Some(k),
+                    } if *generation == expected_gen && k == instance_key
+                );
+                if still_matches {
+                    entry.state = SlotState::Vacant;
+                    cleared += 1;
+                }
             }
         }
         cleared

@@ -428,11 +428,29 @@ pub(crate) struct McpHostState {
 
 impl Default for McpHostState {
     fn default() -> Self {
+        Self::with_admission(
+            subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all(),
+        )
+    }
+}
+
+impl McpHostState {
+    pub(crate) fn for_home(home_dir: &std::path::Path) -> Self {
+        let admission = load_persisted_exclusive_push_admission(home_dir)
+            .unwrap_or_else(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all);
+        Self::with_admission(admission)
+    }
+
+    fn with_admission(
+        admission: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+    ) -> Self {
         let exclusive_coordinator =
             subscriptions::exclusive_lease::ExclusiveCollectorCoordinator::default();
+        let mut tuning = subscriptions::server_host::ServerHostTuning::default();
+        tuning.exclusive_push_admission = admission;
         let server_host = subscriptions::McpServerHost::with_exclusive_coordinator(
             Arc::new(subscriptions::server_host::UxcEventServerFactory),
-            subscriptions::server_host::ServerHostTuning::default(),
+            tuning,
             exclusive_coordinator.clone(),
         );
         Self {
@@ -498,17 +516,15 @@ pub(crate) fn save_persisted_exclusive_push_admission(
     Ok(())
 }
 
-/// Return the effective exclusive Push admission policy for `host`.
-///
-/// Treats a persisted `$HOLON_HOME/mcp-exclusive-push-admission.json` as
-/// authoritative across daemon restarts and live revocations, falling back to
-/// in-memory tuning (default `deny_all()`) only when the file does not exist.
+/// Return the authoritative in-process exclusive Push admission policy for
+/// `host`. Loaded once from `$HOLON_HOME/mcp-exclusive-push-admission.json` on
+/// host startup (defaulting fail-closed to `deny_all()`) and updated atomically
+/// by [`RuntimeHost::mcp_try_set_exclusive_push_admission`], avoiding hot-path
+/// disk reads on every stream commit and ensuring revocation stays fail-closed
+/// even when disk writes fail.
 pub(crate) fn effective_exclusive_push_admission(
     host: &RuntimeHost,
 ) -> subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy {
-    if let Some(persisted) = load_persisted_exclusive_push_admission(&host.config().home_dir) {
-        return persisted;
-    }
     host.inner
         .mcp_host
         .server_host
@@ -670,17 +686,50 @@ impl RuntimeHost {
     /// Configure explicit opt-in admission policy for exclusive standard Push
     /// sources (defaults to denying all; intended for isolated verification
     /// and explicitly approved cutovers). Persists atomically under
-    /// `$HOLON_HOME` so migrated Push bindings survive daemon restarts and
-    /// revocations take effect immediately.
+    /// `$HOLON_HOME` and fails closed on write errors: tightening/revocation
+    /// always takes immediate in-process effect while widening is refused if
+    /// persistence fails.
+    pub fn mcp_try_set_exclusive_push_admission(
+        &self,
+        policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+    ) -> Result<(), McpHostError> {
+        match save_persisted_exclusive_push_admission(&self.config().home_dir, policy) {
+            Ok(()) => {
+                self.inner
+                    .mcp_host
+                    .server_host
+                    .set_exclusive_push_admission(policy);
+                Ok(())
+            }
+            Err(err) => {
+                // Fail-closed: always apply any tightening/revocation in-memory
+                // immediately, and never widen admission if persistence failed.
+                let current = self
+                    .inner
+                    .mcp_host
+                    .server_host
+                    .tuning()
+                    .exclusive_push_admission;
+                let tightened = subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy {
+                    allow_telegram: current.allow_telegram && policy.allow_telegram,
+                    allow_feishu: current.allow_feishu && policy.allow_feishu,
+                };
+                self.inner
+                    .mcp_host
+                    .server_host
+                    .set_exclusive_push_admission(tightened);
+                Err(err)
+            }
+        }
+    }
+
+    /// Convenience wrapper around [`Self::mcp_try_set_exclusive_push_admission`]
+    /// preserving the fail-closed in-process tightening semantics.
     pub fn mcp_set_exclusive_push_admission(
         &self,
         policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
     ) {
-        let _ = save_persisted_exclusive_push_admission(&self.config().home_dir, policy);
-        self.inner
-            .mcp_host
-            .server_host
-            .set_exclusive_push_admission(policy);
+        let _ = self.mcp_try_set_exclusive_push_admission(policy);
     }
 
     /// Return a handle to the managed [`subscriptions::McpServerHost`] for

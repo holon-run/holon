@@ -982,6 +982,7 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         .map_err(McpHostError::Storage)?;
 
     if !stop_confirmed {
+        let mut unconfirmed_keys = Vec::new();
         for binding in &bindings {
             if let Ok(parsed) = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
                 binding.spec.config.clone(),
@@ -996,15 +997,18 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                                 .mcp_host
                                 .exclusive_coordinator
                                 .last_generation(&host_key);
-                            host.inner
-                                .mcp_host
-                                .exclusive_coordinator
-                                .mark_stop_unconfirmed(
-                                    &host_key,
-                                    last_gen.max(1),
-                                    exclusive_lease::ExclusiveCollectorMode::StandardPush,
-                                    None,
-                                );
+                            if last_gen > 0 {
+                                host.inner
+                                    .mcp_host
+                                    .exclusive_coordinator
+                                    .mark_stop_unconfirmed(
+                                        &host_key,
+                                        last_gen,
+                                        exclusive_lease::ExclusiveCollectorMode::StandardPush,
+                                        None,
+                                    );
+                                unconfirmed_keys.push((host_key, last_gen));
+                            }
                         }
                     }
                     record_health_degraded(
@@ -1018,6 +1022,24 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                     .await;
                 }
             }
+        }
+        if !unconfirmed_keys.is_empty() {
+            let bg_server_host = host.inner.mcp_host.server_host.clone();
+            let bg_coord = host.inner.mcp_host.exclusive_coordinator.clone();
+            let bg_conn = connector_id.to_owned();
+            tokio::spawn(async move {
+                loop {
+                    if bg_server_host
+                        .evict_connector_confirmed(&bg_conn, std::time::Duration::from_secs(5))
+                        .await
+                    {
+                        break;
+                    }
+                }
+                for (host_key, gen) in unconfirmed_keys {
+                    let _ = bg_coord.confirm_unconfirmed_stop(&host_key, gen);
+                }
+            });
         }
         return Err(McpHostError::SourceConflict(format!(
             "failed to confirm stop for connector '{connector_id}'; refusing to restart subscriptions"
