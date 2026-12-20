@@ -448,7 +448,14 @@ async fn exec_command_boundary_zero_budget_large_stream_and_multibyte_batch() ->
     )?;
     let mut config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))?;
     config.user_home_dir = Some(dir.path().to_path_buf());
-    let host = RuntimeHost::new(config)?;
+    let provider = Arc::new(SpillAndTelemetryProvider {
+        calls: Mutex::new(0),
+        requests: Mutex::new(Vec::new()),
+        exec_script: String::new(),
+        batch_large_script: String::new(),
+        batch_small_cmd: String::new(),
+    });
+    let host = RuntimeHost::new_with_provider(config, provider)?;
     host.ensure_default_agent_identity()?;
     let runtime = host.default_runtime().await?;
     let workspace = dir.path().join("workspace");
