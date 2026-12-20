@@ -853,12 +853,12 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 27947,
-      "rendered_system_estimated_tokens": 7143,
-      "shared_prefix_chars": 23329,
-      "shared_prefix_estimated_tokens": 5969,
-      "shared_prefix_fingerprint": "2395ae34c0c5c41a18215ad9ad77e13c377a4ca85ab9fa03c5c28a4d5f287976",
-      "shared_prefix_sections": 15,
+      "rendered_system_chars": 28779,
+      "rendered_system_estimated_tokens": 7359,
+      "shared_prefix_chars": 24161,
+      "shared_prefix_estimated_tokens": 6185,
+      "shared_prefix_fingerprint": "c60482a07ce2d3839ac3a470b36580a1fff5aa7bde32e2d3e2875251ffeed14e",
+      "shared_prefix_sections": 16,
       "system_sections": [
         {
           "chars": 180,
@@ -946,6 +946,14 @@
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
+          "stability": "stable"
+        },
+        {
+          "chars": 807,
+          "estimated_tokens": 210,
+          "id": "tool_work_item_read",
+          "layout": "shared_prefix",
+          "name": "tool_work_item_read",
           "stability": "stable"
         },
         {
@@ -1053,9 +1061,9 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 18,
-      "tool_description_chars": 12890,
-      "tool_description_estimated_tokens": 3308,
+      "tool_count": 20,
+      "tool_description_chars": 16016,
+      "tool_description_estimated_tokens": 4114,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",
@@ -1063,7 +1071,9 @@
         "InvokeAgent",
         "CreateWorkItem",
         "PickWorkItem",
+        "GetWorkItem",
         "GenerateImage",
+        "ListWorkItems",
         "UpdateWorkItem",
         "CompleteWorkItem",
         "MemorySearch",
