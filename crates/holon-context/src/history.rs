@@ -16,7 +16,6 @@ use crate::records::CapturedRecords;
 use crate::render::{
     body_preview, bounded_inline, indent_block, message_body_text, sanitize_inline,
 };
-use crate::turn_local_projection::strip_state_anchor_blocks;
 
 /// Facts that have already been qualified and captured by the runtime.
 pub trait TurnHistoryObservations {
@@ -232,7 +231,7 @@ fn render_recent_turn_brief_line_from_snapshot(
     }
 
     let brief_ref = format!("brief:{}", sanitize_inline(&brief.id));
-    let brief_text = strip_state_anchor_blocks(observations.brief_text(brief));
+    let brief_text = observations.brief_text(brief);
     match mode {
         RecentTurnProjectionMode::Continuity => {
             render_continuity_brief_line(brief, &brief_text, &brief_ref, budget)
@@ -898,7 +897,7 @@ fn render_captured_turn(
             .map(|brief| {
                 let brief_ref = format!("brief:{}", sanitize_inline(&brief.id));
                 let summary = sanitize_inline(&truncate_text(
-                    &strip_state_anchor_blocks(observations.brief_text(brief)).replace('\n', " "),
+                    &observations.brief_text(brief).replace('\n', " "),
                     fallback_limit,
                 ));
                 if summary.is_empty() {
@@ -1358,7 +1357,6 @@ pub fn assistant_round_text_preview(entry: &TranscriptEntry) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let text = strip_state_anchor_blocks(&text);
     (!text.is_empty()).then_some(text)
 }
 

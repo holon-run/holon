@@ -1,16 +1,18 @@
 use super::*;
-use crate::turn_local_projection::tool_summary::{
-    build_round_recap_line, strip_state_anchor_blocks,
-};
+use crate::turn_local_projection::tool_summary::build_round_recap_line;
 
 #[test]
-fn malformed_state_anchor_does_not_hide_visible_tail() {
-    assert_eq!(
-        strip_state_anchor_blocks(
-            "before <state_anchor>visible tail <state_anchor>internal</state_anchor> after",
-        ),
-        "before visible tail  after"
-    );
+fn state_anchor_like_literals_flow_through_projection_unchanged() {
+    // The old `<state_anchor>` text protocol is gone; assistant text is kept
+    // verbatim, including nested/unclosed lookalikes.
+    let literal = "before <state_anchor>visible tail <state_anchor>internal</state_anchor> after";
+    let round = fixture_round(1, literal);
+    let TurnLocalProjectionOutcome::Projection(projection) =
+        project_with_inference_time(&[round], 10_000, "runtime time: test")
+    else {
+        panic!("projection");
+    };
+    assert!(format!("{:?}", projection.conversation).contains(literal));
 }
 
 #[test]

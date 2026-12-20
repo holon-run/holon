@@ -181,7 +181,7 @@ logical cycle:
 
 Compacting raw blocks independently would break that meaning.
 
-### 6.1 Retirement Of Synchronous Private Checkpoint Rounds & In-Round `<state_anchor>`
+### 6.1 Retirement Of Synchronous Private Checkpoint Rounds & In-Round State Protocols
 
 Earlier iterations requested a dedicated synchronous private checkpoint round
 (`round_purpose = "runtime_checkpoint"`, `visibility = "runtime_private"`) at
@@ -193,13 +193,11 @@ the default compaction path:
 - Active turns emit zero extra blocking checkpoint LLM rounds and do not use
   `build_checkpoint_resume_round` or `operator_delivery_pending` follow-up
   prompting.
-- Instead, when either total context usage or active-tail cumulative tool
-  output enters `[75% of trigger, trigger)` and at least 3 rounds have elapsed
-  since the last notice or extracted `<state_anchor>`, the runtime appends a
-  short ephemeral notice (~45 tokens) at the very tail of the request (outside
-  rolling prompt-cache breakpoints and never persisted into
-  `preserved_follow_ups`), asking the model to open its next reply in the same
-  round with a concise `<= 5`-line `<state_anchor>...</state_anchor>`.
+- The retired in-round state-anchor notice/extraction protocol is removed.
+  Active turns do not append private reminder text, parse assistant prose for
+  state-anchor tags, or carry extracted anchor text between compaction epochs.
+  Assistant output is treated as ordinary visible text and is preserved
+  transparently when it enters a recap.
 
 Briefs and assistant rounds remain non-bijective. One turn may produce multiple
 briefs, including WorkItem completion reports, and no rule here introduces a
@@ -216,8 +214,6 @@ struct ActiveCompactionCut {
     cut_round: usize,
     epoch: u64,
     frozen_recap: String,
-    carried_state_anchor: Option<String>,
-    carried_state_anchor_explicit: bool,
 }
 ```
 
@@ -227,7 +223,6 @@ Each continuation projection is built from:
 2. one byte-frozen deterministic 3-part `frozen_recap` covering `rounds[..cut_round]`
 3. preserved real operator follow-ups from `rounds[..cut_round]`
 4. the uncompressed exact active tail `rounds[cut_round..]`
-5. optional ephemeral runtime tail notices (outside rolling cache breakpoints)
 
 Conceptually:
 
@@ -236,7 +231,6 @@ initial context
 + byte-frozen 3-part recap (rounds[..cut_round])
 + preserved operator follow-ups (rounds[..cut_round])
 + active exact tail (rounds[cut_round..], append-only until next trigger)
-+ ephemeral tail (dynamic time, optional 75% <state_anchor> notice)
 ```
 
 Until a watermark trigger is crossed again (or reactive recovery tightens
@@ -270,23 +264,19 @@ hysteresis across both trigger sources:
   `TurnLocalCompactionConstraints` (`min_compacted_rounds`,
   `max_exact_tail_rounds`, `round_tool_output_budgets`), `ActiveCompactionCut`
   monotonically advances to at least the constrained cut lower bound, rebuilds
-  `frozen_recap` once, increments `epoch`, and still evaluates the 75%
-  `<state_anchor>` warning notice independently of the tail cap.
+  `frozen_recap` once and increments `epoch`; no private state-preservation
+  notice is injected.
 
 ## 9. Deterministic 3-Part `frozen_recap`
 
 Whenever `cut_round` advances from `old_cut` to `new_cut`, the runtime builds
 and freezes one deterministic 3-part recap:
 
-1. **State continuity anchor (untrusted model note, blockquote-framed `> ...`)**:
-   prefer the last `<state_anchor>...</state_anchor>` tag in
-   `rounds[old_cut..new_cut]` (tags stripped, control characters removed,
-   bounded to `<= 1,200` chars); if absent and the previous epoch already
-   carried an explicit `<state_anchor>` tag, preserve that explicit tag rather
-   than overwriting it with ordinary prose; otherwise fall back to the last 1–2
-   non-empty `AssistantBlock::Text` segments in `rounds[old_cut..new_cut]`
-   (combined `<= 1,200` chars); if that slice contains only tool calls, carry
-   forward the previous epoch's `carried_state_anchor`.
+1. **Assistant text continuity (untrusted model text, blockquote-framed
+   `> ...`)**: preserve the last 1–2 non-empty `AssistantBlock::Text`
+   segments in `rounds[old_cut..new_cut]` (combined `<= 1,200` chars), with
+   control characters removed. Text is not parsed for private state tags and
+   literal protocol-looking text remains visible.
 2. **Bounded changed files and WorkItem footprint**: deterministic,
    budget-bounded summary over all compacted rounds `rounds[..new_cut]` listing
    deduplicated file paths modified by successful `ApplyPatch` calls (capped at
@@ -333,8 +323,8 @@ calibration:
     in-turn `OpenAiProviderWindow` (and unchanged tool shape), remote compaction
     triggers at `80%` of `prompt_budget_estimated_tokens` (capped at
     `compaction_trigger_estimated_tokens`; `0` disables both state reporting and
-    triggering), the local 75% `<state_anchor>` notice and active-tail
-    tool-output trigger are disabled, and the local hard floor is raised to
+    triggering), the local active-tail tool-output trigger is disabled, and the
+    local hard floor is raised to
     `92%` of `prompt_budget_estimated_tokens`. Remote compaction reports
     `remote_window_effective_tokens` back to the turn loop; while effective
     remote input remains `< 92%`, local compaction never rewrites `conversation`

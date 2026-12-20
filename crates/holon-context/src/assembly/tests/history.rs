@@ -10,7 +10,7 @@ use holon_domain::{
 };
 
 #[test]
-fn recent_history_hides_internal_state_anchor_blocks() {
+fn recent_history_preserves_state_anchor_like_literal_transparently() {
     let entry = TranscriptEntry::new(
         "default",
         TranscriptEntryKind::AssistantRound,
@@ -26,12 +26,16 @@ fn recent_history_hides_internal_state_anchor_blocks() {
 
     assert_eq!(
         assistant_round_text_preview(&entry).as_deref(),
-        Some("Visible result")
+        Some(
+            "<state_anchor>Goal: inspect runtime</state_anchor>\nVisible result"
+                .replace('\n', " ")
+                .as_str()
+        )
     );
 }
 
 #[test]
-fn recent_history_hides_state_anchor_blocks_from_briefs() {
+fn recent_history_preserves_state_anchor_like_literal_from_briefs() {
     let turn_id = "turn-anchor-brief";
     let mut operator = MessageEnvelope::new(
         "default",
@@ -82,7 +86,7 @@ fn recent_history_hides_state_anchor_blocks_from_briefs() {
     .unwrap();
 
     assert!(rendered.contains("Visible brief result"));
-    assert!(!rendered.contains("state_anchor"));
+    assert!(rendered.contains("<state_anchor>Goal: inspect runtime</state_anchor>"));
 }
 
 fn observed_tool(id: &str, name: &str, summary: &str, turn_id: &str) -> ToolContextProjection {

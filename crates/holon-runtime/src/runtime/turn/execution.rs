@@ -69,17 +69,16 @@ use holon_context::turn_local_projection::{
     append_follow_up_user_texts, append_inference_time, build_round_estimated_tokens,
     build_round_estimated_tokens_with_controls, build_turn_budget_warning,
     build_turn_local_projection_with_hysteresis, estimate_round_post_response_tokens,
-    estimate_round_tokens, estimate_tool_specs_tokens, extract_state_anchor_from_round,
-    recovery_tool_output_budget_ladder, strip_state_anchor_blocks, ActiveCompactionCut,
-    ProjectionInputEstimate, StateAnchorNoticeState, TurnLocalCompactionConstraints,
+    estimate_round_tokens, estimate_tool_specs_tokens, recovery_tool_output_budget_ladder,
+    ActiveCompactionCut, ProjectionInputEstimate, TurnLocalCompactionConstraints,
     TurnLocalCompactionStats, TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
 };
 
 fn visible_assistant_text_blocks(text_blocks: &[String]) -> Vec<String> {
     text_blocks
         .iter()
-        .map(|text| strip_state_anchor_blocks(text))
         .filter(|text| !text.is_empty())
+        .cloned()
         .collect()
 }
 
@@ -98,7 +97,6 @@ fn live_input_budget(
     let frame = build_provider_prompt_frame(prompt);
     let tool_overhead = estimate_tool_specs_tokens(tools);
     let mut probe_cut = active_cut.clone();
-    let mut probe_notice = StateAnchorNoticeState::default();
     let projected_baseline = match build_turn_local_projection_with_hysteresis(
         &frame,
         rounds,
@@ -109,14 +107,12 @@ fn live_input_budget(
             keep_recent_budget: context_config.compaction_keep_recent_estimated_tokens,
             tool_output_budget,
             active_tail_tool_output_trigger: None,
-            allow_state_anchor_notice: false,
             remote_window_effective_tokens: None,
         },
         None,
         None,
         constraints,
         &mut probe_cut,
-        &mut probe_notice,
         |estimate, _| estimate.original_tokens,
     ) {
         TurnLocalProjectionOutcome::Projection(projection) => {
@@ -158,7 +154,6 @@ fn compaction_stats_to_json(compaction: &TurnLocalCompactionStats) -> serde_json
         "preserved_artifact_refs": compaction.preserved_artifact_refs,
         "trigger_budget_fallback_applied": compaction.trigger_budget_fallback_applied,
         "strict_fallback_applied": compaction.strict_fallback_applied,
-        "state_anchor_source": compaction.state_anchor_source,
         "last_round_degraded": compaction.last_round_degraded,
     })
 }
@@ -274,7 +269,6 @@ enum ProviderRequestBuild<T> {
 struct ProviderContinuationRequestResources {
     projection_compaction: Option<TurnLocalCompactionStats>,
     candidate_cut: ActiveCompactionCut,
-    candidate_notice_state: StateAnchorNoticeState,
     request_compaction_epoch: u64,
     last_round_degraded: bool,
     tools: Vec<ToolSpec>,
@@ -776,7 +770,6 @@ fn prepare_continuation_context_recovery_candidate(
     )> {
         let prompt_frame = build_provider_prompt_frame(prompt);
         let mut candidate_cut = current_cut.clone();
-        let mut candidate_notice = StateAnchorNoticeState::default();
         let outcome = build_turn_local_projection_with_hysteresis(
             &prompt_frame,
             completed_rounds,
@@ -788,14 +781,12 @@ fn prepare_continuation_context_recovery_candidate(
                 keep_recent_budget,
                 tool_output_budget: default_tool_output_budget,
                 active_tail_tool_output_trigger: Some(usize::MAX),
-                allow_state_anchor_notice: false,
                 remote_window_effective_tokens: None,
             },
             runtime_reminder,
             Some(inference_time),
             candidate_constraints,
             &mut candidate_cut,
-            &mut candidate_notice,
             |estimate, _| estimate.original_tokens,
         );
         let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
@@ -4011,7 +4002,6 @@ struct ProviderResponseState<'a> {
     max_output_recovery_count: &'a mut usize,
     operator_output_recovery_chain: &'a mut bool,
     active_compaction_cut: &'a ActiveCompactionCut,
-    state_anchor_notice_state: &'a mut StateAnchorNoticeState,
 }
 
 struct ProviderResponseContext<'a> {
@@ -4113,7 +4103,6 @@ impl RuntimeHandle {
                 max_output_recovery_count,
                 operator_output_recovery_chain,
                 active_compaction_cut,
-                state_anchor_notice_state,
             } = state;
             let (
                 response,
@@ -5032,9 +5021,6 @@ impl RuntimeHandle {
                         runtime_control_texts: Vec::new(),
                     };
                     append_follow_up_user_texts(&mut round_record, interjections);
-                    if extract_state_anchor_from_round(&round_record).is_some() {
-                        state_anchor_notice_state.record_extracted_round(round_record.round);
-                    }
                     completed_rounds.push(round_record);
                     return Ok(ProviderResponseControl::Continue);
                 }
@@ -6125,9 +6111,6 @@ impl RuntimeHandle {
                 follow_up_user_texts: interjections,
                 runtime_control_texts: Vec::new(),
             };
-            if extract_state_anchor_from_round(&round_record).is_some() {
-                state_anchor_notice_state.record_extracted_round(round_record.round);
-            }
             completed_rounds.push(round_record);
 
             if wait_report_error_delivered {
@@ -6224,7 +6207,6 @@ impl<'a> TurnExecution<'a> {
         let mut context_length_recovery_state = ContextLengthRecoveryState::Unused;
         let mut compaction_constraints = TurnLocalCompactionConstraints::default();
         let mut active_compaction_cut = ActiveCompactionCut::default();
-        let mut state_anchor_notice_state = StateAnchorNoticeState::default();
         let mut remote_compaction_failed_last_round = false;
         let mut last_round_remote_window_eligible = false;
         let mut post_response_remote_compaction_tokens: Option<usize> = None;
@@ -7028,7 +7010,6 @@ impl<'a> TurnExecution<'a> {
                             ProviderContinuationRequestResources {
                                 projection_compaction: recovery.projection_compaction,
                                 candidate_cut: recovery.committed_cut,
-                                candidate_notice_state: state_anchor_notice_state.clone(),
                                 request_compaction_epoch,
                                 last_round_degraded,
                                 tools,
@@ -7100,7 +7081,6 @@ impl<'a> TurnExecution<'a> {
                         let (
                             effective_compaction_trigger,
                             active_tail_tool_output_trigger,
-                            allow_state_anchor_notice,
                             remote_window_effective_tokens,
                         ) = if let Some(remote_state) = remote_window_state {
                             let hard_floor_trigger =
@@ -7115,20 +7095,17 @@ impl<'a> TurnExecution<'a> {
                             (
                                 hard_floor_trigger,
                                 Some(usize::MAX),
-                                false,
                                 remote_effective,
                             )
                         } else {
                             (
                                 context_config.compaction_trigger_estimated_tokens,
                                 None,
-                                true,
                                 None,
                             )
                         };
-                        let (projection, candidate_cut, candidate_notice_state) = loop {
+                        let (projection, candidate_cut) = loop {
                             let mut candidate_cut = active_compaction_cut.clone();
-                            let mut candidate_notice_state = state_anchor_notice_state.clone();
                             let template = fingerprint(&prompt_frame, &request_tools);
                             let candidate_model = turn_model.model.effective_model.as_string();
                             match build_turn_local_projection_with_hysteresis(
@@ -7148,14 +7125,12 @@ impl<'a> TurnExecution<'a> {
                                         .resolved_policy
                                         .tool_output_truncation_estimated_tokens,
                                     active_tail_tool_output_trigger,
-                                    allow_state_anchor_notice,
                                     remote_window_effective_tokens,
                                 },
                                 runtime_reminder.as_deref(),
                                 Some(&inference_time),
                                 &compaction_constraints,
                                 &mut candidate_cut,
-                                &mut candidate_notice_state,
                                 |projection_estimate, epoch| {
                                     projection_estimate
                                         .estimate(input_budget_sample.as_ref().and_then(|sample| {
@@ -7170,7 +7145,7 @@ impl<'a> TurnExecution<'a> {
                                 },
                             ) {
                                 TurnLocalProjectionOutcome::Projection(projection) => {
-                                    break (projection, candidate_cut, candidate_notice_state);
+                                    break (projection, candidate_cut);
                                 }
                                 TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics)
                                     if diagnostics.reason == "minimum_exact_round_unfit"
@@ -7342,7 +7317,6 @@ impl<'a> TurnExecution<'a> {
                             ProviderContinuationRequestResources {
                                 projection_compaction: projection.compaction,
                                 candidate_cut,
-                                candidate_notice_state,
                                 request_compaction_epoch,
                                 last_round_degraded,
                                 tools: request_tools,
@@ -7652,7 +7626,6 @@ impl<'a> TurnExecution<'a> {
                                 compaction_constraints.tighten_from(committed);
                             }
                             active_compaction_cut = request_resources.candidate_cut;
-                            state_anchor_notice_state = request_resources.candidate_notice_state;
                             if context_retry_rejection.is_some()
                                 || matches!(
                                     context_length_recovery_state,
@@ -7877,7 +7850,6 @@ impl<'a> TurnExecution<'a> {
                         max_output_recovery_count: &mut max_output_recovery_count,
                         operator_output_recovery_chain: &mut operator_output_recovery_chain,
                         active_compaction_cut: &active_compaction_cut,
-                        state_anchor_notice_state: &mut state_anchor_notice_state,
                     },
                     provider_round,
                 )

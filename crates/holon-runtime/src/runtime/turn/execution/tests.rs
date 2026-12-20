@@ -23,7 +23,7 @@ use holon_context::turn_local_projection::{
 use serde_json::json;
 
 #[test]
-fn visible_assistant_text_blocks_remove_internal_state_anchor_protocol() {
+fn visible_assistant_text_blocks_preserve_state_anchor_like_literal_text() {
     let blocks = vec![
         "<state_anchor>\nGoal: inspect runtime\n</state_anchor>\nI found the cause.".into(),
         "<state_anchor> </state_anchor>".into(),
@@ -34,9 +34,11 @@ fn visible_assistant_text_blocks_remove_internal_state_anchor_protocol() {
     assert_eq!(
         visible_assistant_text_blocks(&blocks),
         vec![
-            "I found the cause.".to_string(),
+            "<state_anchor>\nGoal: inspect runtime\n</state_anchor>\nI found the cause."
+                .to_string(),
+            "<state_anchor> </state_anchor>".to_string(),
             "The next step is to add a regression test.".to_string(),
-            "The report continues without a closing tag".to_string(),
+            "The report continues <state_anchor>without a closing tag".to_string(),
         ]
     );
 }
