@@ -22,14 +22,4 @@ pub fn digest_secret(secret: &str) -> String {
 
 #[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn digest_is_stable_without_exposing_secret() {
-        let digest = digest_secret("bootstrap-secret");
-        assert_eq!(digest.len(), 64);
-        assert_ne!(digest, "bootstrap-secret");
-        assert_eq!(digest, digest_secret("bootstrap-secret"));
-    }
-}
+mod tests;
