@@ -7,7 +7,7 @@ use crate::types::{
     OperatorMessageStatus, WorkItemRecord,
 };
 
-#[cfg(holon_lib_test_shard = "a")]
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 #[path = "delivery_workspace_tests.rs"]
 mod workspace_tests;
