@@ -828,9 +828,9 @@ impl LocalClient {
         agent_id: &str,
         limit: usize,
         filter: &str,
-    ) -> Result<Vec<WorkItemRecord>> {
+    ) -> Result<serde_json::Value> {
         self.get_json(&format!(
-            "/agents/{agent_id}/work-items?limit={limit}&filter={filter}"
+            "/agents/{agent_id}/work-items?limit={limit}&filter={filter}&format=result"
         ))
         .await
     }

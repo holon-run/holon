@@ -732,6 +732,20 @@ pub async fn work_items(
     Query(query): Query<ActiveHistoryQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
+    if query.format.as_deref() == Some("result") {
+        let limit = query.limit.unwrap_or(50);
+        let runtime = state
+            .host
+            .get_operator_agent(&agent_id)
+            .await
+            .map_err(agent_access_error)?;
+        let value = crate::tool::list_work_items_json(&runtime, query.filter.as_deref(), limit)
+            .await
+            .map_err(error_response)?;
+        return Ok(Json(value).into_response());
+    }
+
+    // Keep the legacy array response as the default for existing HTTP callers.
     let expected_incarnation = conversation::request_incarnation(&headers)?;
     let storage = state
         .host
@@ -762,27 +776,7 @@ pub async fn work_items(
         .await
         .map_err(conversation::conversation_error)?
         .ok_or_else(|| agent_access_error(PublicAgentError::NotFound { agent_id }))?;
-    let work_items = work_queue
-        .items
-        .into_iter()
-        .filter(|item| match query.filter.as_deref() {
-            None | Some("all") => true,
-            Some("current") => item.is_current,
-            Some("open") => item.state != crate::types::WorkItemState::Completed,
-            Some("completed") => item.state == crate::types::WorkItemState::Completed,
-            Some("queued") => {
-                !item.is_current && item.readiness == crate::types::WorkItemReadiness::Runnable
-            }
-            Some("yielded") => item.readiness == crate::types::WorkItemReadiness::Yielded,
-            Some("blocked") => item.readiness == crate::types::WorkItemReadiness::Blocked,
-            Some("waiting_for_operator") => {
-                item.readiness == crate::types::WorkItemReadiness::WaitingForOperator
-            }
-            Some("runnable") => item.is_runnable,
-            Some(_) => false,
-        })
-        .take(limit)
-        .collect::<Vec<_>>();
+    let work_items = work_queue.items.into_iter().take(limit).collect::<Vec<_>>();
     Ok(conversation::bind_response(
         &headers,
         &identity,

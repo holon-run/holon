@@ -642,13 +642,13 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
 }
 
 #[tokio::test]
-async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_replay_and_no_shell() {
+async fn has_shell_hides_cli_backed_tools_and_sections_while_preserving_replay_and_no_shell() {
     use crate::types::{AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect};
 
     let (_home, host, runtime) = host_backed_test_runtime().await;
     let agent_id = runtime.agent_id().await.unwrap();
 
-    // Shell-enabled default agent: 15 fewer model-visible tools than the
+    // Shell-enabled default agent: fewer model-visible tools than the
     // configured ToolRegistry surface (accounting for optional model-backed
     // tools that are absent from this fixture).
     let raw_count = runtime
@@ -667,7 +667,7 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
     assert_eq!(
         raw_count - shell_tools.len(),
         crate::tool::names::SHELL_HIDDEN_MODEL_TOOLS.len(),
-        "shell-enabled default agent must hide exactly the 15 CLI-backed tools"
+        "shell-enabled default agent must hide exactly the CLI-backed tools"
     );
     for &hidden in crate::tool::names::SHELL_HIDDEN_MODEL_TOOLS {
         assert!(
@@ -691,7 +691,14 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
         .await
         .unwrap(),
     ] {
-        for omitted in ["tool_timer", "tool_workspace", "tool_get_agent"] {
+        for omitted in [
+            "tool_timer",
+            "tool_workspace",
+            "tool_get_agent",
+            "tool_task_control",
+            "tool_enqueue",
+            "tool_work_item_read",
+        ] {
             assert!(
                 !preview.system_sections.iter().any(|s| s.name == omitted),
                 "shell-enabled prompt must omit {omitted}"
@@ -731,6 +738,25 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
         .await
         .unwrap();
     assert!(!result.is_error(), "hidden tool must remain dispatchable");
+    let (result, _) = runtime
+        .inner
+        .tools
+        .execute(
+            &runtime,
+            &agent_id,
+            &AuthorityClass::OperatorInstruction,
+            &crate::tool::ToolCall {
+                id: "replay-list-work-items".into(),
+                name: crate::tool::names::LIST_WORK_ITEMS.into(),
+                input: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !result.is_error(),
+        "hidden work item reads must remain dispatchable"
+    );
 
     // No-shell steward profile (CoreAgent + Web, LocalEnvironment denied) retains timers & GetAgent.
     let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
@@ -762,6 +788,13 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
         "EditTimerContent",
         "CancelTimer",
         "GetAgent",
+        "ListTasks",
+        "TaskStatus",
+        "TaskInput",
+        "TaskStop",
+        "Enqueue",
+        "ListWorkItems",
+        "GetWorkItem",
     ] {
         assert!(
             no_shell_tools.iter().any(|tool| tool.name == retained),

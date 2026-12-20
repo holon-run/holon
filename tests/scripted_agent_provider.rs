@@ -9,7 +9,10 @@ use holon::{
         test_support::{ScriptedAgentProvider, ScriptedProviderStep},
         ConversationMessage,
     },
-    types::{AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority},
+    types::{
+        AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect, AuthorityClass,
+        MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+    },
 };
 use holon_memory_index::{IndexStore, MemoryDocument, WriterMetrics};
 use serde_json::json;
@@ -562,6 +565,31 @@ async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Res
     let captured_provider = provider.clone();
     let host = RuntimeHost::new_with_provider(test_config(), Arc::new(provider))?;
     let runtime = host.default_runtime().await?;
+    let mut policy = host
+        .runtime_db()
+        .agent_canonical_relations()
+        .latest("default")?
+        .and_then(|relations| relations.capability_policy)
+        .unwrap();
+    policy.revision += 1;
+    policy.rules = vec![
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::CoreAgent,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::Web,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::LocalEnvironment,
+            effect: AgentPolicyEffect::Allow,
+        },
+    ];
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy)
+        .unwrap();
 
     runtime
         .enqueue(MessageEnvelope::new(
@@ -598,11 +626,11 @@ async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Res
         .iter()
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
-    assert!(first_tool_names.contains(&"ListWorkItems"));
+    assert!(!first_tool_names.contains(&"ListWorkItems"));
     assert!(!first_tool_names.contains(&"GetAgent"));
     assert!(
-        first.prompt_frame.system_prompt.contains("ListWorkItems"),
-        "prompt should include ListWorkItems guidance when ListWorkItems is exposed"
+        !first.prompt_frame.system_prompt.contains("ListWorkItems"),
+        "prompt should omit ListWorkItems guidance when shell hides ListWorkItems"
     );
     assert!(
         !first.prompt_frame.system_prompt.contains("Use GetAgent"),

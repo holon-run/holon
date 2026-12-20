@@ -352,12 +352,12 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25297,
-      "rendered_system_estimated_tokens": 6473,
-      "shared_prefix_chars": 21830,
-      "shared_prefix_estimated_tokens": 5595,
-      "shared_prefix_fingerprint": "b5b3562ff73c4e0bdd569ba9dedb986972edc7d07db89d6606d5a4f0169e4c45",
-      "shared_prefix_sections": 16,
+      "rendered_system_chars": 23634,
+      "rendered_system_estimated_tokens": 6043,
+      "shared_prefix_chars": 20167,
+      "shared_prefix_estimated_tokens": 5164,
+      "shared_prefix_fingerprint": "a849c6a064d1df83486ad62844a7ee48a96056ae743f55f8ab8dbe2c00b0de9a",
+      "shared_prefix_sections": 14,
       "system_sections": [
         {
           "chars": 180,
@@ -437,22 +437,6 @@
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
-          "stability": "stable"
-        },
-        {
-          "chars": 807,
-          "estimated_tokens": 210,
-          "id": "tool_work_item_read",
-          "layout": "shared_prefix",
-          "name": "tool_work_item_read",
-          "stability": "stable"
-        },
-        {
-          "chars": 808,
-          "estimated_tokens": 209,
-          "id": "tool_task_control",
-          "layout": "shared_prefix",
-          "name": "tool_task_control",
           "stability": "stable"
         },
         {
@@ -528,9 +512,9 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 11,
-      "tool_description_chars": 5409,
-      "tool_description_estimated_tokens": 1395,
+      "tool_count": 7,
+      "tool_description_chars": 4174,
+      "tool_description_estimated_tokens": 1078,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -538,22 +522,18 @@
         "WaitFor",
         "CreateWorkItem",
         "UpdateWorkItem",
-        "CompleteWorkItem",
-        "GetWorkItem",
-        "ListWorkItems",
-        "TaskStatus",
-        "TaskStop"
+        "CompleteWorkItem"
       ]
     },
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 25136,
-      "rendered_system_estimated_tokens": 6431,
-      "shared_prefix_chars": 21669,
-      "shared_prefix_estimated_tokens": 5553,
-      "shared_prefix_fingerprint": "a25007449a888e00ad9c0d647f1142880187c7b83fcfded0368ec345d91d3f60",
-      "shared_prefix_sections": 16,
+      "rendered_system_chars": 23473,
+      "rendered_system_estimated_tokens": 6000,
+      "shared_prefix_chars": 20006,
+      "shared_prefix_estimated_tokens": 5122,
+      "shared_prefix_fingerprint": "f9015ed777976e3794a7d8887923df225588fab7ed1a1988a233142f59af9c8f",
+      "shared_prefix_sections": 14,
       "system_sections": [
         {
           "chars": 180,
@@ -636,22 +616,6 @@
           "stability": "stable"
         },
         {
-          "chars": 807,
-          "estimated_tokens": 210,
-          "id": "tool_work_item_read",
-          "layout": "shared_prefix",
-          "name": "tool_work_item_read",
-          "stability": "stable"
-        },
-        {
-          "chars": 808,
-          "estimated_tokens": 209,
-          "id": "tool_task_control",
-          "layout": "shared_prefix",
-          "name": "tool_task_control",
-          "stability": "stable"
-        },
-        {
           "chars": 980,
           "estimated_tokens": 255,
           "id": "tool_exec_command",
@@ -724,9 +688,9 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 11,
-      "tool_description_chars": 5409,
-      "tool_description_estimated_tokens": 1395,
+      "tool_count": 7,
+      "tool_description_chars": 4174,
+      "tool_description_estimated_tokens": 1078,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -734,11 +698,7 @@
         "WaitFor",
         "CreateWorkItem",
         "UpdateWorkItem",
-        "CompleteWorkItem",
-        "GetWorkItem",
-        "ListWorkItems",
-        "TaskStatus",
-        "TaskStop"
+        "CompleteWorkItem"
       ]
     },
     {
@@ -893,12 +853,12 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 30371,
-      "rendered_system_estimated_tokens": 7768,
-      "shared_prefix_chars": 25753,
-      "shared_prefix_estimated_tokens": 6593,
-      "shared_prefix_fingerprint": "8f99b73533012fd8578572e9588342cd4cdc5a7f77520c841efa7d6525bfce08",
-      "shared_prefix_sections": 18,
+      "rendered_system_chars": 27947,
+      "rendered_system_estimated_tokens": 7143,
+      "shared_prefix_chars": 23329,
+      "shared_prefix_estimated_tokens": 5969,
+      "shared_prefix_fingerprint": "2395ae34c0c5c41a18215ad9ad77e13c377a4ca85ab9fa03c5c28a4d5f287976",
+      "shared_prefix_sections": 15,
       "system_sections": [
         {
           "chars": 180,
@@ -973,14 +933,6 @@
           "stability": "stable"
         },
         {
-          "chars": 743,
-          "estimated_tokens": 190,
-          "id": "tool_enqueue",
-          "layout": "shared_prefix",
-          "name": "tool_enqueue",
-          "stability": "stable"
-        },
-        {
           "chars": 456,
           "estimated_tokens": 116,
           "id": "tool_work_item_scheduling",
@@ -994,22 +946,6 @@
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
-          "stability": "stable"
-        },
-        {
-          "chars": 807,
-          "estimated_tokens": 210,
-          "id": "tool_work_item_read",
-          "layout": "shared_prefix",
-          "name": "tool_work_item_read",
-          "stability": "stable"
-        },
-        {
-          "chars": 808,
-          "estimated_tokens": 209,
-          "id": "tool_task_control",
-          "layout": "shared_prefix",
-          "name": "tool_task_control",
           "stability": "stable"
         },
         {
@@ -1117,24 +1053,17 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 25,
-      "tool_description_chars": 17276,
-      "tool_description_estimated_tokens": 4436,
+      "tool_count": 18,
+      "tool_description_chars": 15450,
+      "tool_description_estimated_tokens": 3969,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",
-        "Enqueue",
         "SendAgentMessage",
         "InvokeAgent",
-        "ListTasks",
-        "TaskStatus",
-        "TaskInput",
-        "TaskStop",
         "CreateWorkItem",
         "PickWorkItem",
-        "GetWorkItem",
         "GenerateImage",
-        "ListWorkItems",
         "UpdateWorkItem",
         "CompleteWorkItem",
         "MemorySearch",
