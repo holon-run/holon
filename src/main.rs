@@ -7475,6 +7475,21 @@ async fn wait_for_deletion(
                          Inspect: holon agent status {agent_id}"
                     );
                 }
+                AgentDeletionStatus::Quarantined => {
+                    let reason = job.last_error.as_deref().unwrap_or("unknown error");
+                    let required_input = job
+                        .required_input
+                        .map(|input| format!("{input:?}"))
+                        .unwrap_or_else(|| "unspecified".into());
+                    anyhow::bail!(
+                        "force deletion of agent \"{agent_id}\" is quarantined: {reason}\n\
+                         The identity is no longer admitted, but residue was retained.\n\
+                         Required operator input: {required_input}\n\
+                         Inspect the quarantine evidence: holon agent status {agent_id}\n\
+                         Continue cleanup or repair: holon agent deletions --deletion-id {deletion_id}\n\
+                         Retry force delete: holon agent delete {agent_id} --force --expected-incarnation <n> --yes --reason \"<reason>\""
+                    );
+                }
                 AgentDeletionStatus::Abandoned => {
                     eprintln!(
                         "Deletion for agent \"{agent_id}\" was abandoned; the agent is active again."
