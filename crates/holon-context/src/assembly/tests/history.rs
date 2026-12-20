@@ -26,11 +26,7 @@ fn recent_history_preserves_state_anchor_like_literal_transparently() {
 
     assert_eq!(
         assistant_round_text_preview(&entry).as_deref(),
-        Some(
-            "<state_anchor>Goal: inspect runtime</state_anchor>\nVisible result"
-                .replace('\n', " ")
-                .as_str()
-        )
+        Some("<state_anchor>Goal: inspect runtime</state_anchor>\nVisible result")
     );
 }
 
