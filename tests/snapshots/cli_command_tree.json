@@ -6147,10 +6147,38 @@
         "required": false
       },
       {
+        "long": "filter",
+        "short": null,
+        "default_value": "all",
+        "possible_values": [
+          "all",
+          "current",
+          "open",
+          "completed",
+          "queued",
+          "yielded",
+          "blocked",
+          "waiting_for_operator",
+          "runnable"
+        ],
+        "required": false
+      },
+      {
         "long": "limit",
         "short": null,
         "default_value": "50",
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
         "required": false
       }
     ],

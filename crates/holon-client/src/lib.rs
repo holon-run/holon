@@ -827,9 +827,12 @@ impl LocalClient {
         &self,
         agent_id: &str,
         limit: usize,
+        filter: &str,
     ) -> Result<Vec<WorkItemRecord>> {
-        self.get_json(&format!("/agents/{agent_id}/work-items?limit={limit}"))
-            .await
+        self.get_json(&format!(
+            "/agents/{agent_id}/work-items?limit={limit}&filter={filter}"
+        ))
+        .await
     }
 
     pub async fn work_item(&self, agent_id: &str, work_item_id: &str) -> Result<WorkItemRecord> {

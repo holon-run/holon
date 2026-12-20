@@ -1874,6 +1874,10 @@ pub enum WorkItemCommands {
     List {
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        #[arg(long, value_enum, default_value = "all")]
+        filter: WorkItemListFilter,
+        #[arg(long, value_enum, default_value = "auto")]
+        output: AgentOutputFormat,
         #[arg(long)]
         agent: Option<String>,
     },
@@ -1920,6 +1924,20 @@ pub enum WorkItemCommands {
         #[arg(long)]
         agent: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum WorkItemListFilter {
+    All,
+    Current,
+    Open,
+    Completed,
+    Queued,
+    Yielded,
+    Blocked,
+    WaitingForOperator,
+    Runnable,
 }
 
 #[derive(Debug, Subcommand)]

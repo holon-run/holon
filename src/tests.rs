@@ -1185,7 +1185,7 @@ fn timer_command_flag_rules() {
 fn work_item_inspection_commands_parse_with_agent_options() {
     let cli = Cli::parse_from(["holon", "work-item", "list", "--agent", "runner"]);
     let Commands::WorkItem {
-        command: WorkItemCommands::List { limit, agent },
+        command: WorkItemCommands::List { limit, agent, .. },
     } = cli.command
     else {
         panic!("expected work-item list command");
@@ -1203,7 +1203,7 @@ fn work_item_inspection_commands_parse_with_agent_options() {
         "runner",
     ]);
     let Commands::WorkItem {
-        command: WorkItemCommands::List { limit, agent },
+        command: WorkItemCommands::List { limit, agent, .. },
     } = cli.command
     else {
         panic!("expected work-item list command");

@@ -110,6 +110,14 @@ pub const SHELL_HIDDEN_MODEL_TOOLS: &[&str] = &[
     LIST_SUBAGENTS,
     CREATE_AGENT,
     DELETE_AGENT,
+    // Task / WorkItem read-only batch (7)
+    ENQUEUE,
+    GET_WORK_ITEM,
+    LIST_TASKS,
+    LIST_WORK_ITEMS,
+    TASK_INPUT,
+    TASK_STATUS,
+    TASK_STOP,
 ];
 
 pub fn is_hidden_when_shell_available(name: &str) -> bool {
