@@ -9273,3 +9273,7 @@ mod tests {
 #[cfg(test)]
 #[path = "task_dispatch_tests.rs"]
 mod task_dispatch_tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+mod missing_tool_execution_evidence_tests;
