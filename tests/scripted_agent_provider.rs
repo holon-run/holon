@@ -626,11 +626,11 @@ async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Res
         .iter()
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
-    assert!(first_tool_names.contains(&"ListWorkItems"));
+    assert!(!first_tool_names.contains(&"ListWorkItems"));
     assert!(!first_tool_names.contains(&"GetAgent"));
     assert!(
-        first.prompt_frame.system_prompt.contains("ListWorkItems"),
-        "prompt should include ListWorkItems guidance when ListWorkItems is exposed"
+        !first.prompt_frame.system_prompt.contains("ListWorkItems"),
+        "prompt should omit ListWorkItems guidance when shell hides ListWorkItems"
     );
     assert!(
         !first.prompt_frame.system_prompt.contains("Use GetAgent"),

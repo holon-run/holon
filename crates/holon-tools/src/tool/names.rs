@@ -117,6 +117,8 @@ pub const SHELL_HIDDEN_MODEL_TOOLS: &[&str] = &[
     TASK_INPUT,
     TASK_STOP,
     ENQUEUE,
+    LIST_WORK_ITEMS,
+    GET_WORK_ITEM,
 ];
 
 pub fn is_hidden_when_shell_available(name: &str) -> bool {

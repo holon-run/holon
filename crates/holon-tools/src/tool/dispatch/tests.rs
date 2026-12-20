@@ -462,8 +462,8 @@ fn shell_hidden_model_tools_catalog_matches_first_batch_and_remains_dispatchable
 
     assert_eq!(
         SHELL_HIDDEN_MODEL_TOOLS.len(),
-        20,
-        "shell profiles hide exactly 20 low-frequency management tools"
+        22,
+        "shell profiles hide exactly 22 low-frequency management tools"
     );
     let registry = ToolRegistry::new(PathBuf::from("."));
     let specs = registry.tool_specs().unwrap();
