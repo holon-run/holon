@@ -1064,6 +1064,35 @@ pub struct ProviderAttemptTimeline {
     pub aggregated_token_usage: Option<TokenUsage>,
 }
 
+impl ProviderAttemptTimeline {
+    pub fn with_bounded_transport_diagnostics(&self) -> Self {
+        let mut bounded = self.clone();
+        for attempt in &mut bounded.attempts {
+            attempt.transport_diagnostics = attempt
+                .transport_diagnostics
+                .as_ref()
+                .map(ProviderTransportDiagnostics::bounded);
+        }
+        bounded
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderStreamReadError {
+    ChunkRead,
+    IdleTimeout,
+}
+
+impl ProviderStreamReadError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChunkRead => "chunk_read",
+            Self::IdleTimeout => "idle_timeout",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderTransportDiagnostics {
     pub stage: String,
@@ -1080,6 +1109,14 @@ pub struct ProviderTransportDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_read_error: Option<ProviderStreamReadError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_body_bytes_received: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_chunk_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_event_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reqwest: Option<ReqwestTransportDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ProviderContextBudgetDiagnostics>,
@@ -1094,6 +1131,15 @@ pub struct ProviderTransportDiagnostics {
     pub throttle: Option<ProviderThrottleMetadata>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_chain: Vec<String>,
+}
+
+impl ProviderTransportDiagnostics {
+    pub fn bounded(&self) -> Self {
+        let mut bounded = self.clone();
+        bounded.url = bounded.url.as_deref().map(sanitize_transport_url);
+        bounded.source_chain = retry::bound_transport_source_chain(bounded.source_chain);
+        bounded
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

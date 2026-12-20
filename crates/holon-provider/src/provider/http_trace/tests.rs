@@ -188,15 +188,18 @@ fn provider_http_failure_trace_summary_survives_event_window_eviction() {
 
     let events = failure_trace_events(&request);
     assert_eq!(events.len(), super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS);
-    assert!(events.iter().all(|event| {
-        event["type"] == "stream_chunk" || event["type"] == "response_phase_summary"
-    }));
+    assert_eq!(events[0]["type"], "request");
+    assert_eq!(events[1]["type"], "timeout_policy");
+    assert_eq!(events[2]["type"], "response_headers");
+    assert_eq!(events.last().unwrap()["type"], "response_phase_summary");
     let summary = phase_summary(&events);
     assert_eq!(summary["phase"], "body_streaming");
     assert!(summary["response_headers_elapsed_ms"].is_number());
     assert!(summary["first_body_chunk_elapsed_ms"].is_number());
     assert_eq!(summary["stream_body_bytes_received"], json!(chunk_count));
+    assert_eq!(summary["stream_chunk_count"], json!(chunk_count));
     assert_eq!(summary["timeout_policy"]["total_timeout_ms"], 30_000);
+    assert!(summary["trace_evicted_event_count"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -451,18 +454,16 @@ fn provider_http_failure_trace_keeps_buffer_when_trace_file_cannot_be_created() 
         .expect("trace should be created");
 
     assert!(request.diagnostics(Some(500)).is_none());
+    let events = request.buffered_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events.first().unwrap()["type"], "request");
+    assert_eq!(events.last().unwrap()["type"], "response_phase_summary");
     let state = request.inner.lock().unwrap();
-    assert_eq!(state.events.len(), 2);
-    assert_eq!(state.events.front().unwrap()["type"], "request");
-    assert_eq!(
-        state.events.back().unwrap()["type"],
-        "response_phase_summary"
-    );
     assert!(state.file_path.is_none());
 }
 
 #[test]
-fn provider_http_failure_trace_keeps_only_the_recent_event_window() {
+fn provider_http_failure_trace_keeps_head_and_recent_tail_within_event_budget() {
     let home = tempfile::tempdir().unwrap();
     let trace = ProviderHttpTrace {
         home_dir: home.path().to_path_buf(),
@@ -480,14 +481,333 @@ fn provider_http_failure_trace_keeps_only_the_recent_event_window() {
         )
         .expect("trace should be created");
 
-    for index in 0..super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS + 10 {
+    let total = super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS + 20;
+    for index in 0..total {
         request.write_stream_terminal(&json!({ "index": index }));
     }
 
-    let state = request.inner.lock().unwrap();
-    assert_eq!(
-        state.events.len(),
-        super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS
+    let events = request.buffered_events();
+    assert_eq!(events.len(), super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS);
+    assert_eq!(events[0]["type"], "request");
+    assert_eq!(events[1]["body"]["index"], 0);
+    assert_eq!(events.last().unwrap()["body"]["index"], total - 1);
+}
+
+#[test]
+fn provider_http_failure_trace_retains_both_ends_and_evicts_middle_chunks_under_event_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let request = ProviderHttpTrace::failure_only_for_tests(home.path())
+        .begin_request(
+            Some("agent/stream"),
+            "openai-codex",
+            Some("openai-codex/gpt-5.4"),
+            "https://user:pass@api.example.com/v1/responses?api_key=top-secret",
+            "responses_streaming",
+            &[
+                ("authorization", "Bearer super-secret-token".into()),
+                ("content-type", "application/json".into()),
+            ],
+            &json!({ "model": "gpt-5.4", "access_token": "body-secret" }),
+        )
+        .unwrap();
+    request.write_timeout_policy(
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+        Duration::from_secs(4),
+        Some(Duration::from_secs(30)),
     );
-    assert_eq!(state.events.front().unwrap()["body"]["index"], 10);
+    let mut response_headers = reqwest::header::HeaderMap::new();
+    response_headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("text/event-stream"),
+    );
+    response_headers.insert(
+        reqwest::header::HeaderName::from_static("x-upstream-secret"),
+        reqwest::header::HeaderValue::from_static("resp-secret-value"),
+    );
+    request.write_response_headers(reqwest::StatusCode::OK, &response_headers);
+    request.begin_sse_stream();
+
+    let total_chunks = 320usize;
+    let mut total_bytes = 0u64;
+    for index in 0..total_chunks {
+        let payload = format!("data: {{\"seq\":{index:03}}}\n\n");
+        total_bytes += payload.len() as u64;
+        request.write_stream_chunk(payload.as_bytes());
+        request.record_sse_event();
+    }
+    request.write_stream_failure(
+        "streaming_response_body",
+        crate::provider::ProviderStreamReadError::ChunkRead,
+        Some(200),
+        total_bytes,
+        total_chunks as u64,
+        total_chunks as u64,
+        Some(&crate::provider::ReqwestTransportDiagnostics {
+            is_timeout: false,
+            is_connect: false,
+            is_request: false,
+            is_body: true,
+            is_decode: true,
+            is_redirect: false,
+            status: None,
+        }),
+        &[
+            "error decoding response body".into(),
+            "unexpected EOF during chunk size line".into(),
+        ],
+    );
+
+    let diagnostics = request.diagnostics(Some(200)).unwrap();
+    let raw = fs::read_to_string(&diagnostics.path).unwrap();
+    assert!(
+        raw.len() <= super::PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES,
+        "serialized payload {} exceeded 256 KiB",
+        raw.len()
+    );
+    for secret in [
+        "top-secret",
+        "super-secret-token",
+        "body-secret",
+        "resp-secret-value",
+        "user:pass",
+    ] {
+        assert!(!raw.contains(secret), "trace leaked secret {secret}");
+    }
+
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS);
+    assert_eq!(events[0]["type"], "request");
+    assert_eq!(events[1]["type"], "timeout_policy");
+    assert_eq!(events[2]["type"], "response_headers");
+    assert_eq!(events[2]["status"], 200);
+    assert_eq!(events[3]["type"], "stream_chunk");
+    assert!(events[3]["text"].as_str().unwrap().contains("\"seq\":000"));
+
+    // Middle chunks were evicted while the tail window immediately before failure survives.
+    let retained_chunk_texts: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "stream_chunk")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert!(
+        !retained_chunk_texts
+            .iter()
+            .any(|text| text.contains("\"seq\":050")),
+        "middle chunk should be evicted first"
+    );
+    assert!(
+        retained_chunk_texts
+            .iter()
+            .any(|text| text.contains("\"seq\":319")),
+        "final chunk before failure must be retained"
+    );
+    assert!(
+        retained_chunk_texts
+            .iter()
+            .any(|text| text.contains("\"seq\":318")),
+        "recent tail window before failure must be retained"
+    );
+
+    let failure = events
+        .iter()
+        .find(|event| event["type"] == "stream_failure")
+        .expect("stream_failure marker must be retained");
+    assert_eq!(failure["streaming"], true);
+    assert_eq!(failure["stage"], "streaming_response_body");
+    assert_eq!(failure["stream_read_error"], "chunk_read");
+    assert_eq!(failure["status"], 200);
+    assert_eq!(failure["stream_body_bytes_received"], json!(total_bytes));
+    assert_eq!(failure["stream_chunk_count"], json!(total_chunks));
+    assert_eq!(failure["sse_event_count"], json!(total_chunks));
+    assert_eq!(failure["reqwest"]["is_decode"], true);
+    assert_eq!(
+        failure["source_chain"],
+        json!([
+            "error decoding response body",
+            "unexpected EOF during chunk size line"
+        ])
+    );
+
+    let summary = phase_summary(&events);
+    assert_eq!(events.last().unwrap()["type"], "response_phase_summary");
+    assert_eq!(summary["stream_body_bytes_received"], json!(total_bytes));
+    assert_eq!(summary["stream_chunk_count"], json!(total_chunks));
+    assert_eq!(summary["sse_event_count"], json!(total_chunks));
+    assert!(summary["trace_evicted_event_count"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn provider_http_failure_trace_enforces_256_kib_payload_budget_and_preserves_critical_evidence() {
+    // Case A: fewer than 256 events, but total serialized bytes exceed 256 KiB.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let request = failure_trace_request(home.path());
+        request.write_timeout_policy(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+            None,
+        );
+        request.write_response_headers(reqwest::StatusCode::OK, &reqwest::header::HeaderMap::new());
+        request.begin_sse_stream();
+
+        for index in 0..80usize {
+            let chunk = format!("chunk-{index:03}-{}", "a".repeat(8 * 1024));
+            request.write_stream_chunk(chunk.as_bytes());
+        }
+        request.write_stream_failure(
+            "streaming_response_body",
+            crate::provider::ProviderStreamReadError::IdleTimeout,
+            Some(200),
+            80 * (8 * 1024 + 10),
+            80,
+            0,
+            None,
+            &["timed out waiting for SSE chunk".into()],
+        );
+
+        let diagnostics = request.diagnostics(Some(200)).unwrap();
+        let raw = fs::read_to_string(&diagnostics.path).unwrap();
+        assert!(raw.len() <= super::PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES);
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.len() <= super::PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS);
+        assert_eq!(events[0]["type"], "request");
+        assert_eq!(events[1]["type"], "timeout_policy");
+        assert_eq!(events[2]["type"], "response_headers");
+        assert!(raw.contains("chunk-000-"));
+        assert!(!raw.contains("chunk-020-"));
+        assert!(raw.contains("chunk-079-"));
+        assert!(events.iter().any(|event| event["type"] == "stream_failure"));
+        assert_eq!(events.last().unwrap()["type"], "response_phase_summary");
+        assert_eq!(phase_summary(&events)["sse_event_count"], 0);
+    }
+
+    // Case B: oversized request body (> 256 KiB) compacts body while keeping headers + tail + failure.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let request = ProviderHttpTrace::failure_only_for_tests(home.path())
+            .begin_request(
+                Some("agent/big-req"),
+                "openai-codex",
+                Some("openai-codex/gpt-5.4"),
+                "https://api.example.com/v1/responses",
+                "responses_streaming",
+                &[
+                    ("authorization", "Bearer must-stay-redacted".into()),
+                    ("content-type", "application/json".into()),
+                ],
+                &json!({
+                    "model": "gpt-5.4",
+                    "prompt": "p".repeat(300 * 1024),
+                    "api_key": "must-not-leak"
+                }),
+            )
+            .unwrap();
+        request.write_response_headers(reqwest::StatusCode::OK, &reqwest::header::HeaderMap::new());
+        request.write_stream_chunk(b"tail-evidence-before-disconnect");
+        request.write_stream_failure(
+            "streaming_response_body",
+            crate::provider::ProviderStreamReadError::ChunkRead,
+            Some(200),
+            31,
+            1,
+            0,
+            None,
+            &["error decoding response body".into()],
+        );
+
+        let diagnostics = request.diagnostics(Some(200)).unwrap();
+        let raw = fs::read_to_string(&diagnostics.path).unwrap();
+        assert!(raw.len() <= super::PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES);
+        assert!(!raw.contains("must-stay-redacted"));
+        assert!(!raw.contains("must-not-leak"));
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["type"], "request");
+        assert_eq!(events[0]["headers"][0]["value"], "[REDACTED]");
+        assert_eq!(events[0]["headers"][1]["value"], "application/json");
+        assert_eq!(events[0]["body"]["_truncated"], true);
+        assert!(raw.contains("tail-evidence-before-disconnect"));
+        assert!(events.iter().any(|event| event["type"] == "stream_failure"));
+        assert_eq!(events.last().unwrap()["type"], "response_phase_summary");
+    }
+
+    // Case C: single oversized UTF-8 stream chunk (> 256 KiB) compacts safely on char boundary.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let request = failure_trace_request(home.path());
+        request.write_response_headers(reqwest::StatusCode::OK, &reqwest::header::HeaderMap::new());
+        let giant_utf8 = format!("{}TAIL😀END", "你".repeat(110 * 1024));
+        request.write_stream_chunk(giant_utf8.as_bytes());
+        request.write_stream_failure(
+            "streaming_response_body",
+            crate::provider::ProviderStreamReadError::ChunkRead,
+            Some(200),
+            giant_utf8.len() as u64,
+            1,
+            0,
+            None,
+            &["unexpected EOF".into()],
+        );
+
+        let diagnostics = request.diagnostics(Some(200)).unwrap();
+        let raw = fs::read_to_string(&diagnostics.path).unwrap();
+        assert!(raw.len() <= super::PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES);
+        assert!(raw.contains("TAIL😀END"));
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["type"], "request");
+        assert_eq!(events[1]["type"], "response_headers");
+        assert!(events.iter().any(|event| event["type"] == "stream_failure"));
+        assert_eq!(events.last().unwrap()["type"], "response_phase_summary");
+    }
+}
+
+#[test]
+fn provider_http_failure_trace_write_failure_with_stream_failure_is_isolated() {
+    let home = tempfile::tempdir().unwrap();
+    let occupied = home.path().join("occupied-file");
+    fs::write(&occupied, "not a dir").unwrap();
+    let request = ProviderHttpTrace::failure_only_for_tests(&occupied)
+        .begin_request(
+            Some("agent/one"),
+            "openai-codex",
+            Some("openai-codex/gpt-5.4"),
+            "https://api.example.com/v1/responses",
+            "responses_streaming",
+            &[],
+            &json!({}),
+        )
+        .unwrap();
+    request.write_stream_chunk(b"data: {}\n\n");
+    request.write_stream_failure(
+        "streaming_response_body",
+        crate::provider::ProviderStreamReadError::ChunkRead,
+        Some(200),
+        10,
+        1,
+        1,
+        None,
+        &["unexpected EOF".into()],
+    );
+
+    assert!(request.diagnostics(Some(200)).is_none());
+    let buffered = request.buffered_events();
+    assert!(buffered
+        .iter()
+        .any(|event| event["type"] == "stream_failure"));
+    assert_eq!(buffered.last().unwrap()["type"], "response_phase_summary");
 }

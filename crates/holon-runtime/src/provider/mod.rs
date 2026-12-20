@@ -59,10 +59,10 @@ pub use holon_provider::provider::{
     ProviderPromptFrame, ProviderQuotaIdentity, ProviderQuotaIdentityConfidence,
     ProviderRequestDiagnostics, ProviderResponseFormatDiagnostics, ProviderResponseFormatRequest,
     ProviderSessionId, ProviderStablePrefixComponentDiagnostics, ProviderStablePrefixDiagnostics,
-    ProviderThrottleHintSource, ProviderThrottleKind, ProviderThrottleMetadata,
-    ProviderThrottleReason, ProviderTransportDiagnostics, ProviderTransportTimeline,
-    ProviderTurnRequest, ProviderTurnResponse, ReqwestTransportDiagnostics, StubProvider,
-    ToolResultBlock, INCOMPLETE_TOOL_RESULT_SENTINEL,
+    ProviderStreamReadError, ProviderThrottleHintSource, ProviderThrottleKind,
+    ProviderThrottleMetadata, ProviderThrottleReason, ProviderTransportDiagnostics,
+    ProviderTransportTimeline, ProviderTurnRequest, ProviderTurnResponse,
+    ReqwestTransportDiagnostics, StubProvider, ToolResultBlock, INCOMPLETE_TOOL_RESULT_SENTINEL,
 };
 
 pub(crate) use catalog::build_candidate;

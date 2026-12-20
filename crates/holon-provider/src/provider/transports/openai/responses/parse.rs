@@ -5,12 +5,41 @@ use crate::types::Citation;
 use std::collections::HashSet;
 use url::Url;
 
+#[cfg(test)]
 pub(super) async fn read_openai_streaming_response(
     response: Response,
     trace: Option<&ProviderHttpTraceRequest>,
     max_bytes: Option<usize>,
 ) -> Result<Value> {
-    read_openai_streaming_response_scoped(response, stream_idle_timeout(), trace, max_bytes).await
+    read_openai_streaming_response_with_context(
+        response,
+        trace,
+        max_bytes,
+        "openai-codex",
+        None,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn read_openai_streaming_response_with_context(
+    response: Response,
+    trace: Option<&ProviderHttpTraceRequest>,
+    max_bytes: Option<usize>,
+    provider: &str,
+    model_ref: Option<&str>,
+    url: Option<&str>,
+) -> Result<Value> {
+    read_openai_streaming_response_scoped(
+        response,
+        stream_idle_timeout(),
+        trace,
+        max_bytes,
+        provider,
+        model_ref,
+        url,
+    )
+    .await
 }
 
 async fn read_openai_streaming_response_scoped(
@@ -18,45 +47,65 @@ async fn read_openai_streaming_response_scoped(
     idle_timeout: Duration,
     trace: Option<&ProviderHttpTraceRequest>,
     max_bytes: Option<usize>,
+    provider: &str,
+    model_ref: Option<&str>,
+    url: Option<&str>,
 ) -> Result<Value> {
     const MAX_STREAMED_OUTPUT_ITEMS: usize = 128;
 
+    let response_status = Some(response.status().as_u16());
+    let response_url = url
+        .map(ToString::to_string)
+        .unwrap_or_else(|| response.url().as_str().to_string());
+    trace_begin_sse_stream(trace);
+
     let mut response = response;
     let mut pending = String::new();
-    let mut data_lines = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
     let mut streamed_output_items = Vec::new();
     let mut text_decoder = crate::utf8::IncrementalUtf8LossyDecoder::new();
     let mut received_bytes = 0usize;
+    let mut stream_chunk_count = 0u64;
+    let mut sse_event_count = 0u64;
 
     while let Some(chunk) = tokio::time::timeout(idle_timeout, response.chunk())
         .await
         .map_err(|_| {
-            timeout_transport_error_with_trace(
+            crate::provider::retry::streaming_body_idle_timeout_error_with_trace(
                 "OpenAI-style streaming response body timed out",
-                "streaming_response_body",
-                "openai-codex",
-                None,
-                None,
+                provider,
+                model_ref,
+                Some(response_url.as_str()),
+                response_status,
                 format!(
                     "timed out waiting for SSE chunk after {} ms",
                     idle_timeout.as_millis()
                 ),
+                u64::try_from(received_bytes).unwrap_or(u64::MAX),
+                stream_chunk_count,
+                sse_event_count,
                 trace,
             )
         })?
         .map_err(|error| {
-            classify_reqwest_transport_error_with_trace(
+            crate::provider::retry::classify_streaming_body_reqwest_error_with_trace(
                 "OpenAI-style streaming response body failed",
-                "streaming_response_body",
-                "openai-codex",
-                None,
-                None,
+                provider,
+                model_ref,
+                Some(response_url.as_str()),
+                response_status,
                 error,
+                u64::try_from(received_bytes).unwrap_or(u64::MAX),
+                stream_chunk_count,
+                sse_event_count,
                 trace,
             )
         })?
     {
         received_bytes = received_bytes.saturating_add(chunk.len());
+        if !chunk.is_empty() {
+            stream_chunk_count = stream_chunk_count.saturating_add(1);
+        }
         if max_bytes.is_some_and(|limit| received_bytes > limit) {
             return Err(super::super::images::image_receipt_limit(
                 "image generation stream exceeds the response byte limit",
@@ -72,6 +121,10 @@ async fn read_openai_streaming_response_scoped(
                 line.pop();
             }
             if line.is_empty() {
+                if data_lines.iter().any(|data| !data.trim().is_empty()) {
+                    sse_event_count = sse_event_count.saturating_add(1);
+                    trace_sse_event(trace);
+                }
                 match consume_openai_sse_event(&mut data_lines)? {
                     StreamingSseEvent::Continue => {}
                     StreamingSseEvent::OutputItem(item) => {
@@ -106,6 +159,9 @@ async fn read_openai_streaming_response_scoped(
         if let Some(data) = line.strip_prefix("data:") {
             data_lines.push(data.trim_start().to_string());
         }
+    }
+    if data_lines.iter().any(|data| !data.trim().is_empty()) {
+        trace_sse_event(trace);
     }
     match consume_openai_sse_event(&mut data_lines)? {
         StreamingSseEvent::Continue => {}

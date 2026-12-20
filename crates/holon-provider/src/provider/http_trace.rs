@@ -9,15 +9,20 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
+use super::{ProviderStreamReadError, ReqwestTransportDiagnostics};
 use crate::utf8::IncrementalUtf8LossyDecoder;
 
 static PROVIDER_HTTP_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const PROVIDER_HTTP_TRACE_ENV: &str = "HOLON_PROVIDER_HTTP_TRACE";
 const PROVIDER_HTTP_FAILURE_TRACE_ENV: &str = "HOLON_PROVIDER_HTTP_FAILURE_TRACE";
-const PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS: usize = 128;
+const PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS: usize = 256;
+const PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES: usize = 256 * 1024;
+const PROVIDER_HTTP_FAILURE_TRACE_HEAD_STREAM_MAX_EVENTS: usize = 16;
+const PROVIDER_HTTP_FAILURE_TRACE_HEAD_STREAM_MAX_BYTES: usize = 32 * 1024;
+const PROVIDER_HTTP_FAILURE_TRACE_MAX_REQUEST_BYTES_UNDER_PRESSURE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderHttpTraceDiagnostics {
@@ -62,16 +67,352 @@ struct ProviderHttpTraceRequestState {
     agent_id: String,
     sequence: u64,
     file_path: Option<PathBuf>,
-    events: VecDeque<Value>,
+    failure_buffer: FailureOnlyTraceBuffer,
     stream_text_decoder: IncrementalUtf8LossyDecoder,
     started_at: Instant,
     response_headers_at: Option<Duration>,
     first_body_chunk_at: Option<Duration>,
     last_progress_at: Option<Duration>,
     stream_body_bytes_received: u64,
+    stream_chunk_count: u64,
+    sse_event_count: Option<u64>,
     body_read_completed_at: Option<Duration>,
     completed_body_bytes: Option<usize>,
     timeout_policy: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraceEventRetention {
+    PinnedHead,
+    StreamWindow,
+    PinnedTail,
+}
+
+#[derive(Debug, Clone)]
+struct BufferedTraceEvent {
+    event: Value,
+    serialized_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct FailureOnlyTraceBuffer {
+    pinned_head: Vec<BufferedTraceEvent>,
+    head_stream: Vec<BufferedTraceEvent>,
+    head_stream_bytes: usize,
+    head_stream_closed: bool,
+    tail_stream: VecDeque<BufferedTraceEvent>,
+    pinned_tail: Vec<BufferedTraceEvent>,
+    total_bytes: usize,
+    evicted_event_count: u64,
+    evicted_bytes: u64,
+}
+
+impl FailureOnlyTraceBuffer {
+    fn total_events(&self) -> usize {
+        self.pinned_head.len()
+            + self.head_stream.len()
+            + self.tail_stream.len()
+            + self.pinned_tail.len()
+    }
+
+    fn pinned_bytes(&self) -> usize {
+        self.pinned_head
+            .iter()
+            .chain(self.pinned_tail.iter())
+            .map(|entry| entry.serialized_bytes)
+            .sum()
+    }
+
+    fn clear(&mut self) {
+        self.pinned_head.clear();
+        self.head_stream.clear();
+        self.head_stream_bytes = 0;
+        self.head_stream_closed = false;
+        self.tail_stream.clear();
+        self.pinned_tail.clear();
+        self.total_bytes = 0;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Value> {
+        self.pinned_head
+            .iter()
+            .chain(self.head_stream.iter())
+            .chain(self.tail_stream.iter())
+            .chain(self.pinned_tail.iter())
+            .map(|entry| &entry.event)
+    }
+
+    fn push(&mut self, event: Value) {
+        let retention = classify_trace_event_retention(&event);
+        let serialized_bytes = serialized_event_bytes(&event);
+        let entry = BufferedTraceEvent {
+            event,
+            serialized_bytes,
+        };
+        self.total_bytes = self.total_bytes.saturating_add(entry.serialized_bytes);
+        match retention {
+            TraceEventRetention::PinnedHead => self.pinned_head.push(entry),
+            TraceEventRetention::PinnedTail => self.pinned_tail.push(entry),
+            TraceEventRetention::StreamWindow => {
+                if !self.head_stream_closed
+                    && self.head_stream.len() < PROVIDER_HTTP_FAILURE_TRACE_HEAD_STREAM_MAX_EVENTS
+                    && self
+                        .head_stream_bytes
+                        .saturating_add(entry.serialized_bytes)
+                        <= PROVIDER_HTTP_FAILURE_TRACE_HEAD_STREAM_MAX_BYTES
+                {
+                    self.head_stream_bytes = self
+                        .head_stream_bytes
+                        .saturating_add(entry.serialized_bytes);
+                    self.head_stream.push(entry);
+                } else {
+                    self.head_stream_closed = true;
+                    self.tail_stream.push_back(entry);
+                }
+            }
+        }
+        self.enforce_budget();
+    }
+
+    fn update_last_pinned_tail_eviction_counts(&mut self) {
+        let Some(last) = self.pinned_tail.last_mut() else {
+            return;
+        };
+        if last.event["type"] != "response_phase_summary" {
+            return;
+        }
+        let Some(object) = last.event.as_object_mut() else {
+            return;
+        };
+        if self.evicted_event_count > 0 || self.evicted_bytes > 0 {
+            object.insert(
+                "trace_evicted_event_count".to_string(),
+                Value::from(self.evicted_event_count),
+            );
+            object.insert(
+                "trace_evicted_bytes".to_string(),
+                Value::from(self.evicted_bytes),
+            );
+        }
+        let old_bytes = last.serialized_bytes;
+        let new_bytes = serialized_event_bytes(&last.event);
+        last.serialized_bytes = new_bytes;
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.enforce_budget();
+    }
+
+    fn enforce_budget(&mut self) {
+        while self.total_events() > PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS {
+            if let Some(evicted) = self.tail_stream.pop_front() {
+                self.record_evicted_entry(evicted.serialized_bytes);
+                continue;
+            }
+            if let Some(evicted) = self.head_stream.pop() {
+                self.head_stream_bytes = self
+                    .head_stream_bytes
+                    .saturating_sub(evicted.serialized_bytes);
+                self.head_stream_closed = true;
+                self.record_evicted_entry(evicted.serialized_bytes);
+                continue;
+            }
+            break;
+        }
+
+        while self.total_bytes > PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES {
+            if self.compact_oversized_request_body(
+                PROVIDER_HTTP_FAILURE_TRACE_MAX_REQUEST_BYTES_UNDER_PRESSURE,
+            ) {
+                continue;
+            }
+            if self.tail_stream.len() > 1 {
+                if let Some(evicted) = self.tail_stream.pop_front() {
+                    self.record_evicted_entry(evicted.serialized_bytes);
+                    continue;
+                }
+            }
+            if let Some(evicted) = self.head_stream.pop() {
+                self.head_stream_bytes = self
+                    .head_stream_bytes
+                    .saturating_sub(evicted.serialized_bytes);
+                self.head_stream_closed = true;
+                self.record_evicted_entry(evicted.serialized_bytes);
+                continue;
+            }
+            if self.tail_stream.len() == 1 {
+                let remaining_budget =
+                    PROVIDER_HTTP_FAILURE_TRACE_MAX_BYTES.saturating_sub(self.pinned_bytes());
+                let Some(entry) = self.tail_stream.front_mut() else {
+                    break;
+                };
+                if entry.serialized_bytes > remaining_budget {
+                    let freed = compact_stream_event_to_budget(entry, remaining_budget);
+                    if freed > 0 {
+                        self.total_bytes = self.total_bytes.saturating_sub(freed);
+                        self.evicted_bytes = self.evicted_bytes.saturating_add(freed as u64);
+                    }
+                    if entry.serialized_bytes <= remaining_budget {
+                        continue;
+                    }
+                    if let Some(evicted) = self.tail_stream.pop_front() {
+                        self.record_evicted_entry(evicted.serialized_bytes);
+                        continue;
+                    }
+                }
+            }
+            if self.compact_oversized_request_body(0) {
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn compact_oversized_request_body(&mut self, min_event_bytes: usize) -> bool {
+        for entry in &mut self.pinned_head {
+            if entry.serialized_bytes <= min_event_bytes {
+                continue;
+            }
+            let freed = compact_request_event(entry);
+            if freed > 0 {
+                self.total_bytes = self.total_bytes.saturating_sub(freed);
+                self.evicted_bytes = self.evicted_bytes.saturating_add(freed as u64);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_evicted_entry(&mut self, bytes: usize) {
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        self.evicted_event_count = self.evicted_event_count.saturating_add(1);
+        self.evicted_bytes = self.evicted_bytes.saturating_add(bytes as u64);
+    }
+}
+
+fn classify_trace_event_retention(event: &Value) -> TraceEventRetention {
+    match event["type"].as_str() {
+        Some("request" | "timeout_policy" | "response_headers") => TraceEventRetention::PinnedHead,
+        Some("stream_failure" | "response_phase_summary") => TraceEventRetention::PinnedTail,
+        _ => TraceEventRetention::StreamWindow,
+    }
+}
+
+fn serialized_event_bytes(event: &Value) -> usize {
+    serde_json::to_vec(event)
+        .map(|buf| buf.len().saturating_add(1))
+        .unwrap_or(0)
+}
+
+fn serialized_map_bytes(object: &Map<String, Value>) -> usize {
+    serde_json::to_vec(object)
+        .map(|buf| buf.len().saturating_add(1))
+        .unwrap_or(0)
+}
+
+fn compact_request_event(entry: &mut BufferedTraceEvent) -> usize {
+    if entry.event["type"] != "request" {
+        return 0;
+    }
+    let old_bytes = entry.serialized_bytes;
+    let Some(object) = entry.event.as_object_mut() else {
+        return 0;
+    };
+    let Some(body) = object.get("body") else {
+        return 0;
+    };
+    if body.get("_truncated").and_then(Value::as_bool) == Some(true) {
+        return 0;
+    }
+    let original_bytes = serde_json::to_vec(body).map(|buf| buf.len()).unwrap_or(0);
+    object.insert(
+        "body".to_string(),
+        json!({
+            "_truncated": true,
+            "original_bytes": original_bytes,
+            "reason": "failure_trace_payload_budget",
+        }),
+    );
+    let new_bytes = serialized_map_bytes(object);
+    entry.serialized_bytes = new_bytes;
+    old_bytes.saturating_sub(new_bytes)
+}
+
+fn compact_stream_event_to_budget(entry: &mut BufferedTraceEvent, max_event_bytes: usize) -> usize {
+    let old_bytes = entry.serialized_bytes;
+    let Some(object) = entry.event.as_object_mut() else {
+        return 0;
+    };
+    let field_name = if object.contains_key("text") {
+        "text"
+    } else if object.contains_key("body") {
+        "body"
+    } else {
+        return 0;
+    };
+    match object.get(field_name) {
+        Some(Value::String(raw)) => {
+            let original_bytes = raw.len();
+            let raw_owned = raw.clone();
+            object.insert(field_name.to_string(), Value::String(String::new()));
+            object.insert("truncated".to_string(), Value::Bool(true));
+            object.insert(
+                format!("original_{field_name}_bytes"),
+                Value::from(original_bytes),
+            );
+            let overhead = serialized_map_bytes(object);
+            if overhead >= max_event_bytes {
+                entry.serialized_bytes = overhead;
+                return old_bytes.saturating_sub(overhead);
+            }
+            let budget_for_content = max_event_bytes.saturating_sub(overhead);
+            let mut snippet = tail_utf8_within_bytes(&raw_owned, budget_for_content);
+            loop {
+                object.insert(field_name.to_string(), Value::String(snippet.to_string()));
+                let candidate_bytes = serialized_map_bytes(object);
+                if candidate_bytes <= max_event_bytes || snippet.is_empty() {
+                    entry.serialized_bytes = candidate_bytes;
+                    return old_bytes.saturating_sub(candidate_bytes);
+                }
+                let excess = candidate_bytes.saturating_sub(max_event_bytes);
+                let next_target = snippet.len().saturating_sub(excess.max(1));
+                snippet = tail_utf8_within_bytes(&raw_owned, next_target);
+            }
+        }
+        Some(other) => {
+            if other.get("_truncated").and_then(Value::as_bool) == Some(true) {
+                return 0;
+            }
+            let original_bytes = serde_json::to_vec(other).map(|buf| buf.len()).unwrap_or(0);
+            object.insert(
+                field_name.to_string(),
+                json!({
+                    "_truncated": true,
+                    "original_bytes": original_bytes,
+                    "reason": "failure_trace_payload_budget",
+                }),
+            );
+            let new_bytes = serialized_map_bytes(object);
+            entry.serialized_bytes = new_bytes;
+            old_bytes.saturating_sub(new_bytes)
+        }
+        None => 0,
+    }
+}
+
+fn tail_utf8_within_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    if max_bytes == 0 {
+        return "";
+    }
+    let mut start = value.len() - max_bytes;
+    while start < value.len() && !value.is_char_boundary(start) {
+        start += 1;
+    }
+    &value[start..]
 }
 
 impl ProviderHttpTrace {
@@ -137,13 +478,15 @@ impl ProviderHttpTrace {
                 agent_id,
                 sequence,
                 file_path: None,
-                events: VecDeque::new(),
+                failure_buffer: FailureOnlyTraceBuffer::default(),
                 stream_text_decoder: IncrementalUtf8LossyDecoder::new(),
                 started_at,
                 response_headers_at: None,
                 first_body_chunk_at: None,
                 last_progress_at: None,
                 stream_body_bytes_received: 0,
+                stream_chunk_count: 0,
+                sse_event_count: None,
                 body_read_completed_at: None,
                 completed_body_bytes: None,
                 timeout_policy: None,
@@ -165,9 +508,15 @@ impl ProviderHttpTrace {
 }
 
 impl ProviderHttpTraceRequest {
-    #[cfg(feature = "runtime-tests")]
+    #[cfg(any(test, feature = "runtime-tests"))]
     pub fn buffered_events(&self) -> Vec<Value> {
-        self.inner.lock().unwrap().events.iter().cloned().collect()
+        self.inner
+            .lock()
+            .unwrap()
+            .failure_buffer
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn write_timeout_policy(
@@ -241,6 +590,21 @@ impl ProviderHttpTraceRequest {
         );
     }
 
+    pub fn begin_sse_stream(&self) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        guard.sse_event_count.get_or_insert(0);
+    }
+
+    pub fn record_sse_event(&self) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let count = guard.sse_event_count.get_or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
     pub fn write_stream_chunk(&self, chunk: &[u8]) {
         let Ok(mut guard) = self.inner.lock() else {
             return;
@@ -252,6 +616,7 @@ impl ProviderHttpTraceRequest {
             guard.stream_body_bytes_received = guard
                 .stream_body_bytes_received
                 .saturating_add(chunk.len() as u64);
+            guard.stream_chunk_count = guard.stream_chunk_count.saturating_add(1);
         }
         let text = guard.stream_text_decoder.push(chunk);
         write_event(
@@ -263,6 +628,52 @@ impl ProviderHttpTraceRequest {
                 "text": text,
             }),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_stream_failure(
+        &self,
+        stage: &str,
+        stream_read_error: ProviderStreamReadError,
+        status: Option<u16>,
+        stream_body_bytes_received: u64,
+        stream_chunk_count: u64,
+        sse_event_count: u64,
+        reqwest: Option<&ReqwestTransportDiagnostics>,
+        source_chain: &[String],
+    ) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        guard.sse_event_count = Some(sse_event_count);
+        flush_stream_text(&mut guard);
+        let mut event = Map::new();
+        event.insert("type".into(), json!("stream_failure"));
+        event.insert("created_at_ms".into(), json!(current_time_millis()));
+        event.insert("stage".into(), json!(stage));
+        event.insert("streaming".into(), json!(true));
+        event.insert(
+            "stream_read_error".into(),
+            json!(stream_read_error.as_str()),
+        );
+        if let Some(status) = status {
+            event.insert("status".into(), json!(status));
+        }
+        event.insert(
+            "stream_body_bytes_received".into(),
+            json!(stream_body_bytes_received),
+        );
+        event.insert("stream_chunk_count".into(), json!(stream_chunk_count));
+        event.insert("sse_event_count".into(), json!(sse_event_count));
+        if let Some(reqwest) = reqwest {
+            if let Ok(value) = serde_json::to_value(reqwest) {
+                event.insert("reqwest".into(), value);
+            }
+        }
+        if !source_chain.is_empty() {
+            event.insert("source_chain".into(), json!(source_chain));
+        }
+        write_event(&mut guard, Value::Object(event));
     }
 
     pub fn write_stream_terminal(&self, body: &Value) {
@@ -282,6 +693,7 @@ impl ProviderHttpTraceRequest {
 
     pub fn diagnostics(&self, status: Option<u16>) -> Option<ProviderHttpTraceDiagnostics> {
         let mut guard = self.inner.lock().ok()?;
+        flush_stream_text(&mut guard);
         let elapsed = guard.started_at.elapsed();
         let phase = if guard.body_read_completed_at.is_some() {
             "body_complete"
@@ -292,25 +704,63 @@ impl ProviderHttpTraceRequest {
         } else {
             "request_started"
         };
-        let summary = json!({
-            "type": "response_phase_summary",
-            "created_at_ms": current_time_millis(),
-            "phase": phase,
-            "elapsed_ms": elapsed.as_millis(),
-            "response_headers_elapsed_ms": guard.response_headers_at.map(|at| at.as_millis()),
-            "first_body_chunk_elapsed_ms": guard.first_body_chunk_at.map(|at| at.as_millis()),
-            "last_progress_elapsed_ms": guard.last_progress_at.map(|at| at.as_millis()),
-            "since_last_progress_ms": elapsed
+        let mut summary = Map::new();
+        summary.insert("type".into(), json!("response_phase_summary"));
+        summary.insert("created_at_ms".into(), json!(current_time_millis()));
+        summary.insert("phase".into(), json!(phase));
+        summary.insert("elapsed_ms".into(), json!(elapsed.as_millis()));
+        summary.insert(
+            "response_headers_elapsed_ms".into(),
+            json!(guard.response_headers_at.map(|at| at.as_millis())),
+        );
+        summary.insert(
+            "first_body_chunk_elapsed_ms".into(),
+            json!(guard.first_body_chunk_at.map(|at| at.as_millis())),
+        );
+        summary.insert(
+            "last_progress_elapsed_ms".into(),
+            json!(guard.last_progress_at.map(|at| at.as_millis())),
+        );
+        summary.insert(
+            "since_last_progress_ms".into(),
+            json!(elapsed
                 .saturating_sub(guard.last_progress_at.unwrap_or_default())
-                .as_millis(),
-            "stream_body_bytes_received": guard.stream_body_bytes_received,
-            "body_read_completed_elapsed_ms": guard.body_read_completed_at.map(|at| at.as_millis()),
-            "completed_body_bytes": guard.completed_body_bytes,
-            // Keep effective budgets even if their event fell out of the failure-only window.
-            "timeout_policy": guard.timeout_policy,
-        });
-        write_event(&mut guard, summary);
-        flush_stream_text(&mut guard);
+                .as_millis()),
+        );
+        summary.insert(
+            "stream_body_bytes_received".into(),
+            json!(guard.stream_body_bytes_received),
+        );
+        summary.insert("stream_chunk_count".into(), json!(guard.stream_chunk_count));
+        if let Some(sse_event_count) = guard.sse_event_count {
+            summary.insert("sse_event_count".into(), json!(sse_event_count));
+        }
+        summary.insert(
+            "body_read_completed_elapsed_ms".into(),
+            json!(guard.body_read_completed_at.map(|at| at.as_millis())),
+        );
+        summary.insert(
+            "completed_body_bytes".into(),
+            json!(guard.completed_body_bytes),
+        );
+        // Keep effective budgets even if their event fell out of the failure-only window.
+        summary.insert("timeout_policy".into(), json!(guard.timeout_policy));
+        if guard.failure_buffer.evicted_event_count > 0 || guard.failure_buffer.evicted_bytes > 0 {
+            summary.insert(
+                "trace_evicted_event_count".into(),
+                json!(guard.failure_buffer.evicted_event_count),
+            );
+            summary.insert(
+                "trace_evicted_bytes".into(),
+                json!(guard.failure_buffer.evicted_bytes),
+            );
+        }
+        write_event(&mut guard, Value::Object(summary));
+        if guard.mode == ProviderHttpTraceMode::FailureOnly {
+            guard
+                .failure_buffer
+                .update_last_pinned_tail_eviction_counts();
+        }
         let path = ensure_trace_file(&mut guard)?;
         Some(ProviderHttpTraceDiagnostics {
             capture_id: format!("provider-http-{:016x}", guard.sequence),
@@ -352,10 +802,7 @@ fn write_event(state: &mut ProviderHttpTraceRequestState, event: Value) {
             append_trace_event(&path, &event);
         }
         ProviderHttpTraceMode::FailureOnly => {
-            state.events.push_back(event);
-            if state.events.len() > PROVIDER_HTTP_FAILURE_TRACE_MAX_EVENTS {
-                state.events.pop_front();
-            }
+            state.failure_buffer.push(event);
         }
     }
 }
@@ -375,13 +822,13 @@ fn ensure_trace_file(state: &mut ProviderHttpTraceRequestState) -> Option<PathBu
         "trace-{created_at_ms}-{sequence}.jsonl",
         sequence = state.sequence
     ));
-    write_trace_events(&path, &state.events).ok()?;
-    state.events.clear();
+    write_trace_events(&path, state.failure_buffer.iter()).ok()?;
+    state.failure_buffer.clear();
     state.file_path = Some(path.clone());
     Some(path)
 }
 
-fn write_trace_events(path: &Path, events: &VecDeque<Value>) -> io::Result<()> {
+fn write_trace_events<'a>(path: &Path, events: impl Iterator<Item = &'a Value>) -> io::Result<()> {
     let mut file = File::create(path)?;
     for event in events {
         serde_json::to_writer(&mut file, event).map_err(io::Error::other)?;

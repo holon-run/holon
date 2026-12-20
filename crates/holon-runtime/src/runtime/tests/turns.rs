@@ -6833,5 +6833,220 @@ async fn failed_dispatch_publishes_failed_finish_without_success() {
         .any(|event| event.data["failure_kind"] == "auth_error"));
 }
 
+#[tokio::test]
+async fn provider_request_streaming_failure_audits_bounded_diagnostics_and_keeps_finished_event_whitelisted(
+) {
+    struct StreamingBodyFailureFallbackProvider;
+
+    #[async_trait::async_trait]
+    impl crate::provider::AgentProvider for StreamingBodyFailureFallbackProvider {
+        async fn complete_turn(
+            &self,
+            _request: crate::provider::ProviderTurnRequest,
+        ) -> Result<crate::provider::ProviderTurnResponse> {
+            let now = chrono::Utc::now();
+            let mut raw_chain = vec![
+                "error decoding response body".to_string(),
+                "error decoding response body".to_string(),
+                "Authorization: Bearer super-secret-token".to_string(),
+                "unexpected EOF during chunk size line".to_string(),
+            ];
+            for idx in 0..10 {
+                raw_chain.push(format!("extra-source-{idx}"));
+            }
+            let timeline = crate::provider::ProviderAttemptTimeline {
+                attempts: vec![crate::provider::ProviderAttemptRecord {
+                    provider: "openai-codex".into(),
+                    model_ref: "openai-codex@default/gpt-5.4".into(),
+                    transport: Some("openai_responses".into()),
+                    served_service_tier: None,
+                    attempt: 3,
+                    max_attempts: 3,
+                    started_at: Some(now),
+                    completed_at: Some(now),
+                    duration_ms: Some(902_000),
+                    failure_kind: Some("connection".into()),
+                    disposition: Some("retryable".into()),
+                    outcome: crate::provider::ProviderAttemptOutcome::RetriesExhausted,
+                    advanced_to_fallback: true,
+                    backoff_ms: None,
+                    backoff_source: None,
+                    token_usage: None,
+                    cache_usage: None,
+                    normalized_token_usage: None,
+                    provider_message_id: None,
+                    provider_request_id: None,
+                    provider_http_trace_id: Some("provider-http-0000000000000007".into()),
+                    transport_diagnostics: Some(crate::provider::ProviderTransportDiagnostics {
+                        stage: "streaming_response_body".into(),
+                        streaming: Some(true),
+                        response_stream_started: Some(true),
+                        provider: Some("openai-codex".into()),
+                        model_ref: Some("openai-codex@default/gpt-5.4".into()),
+                        url: Some(
+                            "https://user:secret@api.example.com/v1/responses?api_key=leak-me#frag"
+                                .into(),
+                        ),
+                        status: Some(200),
+                        stream_read_error: Some(
+                            crate::provider::ProviderStreamReadError::ChunkRead,
+                        ),
+                        stream_body_bytes_received: Some(11_560_000),
+                        stream_chunk_count: Some(420),
+                        sse_event_count: Some(418),
+                        reqwest: Some(crate::provider::ReqwestTransportDiagnostics {
+                            is_timeout: false,
+                            is_connect: false,
+                            is_request: false,
+                            is_body: true,
+                            is_decode: true,
+                            is_redirect: false,
+                            status: None,
+                        }),
+                        context_budget: None,
+                        http_trace: Some(crate::provider::ProviderHttpTraceDiagnostics {
+                            capture_id: "provider-http-0000000000000007".into(),
+                            mode: "failure_only".into(),
+                            path: "/tmp/.holon/http-trace/default/trace-1-7.jsonl".into(),
+                            status: Some(200),
+                        }),
+                        quota_identity: None,
+                        retry_after_not_before: None,
+                        throttle: None,
+                        source_chain: raw_chain,
+                    }),
+                    transport_timeline: None,
+                }],
+                requested_model_ref: "openai-codex@default/gpt-5.4".into(),
+                active_model_ref: None,
+                winning_model_ref: None,
+                pending_fallback_model_ref: Some("anthropic@default/claude-sonnet-4-6".into()),
+                pending_fallback_disposition: Some(
+                    crate::provider::ProviderFallbackDisposition::Deferred,
+                ),
+                aggregated_token_usage: None,
+            };
+            Err(crate::provider::provider_turn_error(
+                "current provider failed for this turn: openai-codex@default/gpt-5.4: retries_exhausted after 3 attempts (connection): OpenAI-style streaming response body failed: error decoding response body",
+                timeline,
+                anyhow::anyhow!("error decoding response body"),
+            ))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(StreamingBodyFailureFallbackProvider),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+
+    let outcome = runtime
+        .run_agent_loop(
+            "default",
+            AuthorityClass::OperatorInstruction,
+            test_effective_prompt(),
+            LoopControlOptions {
+                max_tool_rounds: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.terminal_kind, TurnTerminalKind::DeferredToFallback);
+
+    let events = wait_for_audit_events(
+        &runtime,
+        32,
+        |events| {
+            events
+                .iter()
+                .any(|event| event.kind == "provider_attempt_failed")
+                && events
+                    .iter()
+                    .any(|event| event.kind == "lineage_retry_exhausted")
+                && events
+                    .iter()
+                    .any(|event| event.kind == "provider_request_finished")
+        },
+        "streaming failure diagnostics audit events",
+    )
+    .await;
+
+    let attempt_failed = events
+        .iter()
+        .find(|event| event.kind == "provider_attempt_failed")
+        .expect("missing provider_attempt_failed");
+    let lineage_exhausted = events
+        .iter()
+        .find(|event| event.kind == "lineage_retry_exhausted")
+        .expect("missing lineage_retry_exhausted");
+
+    let attempt_diag = &attempt_failed.data["transport_diagnostics"];
+    let timeline_diag = &lineage_exhausted.data["provider_attempt_timeline"]["attempts"][0]
+        ["transport_diagnostics"];
+    assert_eq!(attempt_diag, timeline_diag);
+    assert_eq!(attempt_diag["stage"], "streaming_response_body");
+    assert_eq!(attempt_diag["streaming"], true);
+    assert_eq!(attempt_diag["status"], 200);
+    assert_eq!(attempt_diag["stream_read_error"], "chunk_read");
+    assert_eq!(attempt_diag["stream_body_bytes_received"], 11_560_000);
+    assert_eq!(attempt_diag["stream_chunk_count"], 420);
+    assert_eq!(attempt_diag["sse_event_count"], 418);
+    assert_eq!(attempt_diag["reqwest"]["is_body"], true);
+    assert_eq!(attempt_diag["reqwest"]["is_decode"], true);
+    assert_eq!(
+        attempt_diag["http_trace"]["capture_id"],
+        "provider-http-0000000000000007"
+    );
+    assert_eq!(attempt_diag["url"], "https://api.example.com/v1/responses");
+    let source_chain = attempt_diag["source_chain"]
+        .as_array()
+        .expect("source_chain array");
+    assert_eq!(source_chain.len(), 8);
+    assert_eq!(source_chain[0], "error decoding response body");
+    assert_eq!(source_chain[1], "<redacted-sensitive-error-context>");
+    assert_eq!(source_chain[2], "unexpected EOF during chunk size line");
+
+    let attempt_json = attempt_failed.data.to_string();
+    let lineage_json = lineage_exhausted.data.to_string();
+    for secret in ["leak-me", "user:secret", "super-secret-token"] {
+        assert!(!attempt_json.contains(secret));
+        assert!(!lineage_json.contains(secret));
+    }
+
+    let finished = provider_event_of(&events, "provider_request_finished");
+    assert_eq!(finished.len(), 1);
+    let finished_obj = finished[0]
+        .data
+        .as_object()
+        .expect("provider_request_finished payload must be an object");
+    assert_eq!(finished_obj["outcome"], "failed");
+    assert_eq!(finished_obj["failure_kind"], "connection");
+    for forbidden in [
+        "transport_diagnostics",
+        "source_chain",
+        "stream_read_error",
+        "stream_body_bytes_received",
+        "stream_chunk_count",
+        "sse_event_count",
+        "reqwest",
+        "http_trace",
+    ] {
+        assert!(
+            !finished_obj.contains_key(forbidden),
+            "public provider_request_finished must not expose {forbidden}"
+        );
+    }
+    let finished_json = finished[0].data.to_string();
+    assert!(!finished_json.contains("error decoding response body"));
+    assert!(!finished_json.contains("unexpected EOF"));
+}
+
 #[path = "turns/wait_for_last_brief_at.rs"]
 mod wait_for_last_brief_at;

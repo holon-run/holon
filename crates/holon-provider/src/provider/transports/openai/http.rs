@@ -16,6 +16,18 @@ pub(super) fn trace_response_body(trace: Option<&ProviderHttpTraceRequest>, body
     }
 }
 
+pub(super) fn trace_begin_sse_stream(trace: Option<&ProviderHttpTraceRequest>) {
+    if let Some(trace) = trace {
+        trace.begin_sse_stream();
+    }
+}
+
+pub(super) fn trace_sse_event(trace: Option<&ProviderHttpTraceRequest>) {
+    if let Some(trace) = trace {
+        trace.record_sse_event();
+    }
+}
+
 pub(super) fn trace_stream_chunk(trace: Option<&ProviderHttpTraceRequest>, chunk: &[u8]) {
     if let Some(trace) = trace {
         trace.write_stream_chunk(chunk);

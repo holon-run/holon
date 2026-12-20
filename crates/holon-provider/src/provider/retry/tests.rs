@@ -1268,3 +1268,97 @@ fn request_send_transport_failure_requires_send_stage_and_connection_evidence() 
         );
     }
 }
+
+#[test]
+fn transport_diagnostics_source_chain_is_bounded_deduplicated_and_sanitized() {
+    let long_cause = format!("hyper read error: {}", "x".repeat(900));
+    let raw_chain = vec![
+        "error decoding response body".to_string(),
+        "error decoding response body".to_string(),
+        "Authorization: Bearer top-secret-token".to_string(),
+        "failed for https://alice:pw@api.example.com/v1/responses?api_key=secret#frag".to_string(),
+        "upstream url https://alice:pw@api.example.com/v1/responses?foo=bar#frag failed"
+            .to_string(),
+        long_cause,
+        "cause-1".to_string(),
+        "cause-2".to_string(),
+        "cause-3".to_string(),
+        "cause-4".to_string(),
+        "cause-5".to_string(),
+        "cause-6".to_string(),
+        "cause-7".to_string(),
+        "cause-8".to_string(),
+    ];
+
+    let bounded = super::bound_transport_source_chain(raw_chain);
+    assert_eq!(bounded.len(), super::TRANSPORT_SOURCE_CHAIN_MAX_ENTRIES);
+    assert_eq!(bounded[0], "error decoding response body");
+    assert_eq!(bounded[1], "<redacted-sensitive-error-context>");
+    assert_eq!(
+        bounded[2],
+        "upstream url https://api.example.com/v1/responses failed"
+    );
+    assert!(bounded[3].chars().count() <= 512);
+    let rendered = bounded.join(" ");
+    for secret in ["top-secret-token", "alice", "pw", "api_key", "foo=bar"] {
+        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    }
+}
+
+#[test]
+fn transport_diagnostics_serde_preserves_stream_read_fields_and_compat() {
+    use crate::provider::{ProviderStreamReadError, ProviderTransportDiagnostics};
+
+    // Old payload without new streaming fields deserializes cleanly.
+    let legacy: ProviderTransportDiagnostics = serde_json::from_value(serde_json::json!({
+        "stage": "streaming_response_body",
+        "streaming": true,
+        "provider": "openai-codex",
+        "source_chain": ["unexpected EOF"]
+    }))
+    .unwrap();
+    assert_eq!(legacy.stage, "streaming_response_body");
+    assert_eq!(legacy.streaming, Some(true));
+    assert_eq!(legacy.stream_read_error, None);
+    assert_eq!(legacy.stream_body_bytes_received, None);
+    assert_eq!(legacy.stream_chunk_count, None);
+    assert_eq!(legacy.sse_event_count, None);
+
+    // Payload with unknown future fields deserializes cleanly.
+    let future: ProviderTransportDiagnostics = serde_json::from_value(serde_json::json!({
+        "stage": "streaming_response_body",
+        "streaming": true,
+        "stream_read_error": "idle_timeout",
+        "stream_body_bytes_received": 0,
+        "stream_chunk_count": 0,
+        "sse_event_count": 0,
+        "future_unknown_field": {"nested": [1, 2, 3]}
+    }))
+    .unwrap();
+    assert_eq!(
+        future.stream_read_error,
+        Some(ProviderStreamReadError::IdleTimeout)
+    );
+    assert_eq!(future.stream_body_bytes_received, Some(0));
+    assert_eq!(future.stream_chunk_count, Some(0));
+    assert_eq!(future.sse_event_count, Some(0));
+
+    // Zero counts serialize explicitly (not omitted); None counts are omitted.
+    let encoded = serde_json::to_value(&future).unwrap();
+    assert_eq!(encoded["stream_read_error"], "idle_timeout");
+    assert_eq!(encoded["stream_body_bytes_received"], 0);
+    assert_eq!(encoded["stream_chunk_count"], 0);
+    assert_eq!(encoded["sse_event_count"], 0);
+
+    let encoded_legacy = serde_json::to_value(&legacy).unwrap();
+    assert!(encoded_legacy.get("stream_read_error").is_none());
+    assert!(encoded_legacy.get("stream_body_bytes_received").is_none());
+    assert!(encoded_legacy.get("stream_chunk_count").is_none());
+    assert!(encoded_legacy.get("sse_event_count").is_none());
+
+    // ChunkRead serializes as stable snake_case.
+    assert_eq!(
+        serde_json::to_value(ProviderStreamReadError::ChunkRead).unwrap(),
+        serde_json::json!("chunk_read")
+    );
+}
