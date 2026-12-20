@@ -10,6 +10,18 @@
 # is the gate that catches #4429-class upgrade aborts before any real machine
 # auto-upgrades.
 #
+# Modes:
+#   default (real-library snapshot smoke): as described above; required when
+#     the candidate changes the runtime database schema or migrations.
+#   --startup-only: skip the live snapshot and boot the published beta against
+#     a fresh, empty sandbox database. The fresh boot still runs the whole
+#     migration chain, binds the port, and must stay healthy through the
+#     settle window. The resulting schema version is read from the fresh
+#     `schema_migrations` table; with --schema-base <N> the run only passes
+#     (and only flips the marker) when that version still equals N. A newer
+#     schema exits 2 and tells the caller to run the full real-library smoke,
+#     because the candidate would migrate real databases.
+#
 # Isolation invariants (enforced below, fail closed):
 # - Zero credentials: nothing from the live home's credential surface is
 #   copied into the sandbox — no `credentials.json`, no `config.json`, no
@@ -30,6 +42,7 @@
 #   before.
 #
 # Usage: beta-real-lib-smoke.sh <beta-tag> [--binary <path>] [--db <path>]
+#                                  [--startup-only [--schema-base <N>]]
 #                                  [--keep] [--no-marker] [--self-check]
 # Env:
 #   SMOKE_HOME_SRC      default ~/.holon (live daemon home to snapshot)
@@ -63,12 +76,18 @@ BINARY=""
 DB_SRC="${SMOKE_DB_PATH:-}"
 KEEP=0
 MARKER=1
+STARTUP_ONLY=0
+SCHEMA_BASE=""
 HOME_SRC="${SMOKE_HOME_SRC:-$HOME/.holon}"
 SANDBOX="${SMOKE_SANDBOX:-/var/tmp/holon-beta-smoke}"
 PORT="${SMOKE_PORT:-18099}"
 SETTLE="${SMOKE_SETTLE_SECS:-45}"
 STARTUP_WAIT="${SMOKE_STARTUP_WAIT_SECS:-600}"
 WORK=""
+# Marker note appended after `[smoke: passed] <stamp>`. Full real-library
+# runs announce the snapshot smoke; --startup-only replaces this with the
+# observed fresh-database schema version once the boot has succeeded.
+MARKER_NOTE="real-library snapshot smoke (linux-amd64)"
 
 log() { printf '[beta-smoke] %s\n' "$*"; }
 die() { printf '[beta-smoke] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -78,8 +97,8 @@ die() { printf '[beta-smoke] ERROR: %s\n' "$*" >&2; exit 1; }
 # substitution rewrites the explanation too; anchor the address to the
 # marker line, which starts at column 0.
 flip_smoke_marker_body() {
-  local body="$1" stamp="$2"
-  printf '%s\n' "$body" | sed "/^\[smoke: pending\]/s#\[smoke: pending\]#[smoke: passed] ${stamp} real-library snapshot smoke (linux-amd64)#"
+  local body="$1" stamp="$2" note="$3"
+  printf '%s\n' "$body" | sed "/^\[smoke: pending\]/s#\[smoke: pending\]#[smoke: passed] ${stamp} ${note}#"
 }
 
 # Marker state is derived from the marker line, never from any occurrence of
@@ -92,7 +111,7 @@ has_passed_marker() { printf '%s\n' "$1" | grep -q '^\[smoke: passed\]'; }
 # while the explanatory sentence stays intact, and an already-passed body must
 # be recognized as such.
 self_check() {
-  local stamp="2026-11-26T21:22:08Z" fixture flipped marker
+  local stamp="2026-11-26T21:22:08Z" fixture flipped marker note
   fixture="Daily beta train build \`v0.62.0-beta.20261127\` (candidate \`abc1234\`).
 
 Channel contract: beta-channel machines install this prerelease only after the Release E2E attestation and the real-library smoke check both pass. The \`[smoke: ...]\` line below is that smoke marker; \`[smoke: pending]\` means do not upgrade yet.
@@ -100,7 +119,8 @@ Channel contract: beta-channel machines install this prerelease only after the R
 ## Commits since v0.62.0
 
 [smoke: pending]"
-  flipped="$(flip_smoke_marker_body "$fixture" "$stamp")"
+  note="real-library snapshot smoke (linux-amd64)"
+  flipped="$(flip_smoke_marker_body "$fixture" "$stamp" "$note")"
   case "$flipped" in
     *"\`[smoke: pending]\` means do not upgrade yet."*) ;;
     *) die "self-check failed: explanatory sentence was modified" ;;
@@ -110,6 +130,14 @@ Channel contract: beta-channel machines install this prerelease only after the R
     die "self-check failed: marker line is '${marker}'"
   has_pending_marker "$flipped" && die "self-check failed: pending marker line still present"
   has_passed_marker "$flipped" || die "self-check failed: passed marker not detected"
+  # The startup-only note carries the fresh schema version and must flip the
+  # same anchored line without touching the explanatory sentence.
+  note="startup-only smoke (fresh database schema 148 unchanged; linux-amd64)"
+  flipped="$(flip_smoke_marker_body "$fixture" "$stamp" "$note")"
+  marker="$(printf '%s\n' "$flipped" | sed -n '/^\[smoke: passed\]/p')"
+  [ "$marker" = "[smoke: passed] ${stamp} ${note}" ] ||
+    die "self-check failed: startup-only marker line is '${marker}'"
+  has_passed_marker "$flipped" || die "self-check failed: startup-only passed marker not detected"
   log "self-check passed: marker flipped, explanatory sentence preserved"
 }
 
@@ -123,6 +151,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --binary) BINARY="$2"; shift ;;
     --db) DB_SRC="$2"; shift ;;
+    --startup-only) STARTUP_ONLY=1 ;;
+    --schema-base) SCHEMA_BASE="$2"; shift ;;
     --keep) KEEP=1 ;;
     --no-marker) MARKER=0 ;;
     --self-check) self_check; exit 0 ;;
@@ -131,8 +161,15 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ -n "$TAG" ] || die "usage: beta-real-lib-smoke.sh <beta-tag> [--binary <path>] [--db <path>] [--keep] [--no-marker]"
+[ -n "$TAG" ] || die "usage: beta-real-lib-smoke.sh <beta-tag> [--binary <path>] [--db <path>] [--startup-only [--schema-base <N>]] [--keep] [--no-marker]"
 case "$TAG" in *-beta.*) ;; *) die "$TAG does not look like a beta tag" ;; esac
+if [ -n "$SCHEMA_BASE" ]; then
+  case "$SCHEMA_BASE" in *[!0-9]*) die "--schema-base must be a non-negative integer (got '${SCHEMA_BASE}')" ;; esac
+  [ "$STARTUP_ONLY" -eq 1 ] || die "--schema-base requires --startup-only"
+fi
+if [ "$STARTUP_ONLY" -eq 1 ] && [ -n "$DB_SRC" ]; then
+  die "--startup-only boots a fresh sandbox database and cannot be combined with --db/SMOKE_DB_PATH"
+fi
 
 # Fail fast before any live work (download, snapshot, daemon boot) if the
 # release-body marker flip logic regressed.
@@ -168,34 +205,42 @@ if [ -z "$BINARY" ]; then
 fi
 log "smoking beta binary: $("$BINARY" --version)"
 
-if [ -n "$DB_SRC" ]; then
-  # A pre-made copy skips the live snapshot, but it must never alias the
-  # sandbox: the sandbox is deleted and rebuilt below.
-  [ -f "$DB_SRC" ] || die "--db/SMOKE_DB_PATH does not exist: $DB_SRC"
-  DB_SRC="$(realpath -e -- "$DB_SRC")" || die "--db/SMOKE_DB_PATH is not a readable path: $DB_SRC"
-  SANDBOX_ABS="$(realpath -m -- "$SANDBOX")"
-  case "$DB_SRC" in
-    "$SANDBOX_ABS"|"$SANDBOX_ABS"/*)
-      die "refusing --db inside the sandbox ($SANDBOX): the sandbox is deleted and rebuilt"
-      ;;
-  esac
-  log "using pre-snapshot database ${DB_SRC}; skipping the live snapshot"
+if [ "$STARTUP_ONLY" -eq 1 ]; then
+  log "startup-only smoke: booting against a fresh sandbox database (no live snapshot)"
+  rm -rf "$SANDBOX"
+  mkdir -p "$SANDBOX/.holon/state"
+  chmod 700 "$SANDBOX"
+  : > "$SANDBOX/.holon/holon.db"
 else
-  log "snapshotting live daemon home ${HOME_SRC} into sandbox ${SANDBOX}"
-  if [ -e "$HOME_SRC/credentials.json" ]; then
-    log "live credentials.json detected; NOT copying it (sandbox must stay credential-free)"
+  if [ -n "$DB_SRC" ]; then
+    # A pre-made copy skips the live snapshot, but it must never alias the
+    # sandbox: the sandbox is deleted and rebuilt below.
+    [ -f "$DB_SRC" ] || die "--db/SMOKE_DB_PATH does not exist: $DB_SRC"
+    DB_SRC="$(realpath -e -- "$DB_SRC")" || die "--db/SMOKE_DB_PATH is not a readable path: $DB_SRC"
+    SANDBOX_ABS="$(realpath -m -- "$SANDBOX")"
+    case "$DB_SRC" in
+      "$SANDBOX_ABS"|"$SANDBOX_ABS"/*)
+        die "refusing --db inside the sandbox ($SANDBOX): the sandbox is deleted and rebuilt"
+        ;;
+    esac
+    log "using pre-snapshot database ${DB_SRC}; skipping the live snapshot"
+  else
+    log "snapshotting live daemon home ${HOME_SRC} into sandbox ${SANDBOX}"
+    if [ -e "$HOME_SRC/credentials.json" ]; then
+      log "live credentials.json detected; NOT copying it (sandbox must stay credential-free)"
+    fi
   fi
+  rm -rf "$SANDBOX"
+  mkdir -p "$SANDBOX/.holon/state"
+  chmod 700 "$SANDBOX"
+  : > "$SANDBOX/.holon/holon.db"
+  if [ -n "$DB_SRC" ]; then
+    "$SNAPSHOT" --src "$DB_SRC" --dst "$SANDBOX/.holon/state/runtime.sqlite" --frozen
+  else
+    "$SNAPSHOT" --src "$HOME_SRC/state/runtime.sqlite" --dst "$SANDBOX/.holon/state/runtime.sqlite"
+  fi
+  log "snapshot size: $(du -sh "$SANDBOX/.holon/state/runtime.sqlite" | awk '{print $1}')"
 fi
-rm -rf "$SANDBOX"
-mkdir -p "$SANDBOX/.holon/state"
-chmod 700 "$SANDBOX"
-: > "$SANDBOX/.holon/holon.db"
-if [ -n "$DB_SRC" ]; then
-  "$SNAPSHOT" --src "$DB_SRC" --dst "$SANDBOX/.holon/state/runtime.sqlite" --frozen
-else
-  "$SNAPSHOT" --src "$HOME_SRC/state/runtime.sqlite" --dst "$SANDBOX/.holon/state/runtime.sqlite"
-fi
-log "snapshot size: $(du -sh "$SANDBOX/.holon/state/runtime.sqlite" | awk '{print $1}')"
 
 # Fail closed: the sandbox must be credential-free and config-free before
 # boot. The snapshot step never copies these files; this guards the invariant
@@ -339,14 +384,39 @@ if grep -qiE "$ABORT_RE" "$LOG"; then
   tail -n 80 "$LOG" >&2 || true
   die "beta log matches a startup-abort signature (sandbox kept at ${SANDBOX})"
 fi
-log "PASS: beta ${TAG} started against the real-library snapshot and stayed healthy ${SETTLE}s"
+if [ "$STARTUP_ONLY" -eq 1 ]; then
+  DB_FILE="$SANDBOX/.holon/state/runtime.sqlite"
+  [ -f "$DB_FILE" ] || die "startup-only smoke: beta did not create the fresh sandbox database at $DB_FILE (sandbox kept at ${SANDBOX})"
+  command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required to read the sandbox schema version"
+  observed_schema="$(sqlite3 -readonly "$DB_FILE" 'SELECT COALESCE(MAX(version), 0) FROM schema_migrations;' 2>/dev/null || true)"
+  case "$observed_schema" in
+    ''|*[!0-9]*) die "startup-only smoke: could not read schema_migrations max version from $DB_FILE (got '${observed_schema}'; sandbox kept at ${SANDBOX})" ;;
+  esac
+  log "fresh-database schema version: ${observed_schema}"
+  if [ -n "$SCHEMA_BASE" ] && [ "$observed_schema" -ne "$SCHEMA_BASE" ]; then
+    if [ "$observed_schema" -gt "$SCHEMA_BASE" ]; then
+      log "schema changed since the last smoke-verified beta (${SCHEMA_BASE} -> ${observed_schema}): run the full real-library smoke instead; marker left as-is"
+    else
+      log "candidate schema version ${observed_schema} is older than the last smoke-verified beta (${SCHEMA_BASE}): refusing startup-only PASS; marker left as-is"
+    fi
+    exit 2
+  fi
+  if [ -n "$SCHEMA_BASE" ]; then
+    MARKER_NOTE="startup-only smoke (fresh database schema ${observed_schema} unchanged; linux-amd64)"
+  else
+    MARKER_NOTE="startup-only smoke (fresh database schema ${observed_schema}; linux-amd64)"
+  fi
+  log "PASS: startup-only smoke: beta ${TAG} booted a fresh database at schema ${observed_schema} and stayed healthy ${SETTLE}s"
+else
+  log "PASS: beta ${TAG} started against the real-library snapshot and stayed healthy ${SETTLE}s"
+fi
 
 if [ "$MARKER" -eq 1 ]; then
   command -v gh >/dev/null 2>&1 || { log "gh not available; skipping release-body marker"; exit 0; }
   body="$(gh release view "$TAG" --repo "$REPO" --json body --jq .body)"
   if has_pending_marker "$body"; then
     stamp="$(date -u +%FT%TZ)"
-    newbody="$(flip_smoke_marker_body "$body" "$stamp")"
+    newbody="$(flip_smoke_marker_body "$body" "$stamp" "$MARKER_NOTE")"
     gh release edit "$TAG" --repo "$REPO" --notes "$newbody" >/dev/null
     log "release-body marker flipped to [smoke: passed]"
   elif has_passed_marker "$body"; then
