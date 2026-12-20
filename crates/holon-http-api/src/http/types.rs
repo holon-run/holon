@@ -155,6 +155,7 @@ pub struct LimitQuery {
 pub struct ActiveHistoryQuery {
     pub(crate) limit: Option<usize>,
     pub(crate) filter: Option<String>,
+    pub(crate) format: Option<String>,
     #[serde(default)]
     pub(crate) status: crate::types::RecordListStatus,
 }
