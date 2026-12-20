@@ -990,6 +990,9 @@ jobs:
       - name: Test startup port wait
         run: bash scripts/test-beta-real-lib-smoke-startup-wait.sh
 
+      - name: Test startup-only smoke mode
+        run: bash scripts/test-beta-real-lib-smoke-startup-only.sh
+
   install-script:
     name: Install script
     needs: changes
