@@ -200,6 +200,8 @@ interface ConnectorVersionSwitchModalProps {
   connectorId: string;
   connection: RuntimeConnection;
   credentialStore: CredentialStoreState;
+  /** Optional upgrade version to pre-select when opened from an update badge. */
+  initialTargetVersion?: string;
   onCommitted: () => Promise<void> | void;
   onClose: () => void;
 }
@@ -244,6 +246,7 @@ export function ConnectorVersionSwitchModal({
   connectorId,
   connection,
   credentialStore,
+  initialTargetVersion,
   onCommitted,
   onClose,
 }: ConnectorVersionSwitchModalProps) {
@@ -309,7 +312,11 @@ export function ConnectorVersionSwitchModal({
         const fallbacks = rollbackTargets(ref, installed);
         if (upgrades.length > 0) {
           setMode("upgrade");
-          setSelectedTarget(upgrades[0].version);
+          const preferred =
+            initialTargetVersion
+              ? upgrades.find((item) => item.version === initialTargetVersion)?.version
+              : undefined;
+          setSelectedTarget(preferred ?? upgrades[0].version);
         } else if (fallbacks.length > 0) {
           setMode("rollback");
           setSelectedTarget(fallbacks[0].version);

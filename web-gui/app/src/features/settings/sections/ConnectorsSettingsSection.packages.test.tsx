@@ -355,7 +355,8 @@ describe("ConnectorsSettingsSection package integration", () => {
     expect(section.container.textContent).toContain("Official connector catalog");
     expect(section.container.textContent).toContain("Billing API");
     expect(section.requests.filter((request) => request.url.includes("/connector-packages"))).toHaveLength(2);
-    expect(section.container.textContent).toContain("Configure now");
+    expect(section.container.textContent).toContain("Add instance");
+    expect(section.container.textContent).toContain("billing (v1.0.0 → v2.0.0)");
     // Manual connector actions stay untouched with the catalog panel open.
     expect(section.rowButtons("bridge")).toContain("Edit");
   });
@@ -482,5 +483,21 @@ describe("ConnectorsSettingsSection package integration", () => {
     const dialog = section.container.querySelector('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     expect(dialog.textContent).toContain("billing");
+  });
+
+  it("checks for package updates and opens the version manager pre-selected to the latest version", async () => {
+    const section = await mountSection([packageConnector]);
+    expect(section.rowButtons("billing")).not.toContain("Upgrade to v2.0.0");
+
+    await section.clickButton("Check updates");
+    expect(section.container.textContent).toContain("1 package connector(s) can be upgraded.");
+    expect(section.rowButtons("billing")).toContain("Upgrade to v2.0.0");
+
+    await section.clickButton("Upgrade to v2.0.0", section.rowFor("billing"));
+    const dialog = section.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("Manage package version");
+    const targetSelect = dialog.querySelector<HTMLSelectElement>("select")!;
+    expect(targetSelect.value).toBe("2.0.0");
   });
 });

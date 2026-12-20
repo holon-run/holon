@@ -60,7 +60,12 @@ import {
 import { readSettingsTab, rememberSettingsTab, type SettingsTabKey } from "./settings-preferences";
 import { AccessSettingsSection } from "./sections/AccessSettingsSection";
 import { AdvancedSettingsSection } from "./sections/AdvancedSettingsSection";
-import { ConnectorCatalogPanel } from "./sections/ConnectorCatalogPanel";
+import { ConnectorCatalogPanel, type PackageInstanceRef } from "./sections/ConnectorCatalogPanel";
+import {
+  readCachedConnectorDetails,
+  writeCachedConnectorDetails,
+} from "./sections/connector-catalog-cache";
+import { packageDefinitionOf } from "./sections/connector-package-helpers";
 import { ConnectorsSettingsSection } from "./sections/ConnectorsSettingsSection";
 import { CredentialsSettingsSection } from "./sections/CredentialsSettingsSection";
 import { DecisionSettingsSection } from "./sections/DecisionSettingsSection";
@@ -236,6 +241,7 @@ export function SettingsPage({
   const [connectorsLoaded, setConnectorsLoaded] = useState(false);
   const [pendingBindingsConnectorId, setPendingBindingsConnectorId] = useState<string | null>(null);
   const [installedPackagesCount, setInstalledPackagesCount] = useState<number | undefined>();
+  const [packageInstances, setPackageInstances] = useState<PackageInstanceRef[]>([]);
 
   const refreshConnectors = useCallback(async () => {
     setConnectorsLoading(true);
@@ -258,6 +264,47 @@ export function SettingsPage({
 
   const [internalActiveTab, setInternalActiveTab] = useState<SettingsTabKey>(() => controlledActiveTab ?? readSettingsTab(window.location.search));
   const activeTab = controlledActiveTab ?? internalActiveTab;
+
+  useEffect(() => {
+    const pkgConnectors = connectors.filter((item) => item.transport === "package");
+    if (pkgConnectors.length === 0) {
+      setPackageInstances([]);
+      return;
+    }
+    const cached = readCachedConnectorDetails(connection.baseUrl) ?? {};
+    const extractRefs = (source: typeof cached): PackageInstanceRef[] =>
+      pkgConnectors.flatMap((item) => {
+        const pkg = packageDefinitionOf(source[item.connectorId]?.definition);
+        return pkg
+          ? [{ connectorId: item.connectorId, source: pkg.source, id: pkg.id, version: pkg.version }]
+          : [];
+      });
+    setPackageInstances(extractRefs(cached));
+    if (activeTab !== "connectorCatalog") return;
+    let cancelled = false;
+    const client = createRuntimeClient(connection);
+    void Promise.all(
+      pkgConnectors.map(async (item) => {
+        try {
+          const detail = await client.getConnector(item.connectorId);
+          return [item.connectorId, detail] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const merged = { ...(readCachedConnectorDetails(connection.baseUrl) ?? {}) };
+      for (const entry of entries) {
+        if (entry) merged[entry[0]] = entry[1];
+      }
+      writeCachedConnectorDetails(connection.baseUrl, merged);
+      setPackageInstances(extractRefs(merged));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, connection, connectors]);
 
   useEffect(() => {
     onActiveTabChange?.(activeTab);
@@ -1191,6 +1238,7 @@ export function SettingsPage({
               <ConnectorCatalogPanel
                 connection={connection}
                 existingConnectorIds={connectors.map((connector) => connector.connectorId)}
+                packageInstances={packageInstances}
                 credentialStore={credentialStore}
                 onSetCredential={onSetCredential}
                 onRefreshConnectors={refreshConnectors}
