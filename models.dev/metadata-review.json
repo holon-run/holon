@@ -27446,6 +27446,86 @@
       }
     },
     {
+      "route_ref": "qianfan@default/glm-5.4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": 131072,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "auto_compact_token_limit": null,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "context_window_tokens": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "effective_context_window_percent": 95,
+          "max_output_tokens_upper_limit": 131072,
+          "tool_output_truncation_estimated_tokens": 2500
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "model_builtin",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "known",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-20",
+        "reason": "qianfan@default/glm-5.4: Qianfan publishes an exact 131,072 output ceiling but only a 1M context abbreviation; exact context and output default remain unconfirmed. Listing and output ceiling alone do not certify optional reasoning or image input.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
       "route_ref": "qianfan@default/qwen3.5-122b-a10b",
       "facts": {
         "context_window_tokens": null,

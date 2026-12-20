@@ -1859,6 +1859,7 @@ fn qianfan_catalog_tracks_current_v2_models_limits_and_modalities() {
             "glm-5.2",
             "glm-5.3",
             "glm-5.3-flash",
+            "glm-5.4",
             "qwen3.5-122b-a10b",
             "qwen3.5-27b",
             "qwen3.5-35b-a3b",
