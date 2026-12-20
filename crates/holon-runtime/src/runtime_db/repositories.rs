@@ -2723,7 +2723,10 @@ impl AgentDeletionRepository<'_> {
                 })?;
             let mut job: AgentDeletionJob = serde_json::from_str(&job_payload)
                 .context("decoding deletion job for abandonment")?;
-            if job.status != AgentDeletionStatus::NeedsAttention {
+            if !matches!(
+                job.status,
+                AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+            ) {
                 return Err(AgentDeletionAbandonConflict::JobNotAbandonable {
                     agent_id: agent_id.to_string(),
                     deletion_id: job.deletion_id.clone(),
@@ -2899,10 +2902,20 @@ impl AgentDeletionRepository<'_> {
         let mut parked = expected.clone();
         let parked_at = std::cmp::max(now, expected.updated_at + chrono::Duration::nanoseconds(1));
         if parked.force_delete_audit.is_some() {
+            let residue_retained = match self.db.deletion_resource_counts(&expected.deletion_id) {
+                Ok(Some(counts)) => Some(
+                    counts.retained > 0
+                        || counts.pending > 0
+                        || counts.checking > 0
+                        || counts.operator_required,
+                ),
+                _ => None,
+            };
             parked.quarantine_force_delete(
                 AgentDeletionFailureKind::RetryBudgetExhausted,
                 error.to_string(),
                 parked_at,
+                residue_retained,
             );
         } else {
             parked.park_for_attention(
@@ -3003,7 +3016,7 @@ impl AgentDeletionRepository<'_> {
         self.db.with_read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT payload_json FROM agent_deletion_jobs
-                 WHERE status = 'needs_attention'
+                 WHERE status IN ('needs_attention', 'quarantined')
                  ORDER BY updated_at DESC, created_at ASC, deletion_id ASC",
             )?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -3018,7 +3031,8 @@ impl AgentDeletionRepository<'_> {
     pub fn count_needs_attention(&self) -> Result<usize> {
         self.db.with_read(|connection| {
             let count: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM agent_deletion_jobs WHERE status = 'needs_attention'",
+                "SELECT COUNT(*) FROM agent_deletion_jobs
+                 WHERE status IN ('needs_attention', 'quarantined')",
                 [],
                 |row| row.get(0),
             )?;

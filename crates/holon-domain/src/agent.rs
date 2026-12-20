@@ -750,8 +750,9 @@ pub struct AgentDeletionQuarantineEvidence {
     pub required_input: Option<AgentDeletionRequiredInput>,
     /// Bounded explanation copied from the failed phase, never full payloads.
     pub reason: String,
-    /// True when retained resources or workload records were observed.
-    pub residue_retained: bool,
+    /// Whether retained resources or workload records were observed. `None`
+    /// means the quarantine path did not perform a residue inspection.
+    pub residue_retained: Option<bool>,
     /// Number of attempts made before quarantine.
     pub attempts: u32,
     /// Operator-facing command or action that can continue cleanup.
@@ -826,6 +827,13 @@ pub enum AgentDeletionResolution {
     /// Retry an archive phase failure on the original deletion job without
     /// changing its sealed archive destination (#5575).
     RetryArchive {
+        incarnation: u64,
+        deletion_id: String,
+    },
+    /// Explicitly resume a force-delete job parked in the terminal quarantine
+    /// state. Quarantine is terminal for automatic scheduling, not for an
+    /// operator-directed recovery decision.
+    RetryQuarantined {
         incarnation: u64,
         deletion_id: String,
     },
@@ -1448,6 +1456,7 @@ impl AgentDeletionJob {
         kind: AgentDeletionFailureKind,
         message: String,
         now: DateTime<Utc>,
+        residue_retained: Option<bool>,
     ) {
         let required_input = AgentDeletionRequiredInput::for_failure_kind(kind);
         self.status = AgentDeletionStatus::Quarantined;
@@ -1461,11 +1470,17 @@ impl AgentDeletionJob {
             failure_kind: Some(kind),
             required_input: Some(required_input),
             reason: message,
-            residue_retained: true,
+            residue_retained,
             attempts: self.attempts,
             next_action: format!(
-                "retry force delete for agent {} or inspect with `holon agent status {}`",
-                self.agent_id, self.agent_id
+                "retry quarantined deletion with `holon agent delete {} --resolve retry-quarantined --expected-incarnation {} --deletion-id {}` or abandon with `holon agent delete {} --resolve abandon --expected-incarnation {} --deletion-id {}`; inspect with `holon agent status {}`",
+                self.agent_id,
+                self.expected_identity_revision,
+                self.deletion_id,
+                self.agent_id,
+                self.expected_identity_revision,
+                self.deletion_id,
+                self.agent_id
             ),
             quarantined_at: now,
         });

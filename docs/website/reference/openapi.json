@@ -777,6 +777,112 @@
                       "null"
                     ]
                   },
+                  "quarantine": {
+                    "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                    "properties": {
+                      "attempts": {
+                        "description": "Number of attempts made before quarantine.",
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "failure_kind": {
+                        "anyOf": [
+                          {
+                            "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                            "oneOf": [
+                              {
+                                "const": "terminal_invariant",
+                                "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_budget_exhausted",
+                                "description": "The retry budget was exhausted while the failure stayed retryable.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Stable classification for the blocker, if known."
+                      },
+                      "next_action": {
+                        "description": "Operator-facing command or action that can continue cleanup.",
+                        "type": "string"
+                      },
+                      "phase": {
+                        "description": "Phase that was executing when cleanup was parked.",
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize"
+                        ],
+                        "type": "string"
+                      },
+                      "quarantined_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "reason": {
+                        "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                        "type": "string"
+                      },
+                      "required_input": {
+                        "anyOf": [
+                          {
+                            "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                            "oneOf": [
+                              {
+                                "const": "ownership_resolution",
+                                "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "abandon_decision",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "unclassified",
+                                "description": "The job stopped without a classifiable required input.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "residue_retained": {
+                        "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "phase",
+                      "reason",
+                      "attempts",
+                      "next_action",
+                      "quarantined_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -830,6 +936,11 @@
                       {
                         "const": "needs_attention",
                         "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                         "type": "string"
                       },
                       {
@@ -1552,6 +1663,112 @@
                     "null"
                   ]
                 },
+                "quarantine": {
+                  "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                  "properties": {
+                    "attempts": {
+                      "description": "Number of attempts made before quarantine.",
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "failure_kind": {
+                      "anyOf": [
+                        {
+                          "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                          "oneOf": [
+                            {
+                              "const": "terminal_invariant",
+                              "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "retry_budget_exhausted",
+                              "description": "The retry budget was exhausted while the failure stayed retryable.",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Stable classification for the blocker, if known."
+                    },
+                    "next_action": {
+                      "description": "Operator-facing command or action that can continue cleanup.",
+                      "type": "string"
+                    },
+                    "phase": {
+                      "description": "Phase that was executing when cleanup was parked.",
+                      "enum": [
+                        "fence",
+                        "quiesce",
+                        "ingress",
+                        "scheduler",
+                        "workspace",
+                        "archive",
+                        "index",
+                        "home",
+                        "finalize"
+                      ],
+                      "type": "string"
+                    },
+                    "quarantined_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "reason": {
+                      "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                      "type": "string"
+                    },
+                    "required_input": {
+                      "anyOf": [
+                        {
+                          "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                          "oneOf": [
+                            {
+                              "const": "ownership_resolution",
+                              "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "abandon_decision",
+                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "unclassified",
+                              "description": "The job stopped without a classifiable required input.",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "residue_retained": {
+                      "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "phase",
+                    "reason",
+                    "attempts",
+                    "next_action",
+                    "quarantined_at"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "requested_by": {
                   "type": "string"
                 },
@@ -1605,6 +1822,11 @@
                     {
                       "const": "needs_attention",
                       "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "quarantined",
+                      "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                       "type": "string"
                     },
                     {
@@ -2395,6 +2617,112 @@
                       "null"
                     ]
                   },
+                  "quarantine": {
+                    "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                    "properties": {
+                      "attempts": {
+                        "description": "Number of attempts made before quarantine.",
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "failure_kind": {
+                        "anyOf": [
+                          {
+                            "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                            "oneOf": [
+                              {
+                                "const": "terminal_invariant",
+                                "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_budget_exhausted",
+                                "description": "The retry budget was exhausted while the failure stayed retryable.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Stable classification for the blocker, if known."
+                      },
+                      "next_action": {
+                        "description": "Operator-facing command or action that can continue cleanup.",
+                        "type": "string"
+                      },
+                      "phase": {
+                        "description": "Phase that was executing when cleanup was parked.",
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize"
+                        ],
+                        "type": "string"
+                      },
+                      "quarantined_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "reason": {
+                        "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                        "type": "string"
+                      },
+                      "required_input": {
+                        "anyOf": [
+                          {
+                            "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                            "oneOf": [
+                              {
+                                "const": "ownership_resolution",
+                                "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "abandon_decision",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "unclassified",
+                                "description": "The job stopped without a classifiable required input.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "residue_retained": {
+                        "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "phase",
+                      "reason",
+                      "attempts",
+                      "next_action",
+                      "quarantined_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -2448,6 +2776,11 @@
                       {
                         "const": "needs_attention",
                         "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                         "type": "string"
                       },
                       {
@@ -2810,6 +3143,11 @@
                   {
                     "const": "needs_attention",
                     "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "quarantined",
+                    "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                     "type": "string"
                   },
                   {
@@ -3315,6 +3653,112 @@
                   "null"
                 ]
               },
+              "quarantine": {
+                "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                "properties": {
+                  "attempts": {
+                    "description": "Number of attempts made before quarantine.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Stable classification for the blocker, if known."
+                  },
+                  "next_action": {
+                    "description": "Operator-facing command or action that can continue cleanup.",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "description": "Phase that was executing when cleanup was parked.",
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "quarantined_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "residue_retained": {
+                    "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "phase",
+                  "reason",
+                  "attempts",
+                  "next_action",
+                  "quarantined_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "requested_by": {
                 "type": "string"
               },
@@ -3368,6 +3812,11 @@
                   {
                     "const": "needs_attention",
                     "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "quarantined",
+                    "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                     "type": "string"
                   },
                   {
@@ -4037,6 +4486,112 @@
                   "null"
                 ]
               },
+              "quarantine": {
+                "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                "properties": {
+                  "attempts": {
+                    "description": "Number of attempts made before quarantine.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Stable classification for the blocker, if known."
+                  },
+                  "next_action": {
+                    "description": "Operator-facing command or action that can continue cleanup.",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "description": "Phase that was executing when cleanup was parked.",
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "quarantined_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "residue_retained": {
+                    "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "phase",
+                  "reason",
+                  "attempts",
+                  "next_action",
+                  "quarantined_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "requested_by": {
                 "type": "string"
               },
@@ -4090,6 +4645,11 @@
                   {
                     "const": "needs_attention",
                     "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "quarantined",
+                    "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                     "type": "string"
                   },
                   {
@@ -4794,6 +5354,112 @@
                   "null"
                 ]
               },
+              "quarantine": {
+                "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                "properties": {
+                  "attempts": {
+                    "description": "Number of attempts made before quarantine.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Stable classification for the blocker, if known."
+                  },
+                  "next_action": {
+                    "description": "Operator-facing command or action that can continue cleanup.",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "description": "Phase that was executing when cleanup was parked.",
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "quarantined_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "residue_retained": {
+                    "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "phase",
+                  "reason",
+                  "attempts",
+                  "next_action",
+                  "quarantined_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "requested_by": {
                 "type": "string"
               },
@@ -4847,6 +5513,11 @@
                   {
                     "const": "needs_attention",
                     "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "quarantined",
+                    "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                     "type": "string"
                   },
                   {
@@ -6155,6 +6826,112 @@
                   "null"
                 ]
               },
+              "quarantine": {
+                "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                "properties": {
+                  "attempts": {
+                    "description": "Number of attempts made before quarantine.",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Stable classification for the blocker, if known."
+                  },
+                  "next_action": {
+                    "description": "Operator-facing command or action that can continue cleanup.",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "description": "Phase that was executing when cleanup was parked.",
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "quarantined_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "residue_retained": {
+                    "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "phase",
+                  "reason",
+                  "attempts",
+                  "next_action",
+                  "quarantined_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "requested_by": {
                 "type": "string"
               },
@@ -6208,6 +6985,11 @@
                   {
                     "const": "needs_attention",
                     "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "quarantined",
+                    "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                     "type": "string"
                   },
                   {
@@ -23038,6 +23820,11 @@
                     "type": "string"
                   },
                   {
+                    "const": "quarantined",
+                    "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                    "type": "string"
+                  },
+                  {
                     "const": "abandoned",
                     "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
                     "type": "string"
@@ -24269,6 +25056,112 @@
                       "null"
                     ]
                   },
+                  "quarantine": {
+                    "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                    "properties": {
+                      "attempts": {
+                        "description": "Number of attempts made before quarantine.",
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "failure_kind": {
+                        "anyOf": [
+                          {
+                            "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                            "oneOf": [
+                              {
+                                "const": "terminal_invariant",
+                                "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_budget_exhausted",
+                                "description": "The retry budget was exhausted while the failure stayed retryable.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Stable classification for the blocker, if known."
+                      },
+                      "next_action": {
+                        "description": "Operator-facing command or action that can continue cleanup.",
+                        "type": "string"
+                      },
+                      "phase": {
+                        "description": "Phase that was executing when cleanup was parked.",
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize"
+                        ],
+                        "type": "string"
+                      },
+                      "quarantined_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "reason": {
+                        "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                        "type": "string"
+                      },
+                      "required_input": {
+                        "anyOf": [
+                          {
+                            "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                            "oneOf": [
+                              {
+                                "const": "ownership_resolution",
+                                "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "abandon_decision",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "unclassified",
+                                "description": "The job stopped without a classifiable required input.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "residue_retained": {
+                        "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "phase",
+                      "reason",
+                      "attempts",
+                      "next_action",
+                      "quarantined_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -24322,6 +25215,11 @@
                       {
                         "const": "needs_attention",
                         "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                         "type": "string"
                       },
                       {
@@ -32044,6 +32942,112 @@
                       "null"
                     ]
                   },
+                  "quarantine": {
+                    "description": "Durable evidence recorded when `--force` reaches its logical terminal state\n while provable physical cleanup has not finished. A quarantined job keeps\n the blocker and a content-free follow-up action so operators can continue\n cleanup without re-creating the identity.",
+                    "properties": {
+                      "attempts": {
+                        "description": "Number of attempts made before quarantine.",
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "failure_kind": {
+                        "anyOf": [
+                          {
+                            "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                            "oneOf": [
+                              {
+                                "const": "terminal_invariant",
+                                "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_budget_exhausted",
+                                "description": "The retry budget was exhausted while the failure stayed retryable.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Stable classification for the blocker, if known."
+                      },
+                      "next_action": {
+                        "description": "Operator-facing command or action that can continue cleanup.",
+                        "type": "string"
+                      },
+                      "phase": {
+                        "description": "Phase that was executing when cleanup was parked.",
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize"
+                        ],
+                        "type": "string"
+                      },
+                      "quarantined_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "reason": {
+                        "description": "Bounded explanation copied from the failed phase, never full payloads.",
+                        "type": "string"
+                      },
+                      "required_input": {
+                        "anyOf": [
+                          {
+                            "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                            "oneOf": [
+                              {
+                                "const": "ownership_resolution",
+                                "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "abandon_decision",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "unclassified",
+                                "description": "The job stopped without a classifiable required input.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "residue_retained": {
+                        "description": "Whether retained resources or workload records were observed. `None`\n means the quarantine path did not perform a residue inspection.",
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "phase",
+                      "reason",
+                      "attempts",
+                      "next_action",
+                      "quarantined_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -32097,6 +33101,11 @@
                       {
                         "const": "needs_attention",
                         "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
                         "type": "string"
                       },
                       {
@@ -33597,6 +34606,33 @@
                 },
                 "required": [
                   "retry_archive"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Explicitly resume a force-delete job parked in the terminal quarantine\n state. Quarantine is terminal for automatic scheduling, not for an\n operator-directed recovery decision.",
+                "properties": {
+                  "retry_quarantined": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "deletion_id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "retry_quarantined"
                 ],
                 "type": "object"
               },

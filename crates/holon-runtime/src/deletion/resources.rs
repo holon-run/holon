@@ -16,16 +16,32 @@ impl crate::runtime_db::RuntimeDb {
         &self,
         deletion: &str,
     ) -> Result<Option<holon_domain::DeletionResourceCounts>> {
-        self.with_read(|db|Ok(db.query_row(
-            "SELECT count(*) FILTER(WHERE status='pending'),count(*) FILTER(WHERE status='checking'),
-                    count(*) FILTER(WHERE status='removed'),count(*) FILTER(WHERE status='retained'),
-                    count(*) FILTER(WHERE status='resolved_elsewhere')
-             FROM deletion_handoffs h LEFT JOIN deletion_resources r USING(deletion_id,incarnation)
-             WHERE h.deletion_id=?1 AND handed_off_at IS NOT NULL GROUP BY h.deletion_id",
-            [deletion],|row|Ok(holon_domain::DeletionResourceCounts{
-                pending:row.get(0)?,checking:row.get(1)?,removed:row.get(2)?,retained:row.get(3)?,
-                resolved_elsewhere:row.get(4)?,operator_required:row.get::<_,u64>(3)?>0,
-            })).optional()?))
+        self.with_read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT count(*) FILTER(WHERE status='pending'),
+                        count(*) FILTER(WHERE status='checking'),
+                        count(*) FILTER(WHERE status='removed'),
+                        count(*) FILTER(WHERE status='retained'),
+                        count(*) FILTER(WHERE status='resolved_elsewhere')
+                 FROM deletion_handoffs h LEFT JOIN deletion_resources r
+                   USING(deletion_id,incarnation)
+                 WHERE h.deletion_id=?1 AND handed_off_at IS NOT NULL
+                 GROUP BY h.deletion_id",
+                    [deletion],
+                    |row| {
+                        Ok(holon_domain::DeletionResourceCounts {
+                            pending: row.get(0)?,
+                            checking: row.get(1)?,
+                            removed: row.get(2)?,
+                            retained: row.get(3)?,
+                            resolved_elsewhere: row.get(4)?,
+                            operator_required: row.get::<_, u64>(3)? > 0,
+                        })
+                    },
+                )
+                .optional()?)
+        })
     }
 }
 

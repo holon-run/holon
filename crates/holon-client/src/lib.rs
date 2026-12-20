@@ -1132,6 +1132,12 @@ impl LocalClient {
             .await
     }
 
+    /// List force-delete jobs parked in the terminal `quarantined` state.
+    pub async fn list_agent_deletions_quarantined(&self) -> Result<AgentDeletionListResponse> {
+        self.get_control_json("/control/agent-deletions?status=quarantined")
+            .await
+    }
+
     pub async fn deletion_resources(
         &self,
         original: Option<(&str, u64)>,
