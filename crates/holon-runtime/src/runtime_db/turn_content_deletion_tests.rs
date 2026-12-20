@@ -1305,3 +1305,95 @@ fn deleted_turn_reads_keep_placeholder_without_bodies() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn delete_turn_ignores_external_absolute_paths_with_managed_suffix_collision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir)?;
+    let db = RuntimeDb::open_and_migrate(
+        state_dir.join("runtime.sqlite"),
+        state_dir.join("runtime.lock"),
+    )?;
+
+    let agent_a_artifacts = dir
+        .path()
+        .join("agents")
+        .join("agent-a")
+        .join("tool-artifacts");
+    let agent_b_artifacts = dir
+        .path()
+        .join("agents")
+        .join("agent-b")
+        .join("tool-artifacts");
+    std::fs::create_dir_all(&agent_a_artifacts)?;
+    std::fs::create_dir_all(&agent_b_artifacts)?;
+    std::fs::write(agent_a_artifacts.join("collision.log"), "agent-a private")?;
+    std::fs::write(agent_a_artifacts.join("owned-abs.log"), "owned abs")?;
+    std::fs::write(agent_a_artifacts.join("owned-rel.log"), "owned rel")?;
+    std::fs::write(agent_b_artifacts.join("collision.log"), "agent-b private")?;
+
+    seed_agent_state(&db)?;
+    seed_turn(&db, "turn-a", 1)?;
+    seed_turn(&db, "turn-b", 2)?;
+
+    let owned_abs_path = agent_a_artifacts
+        .join("owned-abs.log")
+        .to_string_lossy()
+        .into_owned();
+    let other_agent_path = agent_b_artifacts
+        .join("collision.log")
+        .to_string_lossy()
+        .into_owned();
+    let payload = serde_json::json!({
+        "tool_name": "ExecCommand",
+        "status": "ok",
+        "input": {
+            "path": "/tmp/external-workspace/tool-artifacts/collision.log",
+            "other_agent_path": other_agent_path,
+        },
+        "result": {
+            "artifacts": [
+                { "path": "/tmp/external-workspace/tool-artifacts/collision.log" },
+                { "path": other_agent_path },
+                { "path": owned_abs_path },
+                { "path": "tool-artifacts/owned-rel.log" },
+            ]
+        }
+    });
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO tool_executions
+                (evidence_id, agent_id, turn_id, created_at, kind, payload_json)
+             VALUES (?1, 'agent-a', 'turn-b', ?2, 'tool', ?3)",
+            rusqlite::params![
+                "exec-collision",
+                fixture_time().to_rfc3339(),
+                serde_json::to_string(&payload)?,
+            ],
+        )?;
+        Ok(())
+    })?;
+
+    delete_turn_content(&db, "agent-a", "turn-b", None, Utc::now())?.expect("deletes");
+
+    let mut pending: Vec<String> = pending_artifact_deletions(&db)?
+        .into_iter()
+        .map(|row| row.relative_path)
+        .collect();
+    pending.sort();
+    assert_eq!(
+        pending,
+        vec![
+            "tool-artifacts/owned-abs.log".to_string(),
+            "tool-artifacts/owned-rel.log".to_string(),
+            "tool-artifacts/turn-b.log".to_string(),
+        ],
+        "external workspace and other-agent paths must never fold into current agent's managed artifacts"
+    );
+    assert!(
+        !pending_artifact_deletion_exists(&db, Some("agent-a"), "tool-artifacts/collision.log")?,
+        "collision.log must not be fenced for deletion"
+    );
+    Ok(())
+}

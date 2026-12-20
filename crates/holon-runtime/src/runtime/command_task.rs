@@ -19,8 +19,13 @@ pub(crate) struct ForegroundCommandExit {
     pub pending: crate::types::ToolExecutionRecord,
 }
 
+pub(crate) struct ExecCommandExecution {
+    pub result: ExecCommandResult,
+    pub capture: Option<crate::tool::spec::ExecCommandStreamCapture>,
+}
+
 enum ForegroundOutcome {
-    Finished(ExecCommandResult),
+    Finished(ExecCommandExecution),
     Promote(RunningCommand, CapturedOutput),
 }
 
@@ -82,7 +87,7 @@ pub(super) use managed_process::OriginalManagedProcess;
 
 const OUTPUT_CHANNEL_CAPACITY: usize = 64;
 const INPUT_CHANNEL_CAPACITY: usize = 16;
-const STREAM_TAIL_CHAR_LIMIT: usize = 128_000;
+const DEFAULT_STREAM_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 const COMBINED_TAIL_CHAR_LIMIT: usize = 256_000;
 const PROCESS_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 // After the main process exits, only give readers a short grace period to
@@ -179,9 +184,84 @@ struct CommandTaskRunOutcome {
 }
 
 #[derive(Debug, Default)]
+struct StreamCapture {
+    retained: String,
+    head_preview: String,
+    head_preview_chars: usize,
+    max_retained_bytes: usize,
+    total_chars: usize,
+    newline_count: usize,
+    ends_with_newline: bool,
+    capture_truncated: bool,
+}
+
+impl StreamCapture {
+    fn new(max_retained_bytes: usize) -> Self {
+        Self {
+            max_retained_bytes,
+            ..Self::default()
+        }
+    }
+
+    fn effective_max_retained_bytes(&self) -> usize {
+        if self.max_retained_bytes > 0 {
+            self.max_retained_bytes
+        } else {
+            DEFAULT_STREAM_RETAINED_BYTES
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total_chars == 0
+    }
+
+    fn total_lines(&self) -> usize {
+        if self.total_chars == 0 {
+            0
+        } else if self.ends_with_newline {
+            self.newline_count
+        } else {
+            self.newline_count.saturating_add(1)
+        }
+    }
+
+    fn push(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_chars = self.total_chars.saturating_add(chunk.chars().count());
+        self.newline_count = self
+            .newline_count
+            .saturating_add(chunk.bytes().filter(|&b| b == b'\n').count());
+        self.ends_with_newline = chunk.ends_with('\n');
+
+        let preview_remaining = holon_domain::EXEC_COMMAND_PERSISTED_PREVIEW_MAX_CHARS
+            .saturating_sub(self.head_preview_chars);
+        if preview_remaining > 0 {
+            for ch in chunk.chars().take(preview_remaining) {
+                self.head_preview.push(ch);
+                self.head_preview_chars += 1;
+            }
+        }
+
+        let max_bytes = self.effective_max_retained_bytes();
+        if !self.capture_truncated && self.retained.len().saturating_add(chunk.len()) <= max_bytes {
+            self.retained.push_str(chunk);
+        } else {
+            self.capture_truncated = true;
+            push_tail_bytes(&mut self.retained, chunk, max_bytes);
+        }
+    }
+
+    fn head_prefix(&self, max_chars: usize) -> String {
+        self.head_preview.chars().take(max_chars).collect()
+    }
+}
+
+#[derive(Debug, Default)]
 struct CapturedOutput {
-    stdout: String,
-    stderr: String,
+    stdout: StreamCapture,
+    stderr: StreamCapture,
     combined: String,
     output_file_opened: bool,
     emitted_bytes: u64,
@@ -211,7 +291,10 @@ struct CommandTaskMatch {
 
 impl CapturedOutput {
     fn new(policy: CommandTaskOutputPolicy) -> Self {
+        let max_stream_bytes = usize::try_from(policy.retention_bytes).unwrap_or(usize::MAX);
         Self {
+            stdout: StreamCapture::new(max_stream_bytes),
+            stderr: StreamCapture::new(max_stream_bytes),
             pending_output: Some(BoundedOutputBuffer::new(policy.retention_bytes)),
             retention_limit_bytes: policy.retention_bytes,
             execution_quota_bytes: policy.execution_quota_bytes,
@@ -224,12 +307,8 @@ impl CapturedOutput {
         self.decoded_bytes = self.decoded_bytes.saturating_add(chunk.text.len() as u64);
         push_tail(&mut self.combined, &chunk.text, COMBINED_TAIL_CHAR_LIMIT);
         match chunk.stream {
-            OutputStream::Stdout => {
-                push_tail(&mut self.stdout, &chunk.text, STREAM_TAIL_CHAR_LIMIT)
-            }
-            OutputStream::Stderr => {
-                push_tail(&mut self.stderr, &chunk.text, STREAM_TAIL_CHAR_LIMIT)
-            }
+            OutputStream::Stdout => self.stdout.push(&chunk.text),
+            OutputStream::Stderr => self.stderr.push(&chunk.text),
         }
         if let Some(pending) = &mut self.pending_output {
             pending.push(&chunk.bytes);
@@ -283,8 +362,8 @@ impl CapturedOutput {
     }
 
     fn summary_with_flag(&self, max_output_tokens: Option<u64>) -> (Option<String>, bool) {
-        let stdout = self.stdout.trim();
-        let stderr = self.stderr.trim();
+        let stdout = self.stdout.retained.trim();
+        let stderr = self.stderr.retained.trim();
         if stdout.is_empty() && stderr.is_empty() {
             return (None, false);
         }
@@ -387,7 +466,7 @@ impl RuntimeHandle {
 
     pub(crate) async fn execute_exec_command(
         &self,
-        mut spec: CommandTaskSpec,
+        spec: CommandTaskSpec,
         duplicate_policy: ExecCommandDuplicatePolicy,
         authority_class: &AuthorityClass,
         trace_context: Option<&crate::observability::TraceContext>,
@@ -397,9 +476,34 @@ impl RuntimeHandle {
             &serde_json::Value,
         )>,
     ) -> Result<ExecCommandResult> {
+        self.execute_exec_command_with_capture(
+            spec,
+            duplicate_policy,
+            authority_class,
+            trace_context,
+            turn_tool_call,
+            attempt,
+        )
+        .await
+        .map(|execution| execution.result)
+    }
+
+    pub(crate) async fn execute_exec_command_with_capture(
+        &self,
+        mut spec: CommandTaskSpec,
+        duplicate_policy: ExecCommandDuplicatePolicy,
+        authority_class: &AuthorityClass,
+        trace_context: Option<&crate::observability::TraceContext>,
+        turn_tool_call: Option<(&str, &str)>,
+        attempt: Option<(
+            &crate::tool::spec::ExternalCommandAttempt,
+            &serde_json::Value,
+        )>,
+    ) -> Result<ExecCommandExecution> {
         let _admission = self.execution_admission_lease()?;
         self.ensure_process_execution_exposed(crate::tool::names::EXEC_COMMAND)
             .await?;
+        let requested_max_output_tokens = spec.max_output_tokens.filter(|&value| value > 0);
         self.apply_command_output_policy(&mut spec);
         let diagnostics = self.command_cost_diagnostics_for(&spec);
         let resolved = self.resolve_command_task(&spec).await?;
@@ -408,25 +512,29 @@ impl RuntimeHandle {
                 .find_reusable_active_command_task(&resolved.spec, &resolved.workdir)
                 .await?
             {
-                return Ok(ExecCommandResult {
-                    outcome: ExecCommandOutcome::AlreadyRunning {
-                        task_handle: TaskHandle::new(
-                            existing.id.clone(),
-                            existing.kind.clone(),
-                            existing.status.clone(),
-                            None,
-                        ),
-                        command: existing.command,
-                        summary: existing.summary,
-                        instructions: Some(
-                            "Set duplicate_policy=\"start_new\" to start another instance.".into(),
-                        ),
+                return Ok(ExecCommandExecution {
+                    result: ExecCommandResult {
+                        outcome: ExecCommandOutcome::AlreadyRunning {
+                            task_handle: TaskHandle::new(
+                                existing.id.clone(),
+                                existing.kind.clone(),
+                                existing.status.clone(),
+                                None,
+                            ),
+                            command: existing.command,
+                            summary: existing.summary,
+                            instructions: Some(
+                                "Set duplicate_policy=\"start_new\" to start another instance."
+                                    .into(),
+                            ),
+                        },
+                        summary_text: Some(format!(
+                            "command already running as {} (status {:?})",
+                            existing.id, existing.status
+                        )),
+                        command_diagnostics: Some(diagnostics),
                     },
-                    summary_text: Some(format!(
-                        "command already running as {} (status {:?})",
-                        existing.id, existing.status
-                    )),
-                    command_diagnostics: Some(diagnostics),
+                    capture: None,
                 });
             }
         }
@@ -440,7 +548,12 @@ impl RuntimeHandle {
         // Drop the sole foreground result writer before reporting its exit.
         // Handoff to a managed task and result settlement are outside this scope.
         use futures_util::FutureExt;
-        let foreground = self.run_foreground_command(&resolved, trace_context, &diagnostics);
+        let foreground = self.run_foreground_command(
+            &resolved,
+            trace_context,
+            &diagnostics,
+            requested_max_output_tokens,
+        );
         let outcome = match std::panic::AssertUnwindSafe(foreground)
             .catch_unwind()
             .await
@@ -450,17 +563,22 @@ impl RuntimeHandle {
             Err(payload) => std::panic::resume_unwind(payload),
         };
         match outcome {
-            ForegroundOutcome::Finished(result) => Ok(result),
+            ForegroundOutcome::Finished(execution) => Ok(execution),
             ForegroundOutcome::Promote(running, captured) => {
-                self.promote_exec_command_to_task(
-                    spec,
-                    resolved,
-                    running,
-                    authority_class.clone(),
-                    captured,
-                    diagnostics,
-                )
-                .await
+                let result = self
+                    .promote_exec_command_to_task(
+                        spec,
+                        resolved,
+                        running,
+                        authority_class.clone(),
+                        captured,
+                        diagnostics,
+                    )
+                    .await?;
+                Ok(ExecCommandExecution {
+                    result,
+                    capture: None,
+                })
             }
         }
     }
@@ -470,6 +588,7 @@ impl RuntimeHandle {
         resolved: &ResolvedCommandTask,
         trace_context: Option<&crate::observability::TraceContext>,
         diagnostics: &CommandCostDiagnostics,
+        requested_max_output_tokens: Option<u64>,
     ) -> Result<ForegroundOutcome> {
         let spec = &resolved.spec;
         #[cfg(test)]
@@ -518,7 +637,7 @@ impl RuntimeHandle {
                             .complete_exec_command_result(
                                 &captured,
                                 &status,
-                                spec.max_output_tokens,
+                                requested_max_output_tokens,
                                 Some(diagnostics.clone()),
                             )
                             .await.map(ForegroundOutcome::Finished);
@@ -550,7 +669,7 @@ impl RuntimeHandle {
                                 .complete_exec_command_result(
                                     &captured,
                                     &status,
-                                    spec.max_output_tokens,
+                                    requested_max_output_tokens,
                                     Some(diagnostics.clone()),
                                 )
                                 .await.map(ForegroundOutcome::Finished);
@@ -674,16 +793,17 @@ impl RuntimeHandle {
         .await
     }
 
-    pub(crate) async fn execute_exec_command_once(
+    pub(crate) async fn execute_exec_command_once_with_capture(
         &self,
         mut spec: CommandTaskSpec,
         authority_class: &AuthorityClass,
         context: &crate::tool::spec::ToolExecutionContext,
         tool_name: &str,
         input: &serde_json::Value,
-    ) -> Result<ExecCommandResult> {
+    ) -> Result<ExecCommandExecution> {
         let _admission = self.execution_admission_lease()?;
         self.ensure_process_execution_exposed(tool_name).await?;
+        let requested_max_output_tokens = spec.max_output_tokens.filter(|&value| value > 0);
         self.apply_command_output_policy(&mut spec);
         let diagnostics = self.command_cost_diagnostics_for(&spec);
         let resolved = self.resolve_command_task(&spec).await?;
@@ -742,7 +862,7 @@ impl RuntimeHandle {
                             .complete_exec_command_result(
                                 &captured,
                                 &status,
-                                resolved.spec.max_output_tokens,
+                                requested_max_output_tokens,
                                 Some(diagnostics.clone()),
                             )
                             .await;
@@ -1715,61 +1835,88 @@ impl RuntimeHandle {
         &self,
         captured: &CapturedOutput,
         status: &RunningProcessExitStatus,
-        max_output_tokens: Option<u64>,
+        requested_max_output_tokens: Option<u64>,
         command_diagnostics: Option<CommandCostDiagnostics>,
-    ) -> Result<ExecCommandResult> {
+    ) -> Result<ExecCommandExecution> {
         #[cfg(test)]
         inject_command_exit(true).await;
-        let stdout_raw = captured.stdout.as_str();
-        let stderr_raw = captured.stderr.as_str();
-        let stdout = stdout_raw;
-        let stderr = stderr_raw;
-        let non_empty_streams = usize::from(!stdout.is_empty()) + usize::from(!stderr.is_empty());
+        let stdout_total_chars = captured.stdout.total_chars;
+        let stderr_total_chars = captured.stderr.total_chars;
+        let stdout_total_lines = captured.stdout.total_lines();
+        let stderr_total_lines = captured.stderr.total_lines();
+
+        let non_empty_streams =
+            usize::from(!captured.stdout.is_empty()) + usize::from(!captured.stderr.is_empty());
         let stream_count = non_empty_streams.max(1);
-        let char_budget = output_char_budget(max_output_tokens.map(|value| value as usize));
-        let per_stream_budget = char_budget / stream_count;
-        let (stdout_preview, stdout_truncated) = if stdout.is_empty() {
-            (None, false)
-        } else {
-            let value = stdout.chars().take(per_stream_budget).collect::<String>();
-            let truncated = value.len() < stdout.len();
-            (Some(value), truncated)
-        };
-        let (stderr_preview, stderr_truncated) = if stderr.is_empty() {
-            (None, false)
-        } else {
-            let value = stderr.chars().take(per_stream_budget).collect::<String>();
-            let truncated = value.len() < stderr.len();
-            (Some(value), truncated)
-        };
+        let requested_max_output_tokens = requested_max_output_tokens.filter(|&value| value > 0);
+        let requested_per_stream_chars = requested_max_output_tokens
+            .map(|tokens| output_char_budget(Some(tokens as usize)) / stream_count);
+        let spill_threshold_chars = requested_per_stream_chars.map_or(
+            holon_domain::EXEC_COMMAND_ARTIFACT_SPILL_THRESHOLD_CHARS,
+            |limit| holon_domain::EXEC_COMMAND_ARTIFACT_SPILL_THRESHOLD_CHARS.min(limit),
+        );
+        let preview_cap_chars = requested_per_stream_chars.map_or(
+            holon_domain::EXEC_COMMAND_PERSISTED_PREVIEW_MAX_CHARS,
+            |limit| holon_domain::EXEC_COMMAND_PERSISTED_PREVIEW_MAX_CHARS.min(limit),
+        );
 
         let mut artifacts = Vec::new();
         let mut stdout_artifact = None;
         let mut stderr_artifact = None;
-        if stdout_truncated {
+
+        let (stdout_preview, stdout_truncated) = if captured.stdout.is_empty() {
+            (None, false)
+        } else if captured.stdout.capture_truncated || stdout_total_chars > spill_threshold_chars {
             stdout_artifact = Some(artifacts.len());
             artifacts.push(ToolArtifactRef {
                 path: self
-                    .persist_exec_command_artifact("stdout", stdout_raw)
+                    .persist_exec_command_artifact("stdout", &captured.stdout.retained)
                     .await?,
             });
-        }
-        if stderr_truncated {
+            let preview = captured.stdout.head_prefix(preview_cap_chars);
+            (Some(preview), true)
+        } else {
+            (Some(captured.stdout.retained.clone()), false)
+        };
+
+        let (stderr_preview, stderr_truncated) = if captured.stderr.is_empty() {
+            (None, false)
+        } else if captured.stderr.capture_truncated || stderr_total_chars > spill_threshold_chars {
             stderr_artifact = Some(artifacts.len());
             artifacts.push(ToolArtifactRef {
                 path: self
-                    .persist_exec_command_artifact("stderr", stderr_raw)
+                    .persist_exec_command_artifact("stderr", &captured.stderr.retained)
                     .await?,
             });
-        }
+            let preview = captured.stderr.head_prefix(preview_cap_chars);
+            (Some(preview), true)
+        } else {
+            (Some(captured.stderr.retained.clone()), false)
+        };
+
+        // Pass the full in-memory stream to model rendering only when capture
+        // retained the entire stream from byte 0. If output exceeded
+        // `retention_bytes`, fall back to rendering the true head preview with
+        // exact totals and the spilled artifact pointer.
+        let capture = crate::tool::spec::ExecCommandStreamCapture {
+            stdout: (!captured.stdout.is_empty() && !captured.stdout.capture_truncated)
+                .then(|| captured.stdout.retained.clone()),
+            stderr: (!captured.stderr.is_empty() && !captured.stderr.capture_truncated)
+                .then(|| captured.stderr.retained.clone()),
+            requested_max_output_tokens,
+        };
 
         let exit_status = status.code();
-        Ok(ExecCommandResult {
+        let result = ExecCommandResult {
             outcome: ExecCommandOutcome::Completed {
                 exit_status,
                 stdout_preview,
                 stderr_preview,
                 truncated: stdout_truncated || stderr_truncated,
+                stdout_total_lines: (!captured.stdout.is_empty()).then_some(stdout_total_lines),
+                stdout_total_chars: (!captured.stdout.is_empty()).then_some(stdout_total_chars),
+                stderr_total_lines: (!captured.stderr.is_empty()).then_some(stderr_total_lines),
+                stderr_total_chars: (!captured.stderr.is_empty()).then_some(stderr_total_chars),
                 artifacts,
                 stdout_artifact,
                 stderr_artifact,
@@ -1779,6 +1926,10 @@ impl RuntimeHandle {
                 Some(code) => format!("command exited with status {code}"),
                 None => format!("command exited with status {status}"),
             }),
+        };
+        Ok(ExecCommandExecution {
+            result,
+            capture: Some(capture),
         })
     }
 
@@ -2125,6 +2276,30 @@ fn task_status_label(status: &TaskStatus) -> &'static str {
 fn push_tail(buffer: &mut String, chunk: &str, max_chars: usize) {
     buffer.push_str(chunk);
     trim_to_tail(buffer, max_chars);
+}
+
+fn push_tail_bytes(buffer: &mut String, chunk: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        buffer.clear();
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        let mut start = chunk.len() - max_bytes;
+        while start < chunk.len() && !chunk.is_char_boundary(start) {
+            start += 1;
+        }
+        buffer.clear();
+        buffer.push_str(&chunk[start..]);
+        return;
+    }
+    buffer.push_str(chunk);
+    if buffer.len() > max_bytes {
+        let mut start = buffer.len() - max_bytes;
+        while start < buffer.len() && !buffer.is_char_boundary(start) {
+            start += 1;
+        }
+        buffer.drain(..start);
+    }
 }
 
 fn trim_to_tail(buffer: &mut String, max_chars: usize) {

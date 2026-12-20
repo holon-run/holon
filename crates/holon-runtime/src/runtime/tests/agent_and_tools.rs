@@ -2478,6 +2478,7 @@ fn current_input_summary_extracts_body_from_context_section() {
             projection_turn_id: None,
             projection_evidence: Default::default(),
             context_plan_evidence: Default::default(),
+            agents_md_warnings: Vec::new(),
         },
     };
 

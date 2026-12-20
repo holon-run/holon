@@ -304,7 +304,7 @@ pub fn render_current_input_section(
         routing_context.as_deref().unwrap_or_default(),
         reply_expectation.as_deref().unwrap_or_default()
     );
-    let section_header_budget = estimate_text_tokens("[current_input]\n");
+    let section_header_budget = estimate_text_tokens("## current_input\n\n\n");
     let compact_base = format!("Current input:\n- {}\n", message_header(current_message));
     let compact_suffix = reply_expectation
         .as_ref()
@@ -331,12 +331,13 @@ pub fn render_current_input_section(
     } else {
         format!("Current input:\n- {}\n", message_header(current_message))
     };
-    let prefix =
-        if estimate_text_tokens(&format!("[current_input]\n{full_prefix}")) <= section_budget {
-            full_prefix
-        } else {
-            compact_prefix
-        };
+    let prefix = if estimate_text_tokens(&format!("## current_input\n{full_prefix}\n\n"))
+        <= section_budget
+    {
+        full_prefix
+    } else {
+        compact_prefix
+    };
     let current_input_body = render_current_input_body_with_budget(
         &current_message.body,
         usize::MAX,

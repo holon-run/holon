@@ -13,6 +13,14 @@ use std::path::PathBuf;
 
 pub const DEFAULT_TOOL_OUTPUT_TOKENS: u64 = 8_000;
 pub const MAX_TOOL_OUTPUT_TOKENS: u64 = 64_000;
+/// Single command stream character threshold above which raw UTF-8 output is
+/// spilled to `tool-artifacts/exec-command-{stdout|stderr}-<uuid>.log`.
+pub const EXEC_COMMAND_ARTIFACT_SPILL_THRESHOLD_CHARS: usize = 1_024;
+/// Maximum persisted preview characters per spilled command stream stored
+/// inside `tool_executions.payload_json` and `TurnRoundRecord.tool_result_envelopes`.
+pub const EXEC_COMMAND_PERSISTED_PREVIEW_MAX_CHARS: usize = 512;
+/// Default token budget for model-visible `ExecCommand` / `ExecCommandBatch` rendering.
+pub const DEFAULT_EXEC_MODEL_OUTPUT_BUDGET_TOKENS: usize = 2_500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CommandCostDiagnostics {
@@ -34,6 +42,14 @@ pub enum ExecCommandOutcome {
         stdout_preview: Option<String>,
         stderr_preview: Option<String>,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_total_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_total_chars: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_total_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_total_chars: Option<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifacts: Vec<ToolArtifactRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

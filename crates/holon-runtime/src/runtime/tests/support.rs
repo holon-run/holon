@@ -568,6 +568,7 @@ pub(crate) fn test_effective_prompt() -> EffectivePrompt {
             projection_turn_id: None,
             projection_evidence: Default::default(),
             context_plan_evidence: Default::default(),
+            agents_md_warnings: Vec::new(),
         },
     }
 }

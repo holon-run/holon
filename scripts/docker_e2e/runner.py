@@ -3709,6 +3709,36 @@ def exec_command_cmd(event: dict[str, Any], detail: dict[str, Any]) -> str:
     return cmd if isinstance(cmd, str) else ""
 
 
+def exec_command_stdout(
+    harness: CaseHarness,
+    result: dict[str, Any],
+    label: str,
+) -> str:
+    """Return full ExecCommand stdout, reading the spilled artifact when present."""
+    artifact_idx = result.get("stdout_artifact")
+    artifacts = result.get("artifacts")
+    if (
+        isinstance(artifact_idx, int)
+        and isinstance(artifacts, list)
+        and 0 <= artifact_idx < len(artifacts)
+    ):
+        entry = artifacts[artifact_idx]
+        raw_path = entry.get("path") if isinstance(entry, dict) else None
+        if isinstance(raw_path, str) and raw_path:
+            if raw_path.startswith("tool-artifacts/"):
+                rel_path = raw_path
+            elif "/tool-artifacts/" in raw_path:
+                rel_path = "tool-artifacts/" + raw_path.rsplit("/tool-artifacts/", 1)[1]
+            else:
+                rel_path = None
+            if rel_path:
+                artifact = harness.agent_home_file(rel_path, f"{label}-stdout-artifact")
+                content = artifact.get("content")
+                if isinstance(content, str):
+                    return content
+    return result.get("stdout_preview") or ""
+
+
 def assert_holon_agent_get_cli(
     harness: CaseHarness,
     label: str,
@@ -3732,7 +3762,7 @@ def assert_holon_agent_get_cli(
             matches_holon_subcommand(argv, ("agent", "get")) for argv in commands
         ):
             continue
-        stdout = result.get("stdout_preview") or ""
+        stdout = exec_command_stdout(harness, result, f"{label}-agent-get")
         for obj in extract_json_objects(stdout):
             identity = obj.get("identity") if isinstance(obj.get("identity"), dict) else {}
             agent = obj.get("agent") if isinstance(obj.get("agent"), dict) else {}
@@ -3779,7 +3809,7 @@ def inspect_holon_workspace_cli_phase(
         result = result_value(detail)
         if result.get("exit_status") != 0:
             continue
-        stdout = result.get("stdout_preview") or ""
+        stdout = exec_command_stdout(harness, result, f"{label}-workspace-cli")
         objects = extract_json_objects(stdout)
         for subcommand in required_subcommands:
             if any(matches_holon_subcommand(argv, subcommand) for argv in commands):
@@ -7738,7 +7768,9 @@ def run_live_command_observation_case(
             "running TaskStatus receipts did not bracket the bounded EOF read",
         )
         read_result = result_value(reads[0])
-        observed = json.loads(read_result.get("stdout_preview") or "{}")
+        observed = json.loads(
+            exec_command_stdout(harness, read_result, "bounded-running-output") or "{}"
+        )
         require(
             read_result.get("exit_status") == 0 and observed.get("path") == path
             and observed.get("size", 0) >= 524288

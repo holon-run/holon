@@ -6,7 +6,7 @@ use crate::token_estimate::{
 use serde_json::{json, Value};
 
 fn body_with_estimated_tokens(tokens: usize) -> Value {
-    let body = Value::String("x".repeat(tokens * 4 - 2));
+    let body = Value::String("x".repeat(tokens * 4 - 3));
     assert_eq!(estimate_json_tokens(&body), tokens);
     body
 }
@@ -50,14 +50,14 @@ fn effective_output_tokens_cases() {
             &[],
             371_893,
         ),
-        // The serialized messages object adds four tokens; max_tokens adds none.
+        // The serialized messages object adds five tokens; max_tokens adds none.
         (
             "incident_clamps_with_headroom",
             Some(1_048_576),
             384_000,
             incident,
             max_tokens,
-            371_889,
+            371_888,
         ),
     ] {
         let actual = effective_output_tokens(window, configured, &body, output_fields);

@@ -17,7 +17,7 @@
   },
   "turn_id": "turn-11",
   "prompt_budget_estimated_tokens": 2048,
-  "allocated_estimated_tokens": 17,
+  "allocated_estimated_tokens": 18,
   "system_sections": [
     {
       "order": 0,
@@ -43,7 +43,7 @@
       "representation": "compact",
       "reason": "selected_compact_for_budget",
       "requested_estimated_tokens": 7,
-      "allocated_estimated_tokens": 9,
+      "allocated_estimated_tokens": 10,
       "rendered_chars": 36,
       "content_sha256": "f8f7d50a8743265da213264001d9e8de57c5501e4175bf6fb4fe95b893114560",
       "selected_evidence_refs": [
@@ -65,7 +65,7 @@
       "stability": "turn_scoped",
       "representation": "omitted",
       "reason": "omitted_lower_priority",
-      "requested_estimated_tokens": 5,
+      "requested_estimated_tokens": 6,
       "allocated_estimated_tokens": 0,
       "rendered_chars": 0,
       "content_sha256": null,

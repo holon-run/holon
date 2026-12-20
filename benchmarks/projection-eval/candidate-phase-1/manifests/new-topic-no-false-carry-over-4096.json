@@ -17,7 +17,7 @@
   },
   "turn_id": "turn-8",
   "prompt_budget_estimated_tokens": 4096,
-  "allocated_estimated_tokens": 56,
+  "allocated_estimated_tokens": 57,
   "system_sections": [
     {
       "order": 0,
@@ -203,8 +203,8 @@
       "stability": "turn_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 6,
-      "allocated_estimated_tokens": 6,
+      "requested_estimated_tokens": 7,
+      "allocated_estimated_tokens": 7,
       "rendered_chars": 24,
       "content_sha256": "f5570221218a1937b1d5d613f5c35c99d013bbc2f9ae3354f01c26fb92fdd1c9",
       "selected_evidence_refs": [

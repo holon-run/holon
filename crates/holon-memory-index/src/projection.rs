@@ -881,6 +881,30 @@ fn command_output_envelope(
                 .and_then(|artifacts| artifacts.get(index as usize))
         })
         .cloned();
+    let total_chars_key = match stream {
+        "stdout" => Some("stdout_total_chars"),
+        "stderr" => Some("stderr_total_chars"),
+        _ => None,
+    };
+    let stream_truncated = match (
+        artifact.is_some(),
+        total_chars_key.and_then(|key| output.get(key).and_then(Value::as_u64)),
+        content,
+    ) {
+        (true, _, _) => true,
+        (false, Some(total_chars), Some(text)) => (text.chars().count() as u64) < total_chars,
+        (false, Some(0), None) => false,
+        _ => {
+            output
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || output
+                    .get("initial_output_truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        }
+    };
     let available = content.is_some() || artifact.is_some();
     Some(json!({
         "source_type": "tool_command_output",
@@ -894,8 +918,7 @@ fn command_output_envelope(
         "preview": content.unwrap_or(""),
         "output_available": available,
         "availability": if available { "available" } else { "output_unavailable" },
-        "truncated": output.get("truncated").and_then(Value::as_bool).unwrap_or(false)
-            || output.get("initial_output_truncated").and_then(Value::as_bool).unwrap_or(false),
+        "truncated": stream_truncated,
         "artifact": artifact,
         "message": if available {
             "Output evidence recovered from the tool execution record. If artifact is present, use that pointer for full bytes rather than expecting MemoryGet to stream them."

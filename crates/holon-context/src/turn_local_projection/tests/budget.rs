@@ -587,8 +587,8 @@ fn estimate_text_tokens_counts_ascii_and_multibyte_chars() {
         ("four_ascii", "abcd", 1),
         ("five_ascii", "abcde", 2),
         ("hundred_ascii", hundred.as_str(), 25),
-        ("four_cjk", "你好世界", 1),
-        ("ten_japanese", "こんにちは世界テスト", 3),
+        ("four_cjk", "你好世界", 6),
+        ("ten_japanese", "こんにちは世界テスト", 14),
     ] {
         assert_eq!(estimate_text_tokens(text), expected, "case={case}");
     }

@@ -38,6 +38,7 @@ fn make_rendered_prompt(assembly: ContextAssembly, owner: ProjectionOwner) -> Re
         projection_turn_id: None,
         projection_evidence: assembly.projection_evidence,
         context_plan_evidence: assembly.plan.evidence,
+        agents_md_warnings: Vec::new(),
     }
 }
 

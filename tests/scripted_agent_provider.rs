@@ -327,8 +327,11 @@ async fn scripted_provider_recovers_full_memory_through_bounded_command_results(
         json!({"source_ref": "agent_memory:self", "max_chars": 50_000}),
     )];
     let mut chunks = Vec::new();
-    for (index, chunk) in chars.chunks(4000).enumerate() {
-        let start = index * 4000;
+    // Each chunk is 2,400 CJK/emoji/escaped chars (~2,080 weighted tokens):
+    // > 1,024 chars so ExecCommand/ExecCommandBatch still spill to artifacts,
+    // while fitting intact inside the default 2,500-token model render budget.
+    for (index, chunk) in chars.chunks(2400).enumerate() {
+        let start = index * 2400;
         let end = start + chunk.len();
         let code = format!(
             "import glob,sys; p=glob.glob({}+'/**/tool-artifacts/memory-source-*.log',recursive=True)[0]; sys.stdout.write(open(p,encoding='utf-8',newline='').read()[{start}:{end}])",
@@ -411,14 +414,22 @@ async fn scripted_provider_recovers_full_memory_through_bounded_command_results(
         .unwrap();
     assert_eq!(std::fs::read_to_string(artifact)?, source);
     let mut rebuilt = String::new();
-    for (id, expected) in chunks {
+    for (index, (id, expected)) in chunks.into_iter().enumerate() {
         let result = delivered(&id).expect("range result delivered to provider");
         assert!(!result.is_error);
-        let prefix = result
+        let after_header = result
             .content
-            .split_once("))\n")
-            .expect("explicit displayed range")
+            .split_once("\nstdout:\n")
+            .expect("stdout section header in ExecCommand/ExecCommandBatch receipt")
             .1;
+        let artifact_sep = if index % 2 == 0 {
+            "\n\nArtifacts:\n"
+        } else {
+            "\nArtifacts:\n"
+        };
+        let prefix = after_header
+            .rsplit_once(artifact_sep)
+            .map_or(after_header, |(body, _)| body);
         assert_eq!(prefix, expected);
         rebuilt.push_str(prefix);
     }

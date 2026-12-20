@@ -164,15 +164,11 @@ fn patch_tokens((width, height): (u32, u32), patch: usize, budget: usize, edge: 
 }
 
 pub fn estimate_text_tokens(text: &str) -> usize {
-    let bytes = text.len();
-    bytes.saturating_add(3) / 4
+    holon_domain::token_estimate::estimate_text_tokens(text)
 }
 
 pub fn estimate_json_tokens(value: &Value) -> usize {
-    match serde_json::to_string(value) {
-        Ok(json) => estimate_text_tokens(&json),
-        Err(_) => 1,
-    }
+    holon_domain::token_estimate::estimate_json_tokens(value)
 }
 
 #[cfg(test)]

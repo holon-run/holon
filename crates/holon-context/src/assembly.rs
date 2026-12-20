@@ -321,27 +321,9 @@ pub fn assemble_context(
     }
 
     if !skills.discoverable_skills.is_empty() {
-        let rendered = skills
-            .discoverable_skills
-            .iter()
-            .map(|skill| {
-                format!(
-                    "- [{}] {} :: {} ({})",
-                    scope_label(&skill.scope),
-                    skill.name,
-                    skill.path.display(),
-                    skill.description
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rendered = render_skills_catalog_section(&skills.discoverable_skills);
         candidates.push(context_candidate(
-            section(
-                "skills_catalog",
-                format!(
-                    "Discovered skills catalog (same-name precedence: workspace > agent > user; lower-precedence duplicates are omitted):\n{rendered}"
-                ),
-            ),
+            section("skills_catalog", rendered),
             None,
             false,
         ));
@@ -1414,6 +1396,81 @@ fn render_live_input_batches(
         text.push_str(&visible.rendered_text());
     }
     (!text.is_empty()).then_some(text)
+}
+
+pub const SKILLS_CATALOG_DESCRIPTION_MAX_CHARS: usize = 160;
+pub const SKILLS_CATALOG_MAX_CHARS: usize = 4_800;
+
+const SKILLS_CATALOG_HEADER: &str = "Discovered skills catalog (same-name precedence: workspace > agent > user; lower-precedence duplicates are omitted):";
+
+fn compact_skill_description(description: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    for word in description.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut truncated = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+pub(crate) fn render_skills_catalog_section(skills: &[holon_domain::SkillCatalogEntry]) -> String {
+    let compact_lines: Vec<String> = skills
+        .iter()
+        .map(|skill| {
+            format!(
+                "- [{}] {} :: {}",
+                scope_label(&skill.scope),
+                skill.name,
+                skill.path.display()
+            )
+        })
+        .collect();
+    let full_lines: Vec<String> = skills
+        .iter()
+        .zip(&compact_lines)
+        .map(|(skill, compact)| {
+            let description =
+                compact_skill_description(&skill.description, SKILLS_CATALOG_DESCRIPTION_MAX_CHARS);
+            if description.is_empty() {
+                compact.clone()
+            } else {
+                format!("{compact} ({description})")
+            }
+        })
+        .collect();
+
+    // Reserve space for every skill's compact index line first so path
+    // discoverability is never dropped while keeping total length <= cap.
+    let base_chars = SKILLS_CATALOG_HEADER.chars().count()
+        + compact_lines
+            .iter()
+            .map(|line| 1 + line.chars().count())
+            .sum::<usize>();
+    let mut extra_budget = SKILLS_CATALOG_MAX_CHARS.saturating_sub(base_chars);
+    let mut overflowed = false;
+
+    let mut lines = Vec::with_capacity(1 + skills.len());
+    lines.push(SKILLS_CATALOG_HEADER.to_string());
+    for (compact, full) in compact_lines.into_iter().zip(full_lines) {
+        let extra_chars = full.chars().count().saturating_sub(compact.chars().count());
+        if !overflowed && extra_chars <= extra_budget {
+            extra_budget -= extra_chars;
+            lines.push(full);
+        } else {
+            overflowed = true;
+            lines.push(compact);
+        }
+    }
+    lines.join("\n")
 }
 
 fn scope_label(scope: &holon_domain::SkillScope) -> &'static str {

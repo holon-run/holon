@@ -1081,7 +1081,7 @@ impl RuntimeHandle {
                 anchor,
                 budget.tokens,
                 anchor_limit,
-                &format!("[current_input]\n{BATCH_HEADER}"),
+                &format!("## current_input\n{BATCH_HEADER}\n\n"),
             )?
             else {
                 return Ok(None);
@@ -1115,7 +1115,7 @@ impl RuntimeHandle {
                 message,
                 budget.tokens,
                 remaining,
-                &format!("[current_input]\n{current}"),
+                &format!("## current_input\n{current}\n\n"),
             )?
             else {
                 break;
@@ -1593,7 +1593,9 @@ impl RuntimeHandle {
             let pending_results = read.pending_text(anchor, &admitted)?;
             let result_bytes = pending_results.as_ref().map_or(0, String::len);
             let result_tokens = pending_results.as_ref().map_or(0, |rendered| {
-                crate::context::estimate_text_tokens(&format!("[pending_task_results]\n{rendered}"))
+                crate::context::estimate_text_tokens(&format!(
+                    "## pending_task_results\n{rendered}\n\n"
+                ))
             });
             let current_tokens = budget.tokens.saturating_sub(result_tokens);
             let max_bytes = available_bytes.min(INPUT_BATCH_BYTES.saturating_sub(result_bytes));
@@ -1608,7 +1610,7 @@ impl RuntimeHandle {
                     anchor,
                     current_tokens,
                     anchor_limit,
-                    &format!("[current_input]\n{BATCH_HEADER}"),
+                    &format!("## current_input\n{BATCH_HEADER}\n\n"),
                 )?
                 else {
                     return Ok(None);
@@ -1688,7 +1690,7 @@ impl RuntimeHandle {
                     &message,
                     current_tokens,
                     remaining,
-                    &format!("[current_input]\n{selected_current}"),
+                    &format!("## current_input\n{selected_current}\n\n"),
                 )?
                 else {
                     break;

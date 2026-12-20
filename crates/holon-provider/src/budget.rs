@@ -1,5 +1,9 @@
 //! Provider context-window and output-token budgets.
 
+use holon_domain::token_estimate::{
+    json_string_token_units, json_value_token_units, units_to_tokens, ASCII_ALNUM_OR_SPACE_UNITS,
+    ASCII_PUNCT_OR_SYMBOL_UNITS,
+};
 use serde_json::Value;
 
 use crate::token_estimate::{
@@ -101,8 +105,8 @@ fn estimate_input(request_body: &Value, output_fields: &[&str]) -> InputEstimate
         model: request_body["model"].as_str().unwrap_or_default(),
         estimate: InputEstimate::default(),
     };
-    let bytes = counter.json_bytes(request_body, Position::Root);
-    counter.estimate.estimated_text_tokens = bytes.saturating_add(3) / 4;
+    let units = counter.json_token_units(request_body, Position::Root);
+    counter.estimate.estimated_text_tokens = units_to_tokens(units);
     counter.estimate
 }
 
@@ -131,15 +135,16 @@ struct InputCounter<'a> {
 }
 
 impl InputCounter<'_> {
-    // Count the same escaped JSON bytes as the text estimator without cloning
-    // the request or serializing its (potentially very large) image payloads.
-    fn json_bytes(&mut self, value: &Value, position: Position) -> usize {
+    // Accumulate the same weighted JSON token units as the shared estimator
+    // without cloning the request or serializing its (potentially very large)
+    // image payloads.
+    fn json_token_units(&mut self, value: &Value, position: Position) -> u64 {
         match value {
-            Value::Null => 4,
-            Value::Bool(true) => 4,
-            Value::Bool(false) => 5,
-            Value::Number(number) => number.to_string().len(),
-            Value::String(text) => json_string_bytes(text),
+            Value::Null => ASCII_ALNUM_OR_SPACE_UNITS.saturating_mul(4),
+            Value::Bool(true) => ASCII_ALNUM_OR_SPACE_UNITS.saturating_mul(4),
+            Value::Bool(false) => ASCII_ALNUM_OR_SPACE_UNITS.saturating_mul(5),
+            Value::Number(_) => json_value_token_units(value),
+            Value::String(text) => json_string_token_units(text),
             Value::Array(values) => {
                 let child = match position {
                     Position::Messages => Position::Message,
@@ -148,9 +153,10 @@ impl InputCounter<'_> {
                     Position::GeminiParts => Position::GeminiPart,
                     _ => Position::Plain,
                 };
+                let syntax = 2usize.saturating_add(values.len().saturating_sub(1)) as u64;
                 values.iter().fold(
-                    2usize.saturating_add(values.len().saturating_sub(1)),
-                    |bytes, value| bytes.saturating_add(self.json_bytes(value, child)),
+                    syntax.saturating_mul(ASCII_PUNCT_OR_SYMBOL_UNITS),
+                    |units, value| units.saturating_add(self.json_token_units(value, child)),
                 )
             }
             Value::Object(object) => {
@@ -241,7 +247,7 @@ impl InputCounter<'_> {
                             .saturating_add(decoded_bytes);
                     }
                 }
-                let mut bytes = 2usize;
+                let mut units = ASCII_PUNCT_OR_SYMBOL_UNITS.saturating_mul(2);
                 let mut fields = 0usize;
                 for (key, value) in object {
                     if matches!(position, Position::Root)
@@ -293,18 +299,23 @@ impl InputCounter<'_> {
                     } else {
                         Position::Plain
                     };
-                    bytes = bytes
-                        .saturating_add(usize::from(fields > 0))
-                        .saturating_add(json_string_bytes(key))
-                        .saturating_add(1)
-                        .saturating_add(if payload {
-                            2 // Empty JSON string: preserve syntax, not encoded image bytes.
+                    units = units
+                        .saturating_add(if fields > 0 {
+                            ASCII_PUNCT_OR_SYMBOL_UNITS
                         } else {
-                            self.json_bytes(value, child)
+                            0
+                        })
+                        .saturating_add(json_string_token_units(key))
+                        .saturating_add(ASCII_PUNCT_OR_SYMBOL_UNITS)
+                        .saturating_add(if payload {
+                            // Empty JSON string: preserve syntax, not encoded image bytes.
+                            ASCII_PUNCT_OR_SYMBOL_UNITS.saturating_mul(2)
+                        } else {
+                            self.json_token_units(value, child)
                         });
                     fields += 1;
                 }
-                bytes
+                units
             }
         }
     }
@@ -317,16 +328,6 @@ fn is_image_url(url: &str) -> bool {
             && url
                 .split_once(',')
                 .is_some_and(|(header, _)| header.ends_with(";base64")))
-}
-
-fn json_string_bytes(text: &str) -> usize {
-    text.bytes().fold(2usize, |bytes, byte| {
-        bytes.saturating_add(match byte {
-            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-            0..=0x1f => 6,
-            _ => 1,
-        })
-    })
 }
 
 fn safety_headroom_tokens(context_window_tokens: usize) -> usize {

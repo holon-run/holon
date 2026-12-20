@@ -1182,19 +1182,20 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
     ) -> Result<(usize, usize)> {
         self.prepare_pending_previews(records.clone())?;
         let previews = self.pending_previews.borrow();
-        let (bytes, chars) = crate::context::pending_task_results_preview_measure(
-            records
-                .filter(|view| view.record.message_id != anchor.id)
-                .map(|view| &previews[&view.record.result_identity].preview),
-            anchor,
-        );
+        let (bytes, content_units) =
+            crate::context::pending_task_results_preview_measure_token_units(
+                records
+                    .filter(|view| view.record.message_id != anchor.id)
+                    .map(|view| &previews[&view.record.result_identity].preview),
+                anchor,
+            );
         let tokens = if bytes == 0 {
             0
         } else {
-            chars
-                .saturating_add("[pending_task_results]\n".len())
-                .div_ceil(4)
-                .max(1)
+            let units = holon_domain::token_estimate::text_token_units("## pending_task_results\n")
+                .saturating_add(content_units)
+                .saturating_add(holon_domain::token_estimate::text_token_units("\n\n"));
+            holon_domain::token_estimate::units_to_tokens(units)
         };
         Ok((bytes, tokens))
     }
@@ -1241,10 +1242,10 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         let pending = records
             .filter(|view| view.record.message_id != anchor.id)
             .map(|view| &previews[&view.record.result_identity].preview);
-        let (bytes, chars) = if candidate.message_id == anchor.id {
-            crate::context::pending_task_results_preview_measure(pending, anchor)
+        let (bytes, content_units) = if candidate.message_id == anchor.id {
+            crate::context::pending_task_results_preview_measure_token_units(pending, anchor)
         } else {
-            crate::context::pending_task_results_preview_measure_with_projection_views(
+            crate::context::pending_task_results_preview_measure_token_units_with_projection_views(
                 pending,
                 anchor,
                 candidate,
@@ -1255,10 +1256,10 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         let tokens = if bytes == 0 {
             0
         } else {
-            chars
-                .saturating_add("[pending_task_results]\n".len())
-                .div_ceil(4)
-                .max(1)
+            let units = holon_domain::token_estimate::text_token_units("## pending_task_results\n")
+                .saturating_add(content_units)
+                .saturating_add(holon_domain::token_estimate::text_token_units("\n\n"));
+            holon_domain::token_estimate::units_to_tokens(units)
         };
         Ok((bytes, tokens))
     }

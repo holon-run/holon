@@ -532,6 +532,17 @@ pub fn pending_task_results_preview_measure<'a>(
     )
 }
 
+/// Exact bytes and fixed-point token units from the final prompt formatter.
+pub fn pending_task_results_preview_measure_token_units<'a>(
+    pending: impl Iterator<Item = &'a PendingTaskResultPreview> + Clone,
+    current_message: &MessageEnvelope,
+) -> (usize, u64) {
+    pending_task_result_preview_entries_measure_token_units(
+        pending.map(PendingTaskResultPreviewEntry::Retained),
+        current_message,
+    )
+}
+
 pub fn measure_with_projected_result<'a, 'candidate>(
     pending: impl Iterator<Item = &'a PendingTaskResultPreview> + Clone,
     current_message: &MessageEnvelope,
@@ -543,6 +554,28 @@ where
     'a: 'candidate,
 {
     pending_task_result_preview_entries_measure(
+        pending
+            .map(|preview| PendingTaskResultPreviewEntry::Retained(preview))
+            .chain(std::iter::once(PendingTaskResultPreviewEntry::Projected {
+                record: candidate,
+                source: source_projection,
+                reply: reply_projection,
+            })),
+        current_message,
+    )
+}
+
+pub fn measure_with_projected_result_token_units<'a, 'candidate>(
+    pending: impl Iterator<Item = &'a PendingTaskResultPreview> + Clone,
+    current_message: &MessageEnvelope,
+    candidate: TaskResultHeader<'candidate>,
+    source_projection: TaskResultProjection<'candidate>,
+    reply_projection: Option<TaskResultProjection<'candidate>>,
+) -> (usize, u64)
+where
+    'a: 'candidate,
+{
+    pending_task_result_preview_entries_measure_token_units(
         pending
             .map(|preview| PendingTaskResultPreviewEntry::Retained(preview))
             .chain(std::iter::once(PendingTaskResultPreviewEntry::Projected {
@@ -581,6 +614,36 @@ fn pending_task_result_preview_entries_measure<'a>(
     ) {
         Ok(()) => (text.0, text.1),
         Err(_) => (usize::MAX, usize::MAX),
+    }
+}
+
+fn pending_task_result_preview_entries_measure_token_units<'a>(
+    pending: impl Iterator<Item = PendingTaskResultPreviewEntry<'a>> + Clone,
+    current_message: &MessageEnvelope,
+) -> (usize, u64) {
+    struct TokenUnitCount(usize, u64);
+    impl std::fmt::Write for TokenUnitCount {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            self.0 = self.0.checked_add(value.len()).ok_or(std::fmt::Error)?;
+            self.1 = self
+                .1
+                .checked_add(holon_domain::token_estimate::text_token_units(value))
+                .ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let count = pending.clone().count();
+    let mut text = TokenUnitCount(0, 0);
+    match write_pending_task_result_preview_entries(
+        &mut text,
+        pending,
+        count,
+        current_message,
+        &BTreeSet::new(),
+        None,
+    ) {
+        Ok(()) => (text.0, text.1),
+        Err(_) => (usize::MAX, u64::MAX),
     }
 }
 

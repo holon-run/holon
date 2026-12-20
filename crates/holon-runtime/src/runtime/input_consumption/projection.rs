@@ -59,6 +59,20 @@ impl fmt::Display for ProjectionText<'_> {
 }
 
 impl ProjectionText<'_> {
+    pub(crate) fn measure_with_token_units(self) -> Result<(usize, u64)> {
+        let mut bytes = 0usize;
+        let mut units = 0u64;
+        for part in self.0 {
+            bytes = bytes
+                .checked_add(part.len())
+                .ok_or_else(material_overflow)?;
+            units = units
+                .checked_add(holon_domain::token_estimate::text_token_units(part))
+                .ok_or_else(material_overflow)?;
+        }
+        Ok((bytes, units))
+    }
+
     pub(crate) fn measure(self) -> Result<(usize, usize)> {
         let mut bytes = 0usize;
         let mut chars = 0usize;
@@ -285,10 +299,10 @@ fn materialize(view: ProjectionView<'_>) -> Result<IdleInputBatchItem> {
 fn text_tokens(parts: &[&str]) -> Option<usize> {
     parts
         .iter()
-        .try_fold(0usize, |chars, part| {
-            chars.checked_add(part.chars().count())
+        .try_fold(0u64, |units, part| {
+            units.checked_add(holon_domain::token_estimate::text_token_units(part))
         })
-        .map(|chars| chars.div_ceil(4).max(1))
+        .map(holon_domain::token_estimate::units_to_tokens)
 }
 
 #[derive(Clone, Copy)]
@@ -309,12 +323,13 @@ impl From<usize> for InputBudget {
 
 impl InputBudget {
     pub(crate) fn fits(&self, section: &str, content: &str) -> bool {
-        text_tokens(&["[", section, "]\n", content]).is_some_and(|tokens| tokens <= self.tokens)
+        text_tokens(&["## ", section, "\n", content, "\n\n"])
+            .is_some_and(|tokens| tokens <= self.tokens)
     }
 
     pub(crate) fn fits_idle(&self, current: &str, pending: Option<&str>) -> bool {
         let pending_tokens = pending.map_or(Some(0), |text| {
-            text_tokens(&["[pending_task_results]\n", text])
+            text_tokens(&["## pending_task_results\n", text, "\n\n"])
         });
         let Some(pending_tokens) = pending_tokens else {
             return false;
@@ -323,7 +338,7 @@ impl InputBudget {
     }
 
     pub(crate) fn fits_idle_tokens(&self, current: &str, pending_tokens: usize) -> bool {
-        text_tokens(&["[current_input]\n", current])
+        text_tokens(&["## current_input\n", current, "\n\n"])
             .and_then(|tokens| tokens.checked_add(pending_tokens))
             .is_some_and(|tokens| tokens <= self.tokens)
     }
@@ -388,7 +403,7 @@ impl RuntimeHandle {
             message,
             tokens,
             INPUT_BATCH_BYTES.saturating_sub(BATCH_HEADER.len()),
-            &format!("[current_input]\n{BATCH_HEADER}"),
+            &format!("## current_input\n{BATCH_HEADER}\n\n"),
         )
     }
 }
@@ -450,14 +465,14 @@ fn project_item_limited(
     preview_chars: Option<usize>,
 ) -> Result<Option<IdleInputBatchItem>> {
     let source = PreparedProjection::new(message)?;
+    let preceding_units = holon_domain::token_estimate::text_token_units(preceding);
     let fits = |view: ProjectionView<'_>| -> Result<bool> {
-        let (bytes, chars) = view.rendered.measure()?;
-        let chars = preceding
-            .chars()
-            .count()
-            .checked_add(chars)
+        let (bytes, units) = view.rendered.measure_with_token_units()?;
+        let total_units = preceding_units
+            .checked_add(units)
             .ok_or_else(material_overflow)?;
-        Ok(bytes <= byte_limit && chars.div_ceil(4).max(1) <= token_limit)
+        let total_tokens = holon_domain::token_estimate::units_to_tokens(total_units);
+        Ok(bytes <= byte_limit && total_tokens <= token_limit)
     };
     let selected = if fits(source.full())?
         && (preview_chars.is_none_or(|limit| limit >= source.body_chars) || !source.may_preview)
@@ -978,7 +993,7 @@ mod tests {
             "{}- result_identity: result\n",
             crate::types::LiveInputBatchRecord::HEADER,
         );
-        let section_prefix = format!("[current_live_input_batches]\n{prefix}");
+        let section_prefix = format!("## current_live_input_batches\n{prefix}\n\n");
         let minimum_text = format!(
             "{section_prefix}{}{}",
             minimum.rendered, reply_full.rendered,
@@ -1068,9 +1083,12 @@ mod tests {
     fn section_rounding_is_shared_at_unicode_exact_minimum() -> Result<()> {
         let mut message = evidence("更正🙂");
         message.authority_class = AuthorityClass::OperatorInstruction;
-        let prefix = format!("[current_input]\n{BATCH_HEADER}");
+        let prefix = format!("## current_input\n{BATCH_HEADER}\n\n");
         let full = project_item(&message, usize::MAX, usize::MAX)?.unwrap();
-        let tokens = estimate_text_tokens(&format!("{prefix}{}", full.rendered));
+        let tokens = estimate_text_tokens(&format!(
+            "## current_input\n{BATCH_HEADER}{}\n\n",
+            full.rendered
+        ));
         assert_eq!(
             project_item_after(&message, tokens, usize::MAX, &prefix)?,
             Some(full)

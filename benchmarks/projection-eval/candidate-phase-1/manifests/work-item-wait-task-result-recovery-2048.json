@@ -88,7 +88,7 @@
       "stability": "turn_scoped",
       "representation": "omitted",
       "reason": "omitted_lower_priority",
-      "requested_estimated_tokens": 6,
+      "requested_estimated_tokens": 7,
       "allocated_estimated_tokens": 0,
       "rendered_chars": 0,
       "content_sha256": null,

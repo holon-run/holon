@@ -198,7 +198,7 @@ impl RuntimeHost {
     /// row. Reads are fenced from commit time (not unlink time), so failures
     /// only delay disk reclaim, never content visibility. See
     /// docs/rfcs/conversation-turn-deletion.md §6.
-    pub(super) async fn drain_pending_artifact_deletions(&self) {
+    pub(crate) async fn drain_pending_artifact_deletions(&self) {
         let db = self.inner.runtime_db.clone();
         let pending = match tokio::task::spawn_blocking({
             let db = db.clone();
@@ -256,20 +256,58 @@ impl RuntimeHost {
             }
         };
         // Paths are evidence, not authority: only managed prefixes under
-        // the agent home qualify and traversal is rejected outright.
-        if item.relative_path.contains("..") {
+        // the agent home qualify and traversal/symlinks escaping home are rejected.
+        const DRAIN_MANAGED_PREFIXES: [&str; 4] = [
+            "tool-artifacts/",
+            "media/inbox/",
+            "media/generated/",
+            "task-output/",
+        ];
+        if item.relative_path.contains("..")
+            || item.relative_path.contains('\0')
+            || item.relative_path.contains('\\')
+            || std::path::Path::new(&item.relative_path).is_absolute()
+            || !DRAIN_MANAGED_PREFIXES
+                .iter()
+                .any(|prefix| item.relative_path.starts_with(prefix))
+        {
             tracing::warn!(
                 agent_id = %item.agent_id,
                 relative_path = %item.relative_path,
-                "pending artifact deletion rejected: path escapes the agent home"
+                "pending artifact deletion rejected: path is outside managed prefixes or escapes the agent home"
             );
             return;
         }
         let target = home.join(&item.relative_path);
-        let outcome = if target.is_file() {
-            std::fs::remove_file(&target)
-        } else {
-            Ok(())
+        let outcome = match std::fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    tracing::warn!(
+                        agent_id = %item.agent_id,
+                        relative_path = %item.relative_path,
+                        "pending artifact deletion rejected: target is not a regular file"
+                    );
+                    return;
+                }
+                match (std::fs::canonicalize(&home), std::fs::canonicalize(&target)) {
+                    (Ok(canonical_home), Ok(canonical_target))
+                        if canonical_target.starts_with(&canonical_home) =>
+                    {
+                        std::fs::remove_file(&canonical_target)
+                    }
+                    (Ok(_), Ok(_)) => {
+                        tracing::warn!(
+                            agent_id = %item.agent_id,
+                            relative_path = %item.relative_path,
+                            "pending artifact deletion rejected: canonical target escapes agent home"
+                        );
+                        return;
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
         };
         match outcome {
             Ok(()) => {

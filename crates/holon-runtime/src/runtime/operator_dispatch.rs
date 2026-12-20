@@ -459,6 +459,7 @@ impl RuntimeHandle {
                     "context_section_count": built.context_sections.len(),
                     "rendered_context_chars": built.rendered_context_attachment.chars().count(),
                     "rendered_system_chars": built.rendered_system_prompt.chars().count(),
+                    "agents_md_warnings": built.rendered.agents_md_warnings.clone(),
                 }),
             );
             if message.kind == MessageKind::OperatorPrompt && dispatch.is_some() {

@@ -81,6 +81,26 @@ pub enum ToolLoopDirective {
     AwaitWaitReport(AwaitWaitReportDirective),
 }
 
+/// Transient full in-memory command stream capture retained only for
+/// current-round model rendering, never persisted into `tool_executions`
+/// or `TurnRoundRecord.tool_result_envelopes`.
+#[derive(Debug, Clone, Default)]
+pub struct ExecCommandStreamCapture {
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    /// Explicit caller-requested `max_output_tokens` (if provided).
+    pub requested_max_output_tokens: Option<u64>,
+}
+
+/// Transient in-memory payload used by `render_for_model` before the persisted
+/// envelope's compact previews are stored.
+#[derive(Debug, Clone)]
+pub enum ModelRenderPayload {
+    ExecCommand(ExecCommandStreamCapture),
+    /// Pairs of `(1-based item index, full stream capture)`.
+    ExecCommandBatch(Vec<(usize, ExecCommandStreamCapture)>),
+}
+
 /// Result from executing a tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolOutcome<State> {
@@ -92,6 +112,8 @@ pub struct ToolOutcome<State> {
     pub sleep_duration_ms: Option<u64>,
     #[serde(skip)]
     pub loop_directive: Option<ToolLoopDirective>,
+    #[serde(skip)]
+    pub model_render_payload: Option<ModelRenderPayload>,
     #[serde(skip)]
     pub runtime_state: State,
 }
@@ -150,6 +172,7 @@ impl<State: Default> ToolOutcome<State> {
             terminal_transition: false,
             sleep_duration_ms: None,
             loop_directive: None,
+            model_render_payload: None,
             runtime_state: State::default(),
         }
     }
@@ -174,6 +197,7 @@ impl<State: Default> ToolOutcome<State> {
             terminal_transition: false,
             sleep_duration_ms,
             loop_directive: None,
+            model_render_payload: None,
             runtime_state: State::default(),
         }
     }
@@ -198,6 +222,7 @@ impl<State: Default> ToolOutcome<State> {
             terminal_transition: false,
             sleep_duration_ms: None,
             loop_directive: Some(directive),
+            model_render_payload: None,
             runtime_state: State::default(),
         }
     }
@@ -217,6 +242,7 @@ impl<State: Default> ToolOutcome<State> {
             terminal_transition: false,
             sleep_duration_ms: None,
             loop_directive: None,
+            model_render_payload: None,
             runtime_state: State::default(),
         }
     }

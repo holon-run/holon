@@ -4255,6 +4255,37 @@ impl RuntimeHandle {
                 }
             }
             let token_usage = TokenUsage::new(response.input_tokens, response.output_tokens);
+            let request_input_budget = context_management.get("request_input_budget");
+            let projected_input_tokens = request_input_budget
+                .and_then(|budget| budget.get("projection_estimated_input_tokens"))
+                .and_then(Value::as_u64);
+            let calibrated_input_tokens = request_input_budget
+                .and_then(|budget| budget.get("calibrated_projection_estimated_input_tokens"))
+                .and_then(Value::as_u64);
+            let calibration_active = request_input_budget
+                .and_then(|budget| budget.get("calibration_source"))
+                .and_then(Value::as_str)
+                == Some("previous_actual_input");
+            // Report the raw weighted projection estimate on uncalibrated rounds
+            // (without the provider-side conservative text margin) so telemetry
+            // compares directly against provider-reported `input_tokens`; once
+            // calibrated from a prior round's actual `input_tokens`, report the
+            // calibrated estimate alongside `estimation_scale_factor`.
+            let estimated_input_tokens = if calibration_active {
+                calibrated_input_tokens.or(projected_input_tokens)
+            } else {
+                projected_input_tokens.or(calibrated_input_tokens)
+            };
+            let estimation_scale_factor = if calibration_active {
+                match (calibrated_input_tokens, projected_input_tokens) {
+                    (Some(calibrated), Some(projected)) if projected > 0 => {
+                        Some(((calibrated as f64 / projected as f64) * 10_000.0).round() / 10_000.0)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             runtime.append_original_audit_event(AuditEvent::legacy(
                 "provider_round_completed",
@@ -4273,6 +4304,8 @@ impl RuntimeHandle {
                     "provider_completed_at": provider_completed_at,
                     "input_tokens": response.input_tokens,
                     "output_tokens": response.output_tokens,
+                    "estimated_input_tokens": estimated_input_tokens,
+                    "estimation_scale_factor": estimation_scale_factor,
                     "token_usage": token_usage,
                     "provider_message_id": response.provider_message_id,
                     "provider_request_id": response.provider_request_id,

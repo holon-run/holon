@@ -17,7 +17,7 @@
   },
   "turn_id": "turn-11",
   "prompt_budget_estimated_tokens": 16384,
-  "allocated_estimated_tokens": 31,
+  "allocated_estimated_tokens": 32,
   "system_sections": [
     {
       "order": 0,
@@ -65,8 +65,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 5,
-      "allocated_estimated_tokens": 5,
+      "requested_estimated_tokens": 6,
+      "allocated_estimated_tokens": 6,
       "rendered_chars": 20,
       "content_sha256": "a1ae349aaecc5d85a80e7c6b6a6016b7af4ef0f1950b636806e1fab1bdb8c8fe",
       "selected_evidence_refs": [

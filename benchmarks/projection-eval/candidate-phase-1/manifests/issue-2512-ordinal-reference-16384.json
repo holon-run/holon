@@ -17,7 +17,7 @@
   },
   "turn_id": "turn-5",
   "prompt_budget_estimated_tokens": 16384,
-  "allocated_estimated_tokens": 27,
+  "allocated_estimated_tokens": 47,
   "system_sections": [
     {
       "order": 0,
@@ -42,8 +42,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 6,
-      "allocated_estimated_tokens": 6,
+      "requested_estimated_tokens": 10,
+      "allocated_estimated_tokens": 10,
       "rendered_chars": 7,
       "content_sha256": "119cc90b815816a87823962c5cbf919c3d69789c1af92bebea962e0882f01fc5",
       "selected_evidence_refs": [
@@ -65,8 +65,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 14,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 10,
       "content_sha256": "509505593089304595d192962e364fbd137732bcd9d96d4107b338f1fa92a2da",
       "selected_evidence_refs": [
@@ -88,8 +88,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 3,
-      "allocated_estimated_tokens": 3,
+      "requested_estimated_tokens": 5,
+      "allocated_estimated_tokens": 5,
       "rendered_chars": 3,
       "content_sha256": "8ef6b96cd7518a8f125336683d0e7cce576f804d1eae356652d2f8dfb82d89fc",
       "selected_evidence_refs": [
@@ -111,8 +111,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 5,
-      "allocated_estimated_tokens": 5,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 6,
       "content_sha256": "ccc94125b52012a7cba70eef59b6c69e29e49b3d8749a61c41dc7afbd2bbfb2a",
       "selected_evidence_refs": [
@@ -134,8 +134,8 @@
       "stability": "turn_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 5,
-      "allocated_estimated_tokens": 5,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 6,
       "content_sha256": "9284e94d18e383967a9323937492077e35bd0e438f9a79add19337e32c8133dc",
       "selected_evidence_refs": [

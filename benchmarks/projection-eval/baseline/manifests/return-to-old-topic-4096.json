@@ -13,7 +13,7 @@
   },
   "turn_id": "turn-12",
   "prompt_budget_estimated_tokens": 4096,
-  "allocated_estimated_tokens": 17,
+  "allocated_estimated_tokens": 18,
   "system_sections": [
     {
       "order": 0,
@@ -39,7 +39,7 @@
       "representation": "compact",
       "reason": "selected_compact_for_budget",
       "requested_estimated_tokens": 4,
-      "allocated_estimated_tokens": 6,
+      "allocated_estimated_tokens": 7,
       "rendered_chars": 24,
       "content_sha256": "451f13e09c18b63dbb36f8114332f019173b13f60f5a8f5cf16114097a1e104f",
       "selected_evidence_refs": [

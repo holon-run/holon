@@ -112,6 +112,7 @@ fn fixture_prompt() -> PromptFixture {
             projection_turn_id: None,
             projection_evidence: Default::default(),
             context_plan_evidence: Default::default(),
+            agents_md_warnings: Vec::new(),
         },
     }
 }
@@ -711,6 +712,7 @@ fn build_provider_turn_request_marks_shared_prefix_and_last_cacheable_context() 
             projection_turn_id: None,
             projection_evidence: Default::default(),
             context_plan_evidence: Default::default(),
+            agents_md_warnings: Vec::new(),
         },
     };
 

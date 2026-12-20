@@ -992,7 +992,7 @@ async fn idle_projection_trials_borrow_candidates_without_retaining_trial_projec
                     (
                         text.len(),
                         crate::context::estimate_text_tokens(&format!(
-                            "[pending_task_results]\n{text}"
+                            "## pending_task_results\n{text}\n\n"
                         )),
                     )
                 );
@@ -1080,14 +1080,15 @@ async fn idle_pending_text_reuses_previews_and_requalifies_changed_projections()
     runtime.with_idle_read(None, |read| {
         let expected = read.pending_text(&anchor, &records)?;
         let expected_tokens = expected.as_ref().map_or(0, |text| {
-            crate::context::estimate_text_tokens(&format!("[pending_task_results]\n{text}"))
+            crate::context::estimate_text_tokens(&format!("## pending_task_results\n{text}\n\n"))
         });
         let expected_measure = (expected.as_ref().map_or(0, String::len), expected_tokens);
         assert_eq!(read.pending_measure(&anchor, &records)?, expected_measure);
         let current = "current é\n你好";
         let budget = projection::InputBudget {
-            tokens: crate::context::estimate_text_tokens(&format!("[current_input]\n{current}"))
-                + expected_tokens,
+            tokens: crate::context::estimate_text_tokens(&format!(
+                "## current_input\n{current}\n\n"
+            )) + expected_tokens,
             bytes: usize::MAX,
         };
         for tokens in [budget.tokens - 1, budget.tokens, budget.tokens + 1] {
@@ -1629,5 +1630,44 @@ async fn idle_queue_read_preserves_proven_absence_and_rejects_incarnation_drift(
     assert!(runtime
         .with_idle_read(None, |read| read.queue("proven-absent"))
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn cjk_budget_admission_uses_weighted_tokens_not_chars_div_4() -> Result<()> {
+    let cjk = "中文内容测试".repeat(20); // 120 CJK chars => 168 weighted tokens (vs 30 under chars/4)
+    let exact_tokens =
+        crate::context::estimate_text_tokens(&format!("## current_input\n{cjk}\n\n"));
+    assert!(
+        exact_tokens > 160,
+        "CJK weighted tokens should reflect 1.4 tok/char, got {exact_tokens}"
+    );
+    let tight = projection::InputBudget {
+        tokens: exact_tokens - 1,
+        bytes: usize::MAX,
+    };
+    assert!(!tight.fits("current_input", &cjk));
+    assert!(!tight.fits_idle(&cjk, None));
+
+    let exact = projection::InputBudget {
+        tokens: exact_tokens,
+        bytes: usize::MAX,
+    };
+    assert!(exact.fits("current_input", &cjk));
+    assert!(exact.fits_idle(&cjk, None));
+
+    let mut msg = message();
+    msg.body = MessageBody::Text { text: cjk };
+    msg.authority_class = AuthorityClass::OperatorInstruction;
+    let full = projection::project_item(&msg, usize::MAX, usize::MAX)?
+        .context("full projection missing")?;
+    let msg_tokens = crate::context::estimate_text_tokens(&full.rendered);
+    // Under chars/4, a CJK message of ~120 chars + short metadata would fit in ~50 tokens;
+    // under the weighted estimator it must be rejected at msg_tokens - 1 and admitted at msg_tokens.
+    assert!(projection::project_item(&msg, msg_tokens - 1, usize::MAX)?.is_none());
+    assert_eq!(
+        projection::project_item(&msg, msg_tokens, usize::MAX)?,
+        Some(full)
+    );
     Ok(())
 }

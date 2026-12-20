@@ -216,6 +216,10 @@ pub fn delete_turn_content(
     expected_revision: Option<u64>,
     now: DateTime<Utc>,
 ) -> Result<Result<TurnContentDeletion, TurnContentDeletionError>> {
+    let agent_home = agent_home_dir_for_db(db, agent_id);
+    let canonical_agent_home = agent_home
+        .as_deref()
+        .and_then(|dir| std::fs::canonicalize(dir).ok());
     db.transaction(|tx| {
         let Some(target) = load_target_turn(tx, agent_id, turn_id)? else {
             return Ok(Err(TurnContentDeletionError::NotFound));
@@ -263,11 +267,21 @@ pub fn delete_turn_content(
 
         // Collect derived inputs before removing the source rows.
         let tool_payloads = tool_execution_payloads(tx, agent_id, &target)?;
-        let shared_paths = shared_artifact_paths(tx, agent_id, &target)?;
-        let artifact_paths: Vec<String> = managed_artifact_paths(&tool_payloads)
-            .into_iter()
-            .filter(|path| !shared_paths.contains(path))
-            .collect();
+        let shared_paths = shared_artifact_paths(
+            tx,
+            agent_id,
+            &target,
+            agent_home.as_deref(),
+            canonical_agent_home.as_deref(),
+        )?;
+        let artifact_paths: Vec<String> = managed_artifact_paths(
+            &tool_payloads,
+            agent_home.as_deref(),
+            canonical_agent_home.as_deref(),
+        )
+        .into_iter()
+        .filter(|path| !shared_paths.contains(path))
+        .collect();
 
         mark_input_evidence_pruned(tx, agent_id, &target)?;
         let removed_evidence = remove_exclusive_evidence(tx, agent_id, &target, &evidence, now)?;
@@ -538,13 +552,36 @@ fn tool_execution_payloads(
         .collect())
 }
 
+/// Derive `<data_dir>/agents/<agent_id>` from `<data_dir>/state/runtime.sqlite`.
+/// Standalone unit-test DBs not located under `state/` return `None` so external
+/// absolute paths are never guessed.
+fn agent_home_dir_for_db(db: &RuntimeDb, agent_id: &str) -> Option<PathBuf> {
+    if agent_id.is_empty()
+        || agent_id.contains('/')
+        || agent_id.contains('\\')
+        || agent_id.contains("..")
+    {
+        return None;
+    }
+    let state_dir = db.path().parent()?;
+    if state_dir.file_name().and_then(|name| name.to_str()) != Some("state") {
+        return None;
+    }
+    let data_dir = state_dir.parent()?;
+    Some(data_dir.join("agents").join(agent_id))
+}
+
 /// Managed artifact paths referenced by removed tool executions. Only
 /// `tool-artifacts/` and `media/` prefixed paths under the agent home
 /// qualify; other strings are never treated as deletable files.
-fn managed_artifact_paths(tool_payloads: &[Value]) -> Vec<String> {
+fn managed_artifact_paths(
+    tool_payloads: &[Value],
+    agent_home: Option<&std::path::Path>,
+    canonical_agent_home: Option<&std::path::Path>,
+) -> Vec<String> {
     let mut paths = std::collections::BTreeSet::new();
     for payload in tool_payloads {
-        collect_artifact_paths(payload, &mut paths);
+        collect_artifact_paths(payload, agent_home, canonical_agent_home, &mut paths);
     }
     paths.into_iter().collect()
 }
@@ -558,6 +595,8 @@ fn shared_artifact_paths(
     tx: &Transaction<'_>,
     agent_id: &str,
     target: &TargetTurn,
+    agent_home: Option<&std::path::Path>,
+    canonical_agent_home: Option<&std::path::Path>,
 ) -> Result<std::collections::BTreeSet<String>> {
     let mut statement = tx.prepare(
         "SELECT payload_json FROM tool_executions
@@ -572,35 +611,87 @@ fn shared_artifact_paths(
     let mut shared = std::collections::BTreeSet::new();
     for payload in payloads {
         let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        collect_artifact_paths(&value, &mut shared);
+        collect_artifact_paths(&value, agent_home, canonical_agent_home, &mut shared);
     }
     Ok(shared)
 }
 
-fn collect_artifact_paths(value: &Value, paths: &mut std::collections::BTreeSet<String>) {
+fn validate_managed_relative_path(relative: &str) -> Option<String> {
+    if relative.contains("..") || relative.contains('\0') || relative.contains('\\') {
+        return None;
+    }
+    for prefix in ARTIFACT_PATH_PREFIXES {
+        if let Some(rest) = relative.strip_prefix(prefix) {
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return Some(relative.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_managed_artifact_relative_path(
+    path: &str,
+    agent_home: Option<&std::path::Path>,
+    canonical_agent_home: Option<&std::path::Path>,
+) -> Option<String> {
+    if path.contains("..") || path.contains('\0') {
+        return None;
+    }
+    if let Some(valid) = validate_managed_relative_path(path) {
+        return Some(valid);
+    }
+    // Absolute paths qualify ONLY when anchored under this agent's home directory
+    // (`<data_dir>/agents/<agent_id>`). Never fold external workspace paths or
+    // another agent's artifacts into this agent's managed deletion queue.
+    let raw_path = std::path::Path::new(path);
+    if !raw_path.is_absolute() {
+        return None;
+    }
+    let stripped = agent_home
+        .and_then(|home| raw_path.strip_prefix(home).ok())
+        .or_else(|| canonical_agent_home.and_then(|home| raw_path.strip_prefix(home).ok()))
+        .and_then(|rel| rel.to_str().map(str::to_owned))
+        .or_else(|| {
+            let canonical_home = canonical_agent_home?;
+            let canonical_file = std::fs::canonicalize(raw_path).ok()?;
+            canonical_file
+                .strip_prefix(canonical_home)
+                .ok()
+                .and_then(|rel| rel.to_str().map(str::to_owned))
+        })?;
+    validate_managed_relative_path(&stripped)
+}
+
+fn collect_artifact_paths(
+    value: &Value,
+    agent_home: Option<&std::path::Path>,
+    canonical_agent_home: Option<&std::path::Path>,
+    paths: &mut std::collections::BTreeSet<String>,
+) {
     match value {
         Value::Object(map) => {
             for (key, item) in map {
                 if key == "path" {
                     if let Value::String(path) = item {
-                        if ARTIFACT_PATH_PREFIXES
-                            .iter()
-                            .any(|prefix| path.starts_with(prefix))
-                            && !path.contains("..")
-                        {
-                            paths.insert(path.clone());
+                        if let Some(relative) = normalize_managed_artifact_relative_path(
+                            path,
+                            agent_home,
+                            canonical_agent_home,
+                        ) {
+                            paths.insert(relative);
                             continue;
                         }
                     }
-                    collect_artifact_paths(item, paths);
+                    collect_artifact_paths(item, agent_home, canonical_agent_home, paths);
                 } else {
-                    collect_artifact_paths(item, paths);
+                    collect_artifact_paths(item, agent_home, canonical_agent_home, paths);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_artifact_paths(item, paths);
+                collect_artifact_paths(item, agent_home, canonical_agent_home, paths);
             }
         }
         _ => {}

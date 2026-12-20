@@ -530,20 +530,75 @@ If `error.details` is too large, Holon may truncate or summarize only
 
 ### Prefer Head And Tail For Logs
 
-For log-like payloads such as stdout, stderr, test output, and task logs, Holon
-should prefer a head-and-tail preview rather than only keeping the prefix.
+For log-like payloads such as `ExecCommand` / `ExecCommandBatch` `stdout`,
+`stderr`, test output, and task logs, Holon renders a line-aligned adaptive
+head-and-tail model receipt rather than only keeping a fixed prefix:
 
-The preview should make the cut explicit, for example:
+- **Exit-code adaptive budget ratio**: `exit_status == Some(0)` allocates
+  **70% Head + 30% Tail**; `exit_status != Some(0)` allocates
+  **25% Head + 75% Tail** so failing compilation/test stacks retain tail errors.
+  When the full stream fits inside the model budget, Holon renders one
+  continuous section without splitting into Head/Tail.
+- **1-based complete-line boundaries**: Truncation prefers `\n` line boundaries
+  so Head and Tail contain complete original lines (merging into one continuous
+  section if Head and Tail ranges overlap or are adjacent), with explicit
+  1-based inclusive line ranges and full stream totals:
 
 ```text
-<first lines>
-...
-[output truncated: showing first N and last M lines]
-...
-<last lines>
+Process exited with code 101
+Output truncated (stdout: 680 lines, 42500 chars). Full output saved to artifacts.
+
+stdout head (lines 1-45 of 680):
+<complete lines 1..=45>
+
+stdout tail (lines 560-680 of 680):
+<complete lines 560..=680>
+
+Artifacts:
+/.../tool-artifacts/exec-command-stdout-xxx.log
 ```
 
-This helps the agent see both command setup and final failure context.
+- **Long single-line fallback**: Only when a single line itself exceeds the
+  segment budget and cannot cut at least one complete line on a `\n` boundary
+  does Holon truncate on a Unicode scalar (`char`) boundary and annotate the
+  character range (for example,
+  `stdout head (line 1 of 1, partial line chars 0..3200 of 50000):`).
+
+### Separate Model Rendering From Persisted Command Envelopes
+
+For completed `ExecCommand` and `ExecCommandBatch` streams:
+
+- Under the default output budget, streams with `<= 1,024 chars` remain inline
+  in `stdout_preview` / `stderr_preview` without creating an artifact file. An
+  explicit positive `max_output_tokens` tighter than the default lowers the
+  per-stream spill threshold and preview cap accordingly (`max_output_tokens=0`
+  is treated as unspecified and falls back to the default).
+- Streams exceeding the spill threshold (or exceeding the command output
+  retention bound) spill their captured raw UTF-8 stream once to
+  `tool-artifacts/exec-command-{stdout|stderr}-<uuid>.log`, referenced through
+  `artifacts` + `stdout_artifact` / `stderr_artifact`. Streams within
+  `retention_bytes` (8 MiB default) are persisted in full from byte 0; streams
+  exceeding `retention_bytes` retain a retention-bounded tail in the artifact
+  while preserving exact `total_lines` / `total_chars` and the true head
+  preview.
+- Current-round model rendering (`render_for_model` ->
+  `TurnRoundRecord.tool_results`) renders directly from the complete in-memory
+  stream under the turn's tool output budget (default `2,500 tokens`), keeping
+  same-turn uncompacted rounds byte-identical for KV prefix cache reuse. When
+  rendering from a persisted prefix preview without an in-memory full stream,
+  mid-line preview cuts are not labeled as complete lines and legacy rows
+  without total metadata report totals as unknown.
+- Persisted envelopes (`tool_executions.payload_json` and
+  `TurnRoundRecord.tool_result_envelopes`) store a `<= 512 chars` contiguous
+  prefix preview per spilled stream plus optional `stdout_total_lines` /
+  `stdout_total_chars` / `stderr_total_lines` / `stderr_total_chars` metadata.
+  Single-command envelopes stay `<= 4,096 chars` so duplicate
+  `tool-result-*.log` JSON spills are avoided; multi-item `ExecCommandBatch`
+  envelopes dynamically shrink spilled previews toward `<= 4,096 chars` (and
+  if a large batch's structural metadata alone still exceeds `4,096 chars`,
+  `attach_result_recovery` writes the canonical batch envelope recovery artifact
+  without duplicating full spilled stream bodies) while TUI/Web previews,
+  `MemoryGet`, and `pending_artifact_deletions` retention remain compatible.
 
 ### Prefer Textual Receipts For Command-Family Rendering
 
@@ -861,15 +916,16 @@ out-of-scope, or legacy preview-only stream sources retain their evidence with
 Use explicit stdout/stderr refs for stream recovery.
 
 Read artifacts with existing authorized `ExecCommand`/`ExecCommandBatch` calls.
-Use bounded line ranges for line-oriented material. For long single lines or
-exact reconstruction, use Unicode scalar offsets: Python's
+Use bounded 1-based line ranges (e.g. `sed -n 'A,Bp'`) for line-oriented
+material, matching the 1-based `lines A-B of Total` headers in truncated command
+receipts. For long single lines (annotated with `partial line chars start..end`)
+or exact reconstruction, use Unicode scalar offsets: Python's
 `open(path, encoding="utf-8", newline="").read()[start:end]`, written with
 `sys.stdout.write` without adding a newline. Offsets are zero-based and the end
-is exclusive. Command previews are contiguous prefixes of raw captured streams,
-including whitespace. A shortened model receipt reports the actual displayed
-prefix range; continue at `start + shown_chars`, not the originally requested
-end. These ranges describe command output, so arbitrary transformations in a
-shell command do not imply a source-file offset mapping.
+is exclusive. Persisted `stdout_preview`/`stderr_preview` fields remain
+contiguous prefixes of raw captured streams, including whitespace. These ranges
+describe command output, so arbitrary transformations in a shell command do not
+imply a source-file offset mapping.
 
 Artifacts retain existing local access and lifecycle rules, not public download
 access. Missing or removed artifacts are ordinary read failures. Source content

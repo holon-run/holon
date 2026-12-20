@@ -1383,3 +1383,62 @@ fn build_context_enforces_total_prompt_budget_across_large_sections() {
         .content
         .contains("Keep the current input visible"));
 }
+
+#[test]
+fn skills_catalog_caps_total_length_and_preserves_all_paths_for_60_plus_skills() {
+    let skills_list: Vec<holon_domain::SkillCatalogEntry> = (1..=65)
+        .map(|idx| holon_domain::SkillCatalogEntry {
+            skill_id: format!("skill-{idx:02}"),
+            name: format!("skill-{idx:02}"),
+            description: format!(
+                "  Multi-line   whitespace\n\tdescription for skill {idx:02}: {}",
+                "详细说明文本".repeat(40)
+            ),
+            path: PathBuf::from(format!("/skills/s{idx:02}/SKILL.md")),
+            scope: holon_domain::SkillScope::UserGlobal,
+            root_id: "user-root".into(),
+            skill_dir: format!("/skills/s{idx:02}"),
+        })
+        .collect();
+
+    let rendered = render_skills_catalog_section(&skills_list);
+    assert!(
+        rendered.chars().count() <= SKILLS_CATALOG_MAX_CHARS,
+        "skills_catalog length {} exceeded cap {}",
+        rendered.chars().count(),
+        SKILLS_CATALOG_MAX_CHARS
+    );
+
+    // Every one of the 65 skills must remain discoverable by its exact path.
+    for idx in 1..=65 {
+        let expected_index =
+            format!("- [user_global] skill-{idx:02} :: /skills/s{idx:02}/SKILL.md");
+        assert!(
+            rendered.contains(&expected_index),
+            "missing compact index for skill-{idx:02}"
+        );
+    }
+
+    // Leading skills retain truncated descriptions (<= 160 chars, collapsed whitespace).
+    let first_line = rendered.lines().nth(1).expect("first skill line");
+    assert!(!first_line.contains('\t'));
+    assert!(!first_line.contains("   "));
+    let desc = first_line
+        .split_once(" (")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .expect("leading skill should include description");
+    assert!(
+        desc.chars().count() <= SKILLS_CATALOG_DESCRIPTION_MAX_CHARS,
+        "single description length {} exceeded {}",
+        desc.chars().count(),
+        SKILLS_CATALOG_DESCRIPTION_MAX_CHARS
+    );
+    assert!(desc.ends_with('…'));
+
+    // Trailing skills fall back to compact `- [scope] name :: path` lines without description.
+    let last_line = rendered.lines().last().expect("last skill line");
+    assert_eq!(
+        last_line,
+        "- [user_global] skill-65 :: /skills/s65/SKILL.md"
+    );
+}

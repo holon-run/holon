@@ -206,7 +206,7 @@ async fn context_retry_preview_matches_first_chat_route_wire_budget() {
     let mut candidate = plain_turn_request();
     candidate
         .conversation
-        .push(ConversationMessage::UserText("a\"".repeat(1_000)));
+        .push(ConversationMessage::UserText("a\"".repeat(820)));
     candidate.conversation.push(ConversationMessage::UserImage {
         prompt: "old screenshot".into(),
         media_type: "image/png".into(),
@@ -242,7 +242,7 @@ async fn context_retry_preview_matches_first_chat_route_wire_budget() {
     let output = body.as_object_mut().unwrap().remove("max_tokens").unwrap();
     assert_eq!(output, json!(preview.effective_output_tokens));
     assert_eq!(
-        serde_json::to_vec(&body).unwrap().len().div_ceil(4),
+        crate::token_estimate::estimate_json_tokens(&body),
         preview.candidate_input_tokens
     );
     server.abort();

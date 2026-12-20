@@ -5,7 +5,6 @@ use crate::tool::spec::ToolExecutionContext;
 use crate::tool::ToolResult;
 use crate::types::AuthorityClass;
 use crate::types::CommandTaskSpec;
-use crate::types::ExecCommandResult;
 use anyhow::Result;
 use serde_json::Value;
 
@@ -32,9 +31,9 @@ pub(crate) async fn execute(
         accepts_input: args.accepts_input.unwrap_or(tty),
         terminal_reentry: false,
     };
-    let result: ExecCommandResult = runtime
+    let execution = runtime
         .managed_tasks()
-        .execute_exec_command(
+        .execute_exec_command_with_capture(
             spec,
             duplicate_policy,
             authority_class,
@@ -49,5 +48,9 @@ pub(crate) async fn execute(
                 .map(|attempt| (attempt, input)),
         )
         .await?;
-    serialize_success(NAME, &result)
+    let mut outcome = serialize_success(NAME, &execution.result)?;
+    outcome.model_render_payload = execution
+        .capture
+        .map(crate::tool::spec::ModelRenderPayload::ExecCommand);
+    Ok(outcome)
 }
