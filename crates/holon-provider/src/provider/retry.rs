@@ -16,6 +16,7 @@ use super::{
 use crate::types::TokenUsage;
 
 pub const TRANSPORT_SOURCE_CHAIN_MAX_ENTRIES: usize = 8;
+const TRANSPORT_SOURCE_TEXT_MAX_CHARS: usize = 512;
 
 pub(crate) fn bound_transport_source_chain(
     messages: impl IntoIterator<Item = String>,
@@ -23,11 +24,96 @@ pub(crate) fn bound_transport_source_chain(
     let mut seen = BTreeSet::new();
     messages
         .into_iter()
-        .map(|message| holon_domain::sanitize_runtime_error_text(&message))
+        .map(|message| sanitize_transport_source_text(&message))
         .filter(|message| !message.is_empty())
         .filter(|message| seen.insert(message.clone()))
         .take(TRANSPORT_SOURCE_CHAIN_MAX_ENTRIES)
         .collect()
+}
+
+fn sanitize_transport_source_text(raw: &str) -> String {
+    let trimmed = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("authorization:")
+        || lower.contains("bearer ")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("access_token")
+        || lower.contains("access-token")
+        || lower.contains("x-api-key")
+        || lower.contains("capability_secret")
+        || lower.contains("/api/callbacks/wake/")
+        || lower.contains("/api/callbacks/enqueue/")
+        || lower.contains("/callbacks/wake/")
+        || lower.contains("/callbacks/enqueue/")
+    {
+        return "<redacted-sensitive-error-context>".into();
+    }
+
+    let public_prefix = trimmed
+        .find('{')
+        .map(|index| {
+            let prefix = trimmed[..index].trim_end_matches([' ', ':']);
+            if prefix.is_empty() {
+                "<redacted-structured-error-context>".to_string()
+            } else {
+                format!("{prefix}: <redacted-structured-error-context>")
+            }
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    let sanitized = public_prefix
+        .split_whitespace()
+        .map(sanitize_transport_error_token)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if sanitized.chars().count() <= TRANSPORT_SOURCE_TEXT_MAX_CHARS {
+        return sanitized;
+    }
+    let mut truncated = sanitized
+        .chars()
+        .take(TRANSPORT_SOURCE_TEXT_MAX_CHARS.saturating_sub(1))
+        .collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+fn sanitize_transport_error_token(raw: &str) -> String {
+    let start = raw
+        .char_indices()
+        .find(|(_, ch)| !matches!(ch, '(' | '[' | '{' | '"' | '\''))
+        .map(|(index, _)| index)
+        .unwrap_or(raw.len());
+    let end = raw
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !matches!(ch, ')' | ']' | '}' | ',' | ';' | '"' | '\''))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(start);
+    let (prefix, token, suffix) = (&raw[..start], &raw[start..end], &raw[end..]);
+    let sanitized = if let Ok(mut url) = url::Url::parse(token) {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        url.to_string()
+    } else if std::path::Path::new(token).is_absolute() {
+        std::path::Path::new(token)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| format!("<redacted-path>/{name}"))
+            .unwrap_or_else(|| "<redacted-path>".into())
+    } else {
+        token.to_string()
+    };
+    format!("{prefix}{sanitized}{suffix}")
 }
 
 pub const PROVIDER_MAX_RETRIES: usize = 2;
