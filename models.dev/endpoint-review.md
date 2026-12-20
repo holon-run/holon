@@ -9,6 +9,86 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-21: endpoint review
+
+The December 21 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`ca8a8e94b965499b7371180bd1900ab8d9e1c487aab5047a808dd9d8a65bc58a`,
+7,177,149 bytes, sampled **December 20, 2026 20:33 UTC**) against main
+`8d7dcdcd14d8`. The pinned refresh (with `--supplement-path`) reported 14
+drafted, 63 retained, 1 removed, 135 deferred. All fourteen drafted entries
+repeat previously declined candidates (macaron international variants, OpenAI
+healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, Volcengine
+`glm-5-4-261123` and `kimi-k3-1-pro-261024`); the `openai/gpt-realtime-2.1`
+MissingUpstream removal is rejected an eleventh time because the official
+OpenAI model index and model docs still list it.
+
+**Adopted this cycle.**
+
+- `qianfan@default/glm-5.4`: Baidu Qianfan's
+  [model table](https://cloud.baidu.com/doc/qianfan/s/rmh4stp0j) (updated
+  December 14, 2026) lists GLM-5.4 with an abbreviated 1M context and 128k
+  maximum output, and the
+  [retirement mechanism page](https://cloud.baidu.com/doc/qianfan/s/zmh4stou3)
+  names it as the successor for the December 31, 2026 retirements. Mirror the
+  reviewed Qianfan Chat contract: output ceiling 131,072, context and output
+  default unknown, optional reasoning and image input not confirmed by the
+  listing. Only the default endpoint is added; no Qianfan coding, plan,
+  Messages or Responses route is inferred. Route count 608 → 609; the preferred
+  Qianfan route is unchanged.
+
+**Declined or deferred this cycle.**
+
+- `qianfan@default/ernie-5.5-flash-preview` stays deferred: the updated model
+  table lists it in the deep-thinking section with abbreviated 1M
+  context/output and 300 RPM / 3M TPM, but its public contract fixes effort at
+  high with mandatory thinking, and admission still waits for exact-route
+  request enforcement with construction-path tests. Abbreviated integers are
+  not converted.
+- Qianfan's six models with a December 31, 2026 retirement (`glm-5.1`,
+  `glm-5.2`, `qwen3.5-397b-a17b`, `qwen3.5-122b-a10b`, `qwen3.5-27b`,
+  `qwen3.5-35b-a3b`) remain until the announced date.
+- DashScope: `glm-5.4` appears in the default model list and both Token Plan
+  pages, but the Anthropic-compatible Messages list still omits it, so
+  `dashscope@default/glm-5.4` is not added. `glm-5.2-fast-preview` stays
+  deferred. The undated `deepseek-v4.1-flash` alias still maps to `1017` with
+  the announced December 22 switch to `1214`; recheck that date.
+- StepFun's `step-router-v1` stays until its announced December 22, 2026 12:00
+  Beijing retirement. Tencent TokenHub's `hy3` stays until 2026-12-30 00:00
+  Beijing, and `kimi-k2.6` / `kimi-k2.7-code*` keep the Token Plan
+  January 7, 2027 date alongside Moonshot's late-December notice.
+- Volcengine marks `doubao-seed-2-0-pro-260215` 即将下线 with EOS 2027-01-22
+  14:00 Beijing; keep the route and recheck after that date.
+- OpenAI Codex's [model list](https://developers.openai.com/codex/models)
+  repeats the December 23, 2026 automatic switching (GPT-5.6 Sol → GPT-6.2 Sol,
+  GPT-5.6 Terra → GPT-6.1 Terra); keep `openai-codex@default/gpt-5.6-sol` and
+  `-terra` and recheck after December 23. `gpt-image-2` is deprecated
+  (announced 2026-11-10, shutdown 2027-02-10) but still listed; keep it until
+  the shutdown date.
+- Anthropic's current flagship and registered families stay Active; the
+  deprecated `claude-opus-4-5-20251101` (2027-01-22) is not a registered
+  route. Gemini's `gemini-helium` stays stable and `gemini-4-argon` stays
+  declined; the registered `gemini-3.1-flash-lite` shutdown date is
+  2027-05-07 and `gemini-3.5-flash` auto-routes to `3.6-flash` without a
+  shutdown date, so no route changes.
+- OpenCode Go's listing now publishes 40 IDs (new `deepseek-v4.1-flash-fast`,
+  `muse-ember-1.1`, `glm-5.3-fast`, `kimi-k3.1-pro-fast` plus decision and
+  embedding IDs) and its docs add Decision and Embedding endpoint sections.
+  `deepseek-v4.1-flash-fast` and `muse-ember-1.1` stay deferred pending
+  single-endpoint translation review; decision and embedding endpoints fall
+  outside Holon's registered route shapes.
+- xAI's `grok-4.7` facts are unchanged and `grok-imagine-image-quality` has no
+  pricing row and no retirement notice, so it stays. Mistral direct and web
+  fetches still fail with TLS resets, so Mistral facts remain at the reviewed
+  baseline (unconfirmed, not removed). GitHub Copilot runtime discovery stays
+  unauthorized and no limits are copied.
+- Upstream window drift adds models to unassociated plan nodes
+  (`alibaba-token-plan*`, the two MiniMax coding plans,
+  `tencent-token-plan*`, `opencode-go`) and drops `step-5-preview` from the two
+  StepFun plan nodes; none of those nodes has a registered Holon route and no
+  endpoint evidence is added this cycle, so the committed snapshot is
+  unchanged. Retained-entry field drift is declined without independent
+  endpoint evidence.
+
 ## 2026-12-20: endpoint review
 
 The December 20 Beijing cycle pinned the live `models.dev` payload (SHA-256

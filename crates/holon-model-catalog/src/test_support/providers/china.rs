@@ -424,6 +424,7 @@ const REVIEWED_QIANFAN_CHAT_MODELS: &[(&str, u32, bool, bool)] = &[
     ("deepseek-v4-pro", 393_216, true, false),
     // Listing and output ceiling alone do not confirm optional capabilities.
     ("ernie-5.0-thinking-exp", 65_536, false, false),
+    ("glm-5.4", 131_072, false, false),
     ("glm-5.3-flash", 131_072, false, false),
     ("glm-5.3", 131_072, false, false),
     ("glm-5.2", 131_072, false, false),
@@ -2163,7 +2164,10 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
             393_216,
         ),
         (&["ernie-5.1", "ernie-5.0-thinking-exp"], 65_536),
-        (&["glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.1"], 131_072),
+        (
+            &["glm-5.4", "glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.1"],
+            131_072,
+        ),
         (
             &[
                 "qwen3.5-397b-a17b",
@@ -2174,7 +2178,7 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
             65_536,
         ),
     ];
-    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 14);
+    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 15);
     for &(ids, ceiling) in groups {
         for id in ids {
             let model_ref = ModelRef::new(provider_id("qianfan"), *id);

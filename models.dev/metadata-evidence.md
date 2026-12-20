@@ -5,6 +5,26 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-21
+
+Pinned models.dev SHA-256
+`ca8a8e94b965499b7371180bd1900ab8d9e1c487aab5047a808dd9d8a65bc58a`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-21-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 608 → 609 routes
+(one addition). The supplement ledger stays at 64 models and 16 routes.
+
+- `qianfan@default/glm-5.4`: Baidu Qianfan's official model table (updated
+  2026-12-14) publishes an abbreviated 1M context and 128k output; the reviewed
+  Qianfan Chat contract records the exact 131,072 output ceiling and leaves
+  context, output default and optional reasoning/image input unknown. The route
+  is added on the default endpoint only.
+- No other capacity fact changes: the December 20 removal of
+  `qianfan@default/deepseek-v4-flash-0731` and the December 19 Gemini Helium,
+  Mistral 5 and Ark Coze 2.2 Turbo facts stand. `qianfan@default/ernie-5.5-flash-preview`
+  stays deferred (fixed-high mandatory thinking awaits exact-route request
+  enforcement; abbreviated integers are not converted), and the
+  `openai/gpt-realtime-2.1` MissingUpstream draft is declined again.
+
 ## Capacity review: 2026-12-20
 
 Pinned models.dev SHA-256
