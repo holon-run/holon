@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::acp_model_cache::{
+    AcpModelDiscoveryCache, CachedAcpProfileChoices, CachedAcpThinkingChoices,
+    CachedModelThinkingEntry,
+};
 use super::RuntimeHandle;
 use crate::{
     runtime_db::RuntimeDb,
@@ -25,7 +29,6 @@ use holon_domain::{
     AcpModelAttempt, AcpModelChoice, AcpModelChoicesSource, AcpModelSource, AcpModelView,
     AcpThinkingChoice,
 };
-use serde::{Deserialize, Serialize};
 
 /// Default upper bound for one explicit ACP model refresh probe.
 pub(crate) const ACP_MODEL_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -81,35 +84,6 @@ impl LastConfirmedAcpState {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CachedAcpThinkingChoices {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) default_choices: Vec<AcpThinkingChoice>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) by_model: BTreeMap<String, Vec<AcpThinkingChoice>>,
-}
-
-impl CachedAcpThinkingChoices {
-    pub(crate) fn choices_for_model(&self, model: Option<&str>) -> &[AcpThinkingChoice] {
-        if let Some(model) = model {
-            if let Some(choices) = self.by_model.get(model) {
-                return choices;
-            }
-        }
-        &self.default_choices
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.default_choices.is_empty() && self.by_model.is_empty()
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CachedAcpProfileChoices {
-    pub(crate) models: Vec<AcpModelChoice>,
-    pub(crate) thinking: CachedAcpThinkingChoices,
-}
-
 pub(crate) fn thinking_level_supported_by_choices(
     requested: &str,
     choices: &[AcpThinkingChoice],
@@ -127,7 +101,7 @@ pub(crate) fn thinking_level_supported_by_choices(
 
 /// Stable cache key for persisted ACP model choices.
 ///
-/// The fingerprint captures the resolved executable, arguments, sandbox mode
+/// The fingerprint captures the configured program string, arguments, sandbox mode
 /// (plus execution root when sandboxed), profile env overrides, and hashed
 /// credential/account host env vars without ever storing secret values.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -136,11 +110,32 @@ pub(crate) struct AcpModelCacheKey {
     pub(crate) config_fingerprint: String,
 }
 
+#[derive(Debug)]
+pub enum AcpModelRequestUpdateError {
+    Access(crate::host::PublicAgentError),
+    NotAcpAgent,
+    UnsupportedThinkingLevel { message: String },
+}
+
+impl std::fmt::Display for AcpModelRequestUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Access(err) => std::fmt::Display::fmt(err, f),
+            Self::NotAcpAgent => f.write_str("model requests are only supported for ACP agents"),
+            Self::UnsupportedThinkingLevel { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AcpModelRequestUpdateError {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AcpProbeChoices {
     pub(crate) models: Vec<AcpModelChoice>,
     pub(crate) current_model: Option<String>,
     pub(crate) thinking_choices: Vec<AcpThinkingChoice>,
+    pub(crate) current_thinking_level: Option<String>,
+    pub(crate) by_model: BTreeMap<String, CachedModelThinkingEntry>,
     pub(crate) has_thinking_advertisement: bool,
 }
 
@@ -458,53 +453,6 @@ pub(crate) fn read_request(
         .unwrap_or_default())
 }
 
-pub(crate) fn read_cached_choices(
-    db: &rusqlite::Connection,
-    key: &AcpModelCacheKey,
-) -> Result<Option<CachedAcpProfileChoices>> {
-    let raw: Option<(String, Option<String>)> = db
-        .query_row(
-            "SELECT choices_json, thinking_choices_json FROM acp_profile_model_choices
-             WHERE profile_name = ?1 AND config_fingerprint = ?2",
-            params![key.profile_name, key.config_fingerprint],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    match raw {
-        Some((json, thinking_json)) => {
-            let models = match serde_json::from_str::<Vec<AcpModelChoice>>(&json) {
-                Ok(choices) => choices,
-                Err(error) => {
-                    tracing::warn!(
-                        profile = %key.profile_name,
-                        %error,
-                        "ignoring corrupt cached ACP model choices"
-                    );
-                    return Ok(None);
-                }
-            };
-            let thinking = match thinking_json {
-                Some(raw_thinking) => {
-                    match serde_json::from_str::<CachedAcpThinkingChoices>(&raw_thinking) {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            tracing::warn!(
-                                profile = %key.profile_name,
-                                %error,
-                                "ignoring corrupt cached ACP thinking choices"
-                            );
-                            CachedAcpThinkingChoices::default()
-                        }
-                    }
-                }
-                None => CachedAcpThinkingChoices::default(),
-            };
-            Ok(Some(CachedAcpProfileChoices { models, thinking }))
-        }
-        None => Ok(None),
-    }
-}
-
 impl RuntimeDb {
     pub(crate) fn acp_model_request_scoped(
         &self,
@@ -522,262 +470,6 @@ impl RuntimeDb {
         let agent_id = agent_id.to_owned();
         self.with_read_async(move |db| read_request(db, &agent_id, incarnation))
             .await
-    }
-
-    pub(crate) fn acp_model_request_and_cache_scoped(
-        &self,
-        agent_id: &str,
-        incarnation: u64,
-        cache_key: Option<&AcpModelCacheKey>,
-    ) -> Result<(ModelRequest, Option<CachedAcpProfileChoices>)> {
-        self.with_read(|db| {
-            let request = read_request(db, agent_id, incarnation)?;
-            let cached = match cache_key {
-                Some(key) => read_cached_choices(db, key)?,
-                None => None,
-            };
-            Ok((request, cached))
-        })
-    }
-
-    pub(crate) async fn acp_model_request_and_cache(
-        &self,
-        agent_id: &str,
-        incarnation: u64,
-        cache_key: Option<AcpModelCacheKey>,
-    ) -> Result<(ModelRequest, Option<CachedAcpProfileChoices>)> {
-        let agent_id = agent_id.to_owned();
-        self.with_read_async(move |db| {
-            let request = read_request(db, &agent_id, incarnation)?;
-            let cached = match cache_key.as_ref() {
-                Some(key) => read_cached_choices(db, key)?,
-                None => None,
-            };
-            Ok((request, cached))
-        })
-        .await
-    }
-
-    pub(crate) async fn acp_profile_model_choices(
-        &self,
-        key: &AcpModelCacheKey,
-    ) -> Result<Option<CachedAcpProfileChoices>> {
-        let key = key.clone();
-        self.with_read_async(move |db| read_cached_choices(db, &key))
-            .await
-    }
-
-    pub(crate) async fn save_acp_profile_model_choices(
-        &self,
-        key: AcpModelCacheKey,
-        choices: Vec<AcpModelChoice>,
-    ) -> Result<()> {
-        self.save_acp_profile_choices_replace(key, choices, CachedAcpThinkingChoices::default())
-            .await
-    }
-
-    pub(crate) async fn save_acp_profile_choices_refresh(
-        &self,
-        key: AcpModelCacheKey,
-        probe: AcpProbeChoices,
-    ) -> Result<()> {
-        let db = self.clone();
-        tokio::task::spawn_blocking(move || {
-            db.transaction(|tx| {
-                let existing = read_cached_choices(tx, &key)?;
-                let mut thinking = existing
-                    .as_ref()
-                    .map(|c| c.thinking.clone())
-                    .unwrap_or_default();
-                if probe.has_thinking_advertisement {
-                    thinking.default_choices = probe.thinking_choices.clone();
-                    if let Some(model_id) = probe.current_model.as_deref() {
-                        thinking
-                            .by_model
-                            .insert(model_id.to_owned(), probe.thinking_choices.clone());
-                    }
-                    // Retain learned per-model thinking choices for models still
-                    // advertised by the refreshed harness; drop removed models.
-                    if probe.models.is_empty() {
-                        thinking.by_model.clear();
-                    } else {
-                        thinking
-                            .by_model
-                            .retain(|model_id, _| probe.models.iter().any(|m| m.id == *model_id));
-                    }
-                } else {
-                    thinking = CachedAcpThinkingChoices::default();
-                }
-
-                if probe.models.is_empty() && thinking.is_empty() {
-                    tx.execute(
-                        "DELETE FROM acp_profile_model_choices
-                         WHERE profile_name = ?1 AND config_fingerprint = ?2",
-                        params![key.profile_name, key.config_fingerprint],
-                    )?;
-                } else {
-                    let choices_json = serde_json::to_string(&probe.models)?;
-                    let thinking_json = if thinking.is_empty() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(&thinking)?)
-                    };
-                    let observed_at =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    tx.execute(
-                        "INSERT INTO acp_profile_model_choices
-                            (profile_name, config_fingerprint, choices_json, thinking_choices_json, observed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(profile_name, config_fingerprint) DO UPDATE SET
-                            choices_json = excluded.choices_json,
-                            thinking_choices_json = excluded.thinking_choices_json,
-                            observed_at = excluded.observed_at",
-                        params![
-                            key.profile_name,
-                            key.config_fingerprint,
-                            choices_json,
-                            thinking_json,
-                            observed_at
-                        ],
-                    )?;
-                }
-                Ok(())
-            })
-        })
-        .await
-        .context("join ACP profile refresh choices write")?
-    }
-
-    pub(crate) async fn save_acp_profile_choices_replace(
-        &self,
-        key: AcpModelCacheKey,
-        choices: Vec<AcpModelChoice>,
-        thinking: CachedAcpThinkingChoices,
-    ) -> Result<()> {
-        let db = self.clone();
-        tokio::task::spawn_blocking(move || {
-            db.transaction(|tx| {
-                if choices.is_empty() && thinking.is_empty() {
-                    tx.execute(
-                        "DELETE FROM acp_profile_model_choices
-                         WHERE profile_name = ?1 AND config_fingerprint = ?2",
-                        params![key.profile_name, key.config_fingerprint],
-                    )?;
-                } else {
-                    let choices_json = serde_json::to_string(&choices)?;
-                    let thinking_json = if thinking.is_empty() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(&thinking)?)
-                    };
-                    let observed_at =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    tx.execute(
-                        "INSERT INTO acp_profile_model_choices
-                            (profile_name, config_fingerprint, choices_json, thinking_choices_json, observed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(profile_name, config_fingerprint) DO UPDATE SET
-                            choices_json = excluded.choices_json,
-                            thinking_choices_json = excluded.thinking_choices_json,
-                            observed_at = excluded.observed_at",
-                        params![
-                            key.profile_name,
-                            key.config_fingerprint,
-                            choices_json,
-                            thinking_json,
-                            observed_at
-                        ],
-                    )?;
-                }
-                Ok(())
-            })
-        })
-        .await
-        .context("join ACP profile model choices write")?
-    }
-
-    pub(crate) async fn save_acp_profile_live_choices(
-        &self,
-        key: AcpModelCacheKey,
-        models: Vec<AcpModelChoice>,
-        has_model_advertisement: bool,
-        current_model: Option<String>,
-        thinking_choices: Vec<AcpThinkingChoice>,
-        has_thinking_advertisement: bool,
-    ) -> Result<()> {
-        let db = self.clone();
-        tokio::task::spawn_blocking(move || {
-            db.transaction(|tx| {
-                let existing = read_cached_choices(tx, &key)?;
-                let mut next_models = if has_model_advertisement || !models.is_empty() {
-                    models.clone()
-                } else {
-                    existing.as_ref().map(|c| c.models.clone()).unwrap_or_default()
-                };
-                let mut next_thinking = existing
-                    .as_ref()
-                    .map(|c| c.thinking.clone())
-                    .unwrap_or_default();
-                if has_thinking_advertisement {
-                    if let Some(model_id) = current_model.as_deref() {
-                        next_thinking
-                            .by_model
-                            .insert(model_id.to_owned(), thinking_choices.clone());
-                    }
-                    if next_thinking.default_choices.is_empty() && !thinking_choices.is_empty() {
-                        next_thinking.default_choices = thinking_choices.clone();
-                    } else if current_model.is_none() {
-                        next_thinking.default_choices = thinking_choices.clone();
-                    }
-                }
-                // Drop stale per-model entries for models no longer advertised.
-                if has_model_advertisement && !next_models.is_empty() {
-                    next_thinking
-                        .by_model
-                        .retain(|model_id, _| next_models.iter().any(|m| m.id == *model_id));
-                } else if has_model_advertisement && next_models.is_empty() {
-                    next_models.clear();
-                    if !has_thinking_advertisement || thinking_choices.is_empty() {
-                        next_thinking = CachedAcpThinkingChoices::default();
-                    }
-                }
-                if next_models.is_empty() && next_thinking.is_empty() {
-                    tx.execute(
-                        "DELETE FROM acp_profile_model_choices
-                         WHERE profile_name = ?1 AND config_fingerprint = ?2",
-                        params![key.profile_name, key.config_fingerprint],
-                    )?;
-                } else {
-                    let choices_json = serde_json::to_string(&next_models)?;
-                    let thinking_json = if next_thinking.is_empty() {
-                        None
-                    } else {
-                        Some(serde_json::to_string(&next_thinking)?)
-                    };
-                    let observed_at =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    tx.execute(
-                        "INSERT INTO acp_profile_model_choices
-                            (profile_name, config_fingerprint, choices_json, thinking_choices_json, observed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(profile_name, config_fingerprint) DO UPDATE SET
-                            choices_json = excluded.choices_json,
-                            thinking_choices_json = excluded.thinking_choices_json,
-                            observed_at = excluded.observed_at",
-                        params![
-                            key.profile_name,
-                            key.config_fingerprint,
-                            choices_json,
-                            thinking_json,
-                            observed_at
-                        ],
-                    )?;
-                }
-                Ok(())
-            })
-        })
-        .await
-        .context("join ACP profile live choices write")?
     }
 
     /// Does not load or notify an agent. The identity check and the write are
@@ -995,21 +687,48 @@ pub(crate) fn build_model_view(
         .and_then(|live| live.thinking_attempt.as_ref())
         .filter(|(attempted, _, _)| attempted == &thinking_request);
 
-    let target_model_for_cache = model_request
+    let live_matches_target_model = match (live, model_request.model.as_deref()) {
+        (Some(_), None) => true,
+        (Some(live), Some(requested)) => live.current_model.as_deref() == Some(requested),
+        (None, _) => false,
+    };
+    let target_model = model_request
         .model
         .as_deref()
+        .or_else(|| live.and_then(|live| live.current_model.as_deref()))
         .or(last_confirmed.model.as_deref());
     let (choices, thinking_choices, choices_source) = if let Some(live) = live {
-        // Live session is authoritative: an explicit empty live list must not
-        // fall back to cached choices and resurrect revoked options.
-        let source = (!live.choices.is_empty() || !live.thinking_choices.is_empty())
+        // Live session is authoritative for the model it is actually running:
+        // an explicit empty live list must not resurrect revoked options.
+        // When the operator has requested a DIFFERENT model (pending next turn),
+        // strictly consult `by_model[target_model]` from cache instead of leaking
+        // the currently running model's thinking tiers onto the requested model.
+        let thinking = if live_matches_target_model {
+            live.thinking_choices.clone()
+        } else if let Some(target) = target_model {
+            cached_choices
+                .as_ref()
+                .and_then(|cached| cached.thinking.entry_for_model(target))
+                .map(|entry| entry.choices.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let source = (!live.choices.is_empty() || !thinking.is_empty())
             .then_some(AcpModelChoicesSource::Live);
-        (live.choices.clone(), live.thinking_choices.clone(), source)
+        (live.choices.clone(), thinking, source)
     } else if let Some(cached) = cached_choices {
-        let thinking = cached
-            .thinking
-            .choices_for_model(target_model_for_cache)
-            .to_vec();
+        // Cold / unloaded agent: never borrow another model's thinking tiers when
+        // a target model is known; only fall back to `default_choices` when no
+        // target model is known yet (brand-new agent on harness default).
+        let thinking = match target_model {
+            Some(model_id) => cached
+                .thinking
+                .entry_for_model(model_id)
+                .map(|entry| entry.choices.clone())
+                .unwrap_or_default(),
+            None => cached.thinking.choices_for_unknown_model().to_vec(),
+        };
         let source = (!cached.models.is_empty() || !thinking.is_empty())
             .then_some(AcpModelChoicesSource::Cached);
         (cached.models, thinking, source)
@@ -1073,6 +792,10 @@ pub(crate) fn project_model(
 }
 
 impl RuntimeHandle {
+    pub(crate) fn acp_model_cache(&self) -> &Arc<AcpModelDiscoveryCache> {
+        &self.inner.acp_model_cache
+    }
+
     pub(crate) fn acp_model_cache_key_for_state(
         &self,
         state: &AgentState,
@@ -1081,6 +804,15 @@ impl RuntimeHandle {
         let agent_home = self.agent_home();
         let (root, access) = state_execution_root_and_access(state, Some(agent_home.as_path()));
         resolve_acp_model_cache_key(&state.execution_driver, &config.acp, root, access)
+    }
+
+    pub(crate) fn live_acp_current_model(&self) -> Option<String> {
+        let live = self
+            .inner
+            .acp_model_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        live.as_ref().and_then(|live| live.current_model.clone())
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
@@ -1170,10 +902,13 @@ impl RuntimeHandle {
     pub(crate) async fn project_acp_model(&self, state: &mut AgentState) -> Result<()> {
         if !state.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(state);
-            let (request, cached_choices) = self
+            let request = self
                 .runtime_db()
-                .acp_model_request_and_cache(&state.id, self.instance_incarnation(), cache_key)
+                .acp_model_request(&state.id, self.instance_incarnation())
                 .await?;
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             self.project_acp_model_with_request(state, request, cached_choices);
         }
         Ok(())

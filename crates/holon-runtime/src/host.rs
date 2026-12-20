@@ -494,6 +494,7 @@ pub(crate) struct HostInner {
     context_resources: Arc<context_resources::ContextResources>,
     static_provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     acp_model_refresh: crate::runtime::acp_model::AcpModelRefreshCoordinator,
+    acp_model_cache: Arc<crate::runtime::acp_model_cache::AcpModelDiscoveryCache>,
     // The smoke probe spans multiple turns even when the host reclaims and
     // replaces the agent's runtime between them.
     #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -812,6 +813,22 @@ pub(crate) struct RuntimeHostBridge {
     inner: Weak<HostInner>,
     // Only the Host constructor supplies authoritative claim attribution.
     owner_activation: Option<(RuntimeActivationReason, u64)>,
+}
+
+impl RuntimeHostBridge {
+    pub(crate) fn acp_model_cache(
+        &self,
+    ) -> Option<Arc<crate::runtime::acp_model_cache::AcpModelDiscoveryCache>> {
+        self.inner
+            .upgrade()
+            .map(|inner| inner.acp_model_cache.clone())
+    }
+}
+
+impl RuntimeHost {
+    pub fn acp_model_cache(&self) -> &Arc<crate::runtime::acp_model_cache::AcpModelDiscoveryCache> {
+        &self.inner.acp_model_cache
+    }
 }
 
 #[derive(Debug, Clone)]

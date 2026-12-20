@@ -438,6 +438,7 @@ impl RuntimeHost {
                 None,
             ),
         };
+        let acp_model_cache_path = config.acp_model_cache_path();
         let registry = RuntimeRegistry::new(config, runtime_db.clone())?;
         registry.restore_default_agent_selection()?;
         let mutation_owners = MutationOwnerRegistry::with_agent_list(
@@ -485,6 +486,11 @@ impl RuntimeHost {
                 context_resources: Arc::new(context_resources::ContextResources::new()?),
                 static_provider: Mutex::new(static_provider),
                 acp_model_refresh: Default::default(),
+                acp_model_cache: Arc::new(
+                    crate::runtime::acp_model_cache::AcpModelDiscoveryCache::open(
+                        acp_model_cache_path,
+                    ),
+                ),
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                 acp_smoke: Mutex::new(None),
                 #[cfg(test)]

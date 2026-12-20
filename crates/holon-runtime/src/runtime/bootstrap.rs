@@ -983,6 +983,14 @@ impl RuntimeHandle {
             &agent_id,
             identity_incarnation,
         );
+        let acp_model_cache = host_bridge
+            .as_ref()
+            .and_then(|bridge| bridge.acp_model_cache())
+            .unwrap_or_else(|| {
+                Arc::new(super::acp_model_cache::AcpModelDiscoveryCache::open(
+                    storage.data_dir().join("acp-model-cache.json"),
+                ))
+            });
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 identity_incarnation,
@@ -1010,6 +1018,7 @@ impl RuntimeHandle {
                 }),
                 acp_session: Mutex::new(None),
                 acp_model_live: std::sync::Mutex::new(None),
+                acp_model_cache,
                 acp_interactions: Mutex::new(std::collections::BTreeMap::new()),
                 acp_settled_interactions: Mutex::new(std::collections::BTreeMap::new()),
                 #[cfg(test)]

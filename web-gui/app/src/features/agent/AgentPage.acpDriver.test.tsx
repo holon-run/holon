@@ -416,6 +416,77 @@ describe("AgentPage ACP execution driver composer gating", () => {
     expect(thinkingBtn()).toBeNull();
   });
 
+  it("hides stale current_thinking_level during pending model switches and hides thinking picker while a model switch is in flight", async () => {
+    let resolveModelSwitch!: () => void;
+    const saveModel = vi.fn(
+      (_id: string | null) =>
+        new Promise<void>((resolve) => {
+          resolveModelSwitch = resolve;
+        }),
+    );
+    const saveThinking = vi.fn(async (_level: string | null) => {});
+    const threeTiers = [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ];
+    const fourTiers = [...threeTiers, { value: "xhigh", name: "Extra" }];
+
+    // Pending model switch: live session is still on alpha (xhigh), but user selected beta (3 tiers).
+    // Default label must NOT show alpha's stale `Extra`/`xhigh` level.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "beta",
+          current_model: "alpha",
+          choices,
+          thinking_source: "harness",
+          current_thinking_level: "xhigh",
+          thinking_choices: threeTiers,
+        },
+      },
+      saveModel,
+      undefined,
+      saveThinking,
+    );
+    const thinkingBtn = () => host.querySelector<HTMLButtonElement>(".thinking-button");
+    expect(thinkingBtn()?.textContent).toBe("Default");
+    expect(thinkingBtn()?.textContent).not.toContain("xhigh");
+    expect(thinkingBtn()?.textContent).not.toContain("Extra");
+
+    // While an in-flight model switch is running from alpha (4 tiers) to beta, hide the stale thinking picker.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "alpha",
+          current_model: "alpha",
+          choices,
+          thinking_source: "harness",
+          current_thinking_level: "high",
+          thinking_choices: fourTiers,
+        },
+      },
+      saveModel,
+      undefined,
+      saveThinking,
+    );
+    expect(thinkingBtn()).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>(".model-button")!.click());
+    const betaChoice = Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-model-choice]"))
+      .find((btn) => btn.textContent?.includes("Beta"))!;
+    await act(async () => betaChoice.click());
+    expect(saveModel).toHaveBeenCalledWith("beta");
+    // While saving is in flight, the thinking button is disabled; once saved and awaiting
+    // the new projection for beta, stale choices from alpha are hidden completely.
+    expect(thinkingBtn()?.disabled).toBe(true);
+    await act(async () => resolveModelSwitch());
+    expect(thinkingBtn()).toBeNull();
+  });
+
   it("shows thinking save failure feedback and disables thinking button while saving", async () => {
     let resolveSave!: () => void;
     let rejectFirst = true;

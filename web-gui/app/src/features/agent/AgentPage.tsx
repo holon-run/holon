@@ -388,7 +388,16 @@ export function AgentPage({
     ? acpModelName(acpModel, acpModel?.source === "profile" ? acpModel.requested_model : acpModel?.current_model)
     : undefined;
   const acpMenuVisible = isAcpDriver && modelPickerOpen && modelMenuStyle !== null;
-  const acpThinkingChoices = acpModel?.thinking_choices ?? [];
+  const acpModelSwitchInFlight = Boolean(
+    acpLocalSelection
+    && acpLocalSelection.id !== (acpModel?.requested_model ?? null),
+  );
+  const acpModelSwitchPending = Boolean(
+    acpSelectedId
+    && acpModel?.current_model
+    && acpSelectedId !== acpModel.current_model,
+  );
+  const acpThinkingChoices = acpModelSwitchInFlight ? [] : (acpModel?.thinking_choices ?? []);
   const acpThinkingRequestKey = JSON.stringify([
     activeAgent.id,
     acpModel?.thinking_source,
@@ -403,7 +412,9 @@ export function AgentPage({
   const acpThinkingSelectedValue = acpThinkingLocalSelection
     ? acpThinkingLocalSelection.value
     : (acpModel?.requested_thinking_level ?? null);
-  const acpThinkingCurrentValue = acpModel?.current_thinking_level ?? acpModel?.last_confirmed_thinking_level ?? null;
+  const acpThinkingCurrentValue = acpModelSwitchPending
+    ? null
+    : (acpModel?.current_thinking_level ?? acpModel?.last_confirmed_thinking_level ?? null);
   const acpThinkingDefaultSourceValue = acpModel?.thinking_source === "profile"
     ? acpModel.requested_thinking_level
     : acpThinkingCurrentValue;

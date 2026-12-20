@@ -249,11 +249,11 @@ impl RuntimeHost {
                     Some(root),
                     Some(access),
                 );
-                let (request, cached_choices) = db.acp_model_request_and_cache_scoped(
-                    &identity.agent_id,
-                    identity.incarnation,
-                    cache_key.as_ref(),
-                )?;
+                let request =
+                    db.acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+                let cached_choices = cache_key
+                    .as_ref()
+                    .and_then(|key| self.acp_model_cache().get(key));
                 let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState {
                     model: projection.acp_last_confirmed_model().map(str::to_owned),
                     thinking_level: projection

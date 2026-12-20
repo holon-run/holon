@@ -532,6 +532,10 @@ impl AppConfig {
         self.home_dir.join("diagnostics.sqlite")
     }
 
+    pub fn acp_model_cache_path(&self) -> PathBuf {
+        self.home_dir.join("acp-model-cache.json")
+    }
+
     /// Panic reports are plain files next to the diagnostics database: they
     /// must be writable while the process is unwinding a panic, without
     /// depending on the diagnostics writer thread or SQLite locks.

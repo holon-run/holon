@@ -210,10 +210,13 @@ impl RuntimeHandle {
         };
         let acp_model = if !root.state.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(&root.state);
-            let (request, cached_choices) = self
+            let request = self
                 .runtime_db()
-                .acp_model_request_and_cache(&root.state.id, query.identity.incarnation, cache_key)
+                .acp_model_request(&root.state.id, query.identity.incarnation)
                 .await?;
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             let last_confirmed = super::acp_model::LastConfirmedAcpState::from_session(
                 root.state.acp_session_state.as_deref(),
             );

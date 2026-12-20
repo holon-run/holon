@@ -1,12 +1,15 @@
 mod acp;
 pub(crate) use acp::{probe_acp_profile_models, AcpDriverBinding};
 pub(crate) mod acp_model;
+pub(crate) mod acp_model_cache;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) use acp::real_agy_smoke::Observation as AcpSmokeObservation;
 pub use acp::AcpInteractionOutcome;
 pub use acp_model::{
     AcpModelFieldUpdate, AcpModelRefreshError, AcpModelRefreshOutcome, AcpModelRequestPatch,
+    AcpModelRequestUpdateError,
 };
+pub use acp_model_cache::AcpModelDiscoveryCache;
 mod agent_message_delivery;
 mod agent_services;
 mod bootstrap;
@@ -864,6 +867,7 @@ struct RuntimeInner {
     // inlining it would widen every frame that holds the taken session.
     acp_session: Mutex<Option<Box<acp::AcpResidentSession>>>,
     acp_model_live: std::sync::Mutex<Option<acp_model::LiveAcpModel>>,
+    acp_model_cache: Arc<acp_model_cache::AcpModelDiscoveryCache>,
     /// Pending operator-facing ACP permission and elicitation requests.
     acp_interactions: Mutex<std::collections::BTreeMap<String, acp::PendingAcpInteraction>>,
     /// Recently settled interactions, retained briefly so a late operator

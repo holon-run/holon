@@ -14,6 +14,19 @@ fn config(model: Option<&str>) -> crate::config::AcpConfigFile {
     config
 }
 
+#[test]
+fn parse_thinking_level_accepts_both_extra_and_xhigh() {
+    assert_eq!(
+        parse_thinking_level("extra").unwrap(),
+        holon_acp::harness::ThinkingLevel::Extra
+    );
+    assert_eq!(
+        parse_thinking_level("xhigh").unwrap(),
+        holon_acp::harness::ThinkingLevel::Extra
+    );
+    assert!(parse_thinking_level("unknown-tier").is_err());
+}
+
 #[tokio::test]
 async fn newer_request_stays_pending_when_the_snapshotted_turn_confirms() {
     use holon_domain::AcpModelAttempt;
@@ -372,15 +385,15 @@ async fn model_selection_failure_without_advertisement_reports_cached_choices() 
         .acp_model_cache_key_for_state(&state)
         .expect("cache key");
     runtime
-        .runtime_db()
-        .save_acp_profile_model_choices(
+        .acp_model_cache()
+        .replace(
             cache_key,
             vec![AcpModelChoice {
                 id: "cached-legacy-model".into(),
                 name: "Cached Legacy Model".into(),
             }],
+            Default::default(),
         )
-        .await
         .unwrap();
     let metadata = AcpTurnMetadata::resolve(
         Some("turn-acp-test"),
@@ -596,9 +609,12 @@ async fn profile_model_cache_survives_idle_retirement_and_respects_live_empty_li
         .acp_model_cache_key_for_state(&state)
         .expect("cache key");
     runtime
-        .runtime_db()
-        .save_acp_profile_model_choices(cache_key.clone(), Vec::<AcpModelChoice>::new())
-        .await
+        .acp_model_cache()
+        .replace(
+            cache_key.clone(),
+            Vec::<AcpModelChoice>::new(),
+            Default::default(),
+        )
         .unwrap();
     *runtime.inner.acp_model_live.lock().unwrap() = None;
     let after_clear = model_view(&runtime).await;
@@ -639,15 +655,15 @@ async fn stale_cached_model_request_is_rejected_authoritatively_on_turn() {
         .acp_model_cache_key_for_state(&state)
         .expect("cache key");
     runtime
-        .runtime_db()
-        .save_acp_profile_model_choices(
+        .acp_model_cache()
+        .replace(
             cache_key,
             vec![AcpModelChoice {
                 id: "mismatch-model".into(),
                 name: "Stale Cached Model".into(),
             }],
+            Default::default(),
         )
-        .await
         .unwrap();
     save_request(&runtime, Some("mismatch-model"));
 

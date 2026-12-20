@@ -1615,7 +1615,16 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-think","configOptions":[{"category":"model","type":"select","id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"}]},{"category":"thought_level","type":"select","id":"thought_level","name":"Thinking Level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-think","configOptions":[{"category":"model","type":"select","id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"},{"value":"unprobed-model","name":"Unprobed Model"}]},{"category":"thought_level","type":"select","id":"thought_level","name":"Thinking Level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*'"value":"claude-opus-5-5"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"category":"model","type":"select","id":"model","currentValue":"claude-opus-5-5","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"},{"value":"unprobed-model","name":"Unprobed Model"}]},{"category":"thought_level","type":"select","id":"thought_level","name":"Thinking Level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*'"value":"gemini-pro-orchestrator"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"category":"model","type":"select","id":"model","currentValue":"gemini-pro-orchestrator","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"},{"value":"unprobed-model","name":"Unprobed Model"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*'"value":"unprobed-model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"temporarily unavailable"}}\n' "$id"
       ;;
     *)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
@@ -1832,11 +1841,27 @@ done
     assert!(cleared_thinking.get("requested_thinking_level").is_none());
     assert_eq!(cleared_thinking["thinking_source"], "harness");
 
-    // 4. Cross-model auto-clear when cached by_model shows old Agent thinking_level is unsupported.
+    // 4. Cross-model auto-clear & write-time validation backed by file cache (acp-model-cache.json).
+    // Verify the probe persisted to <home_dir>/acp-model-cache.json and left the retired SQLite table empty.
+    assert!(
+        home.path().join("acp-model-cache.json").is_file(),
+        "ACP model discovery cache must be stored in acp-model-cache.json"
+    );
+    let legacy_sql_rows: i64 = rusqlite::Connection::open(host.config().runtime_db_path())?
+        .query_row(
+            "SELECT COUNT(*) FROM acp_profile_model_choices",
+            [],
+            |row| row.get(0),
+        )?;
+    assert_eq!(
+        legacy_sql_rows, 0,
+        "retired acp_profile_model_choices SQLite table must no longer be written"
+    );
+
     assert_eq!(
         post_acp(
             target_b,
-            json!({"action": "set", "thinking_level": "xhigh"}),
+            json!({"action": "set", "model_id": "gemini-4-neon", "thinking_level": "xhigh"}),
             true,
             None,
         )
@@ -1844,40 +1869,34 @@ done
         .0,
         StatusCode::OK
     );
-    // Seed cached per-model thinking choices for claude-opus-5-5 (3 tiers) and orchestrator (0 tiers)
-    // in the already-created profile cache row.
-    let seeded_thinking = json!({
-        "default_choices": [
-            {"value": "low", "name": "Low"},
-            {"value": "medium", "name": "Medium"},
-            {"value": "high", "name": "High"},
-            {"value": "xhigh", "name": "Extra"}
-        ],
-        "by_model": {
-            "gemini-4-neon": [
-                {"value": "low", "name": "Low"},
-                {"value": "medium", "name": "Medium"},
-                {"value": "high", "name": "High"},
-                {"value": "xhigh", "name": "Extra"}
-            ],
-            "claude-opus-5-5": [
-                {"value": "low", "name": "Low"},
-                {"value": "medium", "name": "Medium"},
-                {"value": "high", "name": "High"}
-            ],
-            "gemini-pro-orchestrator": []
-        }
-    });
-    host.runtime_db().transaction(|tx| {
-        let updated = tx.execute(
-            "UPDATE acp_profile_model_choices
-             SET thinking_choices_json = ?1
-             WHERE profile_name = 'antigravity'",
-            [seeded_thinking.to_string()],
-        )?;
-        assert_eq!(updated, 1, "profile cache row should exist after refresh");
-        Ok(())
-    })?;
+
+    // Setting unsupported thinking_level directly for a known 3-tier or 0-tier model is rejected with 400.
+    let (reject_3tier_status, reject_3tier_body) = post_acp(
+        target_b,
+        json!({"action": "set", "model_id": "claude-opus-5-5", "thinking_level": "xhigh"}),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        reject_3tier_status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&reject_3tier_body)
+    );
+    let (reject_orch_status, reject_orch_body) = post_acp(
+        target_b,
+        json!({"action": "set", "model_id": "gemini-pro-orchestrator", "thinking_level": "high"}),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        reject_orch_status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&reject_orch_body)
+    );
 
     // Switching to claude-opus-5-5 without specifying thinking_level auto-clears incompatible "xhigh".
     assert_eq!(
@@ -1901,6 +1920,18 @@ done
         switched_3tier["thinking_choices"].as_array().unwrap().len(),
         3
     );
+    // Once on claude-opus-5-5, setting unsupported `xhigh` alone is also rejected with 400.
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "thinking_level": "xhigh"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
 
     // Switching to Orchestrator returns empty thinking_choices (no fallback to 4-tier default).
     assert_eq!(
@@ -1918,6 +1949,111 @@ done
     assert_eq!(switched_orch["requested_model"], "gemini-pro-orchestrator");
     assert!(switched_orch.get("thinking_choices").is_none());
 
+    // Switching to an unprobed model MUST NOT borrow Neon's 4-tier default_choices.
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "unprobed-model"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let switched_unprobed = read_view(target_b).await;
+    assert_eq!(switched_unprobed["requested_model"], "unprobed-model");
+    assert!(
+        switched_unprobed.get("thinking_choices").is_none(),
+        "unprobed model must not inherit default model's thinking tiers: {switched_unprobed}"
+    );
+
+    // Live-mismatch check: when live session is resident on gemini-4-neon (4 tiers)
+    // and operator switches requested_model to claude-opus-5-5 (3 tiers) or orchestrator (0 tiers),
+    // projection must show the requested model's tiers, NEVER Neon's 4 tiers.
+    let mut live_state = host.runtime_db().agent_states().latest(target_b)?.unwrap();
+    live_state.status = crate::types::AgentStatus::AwakeIdle;
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&live_state)?;
+    let loaded_b = host.get_or_create_agent(target_b).await?;
+    loaded_b.wait_for_bootstrap().await?;
+    loaded_b.set_acp_live_model_and_thinking_for_test(
+        Some("gemini-4-neon".into()),
+        vec![
+            crate::types::AcpModelChoice {
+                id: "gemini-4-neon".into(),
+                name: "Gemini 4 Neon".into(),
+            },
+            crate::types::AcpModelChoice {
+                id: "claude-opus-5-5".into(),
+                name: "Claude Opus 5.5".into(),
+            },
+            crate::types::AcpModelChoice {
+                id: "gemini-pro-orchestrator".into(),
+                name: "Orchestrator".into(),
+            },
+        ],
+        Some("high".into()),
+        vec![
+            crate::types::AcpThinkingChoice {
+                value: "low".into(),
+                name: "Low".into(),
+            },
+            crate::types::AcpThinkingChoice {
+                value: "medium".into(),
+                name: "Medium".into(),
+            },
+            crate::types::AcpThinkingChoice {
+                value: "high".into(),
+                name: "High".into(),
+            },
+            crate::types::AcpThinkingChoice {
+                value: "xhigh".into(),
+                name: "Extra".into(),
+            },
+        ],
+    );
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "claude-opus-5-5"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let live_switched_3tier = read_view(target_b).await;
+    assert_eq!(live_switched_3tier["current_model"], "gemini-4-neon");
+    assert_eq!(live_switched_3tier["requested_model"], "claude-opus-5-5");
+    assert_eq!(
+        live_switched_3tier["thinking_choices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3,
+        "live Neon session must not leak xhigh onto requested claude-opus-5-5: {live_switched_3tier}"
+    );
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "gemini-pro-orchestrator"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let live_switched_orch = read_view(target_b).await;
+    assert!(
+        live_switched_orch.get("thinking_choices").is_none(),
+        "live Neon session must not leak thinking choices onto requested orchestrator: {live_switched_orch}"
+    );
+    drop(loaded_b);
+
     // 5. Refresh preserves previously learned per-model choices for models still advertised.
     let refresh_again = app
         .clone()
@@ -1930,6 +2066,16 @@ done
         .await
         .unwrap();
     assert_eq!(refresh_again.status(), StatusCode::OK);
+    let refresh_again_payload: Value = serde_json::from_slice(
+        &to_bytes(refresh_again.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )?;
+    assert_eq!(
+        refresh_again_payload["thinking_choices"],
+        json!([]),
+        "refresh response must match target_b's orchestrator model (no thinking tiers)"
+    );
     let orch_after_refresh = read_view(target_b).await;
     assert!(
         orch_after_refresh.get("thinking_choices").is_none(),

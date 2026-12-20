@@ -1101,10 +1101,13 @@ impl RuntimeHandle {
         let list_model: crate::types::AgentListModelSummary = (&model).into();
         let acp_model = if !agent.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(&agent);
-            let (request, cached_choices) = self
+            let request = self
                 .runtime_db()
-                .acp_model_request_and_cache(&agent.id, self.instance_incarnation(), cache_key)
+                .acp_model_request(&agent.id, self.instance_incarnation())
                 .await?;
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             let last_confirmed = super::acp_model::LastConfirmedAcpState::from_session(
                 agent.acp_session_state.as_deref(),
             );
