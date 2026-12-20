@@ -16,7 +16,7 @@ anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-holon-domain = { version = "0.1.0", path = "../holon-domain" }
+holon-domain = { version = "0.1.0", path = "../holon-domain", features = ["error-sanitization"] }
 holon-model-client = { version = "0.1.1", path = "../holon-model-client" }
 holon-system = { version = "0.1.0", path = "../holon-system" }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }

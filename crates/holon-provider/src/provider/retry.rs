@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 use reqwest::StatusCode;
@@ -9,11 +9,26 @@ use tokio::time::Duration;
 
 use super::{
     http_trace::ProviderHttpTraceRequest, AttemptTokenUsage, ProviderCacheUsage,
-    ProviderFallbackDisposition, ProviderThrottleHintSource, ProviderThrottleKind,
-    ProviderThrottleMetadata, ProviderThrottleReason, ProviderTransportDiagnostics,
-    ReqwestTransportDiagnostics,
+    ProviderFallbackDisposition, ProviderStreamReadError, ProviderThrottleHintSource,
+    ProviderThrottleKind, ProviderThrottleMetadata, ProviderThrottleReason,
+    ProviderTransportDiagnostics, ReqwestTransportDiagnostics,
 };
 use crate::types::TokenUsage;
+
+pub const TRANSPORT_SOURCE_CHAIN_MAX_ENTRIES: usize = 8;
+
+pub(crate) fn bound_transport_source_chain(
+    messages: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    messages
+        .into_iter()
+        .map(|message| holon_domain::sanitize_runtime_error_text(&message))
+        .filter(|message| !message.is_empty())
+        .filter(|message| seen.insert(message.clone()))
+        .take(TRANSPORT_SOURCE_CHAIN_MAX_ENTRIES)
+        .collect()
+}
 
 pub const PROVIDER_MAX_RETRIES: usize = 2;
 pub const PROVIDER_RATE_LIMIT_MAX_RETRIES: usize = 3;
@@ -124,6 +139,10 @@ pub fn set_provider_transport_response_stream_started(
                 model_ref: None,
                 url: None,
                 status: transport_error.status,
+                stream_read_error: None,
+                stream_body_bytes_received: None,
+                stream_chunk_count: None,
+                sse_event_count: None,
                 reqwest: None,
                 context_budget: None,
                 http_trace: None,
@@ -589,14 +608,16 @@ pub fn classify_reqwest_transport_error_with_trace(
     trace: Option<&ProviderHttpTraceRequest>,
 ) -> anyhow::Error {
     let status = error.status().map(|status| status.as_u16());
-    let source_chain = error_chain_messages(&error);
-    let classification = classify_reqwest_transport_failure(stage, &error, &source_chain);
+    let raw_source_chain = error_chain_messages(&error);
+    let classification = classify_reqwest_transport_failure(stage, &error, &raw_source_chain);
     let message = format_reqwest_transport_error_message(
         context,
         stage,
         classification.kind == ProviderFailureKind::Timeout,
         error.to_string(),
     );
+    let source_chain =
+        bound_transport_source_chain(std::iter::once(error.to_string()).chain(raw_source_chain));
     provider_transport_error(
         classification,
         status,
@@ -610,6 +631,141 @@ pub fn classify_reqwest_transport_error_with_trace(
             trace,
         )),
         message,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_streaming_body_reqwest_error_with_trace(
+    context: &str,
+    provider: &str,
+    model_ref: Option<&str>,
+    url: Option<&str>,
+    response_status: Option<u16>,
+    error: reqwest::Error,
+    stream_body_bytes_received: u64,
+    stream_chunk_count: u64,
+    sse_event_count: u64,
+    trace: Option<&ProviderHttpTraceRequest>,
+) -> anyhow::Error {
+    let stage = "streaming_response_body";
+    let error_status = error.status().map(|status| status.as_u16());
+    let diag_status = error_status.or(response_status);
+    let raw_source_chain = error_chain_messages(&error);
+    let classification = classify_reqwest_transport_failure(stage, &error, &raw_source_chain);
+    let message = format_reqwest_transport_error_message(
+        context,
+        stage,
+        classification.kind == ProviderFailureKind::Timeout,
+        error.to_string(),
+    );
+    let reqwest_diag = ReqwestTransportDiagnostics {
+        is_timeout: error.is_timeout(),
+        is_connect: error.is_connect(),
+        is_request: error.is_request(),
+        is_body: error.is_body(),
+        is_decode: error.is_decode(),
+        is_redirect: error.is_redirect(),
+        status: error_status,
+    };
+    let source_chain =
+        bound_transport_source_chain(std::iter::once(error.to_string()).chain(raw_source_chain));
+    if let Some(trace) = trace {
+        trace.write_stream_failure(
+            stage,
+            ProviderStreamReadError::ChunkRead,
+            diag_status,
+            stream_body_bytes_received,
+            stream_chunk_count,
+            sse_event_count,
+            Some(&reqwest_diag),
+            &source_chain,
+        );
+    }
+    let http_trace = trace.and_then(|trace| trace.diagnostics(diag_status));
+    provider_transport_error(
+        classification,
+        error_status,
+        Some(ProviderTransportDiagnostics {
+            stage: stage.to_string(),
+            streaming: Some(true),
+            response_stream_started: Some(true),
+            provider: Some(provider.to_string()),
+            model_ref: model_ref.map(ToString::to_string),
+            url: url
+                .or_else(|| error.url().map(reqwest::Url::as_str))
+                .map(sanitize_transport_url),
+            status: diag_status,
+            stream_read_error: Some(ProviderStreamReadError::ChunkRead),
+            stream_body_bytes_received: Some(stream_body_bytes_received),
+            stream_chunk_count: Some(stream_chunk_count),
+            sse_event_count: Some(sse_event_count),
+            reqwest: Some(reqwest_diag),
+            context_budget: None,
+            http_trace,
+            quota_identity: None,
+            retry_after_not_before: None,
+            throttle: None,
+            source_chain,
+        }),
+        message,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn streaming_body_idle_timeout_error_with_trace(
+    context: &str,
+    provider: &str,
+    model_ref: Option<&str>,
+    url: Option<&str>,
+    response_status: Option<u16>,
+    reason: impl Into<String>,
+    stream_body_bytes_received: u64,
+    stream_chunk_count: u64,
+    sse_event_count: u64,
+    trace: Option<&ProviderHttpTraceRequest>,
+) -> anyhow::Error {
+    let stage = "streaming_response_body";
+    let source_chain = bound_transport_source_chain([reason.into()]);
+    if let Some(trace) = trace {
+        trace.write_stream_failure(
+            stage,
+            ProviderStreamReadError::IdleTimeout,
+            response_status,
+            stream_body_bytes_received,
+            stream_chunk_count,
+            sse_event_count,
+            None,
+            &source_chain,
+        );
+    }
+    let http_trace = trace.and_then(|trace| trace.diagnostics(response_status));
+    provider_transport_error(
+        ProviderFailureClassification {
+            kind: ProviderFailureKind::Timeout,
+            disposition: RetryDisposition::Retryable,
+        },
+        None,
+        Some(ProviderTransportDiagnostics {
+            stage: stage.to_string(),
+            streaming: Some(true),
+            response_stream_started: Some(true),
+            provider: Some(provider.to_string()),
+            model_ref: model_ref.map(ToString::to_string),
+            url: url.map(sanitize_transport_url),
+            status: response_status,
+            stream_read_error: Some(ProviderStreamReadError::IdleTimeout),
+            stream_body_bytes_received: Some(stream_body_bytes_received),
+            stream_chunk_count: Some(stream_chunk_count),
+            sse_event_count: Some(sse_event_count),
+            reqwest: None,
+            context_budget: None,
+            http_trace,
+            quota_identity: None,
+            retry_after_not_before: None,
+            throttle: None,
+            source_chain,
+        }),
+        context.to_string(),
     )
 }
 
@@ -792,6 +948,10 @@ pub fn classify_status_error_with_trace(
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
             status: Some(status.as_u16()),
+            stream_read_error: None,
+            stream_body_bytes_received: None,
+            stream_chunk_count: None,
+            sse_event_count: None,
             reqwest: None,
             context_budget: None,
             http_trace: trace.and_then(|trace| trace.diagnostics(Some(status.as_u16()))),
@@ -1325,13 +1485,17 @@ pub fn invalid_response_error_with_trace(
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
             status: None,
+            stream_read_error: None,
+            stream_body_bytes_received: None,
+            stream_chunk_count: None,
+            sse_event_count: None,
             reqwest: None,
             context_budget: None,
             http_trace: trace.and_then(|trace| trace.diagnostics(None)),
             quota_identity: None,
             retry_after_not_before: None,
             throttle: None,
-            source_chain: vec![error.clone()],
+            source_chain: bound_transport_source_chain([error.clone()]),
         }),
         format!("{context}: {error}"),
     )
@@ -1367,13 +1531,17 @@ pub fn retryable_invalid_response_error_with_trace(
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
             status: None,
+            stream_read_error: None,
+            stream_body_bytes_received: None,
+            stream_chunk_count: None,
+            sse_event_count: None,
             reqwest: None,
             context_budget: None,
             http_trace: trace.and_then(|trace| trace.diagnostics(None)),
             quota_identity: None,
             retry_after_not_before: None,
             throttle: None,
-            source_chain: vec![error.clone()],
+            source_chain: bound_transport_source_chain([error.clone()]),
         }),
         Some(token_usage),
         None,
@@ -1426,13 +1594,17 @@ pub fn empty_response_error_with_trace(
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
             status: None,
+            stream_read_error: None,
+            stream_body_bytes_received: None,
+            stream_chunk_count: None,
+            sse_event_count: None,
             reqwest: None,
             context_budget: None,
             http_trace: trace.and_then(|trace| trace.diagnostics(None)),
             quota_identity: None,
             retry_after_not_before: None,
             throttle: None,
-            source_chain: vec![error.clone()],
+            source_chain: bound_transport_source_chain([error.clone()]),
         }),
         Some(token_usage),
         None,
@@ -1463,13 +1635,17 @@ pub fn timeout_transport_error_with_trace(
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
             status: None,
+            stream_read_error: None,
+            stream_body_bytes_received: None,
+            stream_chunk_count: None,
+            sse_event_count: None,
             reqwest: None,
             context_budget: None,
             http_trace: trace.and_then(|trace| trace.diagnostics(None)),
             quota_identity: None,
             retry_after_not_before: None,
             throttle: None,
-            source_chain: vec![reason.into()],
+            source_chain: bound_transport_source_chain([reason.into()]),
         }),
         context.to_string(),
     )
@@ -1508,6 +1684,10 @@ fn reqwest_transport_diagnostics(
             .or_else(|| error.url().map(reqwest::Url::as_str))
             .map(sanitize_transport_url),
         status,
+        stream_read_error: None,
+        stream_body_bytes_received: None,
+        stream_chunk_count: None,
+        sse_event_count: None,
         reqwest: Some(ReqwestTransportDiagnostics {
             is_timeout: error.is_timeout(),
             is_connect: error.is_connect(),

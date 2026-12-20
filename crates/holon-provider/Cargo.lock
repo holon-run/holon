@@ -593,6 +593,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.18",
  "unicode-casefold",
+ "url",
  "uuid",
 ]
 

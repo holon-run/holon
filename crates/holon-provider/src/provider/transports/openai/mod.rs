@@ -130,8 +130,9 @@ use responses::{
 };
 
 use http::{
-    provider_model_ref, provider_request_id_from_headers, trace_response_body,
-    trace_response_headers, trace_stream_chunk, trace_stream_terminal,
+    provider_model_ref, provider_request_id_from_headers, trace_begin_sse_stream,
+    trace_response_body, trace_response_headers, trace_sse_event, trace_stream_chunk,
+    trace_stream_terminal,
 };
 
 #[derive(Clone)]
@@ -1935,6 +1936,10 @@ fn openai_codex_auth_error(
             model_ref: Some(model_ref.into()),
             url: None,
             status: None,
+            stream_read_error: None,
+            stream_body_bytes_received: None,
+            stream_chunk_count: None,
+            sse_event_count: None,
             reqwest: None,
             context_budget: None,
             http_trace: None,

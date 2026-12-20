@@ -1671,6 +1671,26 @@ async fn openai_codex_retries_streaming_body_read_interruptions() {
             .map(|diagnostics| diagnostics.stage.as_str()),
         Some("streaming_response_body")
     );
+    let diag = timeline.attempts[0]
+        .transport_diagnostics
+        .as_ref()
+        .expect("attempt 0 must carry streaming diagnostics");
+    assert_eq!(diag.streaming, Some(true));
+    assert_eq!(diag.response_stream_started, Some(true));
+    assert_eq!(diag.status, Some(200));
+    assert_eq!(
+        diag.stream_read_error,
+        Some(crate::provider::ProviderStreamReadError::ChunkRead)
+    );
+    assert_eq!(diag.stream_body_bytes_received, Some(24));
+    assert_eq!(diag.stream_chunk_count, Some(1));
+    assert_eq!(diag.sse_event_count, Some(0));
+    assert!(diag
+        .reqwest
+        .as_ref()
+        .is_some_and(|req| req.is_body || req.is_decode));
+    assert!(!diag.source_chain.is_empty());
+    assert!(diag.source_chain.len() <= crate::provider::retry::TRANSPORT_SOURCE_CHAIN_MAX_ENTRIES);
     assert_eq!(
         timeline.attempts[1].outcome,
         ProviderAttemptOutcome::Succeeded
@@ -1729,17 +1749,188 @@ async fn openai_codex_retries_streaming_idle_timeout_interruptions() {
         timeline.attempts[0].disposition.as_deref(),
         Some("retryable")
     );
+    let diag = timeline.attempts[0]
+        .transport_diagnostics
+        .as_ref()
+        .expect("idle timeout attempt must carry streaming diagnostics");
+    assert_eq!(diag.stage, "streaming_response_body");
+    assert_eq!(diag.streaming, Some(true));
+    assert_eq!(diag.response_stream_started, Some(true));
+    assert_eq!(diag.status, Some(200));
     assert_eq!(
-        timeline.attempts[0]
-            .transport_diagnostics
-            .as_ref()
-            .map(|diagnostics| diagnostics.stage.as_str()),
-        Some("streaming_response_body")
+        diag.stream_read_error,
+        Some(crate::provider::ProviderStreamReadError::IdleTimeout)
     );
+    assert_eq!(diag.stream_body_bytes_received, Some(0));
+    assert_eq!(diag.stream_chunk_count, Some(0));
+    assert_eq!(diag.sse_event_count, Some(0));
+    assert!(diag.reqwest.is_none());
+    assert!(diag
+        .source_chain
+        .iter()
+        .any(|line| line.contains("timed out waiting for SSE chunk")));
     assert_eq!(
         timeline.attempts[1].outcome,
         ProviderAttemptOutcome::Succeeded
     );
+}
+
+#[tokio::test]
+async fn openai_codex_streaming_body_read_failure_counts_sse_events_and_writes_failure_trace() {
+    let headers = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
+    let chunk1_body = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+        ": keepalive\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\n",
+    );
+    let chunk2_body = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial",
+    );
+    let frame_chunk = |payload: &str| -> Vec<u8> {
+        format!("{:x}\r\n{}\r\n", payload.len(), payload).into_bytes()
+    };
+    // Declare a 0x40-byte chunk then close the TCP stream before any payload bytes arrive
+    // so response.chunk() fails directly without adding chunk count or received bytes.
+    let truncated_chunk3 = b"40\r\n".to_vec();
+
+    let base_url = spawn_raw_http_server_scripted(vec![vec![
+        (0, headers),
+        (20, frame_chunk(chunk1_body)),
+        (20, frame_chunk(chunk2_body)),
+        (20, truncated_chunk3),
+    ]])
+    .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let trace = crate::provider::http_trace::ProviderHttpTrace::failure_only_for_tests(home.path());
+    let client = reqwest::Client::new();
+    let url = format!("{base_url}/responses?api_key=must-not-leak");
+    let error =
+        crate::provider::transports::openai::responses::send::send_openai_responses_streaming_request_ref(
+        &client,
+        url,
+        &json!({ "model": "gpt-5.4", "stream": true }),
+        vec![("authorization", "Bearer must-not-leak".into())],
+        Some(&trace),
+        Some("agent-stream-diag"),
+        "openai-codex",
+        "openai-codex/gpt-5.4",
+        None,
+    )
+    .await
+    .expect_err("truncated chunked response must fail body read");
+
+    let classification = classify_provider_error(&error);
+    assert_eq!(classification.kind, ProviderFailureKind::Connection);
+    assert_eq!(classification.disposition, RetryDisposition::Retryable);
+
+    let diag = crate::provider::provider_transport_diagnostics(&error)
+        .expect("body read failure must carry transport diagnostics");
+    let expected_bytes = (chunk1_body.len() + chunk2_body.len()) as u64;
+    assert_eq!(diag.stage, "streaming_response_body");
+    assert_eq!(diag.streaming, Some(true));
+    assert_eq!(diag.response_stream_started, Some(true));
+    assert_eq!(diag.provider.as_deref(), Some("openai-codex"));
+    assert_eq!(diag.model_ref.as_deref(), Some("openai-codex/gpt-5.4"));
+    assert_eq!(diag.status, Some(200));
+    assert!(diag
+        .url
+        .as_deref()
+        .is_some_and(|url| !url.contains("must-not-leak")));
+    assert_eq!(
+        diag.stream_read_error,
+        Some(crate::provider::ProviderStreamReadError::ChunkRead)
+    );
+    assert_eq!(diag.stream_body_bytes_received, Some(expected_bytes));
+    assert_eq!(diag.stream_chunk_count, Some(2));
+    assert_eq!(diag.sse_event_count, Some(3));
+    assert!(diag
+        .reqwest
+        .as_ref()
+        .is_some_and(|req| req.is_body || req.is_decode));
+    assert!(!diag.source_chain.is_empty());
+
+    let trace_diag = diag
+        .http_trace
+        .as_ref()
+        .expect("failure-only trace must be flushed on stream read failure");
+    assert_eq!(trace_diag.mode, "failure_only");
+    assert_eq!(trace_diag.status, Some(200));
+    let raw_trace = std::fs::read_to_string(&trace_diag.path).unwrap();
+    assert!(!raw_trace.contains("must-not-leak"));
+    let events: Vec<Value> = raw_trace
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["type"], "request");
+    assert!(events.iter().any(|event| event["type"] == "timeout_policy"));
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "response_headers" && event["status"] == 200));
+    let failure_marker = events
+        .iter()
+        .find(|event| event["type"] == "stream_failure")
+        .expect("trace must record stream_failure marker");
+    assert_eq!(failure_marker["stream_read_error"], "chunk_read");
+    assert_eq!(
+        failure_marker["stream_body_bytes_received"],
+        json!(expected_bytes)
+    );
+    assert_eq!(failure_marker["stream_chunk_count"], 2);
+    assert_eq!(failure_marker["sse_event_count"], 3);
+    assert!(failure_marker["source_chain"]
+        .as_array()
+        .is_some_and(|chain| !chain.is_empty()));
+    let summary = events
+        .iter()
+        .find(|event| event["type"] == "response_phase_summary")
+        .expect("trace must record response_phase_summary");
+    assert_eq!(summary["stream_body_bytes_received"], json!(expected_bytes));
+    assert_eq!(summary["stream_chunk_count"], 2);
+    assert_eq!(summary["sse_event_count"], 3);
+}
+
+#[tokio::test]
+async fn openai_codex_streaming_sse_json_parse_failure_omits_stream_read_error() {
+    let sse_body = "event: response.output_text.delta\ndata: {not-valid-json\n\n";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    )
+    .into_bytes();
+    let base_url = spawn_raw_http_server_bytes_sequence(vec![response]).await;
+    let mut fixture = ProviderFixture::codex();
+    fixture.config.base_url = base_url;
+    let provider = single_route(
+        "openai-codex",
+        "gpt-5.4",
+        Arc::new(codex_provider(&fixture, 2048)),
+    );
+
+    let error = provider
+        .complete_turn_with_diagnostics(provider_turn_request())
+        .await
+        .expect_err("malformed SSE JSON must fail fast");
+
+    let timeline = crate::provider::provider_attempt_timeline(&error).expect("missing timeline");
+    assert_eq!(timeline.attempts.len(), 1);
+    assert_eq!(
+        timeline.attempts[0].failure_kind.as_deref(),
+        Some("invalid_response")
+    );
+    let diag = timeline.attempts[0]
+        .transport_diagnostics
+        .as_ref()
+        .expect("streaming parse failure carries diagnostics");
+    assert_eq!(diag.streaming, Some(true));
+    assert_eq!(diag.stage, "streaming_response_body");
+    assert_eq!(diag.stream_read_error, None);
 }
 
 #[tokio::test]

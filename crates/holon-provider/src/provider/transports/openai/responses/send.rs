@@ -2,7 +2,7 @@ use super::super::*;
 use super::compaction::error_status;
 use super::parse::{
     parse_native_web_search_response_with_transport_state,
-    parse_openai_response_with_transport_state, read_openai_streaming_response,
+    parse_openai_response_with_transport_state, read_openai_streaming_response_with_context,
 };
 
 type OpenAiResponsesParseFn = fn(Value) -> Result<ParsedOpenAiResponse>;
@@ -414,14 +414,18 @@ async fn send_openai_responses_streaming_request_and_parse(
 
         // Allow the bounded image payload in both output-item and terminal events.
         let image_stream_limit = generates_image.then_some(96 * 1024 * 1024);
-        let terminal_response =
-            read_openai_streaming_response(response, request_trace.as_ref(), image_stream_limit)
-                .await
-                .map_err(|error| {
-                    crate::provider::retry::set_provider_transport_response_stream_started(
-                        error, true,
-                    )
-                })?;
+        let terminal_response = read_openai_streaming_response_with_context(
+            response,
+            request_trace.as_ref(),
+            image_stream_limit,
+            provider,
+            Some(model_ref),
+            Some(url.as_str()),
+        )
+        .await
+        .map_err(|error| {
+            crate::provider::retry::set_provider_transport_response_stream_started(error, true)
+        })?;
         let response_body_completed_at = chrono::Utc::now();
         let parsed = parse(terminal_response)?;
         let parse_completed_at = chrono::Utc::now();

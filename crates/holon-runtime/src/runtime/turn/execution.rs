@@ -22,8 +22,8 @@ use crate::provider::{
     provider_attempt_timeline, provider_error_is_context_length_exceeded,
     provider_error_is_http_context_length_exceeded, AgentProvider, ModelBlock,
     ProviderAttemptOutcome, ProviderAttemptTimeline, ProviderFallbackDisposition,
-    ProviderQuotaIdentity, ProviderTurnRequest, ProviderTurnResponse, ToolResultBlock,
-    PROVIDER_RECOVERY_BASE_BACKOFF_MS, PROVIDER_RECOVERY_MAX_BACKOFF_MS,
+    ProviderQuotaIdentity, ProviderTransportDiagnostics, ProviderTurnRequest, ProviderTurnResponse,
+    ToolResultBlock, PROVIDER_RECOVERY_BASE_BACKOFF_MS, PROVIDER_RECOVERY_MAX_BACKOFF_MS,
     PROVIDER_RECOVERY_MAX_FALLBACKS,
 };
 use crate::runtime::provider_turn::{
@@ -1610,7 +1610,7 @@ impl RuntimeHandle {
                 "fallback_attempt": fallback_attempt,
                 "recovery_delay_ms": recovery_delay_ms,
                 "side_effect_boundary_crossed": side_effect_boundary_crossed,
-                "provider_attempt_timeline": timeline,
+                "provider_attempt_timeline": timeline.with_bounded_transport_diagnostics(),
             }),
         ))
         .await?;
@@ -1761,6 +1761,11 @@ impl RuntimeHandle {
                         "backoff_source": attempt.backoff_source,
                         "pending_fallback_model_ref": timeline.pending_fallback_model_ref,
                         "pending_fallback_disposition": timeline.pending_fallback_disposition,
+                        "provider_http_trace_id": attempt.provider_http_trace_id,
+                        "transport_diagnostics": attempt
+                            .transport_diagnostics
+                            .as_ref()
+                            .map(ProviderTransportDiagnostics::bounded),
                     }),
                 ))
                 .await?;
