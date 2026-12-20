@@ -9,6 +9,7 @@ issue:
   - 5472
   - 5582
   - 5609
+  - 5632
 ---
 
 # RFC: MCP Event Plugin Contract and UXC Embedded Host
@@ -230,6 +231,39 @@ expose `poll_scope` or any replacement toggle:
   blocks healthy peers or advances its checkpoint from peer success. Stale
   fetches after credential rotation, revocation, or binding recreation are
   fenced and discarded without leaking secrets into diagnostics.
+- **Cross-repo cursor responsibility & opaque boundary (`#5632`)**:
+  - The outer `cursor` field follows the MCP Events protocol (`SEP-3415`), while
+    the serialized cursor string content is owned entirely by the plugin.
+  - **Plugin responsibility**: Any plugin advertising
+    `io.holon.consumption = { schemaVersion: 1, mode: "replayable", recovery: "cursor_replay" }`
+    MUST produce stable, canonical, repeatable cursor serializations (for
+    example, canonical object key ordering and deterministic set ordering) and
+    MUST emit byte-identical cursors if and only if complete recovery semantics
+    are equivalent. Plugins MUST NOT encode creation-time wall-clock values
+    (such as `api.now()` in `pullsBaseline`, `pullsWatermark`, or
+    `issuesBaseline`) or other non-progress metadata into fields that prevent
+    semantically equivalent subscriptions from converging.
+  - **Runtime responsibility (opaque + full exact-match)**: Holon treats every
+    cursor strictly as an opaque token and groups Replayable Stream turns solely
+    by exact string equality on the full cursor. The runtime MUST NOT decode,
+    inspect, guess, or merge cursors by subfields, and MUST NOT introduce
+    runtime-side progress digests or plugin-specific cursor matching rules.
+  - **Progress & isolation**: Different recovery progress MUST NOT merge;
+    subscriptions merge only after catching up to an equal full cursor.
+    Per-binding checkpoints, deduplication ledgers, delivery, ACK, recovery, and
+    authorization boundaries remain strictly isolated.
+  - **Legacy compatibility, rollback & capability evolution**: Older plugins
+    without `_meta["io.holon.consumption"]` (such as published `0.1.0`) stay
+    per-binding fail-closed and never enter Replayable Streams. Upgraded plugins
+    MUST remain compatible with legacy cursors: a legacy cursor may converge
+    with a canonical cursor only when the plugin can prove complete recovery
+    equivalence; otherwise it preserves legacy semantics so the binding executes
+    independently without guessed migration or runtime parsing, and records an
+    observable compatibility diagnostic. Rollback to an older plugin or older
+    host must keep cursors readable or fail closed to per-binding isolation
+    without relying on guessed cursor fields. Future cursor capability changes
+    MUST be negotiated through explicit, versioned cross-repo contract
+    declarations rather than implicit runtime assumptions.
 - **Legacy `poll_scope` migration**: Omitted and legacy `"poll_scope": "shared"`
   both use automatic verifiable Stream admission (`shared` is omitted on save).
   Legacy explicit `"poll_scope": "per_agent"` continues to read, keep the
@@ -1282,4 +1316,5 @@ python3 scripts/validate-exclusive-event-contract.py
 | **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |
 | **Granted prompt catalog** | Ungranted agents get no `connector_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |
 | **Exclusive single-consumer contract (v1, #5471/#5472)** | Known exclusive sources require valid v1 `_meta["io.holon.consumption"]` and side-effect-free `events/resolve` (fail closed without legacy fallback); same verified upstream across connector aliases or shared-stream descriptors uses one `exclusive_host_key`/`stream_key`; bounded predicates fail closed on missing fields and respect full authorization intersection; collected envelopes never leak cross-subscription data or designate target agents; ordinary replayable sources (GitHub) continue on their existing path; offline vectors pass `make validate-exclusive-event-contract`. |
+| **Replayable cursor contract (`#5632`)** | Outer `cursor` follows MCP Events and remains strictly opaque in Holon (full exact-match partitioning only, zero runtime decoding/subfield merging/progress digests); replayable `cursor_replay` plugins emit canonical, byte-identical cursors iff complete recovery semantics are equivalent (excluding creation-time wall-clock values); staggered independently created equivalent subscriptions coalesce to O(1) fetches while divergent progress stays separate and re-coalesces on catch-up; legacy plugins without `io.holon.consumption` remain per-binding fail-closed; legacy cursors without proven equivalence stay independent with observable diagnostics and safe rollback across host/plugin versions. |
 | **Multiplexed `McpServerHost` & standard `push` (`#5582`, `#5609`)** | Same-boundary Poll bindings share 1 process and 1 connection with N independent `events/poll` requests and 0 streams (mutually exclusive with legacy `shared_poll`); same-boundary Push/Stream bindings share 1 process, 1 connection, and N independent UXC `EventStream` handles (both stdio and Streamable HTTP) with single-flight startup, ref-counted release, bounded per-stream isolation (`Terminated`/`Overflow`/`Rejected` scoped to the affected stream without leaking untrusted error text or data), unified crash backoff, per-binding grant recheck + independent committed-checkpoint recovery (never via `EventStream::latest_cursor()`), and transactional commit + fencing against late stream notifications and late poll responses after revocation/rotation; different credentials, grants, versions, or execution environments never share an instance; `push` / legacy `stream` / `poll` negotiation and persisted-mode recovery never auto-switch modes, relax poll-only grants, reset cursors, or bypass exclusive validation. |
