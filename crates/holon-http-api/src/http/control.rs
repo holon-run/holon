@@ -2288,7 +2288,9 @@ pub(super) async fn set_agent_acp_model(
     headers: HeaderMap,
     ApiJson(request): ApiJson<SetAgentAcpModelRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    use holon_runtime::runtime::{AcpModelFieldUpdate, AcpModelRequestPatch};
+    use holon_runtime::runtime::{
+        AcpModelFieldUpdate, AcpModelRequestPatch, AcpModelRequestUpdateError,
+    };
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     declared_control_caller(&headers)?;
     let patch = match request {
@@ -2349,12 +2351,20 @@ pub(super) async fn set_agent_acp_model(
             }
         }
     };
-    if !state
+    let updated = state
         .host
         .set_operator_acp_model_request_patch(&agent_id, patch)
         .await
-        .map_err(agent_access_error)?
-    {
+        .map_err(|err| match err {
+            AcpModelRequestUpdateError::Access(access) => agent_access_error(access),
+            AcpModelRequestUpdateError::NotAcpAgent => {
+                bad_request("model requests are only supported for ACP agents")
+            }
+            AcpModelRequestUpdateError::UnsupportedThinkingLevel { message } => {
+                bad_request(message)
+            }
+        })?;
+    if !updated {
         return Err(bad_request(
             "model requests are only supported for ACP agents",
         ));

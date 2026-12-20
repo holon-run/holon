@@ -256,14 +256,13 @@ impl RuntimeHost {
         let list_model: crate::types::AgentListModelSummary = (&model).into();
         let acp_model = if !agent.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &agent);
-            let (request, cached_choices) = self
+            let request = self
                 .runtime_db()
-                .acp_model_request_and_cache_scoped(
-                    &identity.agent_id,
-                    identity.incarnation,
-                    cache_key.as_ref(),
-                )
+                .acp_model_request_scoped(&identity.agent_id, identity.incarnation)
                 .unwrap_or_default();
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
                 agent.acp_session_state.as_deref(),
             );
@@ -350,11 +349,12 @@ impl RuntimeHost {
             .agent_secondary_workspace_list_entries(&agent);
         let acp_model = if !agent.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &agent);
-            let (request, cached_choices) = self.runtime_db().acp_model_request_and_cache_scoped(
-                &identity.agent_id,
-                identity.incarnation,
-                cache_key.as_ref(),
-            )?;
+            let request = self
+                .runtime_db()
+                .acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
                 agent.acp_session_state.as_deref(),
             );
@@ -456,10 +456,9 @@ impl RuntimeHost {
                     )?;
                     let cache_key = self
                         .acp_model_cache_key_for_state(&member.identity.agent_id, &member.state);
-                    let cached_choices = match cache_key.as_ref() {
-                        Some(key) => crate::runtime::acp_model::read_cached_choices(tx, key)?,
-                        None => None,
-                    };
+                    let cached_choices = cache_key
+                        .as_ref()
+                        .and_then(|key| self.acp_model_cache().get(key));
                     let last_confirmed =
                         crate::runtime::acp_model::LastConfirmedAcpState::from_session(
                             member.state.acp_session_state.as_deref(),
@@ -797,11 +796,10 @@ impl RuntimeHost {
         let attached_workspaces = db.agent_secondary_workspace_list_entries(&agent);
         let acp_model = if !agent.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &agent);
-            let (request, cached_choices) = db.acp_model_request_and_cache_scoped(
-                &identity.agent_id,
-                identity.incarnation,
-                cache_key.as_ref(),
-            )?;
+            let request = db.acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
                 agent.acp_session_state.as_deref(),
             );

@@ -594,11 +594,14 @@ impl RuntimeHost {
         let mut agent = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
         if !agent.execution_driver.is_native() {
             let cache_key = self.acp_model_cache_key_for_state(agent_id, &agent);
-            let (request, cached_choices) = self
+            let request = self
                 .runtime_db()
-                .acp_model_request_and_cache(agent_id, identity.incarnation, cache_key)
+                .acp_model_request(agent_id, identity.incarnation)
                 .await
                 .map_err(PublicAgentError::Runtime)?;
+            let cached_choices = cache_key
+                .as_ref()
+                .and_then(|key| self.acp_model_cache().get(key));
             crate::runtime::acp_model::project_model(
                 &mut agent,
                 &self.config().stored_config.runtime.acp,
@@ -825,54 +828,128 @@ impl RuntimeHost {
         };
         self.set_operator_acp_model_request_patch(agent_id, patch)
             .await
+            .map_err(|err| {
+                match err {
+                crate::runtime::acp_model::AcpModelRequestUpdateError::Access(access) => access,
+                crate::runtime::acp_model::AcpModelRequestUpdateError::NotAcpAgent => {
+                    return PublicAgentError::Runtime(anyhow!(
+                        "model requests are only supported for ACP agents"
+                    ));
+                }
+                crate::runtime::acp_model::AcpModelRequestUpdateError::UnsupportedThinkingLevel {
+                    message,
+                } => PublicAgentError::Runtime(anyhow!("{message}")),
+            }
+            })
     }
 
     pub async fn set_operator_acp_model_request_patch(
         &self,
         agent_id: &str,
         patch: crate::runtime::acp_model::AcpModelRequestPatch,
-    ) -> std::result::Result<bool, PublicAgentError> {
-        use crate::runtime::acp_model::AcpModelFieldUpdate;
-        let identity = self.active_agent_identity(agent_id)?;
-        let known_thinking_choices_for_target_model = match (&patch.model, &patch.thinking_level) {
-            (AcpModelFieldUpdate::Set(target_model), AcpModelFieldUpdate::Keep) => {
-                let loaded_live = self
-                    .try_get_loaded_runtime(&identity.agent_id)
-                    .await
-                    .and_then(|runtime| runtime.live_acp_thinking_choices_for_model(target_model));
-                if loaded_live.is_some() {
-                    loaded_live
-                } else {
-                    let state = self
+    ) -> std::result::Result<bool, crate::runtime::acp_model::AcpModelRequestUpdateError> {
+        use crate::runtime::acp_model::{
+            thinking_level_supported_by_choices, AcpModelFieldUpdate, AcpModelRequestUpdateError,
+        };
+        let identity = self
+            .active_agent_identity(agent_id)
+            .map_err(AcpModelRequestUpdateError::Access)?;
+        let state = self
+            .runtime_db()
+            .agent_states()
+            .latest(&identity.agent_id)
+            .map_err(|err| AcpModelRequestUpdateError::Access(PublicAgentError::Runtime(err)))?;
+        let Some(state) = state.filter(|state| !state.execution_driver.is_native()) else {
+            return Ok(false);
+        };
+        let loaded_runtime = self.try_get_loaded_runtime(&identity.agent_id).await;
+        let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &state);
+        let cached = cache_key
+            .as_ref()
+            .and_then(|key| self.acp_model_cache().get(key));
+        let known_choices_for_model = |model_id: &str| {
+            loaded_runtime
+                .as_ref()
+                .and_then(|runtime| runtime.live_acp_thinking_choices_for_model(model_id))
+                .or_else(|| {
+                    cached
+                        .as_ref()
+                        .and_then(|c| c.thinking.entry_for_model(model_id))
+                        .map(|entry| entry.choices.clone())
+                })
+        };
+
+        if let AcpModelFieldUpdate::Set(requested_level) = &patch.thinking_level {
+            let acp_config = &self.config().stored_config.runtime.acp;
+            let profile_model = state
+                .execution_driver
+                .harness_profile
+                .as_deref()
+                .or(acp_config.default_harness_profile.as_deref())
+                .and_then(|name| acp_config.profile(name))
+                .and_then(|profile| profile.model.clone());
+            let live_current_model = loaded_runtime
+                .as_ref()
+                .and_then(|runtime| runtime.live_acp_current_model());
+            let last_confirmed_model = state
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone());
+            let target_model = match &patch.model {
+                AcpModelFieldUpdate::Set(model_id) => Some(model_id.clone()),
+                AcpModelFieldUpdate::Clear => profile_model
+                    .or(live_current_model)
+                    .or(last_confirmed_model),
+                AcpModelFieldUpdate::Keep => {
+                    let existing = self
                         .runtime_db()
-                        .agent_states()
-                        .latest(&identity.agent_id)
-                        .map_err(PublicAgentError::Runtime)?;
-                    if let Some(state) = state.filter(|state| !state.execution_driver.is_native()) {
-                        let cache_key =
-                            self.acp_model_cache_key_for_state(&identity.agent_id, &state);
-                        if let Some(cache_key) = cache_key {
-                            self.runtime_db()
-                                .acp_profile_model_choices(&cache_key)
-                                .await
-                                .map_err(PublicAgentError::Runtime)?
-                                .and_then(|cached| {
-                                    cached.thinking.by_model.get(target_model).cloned()
-                                })
+                        .acp_model_request(&identity.agent_id, identity.incarnation)
+                        .await
+                        .map_err(|err| {
+                            AcpModelRequestUpdateError::Access(PublicAgentError::Runtime(err))
+                        })?;
+                    existing
+                        .resolve_model(profile_model)
+                        .model
+                        .or(live_current_model)
+                        .or(last_confirmed_model)
+                }
+            };
+            if let Some(target_model) = target_model.as_deref() {
+                if let Some(choices) = known_choices_for_model(target_model) {
+                    if !thinking_level_supported_by_choices(requested_level, &choices) {
+                        let message = if choices.is_empty() {
+                            format!(
+                                "model `{target_model}` does not support configurable thinking levels"
+                            )
                         } else {
-                            None
-                        }
-                    } else {
-                        None
+                            let supported = choices
+                                .iter()
+                                .map(|choice| format!("`{}`", choice.value))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!(
+                                "thinking_level `{requested_level}` is not supported for model `{target_model}`; supported values: {supported}"
+                            )
+                        };
+                        return Err(AcpModelRequestUpdateError::UnsupportedThinkingLevel {
+                            message,
+                        });
                     }
                 }
+            }
+        }
+
+        let known_thinking_choices_for_target_model = match (&patch.model, &patch.thinking_level) {
+            (AcpModelFieldUpdate::Set(target_model), AcpModelFieldUpdate::Keep) => {
+                known_choices_for_model(target_model)
             }
             _ => None,
         };
         self.runtime_db()
             .update_acp_model_request(identity, patch, known_thinking_choices_for_target_model)
             .await
-            .map_err(PublicAgentError::Runtime)
+            .map_err(|err| AcpModelRequestUpdateError::Access(PublicAgentError::Runtime(err)))
     }
 
     pub async fn refresh_operator_acp_model_choices(
@@ -956,12 +1033,12 @@ impl RuntimeHost {
         .ok_or_else(|| AcpModelRefreshError::ProbeFailed {
             message: format!("unknown or invalid ACP harness profile `{profile_name}`"),
         })?;
-        let runtime_db = self.runtime_db().clone();
+        let model_cache = self.acp_model_cache().clone();
         let probe_key = cache_key.clone();
         let refreshed = self
             .inner
             .acp_model_refresh
-            .run_single_flight(cache_key, move |cancel| async move {
+            .run_single_flight(cache_key.clone(), move |cancel| async move {
                 match crate::runtime::probe_acp_profile_models(
                     &acp_config,
                     &binding,
@@ -974,9 +1051,7 @@ impl RuntimeHost {
                     crate::runtime::acp_model::AcpModelProbeObservation::Advertised(probe) => {
                         let models = probe.models.clone();
                         let thinking_choices = probe.thinking_choices.clone();
-                        runtime_db
-                            .save_acp_profile_choices_refresh(probe_key, probe)
-                            .await?;
+                        model_cache.save_refresh(probe_key, probe)?;
                         Ok(crate::runtime::acp_model::RefreshFlightChoices {
                             models,
                             thinking_choices,
@@ -986,10 +1061,7 @@ impl RuntimeHost {
                         // Harness omitted model advertisements on session/new;
                         // preserve any existing cached choices instead of
                         // treating omission as revocation.
-                        let existing = runtime_db
-                            .acp_profile_model_choices(&probe_key)
-                            .await?
-                            .unwrap_or_default();
+                        let existing = model_cache.get(&probe_key).unwrap_or_default();
                         Ok(crate::runtime::acp_model::RefreshFlightChoices {
                             models: existing.models,
                             thinking_choices: existing.thinking.default_choices,
@@ -999,11 +1071,42 @@ impl RuntimeHost {
             })
             .await
             .map_err(|message| AcpModelRefreshError::ProbeFailed { message })?;
+        // Resolve the refreshed thinking choices for this specific agent's
+        // target model so the refresh response matches what the agent will see.
+        let request = self
+            .runtime_db()
+            .acp_model_request(&identity.agent_id, identity.incarnation)
+            .await
+            .unwrap_or_default();
+        let profile_model = self
+            .config()
+            .stored_config
+            .runtime
+            .acp
+            .profile(&profile_name)
+            .and_then(|profile| profile.model.clone());
+        let target_model = request.resolve_model(profile_model).model.or_else(|| {
+            state
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone())
+        });
+        let agent_thinking_choices = match (
+            target_model.as_deref(),
+            self.acp_model_cache().get(&cache_key),
+        ) {
+            (Some(model_id), Some(cached)) => cached
+                .thinking
+                .entry_for_model(model_id)
+                .map(|entry| entry.choices.clone())
+                .unwrap_or_default(),
+            _ => refreshed.thinking_choices,
+        };
         Ok(AcpModelRefreshOutcome {
             agent_id: identity.agent_id,
             profile: profile_name,
             choices: refreshed.models,
-            thinking_choices: refreshed.thinking_choices,
+            thinking_choices: agent_thinking_choices,
         })
     }
 
@@ -1104,12 +1207,12 @@ impl RuntimeHost {
         let runtime_model = match agent_state.as_ref() {
             Some(state) if !state.execution_driver.is_native() => {
                 let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, state);
-                let (request, cached_choices) =
-                    self.runtime_db().acp_model_request_and_cache_scoped(
-                        &identity.agent_id,
-                        identity.incarnation,
-                        cache_key.as_ref(),
-                    )?;
+                let request = self
+                    .runtime_db()
+                    .acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+                let cached_choices = cache_key
+                    .as_ref()
+                    .and_then(|key| self.acp_model_cache().get(key));
                 let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
                     state.acp_session_state.as_deref(),
                 );

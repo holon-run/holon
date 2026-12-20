@@ -1996,7 +1996,7 @@ fn parse_thinking_level(value: &str) -> Result<holon_acp::harness::ThinkingLevel
         "low" => Ok(holon_acp::harness::ThinkingLevel::Low),
         "medium" => Ok(holon_acp::harness::ThinkingLevel::Medium),
         "high" => Ok(holon_acp::harness::ThinkingLevel::High),
-        "extra" => Ok(holon_acp::harness::ThinkingLevel::Extra),
+        "extra" | "xhigh" => Ok(holon_acp::harness::ThinkingLevel::Extra),
         "max" => Ok(holon_acp::harness::ThinkingLevel::Max),
         other => Err(anyhow!("unknown ACP thinking_level `{other}`")),
     }
@@ -2690,7 +2690,7 @@ pub(crate) async fn probe_acp_profile_models(
                 })?;
             let mut new_params = session_new_params(execution, &profile, &handshake);
             new_params.cwd = probe_cwd.to_string_lossy().into_owned();
-            let session = client.new_session(new_params).await.map_err(|error| {
+            let mut session = client.new_session(new_params).await.map_err(|error| {
                 acp_session_error(
                     &profile,
                     "ACP session creation failed",
@@ -2706,6 +2706,7 @@ pub(crate) async fn probe_acp_profile_models(
                     name: choice.name,
                 })
                 .collect();
+            let initial_model = session.current_model_id().map(str::to_owned);
             let thinking_choices: Vec<holon_domain::AcpThinkingChoice> = session
                 .thinking_level_choices()
                 .into_iter()
@@ -2714,7 +2715,67 @@ pub(crate) async fn probe_acp_profile_models(
                     name: choice.name,
                 })
                 .collect();
+            let current_thinking_level = session.current_thinking_level().map(str::to_owned);
             let has_thinking_advertisement = session.has_thinking_level_advertisement();
+            let mut by_model = std::collections::BTreeMap::new();
+            if has_thinking_advertisement {
+                if let Some(model_id) = initial_model.as_deref() {
+                    by_model.insert(
+                        model_id.to_owned(),
+                        super::acp_model_cache::CachedModelThinkingEntry {
+                            choices: thinking_choices.clone(),
+                            default_level: current_thinking_level.clone(),
+                        },
+                    );
+                }
+                // Enumerate per-model thinking capabilities in the same read-only
+                // probe session so the UI never borrows one model's thinking tiers
+                // for another (e.g. Neon's `xhigh` on Carbon or Orchestrator).
+                const MAX_PROBE_MODEL_ENUMERATION: usize = 32;
+                if session.model_config_id().is_some() && models.len() > 1 {
+                    for model in models
+                        .iter()
+                        .filter(|m| Some(m.id.as_str()) != initial_model.as_deref())
+                        .take(MAX_PROBE_MODEL_ENUMERATION)
+                    {
+                        match client.select_session_model(&mut session, &model.id).await {
+                            Ok(_) => {
+                                if session.has_thinking_level_advertisement() {
+                                    let model_choices = session
+                                        .thinking_level_choices()
+                                        .into_iter()
+                                        .map(|choice| holon_domain::AcpThinkingChoice {
+                                            value: choice.value,
+                                            name: choice.name,
+                                        })
+                                        .collect();
+                                    let model_default =
+                                        session.current_thinking_level().map(str::to_owned);
+                                    by_model.insert(
+                                        model.id.clone(),
+                                        super::acp_model_cache::CachedModelThinkingEntry {
+                                            choices: model_choices,
+                                            default_level: model_default,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                let msg = error.to_string();
+                                tracing::debug!(
+                                    profile = %profile.spec.name,
+                                    model = %model.id,
+                                    error = %msg,
+                                    "ACP probe skipped per-model thinking enumeration"
+                                );
+                                if msg.contains("-32601") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let observation = if !models.is_empty()
                 || session.has_model_advertisement()
                 || !thinking_choices.is_empty()
@@ -2723,8 +2784,10 @@ pub(crate) async fn probe_acp_profile_models(
                 super::acp_model::AcpModelProbeObservation::Advertised(
                     super::acp_model::AcpProbeChoices {
                         models,
-                        current_model: session.current_model_id().map(str::to_owned),
+                        current_model: initial_model,
                         thinking_choices,
+                        current_thinking_level,
+                        by_model,
                         has_thinking_advertisement,
                     },
                 )
@@ -4012,12 +4075,9 @@ impl super::RuntimeHandle {
         let Some(cache_key) = session.bound_cache_key.clone() else {
             return error;
         };
-        let cached = self
-            .runtime_db()
-            .acp_profile_model_choices(&cache_key)
-            .await;
+        let cached = self.acp_model_cache().get(&cache_key);
         match cached {
-            Ok(Some(cached)) if !cached.models.is_empty() => {
+            Some(cached) if !cached.models.is_empty() => {
                 let choices = cached
                     .models
                     .iter()
@@ -4067,18 +4127,15 @@ impl super::RuntimeHandle {
                 || !thinking_choices.is_empty()
                 || has_thinking_adv
             {
-                if let Err(error) = self
-                    .runtime_db()
-                    .save_acp_profile_live_choices(
-                        cache_key,
-                        models,
-                        has_model_adv,
-                        current_model.clone(),
-                        thinking_choices,
-                        has_thinking_adv,
-                    )
-                    .await
-                {
+                if let Err(error) = self.acp_model_cache().save_live(
+                    cache_key,
+                    models,
+                    has_model_adv,
+                    current_model.clone(),
+                    thinking_choices,
+                    session.harness_default_thinking_level.clone(),
+                    has_thinking_adv,
+                ) {
                     tracing::warn!(
                         profile = %session.profile,
                         %error,

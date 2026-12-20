@@ -453,7 +453,7 @@ impl SessionInfo {
             .filter(|id| !id.is_empty())
     }
 
-    pub(crate) fn model_config_id(&self) -> Option<&str> {
+    pub fn model_config_id(&self) -> Option<&str> {
         model_config_option(&self.extra)?.get("id")?.as_str()
     }
 
