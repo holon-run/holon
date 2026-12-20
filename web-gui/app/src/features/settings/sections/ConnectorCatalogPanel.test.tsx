@@ -98,6 +98,12 @@ interface HarnessOptions {
   catalog?: Record<string, unknown>;
   packages?: Record<string, unknown>[];
   existingConnectorIds?: string[];
+  packageInstances?: Array<{
+    connectorId: string;
+    source: "official" | "custom";
+    id: string;
+    version: string;
+  }>;
   credentialStore?: CredentialStoreState;
   onOpenConnectors?: () => void;
   onInstalledCountChange?: (count: number) => void;
@@ -105,6 +111,7 @@ interface HarnessOptions {
   onUninstall?: (url: string) => { status?: number; body: unknown };
   onImport?: (body: Record<string, unknown>) => { status?: number; body: unknown };
   onPutConnector?: (connectorId: string, body: Record<string, unknown>) => unknown;
+  onGetConnector?: (connectorId: string) => unknown;
 }
 
 async function mountPanel(options: HarnessOptions = {}) {
@@ -115,7 +122,7 @@ async function mountPanel(options: HarnessOptions = {}) {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     requests.push({ method, url, body });
-    if (url === `${control}/connector-packages/catalog` && method === "GET") {
+    if (url.startsWith(`${control}/connector-packages/catalog`) && method === "GET") {
       return Response.json(options.catalog ?? catalogResponse);
     }
     if (url === `${control}/connector-packages` && method === "GET") {
@@ -176,6 +183,10 @@ async function mountPanel(options: HarnessOptions = {}) {
       }
       return Response.json({ source: "official", id: "billing", version: "1.0.0", removed: true });
     }
+    if (url.startsWith(`${control}/connectors/`) && method === "GET" && options.onGetConnector) {
+      const connectorId = decodeURIComponent(url.slice(`${control}/connectors/`.length));
+      return Response.json(options.onGetConnector(connectorId));
+    }
     if (url.startsWith(`${control}/connectors/`) && method === "PUT") {
       const connectorId = decodeURIComponent(url.slice(`${control}/connectors/`.length));
       const response = options.onPutConnector?.(connectorId, body as Record<string, unknown>) ?? {
@@ -208,6 +219,7 @@ async function mountPanel(options: HarnessOptions = {}) {
       <ConnectorCatalogPanel
         connection={connection}
         existingConnectorIds={options.existingConnectorIds ?? []}
+        packageInstances={options.packageInstances}
         credentialStore={
           options.credentialStore ?? {
             profiles: [
@@ -280,9 +292,9 @@ async function mountPanel(options: HarnessOptions = {}) {
 
   async function openInstalledTab() {
     const tab = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Installed packages"),
+      button.textContent?.includes("Local packages"),
     )!;
-    expect(tab, "Installed packages tab").toBeTruthy();
+    expect(tab, "Local packages tab").toBeTruthy();
     await act(async () => {
       tab.click();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -319,7 +331,7 @@ afterEach(() => {
 });
 
 describe("ConnectorCatalogPanel", () => {
-  it("discovers the official catalog, installs an exact version, and refresh never upgrades", async () => {
+  it("discovers the official catalog, prepares an exact version into configure modal, and refresh never upgrades", async () => {
     const panel = await mountPanel();
     expect(panel.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
       `GET ${control}/connector-packages/catalog`,
@@ -331,7 +343,7 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.container.textContent).toContain("GET /invoices (listInvoices)");
     expect(panel.container.textContent).toContain("POST /invoices (createInvoice)");
 
-    await panel.clickInRow("Billing API", "Install v1.0.0");
+    await panel.clickInRow("Billing API", "Use v1.0.0");
     const installRequests = panel.requests.filter(
       (request) => request.url === `${control}/connector-packages/install`,
     );
@@ -339,9 +351,16 @@ describe("ConnectorCatalogPanel", () => {
     expect(installRequests[0].method).toBe("POST");
     expect(installRequests[0].body).toEqual({ id: "billing", version: "1.0.0" });
     expect(JSON.stringify(installRequests[0].body)).not.toMatch(/token|secret|credential|profile/i);
+    // Preparing automatically opens the configure modal, without registering or granting anything yet.
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("Configure connector instance");
+    expect(dialog.textContent).toContain("billing v1.0.0");
+    await panel.click("Cancel", dialog);
+    expect(panel.container.querySelector('[role="dialog"]')).toBeNull();
     expect(panel.container.textContent).toContain("billing v1.0.0: installed");
     expect(panel.container.textContent).toContain("Installed");
-    // Installing stored only the package: no instance registration and no grant.
+    // Preparing stored only the package: no instance registration and no grant.
     expect(panel.requests.some((request) => request.url.startsWith(`${control}/connectors`))).toBe(false);
     expect(panel.requests.some((request) => request.url.includes("/binding"))).toBe(false);
     expect(panel.refresh).not.toHaveBeenCalled();
@@ -353,7 +372,7 @@ describe("ConnectorCatalogPanel", () => {
     expect(refreshRequests.some((request) => request.url.endsWith("/connector-packages/catalog"))).toBe(true);
     expect(refreshRequests.some((request) => request.url.endsWith("/connector-packages/install"))).toBe(false);
     expect(refreshRequests.some((request) => request.url.includes("/upgrade"))).toBe(false);
-    // v1.0.0 remains installed; v2.0.0 is still an explicit install option.
+    // v1.0.0 remains locally locked; latest v2.0.0 is still an explicit action.
     const billingRow = Array.from(panel.container.querySelectorAll(".settings-provider-row")).find(
       (row) =>
         row.textContent?.includes("Billing API") &&
@@ -362,14 +381,9 @@ describe("ConnectorCatalogPanel", () => {
     const billingButtons = Array.from(billingRow.querySelectorAll("button")).map((button) =>
       button.textContent?.trim(),
     );
-    expect(billingButtons).toContain("Install v2.0.0");
-    expect(billingButtons).not.toContain("Install v1.0.0");
+    expect(billingButtons).toContain("Add instance");
+    expect(billingButtons).toContain("Use v1.0.0");
     expect(billingRow.textContent).toContain("Installed");
-    expect(
-      Array.from(panel.container.querySelectorAll("button")).filter(
-        (button) => button.textContent?.trim() === "Install v1.0.0",
-      ),
-    ).toHaveLength(1);
   });
 
   it("registers an anonymous package instance without a credential profile", async () => {
@@ -1035,18 +1049,53 @@ describe("ConnectorCatalogPanel", () => {
     ).toHaveLength(1);
   });
 
-  it("offers an inline Configure now shortcut in the status banner right after installing a package", async () => {
-    const panel = await mountPanel();
-    await panel.clickInRow("Public Feed", "Install v1.0.0");
+  it("opens Configure directly on Add instance and surfaces an in-card Upgrade action for outdated instances", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto({ id: "billing", version: "1.0.0" })],
+      existingConnectorIds: ["billing"],
+      packageInstances: [
+        { connectorId: "billing", source: "official", id: "billing", version: "1.0.0" },
+      ],
+      onGetConnector: (connectorId) => ({
+        instance: {
+          connector_id: connectorId,
+          enabled: true,
+          transport: "package",
+          credential_profile: "billing-bearer",
+          binding_count: 1,
+        },
+        definition: {
+          transport: "package",
+          source: "official",
+          id: "billing",
+          version: "1.0.0",
+          enabled: true,
+          credential_profile: "billing-bearer",
+        },
+        bindings: [],
+        catalog: null,
+      }),
+    });
 
-    const feedback = panel.container.querySelector(".connector-catalog-feedback")!;
-    expect(feedback).toBeTruthy();
-    expect(feedback.textContent).toContain("public-feed v1.0.0: installed");
-
-    await panel.click("Configure now", feedback);
-    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    // Public Feed is not cached yet: clicking Add instance installs it and opens Configure directly.
+    await panel.clickInRow("Public Feed", "Add instance");
+    let dialog = panel.container.querySelector('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     expect(dialog.textContent).toContain("Configure connector instance");
     expect(dialog.textContent).toContain("public-feed");
+    await panel.click("Cancel", dialog);
+    expect(panel.container.querySelector('[role="dialog"]')).toBeNull();
+
+    // Billing API shows an in-card Upgrade prompt for the outdated billing@1.0.0 instance.
+    const billingCard = Array.from(panel.container.querySelectorAll(".settings-provider-row")).find(
+      (row) => row.textContent?.includes("Billing API"),
+    )!;
+    expect(billingCard.textContent).toContain("1 in use");
+    expect(billingCard.textContent).toContain("billing (v1.0.0 → v2.0.0)");
+    await panel.click("Upgrade", billingCard);
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("Manage package version");
+    expect(dialog.textContent).toContain("Current v1.0.0");
   });
 });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Globe, KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Terminal, Trash2, X } from "lucide-react";
+import { ArrowUpCircle, Globe, KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Terminal, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -10,6 +10,7 @@ import { createRuntimeClient } from "../../../runtime/client";
 import type {
   AgentSummary,
   ConnectorBindingUpsertInput,
+  ConnectorCatalog,
   ConnectorDefinitionConfig,
   ConnectorDetail,
   ConnectorSummary,
@@ -26,8 +27,12 @@ import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal
 import { ConnectorPresetPickerModal } from "./ConnectorPresetPickerModal";
 import { ConnectorVersionSwitchModal } from "./ConnectorVersionSwitchModal";
 import {
+  readCachedConnectorCatalog,
   readCachedConnectorDetails,
+  readCachedInstalledPackages,
+  writeCachedConnectorCatalog,
   writeCachedConnectorDetails,
+  writeCachedInstalledPackages,
 } from "./connector-catalog-cache";
 import {
   draftFromConnectorDefinition,
@@ -36,7 +41,11 @@ import {
   type CredentialFormDraft,
 } from "./connector-form-helpers";
 import { identifyConnectorPreset, type ConnectorPreset } from "./connector-presets";
-import { packageDefinitionOf } from "./connector-package-helpers";
+import {
+  localUpgradeTargets,
+  packageDefinitionOf,
+  upgradeTargets,
+} from "./connector-package-helpers";
 
 interface ConnectorsSettingsSectionProps {
   connection: RuntimeConnection;
@@ -104,7 +113,17 @@ export function ConnectorsSettingsSection({
   const [deleteTarget, setDeleteTarget] = useState<ConnectorSummary | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const catalogSectionRef = useRef<HTMLDivElement>(null);
-  const [versionTargetId, setVersionTargetId] = useState<string | null>(null);
+  const [versionTarget, setVersionTarget] = useState<{
+    connectorId: string;
+    targetVersion?: string;
+  } | null>(null);
+  const [cachedCatalog, setCachedCatalog] = useState<ConnectorCatalog | null>(
+    () => readCachedConnectorCatalog(connection.baseUrl)?.catalog ?? null,
+  );
+  const [cachedPackages, setCachedPackages] = useState<InstalledConnectorPackage[]>(
+    () => readCachedInstalledPackages(connection.baseUrl) ?? [],
+  );
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [mcpConfigureTarget, setMcpConfigureTarget] = useState<{
     pkg: InstalledConnectorPackage;
     existingInstance: {
@@ -119,6 +138,69 @@ export function ConnectorsSettingsSection({
     () => new Set(credentialStore.profiles.filter((p) => p.configured).map((p) => p.profile)),
     [credentialStore.profiles],
   );
+
+  const hasPackageConnectors = useMemo(
+    () =>
+      connectors.some(
+        (connector) =>
+          connector.transport === "package"
+          || Boolean(packageDefinitionOf(detailsById[connector.connectorId]?.definition)),
+      ),
+    [connectors, detailsById],
+  );
+
+  const catalogById = useMemo(
+    () => new Map((cachedCatalog?.connectors ?? []).map((entry) => [entry.id, entry])),
+    [cachedCatalog],
+  );
+
+  const computeUpgradeVersion = useCallback(
+    (
+      pkg: ReturnType<typeof packageDefinitionOf>,
+      catalogMap: ReadonlyMap<string, ConnectorCatalog["connectors"][number]>,
+      installedList: readonly InstalledConnectorPackage[],
+    ): string | undefined => {
+      if (!pkg) return undefined;
+      const targets =
+        pkg.source === "custom"
+          ? localUpgradeTargets(pkg, installedList)
+          : upgradeTargets(pkg.version, catalogMap.get(pkg.id));
+      return targets[0]?.version;
+    },
+    [],
+  );
+
+  async function handleCheckUpdates() {
+    setCheckingUpdates(true);
+    setActionError(undefined);
+    try {
+      const [freshCatalog, freshPackages] = await Promise.all([
+        client.getConnectorCatalog(),
+        client.listConnectorPackages(),
+      ]);
+      writeCachedConnectorCatalog(connection.baseUrl, freshCatalog);
+      writeCachedInstalledPackages(connection.baseUrl, freshPackages);
+      setCachedCatalog(freshCatalog);
+      setCachedPackages(freshPackages);
+      const nextCatalogById = new Map(freshCatalog.connectors.map((entry) => [entry.id, entry]));
+      let updatableCount = 0;
+      for (const connector of connectors) {
+        const pkg = packageDefinitionOf(detailsById[connector.connectorId]?.definition);
+        if (computeUpgradeVersion(pkg, nextCatalogById, freshPackages)) {
+          updatableCount += 1;
+        }
+      }
+      setStatusMessage(
+        updatableCount > 0
+          ? t("settings.connectors.catalog.updatesFound", { count: updatableCount })
+          : t("settings.connectors.catalog.updatesUpToDate"),
+      );
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }
 
   useEffect(() => {
     void onRefreshConnectors();
@@ -419,6 +501,19 @@ export function ConnectorsSettingsSection({
               <Library size={14} aria-hidden="true" />
               {t("settings.connectors.catalog.toggle")}
             </Button>
+            {hasPackageConnectors ? (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={checkingUpdates}
+                onClick={() => void handleCheckUpdates()}
+              >
+                <ArrowUpCircle size={14} aria-hidden="true" />
+                {checkingUpdates
+                  ? t("settings.connectors.catalog.checkingUpdates")
+                  : t("settings.connectors.catalog.checkUpdatesAction")}
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="secondary"
@@ -496,6 +591,11 @@ export function ConnectorsSettingsSection({
               const bindings = detail?.bindings ?? [];
               const packageDetail = packageDefinitionOf(detail?.definition);
               const isPackageBacked = connector.transport === "package" || Boolean(packageDetail);
+              const latestUpgradeVersion = computeUpgradeVersion(
+                packageDetail,
+                catalogById,
+                cachedPackages,
+              );
               const missingCredential = Boolean(
                 connector.credentialProfile && !configuredProfiles.has(connector.credentialProfile),
               );
@@ -745,13 +845,32 @@ export function ConnectorsSettingsSection({
                           {t("settings.connectors.package.configureMcpAction")}
                         </Button>
                       ) : null}
+                      {isPackageBacked && latestUpgradeVersion ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="accent"
+                          disabled={isBusy}
+                          onClick={() =>
+                            setVersionTarget({
+                              connectorId: connector.connectorId,
+                              targetVersion: latestUpgradeVersion,
+                            })
+                          }
+                        >
+                          <ArrowUpCircle size={14} aria-hidden="true" />
+                          {t("settings.connectors.catalog.upgradeAvailableBadge", {
+                            version: latestUpgradeVersion,
+                          })}
+                        </Button>
+                      ) : null}
                       {isPackageBacked ? (
                         <Button
                           type="button"
                           size="sm"
                           variant="secondary"
                           disabled={isBusy}
-                          onClick={() => setVersionTargetId(connector.connectorId)}
+                          onClick={() => setVersionTarget({ connectorId: connector.connectorId })}
                         >
                           <Library size={14} aria-hidden="true" />
                           {t("settings.connectors.package.versionsAction")}
@@ -802,14 +921,15 @@ export function ConnectorsSettingsSection({
         </div>
       ) : null}
 
-      {versionTargetId ? (
+      {versionTarget ? (
         <ConnectorVersionSwitchModal
-          key={versionTargetId}
-          connectorId={versionTargetId}
+          key={`${versionTarget.connectorId}:${versionTarget.targetVersion ?? ""}`}
+          connectorId={versionTarget.connectorId}
+          initialTargetVersion={versionTarget.targetVersion}
           connection={connection}
           credentialStore={credentialStore}
           onCommitted={onRefreshConnectors}
-          onClose={() => setVersionTargetId(null)}
+          onClose={() => setVersionTarget(null)}
         />
       ) : null}
 
