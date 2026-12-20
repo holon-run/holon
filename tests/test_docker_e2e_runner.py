@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from typing import Any
@@ -587,6 +588,226 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 with self.assertRaises(TimeoutError):
                     harness.wait_default_bootstrap_turn_settled(settle_timeout=0.0)
             capture.assert_called_once()
+
+    def test_wait_default_bootstrap_turn_timeout_includes_last_state_summary(
+        self,
+    ) -> None:
+        state = self._agent_state("awake_running", turn_index=1, run_id="run_1")
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._settle_harness(Path(directory))
+            with (
+                patch.object(harness, "request", return_value=state),
+                patch.object(runner.time, "sleep"),
+                patch.object(
+                    runner.time, "monotonic", side_effect=[0.0, 0.1, 2.0]
+                ),
+                patch.object(harness, "capture_logs") as capture,
+            ):
+                with self.assertRaises(TimeoutError) as caught:
+                    harness.wait_default_bootstrap_turn_settled(settle_timeout=1.0)
+            capture.assert_called_once()
+            self.assertIn("status=awake_running", str(caught.exception))
+            self.assertIn("turn_index=1", str(caught.exception))
+            self.assertIn("current_run_id=run_1", str(caught.exception))
+
+    @staticmethod
+    def _parked_bootstrap_state(
+        *,
+        turn_id: str = "turn_1",
+        terminal_kind: str = "deferred_to_fallback",
+        message: str = (
+            "Queued fallback turn on deepseek@default/deepseek-v4-flash; "
+            "fail_fast (payment_required, status=402): Anthropic request "
+            "failed with status 402 Payment Required: type=billing_error, "
+            "message=Insufficient Balance"
+        ),
+    ) -> dict:
+        terminal = {
+            "turn_id": turn_id,
+            "turn_index": 1,
+            "kind": terminal_kind,
+            "last_assistant_message": message,
+        }
+        return {
+            "agent": {
+                "agent": {
+                    "status": "awake_idle",
+                    "current_run_id": None,
+                    "turn_index": 1,
+                    "pending": 1,
+                    "last_turn_terminal": terminal,
+                }
+            },
+            "session": {
+                "current_run_id": None,
+                "pending_count": 1,
+                "last_turn": terminal,
+            },
+        }
+
+    def test_wait_default_bootstrap_turn_fails_fast_when_parked_beyond_budget(
+        self,
+    ) -> None:
+        state = self._parked_bootstrap_state()
+        not_before = (
+            datetime.now(timezone.utc) + timedelta(minutes=16)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        events_page = {
+            "events": [
+                {
+                    "type": "provider_queue_parked",
+                    "payload": {
+                        "reason": "chain_cooling",
+                        "untried_candidates": False,
+                        "not_before": not_before,
+                        "message_id": "msg_recovery",
+                    },
+                },
+                {
+                    "type": "provider_attempt_failed",
+                    "payload": {
+                        "turn_id": "turn_1",
+                        "failure_kind": "payment_required",
+                        "disposition": "fail_fast",
+                        "transport_diagnostics": {"status": 402},
+                    },
+                },
+                {
+                    "type": "turn_started",
+                    "payload": {"turn_id": "turn_1"},
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._settle_harness(Path(directory))
+            with (
+                patch.object(
+                    harness, "request", side_effect=[state, events_page]
+                ) as request,
+                patch.object(runner.time, "sleep") as sleep,
+                patch.object(harness, "capture_logs") as capture,
+            ):
+                with self.assertRaises(runner.BootstrapProviderFailure) as caught:
+                    harness.wait_default_bootstrap_turn_settled(
+                        settle_timeout=300.0
+                    )
+            self.assertEqual(request.call_count, 2)
+            sleep.assert_not_called()
+            capture.assert_called_once()
+            self.assertEqual(
+                caught.exception.failure_kind, "provider_bootstrap_parked"
+            )
+            error_text = str(caught.exception)
+            self.assertIn("payment_required", error_text)
+            self.assertIn("status=402", error_text)
+            self.assertIn("Insufficient Balance", error_text)
+            self.assertIn(not_before, error_text)
+            failed_evidence = json.loads(
+                (harness.evidence / "bootstrap-settle-failed-state.json").read_text()
+            )
+            self.assertEqual(failed_evidence["park_reason"], "chain_cooling")
+            self.assertEqual(failed_evidence["http_status"], 402)
+
+    def test_wait_default_bootstrap_turn_fails_fast_on_recovery_budget_exhausted(
+        self,
+    ) -> None:
+        state = self._parked_bootstrap_state()
+        events_page = {
+            "events": [
+                {
+                    "type": "provider_queue_parked",
+                    "payload": {
+                        "reason": "recovery_budget_exhausted",
+                        "untried_candidates": False,
+                        "not_before": None,
+                    },
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._settle_harness(Path(directory))
+            with (
+                patch.object(
+                    harness, "request", side_effect=[state, events_page]
+                ),
+                patch.object(runner.time, "sleep") as sleep,
+                patch.object(harness, "capture_logs") as capture,
+            ):
+                with self.assertRaises(runner.BootstrapProviderFailure) as caught:
+                    harness.wait_default_bootstrap_turn_settled(
+                        settle_timeout=300.0
+                    )
+            sleep.assert_not_called()
+            capture.assert_called_once()
+            self.assertIn("recovery_budget_exhausted", str(caught.exception))
+
+    def test_wait_default_bootstrap_turn_waits_for_short_cooldown_and_untried_fallback(
+        self,
+    ) -> None:
+        parked_state = self._parked_bootstrap_state()
+        settled_state = self._agent_state("awake_idle", turn_index=2)
+        short_not_before = (
+            datetime.now(timezone.utc) + timedelta(seconds=5)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        long_not_before = (
+            datetime.now(timezone.utc) + timedelta(minutes=16)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        for events in (
+            # Cooldown fits inside remaining 300s settle budget.
+            [
+                {
+                    "type": "provider_queue_parked",
+                    "payload": {
+                        "reason": "chain_cooling",
+                        "untried_candidates": False,
+                        "not_before": short_not_before,
+                    },
+                }
+            ],
+            # Another fallback candidate has not been tried yet.
+            [
+                {
+                    "type": "provider_queue_parked",
+                    "payload": {
+                        "reason": "chain_cooling",
+                        "untried_candidates": True,
+                        "not_before": long_not_before,
+                    },
+                }
+            ],
+            # A newer turn already started after an older parking event.
+            [
+                {"type": "turn_started", "payload": {"turn_id": "turn_2"}},
+                {
+                    "type": "provider_queue_parked",
+                    "payload": {
+                        "reason": "chain_cooling",
+                        "untried_candidates": False,
+                        "not_before": long_not_before,
+                    },
+                },
+            ],
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                harness = self._settle_harness(Path(directory))
+                with (
+                    patch.object(
+                        harness,
+                        "request",
+                        side_effect=[
+                            parked_state,
+                            {"events": events},
+                            settled_state,
+                        ],
+                    ) as request,
+                    patch.object(runner.time, "sleep") as sleep,
+                ):
+                    harness.wait_default_bootstrap_turn_settled(
+                        settle_timeout=300.0
+                    )
+                self.assertEqual(request.call_count, 3)
+                sleep.assert_called_once_with(1)
 
     def setUp(self) -> None:
         self.manifest = json.loads(runner.DEFAULT_MANIFEST.read_text())

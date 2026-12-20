@@ -140,6 +140,55 @@ class StartupGateClosed(Exception):
     """A startup state probe reached the listen-first router."""
 
 
+BOOTSTRAP_DEFERRED_TERMINAL_KINDS = frozenset(
+    {"deferred_to_fallback", "provider_failed_needs_recovery"}
+)
+
+
+class BootstrapProviderFailure(RuntimeError):
+    """Raised when the default bootstrap turn parks on an unrecoverable provider failure."""
+
+    def __init__(
+        self, message: str, *, failure_kind: str = "provider_bootstrap_parked"
+    ) -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
+
+
+def _format_bootstrap_state_summary(state: dict[str, Any] | None) -> str:
+    if not isinstance(state, dict):
+        return ""
+    agent = (state.get("agent") or {}).get("agent")
+    session = state.get("session")
+    if not isinstance(agent, dict):
+        return ""
+    pending = (
+        session.get("pending_count")
+        if isinstance(session, dict) and "pending_count" in session
+        else agent.get("pending")
+    )
+    parts = [
+        f"status={agent.get('status')}",
+        f"turn_index={agent.get('turn_index')}",
+        f"pending={pending}",
+    ]
+    if agent.get("current_run_id") is not None:
+        parts.append(f"current_run_id={agent.get('current_run_id')}")
+    last_turn = agent.get("last_turn_terminal") or (
+        session.get("last_turn") if isinstance(session, dict) else None
+    )
+    if isinstance(last_turn, dict):
+        if last_turn.get("kind"):
+            parts.append(f"last_turn_kind={last_turn['kind']}")
+        msg = last_turn.get("last_assistant_message")
+        if isinstance(msg, str) and msg.strip():
+            compact = " ".join(msg.split())
+            if len(compact) > 300:
+                compact = compact[:297] + "..."
+            parts.append(f"detail={compact}")
+    return ", ".join(parts)
+
+
 def run(
     args: list[str],
     *,
@@ -1681,6 +1730,140 @@ class CaseHarness:
                 time.sleep(0.25)
         self.wait_default_bootstrap_turn_settled()
 
+    def _bootstrap_parked_provider_failure(
+        self, state: dict[str, Any], *, remaining_seconds: float
+    ) -> dict[str, Any] | None:
+        agent = state["agent"]["agent"]
+        session = state.get("session") or {}
+        last_turn = agent.get("last_turn_terminal") or session.get("last_turn")
+        if not isinstance(last_turn, dict):
+            return None
+        terminal_kind = last_turn.get("kind")
+        if terminal_kind not in BOOTSTRAP_DEFERRED_TERMINAL_KINDS:
+            return None
+        try:
+            events_page = self.request(
+                "GET", self.agent_path("events?limit=50&order=desc")
+            )
+        except Exception:
+            return None
+        events = events_page.get("events") if isinstance(events_page, dict) else None
+        if not isinstance(events, list):
+            return None
+
+        deferred_turn_id = last_turn.get("turn_id")
+        parked_event: dict[str, Any] | None = None
+        attempt_failed_event: dict[str, Any] | None = None
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            event_type = event.get("type")
+            payload = event.get("payload") or {}
+            if parked_event is None:
+                if event_type == "turn_started":
+                    return None
+                if event_type == "provider_queue_parked":
+                    parked_event = event
+                    continue
+            else:
+                if (
+                    event_type == "provider_attempt_failed"
+                    and attempt_failed_event is None
+                ):
+                    if (
+                        not deferred_turn_id
+                        or payload.get("turn_id") == deferred_turn_id
+                    ):
+                        attempt_failed_event = event
+                        break
+                if event_type == "turn_started":
+                    if (
+                        not deferred_turn_id
+                        or payload.get("turn_id") == deferred_turn_id
+                    ):
+                        break
+
+        if parked_event is None:
+            return None
+        park_payload = parked_event.get("payload") or {}
+        reason = park_payload.get("reason")
+        untried_candidates = bool(park_payload.get("untried_candidates"))
+        not_before_raw = park_payload.get("not_before")
+        cooldown_remaining: float | None = None
+
+        if reason == "recovery_budget_exhausted":
+            pass
+        elif reason == "chain_cooling" and not untried_candidates:
+            if not isinstance(not_before_raw, str) or not not_before_raw.strip():
+                return None
+            try:
+                not_before_dt = rfc3339_seconds(not_before_raw)
+            except ValueError:
+                return None
+            cooldown_remaining = (
+                not_before_dt - datetime.now(timezone.utc)
+            ).total_seconds()
+            if cooldown_remaining <= max(remaining_seconds, 0.0):
+                return None
+        else:
+            return None
+
+        attempt_payload = (
+            (attempt_failed_event.get("payload") or {})
+            if attempt_failed_event is not None
+            else {}
+        )
+        transport = attempt_payload.get("transport_diagnostics") or {}
+        provider_failure_kind = attempt_payload.get("failure_kind")
+        http_status = transport.get("status")
+        detail_parts = [
+            f"terminal_kind={terminal_kind}",
+            f"park_reason={reason}",
+        ]
+        if provider_failure_kind:
+            detail_parts.append(f"failure_kind={provider_failure_kind}")
+        if http_status is not None:
+            detail_parts.append(f"status={http_status}")
+        if not_before_raw:
+            detail_parts.append(f"not_before={not_before_raw}")
+        if cooldown_remaining is not None:
+            detail_parts.append(
+                f"cooldown_remaining={cooldown_remaining:.0f}s > "
+                f"settle_remaining={max(remaining_seconds, 0.0):.0f}s"
+            )
+        last_message = last_turn.get("last_assistant_message")
+        compact_message = (
+            " ".join(last_message.split())
+            if isinstance(last_message, str) and last_message.strip()
+            else ""
+        )
+        if len(compact_message) > 500:
+            compact_message = compact_message[:497] + "..."
+        message = (
+            f"default bootstrap turn for agent {self.agent_id} parked on "
+            f"provider failure ({', '.join(detail_parts)})"
+        )
+        if compact_message:
+            message = f"{message}: {compact_message}"
+        return {
+            "agent_id": self.agent_id,
+            "terminal_kind": terminal_kind,
+            "park_reason": reason,
+            "untried_candidates": untried_candidates,
+            "not_before": not_before_raw,
+            "cooldown_remaining_seconds": (
+                round(cooldown_remaining, 3)
+                if cooldown_remaining is not None
+                else None
+            ),
+            "settle_remaining_seconds": round(max(remaining_seconds, 0.0), 3),
+            "provider_failure_kind": provider_failure_kind,
+            "http_status": http_status,
+            "parked_event": parked_event,
+            "provider_attempt_failed_event": attempt_failed_event,
+            "message": message,
+        }
+
     def wait_default_bootstrap_turn_settled(
         self, *, settle_timeout: float | None = None, missing_grace: float = 10.0
     ) -> None:
@@ -1708,11 +1891,12 @@ class CaseHarness:
         while time.monotonic() < deadline:
             last_state = self.request("GET", self.agent_path("state"))
             agent = last_state["agent"]["agent"]
-            idle = (
+            pending_count = int(last_state["session"]["pending_count"])
+            at_rest = (
                 agent["status"] in TERMINAL_STATUSES
                 and agent.get("current_run_id") is None
-                and int(last_state["session"]["pending_count"]) == 0
             )
+            idle = at_rest and pending_count == 0
             if idle:
                 if idle_since is None:
                     idle_since = time.monotonic()
@@ -1733,12 +1917,35 @@ class CaseHarness:
                     return
             else:
                 idle_since = None
+                if (
+                    at_rest
+                    and pending_count > 0
+                    and int(agent["turn_index"]) >= 1
+                ):
+                    parked_failure = self._bootstrap_parked_provider_failure(
+                        last_state,
+                        remaining_seconds=deadline - time.monotonic(),
+                    )
+                    if parked_failure is not None:
+                        write_json(
+                            self.evidence / "bootstrap-settle-failed-state.json",
+                            {
+                                "state": last_state,
+                                **parked_failure,
+                            },
+                        )
+                        self.capture_logs()
+                        raise BootstrapProviderFailure(
+                            parked_failure["message"]
+                        )
             time.sleep(1)
         write_json(self.evidence / "bootstrap-settle-timeout-state.json", last_state)
         self.capture_logs()
+        summary = _format_bootstrap_state_summary(last_state)
+        detail = f" ({summary})" if summary else ""
         raise TimeoutError(
             f"default bootstrap turn did not settle for agent {self.agent_id} "
-            f"within {timeout:.0f}s"
+            f"within {timeout:.0f}s{detail}"
         )
 
     def wait_readiness(self) -> None:
@@ -9215,6 +9422,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if isinstance(error, TimeoutError):
                 failure_kind = "case_timeout"
+            elif isinstance(error, BootstrapProviderFailure):
+                failure_kind = error.failure_kind
             (harness.evidence / "failure.txt").write_text(error_text + "\n")
             try:
                 harness.capture_context("failure")
