@@ -23,6 +23,22 @@ pub(crate) async fn execute(
     let args: ListWorkItemsArgs = parse_tool_args(NAME, input)?;
     let filter = args.filter.unwrap_or(ListWorkItemsFilter::All);
     let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let result = query(runtime, filter, limit, args.include_todo_list).await?;
+    let summary = format!(
+        "Returned {} of {} matching work items.",
+        result.returned, result.total_matching
+    );
+    let mut result = serialize_success(NAME, &result)?;
+    result.envelope.summary_text = Some(summary);
+    Ok(result)
+}
+
+pub(crate) async fn query(
+    runtime: &RuntimeHandle,
+    filter: ListWorkItemsFilter,
+    limit: usize,
+    include_todo_list: bool,
+) -> Result<ListWorkItemsResult> {
     let mut snapshot = runtime.capture_work_query_snapshot().await?;
     let context = query_context_from_work_items(&snapshot.state, &snapshot.items);
     let matching = std::mem::take(&mut snapshot.items)
@@ -47,30 +63,21 @@ pub(crate) async fn execute(
                 runtime,
                 &context,
                 record,
-                args.include_todo_list,
+                include_todo_list,
                 delivery_summaries.as_ref(),
                 Some(projection),
             )
             .await?,
         );
     }
-    let summary = format!(
-        "Returned {} of {total_matching} matching work items.",
-        work_items.len()
-    );
-    let mut result = serialize_success(
-        NAME,
-        &ListWorkItemsResult {
-            context,
-            filter,
-            returned: work_items.len(),
-            total_matching,
-            limit,
-            work_items,
-        },
-    )?;
-    result.envelope.summary_text = Some(summary);
-    Ok(result)
+    Ok(ListWorkItemsResult {
+        context,
+        filter,
+        returned: work_items.len(),
+        total_matching,
+        limit,
+        work_items,
+    })
 }
 
 fn matches_filter(

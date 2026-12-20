@@ -1932,6 +1932,7 @@ pub enum WorkItemListFilter {
     All,
     Current,
     Open,
+    Completing,
     Completed,
     Queued,
     Yielded,

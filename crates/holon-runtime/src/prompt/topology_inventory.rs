@@ -171,10 +171,6 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::CREATE_WORK_ITEM,
             tn::UPDATE_WORK_ITEM,
             tn::COMPLETE_WORK_ITEM,
-            tn::GET_WORK_ITEM,
-            tn::LIST_WORK_ITEMS,
-            tn::TASK_STATUS,
-            tn::TASK_STOP,
         ],
     );
 

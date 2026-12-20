@@ -5468,15 +5468,17 @@ async fn handle_work_item_command(config: &AppConfig, command: WorkItemCommands)
             agent,
         } => {
             let agent = cli_target_agent(config, agent)?;
-            let value = serde_json::to_value(
-                client
-                    .agent_work_items(&agent, limit, &format!("{filter:?}").to_lowercase())
-                    .await?,
-            )?;
+            let possible_filter = filter
+                .to_possible_value()
+                .expect("all WorkItemListFilter variants have a CLI value");
+            let filter = possible_filter.get_name();
+            let value =
+                serde_json::to_value(client.agent_work_items(&agent, limit, filter).await?)?;
             match output {
                 AgentOutputFormat::Json => print_json(&value),
                 AgentOutputFormat::Text => {
-                    if let Some(items) = value.as_array() {
+                    if let Some(items) = value.get("work_items").and_then(|items| items.as_array())
+                    {
                         for item in items {
                             println!(
                                 "{}\t{}",
@@ -5488,7 +5490,8 @@ async fn handle_work_item_command(config: &AppConfig, command: WorkItemCommands)
                     Ok(())
                 }
                 AgentOutputFormat::Auto if std::io::stdout().is_terminal() => {
-                    if let Some(items) = value.as_array() {
+                    if let Some(items) = value.get("work_items").and_then(|items| items.as_array())
+                    {
                         for item in items {
                             println!(
                                 "{}\t{}",

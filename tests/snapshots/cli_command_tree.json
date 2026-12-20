@@ -6154,6 +6154,7 @@
           "all",
           "current",
           "open",
+          "completing",
           "completed",
           "queued",
           "yielded",
