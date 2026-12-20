@@ -239,6 +239,7 @@ enum QueueHeadNoProgressCause {
     HardBlocker(CanonicalClaimHardBlocker),
     ReplanExhausted,
     InterruptedReplaySourceInvalid,
+    MandatoryToolExecutionEvidenceMissing,
 }
 
 impl QueueHeadNoProgressCause {
@@ -246,7 +247,9 @@ impl QueueHeadNoProgressCause {
         match self {
             Self::RetainedAuthority { scenario_class, .. } => Some(*scenario_class),
             Self::HardBlocker(blocker) => Some(blocker.scenario_class),
-            Self::ReplanExhausted | Self::InterruptedReplaySourceInvalid => None,
+            Self::ReplanExhausted
+            | Self::InterruptedReplaySourceInvalid
+            | Self::MandatoryToolExecutionEvidenceMissing => None,
         }
     }
 
@@ -256,6 +259,9 @@ impl QueueHeadNoProgressCause {
             Self::HardBlocker(blocker) => blocker.blocker_code,
             Self::ReplanExhausted => "canonical_claim_replan_exhausted",
             Self::InterruptedReplaySourceInvalid => "interrupted_replay_source_invalid",
+            Self::MandatoryToolExecutionEvidenceMissing => {
+                "mandatory_tool_execution_evidence_missing"
+            }
         }
     }
 }
@@ -1680,9 +1686,31 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             ControlFlow::Continue(source) => source,
             ControlFlow::Break(outcome) => return Ok(outcome),
         };
-        let claim = match self.plan_message(candidate, source).await? {
-            ControlFlow::Continue(claim) => claim,
-            ControlFlow::Break(outcome) => return Ok(outcome),
+        let claim = match self.plan_message(candidate.clone(), source).await {
+            Ok(ControlFlow::Continue(claim)) => claim,
+            Ok(ControlFlow::Break(outcome)) => return Ok(outcome),
+            Err(error)
+                if error
+                    .downcast_ref::<super::resident_input_evidence::InputEvidenceReadError>()
+                    .is_some_and(|error| {
+                        matches!(
+                            error,
+                            super::resident_input_evidence::InputEvidenceReadError::MissingMandatory(
+                                key
+                            ) if key.family
+                                == super::resident_input_evidence::InputEvidenceFamily::ToolExecution
+                        )
+                    }) =>
+            {
+                return Ok(PrepareMessageOutcome::Poll(
+                    self.defer_or_quarantine_queue_head(
+                        &candidate,
+                        QueueHeadNoProgressCause::MandatoryToolExecutionEvidenceMissing,
+                    )
+                    .await?,
+                ));
+            }
+            Err(error) => return Err(error),
         };
         let outcome = self.commit_message_claim(claim).await?;
         // Replans refund the cfg permit; only a real claimed dispatch consumes it.
@@ -7441,6 +7469,9 @@ mod tests {
             "interrupted_replay_source_invalid" => {
                 QueueHeadNoProgressCause::InterruptedReplaySourceInvalid
             }
+            "mandatory_tool_execution_evidence_missing" => {
+                QueueHeadNoProgressCause::MandatoryToolExecutionEvidenceMissing
+            }
             other => panic!("unknown queue-head no-progress test cause: {other}"),
         }
     }
@@ -8678,6 +8709,7 @@ mod tests {
             "canonical_activation_scenario_unresolved",
             "canonical_claim_replan_exhausted",
             "interrupted_replay_source_invalid",
+            "mandatory_tool_execution_evidence_missing",
         ] {
             let dir = tempdir().unwrap();
             let workspace = tempdir().unwrap();

@@ -239,6 +239,37 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         // Do not copy outer error contexts that may contain rejected evidence.
         return rejection.descriptor();
     }
+    if let Some(missing) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>()
+    }) {
+        if let crate::runtime::resident_input_evidence::InputEvidenceReadError::MissingMandatory(
+            key,
+        ) = missing
+        {
+            if key.family
+                == crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution
+            {
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "input_evidence_tool_execution_missing".to_string(),
+                    retryable: false,
+                    operator_message: format!(
+                        "mandatory input evidence is missing: tool_execution:{}",
+                        sanitize_runtime_error_text(&key.id)
+                    ),
+                    recovery_hint: Some(
+                        "Inspect the retention/snapshot tombstone chain and quarantine the affected queue entry; do not retry the same input automatically"
+                            .to_string(),
+                    ),
+                    safe_context: BTreeMap::from([(
+                        "tool_execution_id".to_string(),
+                        sanitize_runtime_error_text(&key.id),
+                    )]),
+                    source_chain: Vec::new(),
+                };
+            }
+        }
+    }
     if let Some(rejection) = error.downcast_ref::<ProviderRoundLimitExceeded>() {
         // Only the typed enum and bounded numeric evidence are safe here;
         // the rejected response itself must not be echoed anywhere.
