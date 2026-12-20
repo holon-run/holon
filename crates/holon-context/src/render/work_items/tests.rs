@@ -67,7 +67,7 @@ fn candidates_follow_prepared_ranking_and_omit_unreported_completion() {
         Some("current"),
         |record| {
             (record.id == "reported").then_some(CompletionReport {
-                text: "First line\nSecond line",
+                text: "<state_anchor>Goal: inspect runtime</state_anchor>\nFirst line\nSecond line",
                 brief_id: Some("report"),
             })
         },

@@ -894,7 +894,7 @@ fn footprint_block_is_bounded_filters_failed_work_item_calls_and_preserves_ancho
 }
 
 #[test]
-fn state_anchor_notice_respects_75_percent_bounds_single_round_tool_guard_and_3_round_cooldown() {
+fn state_anchor_notice_respects_75_percent_bounds_single_round_tool_guard_and_epoch_cooldown() {
     let frame = fixture_prompt_frame();
     let constraints = TurnLocalCompactionConstraints::default();
     let one_round = vec![exec_tool_round(1, "One round.", &"x".repeat(800))];
@@ -988,13 +988,15 @@ fn state_anchor_notice_respects_75_percent_bounds_single_round_tool_guard_and_3_
     };
     assert!(at_75.state_anchor_notice_injected);
     assert_eq!(notice.last_notice_round, Some(3));
+    assert_eq!(notice.last_notice_epoch, Some(0));
 
-    // 3. After >= 3 rounds cooldown (round 6 >= 3 + 3), notice is allowed again!
+    // 3. The same warning zone does not receive repeated notices in one epoch,
+    // even after the old three-round cooldown has elapsed.
     let mut six_rounds = two_rounds.clone();
     six_rounds.push(exec_tool_round(3, "R3", "ok"));
     six_rounds.push(exec_tool_round(4, "R4", "ok"));
     six_rounds.push(exec_tool_round(5, "R5", "ok"));
-    let TurnLocalProjectionOutcome::Projection(after_cooldown) =
+    let TurnLocalProjectionOutcome::Projection(same_epoch) =
         build_turn_local_projection_with_hysteresis(
             &frame,
             &six_rounds,
@@ -1019,8 +1021,40 @@ fn state_anchor_notice_respects_75_percent_bounds_single_round_tool_guard_and_3_
         panic!("expected projection");
     };
     assert!(
-        after_cooldown.state_anchor_notice_injected,
-        "notice must be re-allowed once >= 3 rounds have elapsed"
+        !same_epoch.state_anchor_notice_injected,
+        "warning-zone notices must not repeat within one compaction epoch"
+    );
+
+    // 4. A new compaction epoch permits one fresh notice.
+    cut.epoch = 1;
+    let TurnLocalProjectionOutcome::Projection(after_epoch) =
+        build_turn_local_projection_with_hysteresis(
+            &frame,
+            &six_rounds,
+            &[],
+            TurnLocalProjectionOptions {
+                request_prompt_budget: 4_000,
+                compaction_trigger_budget: trigger_budget,
+                keep_recent_budget: 500,
+                tool_output_budget: 2_500,
+                active_tail_tool_output_trigger: Some(usize::MAX),
+                allow_state_anchor_notice: true,
+                remote_window_effective_tokens: None,
+            },
+            None,
+            None,
+            &constraints,
+            &mut cut,
+            &mut notice,
+            |_, _| 1_600,
+        )
+    else {
+        panic!("expected projection");
+    };
+    assert!(
+        after_epoch.state_anchor_notice_injected,
+        "a new compaction epoch must permit one fresh warning notice"
     );
     assert_eq!(notice.last_notice_round, Some(6));
+    assert_eq!(notice.last_notice_epoch, Some(1));
 }

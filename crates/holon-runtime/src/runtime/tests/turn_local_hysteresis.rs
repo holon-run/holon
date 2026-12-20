@@ -130,7 +130,9 @@ impl AgentProvider for HysteresisLoopProvider {
         if round > self.total_tool_rounds {
             return Ok(ProviderTurnResponse {
                 blocks: vec![ModelBlock::Text {
-                    text: format!("Completed after {round} rounds."),
+                    text: format!(
+                        "<state_anchor> </state_anchor>\nCompleted after {round} rounds."
+                    ),
                 }],
                 stop_reason: Some("end_turn".into()),
                 input_tokens: actual_input,
@@ -236,6 +238,13 @@ async fn thirty_plus_round_prompt_budget_hysteresis_recovers_calibration_and_fre
         .await
         .unwrap();
     assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
+    assert_eq!(outcome.final_text, "Completed after 36 rounds.");
+    assert!(runtime
+        .storage()
+        .read_recent_briefs(10)
+        .unwrap()
+        .iter()
+        .all(|brief| !brief.text.contains("state_anchor")));
     assert_eq!(*provider.calls.lock().await, 36);
 
     let events = runtime

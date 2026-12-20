@@ -1,6 +1,6 @@
 use super::*;
 use crate::history::{
-    render_recent_tool_execution_rollup,
+    assistant_round_text_preview, render_recent_tool_execution_rollup,
     render_turn_record_projection_with_transcript_from_snapshot,
     render_turn_records_with_budget_from_snapshot, RecentTurnProjectionMode,
 };
@@ -8,6 +8,82 @@ use holon_domain::{
     BriefKind, ToolCommandProjection, ToolContextProjection, ToolExecutionStatus, TranscriptEntry,
     TranscriptEntryKind, TurnTriggerSummary,
 };
+
+#[test]
+fn recent_history_hides_internal_state_anchor_blocks() {
+    let entry = TranscriptEntry::new(
+        "default",
+        TranscriptEntryKind::AssistantRound,
+        Some(1),
+        None,
+        json!({
+            "blocks": [{
+                "type": "text",
+                "text": "<state_anchor>Goal: inspect runtime</state_anchor>\nVisible result"
+            }]
+        }),
+    );
+
+    assert_eq!(
+        assistant_round_text_preview(&entry).as_deref(),
+        Some("Visible result")
+    );
+}
+
+#[test]
+fn recent_history_hides_state_anchor_blocks_from_briefs() {
+    let turn_id = "turn-anchor-brief";
+    let mut operator = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Inspect the runtime.".into(),
+        },
+    );
+    operator.turn_id = Some(turn_id.into());
+
+    let mut brief = BriefRecord::new(
+        "default",
+        BriefKind::Result,
+        "<state_anchor>Goal: inspect runtime</state_anchor>\nVisible brief result",
+        Some(operator.id.clone()),
+        None,
+    );
+    brief.id = "brief-anchor-brief".into();
+    brief.turn_id = Some(turn_id.into());
+
+    let mut turn = TurnRecord::new("default", turn_id, 1);
+    turn.input_message_ids = vec![operator.id.clone()];
+    turn.produced_brief_ids = vec![brief.id.clone()];
+    turn.trigger = Some(TurnTriggerSummary::from_message(&operator));
+
+    let fixture = Fixture {
+        messages: vec![operator],
+        briefs: vec![brief],
+        ..Fixture::default()
+    };
+    let rendered = render_turn_record_projection_with_transcript_from_snapshot(
+        &fixture,
+        &turn,
+        &fixture.messages,
+        &fixture.briefs,
+        &[] as &[ToolContextProjection],
+        &[] as &[TranscriptEntry],
+        None,
+        RecentTurnProjectionMode::Continuity,
+        20_000,
+    )
+    .unwrap();
+
+    assert!(rendered.contains("Visible brief result"));
+    assert!(!rendered.contains("state_anchor"));
+}
 
 fn observed_tool(id: &str, name: &str, summary: &str, turn_id: &str) -> ToolContextProjection {
     ToolContextProjection {
