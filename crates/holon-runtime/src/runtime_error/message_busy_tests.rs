@@ -1,4 +1,7 @@
 use super::*;
+use crate::runtime::resident_input_evidence::{
+    InputEvidenceFamily, InputEvidenceKey, InputEvidenceReadError,
+};
 use holon_storage::persistence::{mark_persistence_failure, PersistenceFailurePhase as Phase};
 
 #[derive(Debug, thiserror::Error)]
@@ -11,6 +14,28 @@ fn busy() -> AnyhowError {
         Some("SQL secret".into()),
     )
     .into()
+}
+
+#[test]
+fn missing_mandatory_tool_evidence_is_non_retryable_and_safe() {
+    let error: AnyhowError = InputEvidenceReadError::MissingMandatory(InputEvidenceKey::new(
+        InputEvidenceFamily::ToolExecution,
+        "tool-execution-42",
+    ))
+    .into();
+    let descriptor = describe_runtime_error(&error);
+
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Storage);
+    assert_eq!(descriptor.code, "input_evidence_tool_execution_missing");
+    assert!(!descriptor.retryable);
+    assert_eq!(
+        descriptor.safe_context.get("tool_execution_id"),
+        Some(&"tool-execution-42".to_string())
+    );
+    assert!(descriptor
+        .recovery_hint
+        .as_deref()
+        .is_some_and(|hint| hint.contains("quarantine")));
 }
 
 fn rollback(err: AnyhowError) -> AnyhowError {

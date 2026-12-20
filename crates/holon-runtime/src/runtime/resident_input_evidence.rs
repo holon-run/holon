@@ -627,6 +627,8 @@ pub(crate) struct CapturedInputEvidence {
 pub(crate) enum InputEvidenceReadError {
     #[error("input evidence was not prepared: {0:?}")]
     NeedsPreparation(InputEvidenceKey),
+    #[error("mandatory input evidence is unavailable: {0:?}")]
+    MissingMandatory(InputEvidenceKey),
     #[error("input evidence window was not prepared for the requested policy")]
     WindowNotPrepared,
 }
@@ -1901,11 +1903,7 @@ impl ResidentInputEvidence {
                 {
                     continue;
                 }
-                anyhow::bail!(
-                    "mandatory evidence unavailable: {}:{}",
-                    key.family.as_str(),
-                    key.id
-                );
+                return Err(InputEvidenceReadError::MissingMandatory(key.clone()).into());
             }
         }
         for proof in &coverage.completion_source_observations {
