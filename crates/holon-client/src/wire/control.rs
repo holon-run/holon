@@ -925,46 +925,7 @@ pub struct ModelConfigMigrationReport {
 }
 
 #[cfg(test)]
-mod create_request_tests {
-    use super::CreateAgentRequest;
-    use serde_json::json;
-
-    #[test]
-    fn create_agent_request_preserves_driver_selection_and_legacy_omission() {
-        let legacy: CreateAgentRequest =
-            serde_json::from_value(json!({"template": "helper"})).unwrap();
-        let encoded = serde_json::to_value(legacy).unwrap();
-        assert!(encoded.get("execution_driver").is_none());
-        assert!(encoded.get("acp_model").is_none());
-
-        let driver = json!({"kind": "acp", "harness_profile": "custom", "role": "reviewer"});
-        let request: CreateAgentRequest = serde_json::from_value(json!({
-            "execution_driver": driver, "acp_model": "model-a"
-        }))
-        .unwrap();
-        let encoded = serde_json::to_value(request).unwrap();
-        assert_eq!(encoded["execution_driver"], driver);
-        assert_eq!(encoded["acp_model"], "model-a");
-    }
-}
+mod create_request_tests;
 
 #[cfg(test)]
-mod delete_request_compat_tests {
-    use super::DeleteAgentRequest;
-
-    #[test]
-    fn delete_agent_request_accepts_legacy_cascade_private_children_alias() {
-        let legacy: DeleteAgentRequest =
-            serde_json::from_str(r#"{"cascade_private_children": true}"#).unwrap();
-        assert!(legacy.cascade_supervised_children);
-        assert!(!legacy.archive);
-        assert_eq!(legacy.expected_incarnation, None);
-
-        let canonical: DeleteAgentRequest =
-            serde_json::from_str(r#"{"cascade_supervised_children": true}"#).unwrap();
-        assert!(canonical.cascade_supervised_children);
-        let encoded = serde_json::to_value(&canonical).unwrap();
-        assert_eq!(encoded["cascade_supervised_children"], true);
-        assert!(encoded.get("cascade_private_children").is_none());
-    }
-}
+mod delete_request_compat_tests;

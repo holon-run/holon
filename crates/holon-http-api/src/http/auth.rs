@@ -31,119 +31,7 @@ fn oauth_device_login_config(
 }
 
 #[cfg(test)]
-mod oauth_device_login_tests {
-    use super::*;
-
-    #[test]
-    fn oauth_device_login_config_resolves_profiles_and_rejects_unsupported_providers() {
-        for (case, provider, profile, client_id, expected_client_id, expected_profile) in [
-            (
-                "copilot_custom",
-                "github-copilot",
-                Some("copilot-work"),
-                Some("own-oauth-app"),
-                Some("own-oauth-app"),
-                Some("copilot-work"),
-            ),
-            (
-                "copilot_client_only",
-                "github-copilot",
-                None,
-                Some("own-oauth-app"),
-                Some("own-oauth-app"),
-                None,
-            ),
-            (
-                "copilot_default",
-                "github-copilot",
-                None,
-                None,
-                None,
-                Some("github-copilot"),
-            ),
-            (
-                "codex_custom",
-                "openai-codex",
-                Some("codex-work"),
-                None,
-                None,
-                Some("codex-work"),
-            ),
-            ("codex_default", "openai-codex", None, None, None, None),
-        ] {
-            let auth = (profile.is_some() || client_id.is_some()).then(|| {
-                crate::config::ProviderAuthConfig {
-                    profile: profile.map(str::to_string),
-                    client_id: client_id.map(str::to_string),
-                    ..Default::default()
-                }
-            });
-            let (config, resolved_profile) = oauth_device_login_config(provider, auth.as_ref())
-                .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err}"));
-            assert!(!config.client_id.is_empty(), "case={case}");
-            if let Some(expected) = expected_client_id {
-                assert_eq!(config.client_id, expected, "case={case}");
-            }
-            assert_eq!(
-                resolved_profile,
-                expected_profile.unwrap_or(config.profile_name),
-                "case={case}"
-            );
-        }
-
-        let err = oauth_device_login_config("anthropic", None)
-            .expect_err("case=unsupported_provider: expected rejection");
-        assert!(
-            err.to_string()
-                .contains("does not support OAuth device login"),
-            "case=unsupported_provider: {err}"
-        );
-    }
-
-    #[test]
-    fn resolved_default_endpoint_auth_is_used_for_device_login() {
-        for provider in ["github-copilot", "openai-codex"] {
-            for root_override in [false, true] {
-                let mut stored = crate::config::HolonConfigFile::default();
-                crate::config::set_config_key(
-                    &mut stored,
-                    &format!("providers.{provider}.auth.client_id"),
-                    "root-client",
-                )
-                .unwrap();
-                let id = crate::config::ProviderId::parse(provider).unwrap();
-                let configured = stored.providers.get_mut(&id).unwrap();
-                if root_override {
-                    configured.auth.profile = Some("root-profile".into());
-                } else {
-                    configured.auth.client_id = None;
-                }
-                let mut endpoint_auth = configured.auth.clone();
-                endpoint_auth.client_id = Some("endpoint-client".into());
-                endpoint_auth.profile = Some("endpoint-profile".into());
-                configured.endpoints.insert(
-                    crate::config::ProviderEndpointId::default_endpoint(),
-                    crate::config::ProviderEndpointConfigFile {
-                        auth: Some(endpoint_auth),
-                        ..Default::default()
-                    },
-                );
-                let registry = crate::config::resolve_provider_registry(
-                    &stored,
-                    &HashMap::new(),
-                    &crate::config::CredentialStoreFile::default(),
-                )
-                .unwrap();
-                let (config, profile) =
-                    oauth_device_login_config(provider, Some(&registry[&id].auth)).unwrap();
-                assert_eq!(profile, "endpoint-profile");
-                if provider == "github-copilot" {
-                    assert_eq!(config.client_id, "endpoint-client");
-                }
-            }
-        }
-    }
-}
+mod oauth_device_login_tests;
 
 fn validate_native_pkce_method(method: Option<&str>) -> Result<(), (StatusCode, Json<Value>)> {
     if method.is_some_and(|method| method != "S256") {
@@ -153,26 +41,7 @@ fn validate_native_pkce_method(method: Option<&str>) -> Result<(), (StatusCode, 
 }
 
 #[cfg(test)]
-mod native_oidc_tests {
-    use super::*;
-
-    #[test]
-    fn native_oidc_clients_use_only_fixed_callback_uris() {
-        for (client, expected) in [
-            (None, "run.holon.android://oidc/callback"),
-            (Some("android"), "run.holon.android://oidc/callback"),
-            (Some("ios"), "run.holon.ios://oidc/callback"),
-        ] {
-            assert_eq!(native_oidc_redirect_uri(client).unwrap(), expected);
-        }
-        for client in ["unknown", "", "IOS", "https://example.com/callback"] {
-            assert_eq!(
-                native_oidc_redirect_uri(Some(client)).unwrap_err().0,
-                StatusCode::BAD_REQUEST
-            );
-        }
-    }
-}
+mod native_oidc_tests;
 
 fn native_oidc_redirect_uri(
     client: Option<&str>,
@@ -788,84 +657,10 @@ pub async fn start_codex_device_login(
 }
 
 #[cfg(test)]
-mod pairing_tests {
-    use super::*;
-
-    #[test]
-    fn native_pkce_rejects_explicit_downgrade() {
-        assert!(validate_native_pkce_method(None).is_ok());
-        assert!(validate_native_pkce_method(Some("S256")).is_ok());
-        for method in ["plain", "", "s256", "unknown"] {
-            assert_eq!(
-                validate_native_pkce_method(Some(method)).unwrap_err().0,
-                StatusCode::BAD_REQUEST
-            );
-        }
-    }
-
-    #[test]
-    fn ticket_is_single_use_expires_and_is_bounded() {
-        let mut tickets = PairingTickets::default();
-        let now = Utc::now();
-        let (ticket, expiry) = tickets.issue(now).unwrap();
-        assert_eq!(expiry, now + PAIRING_TTL);
-        assert!(!tickets.expires.contains_key(&ticket));
-        assert!(tickets.consume(&ticket, now));
-        assert!(!tickets.consume(&ticket, now));
-
-        let (expired, _) = tickets.issue(now).unwrap();
-        assert!(!tickets.consume(&expired, now + PAIRING_TTL));
-        for _ in 0..MAX_PAIRING_TICKETS {
-            assert!(tickets.issue(now).is_some());
-        }
-        assert!(tickets.issue(now).is_none());
-        assert!(tickets.issue(now + PAIRING_TTL).is_some());
-    }
-
-    #[test]
-    fn concurrent_redemption_has_only_one_winner() {
-        let now = Utc::now();
-        let mut tickets = PairingTickets::default();
-        let (ticket, _) = tickets.issue(now).unwrap();
-        let tickets = std::sync::Arc::new(std::sync::Mutex::new(tickets));
-        let results = std::thread::scope(|scope| {
-            let left = {
-                let tickets = tickets.clone();
-                let ticket = ticket.clone();
-                scope.spawn(move || tickets.lock().unwrap().consume(&ticket, now))
-            };
-            let right = {
-                let tickets = tickets.clone();
-                scope.spawn(move || tickets.lock().unwrap().consume(&ticket, now))
-            };
-            (left.join().unwrap(), right.join().unwrap())
-        });
-        assert_ne!(results.0, results.1);
-    }
-}
+mod pairing_tests;
 
 #[cfg(test)]
-mod oidc_tests {
-    use super::*;
-
-    #[test]
-    fn oidc_state_cookie_extracts_present_and_rejects_missing() {
-        for (case, cookie_header, expected) in [
-            (
-                "present_browser_state_cookie",
-                Some("other=value; holon_oidc_state=opaque-state"),
-                Some("opaque-state"),
-            ),
-            ("missing_cookie_header", None, None),
-        ] {
-            let mut headers = HeaderMap::new();
-            if let Some(value) = cookie_header {
-                headers.insert(COOKIE, value.parse().unwrap());
-            }
-            assert_eq!(oidc_state_cookie(&headers), expected, "case={case}");
-        }
-    }
-}
+mod oidc_tests;
 
 pub async fn start_oauth_device_login(
     State(state): State<Arc<AppState>>,
