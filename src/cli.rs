@@ -217,11 +217,7 @@ pub enum InboxSubCommands {
     /// Show status and health for one MCP event subscription
     Status { binding_id: String },
     /// Diagnose MCP event subscription health (read-only)
-    Doctor {
-        binding_id: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor { binding_id: Option<String> },
     /// Remove an MCP event subscription (fences generation before stopping worker)
     Remove { binding_id: String },
 }
@@ -635,8 +631,183 @@ pub struct LegacyTimerCreateArgs {
 #[command(about = "A headless, event-driven runtime for long-lived agents")]
 #[command(version = env!("HOLON_VERSION"))]
 pub struct Cli {
+    /// Request machine-readable JSON output for the selected command
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: Commands,
+}
+
+/// How a leaf command relates to the top-level `--json` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonOutputSupport {
+    /// The command already writes one JSON/NDJSON payload; `--json` names that intent.
+    Native,
+    /// The command has `--output auto|json|text`; `--json` selects JSON.
+    OutputFormat,
+    /// The command has an established `--json` envelope or JSON-versus-human contract.
+    Contract,
+    /// No JSON contract in this phase; `--json` is a usage error.
+    Unsupported,
+}
+
+impl JsonOutputSupport {
+    pub fn accepts_json(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+/// Explicit classification for every leaf that is reachable at runtime.
+///
+/// `None` marks a leaf without a recorded decision. The fallback rejects `--json`,
+/// and the completeness test keeps new commands from inheriting it silently.
+fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
+    use JsonOutputSupport::{Contract, Native, OutputFormat, Unsupported};
+    let [head, tail @ ..] = path else {
+        return None;
+    };
+    Some(match (*head, tail) {
+        // Interactive or long-running entry points never produce one JSON result.
+        ("serve" | "tui", []) => Unsupported,
+        // Text-first commands; JSON schemas are defined in a later phase.
+        ("prompt" | "tail" | "transcript" | "control" | "memory-index", _) => Unsupported,
+        ("debug", ["latency" | "prompt"]) => Unsupported,
+        ("models-dev", ["refresh" | "validate"]) => Unsupported,
+        ("config", ["credentials", "oauth", ..]) => Unsupported,
+        // `--output auto|json|text` families.
+        ("docs", _) => OutputFormat,
+        ("work-item", ["list"]) => OutputFormat,
+        ("agent", ["send" | "invoke" | "enqueue"]) => OutputFormat,
+        ("memory", ["search" | "get"]) => OutputFormat,
+        ("timer", ["get"]) => OutputFormat,
+        ("workspace", ["status" | "switch"]) => OutputFormat,
+        ("workspace", ["worktree", "list" | "create" | "remove"]) => OutputFormat,
+        // Established local `--json` envelopes and JSON-versus-human contracts.
+        ("daemon" | "onboard" | "run" | "solve", _) => Contract,
+        ("agent", ["delete" | "deletions"]) => Contract,
+        ("inbox", ["sub", "doctor"]) => Contract,
+        ("debug", ["runtime-db", ..]) => Contract,
+        (
+            "debug",
+            ["performance"
+            | "trace"
+            | "scheduler-fixture"
+            | "scheduler-recovery"
+            | "scheduler-recovery-fixture"
+            | "scheduler-restart-fixture"],
+        ) => Contract,
+        ("models-dev", ["audit" | "coverage"]) => Contract,
+        // Everything else already writes JSON/NDJSON by default.
+        (
+            "context" | "commands" | "events" | "queue" | "task" | "skills" | "template" | "inbox"
+            | "connector" | "config" | "agent" | "timer" | "workspace" | "work-item",
+            _,
+        ) => Native,
+        _ => return None,
+    })
+}
+
+/// Classify the selected leaf command; unclassified leaves reject `--json`.
+pub fn json_output_support(path: &[&str]) -> JsonOutputSupport {
+    classified_json_output_support(path).unwrap_or(JsonOutputSupport::Unsupported)
+}
+
+/// Path of the selected leaf command, for example `["agent", "timezone", "set"]`.
+pub fn command_path(matches: &clap::ArgMatches) -> Vec<&str> {
+    let mut path = Vec::new();
+    let mut current = matches;
+    while let Some((name, subcommand)) = current.subcommand() {
+        path.push(name);
+        current = subcommand;
+    }
+    path
+}
+
+/// Whether the caller passed `--output` on the command line, as opposed to a
+/// leaf default such as `--output auto`. Commands that do not declare
+/// `--output` at all report `false`.
+pub fn output_is_explicit(matches: &clap::ArgMatches) -> bool {
+    let mut current = matches;
+    loop {
+        // `value_source` panics on an id the command never declared, so the
+        // lookup is guarded by the non-panicking presence probe.
+        if current.try_contains_id("output").unwrap_or(false)
+            && current.value_source("output") == Some(clap::parser::ValueSource::CommandLine)
+        {
+            return true;
+        }
+        match current.subcommand() {
+            Some((_, subcommand)) => current = subcommand,
+            None => return false,
+        }
+    }
+}
+
+/// Reject a `--json` request before any handler runs or writes output.
+pub fn reject_unsupported_json(path: &[&str], json: bool) -> Result<(), clap::Error> {
+    if !json || json_output_support(path).accepts_json() {
+        return Ok(());
+    }
+    Err(clap::Error::raw(
+        clap::error::ErrorKind::ArgumentConflict,
+        format!(
+            "--json is not supported for `{}`; omit --json",
+            path.join(" ")
+        ),
+    ))
+}
+
+/// Usage error for `--json` combined with an explicit `--output text`.
+pub fn json_output_conflict_error() -> clap::Error {
+    clap::Error::raw(
+        clap::error::ErrorKind::ArgumentConflict,
+        "--json conflicts with `--output text`; use one output format",
+    )
+}
+
+impl OutputFormatChoice for AgentOutputFormat {
+    const JSON: Self = Self::Json;
+    const TEXT: Self = Self::Text;
+}
+
+impl OutputFormatChoice for DocsOutputFormat {
+    const JSON: Self = Self::Json;
+    const TEXT: Self = Self::Text;
+}
+
+impl OutputFormatChoice for MemoryOutputFormat {
+    const JSON: Self = Self::Json;
+    const TEXT: Self = Self::Text;
+}
+
+impl OutputFormatChoice for TimerOutputFormat {
+    const JSON: Self = Self::Json;
+    const TEXT: Self = Self::Text;
+}
+
+impl OutputFormatChoice for WorkspaceOutputFormat {
+    const JSON: Self = Self::Json;
+    const TEXT: Self = Self::Text;
+}
+
+/// A `--output auto|json|text` choice shared by the format-selectable commands.
+pub trait OutputFormatChoice: Copy + PartialEq {
+    const JSON: Self;
+    const TEXT: Self;
+}
+
+/// Resolve `--output` against a `--json` request.
+///
+/// `--json` selects JSON unless the caller explicitly asked for text, which is
+/// a usage error rather than a silent format change.
+pub fn resolve_json_output<F: OutputFormatChoice>(json: bool, output: F) -> Result<F, clap::Error> {
+    if !json {
+        return Ok(output);
+    }
+    if output == F::TEXT {
+        return Err(json_output_conflict_error());
+    }
+    Ok(F::JSON)
 }
 
 // ---------------------------------------------------------------------------
@@ -653,29 +824,17 @@ pub enum Commands {
     Docs {
         /// Topic slug (cli, skills, apps, agents, workspace, agent-home, models). Omit to list topics.
         topic: Option<String>,
-        /// Output structured JSON
-        #[arg(long)]
-        json: bool,
         /// Output format (`text` or `json`)
         #[arg(long, value_enum, default_value_t = DocsOutputFormat::Text)]
         output: DocsOutputFormat,
     },
     #[command(about = "Interactively set up Holon or print secret-safe onboarding diagnostics")]
-    Onboard {
-        #[arg(long)]
-        json: bool,
-    },
+    Onboard,
     Serve {
         #[command(flatten)]
         options: ServeOptions,
     },
     Daemon {
-        #[arg(
-            long,
-            global = true,
-            help = "Write one machine-readable JSON envelope per command"
-        )]
-        json: bool,
         #[command(subcommand)]
         command: DaemonCommands,
     },
@@ -781,8 +940,6 @@ pub enum Commands {
         )]
         authority_class: AuthorityClass,
         #[arg(long)]
-        json: bool,
-        #[arg(long)]
         agent: Option<String>,
         #[arg(long, requires = "agent")]
         create_agent: bool,
@@ -826,8 +983,6 @@ pub enum Commands {
             default_value = "operator-instruction"
         )]
         authority_class: AuthorityClass,
-        #[arg(long)]
-        json: bool,
         #[arg(long)]
         home: Option<PathBuf>,
         #[arg(long)]
@@ -2022,17 +2177,12 @@ pub enum DebugCommands {
         #[arg(long, default_value_t = 5000)]
         events_limit: usize,
     },
-    Performance {
-        #[arg(long)]
-        json: bool,
-    },
+    Performance,
     Trace {
         #[arg(conflicts_with = "search")]
         trace_id: Option<String>,
         #[arg(long, conflicts_with = "trace_id")]
         search: Option<String>,
-        #[arg(long)]
-        json: bool,
     },
     RuntimeDb {
         #[command(subcommand)]
@@ -2053,8 +2203,6 @@ pub enum DebugCommands {
         #[arg(long)]
         all_affected: bool,
         #[arg(long)]
-        json: bool,
-        #[arg(long)]
         apply: bool,
         /// Explicitly start a new recovery epoch for one paused task result (requires --apply, --agent, and stopped daemon).
         #[arg(
@@ -2072,8 +2220,6 @@ pub enum DebugCommands {
         agent: Option<String>,
         #[arg(long)]
         objective: String,
-        #[arg(long)]
-        json: bool,
     },
     #[command(hide = true)]
     SchedulerRestartFixture {
@@ -2085,8 +2231,6 @@ pub enum DebugCommands {
         stage: String,
         #[arg(long)]
         objective: String,
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2116,8 +2260,6 @@ pub enum ModelsDevCommands {
     Audit {
         #[arg(long, default_value = "models.dev/snapshot.json")]
         snapshot: PathBuf,
-        #[arg(long)]
-        json: bool,
     },
     #[command(
         about = "Report checked-in route metadata and exact-endpoint upstream review candidates (offline)"
@@ -2129,8 +2271,6 @@ pub enum ModelsDevCommands {
         baseline: PathBuf,
         #[arg(long)]
         check: bool,
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2156,8 +2296,6 @@ pub struct WorkItemSourceRevisionArgs {
     pub work_item: Option<String>,
     #[arg(long, requires = "apply")]
     pub batch: bool,
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl WorkItemSourceRevisionArgs {
@@ -2188,8 +2326,6 @@ pub enum RuntimeDbDebugCommands {
         no_backup: bool,
         #[arg(long, default_value_t = 20, value_parser = parse_positive_usize)]
         diagnostic_sample_limit: usize,
-        #[arg(long)]
-        json: bool,
     },
     Audit {
         #[arg(long, value_enum, default_value_t = RuntimeDbAuditCheckArg::All)]
@@ -2198,27 +2334,18 @@ pub enum RuntimeDbDebugCommands {
         baseline_through: Option<String>,
         #[arg(long, default_value_t = 5, value_parser = parse_positive_usize)]
         sample_limit: usize,
-        #[arg(long)]
-        json: bool,
     },
     Retention {
         #[arg(long)]
         dry_run: bool,
-        #[arg(long)]
-        json: bool,
     },
-    Compact {
-        #[arg(long)]
-        json: bool,
-    },
+    Compact,
     #[command(
         about = "Preflight or remove the data-only v66 conversation input assignment repair marker"
     )]
     ConversationInputAssignmentRollback {
         #[arg(long)]
         apply: bool,
-        #[arg(long)]
-        json: bool,
     },
     #[command(
         about = "Prepare or apply a resumable repair for WaitFor final Brief publication linkage"
@@ -2236,8 +2363,6 @@ pub enum RuntimeDbDebugCommands {
         agent: Option<String>,
         #[arg(long, default_value_t = 20, value_parser = parse_positive_usize)]
         diagnostic_sample_limit: usize,
-        #[arg(long)]
-        json: bool,
     },
     #[command(
         about = "Audit or apply an offline, fingerprint-fenced repair for orphaned terminal Turn settlements"
@@ -2255,8 +2380,6 @@ pub enum RuntimeDbDebugCommands {
         turn: Option<String>,
         #[arg(long, default_value_t = 20, value_parser = parse_positive_usize)]
         diagnostic_sample_limit: usize,
-        #[arg(long)]
-        json: bool,
     },
     #[command(
         about = "Audit or apply an offline, evidence-fenced repair for WorkItem execution source revision drift"
@@ -2459,9 +2582,6 @@ pub enum AgentCommands {
             required_if_eq("resolve", "retain-conflicting-root")
         )]
         execution_root_id: Option<String>,
-        /// Output structured JSON
-        #[arg(long)]
-        json: bool,
     },
     /// List stopped identity jobs, inspect a durable deletion record (--deletion-id),
     /// or inspect external resources after identity deletion (--resources)
@@ -2491,9 +2611,6 @@ pub enum AgentCommands {
         /// Deletion job status filter; only needs_attention is supported
         #[arg(long, value_enum, default_value_t = DeletionStatusFilter::NeedsAttention)]
         status: DeletionStatusFilter,
-        /// Output structured JSON
-        #[arg(long)]
-        json: bool,
     },
     Abort {
         agent_id: Option<String>,
@@ -3002,6 +3119,9 @@ fn snapshot_entry_for_command(cmd: &clap::Command, path: &str) -> CommandSnapsho
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod json_output_tests;
 
 #[cfg(test)]
 mod agent_control_tests;
