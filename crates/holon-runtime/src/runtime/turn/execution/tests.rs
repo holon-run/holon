@@ -28,6 +28,7 @@ fn visible_assistant_text_blocks_remove_internal_state_anchor_protocol() {
         "<state_anchor>\nGoal: inspect runtime\n</state_anchor>\nI found the cause.".into(),
         "<state_anchor> </state_anchor>".into(),
         "The next step is to add a regression test.".into(),
+        "The report continues <state_anchor>without a closing tag".into(),
     ];
 
     assert_eq!(
@@ -35,6 +36,7 @@ fn visible_assistant_text_blocks_remove_internal_state_anchor_protocol() {
         vec![
             "I found the cause.".to_string(),
             "The next step is to add a regression test.".to_string(),
+            "The report continues without a closing tag".to_string(),
         ]
     );
 }
