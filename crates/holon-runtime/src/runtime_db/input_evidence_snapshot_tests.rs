@@ -1113,9 +1113,16 @@ fn scoped_tombstone_takes_precedence_over_retained_unbound_body() -> Result<()> 
     let unavailable = db
         .transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))
         .unwrap_err();
-    assert!(unavailable
-        .to_string()
-        .contains("mandatory evidence unavailable: message:retained-unbound"));
+    assert_eq!(
+        unavailable
+            .downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>(),
+        Some(
+            &crate::runtime::resident_input_evidence::InputEvidenceReadError::MissingMandatory(
+                Key::new(Family::Message, id),
+            )
+        ),
+        "unexpected error for tombstoned unbound mandatory message: {unavailable:#}"
+    );
     db.transaction(|tx| {
         tx.execute(
             "UPDATE messages SET identity_incarnation=1,input_evidence_revision=3 WHERE evidence_id=?1",
