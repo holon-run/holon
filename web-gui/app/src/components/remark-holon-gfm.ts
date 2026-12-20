@@ -17,6 +17,13 @@ const literalAutolinkOptions = {
   }],
 };
 
+const cjkProseBoundary = /[，。；：！？、（）【】《》「」『』〈〉“”‘’…](?=\s|[\u3400-\u9fff]|$)/u;
+
+function splitLiteralAutolinkLabel(label: string): [string, string] {
+  const boundary = label.search(cjkProseBoundary);
+  return boundary < 0 ? [label, ""] : [label.slice(0, boundary), label.slice(boundary)];
+}
+
 function scanLiteralAutolinks(tree: Root) {
   visit(tree, (node, index, parent) => {
     if (node.type === "link" || node.type === "linkReference") return SKIP;
@@ -31,9 +38,10 @@ function scanLiteralAutolinks(tree: Root) {
       const { type, start, end: stop } = token;
       if (type !== "literalAutolinkHttp" && type !== "literalAutolinkWww" && type !== "literalAutolinkEmail") continue;
       if (start.offset > end) children.push({ type: "text", value: text.slice(end, start.offset) });
-      const label = text.slice(start.offset, stop.offset);
+      const [label, trailing] = splitLiteralAutolinkLabel(text.slice(start.offset, stop.offset));
       const url = type === "literalAutolinkWww" ? `http://${label}` : type === "literalAutolinkEmail" ? `mailto:${label}` : label;
-      children.push({ type: "link", url, children: [{ type: "text", value: label }] });
+      if (label) children.push({ type: "link", url, children: [{ type: "text", value: label }] });
+      if (trailing) children.push({ type: "text", value: trailing });
       end = stop.offset;
     }
     if (!children.length) return;
