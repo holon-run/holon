@@ -279,7 +279,8 @@
           "retain-conflicting-root",
           "reverify-workspace",
           "migrate-handoff-policy",
-          "retry-archive"
+          "retry-archive",
+          "retry-quarantined"
         ],
         "required": false
       },
@@ -394,7 +395,8 @@
         "short": null,
         "default_value": "needs-attention",
         "possible_values": [
-          "needs-attention"
+          "needs-attention",
+          "quarantined"
         ],
         "required": false
       }
