@@ -1277,3 +1277,36 @@ fn build_compacted_round_recap_includes_capped_recovery_hint_and_truncated_outpu
         "non-truncated tool result should not append output_ref in recap: {recap}"
     );
 }
+
+#[test]
+fn degraded_round_messages_trims_cjk_by_weighted_token_budget() {
+    // 400 CJK chars => 560 weighted tokens. Under the old `tokens * 4` char heuristic,
+    // available_tokens=220 allowed ~600+ chars so 400 CJK chars would NOT be trimmed
+    // and would trigger BaselineOverBudget.
+    let cjk_text = "这是一段中文测试文本".repeat(40); // 400 CJK chars = 560 tokens
+    let round = fixture_round(1, &cjk_text);
+    let available_tokens = 220;
+    let (messages, trimmed) = degraded_round_messages(&round, available_tokens);
+    assert!(
+        trimmed,
+        "oversized CJK assistant text must be trimmed to fit weighted token budget"
+    );
+    let rendered_tokens: usize = messages
+        .iter()
+        .map(|msg| match msg {
+            ConversationMessage::UserText(t) => estimate_text_tokens(t),
+            ConversationMessage::AssistantBlocks(blocks) => blocks
+                .iter()
+                .map(|b| match b {
+                    ModelBlock::Text { text } => estimate_text_tokens(text),
+                    _ => 0,
+                })
+                .sum(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        rendered_tokens <= available_tokens,
+        "degraded CJK round ({rendered_tokens} tokens) must fit inside available_tokens ({available_tokens})"
+    );
+}

@@ -117,13 +117,65 @@ pub(crate) async fn execute(
     Ok(outcome)
 }
 
-/// Keep persisted multi-item `ExecCommandBatch` envelopes compact when many
-/// batch items spill simultaneously, while preserving relative preview lengths
-/// for explicitly smaller per-item `max_output_tokens` overrides.
+/// Keep persisted multi-item `ExecCommandBatch` envelopes compact when spilled
+/// previews would otherwise push the canonical pretty-printed envelope past the
+/// 4,096-character recovery spill threshold (`attach_result_recovery`).
+///
+/// - Previews are left untouched whenever the serialized envelope already fits
+///   in `<= 4,096` chars.
+/// - When over budget and trimming spilled previews can bring the envelope
+///   within `<= 4,096` chars (keeping at least 1 char per non-empty preview),
+///   binary-searches the largest shared per-stream cap that fits.
+/// - When structural batch metadata alone already exceeds `4,096` chars (e.g.
+///   many items or long inline commands), only trims spilled previews if their
+///   aggregate exceeds 1,024 chars, distributing a compact 512-char preview
+///   budget across spilled streams (floor 16 chars so non-empty previews stay
+///   non-empty, without the old 64-char floor that bloated 12-item batches).
 fn trim_spilled_batch_previews_for_envelope_budget(batch: &mut ExecCommandBatchResult) {
-    const TOTAL_SPILLED_PREVIEW_BUDGET_CHARS: usize = 1_024;
+    // Leave a small margin for `"output_ref": "tool_execution:<id>:output"`
+    // added later by `attach_result_recovery`.
+    const MAX_CANONICAL_ENVELOPE_CHARS: usize = 4_096 - 128;
+    const TOTAL_SPILLED_PREVIEW_TRIGGER_CHARS: usize = 1_024;
+    const OVERFLOW_SPILLED_PREVIEW_BUDGET_CHARS: usize = 512;
+    const MIN_NON_EMPTY_PREVIEW_CHARS: usize = 16;
+
+    let (spilled_streams, total_spilled_chars, max_preview_chars) = spilled_preview_stats(batch);
+    if spilled_streams == 0 || max_preview_chars == 0 {
+        return;
+    }
+    if serialized_batch_envelope_chars(batch) <= MAX_CANONICAL_ENVELOPE_CHARS {
+        return;
+    }
+
+    let original = batch.clone();
+    let mut low = 1usize;
+    let mut high = max_preview_chars;
+    let mut best_fit_cap: Option<usize> = None;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let mut candidate = original.clone();
+        cap_spilled_batch_previews(&mut candidate, mid);
+        if serialized_batch_envelope_chars(&candidate) <= MAX_CANONICAL_ENVELOPE_CHARS {
+            best_fit_cap = Some(mid);
+            low = mid.saturating_add(1);
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    if let Some(cap) = best_fit_cap {
+        cap_spilled_batch_previews(batch, cap);
+    } else if spilled_streams > 1 && total_spilled_chars > TOTAL_SPILLED_PREVIEW_TRIGGER_CHARS {
+        let compact_cap = (OVERFLOW_SPILLED_PREVIEW_BUDGET_CHARS / spilled_streams)
+            .max(MIN_NON_EMPTY_PREVIEW_CHARS);
+        cap_spilled_batch_previews(batch, compact_cap);
+    }
+}
+
+fn spilled_preview_stats(batch: &ExecCommandBatchResult) -> (usize, usize, usize) {
     let mut spilled_streams = 0usize;
-    let mut total_spilled_preview_chars = 0usize;
+    let mut total_chars = 0usize;
+    let mut max_chars = 0usize;
     for item in &batch.items {
         if let Some(exec) = item.result.as_ref() {
             if let ExecCommandOutcome::Completed {
@@ -136,21 +188,23 @@ fn trim_spilled_batch_previews_for_envelope_budget(batch: &mut ExecCommandBatchR
             {
                 if stdout_artifact.is_some() {
                     spilled_streams += 1;
-                    total_spilled_preview_chars +=
-                        stdout_preview.as_deref().map_or(0, |s| s.chars().count());
+                    let chars = stdout_preview.as_deref().map_or(0, |s| s.chars().count());
+                    total_chars += chars;
+                    max_chars = max_chars.max(chars);
                 }
                 if stderr_artifact.is_some() {
                     spilled_streams += 1;
-                    total_spilled_preview_chars +=
-                        stderr_preview.as_deref().map_or(0, |s| s.chars().count());
+                    let chars = stderr_preview.as_deref().map_or(0, |s| s.chars().count());
+                    total_chars += chars;
+                    max_chars = max_chars.max(chars);
                 }
             }
         }
     }
-    if spilled_streams <= 1 || total_spilled_preview_chars <= TOTAL_SPILLED_PREVIEW_BUDGET_CHARS {
-        return;
-    }
-    let per_stream_cap = (TOTAL_SPILLED_PREVIEW_BUDGET_CHARS / spilled_streams).max(64);
+    (spilled_streams, total_chars, max_chars)
+}
+
+fn cap_spilled_batch_previews(batch: &mut ExecCommandBatchResult, per_stream_cap: usize) {
     for item in &mut batch.items {
         let Some(exec) = item.result.as_mut() else {
             continue;
@@ -179,6 +233,13 @@ fn trim_spilled_batch_previews_for_envelope_budget(batch: &mut ExecCommandBatchR
             }
         }
     }
+}
+
+fn serialized_batch_envelope_chars(batch: &ExecCommandBatchResult) -> usize {
+    serialize_success(NAME, batch)
+        .ok()
+        .and_then(|outcome| serde_json::to_string_pretty(&outcome.envelope).ok())
+        .map_or(usize::MAX, |pretty| pretty.chars().count())
 }
 
 async fn execute_batch_item(

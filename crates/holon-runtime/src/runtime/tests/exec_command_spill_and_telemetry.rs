@@ -26,7 +26,8 @@ use crate::runtime_db::turn_content_deletion::{
     delete_turn_content, pending_artifact_deletion_exists, pending_artifact_deletions,
 };
 use crate::types::{
-    AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+    AuthorityClass, CommandTaskSpec, ExecCommandDuplicatePolicy, ExecCommandOutcome, MessageBody,
+    MessageEnvelope, MessageKind, MessageOrigin, Priority,
 };
 
 struct SpillAndTelemetryProvider {
@@ -325,14 +326,14 @@ async fn exec_command_and_batch_spill_slims_db_preserves_cache_recovers_and_clea
     assert_eq!(batch_name, "ExecCommandBatch");
     assert_eq!(turn_id, batch_turn_id);
     assert!(
-        exec_payload.len() < 4_096,
-        "ExecCommand tool_executions.payload_json must be < 4 KB, got {} bytes",
-        exec_payload.len()
+        exec_payload.chars().count() <= 4_096,
+        "ExecCommand tool_executions.payload_json must be <= 4,096 chars, got {} chars",
+        exec_payload.chars().count()
     );
     assert!(
-        batch_payload.len() < 4_096,
-        "ExecCommandBatch tool_executions.payload_json must be < 4 KB, got {} bytes",
-        batch_payload.len()
+        batch_payload.chars().count() <= 4_096,
+        "ExecCommandBatch tool_executions.payload_json must be <= 4,096 chars, got {} chars",
+        batch_payload.chars().count()
     );
 
     let artifacts_dir = runtime.storage().data_dir().join("tool-artifacts");
@@ -433,6 +434,277 @@ async fn exec_command_and_batch_spill_slims_db_preserves_cache_recovers_and_clea
             !artifacts_dir.join(file_name).exists(),
             "expected {file_name} to be unlinked from tool-artifacts/"
         );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn exec_command_boundary_zero_budget_large_stream_and_multibyte_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )?;
+    let mut config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))?;
+    config.user_home_dir = Some(dir.path().to_path_buf());
+    let host = RuntimeHost::new(config)?;
+    host.ensure_default_agent_identity()?;
+    let runtime = host.default_runtime().await?;
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+
+    let exec_spec = |cmd: String, max_output_tokens: Option<u64>| CommandTaskSpec {
+        cmd,
+        workdir: Some(workspace.to_string_lossy().into_owned()),
+        shell: None,
+        login: false,
+        tty: false,
+        yield_time_ms: 10_000,
+        max_output_tokens,
+        accepts_input: false,
+        terminal_reentry: false,
+    };
+
+    // 1. Exact 1,024-char boundary stays inline (no artifact); 1,025 chars spills once.
+    let inline_1024 = runtime
+        .execute_exec_command_with_capture(
+            exec_spec(
+                "python3 -c 'import sys; sys.stdout.write(\"a\" * 1024)'".into(),
+                None,
+            ),
+            ExecCommandDuplicatePolicy::StartNew,
+            &AuthorityClass::OperatorInstruction,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    match &inline_1024.result.outcome {
+        ExecCommandOutcome::Completed {
+            stdout_preview,
+            truncated,
+            stdout_total_chars,
+            artifacts,
+            stdout_artifact,
+            ..
+        } => {
+            assert!(!truncated, "1,024 chars must stay inline");
+            assert_eq!(*stdout_total_chars, Some(1_024));
+            assert_eq!(stdout_preview.as_deref().map(str::len), Some(1_024));
+            assert!(artifacts.is_empty());
+            assert!(stdout_artifact.is_none());
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    let spill_1025 = runtime
+        .execute_exec_command_with_capture(
+            exec_spec(
+                "python3 -c 'import sys; sys.stdout.write(\"b\" * 1025)'".into(),
+                None,
+            ),
+            ExecCommandDuplicatePolicy::StartNew,
+            &AuthorityClass::OperatorInstruction,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    match &spill_1025.result.outcome {
+        ExecCommandOutcome::Completed {
+            stdout_preview,
+            truncated,
+            stdout_total_chars,
+            artifacts,
+            stdout_artifact,
+            ..
+        } => {
+            assert!(*truncated, "1,025 chars must spill");
+            assert_eq!(*stdout_total_chars, Some(1_025));
+            assert_eq!(stdout_preview.as_deref().map(str::len), Some(512));
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(*stdout_artifact, Some(0));
+            let saved =
+                std::fs::read_to_string(runtime.storage().data_dir().join(&artifacts[0].path))?;
+            assert_eq!(saved.len(), 1_025);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // 2. max_output_tokens = Some(0) is treated as unspecified (falls back to default budget).
+    let zero_tokens = runtime
+        .execute_exec_command_with_capture(
+            exec_spec("python3 -c 'print(\"hello-zero-budget\")'".into(), Some(0)),
+            ExecCommandDuplicatePolicy::StartNew,
+            &AuthorityClass::OperatorInstruction,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    match &zero_tokens.result.outcome {
+        ExecCommandOutcome::Completed {
+            stdout_preview,
+            truncated,
+            artifacts,
+            ..
+        } => {
+            assert!(!truncated, "max_output_tokens=0 must not force spill");
+            assert_eq!(stdout_preview.as_deref(), Some("hello-zero-budget\n"));
+            assert!(artifacts.is_empty());
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert_eq!(
+        zero_tokens
+            .capture
+            .as_ref()
+            .and_then(|c| c.requested_max_output_tokens),
+        None
+    );
+
+    // 3. >128k chars output (3,000 lines * 50 chars = 150,000 chars) preserves complete raw stream,
+    //    exact totals, true head preview, and true head+tail model rendering.
+    let large_150k = runtime
+        .execute_exec_command_with_capture(
+            exec_spec(
+                "python3 -c 'import sys; sys.stdout.write(\"\".join(f\"L{i:04d}:\" + \"x\" * 43 + \"\\n\" for i in range(1, 3001)))'".into(),
+                None,
+            ),
+            ExecCommandDuplicatePolicy::StartNew,
+            &AuthorityClass::OperatorInstruction,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    match &large_150k.result.outcome {
+        ExecCommandOutcome::Completed {
+            stdout_preview,
+            truncated,
+            stdout_total_lines,
+            stdout_total_chars,
+            artifacts,
+            stdout_artifact,
+            ..
+        } => {
+            assert!(*truncated);
+            assert_eq!(*stdout_total_lines, Some(3_000));
+            assert_eq!(*stdout_total_chars, Some(150_000));
+            let preview = stdout_preview.as_deref().expect("stdout preview");
+            assert!(
+                preview.starts_with("L0001:"),
+                "preview must start at true line 1, got: {:?}",
+                &preview[..preview.len().min(40)]
+            );
+            assert_eq!(preview.chars().count(), 512);
+            let artifact_path = &artifacts[stdout_artifact.expect("stdout artifact")].path;
+            let saved = std::fs::read_to_string(runtime.storage().data_dir().join(artifact_path))?;
+            assert_eq!(saved.len(), 150_000);
+            assert!(saved.starts_with("L0001:"));
+            assert!(saved.ends_with(&format!("L3000:{}\n", "x".repeat(43))));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    let capture = large_150k.capture.as_ref().expect("in-memory capture");
+    assert_eq!(
+        capture.stdout.as_deref().map(str::len),
+        Some(150_000),
+        "in-memory capture must retain complete >128k stream"
+    );
+
+    // 4. Spilled ExecCommandBatch with multibyte UTF-8 previews trims previews down
+    //    to fit <= 4,096 chars when metadata allows (3 items: > 5,000 chars untrimmed)
+    //    and shrinks 12-item spilled previews below the old 64-char floor.
+    let multibyte_fixture = workspace.join("mb.txt");
+    std::fs::write(
+        &multibyte_fixture,
+        format!("中文输出:{}\n", "汉".repeat(1_200)),
+    )?;
+    let exec_ctx = crate::tool::spec::ToolExecutionContext::default();
+    let make_batch_items = |count: usize| -> serde_json::Value {
+        let items: Vec<serde_json::Value> = (0..count)
+            .map(|_| {
+                serde_json::json!({
+                    "cmd": "cat mb.txt",
+                    "workdir": workspace.to_string_lossy().into_owned(),
+                })
+            })
+            .collect();
+        serde_json::json!({ "items": items })
+    };
+
+    let three_item_outcome = crate::tool::tools::exec_command_batch::execute(
+        &runtime,
+        "default",
+        &AuthorityClass::OperatorInstruction,
+        &make_batch_items(3),
+        &exec_ctx,
+    )
+    .await?;
+    let three_pretty = serde_json::to_string_pretty(&three_item_outcome.envelope)?;
+    assert!(
+        three_pretty.chars().count() <= 4_096,
+        "3-item multibyte spilled batch envelope must fit <= 4,096 chars, got {}:\n{three_pretty}",
+        three_pretty.chars().count()
+    );
+    let three_result: holon_domain::ExecCommandBatchResult = serde_json::from_value(
+        three_item_outcome
+            .envelope
+            .result
+            .clone()
+            .expect("batch result"),
+    )?;
+    for item in &three_result.items {
+        let exec = item.result.as_ref().expect("item result");
+        match &exec.outcome {
+            ExecCommandOutcome::Completed {
+                stdout_preview,
+                stdout_artifact,
+                ..
+            } => {
+                assert!(stdout_artifact.is_some());
+                let preview = stdout_preview.as_deref().expect("trimmed preview");
+                assert!(preview.starts_with("中文输出:"));
+                assert!(preview.chars().count() < 512);
+            }
+            other => panic!("expected Completed item, got {other:?}"),
+        }
+    }
+
+    let twelve_item_outcome = crate::tool::tools::exec_command_batch::execute(
+        &runtime,
+        "default",
+        &AuthorityClass::OperatorInstruction,
+        &make_batch_items(12),
+        &exec_ctx,
+    )
+    .await?;
+    let twelve_result: holon_domain::ExecCommandBatchResult = serde_json::from_value(
+        twelve_item_outcome
+            .envelope
+            .result
+            .clone()
+            .expect("batch result"),
+    )?;
+    assert_eq!(twelve_result.items.len(), 12);
+    for item in &twelve_result.items {
+        let exec = item.result.as_ref().expect("item result");
+        match &exec.outcome {
+            ExecCommandOutcome::Completed {
+                stdout_preview,
+                stdout_artifact,
+                ..
+            } => {
+                assert!(stdout_artifact.is_some());
+                assert!(
+                    stdout_preview.as_deref().map_or(0, |s| s.chars().count()) < 64,
+                    "12-item spilled batch must shrink previews below old 64-char floor"
+                );
+            }
+            other => panic!("expected Completed item, got {other:?}"),
+        }
     }
 
     Ok(())

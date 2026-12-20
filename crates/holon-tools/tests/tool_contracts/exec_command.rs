@@ -457,3 +457,183 @@ fn exec_command_adaptive_head_tail_ratios_and_line_boundaries() {
     );
     assert_eq!(projected_value["result"]["stdout_total_chars"], 6_000);
 }
+
+#[test]
+fn persisted_fallback_handles_midline_cut_long_single_line_legacy_totals_and_tiny_budget() {
+    use holon_domain::ToolArtifactRef;
+    use holon_tools::builtins::{
+        render_tool_result_for_model_with_context, ToolModelRenderContext,
+    };
+    use holon_tools::spec::{ExecCommandStreamCapture, ModelRenderPayload};
+
+    let ctx = ToolModelRenderContext {
+        tool_execution_id: "exec-fallback",
+        tool_output_budget_estimated_tokens: 1_000,
+    };
+
+    // 1. Persisted multi-line preview cut mid-line (24 full lines + partial line 25 without '\n')
+    let mut multi_preview = (1..=24)
+        .map(|i| format!("line-{i:03}: 1234567890"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    multi_preview.push_str("\nline-025-part");
+    let midline_outcome = serialize_success(
+        NAME,
+        &ExecCommandResult {
+            outcome: ExecCommandOutcome::Completed {
+                exit_status: Some(0),
+                stdout_preview: Some(multi_preview),
+                stderr_preview: None,
+                truncated: true,
+                stdout_total_lines: Some(100),
+                stdout_total_chars: Some(2_500),
+                stderr_total_lines: None,
+                stderr_total_chars: None,
+                artifacts: vec![ToolArtifactRef {
+                    path: "tool-artifacts/exec-command-stdout-midline.log".into(),
+                }],
+                stdout_artifact: Some(0),
+                stderr_artifact: None,
+            },
+            command_diagnostics: None,
+            summary_text: Some("command exited with status 0".into()),
+        },
+    )
+    .unwrap();
+    let rendered_midline =
+        render_tool_result_for_model_with_context(&midline_outcome, &ctx).unwrap();
+    assert!(
+        rendered_midline.contains("stdout head (lines 1-24 of 100):"),
+        "mid-line truncated last line must not be labeled as complete line 25:\n{rendered_midline}"
+    );
+    assert!(!rendered_midline.contains("line-025-part"));
+
+    // 2. Persisted single ultra-long line preview (512 chars of 5000, no '\n')
+    let single_line_preview = "a".repeat(512);
+    let single_line_outcome = serialize_success(
+        NAME,
+        &ExecCommandResult {
+            outcome: ExecCommandOutcome::Completed {
+                exit_status: Some(0),
+                stdout_preview: Some(single_line_preview),
+                stderr_preview: None,
+                truncated: true,
+                stdout_total_lines: Some(1),
+                stdout_total_chars: Some(5_000),
+                stderr_total_lines: None,
+                stderr_total_chars: None,
+                artifacts: vec![ToolArtifactRef {
+                    path: "tool-artifacts/exec-command-stdout-single.log".into(),
+                }],
+                stdout_artifact: Some(0),
+                stderr_artifact: None,
+            },
+            command_diagnostics: None,
+            summary_text: Some("command exited with status 0".into()),
+        },
+    )
+    .unwrap();
+    let rendered_single =
+        render_tool_result_for_model_with_context(&single_line_outcome, &ctx).unwrap();
+    assert!(
+        rendered_single.contains("stdout head (line 1 of 1, partial line chars 0..512 of 5000):"),
+        "persisted ultra-long single line must annotate partial line chars:\n{rendered_single}"
+    );
+
+    // 3. Legacy persisted row without total_lines / total_chars must report unknown totals
+    let legacy_outcome = serialize_success(
+        NAME,
+        &ExecCommandResult {
+            outcome: ExecCommandOutcome::Completed {
+                exit_status: Some(0),
+                stdout_preview: Some("first line\nsecond line\npartial".into()),
+                stderr_preview: None,
+                truncated: true,
+                stdout_total_lines: None,
+                stdout_total_chars: None,
+                stderr_total_lines: None,
+                stderr_total_chars: None,
+                artifacts: Vec::new(),
+                stdout_artifact: None,
+                stderr_artifact: None,
+            },
+            command_diagnostics: None,
+            summary_text: Some("command exited with status 0".into()),
+        },
+    )
+    .unwrap();
+    let rendered_legacy = render_tool_result_for_model_with_context(&legacy_outcome, &ctx).unwrap();
+    assert!(
+        rendered_legacy.contains("stdout: truncated preview (totals unknown)"),
+        "legacy row without totals must not report preview size as total:\n{rendered_legacy}"
+    );
+    assert!(
+        rendered_legacy.contains("stdout head (lines 1-2 of unknown):"),
+        "legacy row header must report unknown total lines:\n{rendered_legacy}"
+    );
+
+    // 4. Tiny/zero stream budget must omit empty 0..0 partial blocks
+    let full_stdout = (1..=100)
+        .map(|i| format!("line-{i:03}: payload"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut full_outcome = serialize_success(
+        NAME,
+        &ExecCommandResult {
+            outcome: ExecCommandOutcome::Completed {
+                exit_status: Some(0),
+                stdout_preview: Some(full_stdout.chars().take(512).collect()),
+                stderr_preview: None,
+                truncated: true,
+                stdout_total_lines: Some(100),
+                stdout_total_chars: Some(full_stdout.chars().count()),
+                stderr_total_lines: None,
+                stderr_total_chars: None,
+                artifacts: vec![ToolArtifactRef {
+                    path: "tool-artifacts/exec-command-stdout-tiny.log".into(),
+                }],
+                stdout_artifact: Some(0),
+                stderr_artifact: None,
+            },
+            command_diagnostics: None,
+            summary_text: Some("command exited with status 0".into()),
+        },
+    )
+    .unwrap();
+    full_outcome.model_render_payload =
+        Some(ModelRenderPayload::ExecCommand(ExecCommandStreamCapture {
+            stdout: Some(full_stdout.clone()),
+            stderr: None,
+            // Forces tiny stream budget (head_budget=0, tail_budget=1) while allowing the
+            // overall receipt headers and Artifacts section to fit in outer context budget.
+            requested_max_output_tokens: Some(1),
+        }));
+    let tiny_stream_ctx = ToolModelRenderContext {
+        tool_execution_id: "exec-tiny",
+        tool_output_budget_estimated_tokens: 200,
+    };
+    let rendered_tiny =
+        render_tool_result_for_model_with_context(&full_outcome, &tiny_stream_ctx).unwrap();
+    assert!(
+        !rendered_tiny.contains("partial line chars 0..0"),
+        "tiny stream budget must omit empty 0..0 blocks:\n{rendered_tiny}"
+    );
+    assert!(rendered_tiny.contains("Artifacts:"));
+
+    // Direct ExecCommand renderer with zero available stream budget also omits 0..0 blocks.
+    let zero_ctx = ToolModelRenderContext {
+        tool_execution_id: "exec-zero",
+        tool_output_budget_estimated_tokens: 1,
+    };
+    let rendered_zero = holon_tools::builtins::exec_command::render_for_model_with_context(
+        &full_outcome,
+        Some(&zero_ctx),
+    )
+    .unwrap();
+    assert!(
+        !rendered_zero.contains("partial line chars 0..0"),
+        "zero stream budget must omit empty 0..0 blocks:\n{rendered_zero}"
+    );
+    assert!(rendered_zero.contains("Output truncated (stdout: 100 lines,"));
+    assert!(rendered_zero.contains("Artifacts:"));
+}

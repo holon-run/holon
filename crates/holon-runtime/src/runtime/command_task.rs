@@ -87,7 +87,7 @@ pub(super) use managed_process::OriginalManagedProcess;
 
 const OUTPUT_CHANNEL_CAPACITY: usize = 64;
 const INPUT_CHANNEL_CAPACITY: usize = 16;
-const STREAM_TAIL_CHAR_LIMIT: usize = 128_000;
+const DEFAULT_STREAM_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 const COMBINED_TAIL_CHAR_LIMIT: usize = 256_000;
 const PROCESS_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 // After the main process exits, only give readers a short grace period to
@@ -184,9 +184,84 @@ struct CommandTaskRunOutcome {
 }
 
 #[derive(Debug, Default)]
+struct StreamCapture {
+    retained: String,
+    head_preview: String,
+    head_preview_chars: usize,
+    max_retained_bytes: usize,
+    total_chars: usize,
+    newline_count: usize,
+    ends_with_newline: bool,
+    capture_truncated: bool,
+}
+
+impl StreamCapture {
+    fn new(max_retained_bytes: usize) -> Self {
+        Self {
+            max_retained_bytes,
+            ..Self::default()
+        }
+    }
+
+    fn effective_max_retained_bytes(&self) -> usize {
+        if self.max_retained_bytes > 0 {
+            self.max_retained_bytes
+        } else {
+            DEFAULT_STREAM_RETAINED_BYTES
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total_chars == 0
+    }
+
+    fn total_lines(&self) -> usize {
+        if self.total_chars == 0 {
+            0
+        } else if self.ends_with_newline {
+            self.newline_count
+        } else {
+            self.newline_count.saturating_add(1)
+        }
+    }
+
+    fn push(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_chars = self.total_chars.saturating_add(chunk.chars().count());
+        self.newline_count = self
+            .newline_count
+            .saturating_add(chunk.bytes().filter(|&b| b == b'\n').count());
+        self.ends_with_newline = chunk.ends_with('\n');
+
+        let preview_remaining = holon_domain::EXEC_COMMAND_PERSISTED_PREVIEW_MAX_CHARS
+            .saturating_sub(self.head_preview_chars);
+        if preview_remaining > 0 {
+            for ch in chunk.chars().take(preview_remaining) {
+                self.head_preview.push(ch);
+                self.head_preview_chars += 1;
+            }
+        }
+
+        let max_bytes = self.effective_max_retained_bytes();
+        if !self.capture_truncated && self.retained.len().saturating_add(chunk.len()) <= max_bytes {
+            self.retained.push_str(chunk);
+        } else {
+            self.capture_truncated = true;
+            push_tail_bytes(&mut self.retained, chunk, max_bytes);
+        }
+    }
+
+    fn head_prefix(&self, max_chars: usize) -> String {
+        self.head_preview.chars().take(max_chars).collect()
+    }
+}
+
+#[derive(Debug, Default)]
 struct CapturedOutput {
-    stdout: String,
-    stderr: String,
+    stdout: StreamCapture,
+    stderr: StreamCapture,
     combined: String,
     output_file_opened: bool,
     emitted_bytes: u64,
@@ -216,7 +291,10 @@ struct CommandTaskMatch {
 
 impl CapturedOutput {
     fn new(policy: CommandTaskOutputPolicy) -> Self {
+        let max_stream_bytes = usize::try_from(policy.retention_bytes).unwrap_or(usize::MAX);
         Self {
+            stdout: StreamCapture::new(max_stream_bytes),
+            stderr: StreamCapture::new(max_stream_bytes),
             pending_output: Some(BoundedOutputBuffer::new(policy.retention_bytes)),
             retention_limit_bytes: policy.retention_bytes,
             execution_quota_bytes: policy.execution_quota_bytes,
@@ -229,12 +307,8 @@ impl CapturedOutput {
         self.decoded_bytes = self.decoded_bytes.saturating_add(chunk.text.len() as u64);
         push_tail(&mut self.combined, &chunk.text, COMBINED_TAIL_CHAR_LIMIT);
         match chunk.stream {
-            OutputStream::Stdout => {
-                push_tail(&mut self.stdout, &chunk.text, STREAM_TAIL_CHAR_LIMIT)
-            }
-            OutputStream::Stderr => {
-                push_tail(&mut self.stderr, &chunk.text, STREAM_TAIL_CHAR_LIMIT)
-            }
+            OutputStream::Stdout => self.stdout.push(&chunk.text),
+            OutputStream::Stderr => self.stderr.push(&chunk.text),
         }
         if let Some(pending) = &mut self.pending_output {
             pending.push(&chunk.bytes);
@@ -288,8 +362,8 @@ impl CapturedOutput {
     }
 
     fn summary_with_flag(&self, max_output_tokens: Option<u64>) -> (Option<String>, bool) {
-        let stdout = self.stdout.trim();
-        let stderr = self.stderr.trim();
+        let stdout = self.stdout.retained.trim();
+        let stderr = self.stderr.retained.trim();
         if stdout.is_empty() && stderr.is_empty() {
             return (None, false);
         }
@@ -429,7 +503,7 @@ impl RuntimeHandle {
         let _admission = self.execution_admission_lease()?;
         self.ensure_process_execution_exposed(crate::tool::names::EXEC_COMMAND)
             .await?;
-        let requested_max_output_tokens = spec.max_output_tokens;
+        let requested_max_output_tokens = spec.max_output_tokens.filter(|&value| value > 0);
         self.apply_command_output_policy(&mut spec);
         let diagnostics = self.command_cost_diagnostics_for(&spec);
         let resolved = self.resolve_command_task(&spec).await?;
@@ -729,7 +803,7 @@ impl RuntimeHandle {
     ) -> Result<ExecCommandExecution> {
         let _admission = self.execution_admission_lease()?;
         self.ensure_process_execution_exposed(tool_name).await?;
-        let requested_max_output_tokens = spec.max_output_tokens;
+        let requested_max_output_tokens = spec.max_output_tokens.filter(|&value| value > 0);
         self.apply_command_output_policy(&mut spec);
         let diagnostics = self.command_cost_diagnostics_for(&spec);
         let resolved = self.resolve_command_task(&spec).await?;
@@ -1766,18 +1840,15 @@ impl RuntimeHandle {
     ) -> Result<ExecCommandExecution> {
         #[cfg(test)]
         inject_command_exit(true).await;
-        let stdout_raw = captured.stdout.as_str();
-        let stderr_raw = captured.stderr.as_str();
-        let stdout_total_chars = stdout_raw.chars().count();
-        let stderr_total_chars = stderr_raw.chars().count();
-        let stdout_total_lines =
-            holon_tools::builtins::exec_command::count_stream_lines(stdout_raw);
-        let stderr_total_lines =
-            holon_tools::builtins::exec_command::count_stream_lines(stderr_raw);
+        let stdout_total_chars = captured.stdout.total_chars;
+        let stderr_total_chars = captured.stderr.total_chars;
+        let stdout_total_lines = captured.stdout.total_lines();
+        let stderr_total_lines = captured.stderr.total_lines();
 
         let non_empty_streams =
-            usize::from(!stdout_raw.is_empty()) + usize::from(!stderr_raw.is_empty());
+            usize::from(!captured.stdout.is_empty()) + usize::from(!captured.stderr.is_empty());
         let stream_count = non_empty_streams.max(1);
+        let requested_max_output_tokens = requested_max_output_tokens.filter(|&value| value > 0);
         let requested_per_stream_chars = requested_max_output_tokens
             .map(|tokens| output_char_budget(Some(tokens as usize)) / stream_count);
         let spill_threshold_chars = requested_per_stream_chars.map_or(
@@ -1793,45 +1864,45 @@ impl RuntimeHandle {
         let mut stdout_artifact = None;
         let mut stderr_artifact = None;
 
-        let (stdout_preview, stdout_truncated) = if stdout_raw.is_empty() {
+        let (stdout_preview, stdout_truncated) = if captured.stdout.is_empty() {
             (None, false)
-        } else if stdout_total_chars > spill_threshold_chars {
+        } else if captured.stdout.capture_truncated || stdout_total_chars > spill_threshold_chars {
             stdout_artifact = Some(artifacts.len());
             artifacts.push(ToolArtifactRef {
                 path: self
-                    .persist_exec_command_artifact("stdout", stdout_raw)
+                    .persist_exec_command_artifact("stdout", &captured.stdout.retained)
                     .await?,
             });
-            let preview = stdout_raw
-                .chars()
-                .take(preview_cap_chars)
-                .collect::<String>();
+            let preview = captured.stdout.head_prefix(preview_cap_chars);
             (Some(preview), true)
         } else {
-            (Some(stdout_raw.to_string()), false)
+            (Some(captured.stdout.retained.clone()), false)
         };
 
-        let (stderr_preview, stderr_truncated) = if stderr_raw.is_empty() {
+        let (stderr_preview, stderr_truncated) = if captured.stderr.is_empty() {
             (None, false)
-        } else if stderr_total_chars > spill_threshold_chars {
+        } else if captured.stderr.capture_truncated || stderr_total_chars > spill_threshold_chars {
             stderr_artifact = Some(artifacts.len());
             artifacts.push(ToolArtifactRef {
                 path: self
-                    .persist_exec_command_artifact("stderr", stderr_raw)
+                    .persist_exec_command_artifact("stderr", &captured.stderr.retained)
                     .await?,
             });
-            let preview = stderr_raw
-                .chars()
-                .take(preview_cap_chars)
-                .collect::<String>();
+            let preview = captured.stderr.head_prefix(preview_cap_chars);
             (Some(preview), true)
         } else {
-            (Some(stderr_raw.to_string()), false)
+            (Some(captured.stderr.retained.clone()), false)
         };
 
+        // Pass the full in-memory stream to model rendering only when capture
+        // retained the entire stream from byte 0. If output exceeded
+        // `retention_bytes`, fall back to rendering the true head preview with
+        // exact totals and the spilled artifact pointer.
         let capture = crate::tool::spec::ExecCommandStreamCapture {
-            stdout: (!stdout_raw.is_empty()).then(|| stdout_raw.to_string()),
-            stderr: (!stderr_raw.is_empty()).then(|| stderr_raw.to_string()),
+            stdout: (!captured.stdout.is_empty() && !captured.stdout.capture_truncated)
+                .then(|| captured.stdout.retained.clone()),
+            stderr: (!captured.stderr.is_empty() && !captured.stderr.capture_truncated)
+                .then(|| captured.stderr.retained.clone()),
             requested_max_output_tokens,
         };
 
@@ -1842,10 +1913,10 @@ impl RuntimeHandle {
                 stdout_preview,
                 stderr_preview,
                 truncated: stdout_truncated || stderr_truncated,
-                stdout_total_lines: (!stdout_raw.is_empty()).then_some(stdout_total_lines),
-                stdout_total_chars: (!stdout_raw.is_empty()).then_some(stdout_total_chars),
-                stderr_total_lines: (!stderr_raw.is_empty()).then_some(stderr_total_lines),
-                stderr_total_chars: (!stderr_raw.is_empty()).then_some(stderr_total_chars),
+                stdout_total_lines: (!captured.stdout.is_empty()).then_some(stdout_total_lines),
+                stdout_total_chars: (!captured.stdout.is_empty()).then_some(stdout_total_chars),
+                stderr_total_lines: (!captured.stderr.is_empty()).then_some(stderr_total_lines),
+                stderr_total_chars: (!captured.stderr.is_empty()).then_some(stderr_total_chars),
                 artifacts,
                 stdout_artifact,
                 stderr_artifact,
@@ -2205,6 +2276,30 @@ fn task_status_label(status: &TaskStatus) -> &'static str {
 fn push_tail(buffer: &mut String, chunk: &str, max_chars: usize) {
     buffer.push_str(chunk);
     trim_to_tail(buffer, max_chars);
+}
+
+fn push_tail_bytes(buffer: &mut String, chunk: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        buffer.clear();
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        let mut start = chunk.len() - max_bytes;
+        while start < chunk.len() && !chunk.is_char_boundary(start) {
+            start += 1;
+        }
+        buffer.clear();
+        buffer.push_str(&chunk[start..]);
+        return;
+    }
+    buffer.push_str(chunk);
+    if buffer.len() > max_bytes {
+        let mut start = buffer.len() - max_bytes;
+        while start < buffer.len() && !buffer.is_char_boundary(start) {
+            start += 1;
+        }
+        buffer.drain(..start);
+    }
 }
 
 fn trim_to_tail(buffer: &mut String, max_chars: usize) {

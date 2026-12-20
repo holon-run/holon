@@ -568,21 +568,36 @@ Artifacts:
 
 For completed `ExecCommand` and `ExecCommandBatch` streams:
 
-- Streams with `<= 1,024 chars` remain inline in `stdout_preview` /
-  `stderr_preview` without creating an artifact file.
-- Streams with `> 1,024 chars` spill their complete raw UTF-8 stream once to
+- Under the default output budget, streams with `<= 1,024 chars` remain inline
+  in `stdout_preview` / `stderr_preview` without creating an artifact file. An
+  explicit positive `max_output_tokens` tighter than the default lowers the
+  per-stream spill threshold and preview cap accordingly (`max_output_tokens=0`
+  is treated as unspecified and falls back to the default).
+- Streams exceeding the spill threshold (or exceeding the command output
+  retention bound) spill their captured raw UTF-8 stream once to
   `tool-artifacts/exec-command-{stdout|stderr}-<uuid>.log`, referenced through
-  `artifacts` + `stdout_artifact` / `stderr_artifact`.
+  `artifacts` + `stdout_artifact` / `stderr_artifact`. Streams within
+  `retention_bytes` (8 MiB default) are persisted in full from byte 0; streams
+  exceeding `retention_bytes` retain a retention-bounded tail in the artifact
+  while preserving exact `total_lines` / `total_chars` and the true head
+  preview.
 - Current-round model rendering (`render_for_model` ->
   `TurnRoundRecord.tool_results`) renders directly from the complete in-memory
   stream under the turn's tool output budget (default `2,500 tokens`), keeping
-  same-turn uncompacted rounds byte-identical for KV prefix cache reuse.
+  same-turn uncompacted rounds byte-identical for KV prefix cache reuse. When
+  rendering from a persisted prefix preview without an in-memory full stream,
+  mid-line preview cuts are not labeled as complete lines and legacy rows
+  without total metadata report totals as unknown.
 - Persisted envelopes (`tool_executions.payload_json` and
   `TurnRoundRecord.tool_result_envelopes`) store a `<= 512 chars` contiguous
   prefix preview per spilled stream plus optional `stdout_total_lines` /
-  `stdout_total_chars` / `stderr_total_lines` / `stderr_total_chars` metadata,
-  keeping serialized envelopes `<= 4,096 chars` so duplicate
-  `tool-result-*.log` JSON spills are avoided while TUI/Web previews,
+  `stdout_total_chars` / `stderr_total_lines` / `stderr_total_chars` metadata.
+  Single-command envelopes stay `<= 4,096 chars` so duplicate
+  `tool-result-*.log` JSON spills are avoided; multi-item `ExecCommandBatch`
+  envelopes dynamically shrink spilled previews toward `<= 4,096 chars` (and
+  if a large batch's structural metadata alone still exceeds `4,096 chars`,
+  `attach_result_recovery` writes the canonical batch envelope recovery artifact
+  without duplicating full spilled stream bodies) while TUI/Web previews,
   `MemoryGet`, and `pending_artifact_deletions` retention remain compatible.
 
 ### Prefer Textual Receipts For Command-Family Rendering

@@ -4266,6 +4266,11 @@ impl RuntimeHandle {
                 .and_then(|budget| budget.get("calibration_source"))
                 .and_then(Value::as_str)
                 == Some("previous_actual_input");
+            // Report the raw weighted projection estimate on uncalibrated rounds
+            // (without the provider-side conservative text margin) so telemetry
+            // compares directly against provider-reported `input_tokens`; once
+            // calibrated from a prior round's actual `input_tokens`, report the
+            // calibrated estimate alongside `estimation_scale_factor`.
             let estimated_input_tokens = if calibration_active {
                 calibrated_input_tokens.or(projected_input_tokens)
             } else {

@@ -112,7 +112,16 @@ pub fn json_value_token_units(value: &Value) -> u64 {
                 };
                 sign.saturating_add(u64_decimal_token_units(n.unsigned_abs()))
             } else {
-                text_token_units(&number.to_string())
+                struct TokenUnitWriter(u64);
+                impl std::fmt::Write for TokenUnitWriter {
+                    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                        self.0 = self.0.saturating_add(text_token_units(s));
+                        Ok(())
+                    }
+                }
+                let mut writer = TokenUnitWriter(0);
+                let _ = std::fmt::write(&mut writer, format_args!("{number}"));
+                writer.0
             }
         }
         Value::String(text) => json_string_token_units(text),

@@ -367,9 +367,10 @@ pub(super) fn render_completed_body(
     if let Some(stdout) = input.stdout.as_ref() {
         let stream = render_stream("stdout", stdout, input.exit_status, stdout_budget);
         if stream.truncated {
-            truncated_stats.push(format!(
-                "stdout: {} lines, {} chars",
-                stream.total_lines, stream.total_chars
+            truncated_stats.push(format_truncated_stream_stat(
+                "stdout",
+                stream.total_lines,
+                stream.total_chars,
             ));
         }
         rendered_streams.push(stream);
@@ -377,9 +378,10 @@ pub(super) fn render_completed_body(
     if let Some(stderr) = input.stderr.as_ref() {
         let stream = render_stream("stderr", stderr, input.exit_status, stderr_budget);
         if stream.truncated {
-            truncated_stats.push(format!(
-                "stderr: {} lines, {} chars",
-                stream.total_lines, stream.total_chars
+            truncated_stats.push(format_truncated_stream_stat(
+                "stderr",
+                stream.total_lines,
+                stream.total_chars,
             ));
         }
         rendered_streams.push(stream);
@@ -419,6 +421,23 @@ pub(super) fn render_completed_body(
     lines.join("\n")
 }
 
+fn format_truncated_stream_stat(
+    name: &str,
+    total_lines: Option<usize>,
+    total_chars: Option<usize>,
+) -> String {
+    match (total_lines, total_chars) {
+        (Some(lines), Some(chars)) => format!("{name}: {lines} lines, {chars} chars"),
+        (Some(lines), None) => format!("{name}: {lines} lines, unknown chars"),
+        (None, Some(chars)) => format!("{name}: unknown lines, {chars} chars"),
+        (None, None) => format!("{name}: truncated preview (totals unknown)"),
+    }
+}
+
+fn format_total_label(total: Option<usize>) -> String {
+    total.map_or_else(|| "unknown".to_string(), |value| value.to_string())
+}
+
 struct RenderedStreamBlock {
     header: String,
     body: String,
@@ -426,8 +445,8 @@ struct RenderedStreamBlock {
 
 struct RenderedStream {
     truncated: bool,
-    total_lines: usize,
-    total_chars: usize,
+    total_lines: Option<usize>,
+    total_chars: Option<usize>,
     blocks: Vec<RenderedStreamBlock>,
 }
 
@@ -440,53 +459,87 @@ fn render_stream(
     let lines = split_stream_lines(source.text);
     let local_lines = lines.len();
     let local_chars = source.text.chars().count();
-    let total_lines = source.total_lines.unwrap_or(local_lines).max(local_lines);
-    let total_chars = source.total_chars.unwrap_or(local_chars).max(local_chars);
 
     if source.persisted_prefix_only {
         // Replayed persisted envelope without in-memory full stream: show the
-        // bounded prefix preview while accurately reporting full-stream totals.
-        let max_units = tokens_to_max_units(budget_tokens);
-        let (head_count, _) = take_head_lines(&lines, max_units);
-        let block = if head_count > 0 {
-            RenderedStreamBlock {
-                header: format!("{stream_name} head (lines 1-{head_count} of {total_lines}):"),
-                body: lines[..head_count].join("\n"),
-            }
-        } else {
-            let line0 = lines.first().copied().unwrap_or_default();
-            let (slice, shown_chars) = take_prefix_within_units(line0, max_units);
-            let line_total_chars = if total_lines <= 1 {
-                total_chars
-            } else {
-                line0.chars().count()
+        // bounded prefix preview while avoiding mislabeling a mid-line prefix
+        // cut as a complete line or pretending legacy preview lengths are totals.
+        let total_lines = source.total_lines.map(|t| t.max(local_lines));
+        let total_chars = source.total_chars.map(|t| t.max(local_chars));
+        let total_lines_label = format_total_label(total_lines);
+        if budget_tokens == 0 {
+            return RenderedStream {
+                truncated: true,
+                total_lines,
+                total_chars,
+                blocks: Vec::new(),
             };
-            RenderedStreamBlock {
-                header: format!(
-                    "{stream_name} head (line 1 of {total_lines}, partial line chars 0..{shown_chars} of {line_total_chars}):"
-                ),
-                body: slice.to_string(),
-            }
+        }
+        let max_units = tokens_to_max_units(budget_tokens);
+        let preview_ends_with_newline = source.text.ends_with('\n');
+        let complete_lines = if preview_ends_with_newline {
+            &lines[..]
+        } else {
+            &lines[..lines.len().saturating_sub(1)]
         };
+        let (head_count, _) = take_head_lines(complete_lines, max_units);
+        let mut blocks = Vec::new();
+        if head_count > 0 {
+            blocks.push(RenderedStreamBlock {
+                header: format!(
+                    "{stream_name} head (lines 1-{head_count} of {total_lines_label}):"
+                ),
+                body: complete_lines[..head_count].join("\n"),
+            });
+        } else if let Some(&line0) = lines.first() {
+            let (slice, shown_chars) = take_prefix_within_units(line0, max_units);
+            if shown_chars > 0 {
+                let line_total_label = if total_lines == Some(1) {
+                    format_total_label(total_chars)
+                } else if preview_ends_with_newline {
+                    line0.chars().count().to_string()
+                } else {
+                    "unknown".to_string()
+                };
+                blocks.push(RenderedStreamBlock {
+                    header: format!(
+                        "{stream_name} head (line 1 of {total_lines_label}, partial line chars 0..{shown_chars} of {line_total_label}):"
+                    ),
+                    body: slice.to_string(),
+                });
+            }
+        }
         return RenderedStream {
             truncated: true,
             total_lines,
             total_chars,
-            blocks: vec![block],
+            blocks,
         };
     }
+
+    let total_lines = source.total_lines.unwrap_or(local_lines).max(local_lines);
+    let total_chars = source.total_chars.unwrap_or(local_chars).max(local_chars);
 
     // Complete stream fits within content budget: render as one continuous section.
     let single_header = format!("{stream_name}:");
     if estimated_tokens(source.text) <= budget_tokens {
         return RenderedStream {
             truncated: false,
-            total_lines,
-            total_chars,
+            total_lines: Some(total_lines),
+            total_chars: Some(total_chars),
             blocks: vec![RenderedStreamBlock {
                 header: single_header,
                 body: source.text.to_string(),
             }],
+        };
+    }
+
+    if budget_tokens == 0 {
+        return RenderedStream {
+            truncated: true,
+            total_lines: Some(total_lines),
+            total_chars: Some(total_chars),
+            blocks: Vec::new(),
         };
     }
 
@@ -515,8 +568,8 @@ fn render_stream(
     {
         return RenderedStream {
             truncated: false,
-            total_lines,
-            total_chars,
+            total_lines: Some(total_lines),
+            total_chars: Some(total_chars),
             blocks: vec![RenderedStreamBlock {
                 header: single_header,
                 body: source.text.to_string(),
@@ -533,32 +586,36 @@ fn render_stream(
         if head_chars >= tail_start_char {
             return RenderedStream {
                 truncated: false,
-                total_lines,
-                total_chars,
+                total_lines: Some(total_lines),
+                total_chars: Some(total_chars),
                 blocks: vec![RenderedStreamBlock {
                     header: single_header,
                     body: source.text.to_string(),
                 }],
             };
         }
+        let mut blocks = Vec::with_capacity(2);
+        if head_chars > 0 {
+            blocks.push(RenderedStreamBlock {
+                header: format!(
+                    "{stream_name} head (line 1 of {total_lines}, partial line chars 0..{head_chars} of {line0_chars}):"
+                ),
+                body: head_slice.to_string(),
+            });
+        }
+        if tail_start_char < line0_chars {
+            blocks.push(RenderedStreamBlock {
+                header: format!(
+                    "{stream_name} tail (line {total_lines} of {total_lines}, partial line chars {tail_start_char}..{line0_chars} of {line0_chars}):"
+                ),
+                body: tail_slice.to_string(),
+            });
+        }
         return RenderedStream {
             truncated: true,
-            total_lines,
-            total_chars,
-            blocks: vec![
-                RenderedStreamBlock {
-                    header: format!(
-                        "{stream_name} head (line 1 of {total_lines}, partial line chars 0..{head_chars} of {line0_chars}):"
-                    ),
-                    body: head_slice.to_string(),
-                },
-                RenderedStreamBlock {
-                    header: format!(
-                        "{stream_name} tail (line {total_lines} of {total_lines}, partial line chars {tail_start_char}..{line0_chars} of {line0_chars}):"
-                    ),
-                    body: tail_slice.to_string(),
-                },
-            ],
+            total_lines: Some(total_lines),
+            total_chars: Some(total_chars),
+            blocks,
         };
     }
 
@@ -571,17 +628,19 @@ fn render_stream(
     } else if let Some(&line0) = lines.first() {
         let line0_chars = line0.chars().count();
         let (head_slice, head_chars) = take_prefix_within_units(line0, head_max_units);
-        blocks.push(RenderedStreamBlock {
-            header: format!(
-                "{stream_name} head (line 1 of {total_lines}, partial line chars 0..{head_chars} of {line0_chars}):"
-            ),
-            body: head_slice.to_string(),
-        });
+        if head_chars > 0 {
+            blocks.push(RenderedStreamBlock {
+                header: format!(
+                    "{stream_name} head (line 1 of {total_lines}, partial line chars 0..{head_chars} of {line0_chars}):"
+                ),
+                body: head_slice.to_string(),
+            });
+        }
     }
 
     if tail_count > 0 {
         let tail_start_idx = local_lines - tail_count;
-        let tail_start_line = tail_start_idx + 1;
+        let tail_start_line = total_lines.saturating_sub(tail_count).saturating_add(1);
         blocks.push(RenderedStreamBlock {
             header: format!(
                 "{stream_name} tail (lines {tail_start_line}-{total_lines} of {total_lines}):"
@@ -591,18 +650,20 @@ fn render_stream(
     } else if let Some(&last_line) = lines.last() {
         let (tail_slice, tail_start_char, last_line_chars) =
             take_suffix_within_units(last_line, tail_max_units);
-        blocks.push(RenderedStreamBlock {
-            header: format!(
-                "{stream_name} tail (line {total_lines} of {total_lines}, partial line chars {tail_start_char}..{last_line_chars} of {last_line_chars}):"
-            ),
-            body: tail_slice.to_string(),
-        });
+        if tail_start_char < last_line_chars {
+            blocks.push(RenderedStreamBlock {
+                header: format!(
+                    "{stream_name} tail (line {total_lines} of {total_lines}, partial line chars {tail_start_char}..{last_line_chars} of {last_line_chars}):"
+                ),
+                body: tail_slice.to_string(),
+            });
+        }
     }
 
     RenderedStream {
         truncated: true,
-        total_lines,
-        total_chars,
+        total_lines: Some(total_lines),
+        total_chars: Some(total_chars),
         blocks,
     }
 }

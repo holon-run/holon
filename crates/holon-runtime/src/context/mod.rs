@@ -41,8 +41,8 @@ use crate::runtime_db::task_result_settlement::TaskResultSettlementRecord;
 use render::task_results::TaskResultProjection;
 pub(crate) use render::task_results::{
     pending_task_results_preview_bytes, pending_task_results_preview_measure,
-    render_pending_task_result_previews, PendingTaskResultPreview,
-    PENDING_TASK_RESULT_PREVIEW_LINES,
+    pending_task_results_preview_measure_token_units, render_pending_task_result_previews,
+    PendingTaskResultPreview, PENDING_TASK_RESULT_PREVIEW_LINES,
 };
 
 use anyhow::Result;
@@ -492,14 +492,14 @@ pub(crate) use render::task_results::{
     pending_settlement_preview_with_projections as pending_task_result_preview_with_projections,
 };
 
-pub(crate) fn pending_task_results_preview_measure_with_projection_views<'a>(
+pub(crate) fn pending_task_results_preview_measure_token_units_with_projection_views<'a>(
     pending: impl Iterator<Item = &'a PendingTaskResultPreview> + Clone,
     current_message: &MessageEnvelope,
     candidate: &TaskResultSettlementRecord,
     source_projection: ProjectionView<'_>,
     reply_projection: Option<ProjectionView<'_>>,
-) -> (usize, usize) {
-    render::task_results::measure_with_projected_result(
+) -> (usize, u64) {
+    render::task_results::measure_with_projected_result_token_units(
         pending,
         current_message,
         task_result_header(candidate),

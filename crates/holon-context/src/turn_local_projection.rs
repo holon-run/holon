@@ -41,7 +41,7 @@ pub const STATE_ANCHOR_NOTICE_COOLDOWN_ROUNDS: usize = 3;
 pub const STATE_ANCHOR_NOTICE_PROMPT: &str = "[Runtime context notice: turn context is approaching compaction. At the start of your next reply (in the same round before tool calls), emit a concise <=5-line <state_anchor>...</state_anchor> summarizing: Goal, Confirmed facts, Ruled-out paths, and Next step. If an active WorkItem plan changed, also call UpdateWorkItem.]";
 const MIN_USEFUL_RECAP_BUDGET_TOKENS: usize = 64;
 const DEGRADED_ROUND_PROVENANCE_MARKER: &str = "[runtime: last turn content trimmed to fit prompt budget — truncated sections are marked inline]";
-const DEGRADED_ROUND_MINIMUM_CONTENT_CHARS: usize = 200;
+const DEGRADED_ROUND_MINIMUM_CONTENT_TOKENS: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct TurnRoundRecord {
@@ -973,9 +973,10 @@ fn degraded_round_messages(
                 .map(estimate_text_tokens)
                 .unwrap_or_default(),
         );
-    let available_chars = trimmable_available_tokens.saturating_mul(4);
-    let per_item_char_limit =
-        (available_chars / trimmable_count).max(DEGRADED_ROUND_MINIMUM_CONTENT_CHARS);
+    let per_item_token_limit =
+        (trimmable_available_tokens / trimmable_count).max(DEGRADED_ROUND_MINIMUM_CONTENT_TOKENS);
+    let per_item_max_units =
+        holon_domain::token_estimate::tokens_to_max_units(per_item_token_limit);
 
     let mut trimmed = false;
     let mut messages = Vec::new();
@@ -985,10 +986,20 @@ fn degraded_round_messages(
     for block in &round.assistant_blocks {
         match block {
             ModelBlock::Text { text } => {
-                let char_count = text.chars().count();
-                if char_count > per_item_char_limit {
-                    let original_tokens = estimate_text_tokens(text);
-                    let truncated: String = text.chars().take(per_item_char_limit).collect();
+                let original_tokens = estimate_text_tokens(text);
+                if original_tokens > per_item_token_limit {
+                    let mut used_units = 0u64;
+                    let mut end_byte = 0usize;
+                    for (byte_idx, ch) in text.char_indices() {
+                        let ch_units = holon_domain::token_estimate::char_token_units(ch);
+                        let next_units = used_units.saturating_add(ch_units);
+                        if next_units > per_item_max_units {
+                            break;
+                        }
+                        used_units = next_units;
+                        end_byte = byte_idx + ch.len_utf8();
+                    }
+                    let truncated = &text[..end_byte];
                     degraded_assistant.push(ModelBlock::Text {
                         text: format!(
                             "[runtime: assistant text trimmed from ~{original_tokens} tokens]\n{truncated}"

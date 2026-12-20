@@ -346,9 +346,12 @@ async fn check_frozen_companion_recovery(with_follower: bool) {
     }
     let current = input_consumption::render_batch(frozen_batch);
     let low_bytes = current.len() + pending.len() - 1;
-    let low_tokens = crate::context::estimate_text_tokens(&format!("[current_input]\n{current}"))
-        + crate::context::estimate_text_tokens(&format!("[pending_task_results]\n{pending}"))
-        - 1;
+    let low_tokens =
+        crate::context::estimate_text_tokens(&format!("## current_input\n{current}\n\n"))
+            + crate::context::estimate_text_tokens(&format!(
+                "## pending_task_results\n{pending}\n\n"
+            ))
+            - 1;
     assert!(low_bytes < input_consumption::INPUT_BATCH_BYTES);
     if with_follower {
         let anchor_only = format!(

@@ -1081,7 +1081,7 @@ impl RuntimeHandle {
                 anchor,
                 budget.tokens,
                 anchor_limit,
-                &format!("[current_input]\n{BATCH_HEADER}"),
+                &format!("## current_input\n{BATCH_HEADER}\n\n"),
             )?
             else {
                 return Ok(None);
@@ -1115,7 +1115,7 @@ impl RuntimeHandle {
                 message,
                 budget.tokens,
                 remaining,
-                &format!("[current_input]\n{current}"),
+                &format!("## current_input\n{current}\n\n"),
             )?
             else {
                 break;
@@ -1690,7 +1690,7 @@ impl RuntimeHandle {
                     &message,
                     current_tokens,
                     remaining,
-                    &format!("[current_input]\n{selected_current}"),
+                    &format!("## current_input\n{selected_current}\n\n"),
                 )?
                 else {
                     break;
