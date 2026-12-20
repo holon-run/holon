@@ -12,7 +12,7 @@ use holon_domain::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) const REGISTRATION_CONFLICT_RETAINED_REASON: &str = "registration_conflict_retained";
 pub(crate) const LEGACY_DELETION_HANDOFF_POLICY_VERSION: u32 = 1;
@@ -114,6 +114,10 @@ pub(crate) struct DecodedRootCandidate {
     pub(crate) id_mismatch: bool,
     pub(crate) removed_mismatch: bool,
     pub(crate) associated: bool,
+    /// The SQL tombstone is authoritative, but an interrupted historical
+    /// write may have failed to copy it into the payload. Once the row is
+    /// proven unrelated to this deletion, repair only that payload drift.
+    pub(crate) tombstone_payload_repair: bool,
 }
 
 impl DecodedRootCandidate {
@@ -828,6 +832,7 @@ pub(crate) fn plan_handoff_tx(
             id_mismatch,
             removed_mismatch,
             associated: false,
+            tombstone_payload_repair: false,
         });
     }
 
@@ -894,7 +899,7 @@ pub(crate) fn plan_handoff_tx(
     let mut healthy_rows = Vec::new();
     let mut isolated_conflict_row = None;
     let mut skipped_unrelated_root_count: u64 = 0;
-    for row in decoded_rows {
+    for mut row in decoded_rows {
         if !row.inconsistent() {
             healthy_rows.push(row);
             continue;
@@ -903,6 +908,24 @@ pub(crate) fn plan_handoff_tx(
             // Positively proven unrelated to this deleting agent/incarnation:
             // count, skip, and leave the row untouched in execution_root_entries.
             skipped_unrelated_root_count += 1;
+            continue;
+        }
+        // A column tombstone with a missing payload tombstone is a recoverable
+        // interrupted metadata write, but only when the row is wholly
+        // unrelated to this deleting incarnation. Do not broaden this to
+        // payload->column resurrection or to ID drift: those remain explicit
+        // conflicts requiring operator evidence.
+        if confirmed_stale_tombstone_tx(tx, &row, job)? {
+            let removed_at = row
+                .raw
+                .col_removed_at
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&chrono::Utc))
+                .expect("confirmed stale tombstone has a parseable removed_at");
+            row.root.removed_at = Some(removed_at);
+            row.tombstone_payload_repair = true;
+            healthy_rows.push(row);
             continue;
         }
         let conflict_type = if row.associated {
@@ -1005,6 +1028,63 @@ pub(crate) fn plan_handoff_tx(
         healthy_rows,
         isolated_conflict_row,
     })
+}
+
+fn confirmed_stale_tombstone_tx(
+    tx: &Transaction<'_>,
+    row: &DecodedRootCandidate,
+    job: &AgentDeletionJob,
+) -> Result<bool> {
+    if row.associated
+        || row.id_mismatch
+        || row.raw.col_removed_at.is_none()
+        || row.root.removed_at.is_some()
+        || row.root.worktree.is_some()
+        || row.root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
+    {
+        return Ok(false);
+    }
+
+    let Some(removed_at) = row
+        .raw
+        .col_removed_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&chrono::Utc))
+    else {
+        return Ok(false);
+    };
+
+    // A row written immediately before this deletion is ambiguous; only a
+    // historical tombstone may be repaired without operator evidence.
+    if removed_at >= job.created_at - chrono::Duration::seconds(1) {
+        return Ok(false);
+    }
+    if Path::new(&row.raw.col_path).exists() || row.root.filesystem_path.exists() {
+        return Ok(false);
+    }
+
+    let has_active_occupancy: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM workspace_occupancies
+            WHERE execution_root_id = ?1 AND released_at IS NULL
+        )",
+        [&row.raw.col_id],
+        |r| r.get(0),
+    )?;
+    if has_active_occupancy {
+        return Ok(false);
+    }
+
+    let has_deletion_resource: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM deletion_resources
+            WHERE execution_root_id = ?1
+        )",
+        [&row.raw.col_id],
+        |r| r.get(0),
+    )?;
+    Ok(!has_deletion_resource)
 }
 
 fn ownership_unproven_basis(
@@ -1307,9 +1387,12 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                         evidence_basis = "owned_runtime_worktree_pending_reclaim";
                     }
                 }
-                if authorized {
+                if authorized || entry.tombstone_payload_repair {
                     holon_storage::evidence::upsert_execution_root_entry_unchecked_tx(tx, &root)?;
                 }
+            }
+            if entry.tombstone_payload_repair && root.worktree.is_none() {
+                holon_storage::evidence::upsert_execution_root_entry_unchecked_tx(tx, &root)?;
             }
             if associated && root.root_kind == WorkspaceProjectionKind::GitWorktreeRoot && !removed {
                 if task_retained(tx, &root)? {
