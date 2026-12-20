@@ -8,7 +8,6 @@ use holon_domain::{
 use holon_system::utf8::truncate_text;
 
 use super::bounded_inline;
-use crate::turn_local_projection::strip_state_anchor_blocks;
 
 pub trait PlanArtifactLookup {
     fn plan(&self, id: &str) -> Option<&WorkItemPlanArtifact>;
@@ -372,7 +371,7 @@ fn append_candidate_group<'a>(
                 format!(
                     "  - Completion summary: {}",
                     truncate_text(
-                        &strip_state_anchor_blocks(report.text).replace('\n', " "),
+                        &report.text.replace('\n', " "),
                         COMPLETION_SUMMARY_CHAR_LIMIT
                     )
                 ),

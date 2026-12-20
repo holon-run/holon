@@ -128,7 +128,6 @@ fn thirty_plus_round_prompt_budget_hysteresis_freezes_recap_for_ten_plus_rounds(
     let target_budget = request_prompt_budget * 55 / 100; // 8,800
     let constraints = TurnLocalCompactionConstraints::default();
     let mut active_cut = ActiveCompactionCut::default();
-    let mut notice_state = StateAnchorNoticeState::default();
     let mut rounds = Vec::new();
 
     let mut cut_advance_rounds = Vec::new();
@@ -158,14 +157,12 @@ fn thirty_plus_round_prompt_budget_hysteresis_freezes_recap_for_ten_plus_rounds(
                     keep_recent_budget: 3_000,
                     tool_output_budget: 2_500,
                     active_tail_tool_output_trigger: Some(usize::MAX),
-                    allow_state_anchor_notice: true,
                     remote_window_effective_tokens: None,
                 },
                 None,
                 Some(&format!("now-r{}", round + 1)),
                 &constraints,
                 &mut active_cut,
-                &mut notice_state,
                 |estimate, _| estimate.original_tokens,
             )
         else {
@@ -239,7 +236,6 @@ fn thirty_plus_round_tool_output_hysteresis_freezes_recap_for_ten_plus_rounds() 
     let active_tail_tool_target = active_tail_tool_trigger * 55 / 100; // 4,400
     let constraints = TurnLocalCompactionConstraints::default();
     let mut active_cut = ActiveCompactionCut::default();
-    let mut notice_state = StateAnchorNoticeState::default();
     let mut rounds = Vec::new();
 
     let mut cut_advance_rounds = Vec::new();
@@ -263,14 +259,12 @@ fn thirty_plus_round_tool_output_hysteresis_freezes_recap_for_ten_plus_rounds() 
                     keep_recent_budget: 30_000,
                     tool_output_budget: 2_500,
                     active_tail_tool_output_trigger: Some(active_tail_tool_trigger),
-                    allow_state_anchor_notice: true,
                     remote_window_effective_tokens: None,
                 },
                 None,
                 Some(&format!("now-r{}", round + 1)),
                 &constraints,
                 &mut active_cut,
-                &mut notice_state,
                 |estimate, _| estimate.original_tokens,
             )
         else {
@@ -326,17 +320,13 @@ fn thirty_plus_round_tool_output_hysteresis_freezes_recap_for_ten_plus_rounds() 
 }
 
 #[test]
-fn state_anchor_notice_extraction_fallback_inheritance_and_apply_patch_footprint() {
+fn frozen_recap_carries_apply_patch_footprint_and_tool_receipts_across_cut_advances() {
     let frame = fixture_prompt_frame();
     let request_prompt_budget = 6_000;
     let compaction_trigger_budget = request_prompt_budget * 85 / 100; // 5,100
     let constraints = TurnLocalCompactionConstraints::default();
     let mut active_cut = ActiveCompactionCut::default();
-    let mut notice_state = StateAnchorNoticeState::default();
 
-    // 1. Build up rounds into [75%, 100%) of trigger and verify notice injection,
-    //    placement outside rolling cache breakpoints, cooldown >= 3 rounds, and
-    //    zero leakage into `preserved_follow_ups`.
     let mut rounds = vec![
         apply_patch_round(
             1,
@@ -346,104 +336,13 @@ fn state_anchor_notice_extraction_fallback_inheritance_and_apply_patch_footprint
         exec_tool_round(2, "Inspecting logs.", &"log-line-".repeat(260)),
         exec_tool_round(3, "More logs.", &"log-line-".repeat(260)),
         exec_tool_round(4, "Still inspecting.", &"log-line-".repeat(260)),
-        exec_tool_round(5, "Approaching 75%.", &"log-line-".repeat(260)),
-        exec_tool_round(6, "Inside 75% warning zone.", &"log-line-".repeat(260)),
+        exec_tool_round(5, "Approaching budget.", &"log-line-".repeat(260)),
+        exec_tool_round(6, "Near trigger.", &"log-line-".repeat(260)),
         exec_tool_round(7, "Near trigger.", &"log-line-".repeat(260)),
+        exec_tool_round(8, "Continuing.", &"heavy-payload-".repeat(280)),
+        exec_tool_round(9, "Checking output.", &"heavy-payload-".repeat(280)),
+        exec_tool_round(10, "Cross trigger now.", &"heavy-payload-".repeat(280)),
     ];
-
-    let mut injected_notice_round = None;
-    for end in 1..=rounds.len() {
-        let TurnLocalProjectionOutcome::Projection(proj) =
-            build_turn_local_projection_with_hysteresis(
-                &frame,
-                &rounds[..end],
-                &[],
-                TurnLocalProjectionOptions {
-                    request_prompt_budget,
-                    compaction_trigger_budget,
-                    keep_recent_budget: 1_000,
-                    tool_output_budget: 2_500,
-                    active_tail_tool_output_trigger: Some(usize::MAX),
-                    allow_state_anchor_notice: true,
-                    remote_window_effective_tokens: None,
-                },
-                None,
-                Some("now"),
-                &constraints,
-                &mut active_cut,
-                &mut notice_state,
-                |estimate, _| estimate.original_tokens,
-            )
-        else {
-            panic!("expected projection");
-        };
-        if proj.state_anchor_notice_injected {
-            injected_notice_round = Some(end + 1);
-            // Notice must be the final ephemeral TurnScoped UserBlocks (cache_breakpoint=false).
-            assert!(matches!(
-                proj.conversation.last(),
-                Some(ConversationMessage::UserBlocks(blocks))
-                    if blocks.len() == 1
-                        && blocks[0].text == STATE_ANCHOR_NOTICE_PROMPT
-                        && blocks[0].stability == PromptStability::TurnScoped
-                        && !blocks[0].cache_breakpoint
-            ));
-            // Immediate next round must respect the >= 3 round cooldown.
-            let next_end = (end + 1).min(rounds.len());
-            if next_end > end {
-                let TurnLocalProjectionOutcome::Projection(cooldown_proj) =
-                    build_turn_local_projection_with_hysteresis(
-                        &frame,
-                        &rounds[..next_end],
-                        &[],
-                        TurnLocalProjectionOptions {
-                            request_prompt_budget,
-                            compaction_trigger_budget,
-                            keep_recent_budget: 1_000,
-                            tool_output_budget: 2_500,
-                            active_tail_tool_output_trigger: Some(usize::MAX),
-                            allow_state_anchor_notice: true,
-                            remote_window_effective_tokens: None,
-                        },
-                        None,
-                        Some("now"),
-                        &constraints,
-                        &mut active_cut,
-                        &mut notice_state,
-                        |estimate, _| estimate.original_tokens,
-                    )
-                else {
-                    panic!("expected projection");
-                };
-                assert!(
-                    !cooldown_proj.state_anchor_notice_injected,
-                    "state_anchor notice must respect >= 3 round cooldown"
-                );
-            }
-            break;
-        }
-    }
-    assert!(
-        injected_notice_round.is_some(),
-        "75% warning zone must inject the ephemeral <state_anchor> notice"
-    );
-
-    // 2. Round 8 emits an explicit `<state_anchor>...</state_anchor>` tag and triggers epoch 1 cut.
-    rounds.push(exec_tool_round(
-        8,
-        "<state_anchor>\nGoal: finish PR 3\nConfirmed: alpha.rs updated\nNext: run tests\n</state_anchor>\nContinuing.",
-        &"heavy-payload-".repeat(280),
-    ));
-    rounds.push(exec_tool_round(
-        9,
-        "Checking output.",
-        &"heavy-payload-".repeat(280),
-    ));
-    rounds.push(exec_tool_round(
-        10,
-        "Cross trigger now.",
-        &"heavy-payload-".repeat(280),
-    ));
 
     let TurnLocalProjectionOutcome::Projection(epoch1) =
         build_turn_local_projection_with_hysteresis(
@@ -456,14 +355,12 @@ fn state_anchor_notice_extraction_fallback_inheritance_and_apply_patch_footprint
                 keep_recent_budget: 1_000,
                 tool_output_budget: 2_500,
                 active_tail_tool_output_trigger: Some(usize::MAX),
-                allow_state_anchor_notice: true,
                 remote_window_effective_tokens: None,
             },
             None,
             Some("now"),
             &constraints,
             &mut active_cut,
-            &mut notice_state,
             |estimate, _| estimate.original_tokens,
         )
     else {
@@ -471,28 +368,12 @@ fn state_anchor_notice_extraction_fallback_inheritance_and_apply_patch_footprint
     };
     assert!(epoch1.cut_advanced);
     assert_eq!(active_cut.epoch, 1);
-    let stats1 = epoch1.compaction.as_ref().unwrap();
-    assert_eq!(stats1.state_anchor_source, Some("tag"));
     let recap1 = find_recap_text(&epoch1.conversation).expect("epoch 1 recap");
-    assert!(recap1.contains("Goal: finish PR 3"));
-    assert!(
-        !recap1.contains("<state_anchor>") && !recap1.contains("</state_anchor>"),
-        "tags must be stripped from frozen_recap: {recap1}"
-    );
     assert!(
         recap1.contains("crates/holon-context/src/alpha.rs"),
         "ApplyPatch footprint must be included in epoch 1 recap: {recap1}"
     );
-    // Ephemeral notice must never leak into UserText preserved_follow_ups.
-    assert!(!epoch1.conversation.iter().any(|msg| matches!(
-        msg,
-        ConversationMessage::UserText(text) if text.contains("turn context is approaching compaction")
-    )));
 
-    // 3. Push pure tool-call rounds (empty assistant text) to force a SECOND cut advance (epoch 2).
-    //    Verify:
-    //    - `carried_state_anchor` is inherited across epoch 1 -> epoch 2 when slice has no text;
-    //    - `ApplyPatch` modified file from Round 1 is STILL retained in epoch 2's footprint!
     for round in 11..=20 {
         rounds.push(exec_tool_round(round, "", &"pure-tool-output-".repeat(240)));
     }
@@ -507,14 +388,12 @@ fn state_anchor_notice_extraction_fallback_inheritance_and_apply_patch_footprint
                 keep_recent_budget: 1_000,
                 tool_output_budget: 2_500,
                 active_tail_tool_output_trigger: Some(usize::MAX),
-                allow_state_anchor_notice: true,
                 remote_window_effective_tokens: None,
             },
             None,
             Some("now"),
             &constraints,
             &mut active_cut,
-            &mut notice_state,
             |estimate, _| estimate.original_tokens,
         )
     else {
@@ -522,63 +401,17 @@ fn state_anchor_notice_extraction_fallback_inheritance_and_apply_patch_footprint
     };
     assert!(epoch2.cut_advanced);
     assert_eq!(active_cut.epoch, 2);
-    // If rounds[old_cut..new_cut] included round 9/10 text, check pure-tool inheritance in epoch 3 too.
     let recap2 = find_recap_text(&epoch2.conversation).expect("epoch 2 recap");
     assert!(
         recap2.contains("crates/holon-context/src/alpha.rs"),
         "ApplyPatch modified file from Round 1 must survive second cut advance: {recap2}"
     );
-
-    // 4. Explicit pure-tool-call slice (epoch 2 -> epoch 3) inherits `carried_state_anchor`.
-    active_cut.carried_state_anchor = Some("Inherited anchor from epoch 2".to_string());
-    let old_cut = active_cut.cut_round;
-    for r in &mut rounds[old_cut..] {
-        r.assistant_blocks
-            .retain(|b| !matches!(b, ModelBlock::Text { .. }));
-        r.text_blocks.clear();
-    }
-    for round in 21..=30 {
-        rounds.push(exec_tool_round(round, "", &"pure-tool-output-".repeat(240)));
-    }
-    let TurnLocalProjectionOutcome::Projection(epoch3) =
-        build_turn_local_projection_with_hysteresis(
-            &frame,
-            &rounds,
-            &[],
-            TurnLocalProjectionOptions {
-                request_prompt_budget,
-                compaction_trigger_budget,
-                keep_recent_budget: 1_000,
-                tool_output_budget: 2_500,
-                active_tail_tool_output_trigger: Some(usize::MAX),
-                allow_state_anchor_notice: true,
-                remote_window_effective_tokens: None,
-            },
-            None,
-            Some("now"),
-            &constraints,
-            &mut active_cut,
-            &mut notice_state,
-            |estimate, _| estimate.original_tokens,
-        )
-    else {
-        panic!("expected epoch 3 compaction");
-    };
-    assert!(epoch3.cut_advanced);
-    assert_eq!(
-        epoch3.compaction.as_ref().unwrap().state_anchor_source,
-        Some("carried")
-    );
-    let recap3 = find_recap_text(&epoch3.conversation).expect("epoch 3 recap");
-    assert!(recap3.contains("Inherited anchor from epoch 2"));
-    assert!(recap3.contains("crates/holon-context/src/alpha.rs"));
 }
 
 #[test]
-fn assistant_text_fallback_anchor_is_used_when_no_state_anchor_tag_present() {
+fn ordinary_assistant_text_flows_through_frozen_recap_without_special_parsing() {
     let frame = fixture_prompt_frame();
     let mut active_cut = ActiveCompactionCut::default();
-    let mut notice_state = StateAnchorNoticeState::default();
     let rounds = vec![
         exec_tool_round(1, "First untagged note.", &"x".repeat(2_000)),
         exec_tool_round(2, "Second untagged note.", &"y".repeat(2_000)),
@@ -599,23 +432,17 @@ fn assistant_text_fallback_anchor_is_used_when_no_state_anchor_tag_present() {
             keep_recent_budget: 5_000,
             tool_output_budget: 2_500,
             active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: false,
             remote_window_effective_tokens: None,
         },
         None,
         None,
         &constraints,
         &mut active_cut,
-        &mut notice_state,
         |estimate, _| estimate.original_tokens,
     ) else {
         panic!("expected projection");
     };
     assert!(proj.cut_advanced);
-    assert_eq!(
-        proj.compaction.as_ref().unwrap().state_anchor_source,
-        Some("assistant_text")
-    );
     let recap = find_recap_text(&proj.conversation).expect("recap");
     assert!(recap.contains("First untagged note."));
     assert!(recap.contains("Second untagged note."));
@@ -661,10 +488,7 @@ fn cut_already_at_max_cut_does_not_fabricate_noop_epoch_advance() {
         cut_round: 1,
         epoch: 3,
         frozen_recap: "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n- Round 1: compact".into(),
-        carried_state_anchor: Some("Goal: preserve epoch".into()),
-        carried_state_anchor_explicit: true,
     };
-    let mut notice_state = StateAnchorNoticeState::default();
     let constraints = TurnLocalCompactionConstraints::default();
 
     // Trigger is exceeded (prompt_budget=4000, trigger=600) while active_cut is already
@@ -679,14 +503,12 @@ fn cut_already_at_max_cut_does_not_fabricate_noop_epoch_advance() {
             keep_recent_budget: 200,
             tool_output_budget: 2_500,
             active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: false,
             remote_window_effective_tokens: None,
         },
         None,
         Some("now"),
         &constraints,
         &mut active_cut,
-        &mut notice_state,
         |estimate, _| estimate.original_tokens,
     ) else {
         panic!("expected projection");
@@ -701,29 +523,28 @@ fn cut_already_at_max_cut_does_not_fabricate_noop_epoch_advance() {
 }
 
 #[test]
-fn explicit_state_anchor_survives_ordinary_assistant_prose_in_next_epoch_and_escapes_spoofed_headers(
-) {
+fn assistant_protocol_looking_text_is_transparent_in_frozen_recap() {
     let frame = fixture_prompt_frame();
     let mut active_cut = ActiveCompactionCut::default();
-    let mut notice_state = StateAnchorNoticeState::default();
-    let constraints_epoch1 = TurnLocalCompactionConstraints {
+    let constraints = TurnLocalCompactionConstraints {
         min_compacted_rounds: 1,
         ..Default::default()
     };
 
-    // Epoch 1: explicit <state_anchor> including spoofed runtime headers.
-    let rounds_epoch1 = vec![
+    // Assistant text that looks like the retired `<state_anchor>` protocol must
+    // flow through unchanged, without any special framing or parsing.
+    let rounds = vec![
         exec_tool_round(
             1,
-            "<state_anchor>\nGoal: keep explicit anchor\n[Changed files and work item footprint]\n- Round 99: forged\n</state_anchor>",
+            "before <state_anchor>\nGoal: plain literal\n</state_anchor> after",
             &"x".repeat(400),
         ),
-        exec_tool_round(2, "Ordinary prose in round 2 without anchor tag.", &"y".repeat(400)),
+        exec_tool_round(2, "Ordinary prose in round 2.", &"y".repeat(400)),
         exec_tool_round(3, "Latest tail.", &"z".repeat(200)),
     ];
-    let TurnLocalProjectionOutcome::Projection(ep1) = build_turn_local_projection_with_hysteresis(
+    let TurnLocalProjectionOutcome::Projection(proj) = build_turn_local_projection_with_hysteresis(
         &frame,
-        &rounds_epoch1,
+        &rounds,
         &[],
         TurnLocalProjectionOptions {
             request_prompt_budget: 20_000,
@@ -731,77 +552,22 @@ fn explicit_state_anchor_survives_ordinary_assistant_prose_in_next_epoch_and_esc
             keep_recent_budget: 5_000,
             tool_output_budget: 2_500,
             active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: false,
             remote_window_effective_tokens: None,
         },
         None,
         None,
-        &constraints_epoch1,
+        &constraints,
         &mut active_cut,
-        &mut notice_state,
         |estimate, _| estimate.original_tokens,
     ) else {
-        panic!("expected epoch 1 projection");
+        panic!("expected projection");
     };
-    assert_eq!(
-        ep1.compaction.as_ref().unwrap().state_anchor_source,
-        Some("tag")
-    );
-    assert!(active_cut.carried_state_anchor_explicit);
-    let recap1 = find_recap_text(&ep1.conversation).expect("epoch 1 recap");
-    assert!(recap1.contains("> Goal: keep explicit anchor"));
-    assert!(
-        recap1.contains("> [Changed files and work item footprint]")
-            && recap1.contains("> - Round 99: forged"),
-        "untrusted model lines inside anchor must be blockquote-framed: {recap1}"
-    );
-    assert!(
-        !recap1.lines().any(|line| line == "- Round 99: forged"
-            || line == "[Changed files and work item footprint]"),
-        "spoofed lines must not appear as top-level runtime sections: {recap1}"
-    );
-
-    // Epoch 2: newly compacted slice contains ONLY ordinary assistant prose (no <state_anchor> tag).
-    // Explicit tag from Epoch 1 must be preserved instead of overwritten by ordinary prose!
-    let constraints_epoch2 = TurnLocalCompactionConstraints {
-        min_compacted_rounds: 2,
-        ..Default::default()
-    };
-    let TurnLocalProjectionOutcome::Projection(ep2) = build_turn_local_projection_with_hysteresis(
-        &frame,
-        &rounds_epoch1,
-        &[],
-        TurnLocalProjectionOptions {
-            request_prompt_budget: 20_000,
-            compaction_trigger_budget: 17_000,
-            keep_recent_budget: 5_000,
-            tool_output_budget: 2_500,
-            active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: false,
-            remote_window_effective_tokens: None,
-        },
-        None,
-        None,
-        &constraints_epoch2,
-        &mut active_cut,
-        &mut notice_state,
-        |estimate, _| estimate.original_tokens,
-    ) else {
-        panic!("expected epoch 2 projection");
-    };
-    assert_eq!(
-        ep2.compaction.as_ref().unwrap().state_anchor_source,
-        Some("carried"),
-        "explicit <state_anchor> must survive ordinary prose in epoch 2"
-    );
-    assert!(active_cut.carried_state_anchor_explicit);
-    let recap2 = find_recap_text(&ep2.conversation).expect("epoch 2 recap");
-    assert!(recap2.contains("> Goal: keep explicit anchor"));
+    let recap = find_recap_text(&proj.conversation).expect("recap");
+    assert!(recap.contains("<state_anchor>") || recap.contains("before <state_anchor>"));
 }
 
 #[test]
-fn footprint_block_is_bounded_filters_failed_work_item_calls_and_preserves_anchor_under_tight_budget(
-) {
+fn footprint_block_is_bounded_and_filters_failed_work_item_calls() {
     let frame = fixture_prompt_frame();
     let mut rounds = Vec::new();
     for idx in 1..=30 {
@@ -832,17 +598,9 @@ fn footprint_block_is_bounded_filters_failed_work_item_calls_and_preserves_ancho
         });
         rounds.push(round);
     }
-    rounds[0].assistant_blocks.insert(
-        0,
-        ModelBlock::Text {
-            text: "<state_anchor>\nGoal: keep anchor even with 30 changed files\n</state_anchor>"
-                .into(),
-        },
-    );
     rounds.push(exec_tool_round(31, "Tail round.", "ok"));
 
     let mut active_cut = ActiveCompactionCut::default();
-    let mut notice_state = StateAnchorNoticeState::default();
     let constraints = TurnLocalCompactionConstraints {
         min_compacted_rounds: 30,
         ..Default::default()
@@ -857,23 +615,17 @@ fn footprint_block_is_bounded_filters_failed_work_item_calls_and_preserves_ancho
             keep_recent_budget: 400,
             tool_output_budget: 2_500,
             active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: false,
             remote_window_effective_tokens: None,
         },
         None,
         None,
         &constraints,
         &mut active_cut,
-        &mut notice_state,
         |estimate, _| estimate.original_tokens,
     ) else {
         panic!("expected projection");
     };
     let recap = find_recap_text(&proj.conversation).expect("recap");
-    assert!(
-        recap.contains("Goal: keep anchor even with 30 changed files"),
-        "oversized footprint must not evict state continuity anchor: {recap}"
-    );
     let footprint_section = recap
         .split("[Changed files and work item footprint]")
         .nth(1)
@@ -891,170 +643,4 @@ fn footprint_block_is_bounded_filters_failed_work_item_calls_and_preserves_ancho
         !footprint_section.contains("failed update must not appear in footprint"),
         "failed WorkItem calls must not be recorded in footprint: {footprint_section}"
     );
-}
-
-#[test]
-fn state_anchor_notice_respects_75_percent_bounds_single_round_tool_guard_and_epoch_cooldown() {
-    let frame = fixture_prompt_frame();
-    let constraints = TurnLocalCompactionConstraints::default();
-    let one_round = vec![exec_tool_round(1, "One round.", &"x".repeat(800))];
-    let two_rounds = vec![
-        exec_tool_round(1, "Round 1.", &"x".repeat(400)),
-        exec_tool_round(2, "Round 2.", &"y".repeat(400)),
-    ];
-
-    // 1. Single round must NOT fire tool warning zone (tool trigger requires rounds.len() >= 2).
-    let mut cut = ActiveCompactionCut::default();
-    let mut notice = StateAnchorNoticeState::default();
-    let TurnLocalProjectionOutcome::Projection(single) =
-        build_turn_local_projection_with_hysteresis(
-            &frame,
-            &one_round,
-            &[],
-            TurnLocalProjectionOptions {
-                request_prompt_budget: 20_000,
-                compaction_trigger_budget: 17_000,
-                keep_recent_budget: 5_000,
-                tool_output_budget: 2_500,
-                active_tail_tool_output_trigger: Some(100),
-                allow_state_anchor_notice: true,
-                remote_window_effective_tokens: None,
-            },
-            None,
-            None,
-            &constraints,
-            &mut cut,
-            &mut notice,
-            |_, _| 100,
-        )
-    else {
-        panic!("expected projection");
-    };
-    assert!(
-        !single.state_anchor_notice_injected,
-        "single round must not fire active-tail tool warning notice"
-    );
-
-    // 2. Below 75% lower bound -> no notice; at exact 75% -> notice fires;
-    //    above trigger upper bound -> compacts instead of notice.
-    let trigger_budget = 2_000 + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS; // trigger_effective = 2,000
-    let mut cut = ActiveCompactionCut::default();
-    let mut notice = StateAnchorNoticeState::default();
-    let TurnLocalProjectionOutcome::Projection(below) = build_turn_local_projection_with_hysteresis(
-        &frame,
-        &two_rounds,
-        &[],
-        TurnLocalProjectionOptions {
-            request_prompt_budget: 4_000,
-            compaction_trigger_budget: trigger_budget,
-            keep_recent_budget: 500,
-            tool_output_budget: 2_500,
-            active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: true,
-            remote_window_effective_tokens: None,
-        },
-        None,
-        None,
-        &constraints,
-        &mut cut,
-        &mut notice,
-        |_, _| 1_499, // 74.95% of 2,000
-    ) else {
-        panic!("expected projection");
-    };
-    assert!(!below.state_anchor_notice_injected);
-
-    let TurnLocalProjectionOutcome::Projection(at_75) = build_turn_local_projection_with_hysteresis(
-        &frame,
-        &two_rounds,
-        &[],
-        TurnLocalProjectionOptions {
-            request_prompt_budget: 4_000,
-            compaction_trigger_budget: trigger_budget,
-            keep_recent_budget: 500,
-            tool_output_budget: 2_500,
-            active_tail_tool_output_trigger: Some(usize::MAX),
-            allow_state_anchor_notice: true,
-            remote_window_effective_tokens: None,
-        },
-        None,
-        None,
-        &constraints,
-        &mut cut,
-        &mut notice,
-        |_, _| 1_500, // exact 75% of 2,000
-    ) else {
-        panic!("expected projection");
-    };
-    assert!(at_75.state_anchor_notice_injected);
-    assert_eq!(notice.last_notice_round, Some(3));
-    assert_eq!(notice.last_notice_epoch, Some(0));
-
-    // 3. The same warning zone does not receive repeated notices in one epoch,
-    // even after the old three-round cooldown has elapsed.
-    let mut six_rounds = two_rounds.clone();
-    six_rounds.push(exec_tool_round(3, "R3", "ok"));
-    six_rounds.push(exec_tool_round(4, "R4", "ok"));
-    six_rounds.push(exec_tool_round(5, "R5", "ok"));
-    let TurnLocalProjectionOutcome::Projection(same_epoch) =
-        build_turn_local_projection_with_hysteresis(
-            &frame,
-            &six_rounds,
-            &[],
-            TurnLocalProjectionOptions {
-                request_prompt_budget: 4_000,
-                compaction_trigger_budget: trigger_budget,
-                keep_recent_budget: 500,
-                tool_output_budget: 2_500,
-                active_tail_tool_output_trigger: Some(usize::MAX),
-                allow_state_anchor_notice: true,
-                remote_window_effective_tokens: None,
-            },
-            None,
-            None,
-            &constraints,
-            &mut cut,
-            &mut notice,
-            |_, _| 1_600,
-        )
-    else {
-        panic!("expected projection");
-    };
-    assert!(
-        !same_epoch.state_anchor_notice_injected,
-        "warning-zone notices must not repeat within one compaction epoch"
-    );
-
-    // 4. A new compaction epoch permits one fresh notice.
-    cut.epoch = 1;
-    let TurnLocalProjectionOutcome::Projection(after_epoch) =
-        build_turn_local_projection_with_hysteresis(
-            &frame,
-            &six_rounds,
-            &[],
-            TurnLocalProjectionOptions {
-                request_prompt_budget: 4_000,
-                compaction_trigger_budget: trigger_budget,
-                keep_recent_budget: 500,
-                tool_output_budget: 2_500,
-                active_tail_tool_output_trigger: Some(usize::MAX),
-                allow_state_anchor_notice: true,
-                remote_window_effective_tokens: None,
-            },
-            None,
-            None,
-            &constraints,
-            &mut cut,
-            &mut notice,
-            |_, _| 1_600,
-        )
-    else {
-        panic!("expected projection");
-    };
-    assert!(
-        after_epoch.state_anchor_notice_injected,
-        "a new compaction epoch must permit one fresh warning notice"
-    );
-    assert_eq!(notice.last_notice_round, Some(6));
-    assert_eq!(notice.last_notice_epoch, Some(1));
 }

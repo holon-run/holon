@@ -1,8 +1,7 @@
-//! Tool result summarization, state continuity anchor extraction, and 3-part frozen recap generation.
+//! Tool result summarization, changed-file footprint, and frozen recap generation.
 
 use std::collections::BTreeSet;
 
-use holon_provider::provider::ModelBlock;
 use serde_json::Value;
 
 use holon_tools::{
@@ -19,9 +18,6 @@ use super::{
 };
 use crate::checkpoint_prompts::truncate_preview;
 
-pub const STATE_ANCHOR_OPEN_TAG: &str = "<state_anchor>";
-pub const STATE_ANCHOR_CLOSE_TAG: &str = "</state_anchor>";
-pub const STATE_ANCHOR_MAX_CHARS: usize = 1_200;
 const MAX_FOOTPRINT_MODIFIED_FILES: usize = 24;
 const MAX_FOOTPRINT_WORK_ITEM_RECEIPTS: usize = 12;
 const RECAP_HEADER: &str =
@@ -30,148 +26,6 @@ const RECAP_HEADER: &str =
 #[derive(Debug, Clone)]
 pub(super) struct FrozenRecapResult {
     pub(super) text: String,
-    pub(super) carried_state_anchor: Option<String>,
-    pub(super) carried_state_anchor_explicit: bool,
-    pub(super) state_anchor_source: Option<&'static str>,
-}
-
-/// Sanitize untrusted model-authored text before embedding it inside the
-/// runtime-generated recap so it cannot contain raw anchor tags or control chars.
-fn sanitize_model_anchor_text(raw: &str, max_chars: usize) -> String {
-    let stripped = strip_state_anchor_blocks(raw);
-    let cleaned: String = stripped
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect();
-    truncate_receipt_text(cleaned.trim(), max_chars)
-}
-
-/// Frame untrusted model-authored anchor text with Markdown blockquotes so
-/// model lines cannot spoof top-level runtime recap headers or round receipts.
-fn format_quoted_model_anchor_section(anchor_text: &str) -> String {
-    let quoted = anchor_text
-        .lines()
-        .map(|line| format!("> {}", line.trim_end()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("[State continuity anchor (untrusted model note)]\n{quoted}")
-}
-
-/// Extract the last non-empty `<state_anchor>...</state_anchor>` payload from
-/// text, stripping the tags and bounding the result to `<= 1,200` chars.
-pub fn extract_last_state_anchor_tag(text: &str) -> Option<String> {
-    let mut search_end = text.len();
-    while let Some(close_idx) = text[..search_end].rfind(STATE_ANCHOR_CLOSE_TAG) {
-        if let Some(open_idx) = text[..close_idx].rfind(STATE_ANCHOR_OPEN_TAG) {
-            let content_start = open_idx + STATE_ANCHOR_OPEN_TAG.len();
-            let inner = text[content_start..close_idx].trim();
-            if !inner.is_empty() {
-                let sanitized = sanitize_model_anchor_text(inner, STATE_ANCHOR_MAX_CHARS);
-                if !sanitized.is_empty() {
-                    return Some(sanitized);
-                }
-            }
-            search_end = open_idx;
-        } else {
-            break;
-        }
-    }
-    None
-}
-
-fn round_assistant_texts(round: &TurnRoundRecord) -> Vec<&str> {
-    let block_texts = round
-        .assistant_blocks
-        .iter()
-        .filter_map(|block| match block {
-            ModelBlock::Text { text } => {
-                let trimmed = text.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if !block_texts.is_empty() {
-        return block_texts;
-    }
-    round
-        .text_blocks
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .collect()
-}
-
-/// Extract the last `<state_anchor>...</state_anchor>` emitted in one completed
-/// round's assistant text blocks.
-pub fn extract_state_anchor_from_round(round: &TurnRoundRecord) -> Option<String> {
-    round_assistant_texts(round)
-        .into_iter()
-        .rev()
-        .find_map(extract_last_state_anchor_tag)
-}
-
-pub(super) fn resolve_state_continuity_anchor(
-    newly_compacted_rounds: &[TurnRoundRecord],
-    previous_carried_anchor: Option<&str>,
-    previous_carried_explicit: bool,
-) -> (Option<String>, bool, Option<&'static str>) {
-    // Priority 1: latest explicit `<state_anchor>...</state_anchor>` in `rounds[old_cut..new_cut]`.
-    if let Some(tag_anchor) = newly_compacted_rounds
-        .iter()
-        .rev()
-        .find_map(extract_state_anchor_from_round)
-    {
-        return (Some(tag_anchor), true, Some("tag"));
-    }
-
-    // Priority 2: preserve an explicit `<state_anchor>` carried from an earlier
-    // epoch rather than letting ordinary unanchored assistant prose overwrite it.
-    if previous_carried_explicit {
-        if let Some(carried) = previous_carried_anchor
-            .map(|text| sanitize_model_anchor_text(text, STATE_ANCHOR_MAX_CHARS))
-            .filter(|text| !text.is_empty())
-        {
-            return (Some(carried), true, Some("carried"));
-        }
-    }
-
-    // Priority 3: fallback to the last 1-2 non-empty AssistantBlock::Text
-    // segments in `rounds[old_cut..new_cut]` (combined limit <= 1,200 chars).
-    let mut fallback_segments = Vec::new();
-    for round in newly_compacted_rounds.iter().rev() {
-        for text in round_assistant_texts(round).into_iter().rev() {
-            let cleaned = strip_state_anchor_blocks(text);
-            if !cleaned.is_empty() {
-                fallback_segments.push(cleaned);
-            }
-            if fallback_segments.len() >= 2 {
-                break;
-            }
-        }
-        if fallback_segments.len() >= 2 {
-            break;
-        }
-    }
-    if !fallback_segments.is_empty() {
-        fallback_segments.reverse();
-        let combined = fallback_segments.join("\n\n");
-        let sanitized = sanitize_model_anchor_text(&combined, STATE_ANCHOR_MAX_CHARS);
-        if !sanitized.is_empty() {
-            return (Some(sanitized), false, Some("assistant_text"));
-        }
-    }
-
-    // Priority 4: pure tool-call slice carries forward the previous epoch's anchor.
-    if let Some(carried) = previous_carried_anchor
-        .map(|text| sanitize_model_anchor_text(text, STATE_ANCHOR_MAX_CHARS))
-        .filter(|text| !text.is_empty())
-    {
-        return (Some(carried), previous_carried_explicit, Some("carried"));
-    }
-
-    (None, false, None)
 }
 
 fn push_unique_path(paths: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &str) {
@@ -454,48 +308,10 @@ fn summarize_tool_result_envelope(envelope: &ToolResultEnvelope) -> String {
     rendered
 }
 
-/// Remove the model-authored state-anchor protocol block from text that is
-/// shown to an operator or projected back into a future model request.
-///
-/// The raw assistant blocks remain available on `TurnRoundRecord` for anchor
-/// extraction and audit purposes. This helper is for the visible projection
-/// boundary only.
-pub fn strip_state_anchor_blocks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open_idx) = rest.find(STATE_ANCHOR_OPEN_TAG) {
-        out.push_str(&rest[..open_idx]);
-        let after_open = &rest[open_idx + STATE_ANCHOR_OPEN_TAG.len()..];
-        let close_idx = after_open.find(STATE_ANCHOR_CLOSE_TAG);
-        let next_open_idx = after_open.find(STATE_ANCHOR_OPEN_TAG);
-        match (close_idx, next_open_idx) {
-            (Some(close_idx), Some(next_open_idx)) if next_open_idx < close_idx => {
-                // Treat a nested opening marker as evidence that the first
-                // marker was malformed. Preserve the visible prefix and scan
-                // the later marker independently.
-                out.push_str(&after_open[..next_open_idx]);
-                rest = &after_open[next_open_idx..];
-            }
-            (Some(close_idx), _) => {
-                rest = &after_open[close_idx + STATE_ANCHOR_CLOSE_TAG.len()..];
-            }
-            (None, _) => {
-                // A malformed model response must not hide the rest of the
-                // visible report. Remove the protocol marker and preserve the
-                // tail while continuing to scan for later complete blocks.
-                rest = after_open;
-            }
-        }
-    }
-    out.push_str(rest);
-    out.trim().to_string()
-}
-
 pub(super) fn build_round_recap_line(round: &TurnRoundRecord) -> String {
     let assistant_text = round
         .text_blocks
         .iter()
-        .map(|text| strip_state_anchor_blocks(text))
         .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
@@ -693,38 +509,26 @@ fn render_round_recap_with_prefix(
     render_round_recap_with_precomputed_lines(prefix, &all_lines, recap_budget)
 }
 
-/// Assemble the deterministic 3-part `frozen_recap` when advancing
+/// Assemble the deterministic `frozen_recap` when advancing
 /// `ActiveCompactionCut` from `old_cut` to `new_cut`:
-/// 1. State continuity anchor (`<state_anchor>` tag > explicit carried > last 1-2 assistant texts > carried).
-/// 2. Bounded changed files (`ApplyPatch`) and successful `WorkItem` mutation footprint across `rounds[..new_cut]`.
-/// 3. Reverse-prioritized, forward-rendered round tool receipt stream across `rounds[..new_cut]`.
+/// 1. Bounded changed files (`ApplyPatch`) and successful `WorkItem` mutation footprint across `rounds[..new_cut]`.
+/// 2. Reverse-prioritized, forward-rendered round tool receipt stream across `rounds[..new_cut]`.
 pub(super) fn build_frozen_compacted_recap(
     rounds: &[TurnRoundRecord],
     precomputed_recap_lines: &[String],
     old_cut: usize,
     new_cut: usize,
-    previous_carried_anchor: Option<&str>,
-    previous_carried_explicit: bool,
     recap_budget: usize,
 ) -> FrozenRecapResult {
     let clamped_new_cut = new_cut.min(rounds.len());
     let clamped_old_cut = old_cut.min(clamped_new_cut);
     let all_compacted = &rounds[..clamped_new_cut];
-    let newly_compacted = &rounds[clamped_old_cut..clamped_new_cut];
-    let (carried_state_anchor, carried_state_anchor_explicit, state_anchor_source) =
-        resolve_state_continuity_anchor(
-            newly_compacted,
-            previous_carried_anchor,
-            previous_carried_explicit,
-        );
+    let _ = clamped_old_cut;
 
     let header_tokens = estimate_text_tokens(RECAP_HEADER);
     if all_compacted.is_empty() || header_tokens > recap_budget {
         return FrozenRecapResult {
             text: String::new(),
-            carried_state_anchor,
-            carried_state_anchor_explicit,
-            state_anchor_source,
         };
     }
 
@@ -734,71 +538,25 @@ pub(super) fn build_frozen_compacted_recap(
         .map(|line| estimate_text_tokens(line).saturating_add(1))
         .unwrap_or(0);
 
-    // Budget Part 1 (anchor) and Part 2 (footprint) independently so an
-    // oversized footprint never evicts the state continuity anchor.
     let prefix_headroom = recap_budget
         .saturating_sub(header_tokens)
         .saturating_sub(last_round_line_tokens)
         .saturating_sub(4);
-
-    let anchor_section = carried_state_anchor.as_deref().and_then(|anchor| {
-        let full = format_quoted_model_anchor_section(anchor);
-        if estimate_text_tokens(&full) <= prefix_headroom {
-            Some(full)
-        } else {
-            let max_anchor_tokens = prefix_headroom.saturating_mul(2) / 3;
-            let max_chars = max_anchor_tokens.saturating_sub(14).saturating_mul(4);
-            (max_chars >= 48)
-                .then(|| {
-                    format_quoted_model_anchor_section(&truncate_receipt_text(anchor, max_chars))
-                })
-                .filter(|section| estimate_text_tokens(section) <= prefix_headroom)
-        }
-    });
-    let anchor_tokens = anchor_section
-        .as_deref()
-        .map(|section| estimate_text_tokens(section).saturating_add(2))
-        .unwrap_or(0);
-    let footprint_budget = prefix_headroom.saturating_sub(anchor_tokens);
-    let footprint_block = build_footprint_block(all_compacted, footprint_budget);
+    let footprint_block = build_footprint_block(all_compacted, prefix_headroom);
 
     let mut sections = vec![RECAP_HEADER.to_string()];
-    if let Some(anchor) = anchor_section {
-        sections.push(anchor);
-    }
     if let Some(footprint) = footprint_block {
         sections.push(footprint);
     }
-    let mut prefix = sections.join("\n\n");
-    if estimate_text_tokens(&prefix) > recap_budget {
-        // Under extreme budget pressure, still try keeping anchor before falling back to header only.
-        let header_plus_anchor = carried_state_anchor
-            .as_deref()
-            .and_then(|anchor| {
-                let remaining = recap_budget
-                    .saturating_sub(header_tokens)
-                    .saturating_sub(16);
-                let max_chars = remaining.saturating_mul(4);
-                (max_chars >= 48).then(|| {
-                    format!(
-                        "{RECAP_HEADER}\n\n{}",
-                        format_quoted_model_anchor_section(&truncate_receipt_text(
-                            anchor, max_chars
-                        ))
-                    )
-                })
-            })
-            .filter(|text| estimate_text_tokens(text) <= recap_budget);
-        prefix = header_plus_anchor.unwrap_or_else(|| RECAP_HEADER.to_string());
-    }
+    let prefix = sections.join("\n\n");
+    let prefix = if estimate_text_tokens(&prefix) > recap_budget {
+        RECAP_HEADER.to_string()
+    } else {
+        prefix
+    };
 
     let text = render_round_recap_with_precomputed_lines(&prefix, compacted_lines, recap_budget)
         .unwrap_or_else(|| build_compacted_round_recap(all_compacted, recap_budget));
 
-    FrozenRecapResult {
-        text,
-        carried_state_anchor,
-        carried_state_anchor_explicit,
-        state_anchor_source,
-    }
+    FrozenRecapResult { text }
 }

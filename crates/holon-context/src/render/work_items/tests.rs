@@ -84,7 +84,7 @@ fn candidates_follow_prepared_ranking_and_omit_unreported_completion() {
             "Recently completed work items:\n",
             "- [completed_recent] reported :: reported objective\n",
             "  - Result ref: brief:report\n",
-            "  - Completion summary: First line Second line"
+            "  - Completion summary: <state_anchor>Goal: inspect runtime</state_anchor> First line Second line"
         ))
     );
 }

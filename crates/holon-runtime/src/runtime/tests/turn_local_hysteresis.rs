@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use axum::{http::StatusCode, routing::post, Json, Router};
 use holon_context::turn_local_projection::{
     estimate_tool_specs_tokens, CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
-    STATE_ANCHOR_NOTICE_PROMPT,
 };
 use holon_provider::provider::{
     AttemptTokenUsage, ConversationMessage, ModelBlock, ProviderTurnRequest, ProviderTurnResponse,
@@ -112,12 +111,6 @@ impl AgentProvider for HysteresisLoopProvider {
             &request.conversation,
             &request.tools,
         );
-        let saw_notice = request.conversation.iter().any(|msg| match msg {
-            ConversationMessage::UserBlocks(blocks) => blocks
-                .iter()
-                .any(|b| b.text.contains("turn context is approaching compaction")),
-            _ => false,
-        });
         self.requests.lock().await.push(request);
         let mut calls = self.calls.lock().await;
         *calls += 1;
@@ -130,9 +123,7 @@ impl AgentProvider for HysteresisLoopProvider {
         if round > self.total_tool_rounds {
             return Ok(ProviderTurnResponse {
                 blocks: vec![ModelBlock::Text {
-                    text: format!(
-                        "<state_anchor> </state_anchor>\nCompleted after {round} rounds."
-                    ),
+                    text: format!("Completed after {round} rounds."),
                 }],
                 stop_reason: Some("end_turn".into()),
                 input_tokens: actual_input,
@@ -145,17 +136,10 @@ impl AgentProvider for HysteresisLoopProvider {
             });
         }
 
-        let mut text = if saw_notice {
-            format!(
-                "<state_anchor>\nGoal: verify hysteresis round {round}\nConfirmed: steps 1..{round} passed\nNext: continue loop\n</state_anchor>\n"
-            )
-        } else {
-            String::new()
-        };
-        text.push_str(&format!(
+        let text = format!(
             "Round {round} progress. {}",
             "step_detail_text ".repeat(self.assistant_repeat)
-        ));
+        );
         let cmd = if self.stdout_bytes > 0 {
             format!("head -c {} /dev/zero | tr '\\0' 'x'", self.stdout_bytes)
         } else {
@@ -239,12 +223,6 @@ async fn thirty_plus_round_prompt_budget_hysteresis_recovers_calibration_and_fre
         .unwrap();
     assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
     assert_eq!(outcome.final_text, "Completed after 36 rounds.");
-    assert!(runtime
-        .storage()
-        .read_recent_briefs(10)
-        .unwrap()
-        .iter()
-        .all(|brief| !brief.text.contains("state_anchor")));
     assert_eq!(*provider.calls.lock().await, 36);
 
     let events = runtime
@@ -306,31 +284,6 @@ async fn thirty_plus_round_prompt_budget_hysteresis_recovers_calibration_and_fre
             find_recap_text(&requests[round_num - 1].conversation).as_deref(),
             Some(epoch1_recap.as_str()),
             "round {round_num} frozen_recap bytes must remain 100% identical within epoch 1"
-        );
-    }
-
-    // Verify 75% `<state_anchor>` notice was injected and respected the >= 3-round cooldown.
-    let notice_rounds: Vec<usize> = requests
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, req)| {
-            let has_notice = req.conversation.iter().any(|msg| match msg {
-                ConversationMessage::UserBlocks(blocks) => blocks
-                    .iter()
-                    .any(|b| b.text == STATE_ANCHOR_NOTICE_PROMPT && !b.cache_breakpoint),
-                _ => false,
-            });
-            has_notice.then_some(idx + 1)
-        })
-        .collect();
-    assert!(
-        !notice_rounds.is_empty(),
-        "35-round prompt-budget turn must inject at least one 75% <state_anchor> notice"
-    );
-    for pair in notice_rounds.windows(2) {
-        assert!(
-            pair[1] - pair[0] >= 3,
-            "state_anchor notice must respect >= 3-round cooldown: {notice_rounds:?}"
         );
     }
 
@@ -745,15 +698,6 @@ async fn openai_responses_remote_compaction_avoids_local_rewrite_and_strict_appe
         Some("incremental_continuation"),
         "round 4 diagnostics: {:?}",
         round4.data["provider_request_diagnostics"]
-    );
-
-    // 75% `<state_anchor>` notice must NOT be injected while OpenAI remote compaction is active.
-    let bodies = response_bodies.lock().unwrap();
-    assert!(
-        !bodies
-            .iter()
-            .any(|b| b.to_string().contains(STATE_ANCHOR_NOTICE_PROMPT)),
-        "75% state_anchor notice must stay disabled while OpenAI remote compaction is active"
     );
 }
 
