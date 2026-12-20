@@ -746,15 +746,19 @@ async fn force_delete_quarantine_retry_and_abandon_recover_the_same_job() {
         Some(false),
         "archive quarantine must record the post-handoff residue observation: {evidence:?}"
     );
+    assert_ne!(
+        child.incarnation, quarantined.expected_identity_revision,
+        "regression fixture must distinguish incarnation from identity revision"
+    );
     assert_eq!(
         evidence.next_action,
         format!(
             "retry quarantined deletion with `holon agent delete {} --resolve retry-quarantined --expected-incarnation {} --deletion-id {}` or abandon with `holon agent delete {} --resolve abandon --expected-incarnation {} --deletion-id {}`; inspect with `holon agent status {}`",
             child.agent_id,
-            quarantined.expected_identity_revision,
+            child.incarnation,
             quarantined.deletion_id,
             child.agent_id,
-            quarantined.expected_identity_revision,
+            child.incarnation,
             quarantined.deletion_id,
             child.agent_id,
         )

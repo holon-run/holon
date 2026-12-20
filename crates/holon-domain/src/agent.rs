@@ -1465,6 +1465,11 @@ impl AgentDeletionJob {
         self.last_error = Some(message.clone());
         self.updated_at = now;
         self.next_attempt_at = None;
+        let expected_incarnation = self
+            .force_delete_audit
+            .as_ref()
+            .map(|audit| audit.target_incarnation)
+            .unwrap_or(self.expected_identity_revision);
         self.quarantine = Some(AgentDeletionQuarantineEvidence {
             phase: self.phase,
             failure_kind: Some(kind),
@@ -1475,10 +1480,10 @@ impl AgentDeletionJob {
             next_action: format!(
                 "retry quarantined deletion with `holon agent delete {} --resolve retry-quarantined --expected-incarnation {} --deletion-id {}` or abandon with `holon agent delete {} --resolve abandon --expected-incarnation {} --deletion-id {}`; inspect with `holon agent status {}`",
                 self.agent_id,
-                self.expected_identity_revision,
+                expected_incarnation,
                 self.deletion_id,
                 self.agent_id,
-                self.expected_identity_revision,
+                expected_incarnation,
                 self.deletion_id,
                 self.agent_id
             ),
