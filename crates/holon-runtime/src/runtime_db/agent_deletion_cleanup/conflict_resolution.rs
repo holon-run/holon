@@ -23,6 +23,13 @@ use holon_domain::{
 };
 use serde_json::json;
 
+fn is_operator_stopped_status(status: AgentDeletionStatus) -> bool {
+    matches!(
+        status,
+        AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+    )
+}
+
 fn exact_job(tx: &Transaction<'_>, agent: &str, deletion: &str) -> Result<AgentDeletionJob> {
     let (payload, status, phase): (String, String, String) = tx
         .query_row(
@@ -144,11 +151,10 @@ impl RuntimeHost {
         // Idempotent replay for the exact same (incarnation, deletion_id, root),
         // only while the decision is still active (already consumed or job is
         // actively Pending/Running/Completed, never silently re-returning a
-        // re-parked NeedsAttention job with an unconsumed receipt).
+        // re-parked NeedsAttention/Quarantined job with an unconsumed receipt).
         if let Some(previous) = &job.workspace_conflict_resolution {
             let receipt_active = previous.invalidated_at.is_none()
-                && (previous.consumed_at.is_some()
-                    || job.status != AgentDeletionStatus::NeedsAttention);
+                && (previous.consumed_at.is_some() || !is_operator_stopped_status(job.status));
             if receipt_active {
                 if previous.incarnation == incarnation
                     && previous.execution_root_id == execution_root_id
@@ -165,11 +171,11 @@ impl RuntimeHost {
         }
 
         ensure!(
-            job.status == AgentDeletionStatus::NeedsAttention
+            is_operator_stopped_status(job.status)
                 && job.phase == AgentDeletionPhase::Workspace
                 && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
                 && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution),
-            "requires a Workspace ownership stop in needs_attention/terminal_invariant/ownership_resolution"
+            "requires a Workspace ownership stop in needs_attention or quarantined with terminal_invariant/ownership_resolution"
         );
         let Some(active_conflict) = &job.workspace_conflict else {
             bail!(
@@ -353,11 +359,11 @@ impl RuntimeHost {
             // Idempotent replay for the exact same (incarnation, deletion_id)
             // while the receipt is still active (already consumed, or job is
             // Pending/Running/Completed — never silently re-returning a
-            // re-parked NeedsAttention job with an unconsumed/invalidated receipt).
+            // re-parked NeedsAttention/Quarantined job with an unconsumed/invalidated receipt).
             if let Some(previous) = &current_job.workspace_reverify {
                 let receipt_active = previous.invalidated_at.is_none()
                     && (previous.consumed_at.is_some()
-                        || current_job.status != AgentDeletionStatus::NeedsAttention);
+                        || !is_operator_stopped_status(current_job.status));
                 if receipt_active {
                     if previous.incarnation == incarnation {
                         return Ok((current_job.clone(), cleanup_summary(tx, &current_job)?));
@@ -379,9 +385,9 @@ impl RuntimeHost {
                 current_identity.status == AgentRegistryStatus::Deleting
                     && current_job.mode != AgentDeletionMode::CleanupRepair
                     && current_job.completed_at.is_none()
-                    && current_job.status == AgentDeletionStatus::NeedsAttention
+                    && is_operator_stopped_status(current_job.status)
                     && current_job.phase == AgentDeletionPhase::Workspace,
-                "reverify_workspace requires an incomplete Deleting job parked in needs_attention at phase Workspace"
+                "reverify_workspace requires an incomplete Deleting job parked in needs_attention or quarantined at phase Workspace"
             );
 
             let is_legacy_retry_exhausted_class = current_job.failure_kind
@@ -559,9 +565,11 @@ impl RuntimeHost {
             ensure!(
                 matches!(
                     job.status,
-                    AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::RetryableFailed
+                    AgentDeletionStatus::NeedsAttention
+                        | AgentDeletionStatus::Quarantined
+                        | AgentDeletionStatus::RetryableFailed
                 ),
-                "retry_archive requires job status needs_attention or retryable_failed"
+                "retry_archive requires job status needs_attention, quarantined, or retryable_failed"
             );
             let now = Utc::now();
             let mut next = job.clone();
@@ -752,13 +760,13 @@ impl RuntimeHost {
             }
             if job.mode == AgentDeletionMode::CleanupRepair
                 || job.completed_at.is_some()
-                || job.status != AgentDeletionStatus::NeedsAttention
+                || !is_operator_stopped_status(job.status)
                 || job.phase != AgentDeletionPhase::Workspace
             {
                 return Ok(reject(
                     "job_not_paused_pre_handoff",
                     format!(
-                        "policy migration requires an incomplete non-repair job parked in needs_attention at phase Workspace (found status={:?}, phase={:?})",
+                        "policy migration requires an incomplete non-repair job parked in needs_attention or quarantined at phase Workspace (found status={:?}, phase={:?})",
                         job.status, job.phase
                     ),
                     vec!["paused_workspace_job".into()],
@@ -961,7 +969,7 @@ impl RuntimeHost {
             if let Some(previous) = &current_job.policy_migration {
                 let receipt_active = previous.invalidated_at.is_none()
                     && (previous.consumed_at.is_some()
-                        || current_job.status != AgentDeletionStatus::NeedsAttention);
+                        || !is_operator_stopped_status(current_job.status));
                 if receipt_active {
                     if previous.incarnation == incarnation
                         && previous.from_policy_version == expected_from_policy_version
@@ -986,9 +994,9 @@ impl RuntimeHost {
                 current_identity.status == AgentRegistryStatus::Deleting
                     && current_job.mode != AgentDeletionMode::CleanupRepair
                     && current_job.completed_at.is_none()
-                    && current_job.status == AgentDeletionStatus::NeedsAttention
+                    && is_operator_stopped_status(current_job.status)
                     && current_job.phase == AgentDeletionPhase::Workspace,
-                "migrate_handoff_policy requires an incomplete Deleting non-repair job parked in needs_attention at phase Workspace"
+                "migrate_handoff_policy requires an incomplete Deleting non-repair job parked in needs_attention or quarantined at phase Workspace"
             );
 
             let Some(policy) = policy_tx(tx, &current_job)? else {

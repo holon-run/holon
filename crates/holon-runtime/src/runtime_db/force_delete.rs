@@ -582,7 +582,10 @@ fn existing_job_recovery_steps(
         "inspect existing deletion job {} (mode={:?}, status={:?}, phase={:?}): holon agent status {}",
         job.deletion_id, job.mode, job.status, job.phase, agent_id
     )];
-    if job.status == AgentDeletionStatus::NeedsAttention {
+    if matches!(
+        job.status,
+        AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+    ) {
         if let Some(conflict) = &job.workspace_conflict {
             steps.push(conflict.next_step.clone());
         } else if job.phase == AgentDeletionPhase::Archive && job.archive_path.is_some() {
@@ -594,6 +597,8 @@ fn existing_job_recovery_steps(
             steps.push(format!(
                 "inspect parked workspace deletion via `holon agent deletions` and resolve with `--resolve quarantine-worktree`, `--resolve resume-workspace`, or `--resolve retain-conflicting-root`"
             ));
+        } else if let Some(quarantine) = &job.quarantine {
+            steps.push(quarantine.next_action.clone());
         } else {
             steps.push(format!(
                 "inspect parked deletion via `holon agent deletions` or cancel with `holon agent delete {agent_id} --resolve abandon`"
@@ -658,13 +663,21 @@ pub(crate) fn evaluate_force_delete_target_tx(
                 && job.mode == AgentDeletionMode::Delete
                 && job.cascade_supervised_children == cascade_supervised_children
                 && job.archive_path.is_some() == archive_enabled;
-            if same_force_policy && job.status != AgentDeletionStatus::NeedsAttention {
+            let stopped_for_operator = matches!(
+                job.status,
+                AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+            );
+            if same_force_policy && !stopped_for_operator {
                 return Ok(ForceDeleteTargetEvaluation::ExistingMatchingForceJob { identity, job });
             }
             let next_steps = existing_job_recovery_steps(agent_id, &identity, &job);
-            let message = if job.status == AgentDeletionStatus::NeedsAttention {
+            let message = if stopped_for_operator {
+                let status_label = match job.status {
+                    AgentDeletionStatus::Quarantined => "quarantined",
+                    _ => "needs_attention",
+                };
                 format!(
-                    "force_delete_existing_job_conflict: agent {} already has parked deletion job {} (mode={:?}, status=needs_attention, phase={:?}); force delete cannot bypass or replace a parked deletion",
+                    "force_delete_existing_job_conflict: agent {} already has parked deletion job {} (mode={:?}, status={status_label}, phase={:?}); force delete cannot bypass or replace a parked deletion",
                     agent_id, job.deletion_id, job.mode, job.phase
                 )
             } else {
