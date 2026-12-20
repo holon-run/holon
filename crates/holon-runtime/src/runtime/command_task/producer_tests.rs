@@ -415,6 +415,7 @@ fn set_original_command_deleting(
                 workspace_reverify: None,
                 policy_migration: None,
                 force_delete_audit: None,
+            quarantine: None,
             },
         )
     })

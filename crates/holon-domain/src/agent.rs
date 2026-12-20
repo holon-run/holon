@@ -717,6 +717,11 @@ pub enum AgentDeletionStatus {
     /// explicit ownership or cleanup decision from the operator.
     NeedsAttention,
     Completed,
+    /// Logical force-delete succeeded, but non-provable residue (retained
+    /// resources, a blocked phase, or a missing cleanup proof) still has a
+    /// durable receipt. The identity is no longer admitted; cleanup can
+    /// continue through explicit operator resolution or a later force delete.
+    Quarantined,
     /// Terminal state reached when an operator explicitly gives up on a
     /// stopped deletion. Distinct from `NeedsAttention` (still blocked) and
     /// from `Completed` (cleanup finished).
@@ -726,8 +731,32 @@ pub enum AgentDeletionStatus {
 impl AgentDeletionStatus {
     /// Final states that are never picked up by the deletion scheduler again.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Abandoned)
+        matches!(self, Self::Completed | Self::Abandoned | Self::Quarantined)
     }
+}
+
+/// Durable evidence recorded when `--force` reaches its logical terminal state
+/// while provable physical cleanup has not finished. A quarantined job keeps
+/// the blocker and a content-free follow-up action so operators can continue
+/// cleanup without re-creating the identity.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionQuarantineEvidence {
+    /// Phase that was executing when cleanup was parked.
+    pub phase: AgentDeletionPhase,
+    /// Stable classification for the blocker, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<AgentDeletionFailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_input: Option<AgentDeletionRequiredInput>,
+    /// Bounded explanation copied from the failed phase, never full payloads.
+    pub reason: String,
+    /// True when retained resources or workload records were observed.
+    pub residue_retained: bool,
+    /// Number of attempts made before quarantine.
+    pub attempts: u32,
+    /// Operator-facing command or action that can continue cleanup.
+    pub next_action: String,
+    pub quarantined_at: DateTime<Utc>,
 }
 
 /// Why a deletion job stopped in the `NeedsAttention` state.
@@ -1208,6 +1237,8 @@ pub struct AgentDeletionJob {
     pub policy_migration: Option<DeletionPolicyMigrationDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_delete_audit: Option<AgentForceDeleteAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine: Option<AgentDeletionQuarantineEvidence>,
 }
 
 #[derive(Serialize)]
@@ -1254,6 +1285,8 @@ struct AgentDeletionJobSer<'a> {
     policy_migration: &'a Option<DeletionPolicyMigrationDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_delete_audit: &'a Option<AgentForceDeleteAudit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quarantine: &'a Option<AgentDeletionQuarantineEvidence>,
 }
 
 #[derive(Deserialize)]
@@ -1301,6 +1334,8 @@ struct AgentDeletionJobDe {
     policy_migration: Option<DeletionPolicyMigrationDecision>,
     #[serde(default)]
     force_delete_audit: Option<AgentForceDeleteAudit>,
+    #[serde(default)]
+    quarantine: Option<AgentDeletionQuarantineEvidence>,
 }
 
 impl Serialize for AgentDeletionJob {
@@ -1332,6 +1367,7 @@ impl Serialize for AgentDeletionJob {
             workspace_reverify: &self.workspace_reverify,
             policy_migration: &self.policy_migration,
             force_delete_audit: &self.force_delete_audit,
+            quarantine: &self.quarantine,
         }
         .serialize(serializer)
     }
@@ -1378,6 +1414,7 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             workspace_reverify: raw.workspace_reverify,
             policy_migration: raw.policy_migration,
             force_delete_audit: raw.force_delete_audit,
+            quarantine: raw.quarantine,
         })
     }
 }
@@ -1400,6 +1437,38 @@ impl AgentDeletionJob {
         self.last_error = Some(message);
         self.updated_at = now;
         self.next_attempt_at = None;
+    }
+
+    /// Logical terminal state for `--force` (#5639): the identity is no longer
+    /// admitted and no automatic retry is scheduled, while the blocker and
+    /// evidence stay durable so physical cleanup can continue later. Force
+    /// success never requires provable physical residue cleanup.
+    pub fn quarantine_force_delete(
+        &mut self,
+        kind: AgentDeletionFailureKind,
+        message: String,
+        now: DateTime<Utc>,
+    ) {
+        let required_input = AgentDeletionRequiredInput::for_failure_kind(kind);
+        self.status = AgentDeletionStatus::Quarantined;
+        self.failure_kind = Some(kind);
+        self.required_input = Some(required_input);
+        self.last_error = Some(message.clone());
+        self.updated_at = now;
+        self.next_attempt_at = None;
+        self.quarantine = Some(AgentDeletionQuarantineEvidence {
+            phase: self.phase,
+            failure_kind: Some(kind),
+            required_input: Some(required_input),
+            reason: message,
+            residue_retained: true,
+            attempts: self.attempts,
+            next_action: format!(
+                "retry force delete for agent {} or inspect with `holon agent status {}`",
+                self.agent_id, self.agent_id
+            ),
+            quarantined_at: now,
+        });
     }
 }
 

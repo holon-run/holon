@@ -640,6 +640,7 @@ impl RuntimeHost {
                         | AgentDeletionStatus::Running
                         | AgentDeletionStatus::RetryableFailed
                         | AgentDeletionStatus::NeedsAttention
+                        | AgentDeletionStatus::Quarantined
                         | AgentDeletionStatus::Abandoned
                 )
             }) {
@@ -1360,7 +1361,8 @@ impl RuntimeHost {
                     }
                     settle_deletion_failure(&mut job, &err, error_msg, now)?;
                     self.runtime_db().agent_deletions().update(&job)?;
-                    if job.status == AgentDeletionStatus::NeedsAttention {
+                    if job.status == AgentDeletionStatus::NeedsAttention || job.status.is_terminal()
+                    {
                         if let Ok(Some(identity)) = self.agent_identity_record(&agent_id) {
                             self.refresh_agent_list_identity(&identity);
                         }
@@ -2495,11 +2497,31 @@ fn settle_deletion_failure(
         DeletionFailureClass::NeedsOwnershipResolution => {
             job.workspace_conflict =
                 crate::types::deletion_failure::workspace_conflict_diagnostic(error).cloned();
-            job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
+            if job.force_delete_audit.is_some() {
+                job.quarantine_force_delete(
+                    AgentDeletionFailureKind::TerminalInvariant,
+                    message,
+                    now,
+                );
+            } else {
+                job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
+            }
         }
         DeletionFailureClass::Retryable if job.attempts >= DELETION_MAX_ATTEMPTS => {
             job.workspace_conflict = None;
-            job.park_for_attention(AgentDeletionFailureKind::RetryBudgetExhausted, message, now);
+            if job.force_delete_audit.is_some() {
+                job.quarantine_force_delete(
+                    AgentDeletionFailureKind::RetryBudgetExhausted,
+                    message,
+                    now,
+                );
+            } else {
+                job.park_for_attention(
+                    AgentDeletionFailureKind::RetryBudgetExhausted,
+                    message,
+                    now,
+                );
+            }
         }
         DeletionFailureClass::Retryable => {
             job.workspace_conflict = None;
@@ -3652,6 +3674,7 @@ mod tests {
             workspace_reverify: None,
             policy_migration: None,
             force_delete_audit: None,
+            quarantine: None,
         }
     }
 

@@ -250,6 +250,7 @@ fn deleting(f: &Fixture, parent: bool) -> Result<()> {
                     workspace_reverify: None,
                     policy_migration: None,
                     force_delete_audit: None,
+                    quarantine: None,
                 },
             )?;
         }

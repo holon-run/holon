@@ -564,6 +564,7 @@ async fn parked_deletion_needs_attention_enters_roster_without_loading_or_foldin
             workspace_reverify: None,
             policy_migration: None,
             force_delete_audit: None,
+            quarantine: None,
         }
     };
 

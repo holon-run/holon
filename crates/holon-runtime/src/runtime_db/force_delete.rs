@@ -1291,6 +1291,7 @@ fn fence_single_force_delete_tx(
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: Some(audit.clone()),
+        quarantine: None,
     };
 
     identity.status = AgentRegistryStatus::Deleting;

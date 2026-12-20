@@ -2278,6 +2278,7 @@ fn ensure_agent_deletion_inner_tx(
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        quarantine: None,
     };
     if identity.status == AgentRegistryStatus::Active {
         identity.status = AgentRegistryStatus::Deleting;
@@ -2350,6 +2351,14 @@ pub(crate) enum AgentDeletionAbandonConflict {
         agent_id: String,
         deletion_id: String,
         status: AgentDeletionStatus,
+    },
+    #[error(
+        "deletion job {deletion_id} for {agent_id} has already crossed the irreversible cleanup boundary at phase {phase:?}; it cannot be abandoned and the identity cannot return to Active — resolve the remaining cleanup or use the repair/reconcile path"
+    )]
+    IrreversibleCleanupStarted {
+        agent_id: String,
+        deletion_id: String,
+        phase: AgentDeletionPhase,
     },
 }
 
@@ -2722,6 +2731,22 @@ impl AgentDeletionRepository<'_> {
                 }
                 .into());
             }
+            // Once the irreversible cleanup boundary (the Index phase purge) is
+            // reached, the agent's private history and its `agents` projection
+            // are gone or being erased. Returning the identity to `Active` here
+            // would fabricate an `Active` identity whose private state no
+            // longer exists (#5636), so refuse instead and let the operator
+            // continue cleanup or use the repair/reconcile path.
+            let crossed_irreversible_boundary = job.phase > AgentDeletionPhase::Index
+                || super::agent_deletion_cleanup::private_history_cleanup_started_tx(tx, agent_id)?;
+            if crossed_irreversible_boundary {
+                return Err(AgentDeletionAbandonConflict::IrreversibleCleanupStarted {
+                    agent_id: agent_id.to_string(),
+                    deletion_id: job.deletion_id.clone(),
+                    phase: job.phase,
+                }
+                .into());
+            }
 
             let completed_phases = AgentDeletionPhase::ALL
                 .iter()
@@ -2872,16 +2897,26 @@ impl AgentDeletionRepository<'_> {
         );
         let expected_payload = serde_json::to_string(expected)?;
         let mut parked = expected.clone();
-        parked.park_for_attention(
-            AgentDeletionFailureKind::RetryBudgetExhausted,
-            error.to_string(),
-            std::cmp::max(now, expected.updated_at + chrono::Duration::nanoseconds(1)),
-        );
+        let parked_at = std::cmp::max(now, expected.updated_at + chrono::Duration::nanoseconds(1));
+        if parked.force_delete_audit.is_some() {
+            parked.quarantine_force_delete(
+                AgentDeletionFailureKind::RetryBudgetExhausted,
+                error.to_string(),
+                parked_at,
+            );
+        } else {
+            parked.park_for_attention(
+                AgentDeletionFailureKind::RetryBudgetExhausted,
+                error.to_string(),
+                parked_at,
+            );
+        }
+        let parked_status = parked.status;
         let parked_payload = serde_json::to_string(&parked)?;
         self.db.transaction(|tx| {
             let changed = tx.execute(
                 "UPDATE agent_deletion_jobs
-                 SET status = 'needs_attention', updated_at = ?1,
+                 SET status = ?8, updated_at = ?1,
                      next_attempt_at = NULL, payload_json = ?2
                  WHERE deletion_id = ?3 AND agent_id = ?4
                    AND status = 'running' AND phase = ?5
@@ -2893,7 +2928,8 @@ impl AgentDeletionRepository<'_> {
                     expected.agent_id,
                     enum_string(&expected.phase)?,
                     timestamp(expected.updated_at),
-                    expected_payload
+                    expected_payload,
+                    enum_string(&parked_status)?,
                 ],
             )?;
             if changed == 1 {
