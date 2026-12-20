@@ -208,6 +208,45 @@ async fn handoff_option_a_skips_proven_unrelated_anomalous_rows_untouched() {
 }
 
 #[tokio::test]
+async fn handoff_repairs_historical_stale_tombstone_and_deletes_named_agent() {
+    let (home, host) = test_host();
+    let target = retained_cleanup_fixture(&host, "stale-tombstone-target");
+    let db = host.runtime_db();
+    let stale_removed_at = Utc::now() - chrono::Duration::days(90);
+    let stale_path = home.path().join("missing-stale-tombstone");
+    assert!(!stale_path.exists());
+
+    seed_worktree_row(
+        db,
+        "stale-tombstone-root",
+        "stale-tombstone-root",
+        "ws-stale",
+        &stale_path,
+        Some(&stale_removed_at.to_rfc3339()),
+        None,
+        None,
+        Vec::new(),
+    );
+
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&target.agent_id, false, "operator")
+        .await
+        .unwrap();
+    host.execute_deletion_job(job).await.unwrap();
+
+    let (identity, finished) = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap();
+    assert_eq!(identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(finished.unwrap().status, AgentDeletionStatus::Completed);
+
+    let (_, payload_json) = raw_root_row(db, "stale-tombstone-root");
+    let repaired: ExecutionRootEntry = serde_json::from_str(&payload_json).unwrap();
+    assert_eq!(repaired.removed_at, Some(stale_removed_at));
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn handoff_option_a_parks_associated_crossref_ambiguous_and_undecodable_on_first_attempt() {
     // Subcase A: Bidirectional removed_at mismatch (col=true/payload=None and col=false/payload=Some).
     for (case_name, col_removed, payload_removed) in [
