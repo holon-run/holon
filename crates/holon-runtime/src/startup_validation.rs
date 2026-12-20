@@ -7,13 +7,15 @@
 //! events. `--migrate` performs the existing [`RuntimeDb::migrate`] operation on
 //! an explicitly selected copy after proving the daemon is stopped.
 //!
-//! Read-only inspection opens the database with `SQLITE_OPEN_READ_ONLY` plus
-//! `immutable=1` so SQLite never creates or rewrites `-shm`/`-wal` sidecars.
-//! A stopped runtime can legitimately leave pending `-wal` frames, and SQLite
-//! can only read them by mapping (and rewriting) `-shm`. In that case the
-//! validation copies the database and its sidecars into a temporary directory
-//! and inspects the copy, so the source data directory stays byte- and
-//! mtime-identical.
+//! When no `-wal`/`-shm` sidecar is present, read-only inspection opens the
+//! database with `SQLITE_OPEN_READ_ONLY` plus `immutable=1` so SQLite never
+//! creates or rewrites sidecars. A stopped or live runtime can leave pending
+//! `-wal` frames, and SQLite can only read them by mapping (and rewriting)
+//! `-shm`; a live daemon may also transiently truncate `-wal` to zero bytes
+//! mid-checkpoint. Whenever either sidecar exists the validation copies the
+//! database and its sidecars into a temporary directory and inspects the
+//! copy, so the source data directory stays byte- and mtime-identical and a
+//! concurrent checkpoint cannot make it read a stale schema.
 
 use std::{
     path::{Path, PathBuf},
@@ -617,12 +619,20 @@ fn open_for_inspection(
         ));
     }
     let wal = sidecar_path(path, "-wal");
-    let pending_wal = std::fs::metadata(&wal).is_ok_and(|metadata| metadata.len() > 0);
-    if mode == StartupValidationMode::ReadOnly && pending_wal {
+    let shm = sidecar_path(path, "-shm");
+    let wal_exists = std::fs::metadata(&wal).is_ok();
+    if mode == StartupValidationMode::ReadOnly && (wal_exists || shm.is_file()) {
         // A stopped runtime legitimately keeps pending WAL frames. SQLite can
         // only read them by mapping (and therefore rewriting) `-shm`, so
         // inspecting the original path would violate the zero-write contract.
         // Read a byte copy in the system temp directory instead.
+        //
+        // Any `-wal`/`-shm` sidecar means a live (or WAL-mode) database. A
+        // live daemon's `wal_checkpoint(TRUNCATE)` can momentarily leave an
+        // empty `-wal` before the main file reflects the checkpointed schema;
+        // opening that transient main file with `immutable=1` ignores WAL
+        // and reads a stale schema version. So the presence of a sidecar —
+        // even an empty one — must route through the copy path.
         return copy_for_read_only_inspection(path, &wal);
     }
     let url = sqlite_file_url(path, mode).map_err(|_| {
@@ -672,7 +682,11 @@ fn copy_for_read_only_inspection(
     let dir = tempfile::tempdir().map_err(|_| unreadable())?;
     let copy = dir.path().join("runtime.sqlite");
     std::fs::copy(path, &copy).map_err(|_| unreadable())?;
-    std::fs::copy(wal, sidecar_path(&copy, "-wal")).map_err(|_| unreadable())?;
+    // The `-wal` sidecar may be absent (e.g. `shm`-only detection) or empty;
+    // copy it only when it exists so a missing WAL is not an inspection error.
+    if wal.is_file() {
+        std::fs::copy(wal, sidecar_path(&copy, "-wal")).map_err(|_| unreadable())?;
+    }
     let hot = sidecar_path(path, "-shm");
     if hot.is_file() {
         std::fs::copy(&hot, sidecar_path(&copy, "-shm")).map_err(|_| unreadable())?;
@@ -1230,6 +1244,9 @@ fn inspect_eligibility(
     });
     Ok(())
 }
+
+#[cfg(all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")))]
+mod wal_checkpoint_tests;
 
 #[cfg(all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")))]
 mod tests {
