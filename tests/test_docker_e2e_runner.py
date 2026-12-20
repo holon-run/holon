@@ -645,6 +645,95 @@ class DockerE2ERunnerTests(unittest.TestCase):
             },
         }
 
+    @staticmethod
+    def _bootstrap_deferred_events_desc(
+        *,
+        turn_id: str = "turn_1",
+        trigger_message_id: str = "agent_bootstrap_message:main:1",
+        recovery_message_id: str = "msg_recovery",
+        terminal_kind: str = "deferred_to_fallback",
+        park_reason: str | None = "chain_cooling",
+        untried_candidates: bool = False,
+        not_before: str | None = None,
+        parked_message_id: str | None = None,
+        extra_after_desc: list[dict] | None = None,
+        failure_kind: str = "payment_required",
+        http_status: int = 402,
+        include_recovery_enqueued: bool = True,
+    ) -> list[dict]:
+        """Build an ``events?order=desc`` payload matching runtime commit order."""
+        chronological: list[dict] = [
+            {
+                "event_seq": 12,
+                "type": "turn_started",
+                "payload": {
+                    "agent_id": "main",
+                    "turn_id": turn_id,
+                    "message_id": trigger_message_id,
+                },
+            },
+            {
+                "event_seq": 19,
+                "type": "provider_attempt_failed",
+                "payload": {
+                    "agent_id": "main",
+                    "turn_id": turn_id,
+                    "failure_kind": failure_kind,
+                    "disposition": "fail_fast",
+                    "transport_diagnostics": {"status": http_status},
+                },
+            },
+            {
+                "event_seq": 29,
+                "type": "turn_terminal",
+                "payload": {
+                    "turn_id": turn_id,
+                    "turn_index": 1,
+                    "kind": terminal_kind,
+                },
+            },
+            {
+                "event_seq": 30,
+                "type": "turn_record",
+                "payload": {
+                    "agent_id": "main",
+                    "turn_id": turn_id,
+                    "turn_index": 1,
+                },
+            },
+        ]
+        if include_recovery_enqueued:
+            chronological.append(
+                {
+                    "event_seq": 31,
+                    "type": "recovery_enqueued",
+                    "payload": {
+                        "agent_id": "main",
+                        "message_id": recovery_message_id,
+                        "source_terminal_kind": terminal_kind,
+                        "recovery_delay_ms": None,
+                    },
+                }
+            )
+        if park_reason is not None:
+            chronological.append(
+                {
+                    "event_seq": 33,
+                    "type": "provider_queue_parked",
+                    "payload": {
+                        "agent_id": "main",
+                        "message_id": parked_message_id or recovery_message_id,
+                        "reason": park_reason,
+                        "untried_candidates": untried_candidates,
+                        "not_before": not_before,
+                    },
+                }
+            )
+        desc = list(reversed(chronological))
+        if extra_after_desc:
+            desc = list(extra_after_desc) + desc
+        return desc
+
     def test_wait_default_bootstrap_turn_fails_fast_when_parked_beyond_budget(
         self,
     ) -> None:
@@ -653,30 +742,26 @@ class DockerE2ERunnerTests(unittest.TestCase):
             datetime.now(timezone.utc) + timedelta(minutes=16)
         ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         events_page = {
-            "events": [
-                {
-                    "type": "provider_queue_parked",
-                    "payload": {
-                        "reason": "chain_cooling",
-                        "untried_candidates": False,
-                        "not_before": not_before,
-                        "message_id": "msg_recovery",
-                    },
-                },
-                {
-                    "type": "provider_attempt_failed",
-                    "payload": {
-                        "turn_id": "turn_1",
-                        "failure_kind": "payment_required",
-                        "disposition": "fail_fast",
-                        "transport_diagnostics": {"status": 402},
-                    },
-                },
-                {
-                    "type": "turn_started",
-                    "payload": {"turn_id": "turn_1"},
-                },
-            ]
+            "events": self._bootstrap_deferred_events_desc(
+                not_before=not_before,
+                extra_after_desc=[
+                    # A newer parking event for a foreign message must not
+                    # override the bootstrap recovery message's parking record.
+                    {
+                        "event_seq": 35,
+                        "type": "provider_queue_parked",
+                        "payload": {
+                            "agent_id": "main",
+                            "message_id": "msg_foreign",
+                            "reason": "chain_cooling",
+                            "untried_candidates": True,
+                            "not_before": (
+                                datetime.now(timezone.utc) + timedelta(seconds=5)
+                            ).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                        },
+                    }
+                ],
+            )
         }
         with tempfile.TemporaryDirectory() as directory:
             harness = self._settle_harness(Path(directory))
@@ -698,12 +783,18 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 caught.exception.failure_kind, "provider_bootstrap_parked"
             )
             error_text = str(caught.exception)
+            self.assertIn("turn_id=turn_1", error_text)
+            self.assertIn("recovery_message_id=msg_recovery", error_text)
             self.assertIn("payment_required", error_text)
             self.assertIn("status=402", error_text)
             self.assertIn("Insufficient Balance", error_text)
             self.assertIn(not_before, error_text)
             failed_evidence = json.loads(
                 (harness.evidence / "bootstrap-settle-failed-state.json").read_text()
+            )
+            self.assertEqual(failed_evidence["turn_id"], "turn_1")
+            self.assertEqual(
+                failed_evidence["recovery_message_id"], "msg_recovery"
             )
             self.assertEqual(failed_evidence["park_reason"], "chain_cooling")
             self.assertEqual(failed_evidence["http_status"], 402)
@@ -713,16 +804,11 @@ class DockerE2ERunnerTests(unittest.TestCase):
     ) -> None:
         state = self._parked_bootstrap_state()
         events_page = {
-            "events": [
-                {
-                    "type": "provider_queue_parked",
-                    "payload": {
-                        "reason": "recovery_budget_exhausted",
-                        "untried_candidates": False,
-                        "not_before": None,
-                    },
-                }
-            ]
+            "events": self._bootstrap_deferred_events_desc(
+                park_reason="recovery_budget_exhausted",
+                untried_candidates=True,
+                not_before=None,
+            )
         }
         with tempfile.TemporaryDirectory() as directory:
             harness = self._settle_harness(Path(directory))
@@ -741,6 +827,220 @@ class DockerE2ERunnerTests(unittest.TestCase):
             capture.assert_called_once()
             self.assertIn("recovery_budget_exhausted", str(caught.exception))
 
+    def test_wait_default_bootstrap_turn_tracks_chained_bootstrap_recovery_turn(
+        self,
+    ) -> None:
+        state = self._parked_bootstrap_state(turn_id="turn_2")
+        state["agent"]["agent"]["turn_index"] = 2
+        long_not_before = (
+            datetime.now(timezone.utc) + timedelta(minutes=16)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        short_not_before = (
+            datetime.now(timezone.utc) + timedelta(seconds=5)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        chronological = [
+            {
+                "event_seq": 10,
+                "type": "turn_started",
+                "payload": {
+                    "turn_id": "turn_1",
+                    "message_id": "agent_bootstrap_message:main:1",
+                },
+            },
+            {
+                "event_seq": 20,
+                "type": "turn_terminal",
+                "payload": {"turn_id": "turn_1", "kind": "deferred_to_fallback"},
+            },
+            {
+                "event_seq": 21,
+                "type": "turn_record",
+                "payload": {"turn_id": "turn_1"},
+            },
+            {
+                "event_seq": 22,
+                "type": "recovery_enqueued",
+                "payload": {
+                    "agent_id": "main",
+                    "message_id": "msg_rec_1",
+                    "source_terminal_kind": "deferred_to_fallback",
+                },
+            },
+            {
+                "event_seq": 23,
+                "type": "provider_queue_parked",
+                "payload": {
+                    "agent_id": "main",
+                    "message_id": "msg_rec_1",
+                    "reason": "chain_cooling",
+                    "untried_candidates": False,
+                    "not_before": short_not_before,
+                },
+            },
+            {
+                "event_seq": 30,
+                "type": "turn_started",
+                "payload": {"turn_id": "turn_2", "message_id": "msg_rec_1"},
+            },
+            {
+                "event_seq": 40,
+                "type": "turn_terminal",
+                "payload": {"turn_id": "turn_2", "kind": "deferred_to_fallback"},
+            },
+            {
+                "event_seq": 41,
+                "type": "turn_record",
+                "payload": {"turn_id": "turn_2"},
+            },
+            {
+                "event_seq": 42,
+                "type": "recovery_enqueued",
+                "payload": {
+                    "agent_id": "main",
+                    "message_id": "msg_rec_2",
+                    "source_terminal_kind": "deferred_to_fallback",
+                },
+            },
+            {
+                "event_seq": 43,
+                "type": "provider_queue_parked",
+                "payload": {
+                    "agent_id": "main",
+                    "message_id": "msg_rec_2",
+                    "reason": "chain_cooling",
+                    "untried_candidates": False,
+                    "not_before": long_not_before,
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._settle_harness(Path(directory))
+            with (
+                patch.object(
+                    harness,
+                    "request",
+                    side_effect=[state, {"events": list(reversed(chronological))}],
+                ),
+                patch.object(runner.time, "sleep") as sleep,
+                patch.object(harness, "capture_logs") as capture,
+            ):
+                with self.assertRaises(runner.BootstrapProviderFailure) as caught:
+                    harness.wait_default_bootstrap_turn_settled(
+                        settle_timeout=300.0
+                    )
+            sleep.assert_not_called()
+            capture.assert_called_once()
+            self.assertIn("turn_id=turn_2", str(caught.exception))
+            self.assertIn("recovery_message_id=msg_rec_2", str(caught.exception))
+
+    def test_wait_default_bootstrap_turn_ignores_foreign_message_and_turn_parking(
+        self,
+    ) -> None:
+        settled_state = self._agent_state("awake_idle", turn_index=2)
+        short_not_before = (
+            datetime.now(timezone.utc) + timedelta(seconds=5)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        long_not_before = (
+            datetime.now(timezone.utc) + timedelta(minutes=16)
+        ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        scenarios = (
+            # Bootstrap recovery is NOT parked, while a foreign message IS parked > budget.
+            (
+                self._parked_bootstrap_state(turn_id="turn_1"),
+                self._bootstrap_deferred_events_desc(
+                    turn_id="turn_1",
+                    recovery_message_id="msg_bootstrap_rec",
+                    park_reason="chain_cooling",
+                    parked_message_id="msg_foreign_other",
+                    not_before=long_not_before,
+                ),
+            ),
+            # Bootstrap recovery has short cooldown (5s), while a newer foreign
+            # message parks for 16 minutes.
+            (
+                self._parked_bootstrap_state(turn_id="turn_1"),
+                self._bootstrap_deferred_events_desc(
+                    turn_id="turn_1",
+                    recovery_message_id="msg_bootstrap_rec",
+                    park_reason="chain_cooling",
+                    not_before=short_not_before,
+                    extra_after_desc=[
+                        {
+                            "event_seq": 40,
+                            "type": "provider_queue_parked",
+                            "payload": {
+                                "agent_id": "main",
+                                "message_id": "msg_foreign_other",
+                                "reason": "chain_cooling",
+                                "untried_candidates": False,
+                                "not_before": long_not_before,
+                            },
+                        }
+                    ],
+                ),
+            ),
+            # The deferred turn belongs to a foreign (non-bootstrap) message.
+            (
+                self._parked_bootstrap_state(turn_id="turn_foreign"),
+                self._bootstrap_deferred_events_desc(
+                    turn_id="turn_foreign",
+                    trigger_message_id="msg_operator_unrelated",
+                    recovery_message_id="msg_foreign_rec",
+                    park_reason="chain_cooling",
+                    not_before=long_not_before,
+                ),
+            ),
+            # Bootstrap turn has no same-commit recovery_enqueued; a later
+            # unrelated recovery_enqueued + parking must not be attributed to it.
+            (
+                self._parked_bootstrap_state(turn_id="turn_1"),
+                self._bootstrap_deferred_events_desc(
+                    turn_id="turn_1",
+                    include_recovery_enqueued=False,
+                    park_reason=None,
+                    extra_after_desc=[
+                        {
+                            "event_seq": 52,
+                            "type": "provider_queue_parked",
+                            "payload": {
+                                "agent_id": "main",
+                                "message_id": "msg_other_rec",
+                                "reason": "chain_cooling",
+                                "untried_candidates": False,
+                                "not_before": long_not_before,
+                            },
+                        },
+                        {
+                            "event_seq": 51,
+                            "type": "recovery_enqueued",
+                            "payload": {
+                                "agent_id": "main",
+                                "message_id": "msg_other_rec",
+                                "source_terminal_kind": "deferred_to_fallback",
+                            },
+                        },
+                    ],
+                ),
+            ),
+        )
+        for state, events in scenarios:
+            with tempfile.TemporaryDirectory() as directory:
+                harness = self._settle_harness(Path(directory))
+                with (
+                    patch.object(
+                        harness,
+                        "request",
+                        side_effect=[state, {"events": events}, settled_state],
+                    ) as request,
+                    patch.object(runner.time, "sleep") as sleep,
+                ):
+                    harness.wait_default_bootstrap_turn_settled(
+                        settle_timeout=300.0
+                    )
+                self.assertEqual(request.call_count, 3)
+                sleep.assert_called_once_with(1)
+
     def test_wait_default_bootstrap_turn_waits_for_short_cooldown_and_untried_fallback(
         self,
     ) -> None:
@@ -755,39 +1055,28 @@ class DockerE2ERunnerTests(unittest.TestCase):
 
         for events in (
             # Cooldown fits inside remaining 300s settle budget.
-            [
-                {
-                    "type": "provider_queue_parked",
-                    "payload": {
-                        "reason": "chain_cooling",
-                        "untried_candidates": False,
-                        "not_before": short_not_before,
-                    },
-                }
-            ],
+            self._bootstrap_deferred_events_desc(
+                not_before=short_not_before,
+            ),
             # Another fallback candidate has not been tried yet.
-            [
-                {
-                    "type": "provider_queue_parked",
-                    "payload": {
-                        "reason": "chain_cooling",
-                        "untried_candidates": True,
-                        "not_before": long_not_before,
-                    },
-                }
-            ],
-            # A newer turn already started after an older parking event.
-            [
-                {"type": "turn_started", "payload": {"turn_id": "turn_2"}},
-                {
-                    "type": "provider_queue_parked",
-                    "payload": {
-                        "reason": "chain_cooling",
-                        "untried_candidates": False,
-                        "not_before": long_not_before,
-                    },
-                },
-            ],
+            self._bootstrap_deferred_events_desc(
+                untried_candidates=True,
+                not_before=long_not_before,
+            ),
+            # The parked bootstrap recovery message already started its next turn.
+            self._bootstrap_deferred_events_desc(
+                not_before=long_not_before,
+                extra_after_desc=[
+                    {
+                        "event_seq": 35,
+                        "type": "turn_started",
+                        "payload": {
+                            "turn_id": "turn_2",
+                            "message_id": "msg_recovery",
+                        },
+                    }
+                ],
+            ),
         ):
             with tempfile.TemporaryDirectory() as directory:
                 harness = self._settle_harness(Path(directory))

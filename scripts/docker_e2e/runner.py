@@ -155,6 +155,77 @@ class BootstrapProviderFailure(RuntimeError):
         self.failure_kind = failure_kind
 
 
+def _is_bootstrap_message_id(message_id: Any, agent_id: str) -> bool:
+    if not isinstance(message_id, str) or not message_id:
+        return False
+    prefix = f"agent_bootstrap_message:{agent_id}"
+    return message_id == prefix or message_id.startswith(f"{prefix}:")
+
+
+def _same_commit_recovery_enqueued(
+    chronological_events: list[dict[str, Any]],
+    terminal_index: int,
+    *,
+    turn_id: str,
+    terminal_kind: str,
+    agent_id: str,
+) -> tuple[int, str] | None:
+    """Locate the ``recovery_enqueued`` event committed for ``turn_id``.
+
+    ``runtime.rs`` pushes ``turn_terminal``, ``turn_record``, and
+    ``recovery_enqueued`` consecutively in one ``TransitionCommit``. Match
+    either an explicit ``source_turn_id`` on ``recovery_enqueued`` or that
+    exact consecutive triple (with consecutive ``event_seq`` when present).
+    """
+    terminal_event = chronological_events[terminal_index]
+    term_seq = terminal_event.get("event_seq")
+
+    # Prefer explicit source_turn_id if emitted by a newer runtime.
+    for idx in range(terminal_index + 1, len(chronological_events)):
+        event = chronological_events[idx]
+        if event.get("type") != "recovery_enqueued":
+            continue
+        payload = event.get("payload") or {}
+        if payload.get("source_turn_id") != turn_id:
+            continue
+        if payload.get("agent_id") not in (None, agent_id):
+            continue
+        if payload.get("source_terminal_kind") not in (None, terminal_kind):
+            continue
+        message_id = payload.get("message_id")
+        if isinstance(message_id, str) and message_id:
+            return idx, message_id
+
+    if terminal_index + 2 >= len(chronological_events):
+        return None
+    record_event = chronological_events[terminal_index + 1]
+    recovery_event = chronological_events[terminal_index + 2]
+    if (
+        record_event.get("type") != "turn_record"
+        or (record_event.get("payload") or {}).get("turn_id") != turn_id
+    ):
+        return None
+    if recovery_event.get("type") != "recovery_enqueued":
+        return None
+    if isinstance(term_seq, int):
+        if (
+            record_event.get("event_seq") != term_seq + 1
+            or recovery_event.get("event_seq") != term_seq + 2
+        ):
+            return None
+    rec_payload = recovery_event.get("payload") or {}
+    if rec_payload.get("agent_id") not in (None, agent_id):
+        return None
+    if rec_payload.get("source_terminal_kind") != terminal_kind:
+        return None
+    if rec_payload.get("source_turn_id") not in (None, turn_id):
+        return None
+    message_id = rec_payload.get("message_id")
+    if not isinstance(message_id, str) or not message_id:
+        return None
+    return terminal_index + 2, message_id
+
+
 def _format_bootstrap_state_summary(state: dict[str, Any] | None) -> str:
     if not isinstance(state, dict):
         return ""
@@ -1741,9 +1812,12 @@ class CaseHarness:
         terminal_kind = last_turn.get("kind")
         if terminal_kind not in BOOTSTRAP_DEFERRED_TERMINAL_KINDS:
             return None
+        deferred_turn_id = last_turn.get("turn_id")
+        if not isinstance(deferred_turn_id, str) or not deferred_turn_id:
+            return None
         try:
             events_page = self.request(
-                "GET", self.agent_path("events?limit=50&order=desc")
+                "GET", self.agent_path("events?limit=200&order=desc")
             )
         except Exception:
             return None
@@ -1751,40 +1825,79 @@ class CaseHarness:
         if not isinstance(events, list):
             return None
 
-        deferred_turn_id = last_turn.get("turn_id")
-        parked_event: dict[str, Any] | None = None
-        attempt_failed_event: dict[str, Any] | None = None
-        for event in events:
-            if not isinstance(event, dict):
-                continue
+        chronological = [
+            event for event in reversed(events) if isinstance(event, dict)
+        ]
+        # Prove that deferred_turn_id belongs to the bootstrap message lineage
+        # and identify the exact recovery message_id committed for it.
+        bootstrap_message_ids: set[str] = set()
+        bootstrap_turn_ids: set[str] = set()
+        recovery_by_turn: dict[str, tuple[int, str]] = {}
+        for idx, event in enumerate(chronological):
             event_type = event.get("type")
             payload = event.get("payload") or {}
-            if parked_event is None:
-                if event_type == "turn_started":
-                    return None
-                if event_type == "provider_queue_parked":
-                    parked_event = event
-                    continue
-            else:
+            if event_type == "turn_started":
+                turn_id = payload.get("turn_id")
+                message_id = payload.get("message_id")
+                if isinstance(turn_id, str) and turn_id and isinstance(message_id, str):
+                    if (
+                        _is_bootstrap_message_id(message_id, self.agent_id)
+                        or message_id in bootstrap_message_ids
+                    ):
+                        bootstrap_turn_ids.add(turn_id)
+            elif event_type == "turn_terminal":
+                turn_id = payload.get("turn_id")
+                kind = payload.get("kind")
                 if (
-                    event_type == "provider_attempt_failed"
-                    and attempt_failed_event is None
+                    isinstance(turn_id, str)
+                    and turn_id
+                    and kind in BOOTSTRAP_DEFERRED_TERMINAL_KINDS
                 ):
-                    if (
-                        not deferred_turn_id
-                        or payload.get("turn_id") == deferred_turn_id
-                    ):
-                        attempt_failed_event = event
-                        break
-                if event_type == "turn_started":
-                    if (
-                        not deferred_turn_id
-                        or payload.get("turn_id") == deferred_turn_id
-                    ):
-                        break
+                    matched_recovery = _same_commit_recovery_enqueued(
+                        chronological,
+                        idx,
+                        turn_id=turn_id,
+                        terminal_kind=kind,
+                        agent_id=self.agent_id,
+                    )
+                    if matched_recovery is not None:
+                        recovery_by_turn[turn_id] = matched_recovery
+                        if turn_id in bootstrap_turn_ids:
+                            bootstrap_message_ids.add(matched_recovery[1])
+
+        if deferred_turn_id not in bootstrap_turn_ids:
+            return None
+        matched_recovery = recovery_by_turn.get(deferred_turn_id)
+        if matched_recovery is None:
+            return None
+        recovery_index, recovery_message_id = matched_recovery
+
+        parked_event: dict[str, Any] | None = None
+        for event in chronological[recovery_index + 1 :]:
+            event_type = event.get("type")
+            payload = event.get("payload") or {}
+            if event_type == "provider_queue_parked":
+                if (
+                    payload.get("message_id") == recovery_message_id
+                    and payload.get("agent_id") in (None, self.agent_id)
+                ):
+                    parked_event = event
+            elif event_type in {"turn_started", "queue_entry_settled"}:
+                if payload.get("message_id") == recovery_message_id:
+                    parked_event = None
 
         if parked_event is None:
             return None
+
+        attempt_failed_event: dict[str, Any] | None = None
+        for event in reversed(chronological[:recovery_index]):
+            if event.get("type") != "provider_attempt_failed":
+                continue
+            payload = event.get("payload") or {}
+            if payload.get("turn_id") == deferred_turn_id:
+                attempt_failed_event = event
+                break
+
         park_payload = parked_event.get("payload") or {}
         reason = park_payload.get("reason")
         untried_candidates = bool(park_payload.get("untried_candidates"))
@@ -1817,6 +1930,8 @@ class CaseHarness:
         provider_failure_kind = attempt_payload.get("failure_kind")
         http_status = transport.get("status")
         detail_parts = [
+            f"turn_id={deferred_turn_id}",
+            f"recovery_message_id={recovery_message_id}",
             f"terminal_kind={terminal_kind}",
             f"park_reason={reason}",
         ]
@@ -1847,6 +1962,8 @@ class CaseHarness:
             message = f"{message}: {compact_message}"
         return {
             "agent_id": self.agent_id,
+            "turn_id": deferred_turn_id,
+            "recovery_message_id": recovery_message_id,
             "terminal_kind": terminal_kind,
             "park_reason": reason,
             "untried_candidates": untried_candidates,
