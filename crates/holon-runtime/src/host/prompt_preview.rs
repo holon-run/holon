@@ -165,13 +165,27 @@ impl RuntimeHost {
             .agent_canonical_relations()
             .latest(&identity.agent_id)?
             .and_then(|relations| relations.capability_policy);
-        let available_tools = crate::tool::dispatch::filter_model_tool_specs_for_policy(
+        let x_search_configured =
+            crate::config::XSearchRuntimeConfig::from_app_config(&config)?.is_some();
+        let advisory_decision_enabled = config.stored_config.decision.enabled.unwrap_or(false)
+            && config
+                .stored_config
+                .decision
+                .tools
+                .as_ref()
+                .and_then(|tools| tools.enabled)
+                .unwrap_or(false);
+        let available_tools = crate::tool::dispatch::filter_model_tool_specs_for_runtime_policy(
             registry.tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?,
             |family| {
                 capability_policy
                     .as_ref()
                     .is_none_or(|policy| policy.allows(family))
             },
+            identity.ownership != Some(crate::types::AgentOwnership::ParentSupervised),
+            config.image_generation_model.is_some(),
+            x_search_configured,
+            advisory_decision_enabled,
         );
         let prompt_tools = provider.prompt_tool_specs(&available_tools);
         let mut context_config = self.runtime_context_config();

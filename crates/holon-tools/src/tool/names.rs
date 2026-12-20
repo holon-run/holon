@@ -86,7 +86,8 @@ pub const HIDDEN_FROM_MODEL_TOOLS: &[&str] = &[
 
 /// Low-frequency management tools hidden from model-visible `ToolSpec`s when
 /// the agent has shell access (`ToolCapabilityFamily::LocalEnvironment` /
-/// `ExecCommand`) and can use the equivalent `holon` CLI subcommands instead.
+/// `ExecCommand`) and can use the equivalent `holon` CLI subcommands instead:
+/// `holon timer ...`, `holon workspace ...`, and `holon agent ...`.
 ///
 /// No-shell profiles (such as `no-shell-steward`) keep seeing any of these
 /// tools allowed by their capability policy, and `ToolRegistry` keeps all of

@@ -156,6 +156,8 @@ pub struct ActiveHistoryQuery {
     pub(crate) limit: Option<usize>,
     #[serde(default)]
     pub(crate) status: crate::types::RecordListStatus,
+    #[serde(default)]
+    pub(crate) filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

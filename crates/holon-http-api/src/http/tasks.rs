@@ -738,18 +738,51 @@ pub async fn work_items(
         .operator_agent_read_storage(&agent_id)
         .map_err(agent_access_error)?;
     let limit = query.limit.unwrap_or(50);
+    let storage_status = match query.filter.as_deref() {
+        Some("completed") => crate::types::RecordListStatus::Terminal,
+        Some(
+            "current"
+            | "open"
+            | "queued"
+            | "yielded"
+            | "blocked"
+            | "waiting_for_operator"
+            | "runnable",
+        ) => crate::types::RecordListStatus::Active,
+        _ => query.status,
+    };
     let (identity, work_queue) = storage
         .read_block("http.tasks.work_items", move |storage| {
             storage.read_models().work_queue_snapshot_filtered(
                 expected_incarnation,
-                query.status,
+                storage_status,
                 limit,
             )
         })
         .await
         .map_err(conversation::conversation_error)?
         .ok_or_else(|| agent_access_error(PublicAgentError::NotFound { agent_id }))?;
-    let work_items = work_queue.items.into_iter().take(limit).collect::<Vec<_>>();
+    let work_items = work_queue
+        .items
+        .into_iter()
+        .filter(|item| match query.filter.as_deref() {
+            None | Some("all") => true,
+            Some("current") => item.is_current,
+            Some("open") => item.state != crate::types::WorkItemState::Completed,
+            Some("completed") => item.state == crate::types::WorkItemState::Completed,
+            Some("queued") => {
+                !item.is_current && item.readiness == crate::types::WorkItemReadiness::Runnable
+            }
+            Some("yielded") => item.readiness == crate::types::WorkItemReadiness::Yielded,
+            Some("blocked") => item.readiness == crate::types::WorkItemReadiness::Blocked,
+            Some("waiting_for_operator") => {
+                item.readiness == crate::types::WorkItemReadiness::WaitingForOperator
+            }
+            Some("runnable") => item.is_runnable,
+            Some(_) => false,
+        })
+        .take(limit)
+        .collect::<Vec<_>>();
     Ok(conversation::bind_response(
         &headers,
         &identity,

@@ -757,33 +757,42 @@ impl RuntimeHandle {
         apply_patch_surface: ApplyPatchSurface,
     ) -> Result<Vec<crate::tool::ToolSpec>> {
         let capability_policy = self.agent_capability_policy().await?;
-        self.tool_specs_for_apply_patch_surface(apply_patch_surface, |family| {
-            capability_policy
-                .as_ref()
-                .is_none_or(|policy| policy.allows(family))
-        })
+        let identity = self.agent_identity_view().await?;
+        self.tool_specs_for_apply_patch_surface(
+            apply_patch_surface,
+            |family| {
+                capability_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.allows(family))
+            },
+            identity.ownership != crate::types::AgentOwnership::ParentSupervised,
+        )
     }
 
     fn tool_specs_for_apply_patch_surface(
         &self,
         apply_patch_surface: ApplyPatchSurface,
         allows: impl Fn(AgentCapabilityFamily) -> bool,
+        allows_invoke_agent: bool,
     ) -> Result<Vec<ToolSpec>> {
-        let specs_with_families = self
+        let image_generation_configured = self
             .inner
-            .tools
-            .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?;
+            .config_snapshot
+            .load()
+            .model_catalog
+            .image_generation_model
+            .is_some();
         Ok(
-            crate::tool::dispatch::filter_model_tool_specs_for_policy(specs_with_families, allows)
-                .into_iter()
-                .filter(|tool| {
-                    tool.name != crate::tool::names::X_SEARCH || self.x_search_config().is_some()
-                })
-                .filter(|tool| {
-                    tool.name != crate::tool::names::ADVISORY_DECISION
-                        || self.advisory_decision_tool_config().0
-                })
-                .collect(),
+            crate::tool::dispatch::filter_model_tool_specs_for_runtime_policy(
+                self.inner
+                    .tools
+                    .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?,
+                allows,
+                allows_invoke_agent,
+                image_generation_configured,
+                self.x_search_config().is_some(),
+                self.advisory_decision_tool_config().0,
+            ),
         )
     }
 
@@ -963,8 +972,11 @@ impl RuntimeHandle {
         let native_web_search = native_web_search_selection.request;
         let (apply_patch_surface, available_tools) = if let Some((state, allowed)) = captured {
             let surface = self.apply_patch_surface_for_turn(state, fallback_model);
-            let tools =
-                self.tool_specs_for_apply_patch_surface(surface, |family| allowed.allows(family))?;
+            let tools = self.tool_specs_for_apply_patch_surface(
+                surface,
+                |family| allowed.allows(family),
+                allowed.allows(AgentCapabilityFamily::LocalEnvironment),
+            )?;
             (surface, tools)
         } else {
             let guard = self.inner.agent.lock().await;

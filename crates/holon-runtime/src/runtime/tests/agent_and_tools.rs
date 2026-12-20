@@ -648,8 +648,9 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
     let (_home, host, runtime) = host_backed_test_runtime().await;
     let agent_id = runtime.agent_id().await.unwrap();
 
-    // Shell-enabled default agent: 15 fewer model-visible tools than ToolRegistry::tool_specs()
-    // (accounting for XSearch/AdvisoryDecision opt-in config gates).
+    // Shell-enabled default agent: 15 fewer model-visible tools than the
+    // configured ToolRegistry surface (accounting for optional model-backed
+    // tools that are absent from this fixture).
     let raw_count = runtime
         .inner
         .tools
@@ -659,6 +660,7 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
         .filter(|tool| {
             tool.name != crate::tool::names::X_SEARCH
                 && tool.name != crate::tool::names::ADVISORY_DECISION
+                && tool.name != crate::tool::names::GENERATE_IMAGE
         })
         .count();
     let (_, shell_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();

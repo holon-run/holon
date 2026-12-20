@@ -5461,11 +5461,46 @@ fn render_timer_text(timer: &holon::types::TimerRecord) -> String {
 async fn handle_work_item_command(config: &AppConfig, command: WorkItemCommands) -> Result<()> {
     let client = LocalClient::new(config.clone())?;
     match command {
-        WorkItemCommands::List { limit, agent } => {
+        WorkItemCommands::List {
+            limit,
+            filter,
+            output,
+            agent,
+        } => {
             let agent = cli_target_agent(config, agent)?;
-            print_json(&serde_json::to_value(
-                client.agent_work_items(&agent, limit).await?,
-            )?)
+            let value = serde_json::to_value(
+                client
+                    .agent_work_items(&agent, limit, &format!("{filter:?}").to_lowercase())
+                    .await?,
+            )?;
+            match output {
+                AgentOutputFormat::Json => print_json(&value),
+                AgentOutputFormat::Text => {
+                    if let Some(items) = value.as_array() {
+                        for item in items {
+                            println!(
+                                "{}\t{}",
+                                item["id"].as_str().unwrap_or(""),
+                                item["objective"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                AgentOutputFormat::Auto if std::io::stdout().is_terminal() => {
+                    if let Some(items) = value.as_array() {
+                        for item in items {
+                            println!(
+                                "{}\t{}",
+                                item["id"].as_str().unwrap_or(""),
+                                item["objective"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                AgentOutputFormat::Auto => print_json(&value),
+            }
         }
         WorkItemCommands::Get {
             work_item_id,

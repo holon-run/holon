@@ -1,8 +1,10 @@
-Invoke an agent asynchronously and return its `agent_id`, whether this request
-created it, and a `TaskHandle`. `target` is a strict discriminated union: use
-`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional
-`template`, `name`, `workspace_mode`, and `model`. `initial_message` is
-required.
+Invoke an agent and return its `agent_id` and `TaskHandle`.
+
+Use `kind=existing_agent` with `agent_id` to address an existing agent, or
+`kind=new_subagent` with optional `template`, `name`, `workspace_mode`, and
+`model`; `initial_message` is required. New subagents cannot create nested
+subagents; use `SendAgentMessage` for coordination. Existing-agent waits use
+the requested `reply_timeout_ms` and return a durable task handle.
 
 For `new_subagent`, optional `target.execution_driver` replaces the template's
 `[execution]` (default: native). Use `{"kind":"native"}` or

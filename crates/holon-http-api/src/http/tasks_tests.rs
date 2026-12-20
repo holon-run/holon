@@ -175,6 +175,14 @@ async fn terminal_work_item_history_detail_is_not_limited_by_the_queue_window() 
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body[0]["id"], completed.id);
+    let (status, _, body) = request(
+        &state,
+        "/api/agents/history/work-items?filter=completed&limit=1",
+        Some("1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["id"], completed.id);
     let path = format!("/api/agents/history/work-items/{}", completed.id);
     let (status, headers, body) = request(&state, &path, Some("1")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
