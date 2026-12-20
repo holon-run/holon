@@ -752,11 +752,24 @@ pub async fn work_items(
         .operator_agent_read_storage(&agent_id)
         .map_err(agent_access_error)?;
     let limit = query.limit.unwrap_or(50);
+    let storage_status = match query.filter.as_deref() {
+        Some("completed") => crate::types::RecordListStatus::Terminal,
+        Some(
+            "current"
+            | "open"
+            | "queued"
+            | "yielded"
+            | "blocked"
+            | "waiting_for_operator"
+            | "runnable",
+        ) => crate::types::RecordListStatus::Active,
+        _ => query.status,
+    };
     let (identity, work_queue) = storage
         .read_block("http.tasks.work_items", move |storage| {
             storage.read_models().work_queue_snapshot_filtered(
                 expected_incarnation,
-                query.status,
+                storage_status,
                 limit,
             )
         })
