@@ -218,7 +218,7 @@ fn occupancy_summary(occupancy: &WorkspaceOccupancyRecord) -> Value {
 }
 
 pub fn estimated_tokens(text: &str) -> usize {
-    text.chars().count().saturating_add(3) / 4
+    super::estimated_tokens(text)
 }
 
 pub fn render_for_model(

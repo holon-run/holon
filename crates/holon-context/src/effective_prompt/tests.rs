@@ -192,6 +192,7 @@ fn prompt_dump_includes_topology_and_ids() {
                     reason: crate::planner::ContextPlanReason::TruncatedToRemainingBudget,
                 }],
             },
+            agents_md_warnings: Vec::new(),
         },
     };
 
@@ -247,6 +248,7 @@ fn media_defaults_keep_route_identifiers_out_of_system_and_cache_scope() {
             projection_turn_id: None,
             projection_evidence: ProjectionEvidenceIndex::new(),
             context_plan_evidence: ContextPlanEvidence::default(),
+            agents_md_warnings: Vec::new(),
         },
     };
     assert!(prompt
@@ -389,6 +391,7 @@ fn history_reprojection_budget_uses_only_remaining_context_budget() {
                     },
                 ],
             },
+            agents_md_warnings: Vec::new(),
         },
     };
 
@@ -429,6 +432,7 @@ fn prompt_dump_marks_turn_scoped_sections_as_turn_only() {
             projection_turn_id: None,
             projection_evidence: ProjectionEvidenceIndex::new(),
             context_plan_evidence: ContextPlanEvidence::default(),
+            agents_md_warnings: Vec::new(),
         },
     };
 
@@ -443,4 +447,208 @@ fn prompt_dump_marks_turn_scoped_sections_as_turn_only() {
     assert!(dump.contains(
         "#1 [current_input] (id: current_input, stability: TurnScoped, cache scope: turn-only"
     ));
+}
+
+#[test]
+fn projection_manifest_uses_unified_weighted_token_estimator_for_system_and_context() {
+    let long_cjk = "中文上下文预算规划测试文本内容。".repeat(120); // 1,920 CJK chars
+    let expected_tokens = crate::budget::estimate_text_tokens(&long_cjk);
+    // Must not underestimate 4-6x like naive chars/4 (1920/4 = 480); 1.4 tok/char => 2,688.
+    assert_eq!(expected_tokens, 2_688);
+
+    let ctx_section = PromptSection {
+        name: "current_input".to_string(),
+        id: "current_input".to_string(),
+        content: long_cjk.clone(),
+        stability: PromptStability::TurnScoped,
+        layout: PromptLayout::ScopedSuffix,
+    };
+    let expected_ctx_section_tokens = crate::budget::estimate_section_tokens(&ctx_section);
+    let plan = crate::planner::plan_context(
+        vec![crate::planner::ContextCandidate::new(
+            ctx_section.clone(),
+            Some(ctx_section.clone()),
+            crate::planner::ContextCandidatePolicy {
+                priority: crate::planner::RetentionPriority::Critical,
+                drop_tier: crate::planner::DropTier::Last,
+                render_order: 100,
+                pinned: true,
+            },
+        )],
+        10_000,
+    )
+    .unwrap();
+
+    let prompt = PromptFixture {
+        identity: sample_identity(),
+        agent_home: PathBuf::from("/tmp/agent-home"),
+        execution: sample_execution_snapshot(),
+        loaded_agents_md: LoadedAgentsMd::default(),
+        rendered: RenderedPrompt {
+            cache_identity: sample_cache_identity(),
+            system_sections: vec![PromptSection {
+                name: "identity".to_string(),
+                id: "identity".to_string(),
+                content: long_cjk.clone(),
+                stability: PromptStability::Stable,
+                layout: PromptLayout::SharedPrefix,
+            }],
+            context_sections: plan.sections,
+            rendered_system_prompt: long_cjk.clone(),
+            rendered_context_attachment: long_cjk,
+            projection_owner: ProjectionOwner::AgentLifecycle {
+                agent_id: "default".into(),
+            },
+            projection_binding: None,
+            projection_turn_id: None,
+            projection_evidence: ProjectionEvidenceIndex::new(),
+            context_plan_evidence: plan.evidence,
+            agents_md_warnings: Vec::new(),
+        },
+    };
+
+    let manifest = prompt.projection_manifest();
+    let sys_entry = manifest
+        .system_sections
+        .iter()
+        .find(|s| s.section_name == "identity")
+        .expect("system section");
+    let ctx_entry = manifest
+        .context_sections
+        .iter()
+        .find(|s| s.section_name == "current_input")
+        .expect("context section");
+    assert_eq!(sys_entry.allocated_estimated_tokens, expected_tokens);
+    assert_eq!(
+        ctx_entry.allocated_estimated_tokens,
+        expected_ctx_section_tokens
+    );
+    // Both system and context sections use the exact same weighted estimator;
+    // the only difference is the real "## current_input\n...\n\n" framing.
+    assert!(
+        ctx_entry.allocated_estimated_tokens >= sys_entry.allocated_estimated_tokens
+            && ctx_entry.allocated_estimated_tokens - sys_entry.allocated_estimated_tokens <= 8
+    );
+
+    // Real section framing overhead uses "## {name}\n{content}\n\n" and linear truncation fits.
+    let sec = PromptSection {
+        name: "notes".into(),
+        id: "notes".into(),
+        content: "中文内容".repeat(50),
+        stability: PromptStability::AgentScoped,
+        layout: PromptLayout::ScopedSuffix,
+    };
+    assert_eq!(
+        crate::budget::estimate_section_tokens(&sec),
+        crate::budget::estimate_text_tokens(&format!("## {}\n{}\n\n", sec.name, sec.content))
+    );
+    let truncated =
+        crate::budget::truncate_section_content("prefix: ", &sec.content, 40, Some(" [cut]"));
+    assert!(crate::budget::estimate_text_tokens(&truncated) <= 40);
+    assert!(truncated.ends_with("... [cut]"));
+}
+
+#[test]
+fn oversized_agents_md_emits_diagnostic_warnings_without_truncating_content() {
+    let single_oversized_tail = "SINGLE_FILE_TAIL_SENTINEL";
+    let single_oversized = format!("{}{single_oversized_tail}", "a".repeat(16_100));
+    let single_loaded = LoadedAgentsMd {
+        workspace_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::Workspace,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/repo/AGENTS.md"),
+            content: single_oversized.clone(),
+        }),
+        workspace_status: holon_domain::AgentsMdLoadStatus::Loaded,
+        ..LoadedAgentsMd::default()
+    };
+
+    let single_prompt = RenderedPrompt::assemble(
+        &AgentState::new("default"),
+        &sample_execution_snapshot(),
+        &sample_message(),
+        Path::new("/repo"),
+        &sample_identity(),
+        &single_loaded,
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &[],
+        ToolPromptContext::default(),
+        None,
+        Vec::new(),
+        ProjectionEvidenceIndex::new(),
+        ContextPlanEvidence::default(),
+    );
+    assert_eq!(single_prompt.agents_md_warnings.len(), 1);
+    assert_eq!(
+        single_prompt.agents_md_warnings[0].kind,
+        "file_soft_limit_exceeded"
+    );
+    assert!(
+        single_prompt
+            .rendered_system_prompt
+            .contains(&single_oversized),
+        "oversized AGENTS.md content must NOT be truncated"
+    );
+    let dump = single_prompt.render_dump(
+        Path::new("/tmp/agent-home"),
+        &sample_identity(),
+        &sample_execution_snapshot(),
+        &single_loaded,
+    );
+    assert!(dump.contains("AGENTS.md budget warnings:"));
+    assert!(dump.contains("file_soft_limit_exceeded"));
+
+    // Three layers each under 16,000 chars (12,000 each = 36,000 > 32,000 combined)
+    let make_layer = |marker: &str| format!("{}{marker}", "b".repeat(12_000));
+    let user_body = make_layer("USER_LAYER_TAIL");
+    let agent_body = make_layer("AGENT_LAYER_TAIL");
+    let ws_body = make_layer("WORKSPACE_LAYER_TAIL");
+    let combined_loaded = LoadedAgentsMd {
+        user_global_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::UserGlobal,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/home/user/.agents/AGENTS.md"),
+            content: user_body.clone(),
+        }),
+        user_global_status: holon_domain::AgentsMdLoadStatus::Loaded,
+        agent_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::Agent,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
+            content: agent_body.clone(),
+        }),
+        agent_status: holon_domain::AgentsMdLoadStatus::Loaded,
+        workspace_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::Workspace,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/repo/AGENTS.md"),
+            content: ws_body.clone(),
+        }),
+        workspace_status: holon_domain::AgentsMdLoadStatus::Loaded,
+    };
+    let combined_prompt = RenderedPrompt::assemble(
+        &AgentState::new("default"),
+        &sample_execution_snapshot(),
+        &sample_message(),
+        Path::new("/repo"),
+        &sample_identity(),
+        &combined_loaded,
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &[],
+        ToolPromptContext::default(),
+        None,
+        Vec::new(),
+        ProjectionEvidenceIndex::new(),
+        ContextPlanEvidence::default(),
+    );
+    assert_eq!(combined_prompt.agents_md_warnings.len(), 1);
+    assert_eq!(
+        combined_prompt.agents_md_warnings[0].kind,
+        "total_soft_limit_exceeded"
+    );
+    assert!(combined_prompt.rendered_system_prompt.contains(&user_body));
+    assert!(combined_prompt.rendered_system_prompt.contains(&agent_body));
+    assert!(combined_prompt.rendered_system_prompt.contains(&ws_body));
 }

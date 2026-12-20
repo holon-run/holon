@@ -1,59 +1,69 @@
 //! Token budgeting, estimation, and section truncation helpers.
 
+use holon_domain::token_estimate::{
+    char_token_units, estimate_text_tokens as domain_estimate_text_tokens, text_token_units,
+    tokens_to_max_units, units_to_tokens, TokenEstimateAccumulator,
+};
+
 use crate::PromptSection;
 
-/// Estimate token count for a prompt section (section header + content).
+/// Estimate token count for a prompt section using the real rendered markdown
+/// framing (`"## {name}\n{content}\n\n"`), with zero heap allocation.
 pub fn estimate_section_tokens(section: &PromptSection) -> usize {
-    estimate_text_tokens(&format!("[{}]\n{}", section.name, section.content))
+    let mut acc = TokenEstimateAccumulator::new();
+    acc.push_str("## ");
+    acc.push_str(&section.name);
+    acc.push_char('\n');
+    acc.push_str(&section.content);
+    acc.push_str("\n\n");
+    acc.finish()
 }
 
-/// Estimate token count for a text string using a 4-chars-per-token heuristic.
+/// Estimate token count for a text string using the shared character-category
+/// weighted fixed-point estimator.
 pub fn estimate_text_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    chars.div_ceil(4).max(1)
+    domain_estimate_text_tokens(text)
 }
 
 /// Truncate text to fit within a token budget, optionally appending a truncation
-/// notice. Uses binary search to find the maximum character count that fits.
+/// notice. Uses a single linear scan over Unicode scalar boundaries with no
+/// intermediate allocations.
 pub fn truncate_section_content(
     prefix: &str,
     text: &str,
     budget: usize,
     truncation_notice: Option<&str>,
 ) -> String {
-    let full = format!("{prefix}{text}");
-    if estimate_text_tokens(&full) <= budget {
-        return full;
+    let prefix_units = text_token_units(prefix);
+    let full_units = prefix_units.saturating_add(text_token_units(text));
+    if units_to_tokens(full_units) <= budget {
+        return format!("{prefix}{text}");
     }
 
     let suffix = format!("...{}", truncation_notice.unwrap_or(""));
-    let prefix_only = prefix.trim_end().to_string();
-    if estimate_text_tokens(&(prefix.to_string() + &suffix)) > budget {
-        return prefix_only;
+    let fixed_units = prefix_units.saturating_add(text_token_units(&suffix));
+    let max_units = tokens_to_max_units(budget);
+    if fixed_units > max_units {
+        return prefix.trim_end().to_string();
     }
 
-    let chars = text.chars().collect::<Vec<_>>();
-    let mut low = 0usize;
-    let mut high = chars.len();
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let candidate = format!(
-            "{prefix}{}{}",
-            chars[..mid].iter().collect::<String>(),
-            suffix
-        );
-        if estimate_text_tokens(&candidate) <= budget {
-            low = mid;
-        } else {
-            high = mid.saturating_sub(1);
+    let remaining_units = max_units - fixed_units;
+    let mut used_units = 0u64;
+    let mut cut_byte = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let next = used_units.saturating_add(char_token_units(ch));
+        if next > remaining_units {
+            break;
         }
+        used_units = next;
+        cut_byte = byte_idx + ch.len_utf8();
     }
 
-    format!(
-        "{prefix}{}{}",
-        chars[..low].iter().collect::<String>(),
-        suffix
-    )
+    let mut out = String::with_capacity(prefix.len() + cut_byte + suffix.len());
+    out.push_str(prefix);
+    out.push_str(&text[..cut_byte]);
+    out.push_str(&suffix);
+    out
 }
 
 /// Fit a prompt section within a token budget, truncating content if necessary.
@@ -67,7 +77,11 @@ pub fn fit_section_to_budget(section: PromptSection, budget: usize) -> Option<Pr
         return Some(section);
     }
 
-    let section_header_budget = estimate_text_tokens(&format!("[{}]\n", section.name));
+    let mut header_acc = TokenEstimateAccumulator::new();
+    header_acc.push_str("## ");
+    header_acc.push_str(&section.name);
+    header_acc.push_str("\n\n\n");
+    let section_header_budget = header_acc.finish();
     if budget <= section_header_budget {
         return None;
     }

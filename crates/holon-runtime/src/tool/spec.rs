@@ -1,8 +1,9 @@
 //! Tool contracts and the runtime-owned state returned from tool execution.
 
 pub(crate) use holon_tools::spec::{
-    AwaitCompletionReportDirective, AwaitWaitReportDirective, ExternalCommandAttempt,
-    ExternalCommandRegistrationFailed, ToolLoopDirective,
+    AwaitCompletionReportDirective, AwaitWaitReportDirective, ExecCommandStreamCapture,
+    ExternalCommandAttempt, ExternalCommandRegistrationFailed, ModelRenderPayload,
+    ToolLoopDirective,
 };
 pub use holon_tools::spec::{
     CompletionReportCandidate, ToolCall, ToolExecutionContext, ToolFreeformGrammar,

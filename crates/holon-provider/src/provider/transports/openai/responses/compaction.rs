@@ -857,21 +857,7 @@ pub fn openai_compaction_trigger_for_request_plan(
 }
 
 pub fn estimate_compaction_json_tokens(value: &Value) -> usize {
-    struct Length(usize);
-    impl std::io::Write for Length {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut length = Length(0);
-    match serde_json::to_writer(&mut length, value) {
-        Ok(()) => length.0.saturating_add(3) / 4,
-        Err(_) => 1,
-    }
+    holon_domain::token_estimate::estimate_json_tokens(value)
 }
 
 pub fn estimate_openai_provider_payload_tokens(

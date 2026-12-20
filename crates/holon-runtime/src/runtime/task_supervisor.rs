@@ -3,8 +3,7 @@ use anyhow::Result;
 use super::RuntimeHandle;
 use crate::observability::TraceContext;
 use crate::types::{
-    AuthorityClass, CommandTaskSpec, ExecCommandDuplicatePolicy, ExecCommandResult,
-    TaskInputResult, TaskRecord,
+    AuthorityClass, CommandTaskSpec, ExecCommandDuplicatePolicy, TaskInputResult, TaskRecord,
 };
 
 pub struct ManagedTaskSupervisor<'a> {
@@ -18,7 +17,7 @@ impl RuntimeHandle {
 }
 
 impl ManagedTaskSupervisor<'_> {
-    pub(crate) async fn execute_exec_command(
+    pub(crate) async fn execute_exec_command_with_capture(
         &self,
         spec: CommandTaskSpec,
         duplicate_policy: ExecCommandDuplicatePolicy,
@@ -29,9 +28,9 @@ impl ManagedTaskSupervisor<'_> {
             &crate::tool::spec::ExternalCommandAttempt,
             &serde_json::Value,
         )>,
-    ) -> Result<ExecCommandResult> {
+    ) -> Result<super::command_task::ExecCommandExecution> {
         self.runtime
-            .execute_exec_command(
+            .execute_exec_command_with_capture(
                 spec,
                 duplicate_policy,
                 authority_class,
@@ -42,16 +41,22 @@ impl ManagedTaskSupervisor<'_> {
             .await
     }
 
-    pub(crate) async fn execute_exec_command_once(
+    pub(crate) async fn execute_exec_command_once_with_capture(
         &self,
         spec: CommandTaskSpec,
         authority_class: &AuthorityClass,
         context: &crate::tool::spec::ToolExecutionContext,
         tool_name: &str,
         input: &serde_json::Value,
-    ) -> Result<ExecCommandResult> {
+    ) -> Result<super::command_task::ExecCommandExecution> {
         self.runtime
-            .execute_exec_command_once(spec, authority_class, context, tool_name, input)
+            .execute_exec_command_once_with_capture(
+                spec,
+                authority_class,
+                context,
+                tool_name,
+                input,
+            )
             .await
     }
 

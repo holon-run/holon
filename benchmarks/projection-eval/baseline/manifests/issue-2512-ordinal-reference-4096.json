@@ -13,7 +13,7 @@
   },
   "turn_id": "turn-5",
   "prompt_budget_estimated_tokens": 4096,
-  "allocated_estimated_tokens": 33,
+  "allocated_estimated_tokens": 55,
   "system_sections": [
     {
       "order": 0,
@@ -38,8 +38,8 @@
       "stability": "agent_scoped",
       "representation": "compact",
       "reason": "selected_compact_for_budget",
-      "requested_estimated_tokens": 6,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 10,
+      "allocated_estimated_tokens": 13,
       "rendered_chars": 17,
       "content_sha256": "64077c868703056271445979e4c39a95a502b8a9713a55962289b949837f8bdc",
       "selected_evidence_refs": [
@@ -61,8 +61,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 14,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 10,
       "content_sha256": "509505593089304595d192962e364fbd137732bcd9d96d4107b338f1fa92a2da",
       "selected_evidence_refs": [
@@ -84,8 +84,8 @@
       "stability": "agent_scoped",
       "representation": "compact",
       "reason": "selected_compact_for_budget",
-      "requested_estimated_tokens": 3,
-      "allocated_estimated_tokens": 5,
+      "requested_estimated_tokens": 5,
+      "allocated_estimated_tokens": 7,
       "rendered_chars": 13,
       "content_sha256": "ef63d33bede8a247feff3b7b798034fee1c1c6794f9a5fe3b718e3eb6ada4152",
       "selected_evidence_refs": [
@@ -107,8 +107,8 @@
       "stability": "agent_scoped",
       "representation": "compact",
       "reason": "selected_compact_for_budget",
-      "requested_estimated_tokens": 5,
-      "allocated_estimated_tokens": 7,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 12,
       "rendered_chars": 16,
       "content_sha256": "ed1d1adb92f805e83b1796cfb02e5c685db6e12256d21e42436fdb62bf6ad543",
       "selected_evidence_refs": [
@@ -130,8 +130,8 @@
       "stability": "turn_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 5,
-      "allocated_estimated_tokens": 5,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 6,
       "content_sha256": "9284e94d18e383967a9323937492077e35bd0e438f9a79add19337e32c8133dc",
       "selected_evidence_refs": [

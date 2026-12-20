@@ -105,6 +105,10 @@ fn command(value: &Value, chars: usize) -> Value {
             "outcome",
             "exit_status",
             "truncated",
+            "stdout_total_lines",
+            "stdout_total_chars",
+            "stderr_total_lines",
+            "stderr_total_chars",
             "artifacts",
             "stdout_artifact",
             "stderr_artifact",
@@ -376,7 +380,18 @@ pub fn project(
         if rows == 0 && envelope.tool_name == "ExecCommandBatch" {
             continue;
         }
-        for chars in [budget.saturating_mul(4), 1024, 256, 96, 32, 0] {
+        for chars in [
+            budget.saturating_mul(4),
+            budget.saturating_mul(3),
+            budget.saturating_mul(2),
+            4096,
+            2048,
+            1024,
+            256,
+            96,
+            32,
+            0,
+        ] {
             if let Some(summary) = &envelope.summary_text {
                 receipt["summary_text"] = json!(truncate_chars(summary, chars.clamp(32, 256)));
             }

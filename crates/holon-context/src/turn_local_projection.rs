@@ -364,14 +364,12 @@ pub enum TurnLocalProjectionOutcome {
     BaselineOverBudget(TurnLocalBaselineOverBudget),
 }
 
-// Turn projection counts characters. Keep this budget distinct from the
-// provider admission estimate, which counts UTF-8 bytes.
 fn estimate_text_tokens(text: &str) -> usize {
-    text.chars().count().saturating_add(3) / 4
+    holon_domain::token_estimate::estimate_text_tokens(text)
 }
 
 fn estimate_json_tokens(value: &Value) -> usize {
-    estimate_text_tokens(&serde_json::to_string(value).unwrap_or_default())
+    holon_domain::token_estimate::estimate_json_tokens(value)
 }
 
 fn estimate_model_block_tokens(block: &ModelBlock) -> usize {

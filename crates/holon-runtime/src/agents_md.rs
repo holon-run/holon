@@ -23,14 +23,26 @@ pub fn load_agents_md(
             workspace_status = AgentsMdLoadStatus::DuplicateOfAgentScope;
         }
     }
-    Ok(LoadedAgentsMd {
+    let loaded = LoadedAgentsMd {
         user_global_source,
         user_global_status,
         agent_source,
         agent_status,
         workspace_source,
         workspace_status,
-    })
+    };
+    for warning in loaded.budget_warnings() {
+        tracing::warn!(
+            kind = %warning.kind,
+            scope = ?warning.scope,
+            path = ?warning.path,
+            char_count = warning.char_count,
+            threshold_chars = warning.threshold_chars,
+            "{}",
+            warning.message
+        );
+    }
+    Ok(loaded)
 }
 
 fn duplicates_agent_source(agent: &AgentsMdSource, workspace: &AgentsMdSource) -> bool {

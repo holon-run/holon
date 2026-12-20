@@ -17,7 +17,7 @@
   },
   "turn_id": "turn-40",
   "prompt_budget_estimated_tokens": 2048,
-  "allocated_estimated_tokens": 500,
+  "allocated_estimated_tokens": 523,
   "system_sections": [
     {
       "order": 0,
@@ -42,8 +42,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 11,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 12,
       "rendered_chars": 44,
       "content_sha256": "f0dca3ec47bf3d8551fbaf481a4356743afc8c886adda5b65bae45ee66718a01",
       "selected_evidence_refs": [
@@ -65,8 +65,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 13,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "bcbd06561e41fb2fe5ac8abc8f98338d97f3b04721abd53890854b20f9ff63ff",
       "selected_evidence_refs": [
@@ -88,8 +88,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 11,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 12,
       "rendered_chars": 44,
       "content_sha256": "703b87220b9b2e97a6996977c84d6431ad8c4017097a29d771070b1f97486995",
       "selected_evidence_refs": [
@@ -111,7 +111,7 @@
       "stability": "agent_scoped",
       "representation": "compact",
       "reason": "selected_compact_for_budget",
-      "requested_estimated_tokens": 10,
+      "requested_estimated_tokens": 11,
       "allocated_estimated_tokens": 13,
       "rendered_chars": 50,
       "content_sha256": "a8e4d1df6b2c1246b1e3ef8f35089a043b44c9110fee9e9c98f1e1002559d6fc",
@@ -134,8 +134,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 11,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 12,
       "rendered_chars": 44,
       "content_sha256": "af0aebce23f990296847eda3ae633db3b0f9af2d8ab42f5b4384b148d45ebdfd",
       "selected_evidence_refs": [
@@ -157,8 +157,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 13,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "9cfdda8d8942c73ea695d76c27bd3de892a45941b4dfa00dd68f898505f05680",
       "selected_evidence_refs": [
@@ -180,8 +180,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 11,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 12,
       "rendered_chars": 44,
       "content_sha256": "a06b41d88cb4d61204300bcd1082e80202606f475ea59a2fb1ccdc57c34e3beb",
       "selected_evidence_refs": [
@@ -203,8 +203,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 13,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "6ed1541e17ee0f9c13b30c61ae36ed446d3d3660fe0410456649ab34df77784a",
       "selected_evidence_refs": [
@@ -226,8 +226,8 @@
       "stability": "agent_scoped",
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 11,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 12,
       "rendered_chars": 44,
       "content_sha256": "d2e79ea7a653066eabc0a97beb9e88e1227afb2b8b094aaace6404a0790a69da",
       "selected_evidence_refs": [
@@ -250,7 +250,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "251479ad0e3ef70fdec067b11efd594eb61a46361b6f3d612e76f025ba23cfbf",
       "selected_evidence_refs": [
@@ -296,7 +296,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "2befcbda34adea6080c041427b129bbf84e7e8d72b2234dc1a6bc8b3effb2f36",
       "selected_evidence_refs": [
@@ -342,7 +342,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "774cfc9fd4d82ba7fb119a48a77737c40b42d3ef18dd2ad09d0792edf911651b",
       "selected_evidence_refs": [
@@ -388,7 +388,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "14e4d7ff51c5ec6d265887638bf2002298054798d6f5555d4d2f2b9f78ea2ed8",
       "selected_evidence_refs": [
@@ -434,7 +434,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "c2ee0160eecadf1a42c45d76483ae8c35299e997b194eda6f770fad0dab06079",
       "selected_evidence_refs": [
@@ -480,7 +480,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "306249f90c2dc1868f6ac4f7c209e391ad68dc6648dd07fa73bfa8473610c552",
       "selected_evidence_refs": [
@@ -526,7 +526,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "2edc8419f3faa57ca5f1c311e93cc9c04a5e368662b900ba554570786a8a0aa2",
       "selected_evidence_refs": [
@@ -572,7 +572,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "5e280c5648ebb36055b06e9678b9ed48306de0765f8930b44768e9055309c702",
       "selected_evidence_refs": [
@@ -618,7 +618,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "9c814e17a304d5d4c0e514da8aa6c98ad17f99a5be0b0616799314624a879a38",
       "selected_evidence_refs": [
@@ -664,7 +664,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "e133e0362cece753cf29138e70214296df8d749022c089eef4ca22b2c06f371d",
       "selected_evidence_refs": [
@@ -710,7 +710,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "fab6c68fa488b596365d906d7d8ef347d7c64a2723ad647f3f27d5c0659af9e3",
       "selected_evidence_refs": [
@@ -756,7 +756,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "e8175deafab3e559449e119513a8e2aaaf8373e3a3caf354e22e6429c5163df0",
       "selected_evidence_refs": [
@@ -802,7 +802,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "8e90961f55bd07d2253e678d0d57d6fee35bcb6570b4163074ee28f3fa15bd89",
       "selected_evidence_refs": [
@@ -848,7 +848,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "f87837eca8d1466621b251fdf61f2e45841dc01d83ee6b0af9bb89c188a77e30",
       "selected_evidence_refs": [
@@ -894,7 +894,7 @@
       "representation": "truncated",
       "reason": "truncated_to_remaining_budget",
       "requested_estimated_tokens": 11,
-      "allocated_estimated_tokens": 13,
+      "allocated_estimated_tokens": 14,
       "rendered_chars": 52,
       "content_sha256": "3df866446d94cc4d9cdbb929a191847d464648dfc39fbafd26625e8859f60fd5",
       "selected_evidence_refs": [
@@ -962,7 +962,7 @@
       "stability": "agent_scoped",
       "representation": "compact",
       "reason": "selected_compact_for_budget",
-      "requested_estimated_tokens": 6,
+      "requested_estimated_tokens": 7,
       "allocated_estimated_tokens": 9,
       "rendered_chars": 34,
       "content_sha256": "59b1643cc9952e7a2e94a159599065b62178ea980fbdb19f58ef025a58077abc",

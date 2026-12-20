@@ -557,7 +557,7 @@ fn build_compacted_round_recap_keeps_most_recent_rounds_in_ascending_order_and_o
     let omission_one = "- Older compacted rounds omitted from this recap due to budget: 1";
     let offset_budget = estimate_text_tokens(&format!(
         "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{omission_one}\n{round11_line}\n{round12_line}"
-    )) + 4;
+    )) + 8;
     let offset_recap = build_compacted_round_recap(&offset_rounds, offset_budget);
     assert!(
         !offset_recap.contains("Round 10"),

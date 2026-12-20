@@ -3,13 +3,13 @@
 use std::path::Path;
 
 use holon_domain::{
-    execution_types::ExecutionSnapshot, AgentIdentityView, AgentState, LoadedAgentMemory,
-    LoadedAgentsMd, MessageEnvelope, SkillsRuntimeView, ToolSpec,
+    execution_types::ExecutionSnapshot, AgentIdentityView, AgentState, AgentsMdBudgetWarning,
+    LoadedAgentMemory, LoadedAgentsMd, MessageEnvelope, SkillsRuntimeView, ToolSpec,
 };
-use holon_provider::token_estimate::estimate_text_tokens;
 use holon_system::execution_policy_summary_lines;
 
 use crate::{
+    budget::estimate_text_tokens,
     fingerprint::{
         prompt_cache_key, prompt_cache_scope_diagnostics, prompt_cache_scope_fingerprint,
         prompt_cache_scope_fingerprint_for_agent, prompt_context_fingerprint,
@@ -39,6 +39,7 @@ pub struct RenderedPrompt {
     pub projection_turn_id: Option<String>,
     pub projection_evidence: ProjectionEvidenceIndex,
     pub context_plan_evidence: ContextPlanEvidence,
+    pub agents_md_warnings: Vec<AgentsMdBudgetWarning>,
 }
 
 pub struct RecentTurnsUpdate {
@@ -141,6 +142,7 @@ impl RenderedPrompt {
             projection_turn_id: current_message.turn_id.clone(),
             projection_evidence: projection_evidence,
             context_plan_evidence: context_plan_evidence,
+            agents_md_warnings: loaded_agents_md.budget_warnings(),
         }
     }
 
@@ -425,6 +427,12 @@ impl RenderedPrompt {
                 loaded_agents_md.workspace_status,
             )
         ));
+        if !self.agents_md_warnings.is_empty() {
+            output.push("AGENTS.md budget warnings:".to_string());
+            for warning in &self.agents_md_warnings {
+                output.push(format!("  - [{}] {}", warning.kind, warning.message));
+            }
+        }
         output.push("".to_string());
         output.push("System sections:".to_string());
         for (index, section) in self.system_sections.iter().enumerate() {

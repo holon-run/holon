@@ -2996,14 +2996,17 @@ fn payload_system_diagnostics(request_payload: &Value) -> (String, usize, u64) {
     };
     let block_count = system.as_array().map(Vec::len).unwrap_or(0);
     let estimated_tokens = match system {
-        Value::String(text) => estimate_tokens_from_chars(text.len()),
-        Value::Array(blocks) => estimate_tokens_from_chars(
-            blocks
+        Value::String(text) => estimate_tokens_from_text(text),
+        Value::Array(blocks) => {
+            let mut acc = holon_domain::token_estimate::TokenEstimateAccumulator::new();
+            for text in blocks
                 .iter()
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .map(str::len)
-                .sum(),
-        ),
+            {
+                acc.push_str(text);
+            }
+            acc.finish() as u64
+        }
         _ => 0,
     };
     let mut hasher = XxHash64::default();
@@ -3048,8 +3051,8 @@ fn hash_context_by_stability(
     result
 }
 
-fn estimate_tokens_from_chars(byte_count: usize) -> u64 {
-    (byte_count / 4) as u64
+fn estimate_tokens_from_text(text: &str) -> u64 {
+    holon_domain::token_estimate::estimate_text_tokens(text) as u64
 }
 
 fn count_conversation_blocks(conversation: &[ConversationMessage]) -> (usize, usize) {
@@ -3076,7 +3079,7 @@ fn collect_cache_breakpoints(
 
     match request_payload.get("system") {
         Some(Value::String(text)) => {
-            token_offset += estimate_tokens_from_chars(text.len());
+            token_offset += estimate_tokens_from_text(text);
         }
         Some(Value::Array(system_blocks)) => {
             for (idx, system_block) in system_blocks.iter().enumerate() {
@@ -3084,7 +3087,7 @@ fn collect_cache_breakpoints(
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let block_tokens = estimate_tokens_from_chars(text.len());
+                let block_tokens = estimate_tokens_from_text(text);
                 if system_block.get("cache_control").is_some() {
                     let (location, stability) =
                         system_cache_breakpoint_metadata(request, cache_strategy, idx);
@@ -3120,7 +3123,7 @@ fn collect_cache_breakpoints(
                     if breakpoints.len() >= MAX_BREAKPOINTS {
                         break;
                     }
-                    let block_tokens = estimate_tokens_from_chars(block.text.len());
+                    let block_tokens = estimate_tokens_from_text(&block.text);
                     if block.cache_breakpoint || rolling_cache_marker == Some((msg_idx, block_idx))
                     {
                         breakpoints.push(CacheBreakpointInfo {
@@ -3147,7 +3150,7 @@ fn collect_cache_breakpoints(
                 }
             }
             ConversationMessage::UserText(text) => {
-                let block_tokens = estimate_tokens_from_chars(text.len());
+                let block_tokens = estimate_tokens_from_text(text);
                 if rolling_cache_marker == Some((msg_idx, 0)) {
                     breakpoints.push(CacheBreakpointInfo {
                         location: format!("messages[{}].content[0]", msg_idx),
@@ -3165,7 +3168,7 @@ fn collect_cache_breakpoints(
                 token_offset += block_tokens;
             }
             ConversationMessage::UserImage { prompt, .. } => {
-                let block_tokens = estimate_tokens_from_chars(prompt.len());
+                let block_tokens = estimate_tokens_from_text(prompt);
                 if rolling_cache_marker == Some((msg_idx, 0)) {
                     breakpoints.push(CacheBreakpointInfo {
                         location: format!("messages[{}].content[0]", msg_idx),
@@ -3213,7 +3216,7 @@ fn collect_cache_breakpoints(
                     if breakpoints.len() >= MAX_BREAKPOINTS {
                         break;
                     }
-                    let block_tokens = estimate_tokens_from_chars(result.content.len());
+                    let block_tokens = estimate_tokens_from_text(&result.content);
                     if rolling_cache_marker == Some((msg_idx, block_idx)) {
                         breakpoints.push(CacheBreakpointInfo {
                             location: format!("messages[{}].content[{}]", msg_idx, block_idx),
@@ -3445,39 +3448,37 @@ fn hash_tool_result_block(result: &crate::provider::ToolResultBlock) -> String {
 
 fn estimate_model_block_tokens(block: &ModelBlock) -> u64 {
     match block {
-        ModelBlock::Text { text } => estimate_tokens_from_chars(text.len()),
+        ModelBlock::Text { text } => estimate_tokens_from_text(text),
         ModelBlock::ToolUse { .. } => 50,
         ModelBlock::ProviderToolUse {
             input,
             provider_data,
             ..
-        } => provider_data
-            .as_ref()
-            .and_then(|data| serde_json::to_string(&data.payload).ok())
-            .map_or_else(
-                || estimate_tokens_from_chars(input.to_string().len()),
-                |payload| estimate_tokens_from_chars(payload.len()),
-            ),
+        } => provider_data.as_ref().map_or_else(
+            || holon_domain::token_estimate::estimate_json_tokens(input) as u64,
+            |data| holon_domain::token_estimate::estimate_json_tokens(&data.payload) as u64,
+        ),
         ModelBlock::ProviderToolResult {
             content,
             provider_data,
             ..
-        } => provider_data
-            .as_ref()
-            .and_then(|data| serde_json::to_string(&data.payload).ok())
-            .map_or_else(
-                || estimate_tokens_from_chars(content.to_string().len()),
-                |payload| estimate_tokens_from_chars(payload.len()),
-            ),
-        ModelBlock::Thinking { text, .. } => estimate_tokens_from_chars(text.len()),
-        ModelBlock::ReasoningText { text } => estimate_tokens_from_chars(text.len()),
-        ModelBlock::RedactedThinking { data } => estimate_tokens_from_chars(data.len()),
+        } => provider_data.as_ref().map_or_else(
+            || holon_domain::token_estimate::estimate_json_tokens(content) as u64,
+            |data| holon_domain::token_estimate::estimate_json_tokens(&data.payload) as u64,
+        ),
+        ModelBlock::Thinking { text, .. } => estimate_tokens_from_text(text),
+        ModelBlock::ReasoningText { text } => estimate_tokens_from_text(text),
+        ModelBlock::RedactedThinking { data } => estimate_tokens_from_text(data),
         ModelBlock::Citations { citations } => citations
             .iter()
             .map(|citation| {
-                citation.url.len() + citation.title.as_ref().map(String::len).unwrap_or_default()
+                let mut acc = holon_domain::token_estimate::TokenEstimateAccumulator::new();
+                acc.push_str(&citation.url);
+                if let Some(title) = &citation.title {
+                    acc.push_str(title);
+                }
+                acc.finish() as u64
             })
-            .map(estimate_tokens_from_chars)
             .sum(),
     }
 }
@@ -3500,13 +3501,13 @@ fn estimate_total_payload_tokens(request_payload: &Value) -> u64 {
     let mut total = 0u64;
     match request_payload.get("system") {
         Some(Value::String(text)) => {
-            total += estimate_tokens_from_chars(text.len());
+            total += estimate_tokens_from_text(text);
         }
         Some(Value::Array(blocks)) => {
             total += blocks
                 .iter()
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .map(|text| estimate_tokens_from_chars(text.len()))
+                .map(estimate_tokens_from_text)
                 .sum::<u64>();
         }
         _ => {}
@@ -3521,7 +3522,7 @@ fn estimate_total_payload_tokens(request_payload: &Value) -> u64 {
                             .get("text")
                             .or_else(|| block.get("content"))
                             .and_then(Value::as_str)
-                            .map(|text| estimate_tokens_from_chars(text.len()))
+                            .map(estimate_tokens_from_text)
                             .unwrap_or(0),
                         Some("tool_use") => 50,
                         _ => 0,

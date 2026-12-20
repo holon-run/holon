@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Soft warning threshold (characters) for a single AGENTS.md layer.
+/// Content is never silently truncated.
+pub const AGENTS_MD_FILE_SOFT_LIMIT_CHARS: usize = 16_000;
+/// Soft warning threshold (characters) for all three AGENTS.md layers combined.
+/// Content is never silently truncated.
+pub const AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS: usize = 32_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentsMdBudgetWarning {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AgentsMdScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    pub char_count: usize,
+    pub threshold_chars: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentsMdScope {
@@ -55,6 +74,69 @@ pub struct LoadedAgentsMd {
     pub workspace_source: Option<AgentsMdSource>,
     #[serde(default)]
     pub workspace_status: AgentsMdLoadStatus,
+}
+
+impl LoadedAgentsMd {
+    pub fn total_chars(&self) -> usize {
+        [
+            self.user_global_source.as_ref(),
+            self.agent_source.as_ref(),
+            self.workspace_source.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|source| source.content.chars().count())
+        .sum()
+    }
+
+    /// Evaluate soft budget warning thresholds for all three AGENTS.md layers.
+    /// Content is never silently truncated.
+    pub fn budget_warnings(&self) -> Vec<AgentsMdBudgetWarning> {
+        let mut warnings = Vec::new();
+        let mut total_chars = 0usize;
+        for source in [
+            self.user_global_source.as_ref(),
+            self.agent_source.as_ref(),
+            self.workspace_source.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let char_count = source.content.chars().count();
+            total_chars = total_chars.saturating_add(char_count);
+            if char_count > AGENTS_MD_FILE_SOFT_LIMIT_CHARS {
+                let scope_label = match source.scope {
+                    AgentsMdScope::UserGlobal => "user_global",
+                    AgentsMdScope::Agent => "agent",
+                    AgentsMdScope::Workspace => "workspace",
+                };
+                warnings.push(AgentsMdBudgetWarning {
+                    kind: "file_soft_limit_exceeded".to_string(),
+                    scope: Some(source.scope.clone()),
+                    path: Some(source.path.clone()),
+                    char_count,
+                    threshold_chars: AGENTS_MD_FILE_SOFT_LIMIT_CHARS,
+                    message: format!(
+                        "AGENTS.md ({scope_label} at {}) has {char_count} chars, exceeding soft warning threshold of {AGENTS_MD_FILE_SOFT_LIMIT_CHARS} chars (full content preserved without truncation)",
+                        source.path.display()
+                    ),
+                });
+            }
+        }
+        if total_chars > AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS {
+            warnings.push(AgentsMdBudgetWarning {
+                kind: "total_soft_limit_exceeded".to_string(),
+                scope: None,
+                path: None,
+                char_count: total_chars,
+                threshold_chars: AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS,
+                message: format!(
+                    "Combined AGENTS.md layers total {total_chars} chars, exceeding soft warning threshold of {AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS} chars (full content preserved without truncation)"
+                ),
+            });
+        }
+        warnings
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

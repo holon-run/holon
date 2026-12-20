@@ -127,7 +127,7 @@ pub fn builtin_tool_definitions_for_apply_patch_surface(
 }
 
 pub fn estimated_tokens(text: &str) -> usize {
-    text.chars().count().saturating_add(3) / 4
+    holon_domain::token_estimate::estimate_text_tokens(text)
 }
 
 pub fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -312,6 +312,10 @@ pub fn render_tool_result_with_context_and_hooks<State: Default>(
         result.envelope.tool_name == get_workspace_state::NAME && !result.is_error();
     let rendered = if custom_workspace_render {
         (hooks.workspace)(result, context)?
+    } else if !result.is_error() && result.envelope.tool_name == exec_command::NAME {
+        exec_command::render_for_model_with_context(result, Some(context))?
+    } else if !result.is_error() && result.envelope.tool_name == exec_command_batch::NAME {
+        exec_command_batch::render_for_model_with_context(result, Some(context))?
     } else {
         render_tool_result_for_model_base(result, hooks)?
     };

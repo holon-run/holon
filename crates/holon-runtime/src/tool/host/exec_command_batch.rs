@@ -43,6 +43,7 @@ pub(crate) async fn execute(
     };
     let stop_on_error = stop_on_error.unwrap_or(false);
     let mut results = Vec::with_capacity(items.len());
+    let mut captures = Vec::new();
     let mut stop_requested = false;
 
     for (offset, item) in items.into_iter().enumerate() {
@@ -61,8 +62,11 @@ pub(crate) async fn execute(
             continue;
         }
 
-        let item_result =
+        let (item_result, capture) =
             execute_batch_item(runtime, authority_class, index, item, input, context).await?;
+        if let Some(capture) = capture {
+            captures.push((index, capture));
+        }
         if stop_on_error
             && matches!(
                 item_result.status,
@@ -91,21 +95,90 @@ pub(crate) async fn execute(
         .filter(|item| item.status == ExecCommandBatchItemStatus::Skipped)
         .count();
     let item_count = results.len();
-    serialize_success(
-        NAME,
-        &ExecCommandBatchResult {
-            item_count,
-            completed_count,
-            failed_count,
-            rejected_count,
-            skipped_count,
-            stop_on_error,
-            items: results,
-            summary_text: Some(format!(
-                "{NAME} completed {completed_count}/{item_count} items"
-            )),
-        },
-    )
+    let mut batch_result = ExecCommandBatchResult {
+        item_count,
+        completed_count,
+        failed_count,
+        rejected_count,
+        skipped_count,
+        stop_on_error,
+        items: results,
+        summary_text: Some(format!(
+            "{NAME} completed {completed_count}/{item_count} items"
+        )),
+    };
+    trim_spilled_batch_previews_for_envelope_budget(&mut batch_result);
+    let mut outcome = serialize_success(NAME, &batch_result)?;
+    if !captures.is_empty() {
+        outcome.model_render_payload = Some(
+            crate::tool::spec::ModelRenderPayload::ExecCommandBatch(captures),
+        );
+    }
+    Ok(outcome)
+}
+
+/// Keep persisted multi-item `ExecCommandBatch` envelopes compact when many
+/// batch items spill simultaneously, while preserving relative preview lengths
+/// for explicitly smaller per-item `max_output_tokens` overrides.
+fn trim_spilled_batch_previews_for_envelope_budget(batch: &mut ExecCommandBatchResult) {
+    const TOTAL_SPILLED_PREVIEW_BUDGET_CHARS: usize = 1_024;
+    let mut spilled_streams = 0usize;
+    let mut total_spilled_preview_chars = 0usize;
+    for item in &batch.items {
+        if let Some(exec) = item.result.as_ref() {
+            if let ExecCommandOutcome::Completed {
+                stdout_preview,
+                stderr_preview,
+                stdout_artifact,
+                stderr_artifact,
+                ..
+            } = &exec.outcome
+            {
+                if stdout_artifact.is_some() {
+                    spilled_streams += 1;
+                    total_spilled_preview_chars +=
+                        stdout_preview.as_deref().map_or(0, |s| s.chars().count());
+                }
+                if stderr_artifact.is_some() {
+                    spilled_streams += 1;
+                    total_spilled_preview_chars +=
+                        stderr_preview.as_deref().map_or(0, |s| s.chars().count());
+                }
+            }
+        }
+    }
+    if spilled_streams <= 1 || total_spilled_preview_chars <= TOTAL_SPILLED_PREVIEW_BUDGET_CHARS {
+        return;
+    }
+    let per_stream_cap = (TOTAL_SPILLED_PREVIEW_BUDGET_CHARS / spilled_streams).max(64);
+    for item in &mut batch.items {
+        let Some(exec) = item.result.as_mut() else {
+            continue;
+        };
+        if let ExecCommandOutcome::Completed {
+            stdout_preview,
+            stderr_preview,
+            stdout_artifact,
+            stderr_artifact,
+            ..
+        } = &mut exec.outcome
+        {
+            if stdout_artifact.is_some() {
+                if let Some(preview) = stdout_preview.as_mut() {
+                    if preview.chars().count() > per_stream_cap {
+                        *preview = preview.chars().take(per_stream_cap).collect();
+                    }
+                }
+            }
+            if stderr_artifact.is_some() {
+                if let Some(preview) = stderr_preview.as_mut() {
+                    if preview.chars().count() > per_stream_cap {
+                        *preview = preview.chars().take(per_stream_cap).collect();
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn execute_batch_item(
@@ -115,7 +188,10 @@ async fn execute_batch_item(
     item: ExecCommandBatchItemArgs,
     input: &Value,
     context: &ToolExecutionContext,
-) -> Result<ExecCommandBatchItemResult> {
+) -> Result<(
+    ExecCommandBatchItemResult,
+    Option<crate::tool::spec::ExecCommandStreamCapture>,
+)> {
     let started = Instant::now();
     let cmd = item.cmd.clone();
     let spec = CommandTaskSpec {
@@ -133,11 +209,11 @@ async fn execute_batch_item(
     Ok(
         match runtime
             .managed_tasks()
-            .execute_exec_command_once(spec, authority_class, context, NAME, input)
+            .execute_exec_command_once_with_capture(spec, authority_class, context, NAME, input)
             .await
         {
-            Ok(result) => {
-                let status = match result.outcome {
+            Ok(execution) => {
+                let status = match execution.result.outcome {
                     ExecCommandOutcome::Completed { exit_status, .. } if exit_status == Some(0) => {
                         ExecCommandBatchItemStatus::Completed
                     }
@@ -145,30 +221,36 @@ async fn execute_batch_item(
                     ExecCommandOutcome::PromotedToTask { .. } => ExecCommandBatchItemStatus::Failed,
                     ExecCommandOutcome::AlreadyRunning { .. } => ExecCommandBatchItemStatus::Failed,
                 };
-                ExecCommandBatchItemResult {
-                    index,
-                    cmd,
-                    status,
-                    result: Some(result),
-                    error_kind: None,
-                    error_message: None,
-                    duration_ms: Some(started.elapsed().as_millis() as u64),
-                }
+                (
+                    ExecCommandBatchItemResult {
+                        index,
+                        cmd,
+                        status,
+                        result: Some(execution.result),
+                        error_kind: None,
+                        error_message: None,
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                    },
+                    execution.capture,
+                )
             }
             Err(error) if error.is::<crate::tool::spec::ExternalCommandRegistrationFailed>() => {
                 return Err(error);
             }
             Err(error) => {
                 let tool_error = crate::tool::tool_error_from_anyhow(&error);
-                ExecCommandBatchItemResult {
-                    index,
-                    cmd,
-                    status: ExecCommandBatchItemStatus::Failed,
-                    result: None,
-                    error_kind: Some(tool_error.kind),
-                    error_message: Some(tool_error.message),
-                    duration_ms: Some(started.elapsed().as_millis() as u64),
-                }
+                (
+                    ExecCommandBatchItemResult {
+                        index,
+                        cmd,
+                        status: ExecCommandBatchItemStatus::Failed,
+                        result: None,
+                        error_kind: Some(tool_error.kind),
+                        error_message: Some(tool_error.message),
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                    },
+                    None,
+                )
             }
         },
     )

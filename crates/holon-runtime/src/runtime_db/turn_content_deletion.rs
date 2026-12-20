@@ -577,18 +577,42 @@ fn shared_artifact_paths(
     Ok(shared)
 }
 
+fn normalize_managed_artifact_relative_path(path: &str) -> Option<String> {
+    if path.contains("..") || path.contains('\0') {
+        return None;
+    }
+    for prefix in ARTIFACT_PATH_PREFIXES {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return Some(path.to_owned());
+            }
+        }
+        // Tool artifacts persisted by `persist_tool_text_artifact` record an
+        // absolute path under `<agent_home>/tool-artifacts/...`. Extract the
+        // managed relative path so both fencing (`pending_artifact_deletion_exists`)
+        // and post-commit unlinking (`home.join(relative_path)`) match it.
+        if std::path::Path::new(path).is_absolute() {
+            let marker = format!("/{prefix}");
+            if let Some(pos) = path.rfind(&marker) {
+                let relative = &path[pos + 1..];
+                let rest = &relative[prefix.len()..];
+                if !rest.is_empty() && !rest.starts_with('/') {
+                    return Some(relative.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn collect_artifact_paths(value: &Value, paths: &mut std::collections::BTreeSet<String>) {
     match value {
         Value::Object(map) => {
             for (key, item) in map {
                 if key == "path" {
                     if let Value::String(path) = item {
-                        if ARTIFACT_PATH_PREFIXES
-                            .iter()
-                            .any(|prefix| path.starts_with(prefix))
-                            && !path.contains("..")
-                        {
-                            paths.insert(path.clone());
+                        if let Some(relative) = normalize_managed_artifact_relative_path(path) {
+                            paths.insert(relative);
                             continue;
                         }
                     }

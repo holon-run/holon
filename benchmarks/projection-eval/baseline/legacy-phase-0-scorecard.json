@@ -12,7 +12,7 @@
       "case_id": "issue-2512-short-reference-need",
       "budget": 2048,
       "manifest": "issue-2512-short-reference-need-2048.json",
-      "sha256": "cbbf09835d27812464039b81f1c20057edba6bdd31da6a8034d8475845d95a32",
+      "sha256": "b52263196fd2b86131d6c3585894605863e30d80aea545a9185a925a43a70d86",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -32,7 +32,7 @@
       "case_id": "issue-2512-short-reference-need",
       "budget": 4096,
       "manifest": "issue-2512-short-reference-need-4096.json",
-      "sha256": "e4b4184ea388b45571da1368c4629ae4e2d6064906572358c9cd4baa5da49b90",
+      "sha256": "cd7815a3734c79e4e3c984fb7e8e804d8adcb71258c0d9795a86af9c05a10dc9",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -52,7 +52,7 @@
       "case_id": "issue-2512-short-reference-need",
       "budget": 16384,
       "manifest": "issue-2512-short-reference-need-16384.json",
-      "sha256": "fa9a07db50e6e99378dcacc29fa3c61b0166eb3cff8e1ac7bf29cb7ad96bb874",
+      "sha256": "e7109044a35221564f7f51655e1ede526670abe1c5d36973bd6752234eec2571",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -72,7 +72,7 @@
       "case_id": "issue-2512-short-reference-can",
       "budget": 2048,
       "manifest": "issue-2512-short-reference-can-2048.json",
-      "sha256": "fb787f9f53b64bec884000cdad8438faef8b00a7069bb1b96582c7553bf280cd",
+      "sha256": "c747ce111566ad79dfc53e64cb66bf7aa826ac594aded7ccd497ed85d45865c4",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -92,7 +92,7 @@
       "case_id": "issue-2512-short-reference-can",
       "budget": 4096,
       "manifest": "issue-2512-short-reference-can-4096.json",
-      "sha256": "d397c67b7273619dd2e2ef786dd46717283cf709d56d017d3ca3dc16c61393b9",
+      "sha256": "bd6afd1c7cc2af4e1767efde7590dab4476cc4d308ecf915b43e364c41d3dee8",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -112,7 +112,7 @@
       "case_id": "issue-2512-short-reference-can",
       "budget": 16384,
       "manifest": "issue-2512-short-reference-can-16384.json",
-      "sha256": "36da985ab72665f9a2edb3813f6b0ae6599e813095d5af82d0daf3326f77eb32",
+      "sha256": "22765673087ce049b5ad451444d5617bbce7b8da904f27dbbfa9c1bae703c633",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -132,7 +132,7 @@
       "case_id": "issue-2512-ordinal-reference",
       "budget": 2048,
       "manifest": "issue-2512-ordinal-reference-2048.json",
-      "sha256": "f90790f2f27d5a88a99cfaf08670ef6ec0539375b7358c3b6af935cdee049b83",
+      "sha256": "b32480bf51fdcff9ff2faf198499df7c201da9d7c84d2ed0b15d7c00f819f1cd",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -152,7 +152,7 @@
       "case_id": "issue-2512-ordinal-reference",
       "budget": 4096,
       "manifest": "issue-2512-ordinal-reference-4096.json",
-      "sha256": "b50449c372b21cfb9190dd45e47ec7cf83b9b630f19cc941c8102a485f5a05f6",
+      "sha256": "ccea2e22196e9870b11e1d5844e5556e52d4b46ac182e903ae8f8f83010c28a4",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -172,7 +172,7 @@
       "case_id": "issue-2512-ordinal-reference",
       "budget": 16384,
       "manifest": "issue-2512-ordinal-reference-16384.json",
-      "sha256": "7a1a35ad60ee85a87ce3addd3fcc98412fc91bc27cfcb339b769dc07b41883fc",
+      "sha256": "0405a86b01d4c839446c9e891dd67a5d822e36a6b1355abcaecd53297fc06454",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -192,7 +192,7 @@
       "case_id": "continuity-10-turns",
       "budget": 2048,
       "manifest": "continuity-10-turns-2048.json",
-      "sha256": "34813093f6e225e0518b718729f5d83c8304884e13d5954520cb74db76bd022c",
+      "sha256": "5da63c0c112980bbb65e8f6e14ee66eaf006c361156d751183c66f46b4616d6d",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -212,7 +212,7 @@
       "case_id": "continuity-10-turns",
       "budget": 4096,
       "manifest": "continuity-10-turns-4096.json",
-      "sha256": "7a2352ddcf0b9e926a2ebfc32c8ca71124705f273a9edccdb1908e953d74a605",
+      "sha256": "ce0960d90aeb14d4643ec615982126d42470732606d1083372cea3674776a399",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -232,7 +232,7 @@
       "case_id": "continuity-10-turns",
       "budget": 16384,
       "manifest": "continuity-10-turns-16384.json",
-      "sha256": "6494ed83b3deb8a28b0790a272f946f2d9b0bb19145d56700a1e81e2a4fb32f6",
+      "sha256": "e11e1bac8032ebcaf520a9dfe7a095cac20650cfdc53bab6d0404c714206117c",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -252,7 +252,7 @@
       "case_id": "continuity-20-turns",
       "budget": 2048,
       "manifest": "continuity-20-turns-2048.json",
-      "sha256": "5292707976b2fb4e8042e1c81e07fc56eb68ca762fc445b0b372ff608f775d98",
+      "sha256": "164a2d0e0ff1652f3fe582d581fce32d506e6ae418b9260a9ff88113e4e4b707",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -272,7 +272,7 @@
       "case_id": "continuity-20-turns",
       "budget": 4096,
       "manifest": "continuity-20-turns-4096.json",
-      "sha256": "dab90b2d3953301192db9b2076f33323c91e35f226c02f67f29f07e18da45bda",
+      "sha256": "246bb6f3e31a5e79a31f7c1e2b25477a58b88918bd4f59a253d8f8c3903d0d53",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -292,7 +292,7 @@
       "case_id": "continuity-20-turns",
       "budget": 16384,
       "manifest": "continuity-20-turns-16384.json",
-      "sha256": "ac5210df61af1ca8b6c2987c486fba1e1cbe3f41bc7574f67595afed52bd1602",
+      "sha256": "a6d0c443efe3f04fb249bb5970dea09a2fe513c0bc017844c86f42a4fe972b59",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -312,7 +312,7 @@
       "case_id": "continuity-40-turns",
       "budget": 2048,
       "manifest": "continuity-40-turns-2048.json",
-      "sha256": "ae0f24a5765181f4717bf95dd590d2655ea344c39e86d5d2c899c238822cf48b",
+      "sha256": "ba0b03ac3e3fafb5f5828c00fa74129b0de04e84666993dfeaa3e898d5f7dc4a",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -332,7 +332,7 @@
       "case_id": "continuity-40-turns",
       "budget": 4096,
       "manifest": "continuity-40-turns-4096.json",
-      "sha256": "0873b77897b4f2e0c97c80ceea804e800db5586da8b43139d2a979d8c272fa14",
+      "sha256": "3e1006b377d0a572d2d594cf93ac587589237e578bddf56fc1f0bc0a3bc5f6e8",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -352,7 +352,7 @@
       "case_id": "continuity-40-turns",
       "budget": 16384,
       "manifest": "continuity-40-turns-16384.json",
-      "sha256": "0375b5b1928d133c68eb2ba8e65d96f92f2974959e569fcea22905b2b949a412",
+      "sha256": "e89680f9868410e92d224eb357bbc8358a48d7a1a58049d7bb0da040714435ea",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -372,7 +372,7 @@
       "case_id": "new-topic-no-false-carry-over",
       "budget": 2048,
       "manifest": "new-topic-no-false-carry-over-2048.json",
-      "sha256": "515a7dbbce215c331838028757b448e91f81ef03c69f8076791004537152111f",
+      "sha256": "06941f03fa878009f826547666eede18b402e8b837f50358e19b23625629bc98",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -392,7 +392,7 @@
       "case_id": "new-topic-no-false-carry-over",
       "budget": 4096,
       "manifest": "new-topic-no-false-carry-over-4096.json",
-      "sha256": "994fd5f8400b578246abaf416b43fd69bc4ef94e35b0ff8a4eb74127a33b4f44",
+      "sha256": "bad5a14093af791f510919129bb998b943b29db6655eadcdd9b3e83542ccff24",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -412,7 +412,7 @@
       "case_id": "new-topic-no-false-carry-over",
       "budget": 16384,
       "manifest": "new-topic-no-false-carry-over-16384.json",
-      "sha256": "04b8fb64dfac596e1cf8e4a1077cd788b13046172a038b13b2de4df4ec128452",
+      "sha256": "128327a87bace44192d3d6af39e5e076445304b076a846d28f8f2f89de7e416e",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -452,7 +452,7 @@
       "case_id": "return-to-old-topic",
       "budget": 4096,
       "manifest": "return-to-old-topic-4096.json",
-      "sha256": "6db3fc561bc1be7699d9e5b0c0d1dda0201ee592d016bf120a2bd1d0775f2ccd",
+      "sha256": "69e30c39b2ca0979312a38ceb2f8981a7d2c90a8169d38326562b699129d6706",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -492,7 +492,7 @@
       "case_id": "work-item-switch-return",
       "budget": 2048,
       "manifest": "work-item-switch-return-2048.json",
-      "sha256": "1da3c9711765646c3e77b053930b0ae87eeda4bc31c62168b324eb9b8eb13f4d",
+      "sha256": "3eb7c3324cb51bfddd37959b6a19a75761928e791c38f0c46030e652d6967c7e",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -512,7 +512,7 @@
       "case_id": "work-item-switch-return",
       "budget": 4096,
       "manifest": "work-item-switch-return-4096.json",
-      "sha256": "fd88d49299fc6cdb20afab23e5f6b1280adf966fab83907125b6bd13e3192b9c",
+      "sha256": "667d02dec544f6923df1efbf147bf81e69b866840ed57f1544f687bca62fc3d4",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -532,7 +532,7 @@
       "case_id": "work-item-switch-return",
       "budget": 16384,
       "manifest": "work-item-switch-return-16384.json",
-      "sha256": "15a0a60ecb6befb4242186a21a1da1a36797c4dea607fff3e9f0553648324fe4",
+      "sha256": "ac618e439bba770ea4834c2aad3ccedf3d7477abfb29ac953fc170adaf5a8ea7",
       "invariants_pass": false,
       "failed_invariants": [
         "evidence_owner_consistent"
@@ -554,7 +554,7 @@
       "case_id": "work-item-wait-task-result-recovery",
       "budget": 2048,
       "manifest": "work-item-wait-task-result-recovery-2048.json",
-      "sha256": "ba621c04c59a4d645bcba316aa4efb9725fa1a944d515e1d95a9330bd625bb2d",
+      "sha256": "c2de28fcb746cb4e5240285d6df1cfb79704f9be08af959e47b5e7d2695f9da8",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -574,7 +574,7 @@
       "case_id": "work-item-wait-task-result-recovery",
       "budget": 4096,
       "manifest": "work-item-wait-task-result-recovery-4096.json",
-      "sha256": "600c738e9d65a31bbb39bfc493961353952a47783faca8fbdf0affc6dbbd3321",
+      "sha256": "f5e8fcc603abaf5a627551693309490360078a009521f33bae49cdb3da3d6381",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -594,7 +594,7 @@
       "case_id": "work-item-wait-task-result-recovery",
       "budget": 16384,
       "manifest": "work-item-wait-task-result-recovery-16384.json",
-      "sha256": "0f68b541b7015200b515f408270f04833c025bc3c08bb4af7384f17379c05fd9",
+      "sha256": "944daa885a2021fe7f6c197e6bf045bb09368fead26122baa3daab6abbf5d7dd",
       "invariants_pass": false,
       "failed_invariants": [
         "evidence_owner_consistent"
@@ -616,7 +616,7 @@
       "case_id": "discussion-interleaved-runtime-wakes",
       "budget": 2048,
       "manifest": "discussion-interleaved-runtime-wakes-2048.json",
-      "sha256": "9f060ba978102d32fddb2924a2afd8c164818ed5a7bb12cab40204bfa2706ca6",
+      "sha256": "a467edc14055602636d595733a5dba994e2ea4de5eac23ccd4885852ba83bed3",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -636,7 +636,7 @@
       "case_id": "discussion-interleaved-runtime-wakes",
       "budget": 4096,
       "manifest": "discussion-interleaved-runtime-wakes-4096.json",
-      "sha256": "023f5194bd2104ea8e11bd063d30d280ca61986efb3335112254d65d5b81e7b0",
+      "sha256": "4885940538405dc8777e53bf9e785d85afa521fcdb249219239e17ce30e97848",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -656,7 +656,7 @@
       "case_id": "discussion-interleaved-runtime-wakes",
       "budget": 16384,
       "manifest": "discussion-interleaved-runtime-wakes-16384.json",
-      "sha256": "14bf662e46722a38e95d97ea096c3117905beee2aad5042c3e07a40bdacd4624",
+      "sha256": "3616d93424277a62d7172e9baf7cddc7281adea1658dc2c728b6ec6103862cca",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -676,7 +676,7 @@
       "case_id": "restart-compaction-equivalence",
       "budget": 2048,
       "manifest": "restart-compaction-equivalence-2048.json",
-      "sha256": "23f54bca16b5fbc5ef97f5e129ff0819af47f9e9bffa7572777fed2653678c88",
+      "sha256": "c7f0281dfc7572c1e35c318eb54c71c5f6b7357358b52bfbb2b07eb6d70ea49c",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -696,7 +696,7 @@
       "case_id": "restart-compaction-equivalence",
       "budget": 4096,
       "manifest": "restart-compaction-equivalence-4096.json",
-      "sha256": "9b498aa262d7d899380b83cb234c49ec2cb143ec1f9fcbbc652d2fae8a061f29",
+      "sha256": "611b67212918d6ee8c2f97fde440fb6a015ef4dc8ebf32cacfbc38c433f8fe6d",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {
@@ -716,7 +716,7 @@
       "case_id": "restart-compaction-equivalence",
       "budget": 16384,
       "manifest": "restart-compaction-equivalence-16384.json",
-      "sha256": "4785fb4a1e92b008218354541ab85101dee83ab069735b141083586e1706bf1d",
+      "sha256": "4c9399a0e1038a2235b1f9bd7029ba9c1debccf23b75f3179ce28f26c6742779",
       "invariants_pass": true,
       "failed_invariants": [],
       "prompt_diagnostics": {

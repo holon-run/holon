@@ -198,7 +198,7 @@ impl RuntimeHost {
     /// row. Reads are fenced from commit time (not unlink time), so failures
     /// only delay disk reclaim, never content visibility. See
     /// docs/rfcs/conversation-turn-deletion.md §6.
-    pub(super) async fn drain_pending_artifact_deletions(&self) {
+    pub(crate) async fn drain_pending_artifact_deletions(&self) {
         let db = self.inner.runtime_db.clone();
         let pending = match tokio::task::spawn_blocking({
             let db = db.clone();
@@ -257,7 +257,9 @@ impl RuntimeHost {
         };
         // Paths are evidence, not authority: only managed prefixes under
         // the agent home qualify and traversal is rejected outright.
-        if item.relative_path.contains("..") {
+        if item.relative_path.contains("..")
+            || std::path::Path::new(&item.relative_path).is_absolute()
+        {
             tracing::warn!(
                 agent_id = %item.agent_id,
                 relative_path = %item.relative_path,

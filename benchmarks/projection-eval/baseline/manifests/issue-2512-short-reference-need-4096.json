@@ -13,7 +13,7 @@
   },
   "turn_id": "turn-3",
   "prompt_budget_estimated_tokens": 4096,
-  "allocated_estimated_tokens": 21,
+  "allocated_estimated_tokens": 32,
   "system_sections": [
     {
       "order": 0,
@@ -38,8 +38,8 @@
       "stability": "agent_scoped",
       "representation": "compact",
       "reason": "selected_compact_for_budget",
-      "requested_estimated_tokens": 9,
-      "allocated_estimated_tokens": 11,
+      "requested_estimated_tokens": 16,
+      "allocated_estimated_tokens": 19,
       "rendered_chars": 21,
       "content_sha256": "0d6f38b6b855589c45183e2651b56ac7f186635d28f55203421270b72c445513",
       "selected_evidence_refs": [
@@ -61,8 +61,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 10,
+      "allocated_estimated_tokens": 10,
       "rendered_chars": 21,
       "content_sha256": "9e32a1ce1c363196114937a577a2ca120b96c3122e3f335790a0e56aef8b00eb",
       "selected_evidence_refs": [
@@ -84,8 +84,8 @@
       "stability": "turn_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 2,
-      "allocated_estimated_tokens": 2,
+      "requested_estimated_tokens": 3,
+      "allocated_estimated_tokens": 3,
       "rendered_chars": 2,
       "content_sha256": "c9e9a062f5d588f3adb481458f2b719b1a133ffb48b468eb0f61be6004dae9de",
       "selected_evidence_refs": [

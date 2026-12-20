@@ -13,7 +13,7 @@
   },
   "turn_id": "turn-40",
   "prompt_budget_estimated_tokens": 16384,
-  "allocated_estimated_tokens": 389,
+  "allocated_estimated_tokens": 398,
   "system_sections": [
     {
       "order": 0,
@@ -38,8 +38,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 32,
       "content_sha256": "f89288ed451890504fadd9c8d20b1e740016d6d38ffe7ede66d7a8ca1ddd9f7c",
       "selected_evidence_refs": [
@@ -61,8 +61,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 10,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 11,
       "rendered_chars": 40,
       "content_sha256": "c4ec0642e10622b9351e42a3a3287d427a1a57df0af9a2388e08956392dfeb05",
       "selected_evidence_refs": [
@@ -84,8 +84,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 32,
       "content_sha256": "4bb1a6a25c3fe86870bcb6cdceb32199c60a91e6cd049c3700a7ddc9cbb5be36",
       "selected_evidence_refs": [
@@ -107,8 +107,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 10,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 11,
       "rendered_chars": 40,
       "content_sha256": "096af186e2ae0183ae943fe37dd696a2a23c480e62c3deae9c3a5d699f91a54e",
       "selected_evidence_refs": [
@@ -130,8 +130,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 32,
       "content_sha256": "d58a372ea4d8eb1235d027e38e8a2a1a03cb8d099ccc28567c73283df6ec5f16",
       "selected_evidence_refs": [
@@ -153,8 +153,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 10,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 11,
       "rendered_chars": 40,
       "content_sha256": "c2d1e4cb2b1728e9d7e3c72bf6ebbf447be5417047a7fc0757773e4b49ae7aba",
       "selected_evidence_refs": [
@@ -176,8 +176,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 32,
       "content_sha256": "97bf927becf4cc34092138e41029cd6b9c8835cfff4a45f9aa5ff2ef9e93434a",
       "selected_evidence_refs": [
@@ -199,8 +199,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 10,
-      "allocated_estimated_tokens": 10,
+      "requested_estimated_tokens": 11,
+      "allocated_estimated_tokens": 11,
       "rendered_chars": 40,
       "content_sha256": "64ae50aac51cf421706ef44638ce436814a6469989f4ec89234bd6248114c58e",
       "selected_evidence_refs": [
@@ -222,8 +222,8 @@
       "stability": "agent_scoped",
       "representation": "full",
       "reason": "selected_full",
-      "requested_estimated_tokens": 8,
-      "allocated_estimated_tokens": 8,
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 9,
       "rendered_chars": 32,
       "content_sha256": "7a59c4faf85da6ccc044f7c2b2a2e88e2edbeaa33c1f633ac7c046a8a38b7f2c",
       "selected_evidence_refs": [

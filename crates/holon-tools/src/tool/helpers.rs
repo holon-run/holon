@@ -545,7 +545,7 @@ pub fn command_cost_diagnostics(
     CommandCostDiagnostics {
         cmd_preview: command_preview(cmd),
         cmd_char_count,
-        cmd_estimated_tokens: (cmd_char_count + 3) / 4,
+        cmd_estimated_tokens: holon_domain::token_estimate::estimate_text_tokens(cmd),
         contains_heredoc,
         contains_inline_script,
         exceeds_soft_threshold: cmd_char_count > COMMAND_COST_SOFT_THRESHOLD_CHARS,

@@ -208,6 +208,7 @@ pub fn build_baseline_prompt(spec: &BaselineCaseSpec, budget: usize) -> Rendered
         projection_turn_id: spec.turn_id.clone(),
         projection_evidence,
         context_plan_evidence: plan_evidence,
+        agents_md_warnings: Vec::new(),
     }
 }
 
@@ -804,8 +805,8 @@ mod tests {
             scoped.byte_sha256().unwrap()
         );
 
-        // Keep the manifest's UTF-8 byte-based token estimates.
-        for (content, expected_tokens) in [("中文", 2), ("", 0)] {
+        // Keep the manifest's unified character-category weighted token estimates.
+        for (content, expected_tokens) in [("中文", 3), ("", 0)] {
             prompt.system_sections[0].content = content.into();
             let manifest = prompt.projection_manifest_for_selector(HistorySelector::RecentTurns);
             let section = &manifest.system_sections[0];
