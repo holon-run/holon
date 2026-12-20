@@ -23,6 +23,24 @@ fn agents_topic_documents_acp_harness_subagents() {
 }
 
 #[test]
+fn agents_topic_documents_invoke_agent_lifecycle() {
+    let topic = get_doc_topic("agents").expect("agents topic");
+    for required in [
+        "InvokeAgent Surface and Task Handles",
+        "target.kind=existing_agent",
+        "target.kind=new_subagent",
+        "initial_input_delivery",
+        "WaitFor(wake=task_result",
+        "TaskInput",
+        "safe_to_redispatch",
+        "DeleteAgent",
+        "holon docs agents",
+    ] {
+        assert!(topic.content.contains(required), "missing {required:?}");
+    }
+}
+
+#[test]
 fn test_all_embedded_doc_topics_resolve_and_are_non_empty() {
     let expected = [
         "cli",

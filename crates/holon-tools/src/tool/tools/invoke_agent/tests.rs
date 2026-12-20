@@ -5,14 +5,23 @@ use crate::tool::helpers::parse_tool_args;
 use super::{reject_legacy_agent_invocation_input, InvokeAgentArgs, NAME};
 
 #[test]
-fn invoke_agent_description_maps_agy_to_the_antigravity_harness_profile() {
+fn invoke_agent_description_stays_compact_and_points_to_agents_doc() {
     let description = super::definition().unwrap().spec.description;
-    assert!(description.contains("`agy`"));
-    assert!(description.contains("`antigravity` harness profile"));
-    assert!(description.contains("`agy acp`"));
-    assert!(description.contains("\"harness_profile\":\"antigravity\""));
-    assert!(description.contains("the harness validates"));
-    assert!(description.contains("fails the turn without"));
+    assert!(
+        description.chars().count() <= 450,
+        "InvokeAgent description should stay compact; got {} chars",
+        description.chars().count()
+    );
+    for required in [
+        "`TaskHandle`",
+        "existing_agent",
+        "new_subagent",
+        "initial_message",
+        "no nested subagents",
+        "`holon docs agents`",
+    ] {
+        assert!(description.contains(required), "missing {required:?}");
+    }
 }
 
 #[test]
