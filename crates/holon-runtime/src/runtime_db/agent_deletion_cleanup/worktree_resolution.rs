@@ -45,8 +45,10 @@ impl RuntimeHost {
             && job.completed_at.is_some();
         ensure!(
             completed
-                || (job.status == AgentDeletionStatus::NeedsAttention
-                    && job.phase == AgentDeletionPhase::Workspace
+                || (matches!(
+                    job.status,
+                    AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+                ) && job.phase == AgentDeletionPhase::Workspace
                     && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
                     && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution)),
             "requires a workspace ownership stop or a completed deletion"

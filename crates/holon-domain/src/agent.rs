@@ -1470,14 +1470,13 @@ impl AgentDeletionJob {
             .as_ref()
             .map(|audit| audit.target_incarnation)
             .unwrap_or(self.expected_identity_revision);
-        self.quarantine = Some(AgentDeletionQuarantineEvidence {
-            phase: self.phase,
-            failure_kind: Some(kind),
-            required_input: Some(required_input),
-            reason: message,
-            residue_retained,
-            attempts: self.attempts,
-            next_action: format!(
+        let next_action = if let Some(conflict) = &self.workspace_conflict {
+            format!(
+                "{}; or inspect with `holon agent status {}`",
+                conflict.next_step, self.agent_id
+            )
+        } else {
+            format!(
                 "retry quarantined deletion with `holon agent delete {} --resolve retry-quarantined --expected-incarnation {} --deletion-id {}` or abandon with `holon agent delete {} --resolve abandon --expected-incarnation {} --deletion-id {}`; inspect with `holon agent status {}`",
                 self.agent_id,
                 expected_incarnation,
@@ -1486,7 +1485,16 @@ impl AgentDeletionJob {
                 expected_incarnation,
                 self.deletion_id,
                 self.agent_id
-            ),
+            )
+        };
+        self.quarantine = Some(AgentDeletionQuarantineEvidence {
+            phase: self.phase,
+            failure_kind: Some(kind),
+            required_input: Some(required_input),
+            reason: message,
+            residue_retained,
+            attempts: self.attempts,
+            next_action,
             quarantined_at: now,
         });
     }

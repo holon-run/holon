@@ -827,6 +827,91 @@ async fn force_delete_quarantine_retry_and_abandon_recover_the_same_job() {
 }
 
 #[tokio::test]
+async fn force_delete_quarantined_archive_rejects_bypass_and_allows_retry_archive() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "quarantined-archive-retry");
+    let deliverable = host.agent_data_dir(&child.agent_id).join("work/output.txt");
+    fs::create_dir_all(deliverable.parent().unwrap()).unwrap();
+    fs::write(&deliverable, "deliverable to archive\n").unwrap();
+
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "archive quarantine recovery",
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    let archive_path = job.archive_path.clone().expect("default archive enabled");
+    let mut budgeted = job.clone();
+    budgeted.attempts = DELETION_MAX_ATTEMPTS - 1;
+    host.runtime_db()
+        .agent_deletions()
+        .update(&budgeted)
+        .unwrap();
+    fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+    fs::write(&archive_path, b"corrupt-partial-archive").unwrap();
+    assert!(host.execute_deletion_job(budgeted).await.is_err());
+
+    let quarantined = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(quarantined.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(quarantined.phase, AgentDeletionPhase::Archive);
+
+    // Quarantined archive job must stay hidden from normal agent list and reject force-delete bypass.
+    let listed = host.list_agents().await.unwrap();
+    assert!(!listed.iter().any(|a| a.identity.agent_id == child.agent_id));
+    let bypass_err = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "attempt archive bypass", false, None),
+        )
+        .await
+        .expect_err("force delete must not silently replay quarantined archive job");
+    assert!(
+        bypass_err
+            .to_string()
+            .contains("force_delete_existing_job_conflict"),
+        "{bypass_err}"
+    );
+
+    // Explicit `--resolve retry-archive` recovers the quarantined job and completes deletion.
+    fs::remove_file(&archive_path).unwrap();
+    let (_, retried, _) = host
+        .resolve_agent_deletion(
+            &child.agent_id,
+            AgentDeletionResolution::RetryArchive {
+                incarnation: child.incarnation,
+                deletion_id: job.deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.status, AgentDeletionStatus::Pending);
+    host.execute_deletion_job(retried).await.unwrap();
+
+    let record = host
+        .operator_agent_deletion_record(&job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, AgentDeletionStatus::Completed);
+    assert!(archive_path.is_file());
+    assert!(record
+        .recovery_decisions
+        .iter()
+        .any(|d| d.decision == "retry_archive"));
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn force_delete_refuses_active_command_and_stale_run_without_partial_deletion_and_retries_after_exit(
 ) {
     let (_home, host) = test_host();
@@ -1398,7 +1483,7 @@ async fn force_delete_joint_workspace_handoff_5574_unrelated_and_conflict_recove
         .unwrap()
         .1
         .unwrap();
-    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(parked.status, AgentDeletionStatus::Quarantined);
     assert_eq!(
         parked.failure_kind,
         Some(AgentDeletionFailureKind::TerminalInvariant)
@@ -1408,15 +1493,83 @@ async fn force_delete_joint_workspace_handoff_5574_unrelated_and_conflict_recove
         Some(AgentDeletionRequiredInput::OwnershipResolution)
     );
     assert_eq!(parked.attempts, 1);
+    let conflict_diag = parked
+        .workspace_conflict
+        .as_ref()
+        .expect("workspace conflict diagnostic recorded");
+    assert_eq!(
+        conflict_diag.execution_root_id.as_deref(),
+        Some("assoc-force-conflict-root")
+    );
+    let quarantine = parked
+        .quarantine
+        .as_ref()
+        .expect("quarantine evidence recorded on force-delete workspace conflict");
+    assert_eq!(quarantine.phase, AgentDeletionPhase::Workspace);
+    assert_eq!(
+        quarantine.failure_kind,
+        Some(AgentDeletionFailureKind::TerminalInvariant)
+    );
+    assert_eq!(
+        quarantine.required_input,
+        Some(AgentDeletionRequiredInput::OwnershipResolution)
+    );
+    assert_eq!(quarantine.residue_retained, None);
+    assert_eq!(quarantine.attempts, 1);
+    assert!(
+        quarantine.next_action.contains("retain-conflicting-root"),
+        "quarantine next_action should surface conflict resolution: {}",
+        quarantine.next_action
+    );
+    // Logically force-deleted quarantined agent disappears from the normal roster
+    // while remaining discoverable in operator deletion triage (#5639).
+    let listed = host.list_agents().await.unwrap();
+    assert!(
+        !listed
+            .iter()
+            .any(|a| a.identity.agent_id == conflict_child.agent_id),
+        "quarantined force-delete target must be hidden from normal agent list"
+    );
+    assert!(
+        host.runtime_db()
+            .agent_deletions()
+            .needs_attention_jobs()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.deletion_id == parked.deletion_id),
+        "quarantined workspace-conflict force-delete must stay visible in triage"
+    );
 
-    // Re-running force delete MUST NOT bypass the parked #5574 stop!
+    // Previewing and re-running force delete MUST NOT bypass the quarantined #5574 stop!
+    let conflict_preview = host
+        .preview_force_delete_agent(
+            &conflict_child.agent_id,
+            Some(conflict_child.incarnation),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!conflict_preview.eligible);
+    assert_eq!(
+        conflict_preview.reason_code,
+        "force_delete_existing_job_conflict"
+    );
+    assert!(
+        conflict_preview
+            .next_steps
+            .iter()
+            .any(|step| step.contains("retain-conflicting-root")),
+        "conflict preview must surface retain-conflicting-root next_step: {:?}",
+        conflict_preview.next_steps
+    );
     let bypass_err = host
         .begin_force_delete_agent(
             &conflict_child.agent_id,
             force_opts(conflict_child.incarnation, "attempt bypass", false, None),
         )
         .await
-        .expect_err("force delete must never bypass parked #5574 job");
+        .expect_err("force delete must never bypass quarantined #5574 job");
     assert!(
         bypass_err
             .to_string()

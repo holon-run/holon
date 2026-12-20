@@ -284,8 +284,10 @@ impl RuntimeHost {
             return Ok((job, report));
         }
         ensure!(
-            job.status == AgentDeletionStatus::NeedsAttention
-                && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
+            matches!(
+                job.status,
+                AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+            ) && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
                 && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution),
             "requires a Workspace ownership stop"
         );
