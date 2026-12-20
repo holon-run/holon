@@ -1,0 +1,603 @@
+openapi: '3.1.0'
+info:
+  title: 'Health Vietnam Medical Data, MCP & Clinical Calculator APIs'
+  version: '1.3.0'
+  termsOfService: 'https://healthvietnam.com/ai-agent#licensing'
+  description: 'Public read-only APIs and Remote MCP server exposing three audited first-party Vietnam healthcare datasets across 8 languages (vi, en, zh, lo, km, my, th, id): (1) Vietnam Medical Facility & BHYT Registry (134,700+ hospitals, clinics, labs, pharmacies, and vaccination centers across 34 post-2025 provinces, including 5,900+ BHYT facilities, clinical tiers, and ASEAN international desks), (2) Vietnam Healthcare Labor & Salary Benchmark Corpus (5,024 audited postings, 2,076 salary records across 21 specialties, 2,052 employers, CCHN/postgrad premiums, plus 10 statutory 2026 salary/PIT/BHXH calculators), and (3) deterministic Vietnam Clinical & BHYT 51/2024 calculators calibrated to VNHA, WHO Asia-Pacific, and BYT standards. Protected by HV-Shield fair-use quotas; strict Zero-PHI; informational and educational only.'
+  x-licensing:
+    portal: 'https://healthvietnam.com/ai-agent#licensing'
+    zeroPhi: true
+    citationRequired: 'canonical_html_url'
+    tiers:
+      fairUse:
+        name: 'Fair-Use Research & Individual Agent'
+        cost: 'Free'
+        protection: 'HV-Shield (100 req/day/IP; 20 req/day datacenter/VPN/proxy ASNs; Verified Bots exempt)'
+        redistribution: 'Non-commercial with mandatory canonical HTML URL citation'
+      commercial:
+        name: 'Commercial Data License'
+        audience:
+          - 'Health Insurers'
+          - 'Healthtech Platforms'
+          - 'Enterprise AI Agents'
+        features:
+          - 'Bulk structured snapshots'
+          - 'Dedicated HV-Shield allowlisting'
+          - 'Contractual SLA'
+          - 'Commercial integration rights'
+servers:
+  - url: 'https://healthvietnam.com'
+paths:
+  /.well-known/search:
+    get:
+      operationId: 'agentMarkdownSearch'
+      summary: 'Search health guides and receive passages in Markdown'
+      description: 'Returns retrieved guides formatted as Markdown with YAML frontmatter and canonical HTML source URLs for citation.'
+      parameters:
+        - name: 'q'
+          in: 'query'
+          required: true
+          schema:
+            type: 'string'
+            minLength: 1
+            maxLength: 500
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+              - 'zh'
+              - 'lo'
+              - 'km'
+              - 'my'
+              - 'th'
+              - 'id'
+            default: 'vi'
+        - name: 'cursor'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+      responses:
+        200:
+          description: 'Markdown search results with canonical HTML URLs'
+          content:
+            text/markdown:
+              schema:
+                type: 'string'
+        400:
+          $ref: '#/components/responses/BadRequest'
+        503:
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/search.json:
+    get:
+      operationId: 'searchHealthArticles'
+      summary: 'Search health guides (structured JSON)'
+      description: 'Hybrid FTS5 + diacritic/medical-synonym reranking + Vectorize semantic search returning canonical HTML URLs, excerpts, topics, timestamps and pagination cursor.'
+      parameters:
+        - name: 'q'
+          in: 'query'
+          required: true
+          schema:
+            type: 'string'
+            minLength: 0
+            maxLength: 200
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+              - 'zh'
+              - 'lo'
+              - 'km'
+              - 'my'
+              - 'th'
+              - 'id'
+            default: 'vi'
+        - name: 'cursor'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+      responses:
+        200:
+          description: 'Structured search results'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        400:
+          $ref: '#/components/responses/BadRequest'
+        503:
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/suggest.json:
+    get:
+      operationId: 'suggestHealthContent'
+      summary: 'Instant category, topic and article autocomplete suggestions'
+      parameters:
+        - name: 'q'
+          in: 'query'
+          required: true
+          schema:
+            type: 'string'
+            minLength: 1
+            maxLength: 100
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+              - 'zh'
+              - 'lo'
+              - 'km'
+              - 'my'
+              - 'th'
+              - 'id'
+            default: 'vi'
+      responses:
+        200:
+          description: 'Autocomplete suggestions'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuggestResponse'
+        400:
+          $ref: '#/components/responses/BadRequest'
+        503:
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/tools/catalog.json:
+    get:
+      operationId: 'getClinicalToolsCatalog'
+      summary: 'Catalog of deterministic Vietnam clinical and BHYT 51/2024 calculators, formula versions, VNHA/WHO Asia-Pacific references, and JSON Schemas'
+      parameters:
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+              - 'zh'
+              - 'lo'
+              - 'km'
+              - 'my'
+              - 'th'
+              - 'id'
+            default: 'vi'
+      responses:
+        200:
+          description: 'JSON catalog of interactive and API-enabled clinical calculators'
+        400:
+          $ref: '#/components/responses/BadRequest'
+  /api/tools/calculate:
+    post:
+      operationId: 'calculateHealthMetric'
+      summary: 'Run any of all 41 stateless clinical & BHYT 51/2024 calculators (BMI WHO Asia-Pacific, eGFR CKD-EPI 2021, KFRE, FIB-4, AHA PREVENT 2024, BP VNHA, HbA1c, Lipid, HOMA-IR, CBC/ANC, Lab Units, Ovulation, Due Date, PHQ-9/GAD-7/MDQ, AUDIT-C/BAC, Symptom Triage, Child BMI/Milestones, BHYT 51/2024, etc.)'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: 'object'
+              required:
+                - 'tool'
+                - 'inputs'
+              properties:
+                tool:
+                  type: 'string'
+                  example: 'bmi'
+                lang:
+                  type: 'string'
+                  enum:
+                    - 'vi'
+                    - 'en'
+                    - 'zh'
+                    - 'lo'
+                    - 'km'
+                    - 'my'
+                    - 'th'
+                    - 'id'
+                  default: 'vi'
+                inputs:
+                  type: 'object'
+                  example:
+                    sex: 'female'
+                    age: 32
+                    heightCm: 165
+                    weightKg: 60
+                    activityFactor: 1.375
+      responses:
+        200:
+          description: 'Deterministic clinical calculation result with formulaVersion, canonicalUrl, citations, and disclaimer (Zero-PHI)'
+        400:
+          $ref: '#/components/responses/BadRequest'
+  /api/jobs/salary-calc:
+    get:
+      operationId: 'getVietnamSalaryCatalogOrCalc'
+      summary: 'List all 10 Vietnam 2026 Salary, PIT, Healthcare Allowance & BHXH calculators, or run one via query params'
+      parameters:
+        - name: 'tool'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+            default: 'vi'
+      responses:
+        200:
+          description: 'Salary calculator catalog or deterministic 2026 statutory calculation with primary legal citations'
+        400:
+          $ref: '#/components/responses/BadRequest'
+    post:
+      operationId: 'calculateVietnamSalaryBenefits'
+      summary: 'Run any of the 10 Vietnam 2026 Salary, PIT, Healthcare Staff Allowance & BHXH calculators (stateless, Zero-PHI)'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: 'object'
+              required:
+                - 'tool'
+              properties:
+                tool:
+                  type: 'string'
+                  example: 'luong-gross-net'
+                lang:
+                  type: 'string'
+                  enum:
+                    - 'vi'
+                    - 'en'
+                  default: 'vi'
+                inputs:
+                  type: 'object'
+                  example:
+                    amountVnd: 35000000
+                    dependents: 1
+                    region: 1
+      responses:
+        200:
+          description: 'Deterministic 2026 Vietnam statutory salary/benefits result with primary legal citations'
+        400:
+          $ref: '#/components/responses/BadRequest'
+  /api/directory/search.json:
+    get:
+      operationId: 'searchVietnamMedicalDirectory'
+      summary: 'Search the Vietnam Medical Facility & BHYT Registry (134,700+ hospitals, clinics, labs, pharmacies, and vaccination centers across 34 post-2025 provinces, including 5,900+ BHYT facilities, clinical tiers, and ASEAN international desks)'
+      parameters:
+        - name: 'q'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+        - name: 'province'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            description: 'Post-2025 or legacy 63-province slug (e.g. ho-chi-minh, ha-noi, binh-duong)'
+        - name: 'type'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            description: 'Canonical English facility type slug (e.g. general-hospital, vaccination-center, diagnostic-lab)'
+        - name: 'specialty'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            description: 'Canonical English specialty slug (e.g. cardiology, ob-gyn, oncology)'
+        - name: 'bhyt'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - '1'
+        - name: 'emergency'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - '1'
+        - name: 'intl'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - '1'
+        - name: 'grade'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'chuyen_sau'
+              - 'co_ban'
+              - 'ban_dau'
+        - name: 'sort'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'quality'
+              - 'syt'
+              - 'bhyt'
+              - 'name'
+            default: 'quality'
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+              - 'zh'
+              - 'lo'
+              - 'km'
+              - 'my'
+              - 'th'
+              - 'id'
+            default: 'vi'
+        - name: 'page'
+          in: 'query'
+          required: false
+          schema:
+            type: 'integer'
+            minimum: 1
+            default: 1
+      responses:
+        200:
+          description: 'Paginated structured medical facilities with BHYT codes, clinical tiers, accreditations, and canonical /directory/<slug> URLs'
+  /api/directory/bhyt.json:
+    get:
+      operationId: 'lookupVietnamBhytCode'
+      summary: 'Lookup official 5-digit Vietnam BHXH/BHYT facility codes (ma CSKCB) by code, hospital name, or province'
+      parameters:
+        - name: 'q'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            description: '5-digit BHYT code (e.g. 79014) or facility name'
+        - name: 'province'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+        - name: 'grade'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'chuyen_sau'
+              - 'co_ban'
+              - 'ban_dau'
+        - name: 'page'
+          in: 'query'
+          required: false
+          schema:
+            type: 'integer'
+            minimum: 1
+            default: 1
+      responses:
+        200:
+          description: 'Matching BHYT-contracted healthcare facilities with official codes and clinical tiers'
+  /ask:
+    get:
+      operationId: 'nlwebAsk'
+      summary: 'NLWeb grounded natural-language retrieval returning Schema.org MedicalWebPage items'
+      parameters:
+        - name: 'query'
+          in: 'query'
+          required: true
+          schema:
+            type: 'string'
+            minLength: 1
+        - name: 'lang'
+          in: 'query'
+          required: false
+          schema:
+            type: 'string'
+            enum:
+              - 'vi'
+              - 'en'
+              - 'zh'
+              - 'lo'
+              - 'km'
+              - 'my'
+              - 'th'
+              - 'id'
+            default: 'vi'
+        - name: 'limit'
+          in: 'query'
+          required: false
+          schema:
+            type: 'integer'
+            minimum: 1
+            maximum: 12
+            default: 8
+      responses:
+        200:
+          description: 'NLWeb 0.5 JSON results with Schema.org MedicalWebPage objects and canonical citations'
+        400:
+          $ref: '#/components/responses/BadRequest'
+  /mcp:
+    post:
+      operationId: 'mcpJsonRpc'
+      summary: 'Remote Streamable-HTTP Model Context Protocol (MCP) JSON-RPC 2.0 server exposing 12 read-only tools across medical guides, Facility & BHYT Registry, Healthcare Labor & Salary Corpus, and deterministic clinical calculators'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: 'object'
+              required:
+                - 'jsonrpc'
+                - 'method'
+              properties:
+                jsonrpc:
+                  type: 'string'
+                  enum:
+                    - '2.0'
+                id:
+                  type:
+                    - 'string'
+                    - 'integer'
+                    - 'null'
+                method:
+                  type: 'string'
+                  example: 'tools/list'
+                params:
+                  type: 'object'
+      responses:
+        200:
+          description: 'MCP JSON-RPC 2.0 response'
+        400:
+          description: 'Malformed JSON-RPC request'
+components:
+  schemas:
+    SearchResult:
+      type: 'object'
+      required:
+        - 'title'
+        - 'url'
+        - 'excerpt'
+        - 'lang'
+      properties:
+        title:
+          type: 'string'
+        url:
+          type: 'string'
+          format: 'uri'
+          description: 'Canonical HTML URL to cite'
+        markdown:
+          type: 'string'
+          format: 'uri'
+          description: 'Machine-readable Markdown mirror (verified bots); never cite this URL'
+        excerpt:
+          type: 'string'
+        topic:
+          type:
+            - 'string'
+            - 'null'
+        lang:
+          type: 'string'
+        updated:
+          type:
+            - 'string'
+            - 'null'
+          format: 'date-time'
+    SearchResponse:
+      type: 'object'
+      required:
+        - 'query'
+        - 'lang'
+        - 'results'
+      properties:
+        query:
+          type: 'string'
+        lang:
+          type: 'string'
+        results:
+          type: 'array'
+          items:
+            $ref: '#/components/schemas/SearchResult'
+        next:
+          type:
+            - 'string'
+            - 'null'
+          format: 'uri'
+    Suggestion:
+      type: 'object'
+      required:
+        - 'kind'
+        - 'title'
+        - 'url'
+      properties:
+        kind:
+          type: 'string'
+          enum:
+            - 'topic'
+            - 'category'
+            - 'article'
+        title:
+          type: 'string'
+        url:
+          type: 'string'
+        lang:
+          type: 'string'
+    SuggestResponse:
+      type: 'object'
+      required:
+        - 'query'
+        - 'suggestions'
+      properties:
+        query:
+          type: 'string'
+        suggestions:
+          type: 'array'
+          items:
+            $ref: '#/components/schemas/Suggestion'
+    Problem:
+      type: 'object'
+      required:
+        - 'type'
+        - 'title'
+        - 'status'
+        - 'code'
+      properties:
+        type:
+          type: 'string'
+          format: 'uri'
+        title:
+          type: 'string'
+        status:
+          type: 'integer'
+        code:
+          type: 'string'
+        documentation:
+          type: 'string'
+          format: 'uri'
+  responses:
+    BadRequest:
+      description: 'Invalid query parameters or unsupported language'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: 'Access restricted (e.g. batch ?posts= requires same-origin or verified agent)'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: 'Search backend temporarily unavailable'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'

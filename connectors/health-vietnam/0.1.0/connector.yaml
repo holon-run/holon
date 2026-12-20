@@ -1,0 +1,15 @@
+formatVersion: 1
+id: health-vietnam
+version: 0.1.0
+name: Health Vietnam
+summary: Evidence-based clinical reference guides, WHO Asia-Pacific calculators, and Vietnam medical directory API.
+description: README.md
+protocol: openapi3
+baseUrl: https://healthvietnam.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3
