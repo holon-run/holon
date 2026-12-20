@@ -92,6 +92,23 @@ pub(crate) fn filter_model_tool_specs_for_policy(
         .collect()
 }
 
+pub(crate) fn filter_model_tool_specs_for_runtime_policy(
+    specs_with_families: Vec<(ToolCapabilityFamily, ToolSpec)>,
+    allows: impl Fn(ToolCapabilityFamily) -> bool,
+    allows_invoke_agent: bool,
+    image_generation_configured: bool,
+    x_search_configured: bool,
+    advisory_decision_enabled: bool,
+) -> Vec<ToolSpec> {
+    filter_model_tool_specs_for_policy(specs_with_families, allows)
+        .into_iter()
+        .filter(|tool| tool.name != super::names::GENERATE_IMAGE || image_generation_configured)
+        .filter(|tool| tool.name != super::names::INVOKE_AGENT || allows_invoke_agent)
+        .filter(|tool| tool.name != super::names::X_SEARCH || x_search_configured)
+        .filter(|tool| tool.name != super::names::ADVISORY_DECISION || advisory_decision_enabled)
+        .collect()
+}
+
 pub(crate) async fn attach_result_recovery(
     runtime: &RuntimeHandle,
     result: &mut ToolResult,

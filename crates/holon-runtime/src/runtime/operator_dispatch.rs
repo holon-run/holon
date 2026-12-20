@@ -782,25 +782,18 @@ impl RuntimeHandle {
             .model_catalog
             .image_generation_model
             .is_some();
-        Ok(crate::tool::dispatch::filter_model_tool_specs_for_policy(
-            self.inner
-                .tools
-                .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?,
-            allows,
+        Ok(
+            crate::tool::dispatch::filter_model_tool_specs_for_runtime_policy(
+                self.inner
+                    .tools
+                    .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?,
+                allows,
+                allows_invoke_agent,
+                image_generation_configured,
+                self.x_search_config().is_some(),
+                self.advisory_decision_tool_config().0,
+            ),
         )
-        .into_iter()
-        .filter(|tool| {
-            tool.name != crate::tool::names::GENERATE_IMAGE || image_generation_configured
-        })
-        .filter(|tool| tool.name != crate::tool::names::INVOKE_AGENT || allows_invoke_agent)
-        .filter(|tool| {
-            tool.name != crate::tool::names::X_SEARCH || self.x_search_config().is_some()
-        })
-        .filter(|tool| {
-            tool.name != crate::tool::names::ADVISORY_DECISION
-                || self.advisory_decision_tool_config().0
-        })
-        .collect())
     }
 
     pub async fn preview_prompt(
