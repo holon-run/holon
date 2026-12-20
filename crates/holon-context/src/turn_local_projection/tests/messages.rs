@@ -1,5 +1,17 @@
 use super::*;
-use crate::turn_local_projection::tool_summary::build_round_recap_line;
+use crate::turn_local_projection::tool_summary::{
+    build_round_recap_line, strip_state_anchor_blocks,
+};
+
+#[test]
+fn malformed_state_anchor_does_not_hide_visible_tail() {
+    assert_eq!(
+        strip_state_anchor_blocks(
+            "before <state_anchor>visible tail <state_anchor>internal</state_anchor> after",
+        ),
+        "before visible tail  after"
+    );
+}
 
 #[test]
 fn inference_time_appends_without_rewriting_previous_request_prefix() {

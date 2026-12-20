@@ -466,11 +466,25 @@ pub fn strip_state_anchor_blocks(text: &str) -> String {
     while let Some(open_idx) = rest.find(STATE_ANCHOR_OPEN_TAG) {
         out.push_str(&rest[..open_idx]);
         let after_open = &rest[open_idx + STATE_ANCHOR_OPEN_TAG.len()..];
-        if let Some(close_idx) = after_open.find(STATE_ANCHOR_CLOSE_TAG) {
-            rest = &after_open[close_idx + STATE_ANCHOR_CLOSE_TAG.len()..];
-        } else {
-            rest = "";
-            break;
+        let close_idx = after_open.find(STATE_ANCHOR_CLOSE_TAG);
+        let next_open_idx = after_open.find(STATE_ANCHOR_OPEN_TAG);
+        match (close_idx, next_open_idx) {
+            (Some(close_idx), Some(next_open_idx)) if next_open_idx < close_idx => {
+                // Treat a nested opening marker as evidence that the first
+                // marker was malformed. Preserve the visible prefix and scan
+                // the later marker independently.
+                out.push_str(&after_open[..next_open_idx]);
+                rest = &after_open[next_open_idx..];
+            }
+            (Some(close_idx), _) => {
+                rest = &after_open[close_idx + STATE_ANCHOR_CLOSE_TAG.len()..];
+            }
+            (None, _) => {
+                // A malformed model response must not hide the rest of the
+                // visible report. Remove the protocol marker and preserve the
+                // tail while continuing to scan for later complete blocks.
+                rest = after_open;
+            }
         }
     }
     out.push_str(rest);
