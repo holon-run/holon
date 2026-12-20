@@ -70,10 +70,18 @@ use holon_context::turn_local_projection::{
     build_round_estimated_tokens_with_controls, build_turn_budget_warning,
     build_turn_local_projection_with_hysteresis, estimate_round_post_response_tokens,
     estimate_round_tokens, estimate_tool_specs_tokens, extract_state_anchor_from_round,
-    recovery_tool_output_budget_ladder, ActiveCompactionCut, ProjectionInputEstimate,
-    StateAnchorNoticeState, TurnLocalCompactionConstraints, TurnLocalCompactionStats,
-    TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
+    recovery_tool_output_budget_ladder, strip_state_anchor_blocks, ActiveCompactionCut,
+    ProjectionInputEstimate, StateAnchorNoticeState, TurnLocalCompactionConstraints,
+    TurnLocalCompactionStats, TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
 };
+
+fn visible_assistant_text_blocks(text_blocks: &[String]) -> Vec<String> {
+    text_blocks
+        .iter()
+        .map(|text| strip_state_anchor_blocks(text))
+        .filter(|text| !text.is_empty())
+        .collect()
+}
 
 fn live_input_budget(
     prompt: &EffectivePrompt,
@@ -4219,20 +4227,18 @@ impl RuntimeHandle {
             } else {
                 None
             };
-            let combined_text = text_blocks
-                .iter()
-                .map(|text| text.trim())
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let visible_text_blocks = visible_assistant_text_blocks(&text_blocks);
+            let combined_text = visible_text_blocks.join("\n\n");
             let current_round_has_assistant_text = !combined_text.is_empty();
             if round_purpose == AssistantRoundPurpose::AgentResponse {
-                let aggregated_text = combine_text_history(&truncated_text_history, &text_blocks)
-                    .into_iter()
-                    .map(|text| text.trim().to_string())
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
+                let visible_text_history = visible_assistant_text_blocks(&truncated_text_history);
+                let aggregated_text =
+                    combine_text_history(&visible_text_history, &visible_text_blocks)
+                        .into_iter()
+                        .map(|text| text.trim().to_string())
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
                 if !aggregated_text.is_empty() {
                     *last_assistant_message = Some(aggregated_text);
                     *last_assistant_citations = truncated_citation_history.clone();
@@ -4242,12 +4248,8 @@ impl RuntimeHandle {
                     );
                 } else if !truncated_text_history.is_empty() {
                     // If current round has no text, preserve text history from previous rounds.
-                    let history_text = truncated_text_history
-                        .iter()
-                        .map(|text| text.trim())
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
+                    let history_text =
+                        visible_assistant_text_blocks(&truncated_text_history).join("\n\n");
                     if !history_text.is_empty() {
                         *last_assistant_message = Some(history_text);
                         *last_assistant_citations = truncated_citation_history.clone();

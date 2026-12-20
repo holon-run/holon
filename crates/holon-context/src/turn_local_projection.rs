@@ -27,8 +27,8 @@ use tool_summary::{
     build_frozen_compacted_recap, build_round_recap_line, resolve_state_continuity_anchor,
 };
 pub use tool_summary::{
-    extract_last_state_anchor_tag, extract_state_anchor_from_round, STATE_ANCHOR_CLOSE_TAG,
-    STATE_ANCHOR_MAX_CHARS, STATE_ANCHOR_OPEN_TAG,
+    extract_last_state_anchor_tag, extract_state_anchor_from_round, strip_state_anchor_blocks,
+    STATE_ANCHOR_CLOSE_TAG, STATE_ANCHOR_MAX_CHARS, STATE_ANCHOR_OPEN_TAG,
 };
 
 const RECAP_TEXT_PREVIEW_LIMIT: usize = 160;
@@ -38,7 +38,7 @@ pub const CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS: usize = 256;
 pub const COMPACTION_TARGET_RATIO_PERCENT: usize = 55;
 pub const STATE_ANCHOR_WARNING_RATIO_PERCENT: usize = 75;
 pub const STATE_ANCHOR_NOTICE_COOLDOWN_ROUNDS: usize = 3;
-pub const STATE_ANCHOR_NOTICE_PROMPT: &str = "[Runtime context notice: turn context is approaching compaction. At the start of your next reply (in the same round before tool calls), emit a concise <=5-line <state_anchor>...</state_anchor> summarizing: Goal, Confirmed facts, Ruled-out paths, and Next step. If an active WorkItem plan changed, also call UpdateWorkItem.]";
+pub const STATE_ANCHOR_NOTICE_PROMPT: &str = "[Runtime context notice: turn context is approaching compaction. If you have meaningful state to preserve, put one concise non-empty <=5-line <state_anchor>...</state_anchor> block at the start of your next reply before tool calls, covering Goal, Confirmed facts, Ruled-out paths, and Next step. If no meaningful state changed, omit the block entirely. Never emit empty state_anchor tags. Keep the operator-facing report outside the block. If an active WorkItem plan changed, also call UpdateWorkItem.]";
 const MIN_USEFUL_RECAP_BUDGET_TOKENS: usize = 64;
 const DEGRADED_ROUND_PROVENANCE_MARKER: &str = "[runtime: last turn content trimmed to fit prompt budget — truncated sections are marked inline]";
 const DEGRADED_ROUND_MINIMUM_CONTENT_CHARS: usize = 200;
@@ -93,6 +93,9 @@ pub struct ActiveCompactionCut {
 pub struct StateAnchorNoticeState {
     pub last_notice_round: Option<usize>,
     pub last_extracted_round: Option<usize>,
+    /// A warning notice is emitted at most once per compaction epoch. The
+    /// anchor is needed when a cut advances, not on every warning-zone round.
+    pub last_notice_epoch: Option<u64>,
 }
 
 impl StateAnchorNoticeState {
@@ -103,12 +106,14 @@ impl StateAnchorNoticeState {
         );
     }
 
-    fn cooldown_satisfied(&self, current_round: usize) -> bool {
-        self.last_notice_round.is_none_or(|prev| {
-            current_round.saturating_sub(prev) >= STATE_ANCHOR_NOTICE_COOLDOWN_ROUNDS
-        }) && self.last_extracted_round.is_none_or(|prev| {
-            current_round.saturating_sub(prev) >= STATE_ANCHOR_NOTICE_COOLDOWN_ROUNDS
-        })
+    fn cooldown_satisfied(&self, current_round: usize, current_epoch: u64) -> bool {
+        self.last_notice_epoch != Some(current_epoch)
+            && self.last_notice_round.is_none_or(|prev| {
+                current_round.saturating_sub(prev) >= STATE_ANCHOR_NOTICE_COOLDOWN_ROUNDS
+            })
+            && self.last_extracted_round.is_none_or(|prev| {
+                current_round.saturating_sub(prev) >= STATE_ANCHOR_NOTICE_COOLDOWN_ROUNDS
+            })
     }
 }
 
@@ -1464,7 +1469,8 @@ pub fn build_turn_local_projection_with_hysteresis(
     let current_round = rounds.last().map_or(1, |r| r.round.saturating_add(1));
     let mut maybe_inject_state_anchor_notice = |conversation: &mut Vec<ConversationMessage>,
                                                 soft_input_estimate: usize,
-                                                active_tail_tool_output_tokens: usize|
+                                                active_tail_tool_output_tokens: usize,
+                                                compaction_epoch: u64|
      -> bool {
         let in_prompt_warning_zone = options.remote_window_effective_tokens.is_none()
             && trigger_effective_budget_estimated_tokens > 0
@@ -1483,10 +1489,11 @@ pub fn build_turn_local_projection_with_hysteresis(
             && active_tail_tool_output_tokens <= active_tail_tool_output_trigger;
         if options.allow_state_anchor_notice
             && (in_prompt_warning_zone || in_tool_warning_zone)
-            && state_anchor_notice.cooldown_satisfied(current_round)
+            && state_anchor_notice.cooldown_satisfied(current_round, compaction_epoch)
         {
             append_ephemeral_runtime_notice(conversation, STATE_ANCHOR_NOTICE_PROMPT);
             state_anchor_notice.last_notice_round = Some(current_round);
+            state_anchor_notice.last_notice_epoch = Some(compaction_epoch);
             true
         } else {
             false
@@ -1539,6 +1546,7 @@ pub fn build_turn_local_projection_with_hysteresis(
                     &mut conversation,
                     soft_input_estimate,
                     tail_stats.tool_output_tokens,
+                    active_cut.epoch,
                 );
 
                 let compaction = (current_cut == 0
@@ -1994,6 +2002,7 @@ pub fn build_turn_local_projection_with_hysteresis(
                 &mut selected.conversation,
                 post_cut_estimate,
                 selected.tool_stats.tool_output_tokens,
+                active_cut.epoch,
             )
         } else {
             false

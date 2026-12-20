@@ -454,7 +454,13 @@ fn summarize_tool_result_envelope(envelope: &ToolResultEnvelope) -> String {
     rendered
 }
 
-fn strip_state_anchor_blocks(text: &str) -> String {
+/// Remove the model-authored state-anchor protocol block from text that is
+/// shown to an operator or projected back into a future model request.
+///
+/// The raw assistant blocks remain available on `TurnRoundRecord` for anchor
+/// extraction and audit purposes. This helper is for the visible projection
+/// boundary only.
+pub fn strip_state_anchor_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open_idx) = rest.find(STATE_ANCHOR_OPEN_TAG) {

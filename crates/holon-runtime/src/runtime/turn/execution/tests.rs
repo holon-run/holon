@@ -2,7 +2,8 @@ use super::{
     attach_carried_provider_attempts, context_length_exceeded_disposition,
     corrective_replay_blocks, live_input_budget, merge_reselected_provider_attempts,
     provider_error_is_safe_for_context_recovery, provider_quota_incident_identities_to_resolve,
-    report_tool_allowed, ContextLengthExceededPhase, ContextLengthRecoveryState,
+    report_tool_allowed, visible_assistant_text_blocks, ContextLengthExceededPhase,
+    ContextLengthRecoveryState,
 };
 use crate::context::ContextConfig;
 use crate::provider::{
@@ -20,6 +21,23 @@ use holon_context::turn_local_projection::{
     build_round_estimated_tokens, TurnLocalCompactionConstraints,
 };
 use serde_json::json;
+
+#[test]
+fn visible_assistant_text_blocks_remove_internal_state_anchor_protocol() {
+    let blocks = vec![
+        "<state_anchor>\nGoal: inspect runtime\n</state_anchor>\nI found the cause.".into(),
+        "<state_anchor> </state_anchor>".into(),
+        "The next step is to add a regression test.".into(),
+    ];
+
+    assert_eq!(
+        visible_assistant_text_blocks(&blocks),
+        vec![
+            "I found the cause.".to_string(),
+            "The next step is to add a regression test.".to_string(),
+        ]
+    );
+}
 
 #[test]
 fn corrective_replay_drops_unpaired_managed_tool_use() {
