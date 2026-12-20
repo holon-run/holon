@@ -640,6 +640,7 @@ impl RuntimeHost {
                         | AgentDeletionStatus::Running
                         | AgentDeletionStatus::RetryableFailed
                         | AgentDeletionStatus::NeedsAttention
+                        | AgentDeletionStatus::Quarantined
                         | AgentDeletionStatus::Abandoned
                 )
             }) {
@@ -1358,9 +1359,11 @@ impl RuntimeHost {
                             }
                         }
                     }
-                    settle_deletion_failure(&mut job, &err, error_msg, now)?;
+                    let residue_retained = self.observed_quarantine_residue_retained(&job);
+                    settle_deletion_failure(&mut job, &err, error_msg, now, residue_retained)?;
                     self.runtime_db().agent_deletions().update(&job)?;
-                    if job.status == AgentDeletionStatus::NeedsAttention {
+                    if job.status == AgentDeletionStatus::NeedsAttention || job.status.is_terminal()
+                    {
                         if let Ok(Some(identity)) = self.agent_identity_record(&agent_id) {
                             self.refresh_agent_list_identity(&identity);
                         }
@@ -2450,6 +2453,23 @@ impl RuntimeHost {
         }
         Ok(())
     }
+
+    /// Observe whether physical residue remains for a force-delete job about to
+    /// be quarantined. `Some(true)` means a handed-off resource or workload
+    /// record was observed retained; `Some(false)` means every handed-off
+    /// resource is proven removed; `None` means the job had not handed off yet
+    /// (no inspection basis).
+    fn observed_quarantine_residue_retained(&self, job: &AgentDeletionJob) -> Option<bool> {
+        match self.runtime_db().deletion_resource_counts(&job.deletion_id) {
+            Ok(Some(counts)) => Some(
+                counts.retained > 0
+                    || counts.pending > 0
+                    || counts.checking > 0
+                    || counts.operator_required,
+            ),
+            _ => None,
+        }
+    }
 }
 
 fn is_legacy_repair_terminal_task(task: &TaskRecord) -> bool {
@@ -2489,17 +2509,40 @@ fn settle_deletion_failure(
     error: &anyhow::Error,
     message: String,
     now: chrono::DateTime<Utc>,
+    residue_retained: Option<bool>,
 ) -> Result<()> {
     job.updated_at = now;
     match classify_deletion_failure(error) {
         DeletionFailureClass::NeedsOwnershipResolution => {
             job.workspace_conflict =
                 crate::types::deletion_failure::workspace_conflict_diagnostic(error).cloned();
-            job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
+            if job.force_delete_audit.is_some() {
+                job.quarantine_force_delete(
+                    AgentDeletionFailureKind::TerminalInvariant,
+                    message,
+                    now,
+                    residue_retained,
+                );
+            } else {
+                job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
+            }
         }
         DeletionFailureClass::Retryable if job.attempts >= DELETION_MAX_ATTEMPTS => {
             job.workspace_conflict = None;
-            job.park_for_attention(AgentDeletionFailureKind::RetryBudgetExhausted, message, now);
+            if job.force_delete_audit.is_some() {
+                job.quarantine_force_delete(
+                    AgentDeletionFailureKind::RetryBudgetExhausted,
+                    message,
+                    now,
+                    residue_retained,
+                );
+            } else {
+                job.park_for_attention(
+                    AgentDeletionFailureKind::RetryBudgetExhausted,
+                    message,
+                    now,
+                );
+            }
         }
         DeletionFailureClass::Retryable => {
             job.workspace_conflict = None;
@@ -3652,6 +3695,7 @@ mod tests {
             workspace_reverify: None,
             policy_migration: None,
             force_delete_audit: None,
+            quarantine: None,
         }
     }
 

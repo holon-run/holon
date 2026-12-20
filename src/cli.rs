@@ -463,6 +463,8 @@ pub enum DeletionResolveDecision {
     MigrateHandoffPolicy,
     /// Retry a failed Archive phase on the original job without changing its destination.
     RetryArchive,
+    /// Explicitly retry a force-delete job parked in quarantine.
+    RetryQuarantined,
 }
 
 /// Status filter for listing agent-deletion jobs (#4711).
@@ -470,6 +472,8 @@ pub enum DeletionResolveDecision {
 pub enum DeletionStatusFilter {
     /// Deletion jobs parked in needs_attention for operator triage.
     NeedsAttention,
+    /// Force-delete jobs parked in quarantine.
+    Quarantined,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2404,7 +2408,8 @@ pub enum AgentCommands {
         #[arg(long, requires = "force", conflicts_with = "archive")]
         no_archive: bool,
         /// Target incarnation for safe cleanup, --force delete (required in non-interactive
-        /// mode), or --resolve resume-workspace / retain-conflicting-root / reverify-workspace / migrate-handoff-policy / retry-archive
+        /// mode), or --resolve resume-workspace / retain-conflicting-root / reverify-workspace /
+        /// migrate-handoff-policy / retry-archive / retry-quarantined
         #[arg(
             long,
             value_name = "N",
@@ -2412,7 +2417,8 @@ pub enum AgentCommands {
             required_if_eq("resolve", "retain-conflicting-root"),
             required_if_eq("resolve", "reverify-workspace"),
             required_if_eq("resolve", "migrate-handoff-policy"),
-            required_if_eq("resolve", "retry-archive")
+            required_if_eq("resolve", "retry-archive"),
+            required_if_eq("resolve", "retry-quarantined")
         )]
         expected_incarnation: Option<u64>,
         /// Also delete actively supervised, supervision-attached direct children
@@ -2430,7 +2436,8 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
-        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root, reverify-workspace, migrate-handoff-policy, or retry-archive.
+        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root,
+        /// reverify-workspace, migrate-handoff-policy, retry-archive, or retry-quarantined.
         #[arg(
             long,
             requires = "resolve",
@@ -2438,7 +2445,8 @@ pub enum AgentCommands {
             required_if_eq("resolve", "retain-conflicting-root"),
             required_if_eq("resolve", "reverify-workspace"),
             required_if_eq("resolve", "migrate-handoff-policy"),
-            required_if_eq("resolve", "retry-archive")
+            required_if_eq("resolve", "retry-archive"),
+            required_if_eq("resolve", "retry-quarantined")
         )]
         deletion_id: Option<String>,
         /// Exact registration for quarantine-worktree, resume-workspace, or retain-conflicting-root.

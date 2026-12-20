@@ -603,6 +603,86 @@ impl RuntimeHost {
         })
     }
 
+    /// Explicitly retry a force-delete job parked in the terminal quarantine
+    /// state on the original job, without creating a new deletion identity or
+    /// clearing its durable quarantine evidence.
+    pub(crate) fn retry_quarantined(
+        &self,
+        identity: &AgentIdentityRecord,
+        incarnation: u64,
+        deletion_id: &str,
+        operator: &str,
+    ) -> Result<(AgentDeletionJob, AgentDeletionAbandonCleanup)> {
+        ensure!(
+            identity.incarnation == incarnation
+                && !operator.trim().is_empty()
+                && !deletion_id.is_empty(),
+            "missing or mismatched retry_quarantined scope"
+        );
+        let db = self.runtime_db();
+        let agent = &identity.agent_id;
+        db.transaction(|tx| {
+            let current_identity = fenced_identity_tx(tx, agent, incarnation)?;
+            ensure!(
+                current_identity == *identity,
+                "identity changed during quarantine retry"
+            );
+            let job = exact_job(tx, agent, deletion_id)?;
+            ensure!(
+                current_identity.status == AgentRegistryStatus::Deleting
+                    && job.completed_at.is_none()
+                    && job.force_delete_audit.is_some(),
+                "retry_quarantined requires an incomplete Deleting force-delete job"
+            );
+            if job.status == AgentDeletionStatus::Pending {
+                return Ok((job.clone(), cleanup_summary(tx, &job)?));
+            }
+            ensure!(
+                job.status == AgentDeletionStatus::Quarantined,
+                "retry_quarantined requires job status quarantined"
+            );
+            let now = Utc::now();
+            let mut next = job.clone();
+            next.status = AgentDeletionStatus::Pending;
+            next.failure_kind = None;
+            next.required_input = None;
+            next.last_error = None;
+            next.next_attempt_at = None;
+            next.attempts = 0;
+            next.completed_at = None;
+            next.updated_at = now;
+            checkpoint_job_tx(tx, &next)?;
+            append_audit_event_tx(
+                tx,
+                None,
+                &AuditEvent::legacy(
+                    "agent_deletion_quarantine_retried",
+                    json!({
+                        "operator": operator,
+                        "agent_id": agent,
+                        "incarnation": incarnation,
+                        "deletion_id": deletion_id,
+                        "phase": next.phase,
+                        "attempts_reset": true,
+                        "retried_at": now,
+                    }),
+                ),
+            )?;
+            record_force_delete_recovery_decision_tx(
+                tx,
+                deletion_id,
+                &next,
+                ForceDeleteRecoveryDecisionSummary {
+                    decision: "retry_quarantined".into(),
+                    operator: operator.to_owned(),
+                    decided_at: now,
+                    execution_root_id: None,
+                },
+            )?;
+            Ok((next, cleanup_summary(tx, &job)?))
+        })
+    }
+
     /// Read-only preflight for explicit handoff policy migration
     /// (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job (#5602).
     /// Performs zero database writes, wakes, runtime loads, or Git mutations.

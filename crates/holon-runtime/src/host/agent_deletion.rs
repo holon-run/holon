@@ -1058,6 +1058,10 @@ impl RuntimeHost {
                         incarnation,
                         deletion_id,
                     } => host.retry_deletion_archive(&identity, incarnation, &deletion_id, &operator),
+                    AgentDeletionResolution::RetryQuarantined {
+                        incarnation,
+                        deletion_id,
+                    } => host.retry_quarantined(&identity, incarnation, &deletion_id, &operator),
                     AgentDeletionResolution::MigrateHandoffPolicy {
                         incarnation,
                         deletion_id,

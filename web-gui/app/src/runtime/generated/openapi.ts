@@ -4465,6 +4465,38 @@ export interface components {
                         /** Format: uint32 */
                         to_policy_version: number;
                     } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -4477,7 +4509,7 @@ export interface components {
                      *      getting the marker after one verification pass.
                      */
                     residue_verified_at?: string | null;
-                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                     /** Format: date-time */
                     updated_at: string;
                     /**
@@ -4705,6 +4737,38 @@ export interface components {
                     /** Format: uint32 */
                     to_policy_version: number;
                 } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -4717,7 +4781,7 @@ export interface components {
                  *      getting the marker after one verification pass.
                  */
                 residue_verified_at?: string | null;
-                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
                 /**
@@ -4984,6 +5048,38 @@ export interface components {
                         /** Format: uint32 */
                         to_policy_version: number;
                     } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -4996,7 +5092,7 @@ export interface components {
                      *      getting the marker after one verification pass.
                      */
                     residue_verified_at?: string | null;
-                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                     /** Format: date-time */
                     updated_at: string;
                     /**
@@ -5103,7 +5199,7 @@ export interface components {
                     /** Format: uint64 */
                     retained: number;
                 } | null;
-                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
             };
         };
         /** AgentDeletionResolveResponse */
@@ -5271,6 +5367,38 @@ export interface components {
                     /** Format: uint32 */
                     to_policy_version: number;
                 } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -5283,7 +5411,7 @@ export interface components {
                  *      getting the marker after one verification pass.
                  */
                 residue_verified_at?: string | null;
-                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
                 /**
@@ -5508,6 +5636,38 @@ export interface components {
                     /** Format: uint32 */
                     to_policy_version: number;
                 } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -5520,7 +5680,7 @@ export interface components {
                  *      getting the marker after one verification pass.
                  */
                 residue_verified_at?: string | null;
-                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
                 /**
@@ -5753,6 +5913,38 @@ export interface components {
                     /** Format: uint32 */
                     to_policy_version: number;
                 } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -5765,7 +5957,7 @@ export interface components {
                  *      getting the marker after one verification pass.
                  */
                 residue_verified_at?: string | null;
-                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
                 /**
@@ -6151,6 +6343,38 @@ export interface components {
                     /** Format: uint32 */
                     to_policy_version: number;
                 } | null;
+                /**
+                 * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                 *      while provable physical cleanup has not finished. A quarantined job keeps
+                 *      the blocker and a content-free follow-up action so operators can continue
+                 *      cleanup without re-creating the identity.
+                 */
+                quarantine?: {
+                    /**
+                     * Format: uint32
+                     * @description Number of attempts made before quarantine.
+                     */
+                    attempts: number;
+                    /** @description Stable classification for the blocker, if known. */
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /** @description Operator-facing command or action that can continue cleanup. */
+                    next_action: string;
+                    /**
+                     * @description Phase that was executing when cleanup was parked.
+                     * @enum {string}
+                     */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /** Format: date-time */
+                    quarantined_at: string;
+                    /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                    reason: string;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * @description Whether retained resources or workload records were observed. `None`
+                     *      means the quarantine path did not perform a residue inspection.
+                     */
+                    residue_retained?: boolean | null;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -6163,7 +6387,7 @@ export interface components {
                  *      getting the marker after one verification pass.
                  */
                 residue_verified_at?: string | null;
-                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
                 /**
@@ -10877,7 +11101,7 @@ export interface components {
                 incarnation: number;
                 /** @enum {string} */
                 job_phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
-                job_status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                job_status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                 message: string;
                 missing_evidence?: string[];
                 next_steps?: string[];
@@ -11253,6 +11477,38 @@ export interface components {
                         /** Format: uint32 */
                         to_policy_version: number;
                     } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -11265,7 +11521,7 @@ export interface components {
                      *      getting the marker after one verification pass.
                      */
                     residue_verified_at?: string | null;
-                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                     /** Format: date-time */
                     updated_at: string;
                     /**
@@ -13651,6 +13907,38 @@ export interface components {
                         /** Format: uint32 */
                         to_policy_version: number;
                     } | null;
+                    /**
+                     * @description Durable evidence recorded when `--force` reaches its logical terminal state
+                     *      while provable physical cleanup has not finished. A quarantined job keeps
+                     *      the blocker and a content-free follow-up action so operators can continue
+                     *      cleanup without re-creating the identity.
+                     */
+                    quarantine?: {
+                        /**
+                         * Format: uint32
+                         * @description Number of attempts made before quarantine.
+                         */
+                        attempts: number;
+                        /** @description Stable classification for the blocker, if known. */
+                        failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                        /** @description Operator-facing command or action that can continue cleanup. */
+                        next_action: string;
+                        /**
+                         * @description Phase that was executing when cleanup was parked.
+                         * @enum {string}
+                         */
+                        phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                        /** Format: date-time */
+                        quarantined_at: string;
+                        /** @description Bounded explanation copied from the failed phase, never full payloads. */
+                        reason: string;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        /**
+                         * @description Whether retained resources or workload records were observed. `None`
+                         *      means the quarantine path did not perform a residue inspection.
+                         */
+                        residue_retained?: boolean | null;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -13663,7 +13951,7 @@ export interface components {
                      *      getting the marker after one verification pass.
                      */
                     residue_verified_at?: string | null;
-                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
                     /** Format: date-time */
                     updated_at: string;
                     /**
@@ -14124,6 +14412,12 @@ export interface components {
                 };
             } | {
                 retry_archive: {
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                retry_quarantined: {
                     deletion_id: string;
                     /** Format: uint64 */
                     incarnation: number;

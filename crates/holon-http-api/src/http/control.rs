@@ -1648,7 +1648,7 @@ pub struct AgentDeletionListQuery {
 }
 
 /// List deletion jobs parked in `needs_attention` for operator triage (#4711).
-/// The `status` filter currently accepts only `needs_attention`; any other
+/// The `status` filter accepts `needs_attention` and `quarantined`; any other
 /// value is rejected so the surface does not widen silently. Resolution stays
 /// on the per-agent resolve endpoint.
 pub async fn list_agent_deletions(
@@ -1657,18 +1657,22 @@ pub async fn list_agent_deletions(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    match query.status.as_deref() {
-        None | Some("needs_attention") => {}
-        Some(other) => {
-            return Err(bad_request(format!(
-                "unsupported agent deletion status filter `{other}`; only `needs_attention` is supported"
-            )));
-        }
+    let status = query.status.as_deref();
+    if let Some(other) = status.filter(|s| !matches!(*s, "needs_attention" | "quarantined")) {
+        return Err(bad_request(format!(
+            "unsupported agent deletion status filter `{other}`; only `needs_attention` and `quarantined` are supported"
+        )));
     }
-    let deletions = state
+    let mut deletions = state
         .host
         .operator_agent_deletions_needing_attention()
         .map_err(agent_access_error)?;
+    if let Some(expected) = status {
+        deletions.retain(|job| match expected {
+            "quarantined" => job.status == holon_domain::AgentDeletionStatus::Quarantined,
+            _ => job.status != holon_domain::AgentDeletionStatus::Quarantined,
+        });
+    }
     Ok(Json(AgentDeletionListResponse {
         ok: true,
         deletions,

@@ -6977,10 +6977,11 @@ async fn handle_agent_deletion_resolution(
             | DeletionResolveDecision::ReverifyWorkspace
             | DeletionResolveDecision::MigrateHandoffPolicy
             | DeletionResolveDecision::RetryArchive
+            | DeletionResolveDecision::RetryQuarantined
     ) && deletion_id.is_some()
     {
         anyhow::bail!(
-            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, reverify-workspace, migrate-handoff-policy, or retry-archive"
+            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, reverify-workspace, migrate-handoff-policy, retry-archive, or retry-quarantined"
         );
     }
     if decision == DeletionResolveDecision::MigrateHandoffPolicy && dry_run {
@@ -7044,6 +7045,7 @@ async fn handle_agent_deletion_resolution(
         | DeletionResolveDecision::ReverifyWorkspace
         | DeletionResolveDecision::MigrateHandoffPolicy
         | DeletionResolveDecision::RetryArchive
+        | DeletionResolveDecision::RetryQuarantined
             if execution_root_id.is_some() =>
         {
             anyhow::bail!(
@@ -7090,9 +7092,14 @@ async fn handle_agent_deletion_resolution(
             incarnation: expected_incarnation.context("missing --expected-incarnation")?,
             deletion_id: deletion_id.context("missing --deletion-id")?,
         },
+        DeletionResolveDecision::RetryQuarantined => AgentDeletionResolution::RetryQuarantined {
+            incarnation: expected_incarnation.context("missing --expected-incarnation")?,
+            deletion_id: deletion_id.context("missing --deletion-id")?,
+        },
     };
     let abandon = decision == AgentDeletionResolution::Abandon;
     let is_retry_archive = matches!(decision, AgentDeletionResolution::RetryArchive { .. });
+    let is_retry_quarantined = matches!(decision, AgentDeletionResolution::RetryQuarantined { .. });
     let is_retain_conflict = matches!(
         decision,
         AgentDeletionResolution::RetainConflictingRoot { .. }
@@ -7110,6 +7117,13 @@ async fn handle_agent_deletion_resolution(
     if is_retry_archive {
         eprintln!(
             "Archive retry scheduled for {} ({:?}).",
+            response.job.deletion_id, response.job.status
+        );
+        return Ok(());
+    }
+    if is_retry_quarantined {
+        eprintln!(
+            "Quarantine retry scheduled for {} ({:?}).",
             response.job.deletion_id, response.job.status
         );
         return Ok(());
@@ -7171,6 +7185,7 @@ async fn handle_agent_deletions(
         DeletionStatusFilter::NeedsAttention => {
             client.list_agent_deletions_needing_attention().await?
         }
+        DeletionStatusFilter::Quarantined => client.list_agent_deletions_quarantined().await?,
     };
     if json {
         return print_json(&serde_json::to_value(&response)?);
@@ -7473,6 +7488,22 @@ async fn wait_for_deletion(
                          Cancel deletion: holon agent delete {agent_id} --resolve abandon\n\
                          For an unowned worktree: holon agent delete {agent_id} --resolve quarantine-worktree --execution-root-id <id>\n\
                          Inspect: holon agent status {agent_id}"
+                    );
+                }
+                AgentDeletionStatus::Quarantined => {
+                    let reason = job.last_error.as_deref().unwrap_or("unknown error");
+                    let required_input = job
+                        .required_input
+                        .map(|input| format!("{input:?}"))
+                        .unwrap_or_else(|| "unspecified".into());
+                    anyhow::bail!(
+                        "force deletion of agent \"{agent_id}\" is quarantined: {reason}\n\
+                         The identity is no longer admitted, but residue was retained.\n\
+                         Required operator input: {required_input}\n\
+                         Inspect the quarantine evidence: holon agent status {agent_id}\n\
+                         Continue cleanup or repair: holon agent deletions --deletion-id {deletion_id}\n\
+                         Retry quarantined deletion: holon agent delete {agent_id} --resolve retry-quarantined --expected-incarnation <n> --deletion-id {deletion_id}\n\
+                         Abandon deletion: holon agent delete {agent_id} --resolve abandon --expected-incarnation <n> --deletion-id {deletion_id}"
                     );
                 }
                 AgentDeletionStatus::Abandoned => {

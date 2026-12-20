@@ -404,6 +404,24 @@ pub(crate) fn settle_execution(
     })
 }
 
+/// Whether the irreversible cleanup boundary (the Index phase purge) has been
+/// reached for this agent's current incarnation.
+///
+/// The Fence/Quiesce settlement proof alone is reversible: no private row has
+/// been destroyed yet. Once the Index purge has started (`purge_started`) or
+/// finished (`purged`), the identity can no longer be returned to `Active`
+/// without fabricating an `Active` identity whose private history is gone
+/// (#5636). Callers that want to "abandon" must consult this first.
+pub(crate) fn private_history_cleanup_started_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<bool> {
+    Ok(match proof_tx(tx, agent_id)? {
+        Some(proof) => proof.purge_started || proof.purged,
+        None => false,
+    })
+}
+
 /// Erase only proven private rows in bounded writer batches. Live resources must
 /// already be cancelled.
 pub(crate) fn purge_private_history(

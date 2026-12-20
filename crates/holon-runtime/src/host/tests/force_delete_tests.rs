@@ -3,6 +3,7 @@
 //! #5575 + #5574 Workspace handoff conflict & recovery scenarios.
 
 use super::*;
+use crate::deletion::DELETION_MAX_ATTEMPTS;
 use crate::host::ForceDeleteSubmitOptions;
 use crate::types::{
     AgentDeletionFailureKind, AgentDeletionMode, AgentDeletionPhase, AgentDeletionRequiredInput,
@@ -687,6 +688,141 @@ async fn force_delete_default_archive_failure_recovery_and_dirty_worktree_preser
     };
     assert_eq!(settled_root.reason.as_deref(), Some("dirty"));
     assert!(settled_root.retryable);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_quarantine_retry_and_abandon_recover_the_same_job() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "quarantine-retry-abandon");
+    let deliverable = host.agent_data_dir(&child.agent_id).join("work/report.md");
+    fs::create_dir_all(deliverable.parent().unwrap()).unwrap();
+    fs::write(&deliverable, "important user deliverable\n").unwrap();
+    let preview = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(preview.eligible);
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "quarantine retry/abandon coverage",
+                false,
+                preview.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    let archive_path = job.archive_path.clone().expect("default archive enabled");
+
+    // Exhaust the retry budget on the Archive phase so the forced delete
+    // quarantines instead of silently parking.
+    let mut budgeted = job.clone();
+    budgeted.attempts = DELETION_MAX_ATTEMPTS - 1;
+    host.runtime_db()
+        .agent_deletions()
+        .update(&budgeted)
+        .unwrap();
+    fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+    fs::write(&archive_path, b"corrupt-partial-archive").unwrap();
+    assert!(host.execute_deletion_job(budgeted).await.is_err());
+    let quarantined = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(quarantined.status, AgentDeletionStatus::Quarantined);
+    let evidence = quarantined
+        .quarantine
+        .clone()
+        .expect("quarantine evidence recorded");
+    assert_eq!(evidence.phase, AgentDeletionPhase::Archive);
+    // The Workspace handoff completes before Archive runs, so `Some(false)`
+    // records that all handed-off resources were observed without residue.
+    assert_eq!(
+        evidence.residue_retained,
+        Some(false),
+        "archive quarantine must record the post-handoff residue observation: {evidence:?}"
+    );
+    assert_ne!(
+        child.incarnation, quarantined.expected_identity_revision,
+        "regression fixture must distinguish incarnation from identity revision"
+    );
+    assert_eq!(
+        evidence.next_action,
+        format!(
+            "retry quarantined deletion with `holon agent delete {} --resolve retry-quarantined --expected-incarnation {} --deletion-id {}` or abandon with `holon agent delete {} --resolve abandon --expected-incarnation {} --deletion-id {}`; inspect with `holon agent status {}`",
+            child.agent_id,
+            child.incarnation,
+            quarantined.deletion_id,
+            child.agent_id,
+            child.incarnation,
+            quarantined.deletion_id,
+            child.agent_id,
+        )
+    );
+
+    // Quarantined jobs are discoverable by the triage query.
+    let visible = host
+        .runtime_db()
+        .agent_deletions()
+        .needs_attention_jobs()
+        .unwrap();
+    assert!(
+        visible
+            .iter()
+            .any(|candidate| candidate.deletion_id == job.deletion_id),
+        "quarantined force-delete must be listed for triage"
+    );
+
+    // Explicit retry resumes the original job without creating a new identity.
+    fs::remove_file(&archive_path).unwrap();
+    let (_, retried, _) = host
+        .resolve_agent_deletion(
+            &child.agent_id,
+            AgentDeletionResolution::RetryQuarantined {
+                incarnation: child.incarnation,
+                deletion_id: job.deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.status, AgentDeletionStatus::Pending);
+    assert_eq!(retried.deletion_id, job.deletion_id);
+    assert_eq!(retried.attempts, 0);
+
+    // A second quarantine followed by explicit abandon returns the identity
+    // to Active and leaves the job Abandoned.
+    let mut failed_again = retried.clone();
+    failed_again.phase = AgentDeletionPhase::Archive;
+    failed_again.attempts = DELETION_MAX_ATTEMPTS - 1;
+    failed_again.status = AgentDeletionStatus::Pending;
+    host.runtime_db()
+        .agent_deletions()
+        .update(&failed_again)
+        .unwrap();
+    fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+    fs::write(&archive_path, b"corrupt-partial-archive").unwrap();
+    assert!(host.execute_deletion_job(failed_again).await.is_err());
+    let requarantined = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(requarantined.status, AgentDeletionStatus::Quarantined);
+    let (identity, abandoned, _) = host
+        .resolve_agent_deletion(
+            &child.agent_id,
+            AgentDeletionResolution::Abandon,
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(identity.status, AgentRegistryStatus::Active);
+    assert_eq!(abandoned.status, AgentDeletionStatus::Abandoned);
     host.shutdown().await.unwrap();
 }
 
