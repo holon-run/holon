@@ -242,16 +242,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "no-archive",
         "short": null,
         "default_value": null,
@@ -355,16 +345,6 @@
       },
       {
         "long": "include-incomplete",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
-        "long": "json",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -2789,18 +2769,7 @@
   {
     "path": "daemon",
     "positionals": [],
-    "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -3129,18 +3098,7 @@
   {
     "path": "debug.performance",
     "positionals": [],
-    "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -3221,16 +3179,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "no-backup",
         "short": null,
         "default_value": null,
@@ -3266,16 +3214,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "sample-limit",
         "short": null,
         "default_value": "5",
@@ -3288,18 +3226,7 @@
   {
     "path": "debug.runtime-db.compact",
     "positionals": [],
-    "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -3308,16 +3235,6 @@
     "flags": [
       {
         "long": "apply",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
-        "long": "json",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -3335,16 +3252,6 @@
     "flags": [
       {
         "long": "dry-run",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
-        "long": "json",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -3382,16 +3289,6 @@
         "short": null,
         "default_value": "20",
         "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
         "required": false
       },
       {
@@ -3450,16 +3347,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "no-backup",
         "short": null,
         "default_value": null,
@@ -3512,16 +3399,6 @@
       },
       {
         "long": "batch",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
-        "long": "json",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -3603,16 +3480,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "message-id",
         "short": null,
         "default_value": null,
@@ -3651,16 +3518,6 @@
         "required": false
       },
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "objective",
         "short": null,
         "default_value": null,
@@ -3687,16 +3544,6 @@
         "default_value": null,
         "possible_values": null,
         "required": true
-      },
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
       },
       {
         "long": "objective",
@@ -3727,16 +3574,6 @@
     ],
     "flags": [
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "search",
         "short": null,
         "default_value": null,
@@ -3757,16 +3594,6 @@
       }
     ],
     "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
       {
         "long": "output",
         "short": null,
@@ -4202,18 +4029,7 @@
         "required": false
       }
     ],
-    "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -4605,16 +4421,6 @@
     "positionals": [],
     "flags": [
       {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
         "long": "snapshot",
         "short": null,
         "default_value": "models.dev/snapshot.json",
@@ -4637,16 +4443,6 @@
       },
       {
         "long": "check",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      },
-      {
-        "long": "json",
         "short": null,
         "default_value": null,
         "possible_values": [
@@ -4717,18 +4513,7 @@
   {
     "path": "onboard",
     "positionals": [],
-    "flags": [
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
+    "flags": [],
     "aliases": []
   },
   {
@@ -4892,16 +4677,6 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
         "required": false
       },
       {
@@ -5353,16 +5128,6 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "json",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
         "required": false
       },
       {

@@ -33,11 +33,11 @@ fn test_parent_progress_example_parses_as_bounded_agent_tail() {
 #[test]
 fn test_holon_docs_cli_parses_topic_and_json_modes() {
     let index = crate::cli::Cli::try_parse_from(["holon", "docs"]).expect("docs index");
+    assert!(!index.json);
     assert!(matches!(
         index.command,
         crate::cli::Commands::Docs {
             topic: None,
-            json: false,
             output: crate::cli::DocsOutputFormat::Text,
         }
     ));
@@ -45,12 +45,8 @@ fn test_holon_docs_cli_parses_topic_and_json_modes() {
     for entry in DOCS_TOPICS {
         let parsed = crate::cli::Cli::try_parse_from(["holon", "docs", entry.slug])
             .expect("each embedded topic slug must parse");
-        let crate::cli::Commands::Docs {
-            topic,
-            json,
-            output,
-        } = parsed.command
-        else {
+        let json = parsed.json;
+        let crate::cli::Commands::Docs { topic, output } = parsed.command else {
             panic!("expected Docs command");
         };
         assert_eq!(topic.as_deref(), Some(entry.slug));
@@ -60,11 +56,11 @@ fn test_holon_docs_cli_parses_topic_and_json_modes() {
 
     let json_flag =
         crate::cli::Cli::try_parse_from(["holon", "docs", "skills", "--json"]).expect("--json");
+    assert!(json_flag.json);
     assert!(matches!(
         json_flag.command,
         crate::cli::Commands::Docs {
             topic: Some(ref slug),
-            json: true,
             output: crate::cli::DocsOutputFormat::Text,
         } if slug == "skills"
     ));
@@ -72,11 +68,11 @@ fn test_holon_docs_cli_parses_topic_and_json_modes() {
     let output_json =
         crate::cli::Cli::try_parse_from(["holon", "docs", "models", "--output", "json"])
             .expect("--output json");
+    assert!(!output_json.json);
     assert!(matches!(
         output_json.command,
         crate::cli::Commands::Docs {
             topic: Some(ref slug),
-            json: false,
             output: crate::cli::DocsOutputFormat::Json,
         } if slug == "models"
     ));

@@ -10,7 +10,7 @@ use holon::{
 use serde_json::{json, Map, Value};
 use url::Url;
 
-pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<()> {
+pub(super) async fn handle(config: AppConfig, json: bool, command: InboxCommands) -> Result<()> {
     let caller = super::control_caller()?;
     let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
     let explicit_agent = match &command {
@@ -25,15 +25,16 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
     };
     let agent_id = super::control_target(&client, explicit_agent, caller.as_deref()).await?;
 
-    // Captured before `command` is consumed below: `doctor` without `--json`
-    // renders compact human-readable diagnostics instead of raw JSON.
-    let doctor_human = matches!(
-        &command,
-        InboxCommands::Sub {
-            command: InboxSubCommands::Doctor { json: false, .. },
-            ..
-        }
-    );
+    // Captured before `command` is consumed below: `doctor` without the
+    // top-level `--json` renders compact human-readable diagnostics.
+    let doctor_human = !json
+        && matches!(
+            &command,
+            InboxCommands::Sub {
+                command: InboxSubCommands::Doctor { .. },
+                ..
+            }
+        );
 
     // Keep user-supplied path segments and query values separate from the route.
     let mut url = Url::parse("http://localhost")?;

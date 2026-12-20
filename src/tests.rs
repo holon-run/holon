@@ -498,7 +498,6 @@ fn serve_profile_desktop_hint_is_request_only() {
         let options = match cli.command {
             Commands::Serve { options }
             | Commands::Daemon {
-                json: _,
                 command:
                     DaemonCommands::Start { options, .. } | DaemonCommands::Restart { options, .. },
             } => options,
@@ -783,7 +782,6 @@ fn daemon_start_accepts_and_forwards_serve_options() {
         "/tmp/holon.token",
     ]);
     let Commands::Daemon {
-        json: _,
         command: DaemonCommands::Start { options, .. },
     } = cli.command
     else {
@@ -999,9 +997,13 @@ fn agent_model_commands_use_positional_agent_id() {
 }
 
 pub(super) fn parse_cli(case: &str, prefix: &[&str], options: &[&str]) -> Commands {
+    parse_full_cli(case, prefix, options).command
+}
+
+/// Parses the whole `Cli` so tests can observe the top-level `--json` intent.
+fn parse_full_cli(case: &str, prefix: &[&str], options: &[&str]) -> Cli {
     Cli::try_parse_from(prefix.iter().chain(options).copied())
         .unwrap_or_else(|err| panic!("case={case}: {err}"))
-        .command
 }
 
 pub(super) fn assert_cli_rejected(prefix: &[&str], cases: &[(&str, &[&str])]) {
@@ -1247,14 +1249,20 @@ fn work_item_inspection_commands_parse_with_agent_options() {
     .is_err());
 }
 
-fn parse_runtime_db(case: &str, prefix: &[&str], options: &[&str]) -> RuntimeDbDebugCommands {
+fn parse_runtime_db(
+    case: &str,
+    prefix: &[&str],
+    options: &[&str],
+) -> (RuntimeDbDebugCommands, bool) {
+    let cli = parse_full_cli(case, prefix, options);
+    let json = cli.json;
     let Commands::Debug {
         command: DebugCommands::RuntimeDb { command },
-    } = parse_cli(case, prefix, options)
+    } = cli.command
     else {
         panic!("case={case}: expected debug runtime-db");
     };
-    command
+    (command, json)
 }
 
 #[test]
@@ -1268,12 +1276,14 @@ fn debug_runtime_db_agent_relations_flag_rules() {
             (true, true, 7, false),
         ),
     ] {
-        let RuntimeDbDebugCommands::AgentRelations {
-            apply,
-            no_backup,
-            diagnostic_sample_limit,
+        let (
+            RuntimeDbDebugCommands::AgentRelations {
+                apply,
+                no_backup,
+                diagnostic_sample_limit,
+            },
             json,
-        } = parse_runtime_db(case, prefix, options)
+        ) = parse_runtime_db(case, prefix, options)
         else {
             panic!("case={case}: expected agent-relations");
         };
@@ -1309,15 +1319,17 @@ fn debug_runtime_db_wait_final_brief_publication_flag_rules() {
         ),
         ("resume", &["--plan", "repair.sqlite", "--resume"]),
     ] {
-        let RuntimeDbDebugCommands::WaitFinalBriefPublication {
-            apply,
-            no_backup,
-            plan,
-            resume,
-            agent,
-            diagnostic_sample_limit,
+        let (
+            RuntimeDbDebugCommands::WaitFinalBriefPublication {
+                apply,
+                no_backup,
+                plan,
+                resume,
+                agent,
+                diagnostic_sample_limit,
+            },
             json,
-        } = parse_runtime_db(case, prefix, options)
+        ) = parse_runtime_db(case, prefix, options)
         else {
             panic!("case={case}: expected wait-final-brief-publication");
         };
@@ -1385,15 +1397,17 @@ fn debug_runtime_db_turn_settlement_flag_rules() {
             true,
         ),
     ] {
-        let RuntimeDbDebugCommands::TurnSettlement {
-            apply,
-            no_backup,
-            plan,
-            agent,
-            turn,
-            diagnostic_sample_limit,
+        let (
+            RuntimeDbDebugCommands::TurnSettlement {
+                apply,
+                no_backup,
+                plan,
+                agent,
+                turn,
+                diagnostic_sample_limit,
+            },
             json,
-        } = parse_runtime_db(case, prefix, options)
+        ) = parse_runtime_db(case, prefix, options)
         else {
             panic!("case={case}: expected turn-settlement");
         };
@@ -1483,18 +1497,19 @@ fn debug_scheduler_recovery_flag_rules() {
         ),
         ("no backup", &["--apply", "--no-backup"], None, None, None),
     ] {
+        let cli = parse_full_cli(case, prefix, options);
+        let json = cli.json;
         let Commands::Debug {
             command:
                 DebugCommands::SchedulerRecovery {
                     agent,
                     message_id,
                     all_affected,
-                    json,
                     apply,
                     rearm_task_result,
                     no_backup,
                 },
-        } = parse_cli(case, prefix, options)
+        } = cli.command
         else {
             panic!("case={case}: expected scheduler-recovery");
         };
@@ -1643,36 +1658,26 @@ fn offline_event_page_reads_runtime_db_in_stable_envelope_shape() {
 #[test]
 fn debug_trace_command_parses_query_modes() {
     let cli = Cli::parse_from(["holon", "debug", "trace", "trace-id", "--json"]);
+    assert!(cli.json);
     let Commands::Debug {
-        command:
-            DebugCommands::Trace {
-                trace_id,
-                search,
-                json,
-            },
+        command: DebugCommands::Trace { trace_id, search },
     } = cli.command
     else {
         panic!("expected debug trace command");
     };
     assert_eq!(trace_id.as_deref(), Some("trace-id"));
     assert_eq!(search, None);
-    assert!(json);
 
     let cli = Cli::parse_from(["holon", "debug", "trace", "--search", "message-id"]);
+    assert!(!cli.json);
     let Commands::Debug {
-        command:
-            DebugCommands::Trace {
-                trace_id,
-                search,
-                json,
-            },
+        command: DebugCommands::Trace { trace_id, search },
     } = cli.command
     else {
         panic!("expected debug trace search command");
     };
     assert_eq!(trace_id, None);
     assert_eq!(search.as_deref(), Some("message-id"));
-    assert!(!json);
 
     assert!(Cli::try_parse_from([
         "holon",

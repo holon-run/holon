@@ -156,27 +156,34 @@ fn run_main(logs: Option<&holon::daemon::logging::ManagedDaemonLog>) -> Result<(
     init_tracing();
     let policy = apply_startup_policy(allocator_label());
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let cli = match Cli::try_parse_from(argv.iter().cloned()) {
-        Ok(cli) => cli,
-        Err(error) => {
-            use clap::error::ErrorKind;
-            if matches!(
-                error.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) {
+    let matches =
+        match <Cli as clap::CommandFactory>::command().try_get_matches_from(argv.iter().cloned()) {
+            Ok(matches) => matches,
+            Err(error) => {
+                use clap::error::ErrorKind;
+                if matches!(
+                    error.kind(),
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+                ) {
+                    return Err(error.into());
+                }
+                if let Some(invocation) = holon::daemon_cli::probe_daemon_invocation(&argv) {
+                    return render_daemon_usage_error(invocation, &error);
+                }
                 return Err(error.into());
             }
-            if let Some(invocation) = holon::daemon_cli::probe_daemon_invocation(&argv) {
-                return render_daemon_usage_error(invocation, &error);
-            }
-            return Err(error.into());
-        }
-    };
+        };
+    // `--json` is accepted only where a JSON contract exists, and it never
+    // silently overrides an explicit `--output text`.
+    let path = holon::cli::command_path(&matches);
+    holon::cli::reject_unsupported_json(&path, matches.get_flag("json"))?;
+    let output_explicit = holon::cli::output_is_explicit(&matches);
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(policy.tokio_worker_threads)
         .enable_all()
         .build()?
-        .block_on(run(cli, logs))
+        .block_on(run(cli, output_explicit, logs))
 }
 
 /// Parse failures are part of the daemon contract: render the envelope (or the
@@ -200,21 +207,26 @@ fn render_daemon_usage_error(
     Err(holon::daemon_cli::DaemonExitStatus(envelope.exit_code()).into())
 }
 
-async fn run(cli: Cli, logs: Option<&holon::daemon::logging::ManagedDaemonLog>) -> Result<()> {
-    match cli.command {
-        Commands::Docs {
-            topic,
-            json,
-            output,
-        } => handle_docs_command(
-            topic.as_deref(),
-            json || output == holon::cli::DocsOutputFormat::Json,
-        ),
+async fn run(
+    cli: Cli,
+    output_explicit: bool,
+    logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
+) -> Result<()> {
+    let Cli { json, command } = cli;
+    match command {
+        Commands::Docs { topic, output } => {
+            if json && output_explicit && output == holon::cli::DocsOutputFormat::Text {
+                return Err(holon::cli::json_output_conflict_error().into());
+            }
+            handle_docs_command(
+                topic.as_deref(),
+                json || output == holon::cli::DocsOutputFormat::Json,
+            )
+        }
         Commands::Config { command } => handle_config_command(command).await,
         Commands::Run {
             text,
             authority_class,
-            json,
             agent,
             create_agent,
             template,
@@ -251,7 +263,6 @@ async fn run(cli: Cli, logs: Option<&holon::daemon::logging::ManagedDaemonLog>) 
             max_turns,
             timeout_seconds,
             authority_class,
-            json,
             home,
             workspace,
             workspace_root,
@@ -280,18 +291,19 @@ async fn run(cli: Cli, logs: Option<&holon::daemon::logging::ManagedDaemonLog>) 
             )
             .await
         }
-        command => run_runtime_command(command, logs).await,
+        command => run_runtime_command(json, command, logs).await,
     }
 }
 
 async fn run_runtime_command(
+    json: bool,
     command: Commands,
     logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
 ) -> Result<()> {
-    if let Commands::Onboard { json } = &command {
+    if let Commands::Onboard = &command {
         let config = AppConfig::load_for_config_inspection()?;
         let report = onboarding_report(&config);
-        if *json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        if json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return print_json(&serde_json::to_value(report)?);
         }
         let submission = run_onboarding_tui(config.clone())?;
@@ -354,7 +366,7 @@ async fn run_runtime_command(
         Commands::Serve { .. } => {
             unreachable!("serve acquires the maintenance lease before loading")
         }
-        Commands::Daemon { json, command } => handle_daemon_command(config, json, command).await,
+        Commands::Daemon { command } => handle_daemon_command(config, json, command).await,
         Commands::Prompt { text, agent } => {
             let client = LocalClient::new(config)?;
             let agent = resolve_agent_id(&client, agent).await?;
@@ -388,8 +400,8 @@ async fn run_runtime_command(
         Commands::Events { command } => handle_events_command(&config, command).await,
         Commands::Queue { command } => handle_queue_command(&config, command).await,
         Commands::Task { command } => handle_task_command(&config, command).await,
-        Commands::WorkItem { command } => handle_work_item_command(&config, command).await,
-        Commands::Memory { command } => handle_memory_command(&config, command).await,
+        Commands::WorkItem { command } => handle_work_item_command(&config, json, command).await,
+        Commands::Memory { command } => handle_memory_command(&config, json, command).await,
         Commands::MemoryIndex { command } => handle_memory_index_command(&config, command).await,
         Commands::Timer { command, legacy } => {
             let command = match command {
@@ -407,7 +419,7 @@ async fn run_runtime_command(
                     },
                 },
             };
-            handle_timer_command(&config, command).await
+            handle_timer_command(&config, json, command).await
         }
         Commands::Control { action, agent } => {
             let client = LocalClient::new(config.clone())?;
@@ -436,12 +448,12 @@ async fn run_runtime_command(
             )
             .await
         }
-        Commands::Agent { command } => handle_agent_command(&config, command).await,
-        Commands::Inbox { command } => inbox::handle(config, command).await,
+        Commands::Agent { command } => handle_agent_command(&config, json, command).await,
+        Commands::Inbox { command } => inbox::handle(config, json, command).await,
         Commands::Connector { command } => mcp::handle(config, command).await,
         Commands::Skills { command } => handle_skills_command(&config, command).await,
         Commands::Template { command } => handle_template_command(&config, command).await,
-        Commands::Workspace { command } => handle_workspace_command(&config, command).await,
+        Commands::Workspace { command } => handle_workspace_command(&config, json, command).await,
         Commands::Tui {
             agent,
             no_alt_screen,
@@ -453,8 +465,8 @@ async fn run_runtime_command(
         } => unreachable!("remote tui is handled before runtime config load"),
         Commands::Run { .. } => unreachable!("run command is handled separately"),
         Commands::Solve { .. } => unreachable!("solve command is handled separately"),
-        Commands::Debug { command } => handle_debug_command(config, command).await,
-        Commands::ModelsDev { command } => handle_models_dev_command(command).await,
+        Commands::Debug { command } => handle_debug_command(config, json, command).await,
+        Commands::ModelsDev { command } => handle_models_dev_command(json, command).await,
         Commands::Onboard { .. } => unreachable!("onboard command is handled before runtime load"),
         Commands::Config { .. } => unreachable!("config commands are handled separately"),
         Commands::Docs { .. } => unreachable!("docs command is handled before runtime load"),
@@ -572,7 +584,11 @@ async fn handle_memory_index_command(
     }
 }
 
-async fn handle_memory_command(config: &AppConfig, command: MemoryCommands) -> Result<()> {
+async fn handle_memory_command(
+    config: &AppConfig,
+    json: bool,
+    command: MemoryCommands,
+) -> Result<()> {
     match command {
         MemoryCommands::Search {
             query,
@@ -582,6 +598,7 @@ async fn handle_memory_command(config: &AppConfig, command: MemoryCommands) -> R
             types,
             output,
         } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             handle_memory_search(
                 config,
                 query,
@@ -598,7 +615,10 @@ async fn handle_memory_command(config: &AppConfig, command: MemoryCommands) -> R
             agent,
             max_chars,
             output,
-        } => handle_memory_get(config, source_ref, agent, max_chars, output).await,
+        } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
+            handle_memory_get(config, source_ref, agent, max_chars, output).await
+        }
     }
 }
 
@@ -2604,7 +2624,7 @@ fn offline_event_page(
     })
 }
 
-async fn handle_debug_command(config: AppConfig, command: DebugCommands) -> Result<()> {
+async fn handle_debug_command(config: AppConfig, json: bool, command: DebugCommands) -> Result<()> {
     match command {
         DebugCommands::Prompt {
             text,
@@ -2618,13 +2638,13 @@ async fn handle_debug_command(config: AppConfig, command: DebugCommands) -> Resu
             limit,
             events_limit,
         } => print_latency_diagnostics(&config, agent, limit, events_limit),
-        DebugCommands::Performance { json } => print_performance_diagnostics(&config, json).await,
-        DebugCommands::Trace {
-            trace_id,
-            search,
-            json,
-        } => print_trace_diagnostics(&config, trace_id, search, json).await,
-        DebugCommands::RuntimeDb { command } => handle_runtime_db_debug_command(&config, command),
+        DebugCommands::Performance => print_performance_diagnostics(&config, json).await,
+        DebugCommands::Trace { trace_id, search } => {
+            print_trace_diagnostics(&config, trace_id, search, json).await
+        }
+        DebugCommands::RuntimeDb { command } => {
+            handle_runtime_db_debug_command(&config, json, command)
+        }
         DebugCommands::SchedulerFixture { agent, output } => {
             export_scheduler_fixture(&config, agent, &output)
         }
@@ -2632,7 +2652,6 @@ async fn handle_debug_command(config: AppConfig, command: DebugCommands) -> Resu
             agent,
             message_id,
             all_affected,
-            json,
             apply,
             rearm_task_result,
             no_backup,
@@ -2646,17 +2665,14 @@ async fn handle_debug_command(config: AppConfig, command: DebugCommands) -> Resu
             rearm_task_result,
             no_backup,
         ),
-        DebugCommands::SchedulerRecoveryFixture {
-            agent,
-            objective,
-            json,
-        } => seed_scheduler_recovery_fixture(&config, agent, objective, json).await,
+        DebugCommands::SchedulerRecoveryFixture { agent, objective } => {
+            seed_scheduler_recovery_fixture(&config, agent, objective, json).await
+        }
         DebugCommands::SchedulerRestartFixture {
             agent,
             checkpoint,
             stage,
             objective,
-            json,
         } => {
             seed_scheduler_restart_fixture(&config, agent, checkpoint, stage, objective, json).await
         }
@@ -3036,7 +3052,7 @@ fn filter_scheduler_recovery_report(
     Ok(())
 }
 
-async fn handle_models_dev_command(command: ModelsDevCommands) -> Result<()> {
+async fn handle_models_dev_command(json: bool, command: ModelsDevCommands) -> Result<()> {
     use holon::model_catalog::models_dev::{
         audit_mappings, generate_artifact, parse_snapshot, MappingAuditReport, ProviderMapping,
     };
@@ -3259,7 +3275,6 @@ async fn handle_models_dev_command(command: ModelsDevCommands) -> Result<()> {
             snapshot,
             baseline,
             check,
-            json,
         } => {
             use holon::model_catalog::models_dev::coverage::{
                 annotate_reviews, check_coverage, endpoint_associations, generate_coverage,
@@ -3300,7 +3315,7 @@ async fn handle_models_dev_command(command: ModelsDevCommands) -> Result<()> {
             }
             Ok(())
         }
-        ModelsDevCommands::Audit { snapshot, json } => {
+        ModelsDevCommands::Audit { snapshot } => {
             let raw_json = std::fs::read_to_string(&snapshot)
                 .map_err(|e| anyhow!("failed to read snapshot: {e}"))?;
             let parsed =
@@ -3335,6 +3350,7 @@ async fn handle_models_dev_command(command: ModelsDevCommands) -> Result<()> {
 
 fn handle_runtime_db_debug_command(
     config: &AppConfig,
+    json: bool,
     command: holon::cli::RuntimeDbDebugCommands,
 ) -> Result<()> {
     match command {
@@ -3342,7 +3358,6 @@ fn handle_runtime_db_debug_command(
             apply,
             no_backup,
             diagnostic_sample_limit,
-            json,
         } => {
             let _maintenance_lock = apply
                 .then(|| {
@@ -3405,7 +3420,6 @@ fn handle_runtime_db_debug_command(
             check,
             baseline_through,
             sample_limit,
-            json,
         } => {
             let check = match check {
                 holon::cli::RuntimeDbAuditCheckArg::ProjectionEffects => {
@@ -3442,7 +3456,7 @@ fn handle_runtime_db_debug_command(
             }
             Ok(())
         }
-        holon::cli::RuntimeDbDebugCommands::Retention { dry_run, json } => {
+        holon::cli::RuntimeDbDebugCommands::Retention { dry_run } => {
             let policy = config.runtime_db_retention_policy()?;
             let db =
                 RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
@@ -3461,7 +3475,7 @@ fn handle_runtime_db_debug_command(
                 Ok(())
             }
         }
-        holon::cli::RuntimeDbDebugCommands::Compact { json } => {
+        holon::cli::RuntimeDbDebugCommands::Compact => {
             let report = RuntimeDb::compact_offline(
                 &config.runtime_db_path(),
                 &config.runtime_db_lock_path(),
@@ -3474,7 +3488,7 @@ fn handle_runtime_db_debug_command(
                 Ok(())
             }
         }
-        holon::cli::RuntimeDbDebugCommands::ConversationInputAssignmentRollback { apply, json } => {
+        holon::cli::RuntimeDbDebugCommands::ConversationInputAssignmentRollback { apply } => {
             let _maintenance_lock = RuntimeDbLock::try_lock(
                 config.runtime_db_maintenance_lock_path(),
             )
@@ -3521,7 +3535,6 @@ fn handle_runtime_db_debug_command(
             resume,
             agent,
             diagnostic_sample_limit,
-            json,
         } => {
             let db =
                 RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
@@ -3607,7 +3620,6 @@ fn handle_runtime_db_debug_command(
             agent,
             turn,
             diagnostic_sample_limit,
-            json,
         } => {
             let mut progress = |progress: &holon::runtime_db::TurnSettlementRepairProgress| {
                 eprintln!("Turn settlement reconciliation: {progress}");
@@ -3703,7 +3715,6 @@ fn handle_runtime_db_debug_command(
             let apply = args.apply;
             let no_backup = args.no_backup;
             let batch = args.batch;
-            let json = args.json;
             let agent = &args.agent;
             let work_item = &args.work_item;
             if apply && batch {
@@ -4790,7 +4801,11 @@ fn resolve_cli_workspace_selector_path(
     Ok(Some(resolved))
 }
 
-async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands) -> Result<()> {
+async fn handle_workspace_command(
+    config: &AppConfig,
+    json: bool,
+    command: WorkspaceCommands,
+) -> Result<()> {
     let caller = control_caller()?;
     let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
@@ -4858,6 +4873,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
                 .await?,
         )?),
         WorkspaceCommands::Status { agent, output } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(config, agent)?;
             let state = client.workspace_state(&agent).await?;
             emit_workspace_command_output(
@@ -4875,6 +4891,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             cwd,
             output,
         } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(config, agent)?;
             let resolved_path = resolve_cli_workspace_selector_path("workspace switch", path)?;
             let request = holon::client::wire::SwitchWorkspaceRequest {
@@ -4907,13 +4924,14 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             )
         }
         WorkspaceCommands::Worktree { command } => {
-            handle_worktree_command(config, command, caller.as_deref()).await
+            handle_worktree_command(config, json, command, caller.as_deref()).await
         }
     }
 }
 
 async fn handle_worktree_command(
     config: &AppConfig,
+    json: bool,
     command: WorktreeCommands,
     caller: Option<&str>,
 ) -> Result<()> {
@@ -4921,6 +4939,7 @@ async fn handle_worktree_command(
         LocalClient::new(config.clone())?.with_caller_agent_id(caller.map(str::to_owned))?;
     match command {
         WorktreeCommands::List { agent, output } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(config, agent)?;
             let summary = client.worktree_summary(&agent).await?;
             emit_workspace_command_output(
@@ -4941,6 +4960,7 @@ async fn handle_worktree_command(
             on_existing,
             output,
         } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(config, agent)?;
             let request = holon::client::wire::CreateWorktreeRequest {
                 workspace_id,
@@ -4975,6 +4995,7 @@ async fn handle_worktree_command(
             merged_into,
             output,
         } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(config, agent)?;
             let resolved_path = resolve_cli_workspace_selector_path("worktree remove", path)?;
             ensure_exactly_one_selector(
@@ -5201,7 +5222,11 @@ async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Resul
     }
 }
 
-async fn handle_timer_command(config: &AppConfig, command: TimerCommands) -> Result<()> {
+async fn handle_timer_command(
+    config: &AppConfig,
+    json: bool,
+    command: TimerCommands,
+) -> Result<()> {
     let client = LocalClient::new(config.clone())?;
     match command {
         TimerCommands::Create { options } => {
@@ -5240,7 +5265,10 @@ async fn handle_timer_command(config: &AppConfig, command: TimerCommands) -> Res
             timer_id,
             agent,
             output,
-        } => handle_timer_get(config, &timer_id, agent, output).await,
+        } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
+            handle_timer_get(config, &timer_id, agent, output).await
+        }
         TimerCommands::Edit {
             timer_id,
             agent,
@@ -5458,7 +5486,11 @@ fn render_timer_text(timer: &holon::types::TimerRecord) -> String {
     out
 }
 
-async fn handle_work_item_command(config: &AppConfig, command: WorkItemCommands) -> Result<()> {
+async fn handle_work_item_command(
+    config: &AppConfig,
+    json: bool,
+    command: WorkItemCommands,
+) -> Result<()> {
     let client = LocalClient::new(config.clone())?;
     match command {
         WorkItemCommands::List {
@@ -5467,6 +5499,7 @@ async fn handle_work_item_command(config: &AppConfig, command: WorkItemCommands)
             output,
             agent,
         } => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(config, agent)?;
             let possible_filter = filter
                 .to_possible_value()
@@ -5814,7 +5847,11 @@ fn agent_create_request(options: AgentCreateOptions) -> Result<http::CreateAgent
     })
 }
 
-async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>) -> Result<()> {
+async fn handle_agent_command(
+    config: &AppConfig,
+    json: bool,
+    command: Option<AgentCommands>,
+) -> Result<()> {
     match command {
         None | Some(AgentCommands::List { parent: None }) => {
             let client =
@@ -5895,7 +5932,6 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             resolve,
             deletion_id,
             execution_root_id,
-            json,
         }) => {
             handle_agent_delete(
                 config,
@@ -5922,7 +5958,6 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
         }
         Some(AgentCommands::Deletions {
             status,
-            json,
             resources,
             include_incomplete,
             execution_root_id,
@@ -6213,6 +6248,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             idempotency_key,
             output,
         }) => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             handle_agent_send(
                 config,
                 target_agent_id,
@@ -6244,6 +6280,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             acp_model,
             output,
         }) => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             handle_agent_invoke(
                 config,
                 message,
@@ -6270,7 +6307,10 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             agent,
             priority,
             output,
-        }) => handle_agent_enqueue(config, text, stdin, agent, priority, output).await,
+        }) => {
+            let output = holon::cli::resolve_json_output(json, output)?;
+            handle_agent_enqueue(config, text, stdin, agent, priority, output).await
+        }
     }
 }
 
