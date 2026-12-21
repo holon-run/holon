@@ -635,6 +635,90 @@
       "review": null
     },
     {
+      "route_ref": "anthropic@default/claude-opus-5-6",
+      "facts": {
+        "context_window_tokens": 1000000,
+        "default_max_output_tokens": 128000,
+        "max_output_tokens_upper_limit": 128000,
+        "prompt_budget_estimated_tokens": 950000,
+        "runtime_max_output_tokens": 128000,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": 1000000,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": 950000,
+          "default_max_output_tokens": 128000,
+          "max_output_tokens_upper_limit": 128000,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "model_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "model_builtin",
+            "prompt_budget_estimated_tokens": "derived",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "model_builtin",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "known",
+      "output_status": "known",
+      "review": null
+    },
+    {
       "route_ref": "anthropic@default/claude-sonnet-5",
       "facts": {
         "context_window_tokens": 1000000,
@@ -707,6 +791,90 @@
     },
     {
       "route_ref": "anthropic@default/claude-sonnet-5-5",
+      "facts": {
+        "context_window_tokens": 1000000,
+        "default_max_output_tokens": 128000,
+        "max_output_tokens_upper_limit": 128000,
+        "prompt_budget_estimated_tokens": 950000,
+        "runtime_max_output_tokens": 128000,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": 1000000,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": 950000,
+          "default_max_output_tokens": 128000,
+          "max_output_tokens_upper_limit": 128000,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "model_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "model_builtin",
+            "prompt_budget_estimated_tokens": "derived",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "model_builtin",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "known",
+      "output_status": "known",
+      "review": null
+    },
+    {
+      "route_ref": "anthropic@default/claude-sonnet-5-6",
       "facts": {
         "context_window_tokens": 1000000,
         "default_max_output_tokens": 128000,
@@ -22039,6 +22207,98 @@
       }
     },
     {
+      "route_ref": "opencode-go@default/deepseek-v4.1-flash-fast",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": []
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "route_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@default/deepseek-v4.1-flash-fast: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; this translated route keeps the conservative shell and does not borrow generic API, other region, plan, or protocol limits.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "https://opencode.ai/inference/go/v1/models"
+        ]
+      }
+    },
+    {
       "route_ref": "opencode-go@default/gemini-4-argon",
       "facts": {
         "context_window_tokens": null,
@@ -22216,6 +22476,98 @@
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",
           "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "opencode-go@default/glm-5.3-fast",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": []
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "route_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@default/glm-5.3-fast: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; this translated route keeps the conservative shell and does not borrow generic API, other region, plan, or protocol limits.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "https://opencode.ai/inference/go/v1/models"
         ]
       }
     },
@@ -23151,6 +23503,98 @@
       }
     },
     {
+      "route_ref": "opencode-go@default/kimi-k3.1-pro-fast",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": []
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "route_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@default/kimi-k3.1-pro-fast: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; this translated route keeps the conservative shell and does not borrow generic API, other region, plan, or protocol limits.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "https://opencode.ai/inference/go/v1/models"
+        ]
+      }
+    },
+    {
       "route_ref": "opencode-go@default/mimo-v2.6-flash",
       "facts": {
         "context_window_tokens": null,
@@ -23511,6 +23955,98 @@
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",
           "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "opencode-go@default/muse-ember-1.1",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": []
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "route_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@default/muse-ember-1.1: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; this translated route keeps the conservative shell and does not borrow generic API, other region, plan, or protocol limits.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "https://opencode.ai/inference/go/v1/models"
         ]
       }
     },
@@ -24416,6 +24952,96 @@
       }
     },
     {
+      "route_ref": "opencode-go@messages/deepseek-v4.1-flash-fast",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@messages/deepseek-v4.1-flash-fast: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; Messages is the reviewed default protocol and capabilities follow the trusted listing only when discovery confirms the registered base. Capacity is not inherited from vendor or sibling protocol APIs.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "https://opencode.ai/inference/go/v1/models"
+        ]
+      }
+    },
+    {
       "route_ref": "opencode-go@messages/gemini-4-argon",
       "facts": {
         "context_window_tokens": null,
@@ -24588,6 +25214,96 @@
         "evidence": [
           "models.dev/endpoint-review.md",
           "models.dev/metadata-evidence.md",
+          "https://opencode.ai/inference/go/v1/models"
+        ]
+      }
+    },
+    {
+      "route_ref": "opencode-go@messages/glm-5.3-fast",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@messages/glm-5.3-fast: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; Messages is the reviewed default protocol and capabilities follow the trusted listing only when discovery confirms the registered base. Capacity is not inherited from vendor or sibling protocol APIs.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
           "https://opencode.ai/inference/go/v1/models"
         ]
       }
@@ -25505,6 +26221,96 @@
       }
     },
     {
+      "route_ref": "opencode-go@messages/kimi-k3.1-pro-fast",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@messages/kimi-k3.1-pro-fast: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; Messages is the reviewed default protocol and capabilities follow the trusted listing only when discovery confirms the registered base. Capacity is not inherited from vendor or sibling protocol APIs.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "https://opencode.ai/inference/go/v1/models"
+        ]
+      }
+    },
+    {
       "route_ref": "opencode-go@messages/mimo-v2.6-flash",
       "facts": {
         "context_window_tokens": null,
@@ -25855,6 +26661,96 @@
         "evidence": [
           "models.dev/endpoint-review.md",
           "models.dev/metadata-evidence.md",
+          "https://opencode.ai/inference/go/v1/models"
+        ]
+      }
+    },
+    {
+      "route_ref": "opencode-go@messages/muse-ember-1.1",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": null,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "capabilities": {
+            "image_generation": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "route_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "route_builtin",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "route_builtin",
+            "verbosity": "route_builtin",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-21",
+        "reason": "opencode-go@messages/muse-ember-1.1: Missing capacity is retained as unknown. Newly listed OpenCode Go ID verified against the official /v1/models response; Messages is the reviewed default protocol and capabilities follow the trusted listing only when discovery confirms the registered base. Capacity is not inherited from vendor or sibling protocol APIs.",
+        "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options at the next OpenCode Go listing change or before increasing its local execution budget.",
+        "evidence": [
+          "models.dev/metadata-review.json",
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
           "https://opencode.ai/inference/go/v1/models"
         ]
       }

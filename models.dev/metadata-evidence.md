@@ -5,6 +5,33 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-22
+
+Pinned models.dev SHA-256
+`d913466bf7aba46ce6a944798eb35c3be32a7f1970b57dc6950e9ae076425878`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-22-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 609 → 619 routes
+(ten additions). The supplement ledger grows 64 → 66 models; its explicit
+plan/route table stays at 16 routes.
+
+- `anthropic@default/claude-opus-5-6` and
+  `anthropic@default/claude-sonnet-5-6`: official pages list 1,000,000 context
+  and 128,000 maximum output with vision and reasoning effort options
+  `low`/`medium`/`high`/`xhigh`/`max`; the reviewed Anthropic defaults record
+  a 95% effective context window (950,000 auto-compact budget, 128,000
+  default and maximum output).
+- `opencode-go@default/{deepseek-v4.1-flash-fast,glm-5.3-fast,kimi-k3.1-pro-fast,muse-ember-1.1}`
+  and the matching `opencode-go@messages/*` routes: the official listing
+  confirms all four IDs and Go docs confirm cross-API text translation, so
+  both protocol shells are registered. Capacities, reasoning controls, vision
+  and explicit cache support stay unknown on these conservative shells until
+  runtime discovery supplies trusted listing facts.
+- No other capacity fact changes: the December 21 `qianfan@default/glm-5.4`
+  addition and the December 20 removal of `qianfan@default/deepseek-v4-flash-0731`
+  stand. `openai/gpt-realtime-2.1`'s MissingUpstream draft is declined again,
+  the DashScope alias and StepFun `step-router-v1` dates are rechecked without
+  changes, and the other fourteen drafted entries stay declined.
+
 ## Capacity review: 2026-12-21
 
 Pinned models.dev SHA-256
