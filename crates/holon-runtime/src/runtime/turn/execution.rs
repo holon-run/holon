@@ -7860,13 +7860,12 @@ impl<'a> TurnExecution<'a> {
                 )
                 .await?;
             match response_control {
-                ProviderResponseControl::Continue => {
-                    // Re-check live input at the turn boundary after every
-                    // successful provider round.  This is deliberately
-                    // bounded by attach_live_inputs (at most eight
-                    // admissible queue entries per safe point) so a busy
-                    // ingress cannot strand queued messages while the turn
-                    // keeps continuing.
+                ProviderResponseControl::Continue => {}
+                ProviderResponseControl::Terminal(outcome) => {
+                    // A terminal response can still have produced a queued
+                    // result while its tools were executing.  Check that
+                    // boundary before persisting the terminal state so the
+                    // result can continue in the same turn.
                     let context_config = runtime.current_context_config().await;
                     let available_bytes = live_input_budget(
                         &effective_prompt,
@@ -7882,16 +7881,18 @@ impl<'a> TurnExecution<'a> {
                     );
                     let attached = Box::pin(runtime.attach_live_inputs(
                         agent_id,
-                        round,
+                        round + 1,
                         available_bytes,
                         false,
                     ))
                     .await?;
+                    if attached.is_empty() {
+                        return Ok(outcome);
+                    }
                     if let Some(last) = completed_rounds.last_mut() {
                         append_follow_up_user_texts(last, attached);
                     }
                 }
-                ProviderResponseControl::Terminal(outcome) => return Ok(outcome),
             }
         }
     }
