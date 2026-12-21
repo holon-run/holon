@@ -11,7 +11,7 @@ enum HolonCLIError: LocalizedError {
     case invalidWebAddress(String)
     case invalidLANTokenFile(String)
     case invalidControlTokenPath(String)
-    case commandFailed(code: String, message: String)
+    case commandFailed(code: String, message: String, retryable: Bool = false)
     case loginItem(Error)
     case commandLineToolConflict(String)
     case tailscaleServeConflict(String)
@@ -38,7 +38,7 @@ enum HolonCLIError: LocalizedError {
             return L10n.format("The control token file must be a nonempty, owner-only regular file: %@", path)
         case let .invalidControlTokenPath(path):
             return L10n.format("The control token file path must be absolute: %@", path)
-        case let .commandFailed(_, message):
+        case let .commandFailed(_, message, _):
             return message
         case let .loginItem(error):
             return L10n.format("Failed to update the login item: %@", error.localizedDescription)
@@ -774,7 +774,11 @@ final class HolonCLIClient: HolonDesiredStateClient {
             return data
         }
         if let error = envelope.error {
-            throw HolonCLIError.commandFailed(code: error.code, message: error.message)
+            throw HolonCLIError.commandFailed(
+                code: error.code,
+                message: error.message,
+                retryable: error.retryable
+            )
         }
         throw HolonCLIError.invalidJSON(
             String(data: result.stdout, encoding: .utf8) ?? "<non-utf8 output>"

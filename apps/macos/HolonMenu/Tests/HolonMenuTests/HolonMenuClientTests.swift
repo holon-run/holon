@@ -1188,9 +1188,39 @@ final class HolonMenuClientTests: XCTestCase {
         do {
             _ = try await client.status()
             XCTFail("A blocked status without a view must fail")
-        } catch HolonCLIError.commandFailed(let code, let message) {
+        } catch HolonCLIError.commandFailed(let code, let message, let retryable) {
             XCTAssertEqual(code, "daemon_unresponsive")
             XCTAssertEqual(message, "the daemon is running but its control surface is unresponsive")
+            XCTAssertTrue(retryable)
+        }
+    }
+
+    func testNonRetryableOccupiedSocketEnvelopePreservesRetryableFalse() async throws {
+        let launcher = RecordingProcessLauncher(result: .success(HolonProcessResult(
+            terminationStatus: 21,
+            stdout: Data("""
+                {"schema_version":1,"command":"daemon.start","status":"blocked","data":null,
+                 "error":{"kind":"precondition","code":"daemon_socket_occupied",
+                   "message":"the control socket is occupied by a non-Holon process; inspect the socket path before clearing it",
+                   "retryable":false}}
+                """.utf8),
+            stderr: Data()
+        )))
+        let client = HolonCLIClient(
+            executableURL: URL(fileURLWithPath: "/opt/holon"),
+            launcher: launcher
+        )
+
+        do {
+            _ = try await client.status()
+            XCTFail("A non-retryable occupied socket envelope must fail")
+        } catch HolonCLIError.commandFailed(let code, let message, let retryable) {
+            XCTAssertEqual(code, "daemon_socket_occupied")
+            XCTAssertEqual(
+                message,
+                "the control socket is occupied by a non-Holon process; inspect the socket path before clearing it"
+            )
+            XCTAssertFalse(retryable)
         }
     }
 
