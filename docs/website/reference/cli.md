@@ -372,8 +372,18 @@ a scope-bound `confirmation_token`, then execute with
 automatically; widened descendants or pending impact invalidate the token and
 require a fresh preview).
 
-If a deletion job stops in `needs_attention`, resolve it explicitly with
-`--resolve <DECISION>`:
+If a force-delete job reaches its logical terminal state while physical cleanup
+cannot be proven (for example, retained residue or a blocked phase), it parks in
+`quarantined` rather than being rescheduled automatically. Unlike
+`needs_attention` (a stopped deletion waiting on an operator ownership or
+cleanup decision before continuing), a `quarantined` job is logically terminal:
+the identity is no longer admitted and is hidden from the normal roster, while
+blocker evidence stays durable for operator recovery. Re-running `--force`
+against an existing parked `needs_attention` or `quarantined` job does not
+bypass or replace it and is rejected with `force_delete_existing_job_conflict`.
+
+If a deletion job stops in `needs_attention` or `quarantined`, resolve it
+explicitly with `--resolve <DECISION>`:
 
 - `abandon`: gives up on the stopped deletion and returns the identity to `Active`.
 - `quarantine-worktree` (requires `--execution-root-id <ID>`): preserves files
@@ -402,6 +412,9 @@ If a deletion job stops in `needs_attention`, resolve it explicitly with
 - `retry-archive` (requires `--expected-incarnation <N>` and
   `--deletion-id <JOB>`): retries a failed archive phase on the original job
   without changing its archive destination.
+- `retry-quarantined` (requires `--expected-incarnation <N>` and
+  `--deletion-id <JOB>`): explicitly retries a force-delete job parked in
+  `quarantined`.
 
 For new jobs, acceptance is not completion. `--wait` waits for identity deletion,
 not Git. Once the identity is deleted the name is reusable. The runtime checks
@@ -409,13 +422,16 @@ each external worktree once, keeps branches, and retains unsafe trees. A retaine
 tree becoming clean does not schedule another attempt. The original parent can
 see counts on its authorized receipt, not root details.
 
-Authenticated operators can list stopped `needs_attention` jobs, read one
-durable deletion record (including force-delete audit and policy-migration
-metadata) with `--deletion-id <JOB>`, list unresolved resources, inspect a
-specific deletion even after name reuse, or request a retry of one eligible
-root:
+Authenticated operators can list stopped `needs_attention` jobs (the default) or
+`quarantined` force-delete jobs (`--status quarantined`; only `needs-attention`
+and `quarantined` are accepted), read one durable deletion record (including
+force-delete audit and policy-migration metadata) with `--deletion-id <JOB>`,
+list unresolved resources, inspect a specific deletion even after name reuse, or
+request a retry of one eligible root:
 
 ```bash
+holon agent deletions --json
+holon agent deletions --status quarantined --json
 holon agent deletions --deletion-id <JOB> --json
 holon agent deletions --resources --json
 holon agent deletions --resources --include-incomplete --json
@@ -1186,13 +1202,17 @@ holon serve --access tunnel
 ### Background tasks
 
 ```bash
+holon task list
+holon task list --limit 20 --agent builder
 holon task run "Build project" --cmd "cargo build"
 holon task status <TASK_ID>
 holon task input <TASK_ID> --text "continue\n"
 holon task stop <TASK_ID>
 ```
 
-Task lifecycle commands default to the configured default agent. Pass
+`holon task list` lists recent tasks for the target agent (`--limit` defaults
+to `50`, `--agent` optional) and prints JSON. Task lifecycle commands default to
+the configured default agent (or the declared caller in agent mode). Pass
 `--agent <AGENT>` to inspect or control a task owned by a different public
 agent. All task lifecycle commands print the corresponding JSON control-plane
 or read-model response.
@@ -1218,7 +1238,8 @@ capture/result services remain available.
 
 ```bash
 holon work-item list
-holon work-item list --limit 10 --agent planner
+holon work-item list --filter open --limit 10 --agent planner
+holon work-item list --filter runnable --output json
 holon work-item get <WORK_ITEM_ID>
 holon work-item get <WORK_ITEM_ID> --agent planner
 holon work-item create "Triage failing CI"
@@ -1226,8 +1247,16 @@ holon work-item pick <WORK_ITEM_ID> --reason "unblock release"
 holon work-item complete <WORK_ITEM_ID>
 ```
 
-`list` and `get` are read-only and print the HTTP read-model `WorkItemRecord`
-JSON shape returned by `/agents/:agent_id/work-items` and
+`list` and `get` are read-only. `holon work-item list` queries
+`/agents/:agent_id/work-items?limit=<N>&filter=<FILTER>&format=result` (`--limit`
+defaults to `50`) and returns the tool-shaped result object (`work_items` plus
+`context`, `filter`, `returned`, `total_matching`, and `limit`). Pass
+`--filter <FILTER>` to narrow results (`all`, `current`, `open`, `completing`,
+`completed`, `queued`, `yielded`, `blocked`, `waiting_for_operator`, or
+`runnable`; default `all`) and `--output <auto|json|text>` (default `auto`):
+`auto` prints `id<TAB>objective` lines on a terminal and pretty JSON otherwise;
+`text` always prints the lines, and `json` always prints JSON. `holon work-item
+get` prints the `WorkItemRecord` JSON returned by
 `/agents/:agent_id/work-items/:work_item_id`. The `create`, `update`, `pick`,
 and `complete` subcommands mutate WorkItem state and return the corresponding
 control-plane response.

@@ -49,15 +49,17 @@ Event Inbox Webhook（`holon inbox webhook`）与 MCP 事件订阅（`holon inbo
 ### 启用 shell 时的工具面
 
 当 Agent profile 允许 shell 访问（`ToolCapabilityFamily::LocalEnvironment`）时，模型可见的
-工具面会省略 15 个由 CLI 支撑的管理工具，改用等价的 `holon` CLI 命令：
+工具面会省略 22 个由 CLI 支撑的管理工具，改用等价的 `holon` CLI 命令：
 
 | 领域 | 隐藏的工具 | 等价的 `holon` CLI 命令 |
 |--------|--------------|---------------------------------|
 | 定时器 | `CreateTimer`、`ListTimers`、`GetTimer`、`EditTimerContent`、`CancelTimer` | `holon timer create`、`list`、`get`、`edit`、`cancel` |
 | 工作区与工作树 | `GetWorkspaceState`、`AttachWorkspace`、`DetachWorkspace`、`SwitchWorkspace`、`CreateWorktree`、`RemoveWorktree` | `holon workspace status`、`attach`、`detach`、`switch`；`holon workspace worktree create`、`remove` |
 | Agent 检查与身份 | `GetAgent`、`ListSubagents`、`CreateAgent`、`DeleteAgent` | `holon agent get`、`list --parent self`、`create`、`delete` |
+| 任务与自我后续输入 | `ListTasks`、`TaskStatus`、`TaskInput`、`TaskStop`、`Enqueue` | `holon task list`、`status`、`input`、`stop`；`holon agent enqueue` |
+| WorkItem（只读） | `ListWorkItems`、`GetWorkItem` | `holon work-item list`、`get` |
 
-没有 shell 访问的 profile 会保留其能力策略允许的原生工具。这 15 个工具仍在运行时中注册并
+没有 shell 访问的 profile 会保留其能力策略允许的原生工具。这 22 个工具仍在运行时中注册并
 可执行，以保持重放兼容；分发时仍会执行 Agent 的能力策略。
 
 ## 完整工具列表
@@ -193,7 +195,16 @@ Holon 严格区分工具的**启动输入**与**结果元数据**：
   重要的内容。
 
 `ExecCommand` 结果带有额外字段：`disposition`、`exit_status`、
-`initial_output_preview`，以及 `task_handle`（在提升为 command_task 时）。
+`initial_output_preview`，以及 `task_handle`（在提升为 `command_task` 时）。对于已完成的
+命令，最多 1,024 字符的 stdout 与 stderr 流内联保留在 `stdout_preview` 与
+`stderr_preview`；更大的流会把采集到的原始 UTF-8 输出写入
+`tool-artifacts/exec-command-{stdout|stderr}-<uuid>.log`。当前轮次的模型视图根据内存采集
+在输出 token 预算（默认 2,500 token）内渲染，采用随退出码调整的头/尾切分（退出状态 `0`
+为 70/30，非零为 25/75），并按完整行边界对齐，带有 `lines A-B of Total` 标题（超长单行
+回退为部分行字符区间）。当输出超出保留预算时，模型视图回退为头部预览，并附精确总计与
+artifact 指针。持久化信封会把溢出的预览字段裁剪到 512 字符，并记录总行数与字符数
+（`stdout_total_lines`、`stdout_total_chars`、`stderr_total_lines`、
+`stderr_total_chars`）。
 
 ## WaitFor 交付模式与等待所有权
 

@@ -355,7 +355,15 @@ holon agent delete reviewer --yes
 `--confirmation-token <TOKEN>` 执行（交互式运行会自动预览并绑定确认；子 Agent 范围扩大
 或待处理影响变化会使令牌失效，需重新预览）。
 
-如果删除任务停在 `needs_attention`，用 `--resolve <DECISION>` 显式解决：
+强制删除作业如果已到逻辑终态但无法证明物理清理完成（例如保留残留或某个阶段被阻塞），会
+停入 `quarantined`，而不是自动重新调度。与 `needs_attention`（删除已停止，等待操作者
+做出归属或清理决策后继续）不同，`quarantined` 作业在逻辑上已经终结：身份不再被准入，
+并从常规名册中隐藏，但阻塞证据会持久保留，供操作者恢复使用。对已停在 `needs_attention`
+或 `quarantined` 的目标再次执行 `--force` 不会绕过或替换原作业，而是以
+`force_delete_existing_job_conflict` 拒绝。
+
+如果删除作业停在 `needs_attention` 或 `quarantined`，用
+`--resolve <DECISION>` 显式解决：
 
 - `abandon`：放弃本次删除，将身份恢复为 `Active`。
 - `quarantine-worktree`（需要 `--execution-root-id <ID>`）：保留文件与分支，在旧作业或
@@ -377,16 +385,22 @@ holon agent delete reviewer --yes
   `--reason <REASON> --confirmation-token <TOKEN>` 的迁移。
 - `retry-archive`（需要 `--expected-incarnation <N>` 与 `--deletion-id <JOB>`）：重试原作业
   中失败的归档阶段，不改变归档目标。
+- `retry-quarantined`（需要 `--expected-incarnation <N>` 与 `--deletion-id <JOB>`）：显式
+  重试停在 `quarantined` 的强制删除作业。
 
 新作业受理不代表已删除。`--wait` 只等身份删除，不等 Git。身份删除完成后即可
 同名重建。运行时对外部工作树逐一尝试回收一次，保留分支；不安全的树即使后来
 变干净也不会自动重试。原父方只能在有权获取的回执中查看汇总。
 
-通过认证的操作员可列出停在 `needs_attention` 的作业，通过 `--deletion-id <JOB>`
-读取某条持久化删除记录（含强制删除审计与策略迁移元数据），列出未结资源，按原作业
-和代次查看详情（包括同名重建后），或指定当前版本重试单个可重试的根：
+通过认证的操作员可列出停住的 `needs_attention` 作业（默认）或 `quarantined` 强制删除
+作业（`--status quarantined`；只接受 `needs-attention` 与 `quarantined`），通过
+`--deletion-id <JOB>` 读取某条持久化删除记录（含强制删除审计与策略迁移元数据），
+列出未结资源，按原作业和代次查看详情（包括同名重建后），或指定当前版本重试单个可重试
+的根：
 
 ```bash
+holon agent deletions --json
+holon agent deletions --status quarantined --json
 holon agent deletions --deletion-id <JOB> --json
 holon agent deletions --resources --json
 holon agent deletions --resources --include-incomplete --json
@@ -985,15 +999,18 @@ holon serve --access tunnel
 ### 后台任务
 
 ```bash
+holon task list
+holon task list --limit 20 --agent builder
 holon task run "Build project" --cmd "cargo build"
 holon task status <TASK_ID>
 holon task input <TASK_ID> --text "continue\n"
 holon task stop <TASK_ID>
 ```
 
-任务生命周期命令默认作用于已配置的默认 Agent。传入 `--agent <AGENT>` 可以查看
-或控制属于其他公开 Agent 的任务。所有任务生命周期命令都会打印对应的 JSON 控制
-平面或读模型响应。
+`holon task list` 列出目标 Agent 最近的 task（`--limit` 默认 `50`，`--agent` 可选），
+并打印 JSON。任务生命周期命令默认作用于已配置的默认 Agent（agent 模式下为声明的
+调用方）。传入 `--agent <AGENT>` 可以查看或控制属于其他公开 Agent 的任务。所有任务
+生命周期命令都会打印对应的 JSON 控制平面或读模型响应。
 
 原 `holon task output` 命令和模型工具 `TaskOutput` 已移除，包括
 `block`/`timeout_ms` 轮内短等；不要用 tail 轮询替代。命令日志只从状态响应中
@@ -1012,7 +1029,8 @@ dd if="$CONFIRMED_OUTPUT_PATH" bs=1 skip=0 count=8192 status=none
 
 ```bash
 holon work-item list
-holon work-item list --limit 10 --agent planner
+holon work-item list --filter open --limit 10 --agent planner
+holon work-item list --filter runnable --output json
 holon work-item get <WORK_ITEM_ID>
 holon work-item get <WORK_ITEM_ID> --agent planner
 holon work-item create "Triage failing CI"
@@ -1020,10 +1038,17 @@ holon work-item pick <WORK_ITEM_ID> --reason "unblock release"
 holon work-item complete <WORK_ITEM_ID>
 ```
 
-`list` 和 `get` 为只读，打印 `/agents/:agent_id/work-items` 和
-`/agents/:agent_id/work-items/:work_item_id` 返回的 HTTP 读模型
-`WorkItemRecord` JSON 结构。`create`、`update`、`pick` 和 `complete` 子命令会
-修改 WorkItem 状态，并返回对应的控制平面响应。
+`list` 和 `get` 为只读。`holon work-item list` 查询
+`/agents/:agent_id/work-items?limit=<N>&filter=<FILTER>&format=result`
+（`--limit` 默认 `50`），返回工具形状的结果对象（`work_items` 以及 `context`、
+`filter`、`returned`、`total_matching` 与 `limit`）。传入 `--filter <FILTER>` 缩小结果
+范围（`all`、`current`、`open`、`completing`、`completed`、`queued`、`yielded`、
+`blocked`、`waiting_for_operator` 或 `runnable`；默认 `all`），以及
+`--output <auto|json|text>`（默认 `auto`）：`auto` 在终端打印 `id<TAB>objective`
+行，其他情况打印美化 JSON；`text` 始终打印这些行，`json` 始终打印 JSON。
+`holon work-item get` 打印 `/agents/:agent_id/work-items/:work_item_id` 返回的
+`WorkItemRecord` JSON。`create`、`update`、`pick` 和 `complete` 子命令会修改
+WorkItem 状态，并返回对应的控制平面响应。
 
 ### 定时器
 

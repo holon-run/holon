@@ -265,7 +265,7 @@ SSE 连接，而不是跨越隐藏的间隙继续；客户端从每个 agent 最
 | `POST` | `/api/control/agents/:agent_id/tasks` | `CreateCommandTaskRequest` | `TaskRecord` | 创建为候选稳定；DTO schema 仍然宽泛 | `serde(deny_unknown_fields)` 拒绝旧字段。 |
 | `POST` | `/api/control/agents/:agent_id/tasks/:task_id/input` | `{ text, authority_class? }` | `TaskInputResult` | 路由为候选稳定；DTO schema 仍然宽泛 | 把 operator 权威的文本投递给交互式命令任务或受监督的子 agent 任务。 |
 | `POST` | `/api/control/agents/:agent_id/tasks/:task_id/stop` | `{ authority_class? }` | `TaskStopResult` | 路由为候选稳定；DTO schema 仍然宽泛 | 请求取消受管理任务。 |
-| `GET` | `/api/agents/:agent_id/work-items` | 无 | `WorkItemRecord[]` | 实验性读模型；CLI schema 所有者 | 查询参数：`limit`；供 `holon work-item list` 使用。 |
+| `GET` | `/api/agents/:agent_id/work-items` | 无 | `WorkItemRecord[]`（默认）或 `ListWorkItemsResult`（`format=result`） | 实验性读模型；CLI schema 所有者 | 查询参数：`limit`（默认 `50`；`format=result` 时限制在 `1..=100`）、`filter`（`all`、`current`、`open`、`completing`、`completed`、`queued`、`yielded`、`blocked`、`waiting_for_operator`、`runnable`；`format=result` 时默认 `all`，默认数组响应时把 active/completed 过滤映射为存储状态）与 `format=result`（返回工具形状的 `ListWorkItemsResult`，含 `work_items`、`context`、`filter`、`returned`、`total_matching` 与 `limit`，供 `holon work-item list` 使用）。省略 `format` 时保持旧的 `WorkItemRecord[]` 数组响应。 |
 | `GET` | `/api/agents/:agent_id/work-items/:work_item_id` | 无 | `WorkItemRecord` | 实验性读模型；CLI schema 所有者 | 供 `holon work-item get` 使用；目标 agent 下找不到该 id 时返回 404。 |
 | `POST` | `/api/control/agents/:agent_id/work-items` | `{ objective, authority_class? }` | `WorkItemRecord` | 实验性 | 创建/入队工作项。 |
 | `POST` | `/api/control/agents/:agent_id/work-items/:work_item_id/pick` | `{ reason?, clear_blocker?, authority_class? }` | `PickWorkItemResponse` | 实验性 | 设置当前 WorkItem 焦点；当 `clear_blocker=true` 且提供 `reason` 时，可以显式清除已解决的 blocker。 |

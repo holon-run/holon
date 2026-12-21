@@ -552,17 +552,26 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
   归档用户交付物（`no_archive: true` 可跳过），若存在活跃运行、活跃命令任务或无法证明的
   正在运行状态则直接拒绝且不做部分删除，并记录一条持久化
   `agent_force_delete_requested` 审计。
+  对存在已停住 `needs_attention` 或 `quarantined` 作业的目标再次执行
+  `force: true` 不会绕过或替换该作业，而是以 `force_delete_existing_job_conflict` 拒绝。
 
 **`GET /api/control/agents/:id/delete-status`** — 查询删除作业状态
 
 返回当前 `identity` 与删除 `job`（`pending`、`running`、`retryable_failed`、
-`needs_attention`、`completed` 或 `abandoned`）。当作业停在 `needs_attention` 时，
-可查看 `job.required_input` 了解需要操作者做出的决策。
+`needs_attention`、`quarantined`、`completed` 或 `abandoned`）。`needs_attention`
+表示删除已停止，等待操作者做出归属或清理决策；`quarantined` 表示强制删除作业已到达
+逻辑终态（身份不再被准入，并从常规名册中隐藏），但物理清理无法证明，且持久化的阻塞
+证据仍保留供操作者恢复。当作业停在 `needs_attention` 或 `quarantined` 时，可查看
+`job.required_input`（处于隔离状态时还有 `job.quarantine_evidence`）了解需要操作者
+做出的决策。
 
 **`POST /api/control/agents/:id/deletion/resolve`** — 处理已暂停的删除作业
 
-处理停在 `needs_attention` 的 Agent 删除作业（针对 `quarantine_worktree` 还可处理删除
-完成后的残留）。支持的 `decision` 取值：
+处理停在 `needs_attention` 或 `quarantined` 的 Agent 删除作业（针对 `quarantine_worktree`
+还可处理删除完成后的残留）。对存在已停住作业的目标重跑
+`DELETE /api/control/agents/:id`（`force: true`）绝不会绕过或替换该作业
+（`force_delete_existing_job_conflict`）。在阻塞阶段有效的前提下，既有决策对两种停住
+状态都适用。支持的 `decision` 取值：
 
 - `"abandon"`：放弃本次删除，将作业标记为 `abandoned`，把 Agent 身份恢复为 `Active`，
   并返回仍需手动清理的 `cleanup` 范围。
@@ -577,6 +586,8 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
   已停止的 Workspace 占用冲突或旧版 `released_at` 格式误报，不跳过阶段，也不重置重试预算。
 - `{"retry_archive": {"incarnation": <N>, "deletion_id": "..."}}`：重试原作业中失败的归档
   阶段，不改变已封存的归档目标。
+- `{"retry_quarantined": {"incarnation": <N>, "deletion_id": "..."}}`：显式重试停在
+  `quarantined` 的强制删除作业。
 - `{"migrate_handoff_policy": {"incarnation": <N>, "deletion_id": "...", "expected_from_policy_version": 1, "target_policy_version": 2, "reason": "...", "confirmation_token": "..."}}`：
   在完成只读预检确认后，将暂停的移交前 Workspace 删除作业从 `policy_version` 1 迁移到 2，
   不跳过 Workspace。
@@ -594,9 +605,10 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 
 **`GET /api/control/agent-deletions`** — 列出需要处理的删除作业
 
-列出停在 `needs_attention` 的删除作业及其诊断信息（`deletion_id`、`agent_id`、`phase`、
-`attempts`、`failure_kind`、`last_error`、`workspace_conflict`）。查询参数 `status` 当前
-只接受 `needs_attention`。
+列出停在 `needs_attention` 或 `quarantined` 的删除作业及其诊断信息（`deletion_id`、
+`agent_id`、`phase`、`attempts`、`failure_kind`、`last_error`、`workspace_conflict`）。
+查询参数 `status` 接受 `needs_attention` 或 `quarantined`，其他值以 `400 Bad Request`
+拒绝；省略 `status` 时同时返回 `needs_attention` 与 `quarantined` 作业。
 
 **`GET /api/control/agent-deletions/{deletion_id}`** — 读取持久化删除记录
 

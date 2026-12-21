@@ -53,7 +53,10 @@ Loaded guidance tells the agent how to work within its authorized scope:
 - A [skill](./skills-and-tools.md) supplies a workflow when the task calls for it.
 
 When the same guidance file is visible through both agent and workspace scope,
-Holon loads it once instead of repeating the same instructions.
+Holon loads it once instead of repeating the same instructions. When loaded
+`AGENTS.md` guidance exceeds 16,000 characters in one file or 32,000 characters
+across all layers, Holon emits a warning in load and turn diagnostics and still
+loads the full text.
 
 These sources have scopes and precedence. A project rule to run tests does not
 authorize a release when the operator requested a read-only review. An ordinary
