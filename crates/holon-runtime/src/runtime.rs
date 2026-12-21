@@ -8482,6 +8482,10 @@ impl RuntimeHandle {
         self.maybe_commit_turn_end_work_item_transition().await?;
         self.record_closure_decision_event(Some(true)).await?;
         self.maybe_emit_pending_system_tick(None).await?;
+        // Recovery completion may leave ordinary input queued. The idle-tick
+        // path intentionally refuses to consume it, so hand control back to
+        // the normal scheduler poll without touching the resident queue.
+        self.inner.notify.notify_one();
         Ok(())
     }
 

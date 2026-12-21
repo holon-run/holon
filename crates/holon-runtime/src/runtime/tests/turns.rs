@@ -5131,6 +5131,108 @@ async fn provider_failure_before_output_defers_fallback_to_next_turn() {
 }
 
 #[tokio::test]
+async fn provider_recovery_completion_repolls_queued_ordinary_input() {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(RecoveryRepollProvider {
+            calls: Arc::new(Mutex::new(0)),
+        }),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+
+    let outcome = runtime
+        .run_agent_loop(
+            "default",
+            AuthorityClass::OperatorInstruction,
+            test_effective_prompt(),
+            LoopControlOptions {
+                max_tool_rounds: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.terminal_kind, TurnTerminalKind::DeferredToFallback);
+    finish_claimed_test_run(&runtime).await;
+
+    let queued = runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "ordinary input after provider recovery".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let recovery = runtime
+        .inner
+        .agent
+        .lock()
+        .await
+        .queue
+        .input_snapshot(16)
+        .into_iter()
+        .find(|message| message.kind == MessageKind::InternalFollowup)
+        .expect("deferred provider recovery");
+    let executor = scheduler_executor::SchedulerDecisionExecutor::new(&runtime);
+    let first = executor.poll().await.unwrap();
+    let scheduler_executor::RunLoopPoll::Message(recovery_claim) = first else {
+        panic!("provider recovery must be runnable before ordinary input");
+    };
+    assert_eq!(recovery_claim.message.id, recovery.id);
+    let run_id = recovery_claim
+        .running_state
+        .current_run_id
+        .as_deref()
+        .expect("recovery claim run");
+    let started = std::time::Instant::now();
+    let terminal = runtime
+        .process_interactive_dispatch_with_cleanup(
+            &recovery_claim.message,
+            recovery_claim
+                .dispatch_plan
+                .continuation_resolution
+                .as_ref(),
+            recovery_claim
+                .dispatch_plan
+                .execution_admission_provenance
+                .clone(),
+            LoopControlOptions {
+                max_tool_rounds: None,
+            },
+            None,
+            Some(recovery_claim.dispatch_plan.interactive_context()),
+        )
+        .await
+        .unwrap();
+    runtime
+        .finish_scheduled_message_processing(&recovery_claim.message, run_id, started, Ok(terminal))
+        .await
+        .unwrap();
+    drop(recovery_claim.run_completion);
+
+    let second = executor.poll().await.unwrap();
+    let scheduler_executor::RunLoopPoll::Message(ordinary_claim) = second else {
+        panic!("ordinary input must be re-polled after recovery completion");
+    };
+    assert_eq!(ordinary_claim.message.id, queued.id);
+}
+
+#[tokio::test]
 async fn network_failure_delays_one_recovery_instead_of_immediate_fallback() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
