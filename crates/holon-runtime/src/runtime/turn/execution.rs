@@ -7817,7 +7817,7 @@ impl<'a> TurnExecution<'a> {
                 ProviderRoundResult::Completed(round) => round,
                 ProviderRoundResult::Terminal(outcome) => return Ok(outcome),
             };
-            match runtime
+            let response_control = runtime
                 .process_provider_response(
                     ProviderResponseContext {
                         agent_id,
@@ -7858,9 +7858,39 @@ impl<'a> TurnExecution<'a> {
                     },
                     provider_round,
                 )
-                .await?
-            {
-                ProviderResponseControl::Continue => {}
+                .await?;
+            match response_control {
+                ProviderResponseControl::Continue => {
+                    // Re-check live input at the turn boundary after every
+                    // successful provider round.  This is deliberately
+                    // bounded by attach_live_inputs (at most eight
+                    // admissible queue entries per safe point) so a busy
+                    // ingress cannot strand queued messages while the turn
+                    // keeps continuing.
+                    let context_config = runtime.current_context_config().await;
+                    let available_bytes = live_input_budget(
+                        &effective_prompt,
+                        &completed_rounds,
+                        &available_tools,
+                        &context_config,
+                        turn_model
+                            .model
+                            .resolved_policy
+                            .tool_output_truncation_estimated_tokens,
+                        &compaction_constraints,
+                        &active_compaction_cut,
+                    );
+                    let attached = Box::pin(runtime.attach_live_inputs(
+                        agent_id,
+                        round,
+                        available_bytes,
+                        false,
+                    ))
+                    .await?;
+                    if let Some(last) = completed_rounds.last_mut() {
+                        append_follow_up_user_texts(last, attached);
+                    }
+                }
                 ProviderResponseControl::Terminal(outcome) => return Ok(outcome),
             }
         }
