@@ -123,13 +123,21 @@ fn production_prefix(source: &str) -> &str {
     source
 }
 
+fn is_test_source(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "tests.rs" || name.ends_with("_tests.rs"))
+}
+
 fn rust_sources(directory: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).expect("read runtime database directory") {
         let path = entry.expect("read directory entry").path();
         if path.is_dir() {
             files.extend(rust_sources(&path));
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if path.extension().is_some_and(|extension| extension == "rs")
+            && !is_test_source(&path)
+        {
             files.push(path);
         }
     }
