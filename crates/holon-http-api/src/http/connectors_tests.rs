@@ -964,3 +964,263 @@ async fn partial_unbind_is_rejected_and_full_unbind_never_readmits_legacy_bindin
         .connectors
         .has_connector_access("agent-a", "github-work"));
 }
+
+#[tokio::test]
+async fn enabled_manual_stdio_add_overwrite_and_enable_validate_command_availability() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state.clone());
+    let initial_config = config_bytes(&home);
+
+    let missing_path = home.path().join("missing-mcp-binary");
+    let non_exec_path = home.path().join("non-exec-mcp-binary");
+    fs::write(&non_exec_path, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&non_exec_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let dir_path = home.path().join("not-a-file-dir");
+    fs::create_dir(&dir_path).unwrap();
+
+    // Missing absolute path, non-executable file, directory, and missing bare command all fail pre-commit.
+    for (label, program) in [
+        ("missing-abs", missing_path.to_str().unwrap()),
+        ("dir-path", dir_path.to_str().unwrap()),
+        ("missing-bare", "holon-nonexistent-stdio-cmd-5710"),
+        #[cfg(unix)]
+        ("non-exec", non_exec_path.to_str().unwrap()),
+    ] {
+        let body = serde_json::json!({
+            "transport": "stdio",
+            "program": program,
+            "enabled": true,
+        })
+        .to_string();
+        let (status, response) = put_definition(&app, "bad-stdio", None, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+        assert_eq!(
+            response["code"], "connector_command_unavailable",
+            "{label}: {response}"
+        );
+        let msg = response["error"].as_str().unwrap();
+        assert!(msg.contains("bad-stdio"), "{label}: {msg}");
+        assert!(msg.contains(program), "{label}: {msg}");
+        assert!(
+            msg.contains("install the required runtime tool independently"),
+            "{label}: {msg}"
+        );
+        assert_eq!(
+            config_bytes(&home),
+            initial_config,
+            "{label}: config must not be modified on failed add"
+        );
+    }
+
+    // Overwriting an existing enabled stdio connector with an unavailable program fails without mutating it.
+    let valid_tool = home.path().join("valid-stdio-tool");
+    fs::write(&valid_tool, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&valid_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let valid_body = serde_json::json!({
+        "transport": "stdio",
+        "program": valid_tool.to_str().unwrap(),
+        "enabled": true,
+    })
+    .to_string();
+    assert_eq!(
+        put_definition(&app, "live-stdio", None, &valid_body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let saved_before_overwrite = config_bytes(&home);
+    let broken_overwrite = serde_json::json!({
+        "transport": "stdio",
+        "program": missing_path.to_str().unwrap(),
+        "enabled": true,
+    })
+    .to_string();
+    let (status, response) = put_definition(&app, "live-stdio", None, &broken_overwrite).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["code"], "connector_command_unavailable");
+    assert_eq!(
+        config_bytes(&home),
+        saved_before_overwrite,
+        "failed overwrite must leave existing definition intact"
+    );
+
+    // Disabled manual stdio add succeeds even when the command is not yet installed; enable validates later.
+    let deferred_tool = home.path().join("deferred-stdio-tool");
+    let disabled_body = serde_json::json!({
+        "transport": "stdio",
+        "program": deferred_tool.to_str().unwrap(),
+        "enabled": false,
+    })
+    .to_string();
+    let (status, added) = put_definition(&app, "deferred-stdio", None, &disabled_body).await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    assert_eq!(added["enabled"], false);
+
+    let (status, enable_err) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/deferred-stdio/enabled",
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(enable_err["code"], "connector_command_unavailable");
+    let enable_msg = enable_err["error"].as_str().unwrap();
+    assert!(enable_msg.contains("deferred-stdio"));
+    assert!(enable_msg.contains(deferred_tool.to_str().unwrap()));
+    let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
+    assert!(
+        !stored.connectors.instances["deferred-stdio"].enabled,
+        "failed enable must not flip enabled state"
+    );
+
+    // Once the tool is installed and executable, enable succeeds.
+    fs::write(&deferred_tool, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&deferred_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (status, enabled_resp) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/deferred-stdio/enabled",
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled_resp}");
+    assert_eq!(enabled_resp["enabled"], true);
+}
+
+#[tokio::test]
+async fn sync_returns_structured_secret_free_errors_and_preserves_partial_bulk_success() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state.clone());
+
+    // 1. Valid OpenAPI connector backed by a local schema file.
+    let schema_path = home.path().join("good.openapi.json");
+    fs::write(
+        &schema_path,
+        serde_json::to_vec(&serde_json::json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Good API", "version": "1.0.0" },
+            "paths": { "/ping": { "get": { "responses": { "200": { "description": "OK" } } } } },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let good_body = serde_json::json!({
+        "transport": "openapi",
+        "url": "https://example.test",
+        "schema_url": schema_path.to_str().unwrap(),
+        "enabled": true,
+    })
+    .to_string();
+    assert_eq!(
+        put_definition(&app, "a-good-openapi", None, &good_body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    // 2. Enabled manual stdio connector whose binary disappears after add.
+    let vanished_tool = home.path().join("vanished-mcp-tool");
+    fs::write(&vanished_tool, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&vanished_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let stdio_body = serde_json::json!({
+        "transport": "stdio",
+        "program": vanished_tool.to_str().unwrap(),
+        "enabled": true,
+    })
+    .to_string();
+    assert_eq!(
+        put_definition(&app, "b-vanished-stdio", None, &stdio_body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    fs::remove_file(&vanished_tool).unwrap();
+
+    // Bulk sync stays HTTP 200 with independent row-per-target outcomes.
+    let (status, bulk) = request_json(&app, "POST", "/api/control/connectors", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{bulk}");
+    let instances = bulk["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 2, "{bulk}");
+    let good_row = instances
+        .iter()
+        .find(|row| row["connector_id"] == "a-good-openapi")
+        .unwrap();
+    assert_eq!(good_row["synced"], true);
+    assert!(good_row.get("error").is_none());
+    assert!(
+        home.path()
+            .join("connectors/a-good-openapi/manifest.json")
+            .exists(),
+        "successful catalog must be written and not rolled back"
+    );
+
+    let bad_row = instances
+        .iter()
+        .find(|row| row["connector_id"] == "b-vanished-stdio")
+        .unwrap();
+    assert_eq!(bad_row["synced"], false);
+    assert_eq!(bad_row["error"]["code"], "connector_command_unavailable");
+    let bad_msg = bad_row["error"]["message"].as_str().unwrap();
+    assert!(bad_msg.contains("b-vanished-stdio"), "{bad_msg}");
+    assert!(
+        bad_msg.contains(vanished_tool.to_str().unwrap()),
+        "{bad_msg}"
+    );
+
+    // Agent-scoped sync also returns HTTP 200 with structured error on failure.
+    assert_eq!(
+        request_json(
+            &app,
+            "PUT",
+            "/api/control/agents/agent-a/connectors/b-vanished-stdio/binding",
+            Some(r#"{"tools":["*"],"events":[]}"#),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, agent_sync) = request_json(
+        &app,
+        "POST",
+        "/api/control/agents/agent-a/connectors/b-vanished-stdio/sync",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agent_sync}");
+    assert_eq!(agent_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        agent_sync["instances"][0]["error"]["code"],
+        "connector_command_unavailable"
+    );
+}
+
+#[test]
+fn connector_sync_error_never_serializes_raw_anyhow_storage_chains() {
+    let secret = "sk-live-secret-token-should-never-leak";
+    let err = holon_runtime::mcp::McpHostError::Storage(anyhow::anyhow!(
+        "upstream response leaked Authorization: Bearer {secret}"
+    ));
+    let mapped = super::connectors::connector_sync_error("billing", &err);
+    assert_eq!(mapped.code, "connector_sync_failed");
+    assert!(mapped.message.contains("billing"));
+    assert!(!mapped.message.contains(secret), "{}", mapped.message);
+}

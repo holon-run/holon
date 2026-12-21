@@ -574,4 +574,64 @@ describe("ConnectorsSettingsSection", () => {
       container.remove();
     }
   });
+
+  it("displays structured sync failure messages and refreshes successful catalogs on mixed bulk sync", async () => {
+    const { container, fetchMock, refresh, render, click, expectRequest } = await renderSettings();
+    const goodConnector = { ...baseConnectors[0], connectorId: "good-api", transport: "openapi" };
+    const badConnector = { ...baseConnectors[0], connectorId: "bad-stdio", transport: "stdio" };
+    await act(async () => render([goodConnector, badConnector]));
+    fetchMock.mockClear();
+
+    // Single connector sync failure renders connector + message without a success summary.
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        instances: [
+          {
+            connector_id: "bad-stdio",
+            synced: false,
+            error: {
+              code: "connector_command_unavailable",
+              message: "MCP stdio runtime command '/missing' for connector 'bad-stdio' was not found",
+            },
+          },
+        ],
+      }),
+    );
+    const syncButtons = Array.from(container.querySelectorAll("button")).filter(
+      (b) => b.textContent?.trim() === "Sync",
+    );
+    await act(async () => syncButtons[1].click());
+    expectRequest("POST", `${control}/connectors`, { connector_id: "bad-stdio" });
+    expect(container.textContent).toContain("bad-stdio");
+    expect(container.textContent).toContain(
+      "MCP stdio runtime command '/missing' for connector 'bad-stdio' was not found",
+    );
+    expect(container.textContent).not.toContain("Sync complete:");
+    expect(refresh).not.toHaveBeenCalled();
+
+    // Bulk mixed sync refreshes successful catalogs while keeping the failure message visible.
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        instances: [
+          { connector_id: "good-api", synced: true, skipped_operations: { write: "unsupported" } },
+          {
+            connector_id: "bad-stdio",
+            synced: false,
+            error: {
+              code: "connector_command_unavailable",
+              message: "MCP stdio runtime command '/missing' for connector 'bad-stdio' was not found",
+            },
+          },
+        ],
+      }),
+    );
+    await click("Sync all");
+    expectRequest("POST", `${control}/connectors`, {});
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Sync complete: 1 succeeded, 1 failed, 1 skipped.");
+    expect(container.textContent).toContain("bad-stdio");
+    expect(container.textContent).toContain(
+      "MCP stdio runtime command '/missing' for connector 'bad-stdio' was not found",
+    );
+  });
 });

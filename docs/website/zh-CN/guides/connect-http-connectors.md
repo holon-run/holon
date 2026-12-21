@@ -116,7 +116,7 @@ holon config connector sync
 
 如果指定连接器实例已停用，`sync <ID>` 会失败；不带 ID 的 `sync` 会跳过已停用的实例。MCP 传输方式会在添加时自动同步。
 
-同步会将物化后的缓存写入 `$HOLON_HOME/connectors/<ID>/`（包含 `manifest.json`、`index.md`、`tools/` 及相关文件）。如果同步失败，Holon 会打印警告并保留已保存的配置。
+同步会将物化后的缓存写入 `$HOLON_HOME/connectors/<ID>/`（包含 `manifest.json`、`index.md`、`tools/` 及相关文件）并输出完整的 JSON 结果行。失败目标会返回 `synced: false` 及脱敏的 `error: { code, message }`；只要存在任意失败目标，`holon config connector sync` 就会非零退出，同时保留已保存的配置以及批量同步中已成功的目录（无已启用目标时仍返回 `0`）。
 
 远程 OpenAPI 和 OpenRPC schema 文档必须匿名拉取：即使配置了 `--credential`，Holon 在拉取 schema 时也不会发送凭据。如果 OpenAPI 2.0 或 OpenRPC 文档声明的服务端 origin（协议、主机和端口）与连接器 URL 不一致，Holon 会拒绝该文档；OpenAPI 3 操作始终使用配置的连接器 URL。拉取到的文档会缓存在本地并复用。
 

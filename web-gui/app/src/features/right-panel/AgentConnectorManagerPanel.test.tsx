@@ -397,15 +397,34 @@ describe("AgentConnectorManagerPanel", () => {
       expect(container.textContent).toContain("catalog unavailable");
 
       fetchMock.mockResolvedValueOnce(jsonResponse({
-        instances: [{ connector_id: "github", synced: true, skipped_operations: { write: "unsupported" } }],
+        instances: [{
+          connector_id: "github",
+          synced: false,
+          error: {
+            code: "connector_command_unavailable",
+            message: "MCP stdio runtime command '/missing' for connector 'github' was not found",
+          },
+        }],
       }));
       await act(async () => syncButton.click());
       expect(fetchMock).toHaveBeenNthCalledWith(2, syncPath, expect.objectContaining({ method: "POST" }));
+      expect(container.textContent).toContain("github");
+      expect(container.textContent).toContain(
+        "MCP stdio runtime command '/missing' for connector 'github' was not found",
+      );
+      expect(container.textContent).not.toContain("Synced github");
+
+      fetchMock.mockResolvedValueOnce(jsonResponse({
+        instances: [{ connector_id: "github", synced: true, skipped_operations: { write: "unsupported" } }],
+      }));
+      await act(async () => syncButton.click());
+      expect(fetchMock).toHaveBeenNthCalledWith(3, syncPath, expect.objectContaining({ method: "POST" }));
       expect(fetchMock).toHaveBeenCalledWith(
         "https://runtime.example/api/control/agents/agent-1/connectors", expect.anything(),
       );
       expect(container.textContent).toContain("Synced github (1 skipped).");
       expect(container.textContent).not.toContain("catalog unavailable");
+      expect(container.textContent).not.toContain("was not found");
 
       // Unbind direct binding fires DELETE
       await act(async () => {
