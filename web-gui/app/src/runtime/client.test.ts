@@ -2506,6 +2506,24 @@ describe("connector and credential control client methods", () => {
         return new Response(JSON.stringify({ connector_id: "github", removed: true, removed_bindings: 1 }), { status: 200 });
       }
       if (url.endsWith("/control/connectors") && method === "POST") {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (body.connector_id === "broken") {
+          return new Response(
+            JSON.stringify({
+              instances: [
+                {
+                  connector_id: "broken",
+                  synced: false,
+                  error: {
+                    code: "connector_command_unavailable",
+                    message: "MCP stdio runtime command '/missing' for connector 'broken' was not found",
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
         return new Response(
           JSON.stringify({ instances: [{ connector_id: "github", synced: true }] }),
           { status: 200 },
@@ -2634,6 +2652,14 @@ describe("connector and credential control client methods", () => {
     expect((await client.putConnector("github", detail.definition)).connectorId).toBe("github");
     expect((await client.setConnectorEnabled("github", false)).enabled).toBe(false);
     expect((await client.syncConnectors("github"))[0]).toEqual({ connectorId: "github", synced: true });
+    expect((await client.syncConnectors("broken"))[0]).toEqual({
+      connectorId: "broken",
+      synced: false,
+      error: {
+        code: "connector_command_unavailable",
+        message: "MCP stdio runtime command '/missing' for connector 'broken' was not found",
+      },
+    });
     expect(await client.deleteConnector("github")).toEqual({ connectorId: "github", removed: true, removedBindings: 1 });
 
     const agentConnectors = await client.listAgentConnectors("agent-a");

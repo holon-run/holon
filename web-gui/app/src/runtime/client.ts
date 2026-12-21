@@ -788,6 +788,7 @@ function mapConnectorSyncRows(dto: ConnectorSyncResponseDto): ConnectorSyncRow[]
     connectorId: row.connector_id,
     synced: row.synced,
     ...(row.skipped_operations ? { skippedOperations: row.skipped_operations } : {}),
+    ...(row.error ? { error: { code: row.error.code, message: row.error.message } } : {}),
   }));
 }
 

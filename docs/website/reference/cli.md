@@ -1017,14 +1017,22 @@ one transport on `add`:
 
 Only MCP transports support events. `--arg` and `--env KEY=TEMPLATE` apply to
 `--stdio` only, and session-pooling flags (`--idle-ttl-secs`, `--session-scope`,
-`--exclusive-key`) apply to MCP transports only. `add` writes config
+`--exclusive-key`) apply to MCP transports only. For enabled manual `--stdio`
+connectors, `add` and `enable` verify before committing that `<PROGRAM>` exists
+and is an executable file (checking paths directly and bare commands against
+the daemon's `PATH`), failing with `connector_command_unavailable` without
+saving or flipping `enabled` when unavailable; pass `--disabled` on `add` to
+save a connector before installing its command. `add` writes config
 transactionally and, for enabled MCP instances, attempts one schema sync into
 `$HOLON_HOME/connectors/<connector-id>/` (a sync failure warns without rolling
 back the write); re-running `add` replaces the stored definition while keeping
 the `enabled` flag and existing bindings. `sync` materializes public schemas
 under `$HOLON_HOME/connectors/<connector-id>/` (without an ID, it syncs all
-enabled instances). `remove` deletes the instance, its bindings, and its schema
-cache (including legacy `$HOLON_HOME/mcp/` caches). See
+enabled instances), prints every per-connector JSON row—including a secret-free
+`error: { code, message }` object whenever `synced` is `false`—and exits
+non-zero if any row failed while preserving successful catalogs on bulk sync
+(syncing zero enabled targets exits `0`). `remove` deletes the instance, its
+bindings, and its schema cache (including legacy `$HOLON_HOME/mcp/` caches). See
 [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
 and [Connectors](./configuration.md#connectors) for full workflow and
 configuration details.

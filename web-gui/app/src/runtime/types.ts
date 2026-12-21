@@ -890,10 +890,16 @@ export interface ConnectorRemoveResult {
   removedBindings: number;
 }
 
+export interface ConnectorSyncError {
+  code: string;
+  message: string;
+}
+
 export interface ConnectorSyncRow {
   connectorId: string;
   synced: boolean;
   skippedOperations?: Record<string, string>;
+  error?: ConnectorSyncError;
 }
 
 export interface ConnectorCatalogOperation {

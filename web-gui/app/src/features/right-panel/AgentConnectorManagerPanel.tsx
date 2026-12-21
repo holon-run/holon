@@ -687,6 +687,25 @@ export function AgentConnectorManagerPanel({
     setStatusMessage(undefined);
     try {
       const rows = await client.syncAgentConnector(agentId, connectorId);
+      const failedRows = rows.filter((row) => !row.synced);
+      if (failedRows.length > 0) {
+        const details = failedRows
+          .map(
+            (row) =>
+              `${row.connectorId}: ${row.error?.message ?? t("settings.connectors.syncFailedFallback")}`,
+          )
+          .join("; ");
+        setActionError(t("rightPanel.connectors.syncFailed", { details }));
+        if (rows.some((row) => row.synced)) {
+          setToolsByConnector((prev) => {
+            const next = { ...prev };
+            delete next[connectorId];
+            return next;
+          });
+          await refresh();
+        }
+        return;
+      }
       const skipped = rows.reduce(
         (acc, row) => acc + Object.keys(row.skippedOperations ?? {}).length,
         0,

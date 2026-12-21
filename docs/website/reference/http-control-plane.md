@@ -1387,8 +1387,12 @@ Returns the sanitized `instance` and its `bindings`, or
 Idempotently creates or updates one connector instance registration and
 returns its sanitized view. The request body selects the transport and
 its transport-specific settings, an optional credential profile name, and
-the enabled state. The write commits synchronously and the response does not
-echo endpoints, environment values, or credentials.
+the enabled state. For enabled manual MCP `stdio` connectors, the daemon
+validates that `program` exists and is an executable file before committing,
+returning `400 connector_command_unavailable` without writing when unavailable
+(`enabled: false` allows saving a deferred command until enabled). The write
+commits synchronously and the response does not echo endpoints, environment
+values, or credentials.
 
 **`DELETE /api/control/connectors/:connector_id`** — Delete connector instance
 
@@ -1400,9 +1404,11 @@ referenced credential profile.
 **`PUT /api/control/connectors/:connector_id/enabled`** — Set connector instance enabled
 
 Enables or disables one connector instance. Disabling stops new dispatch and
-subscriptions without deleting the registration or its credentials. This is a
-shared management write and requires the same admission as the other instance
-writes. Request body:
+subscriptions without deleting the registration or its credentials. Enabling a
+manual MCP `stdio` connector validates that `program` exists and is executable
+before committing, returning `400 connector_command_unavailable` without
+changing `enabled` when unavailable. This is a shared management write and
+requires the same admission as the other instance writes. Request body:
 
 ```json
 { "enabled": false }
@@ -1424,12 +1430,14 @@ and evicts active pooled sessions and subscription workers.
 
 **`POST /api/control/connectors`** — Sync connector catalogs
 
-Refreshes the catalogs in the daemon and returns the results in `instances`.
-Supply `{}` to sync all enabled instances, or set `connector_id` in the
-JSON body to sync one enabled instance. Each result includes `connector_id`,
-`synced`, and, when applicable, `skipped_operations`. To sync a connector
-bound to a specific agent, use the per-agent sync route. Shared sync requires
-the same trusted management admission as instance writes.
+Refreshes the catalogs in the daemon and returns HTTP `200` with per-target
+results in `instances`. Supply `{}` to sync all enabled instances, or set
+`connector_id` in the JSON body to sync one enabled instance. Each result
+includes `connector_id`, `synced`, `skipped_operations` when applicable, and a
+secret-free `error: { code, message }` whenever `synced` is `false`. Bulk sync
+executes each target independently without rolling back successful catalogs. To
+sync a connector bound to a specific agent, use the per-agent sync route.
+Shared sync requires the same trusted management admission as instance writes.
 
 The connector package routes below use standard control-plane admission.
 Package installs, uninstalls, upgrades, and rollbacks write

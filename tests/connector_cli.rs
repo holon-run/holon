@@ -85,6 +85,23 @@ async fn edit(home: &Path, base: &str, args: &[&str]) -> Result<Value> {
     )
 }
 
+async fn edit_failed_json(home: &Path, base: &str, args: &[&str]) -> Result<(Value, String)> {
+    let command = ["config", "connector"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    let output = cli(home, &command, Some(Control::Authenticated(base))).await?;
+    ensure!(
+        !output.status.success(),
+        "{} unexpectedly succeeded",
+        args[0]
+    );
+    let stdout = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("{}: expected JSON stdout on failure", args[0]))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((stdout, stderr))
+}
+
 #[tokio::test]
 async fn config_connector_json_uses_connector_id() -> Result<()> {
     let config = fixture_config()?;
@@ -154,10 +171,23 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
     assert_eq!(enabled, bound_instance);
 
     // Both sync outcomes identify the connector, without contacting any server.
-    assert_eq!(
-        edit(home, &base, &["sync", connector_id]).await?,
-        json!({ "instances": [{ "connector_id": connector_id, "synced": false }] })
+    let (failed_sync, failed_stderr) =
+        edit_failed_json(home, &base, &["sync", connector_id]).await?;
+    assert_eq!(failed_sync["instances"][0]["connector_id"], connector_id);
+    assert_eq!(failed_sync["instances"][0]["synced"], false);
+    assert!(
+        failed_sync["instances"][0]["error"]["code"]
+            .as_str()
+            .is_some_and(|code| !code.is_empty()),
+        "failed sync must include error code: {failed_sync}"
     );
+    assert!(
+        failed_sync["instances"][0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "failed sync must include error message: {failed_sync}"
+    );
+    assert!(failed_stderr.contains(connector_id), "{failed_stderr}");
     fs::write(
         schema,
         serde_json::to_vec(&json!({
@@ -1658,11 +1688,17 @@ async fn config_connector_custom_package_loads_offline_without_falling_back() ->
         home.join("connector-packages/custom/billing-custom/1.0.0/openapi.yaml"),
         "tampered",
     )?;
-    let synced = edit(home, &base2, &["sync", "billing-custom"]).await?;
+    let (synced, synced_stderr) =
+        edit_failed_json(home, &base2, &["sync", "billing-custom"]).await?;
     assert_eq!(
         synced["instances"][0]["synced"], false,
         "corrupted copy loaded"
     );
+    assert_eq!(
+        synced["instances"][0]["error"]["code"],
+        "source_unavailable"
+    );
+    assert!(synced_stderr.contains("billing-custom"), "{synced_stderr}");
     assert_eq!(
         counter.load(Ordering::SeqCst),
         requests,
@@ -2568,8 +2604,17 @@ async fn mcp_stdio_package_cli_lifecycle_shared_stdio_parity_offline_restart_upg
         .contains("network"));
 
     // Sync BEFORE explicit launch approval fails closed with zero subprocesses.
-    let pre_sync = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
+    let (pre_sync, pre_sync_stderr) =
+        edit_failed_json(home, &base, &["sync", "demo-mcp-inst"]).await?;
     assert_eq!(pre_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        pre_sync["instances"][0]["error"]["code"],
+        "mcp_unsupported_capability"
+    );
+    assert!(
+        pre_sync_stderr.contains("demo-mcp-inst"),
+        "{pre_sync_stderr}"
+    );
     assert!(!marker.exists(), "unapproved MCP package must never spawn");
 
     // 3. Explicit launch approval -> handshake + dynamic tool discovery via sync.
@@ -4707,8 +4752,24 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     )
     .await?;
     edit(home, &base, &["approve-launch", "missing-cmd"]).await?;
-    let missing_sync = edit(home, &base, &["sync", "missing-cmd"]).await?;
+    let (missing_sync, missing_sync_stderr) =
+        edit_failed_json(home, &base, &["sync", "missing-cmd"]).await?;
     assert_eq!(missing_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        missing_sync["instances"][0]["error"]["code"],
+        "connector_command_unavailable"
+    );
+    assert!(
+        missing_sync["instances"][0]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not found or is not executable"),
+        "{missing_sync}"
+    );
+    assert!(
+        missing_sync_stderr.contains("missing-cmd"),
+        "{missing_sync_stderr}"
+    );
     edit(
         home,
         &base,
@@ -4758,8 +4819,24 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     )
     .await?;
     edit(home, &base, &["approve-launch", "failing-launch"]).await?;
-    let failing_sync = edit(home, &base, &["sync", "failing-launch"]).await?;
+    let (failing_sync, failing_sync_stderr) =
+        edit_failed_json(home, &base, &["sync", "failing-launch"]).await?;
     assert_eq!(failing_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        failing_sync["instances"][0]["error"]["code"],
+        "mcp_dependency_launch_failed"
+    );
+    assert!(
+        failing_sync["instances"][0]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exited before completing the MCP handshake"),
+        "{failing_sync}"
+    );
+    assert!(
+        failing_sync_stderr.contains("failing-launch"),
+        "{failing_sync_stderr}"
+    );
     edit(
         home,
         &base,
@@ -4839,5 +4916,147 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     );
 
     server2.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_stdio_add_enable_validation_and_sync_partial_failure_cli_contract() -> Result<()> {
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. Enabled manual stdio add with missing command fails non-zero and does not persist.
+    let missing_bin = home.join("missing-stdio-bin");
+    let add_missing = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "bad-stdio",
+            "--mcp-stdio",
+            missing_bin.to_str().unwrap(),
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!add_missing.status.success());
+    let add_missing_stderr = String::from_utf8_lossy(&add_missing.stderr);
+    assert!(
+        add_missing_stderr.contains("connector_command_unavailable"),
+        "{add_missing_stderr}"
+    );
+    assert!(
+        add_missing_stderr.contains("bad-stdio"),
+        "{add_missing_stderr}"
+    );
+    assert_eq!(
+        edit(home, &base, &["list"]).await?,
+        json!({ "instances": [] })
+    );
+
+    // 2. Disabled add succeeds for a deferred command; enable fails until executable exists.
+    let deferred_bin = home.join("deferred-stdio-bin");
+    let added_disabled = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "deferred-stdio",
+            "--disabled",
+            "--mcp-stdio",
+            deferred_bin.to_str().unwrap(),
+        ],
+    )
+    .await?;
+    assert_eq!(added_disabled["enabled"], false);
+
+    let enable_missing = cli(
+        home,
+        &["config", "connector", "enable", "deferred-stdio"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!enable_missing.status.success());
+    let enable_missing_stderr = String::from_utf8_lossy(&enable_missing.stderr);
+    assert!(
+        enable_missing_stderr.contains("connector_command_unavailable"),
+        "{enable_missing_stderr}"
+    );
+    let shown = edit(home, &base, &["show", "deferred-stdio"]).await?;
+    assert_eq!(shown["instance"]["enabled"], false);
+
+    // Create executable file -> enable succeeds.
+    fs::write(&deferred_bin, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&deferred_bin, fs::Permissions::from_mode(0o755))?;
+    }
+    let enabled = edit(home, &base, &["enable", "deferred-stdio"]).await?;
+    assert_eq!(enabled["enabled"], true);
+
+    // 3. Remove the binary after enable -> single sync prints structured error JSON and exits non-zero.
+    fs::remove_file(&deferred_bin)?;
+    let (single_sync, single_stderr) =
+        edit_failed_json(home, &base, &["sync", "deferred-stdio"]).await?;
+    assert_eq!(single_sync["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        single_sync["instances"][0]["connector_id"],
+        "deferred-stdio"
+    );
+    assert_eq!(single_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        single_sync["instances"][0]["error"]["code"],
+        "connector_command_unavailable"
+    );
+    assert!(single_stderr.contains("deferred-stdio"), "{single_stderr}");
+
+    // 4. Add a valid OpenAPI connector and run bulk sync: all rows printed, non-zero exit, good catalog kept.
+    let good_schema = home.join("bulk-good.openapi.json");
+    fs::write(
+        &good_schema,
+        serde_json::to_vec(&json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Bulk Good API", "version": "1.0.0" },
+            "paths": { "/health": { "get": { "responses": { "200": { "description": "OK" } } } } },
+        }))?,
+    )?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "a-good-openapi",
+            "--openapi",
+            "https://example.test",
+            "--schema-url",
+            good_schema.to_str().unwrap(),
+        ],
+    )
+    .await?;
+
+    let (bulk_sync, bulk_stderr) = edit_failed_json(home, &base, &["sync"]).await?;
+    let rows = bulk_sync["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{bulk_sync}");
+    let good_row = rows
+        .iter()
+        .find(|row| row["connector_id"] == "a-good-openapi")
+        .unwrap();
+    assert_eq!(good_row["synced"], true);
+    assert!(good_row.get("error").is_none());
+    let bad_row = rows
+        .iter()
+        .find(|row| row["connector_id"] == "deferred-stdio")
+        .unwrap();
+    assert_eq!(bad_row["synced"], false);
+    assert_eq!(bad_row["error"]["code"], "connector_command_unavailable");
+    assert!(bulk_stderr.contains("deferred-stdio"), "{bulk_stderr}");
+    assert!(
+        home.join("connectors/a-good-openapi/manifest.json")
+            .exists(),
+        "successful bulk sync catalog must remain on disk"
+    );
+
     Ok(())
 }

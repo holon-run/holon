@@ -851,7 +851,7 @@ holon config connector remove team-events
 - `--graphql <URL>`
 - `--jsonrpc <URL>`（通常配合 `--schema-url <OPENRPC_DOC>` 使用）
 
-只有 MCP 传输支持事件。`--arg` 和 `--env KEY=TEMPLATE` 仅适用于 `--stdio`，会话池化参数（`--idle-ttl-secs`、`--session-scope`、`--exclusive-key`）仅适用于 MCP 传输。`add` 以事务方式写入配置，且仅为已启用的 MCP 实例尝试向 `$HOLON_HOME/connectors/<connector-id>/` 执行一次 schema 同步（同步失败只会警告，不会回滚写入）；重复执行 `add` 会替换存储的定义，同时保留 `enabled` 标志和既有绑定。`sync` 会将公开 schema 物化到 `$HOLON_HOME/connectors/<connector-id>/`（不带 ID 时同步所有已启用实例）。`remove` 会删除连接器实例、其绑定与 schema 缓存（包括旧版 `$HOLON_HOME/mcp/` 缓存）。完整工作流与配置细节见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)和[连接器](/zh-CN/reference/configuration.md#connectors)。
+只有 MCP 传输支持事件。`--arg` 和 `--env KEY=TEMPLATE` 仅适用于 `--stdio`，会话池化参数（`--idle-ttl-secs`、`--session-scope`、`--exclusive-key`）仅适用于 MCP 传输。对于已启用的手动 `--stdio` 连接器，`add` 和 `enable` 在提交配置前会校验 `<PROGRAM>` 是否存在且为可执行文件（带路径直接检查可执行文件，裸命令按 daemon 当前 `PATH` 查找）；不可用时返回 `connector_command_unavailable` 且不会写入或修改 `enabled` 状态。如需先保存待安装命令的配置，可在 `add` 时传入 `--disabled`，待命令就绪后再 `enable`。`add` 以事务方式写入配置，且仅为已启用的 MCP 实例尝试向 `$HOLON_HOME/connectors/<connector-id>/` 执行一次 schema 同步（同步失败只会警告，不会回滚写入）；重复执行 `add` 会替换存储的定义，同时保留 `enabled` 标志和既有绑定。`sync` 会将公开 schema 物化到 `$HOLON_HOME/connectors/<connector-id>/`（不带 ID 时同步所有已启用实例），输出完整的每连接器 JSON 结果行——`synced: false` 的条目必带脱敏的 `error: { code, message }`——且存在任意失败行时进程非零退出，批量同步仍保留成功项的目录（无已启用目标时退出码仍为 `0`）。`remove` 会删除连接器实例、其绑定与 schema 缓存（包括旧版 `$HOLON_HOME/mcp/` 缓存）。完整工作流与配置细节见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)和[连接器](/zh-CN/reference/configuration.md#connectors)。
 
 ### 连接器包
 

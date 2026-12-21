@@ -404,24 +404,37 @@ export function ConnectorsSettingsSection({
 
   async function handleSync(connectorId?: string) {
     setActionError(undefined);
+    setStatusMessage(undefined);
     if (connectorId) setBusyId(connectorId);
     else setSyncingAll(true);
     try {
       const rows = await client.syncConnectors(connectorId);
       const okCount = rows.filter((r) => r.synced).length;
-      const failedCount = rows.length - okCount;
+      const failedRows = rows.filter((r) => !r.synced);
+      const failedCount = failedRows.length;
       const skippedCount = rows.reduce(
         (acc, row) => acc + Object.keys(row.skippedOperations ?? {}).length,
         0,
       );
-      setStatusMessage(
-        t("settings.connectors.syncResult", {
-          ok: okCount,
-          failed: failedCount,
-          skipped: skippedCount,
-        }),
-      );
-      await onRefreshConnectors();
+      if (failedCount > 0) {
+        const details = failedRows
+          .map(
+            (row) =>
+              `${row.connectorId}: ${row.error?.message ?? t("settings.connectors.syncFailedFallback")}`,
+          )
+          .join("; ");
+        setActionError(t("settings.connectors.syncFailedDetail", { details }));
+      }
+      if (okCount > 0 || failedCount === 0) {
+        setStatusMessage(
+          t("settings.connectors.syncResult", {
+            ok: okCount,
+            failed: failedCount,
+            skipped: skippedCount,
+          }),
+        );
+        await onRefreshConnectors();
+      }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {

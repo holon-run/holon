@@ -465,7 +465,18 @@ async fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
         }
     };
 
-    read(&["add", "one", "--stdio", "mock-plugin"]).await?;
+    let mock_plugin = home.join("mock-plugin");
+    std::fs::write(&mock_plugin, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_plugin, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let mock_plugin_str = mock_plugin
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 mock plugin path"))?;
+
+    read(&["add", "one", "--stdio", mock_plugin_str]).await?;
     read(&["bind", "default", "one", "--tool", "echo"]).await?;
     let before = std::fs::read(&path)?;
     for args in [
