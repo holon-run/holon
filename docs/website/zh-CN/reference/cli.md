@@ -31,6 +31,11 @@ holon tail --agent child --include-progress --follow --cursor '<checkpoint>'
 单独 `--follow` 只跟随 brief；`--cursor` 从对话流检查点恢复，不重放初始文本快照。
 遇到 reset/gap 应重新获取快照。
 
+`holon tail` 接受顶层全局 `--json`，该标志可以写在子命令之前或之后。无论是否传入，
+brief 快照都是 JSON 数组，显式观测都是 NDJSON，不会被额外的外层结构包裹。当 `end`
+回执报告 `stop_reason: reset_required` 时，进程以退出码 `1` 结束，因此既可以通过回执，
+也可以仅凭退出码发现 reset。
+
 输出按 Agent 而非任务归属，可能混合多个任务；不包含原始 transcript、reasoning
 或工具 trace，但不构成隔离或脱敏保证。读取不唤醒、提示或停止生产者，不消费任务
 结果。EOF、`end` 或 Agent 空闲不等于任务完成。生命周期查
@@ -519,7 +524,15 @@ holon models-dev validate        # 校验检入的快照和产物
 holon models-dev audit           # 按快照审计提供商映射
 holon models-dev audit --json    # 机器可读的映射审计报告
 holon models-dev refresh         # 拉取上游并重新生成产物
+holon models-dev validate --json # 输出单个结果对象，而不是文本摘要
+holon --json models-dev refresh  # 全局标志可以写在子命令之前
 ```
+
+`validate` 和 `refresh` 接受顶层全局 `--json`。此时它们向 stdout 输出单个结果对象，
+拉取提示等进度信息改写到 stderr。结果对象包含 `valid: true`、模型与提供商映射计数，
+以及 `warnings` 数组：Holon 仍在映射、但快照中已不存在的 models.dev ID 会以
+`code: stale_mapping` 出现在该数组中，不会导致生成或校验失败。拉取、解析或校验真正
+失败时，命令以非零退出码结束，且不输出结果对象。
 
 `refresh` 和 `validate` 面向仓库中检入的 `models.dev/` 文件，供 Holon 开发和
 发布自动化使用。运行时模型目录见[支持的模型](/zh-CN/reference/models.md)。

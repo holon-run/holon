@@ -33,6 +33,12 @@ budget (default 64 KiB, maximum 1 MiB, including the receipt). `--follow` alone
 follows briefs; `--cursor` resumes after a conversation stream checkpoint without
 replaying the initial text snapshot. Reset/gap requires a fresh snapshot.
 
+`holon tail` accepts the top-level global `--json` flag before or after the
+subcommand. The brief snapshot is a JSON array and opt-in observation is NDJSON
+with or without it; nothing is wrapped in an extra envelope. When the `end`
+receipt reports `stop_reason: reset_required`, the process exits with code `1`,
+so a reset is detectable from the receipt or from the exit status alone.
+
 Reads select output types, not tasks: one agent's tasks may be mixed. They do not
 expose raw transcript, reasoning or tool trace, but are not an isolation or
 redaction guarantee. Reads never prompt/wake/stop the observed agent or consume
@@ -578,7 +584,17 @@ holon models-dev validate        # validate the checked-in snapshot and artifact
 holon models-dev audit           # audit provider mappings against the snapshot
 holon models-dev audit --json    # machine-readable mapping audit report
 holon models-dev refresh         # fetch upstream and regenerate the artifact
+holon models-dev validate --json # one result object instead of the text summary
+holon --json models-dev refresh  # the global flag may precede the subcommand
 ```
+
+`validate` and `refresh` accept the top-level global `--json` flag. They then
+print one result object to stdout and send progress lines such as the fetch
+notice to stderr. The object reports `valid: true`, model and provider mapping
+counts, and a `warnings` array: a models.dev ID that Holon still maps but the
+snapshot no longer lists appears there with `code: stale_mapping`, and neither
+generation nor validation fails because of it. A failed fetch, parse, or
+validation exits non-zero without printing a result object.
 
 `refresh` and `validate` target the repository's checked-in `models.dev/`
 files and are intended for Holon development and release automation. See
