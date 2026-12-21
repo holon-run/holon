@@ -669,10 +669,9 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
     Some(match (*head, tail) {
         // Interactive or long-running entry points never produce one JSON result.
         ("serve" | "tui", []) => Unsupported,
-        // Text-first commands; JSON schemas are defined in a later phase.
-        ("prompt" | "tail" | "transcript" | "control" | "memory-index", _) => Unsupported,
+        // Text-first command; a JSON schema is defined in a later phase.
+        ("memory-index", _) => Unsupported,
         ("debug", ["latency" | "prompt"]) => Unsupported,
-        ("models-dev", ["refresh" | "validate"]) => Unsupported,
         ("config", ["credentials", "oauth", ..]) => Unsupported,
         // `--output auto|json|text` families.
         ("docs", _) => OutputFormat,
@@ -696,11 +695,12 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
             | "scheduler-recovery-fixture"
             | "scheduler-restart-fixture"],
         ) => Contract,
-        ("models-dev", ["audit" | "coverage"]) => Contract,
+        ("models-dev", _) => Contract,
         // Everything else already writes JSON/NDJSON by default.
         (
             "context" | "commands" | "events" | "queue" | "task" | "skills" | "template" | "inbox"
-            | "connector" | "config" | "agent" | "timer" | "workspace" | "work-item",
+            | "connector" | "config" | "agent" | "timer" | "workspace" | "work-item" | "prompt"
+            | "tail" | "transcript" | "control",
             _,
         ) => Native,
         _ => return None,

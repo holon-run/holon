@@ -18,6 +18,14 @@ fn json_flag_is_global_across_the_command_tree() {
         (&["config"][..], &["schema"][..]),
         (&["timer"][..], &["get", "timer-1"][..]),
         (&["agent"][..], &["timezone", "set", "UTC"][..]),
+        (&["prompt"][..], &["--agent", "main", "hello"][..]),
+        (&["control"][..], &["stop", "--agent", "main"][..]),
+        (&["transcript"][..], &["--agent", "main"][..]),
+        (
+            &["tail"][..],
+            &["--agent", "main", "--include-progress"][..],
+        ),
+        (&["models-dev"][..], &["validate"][..]),
     ] {
         let leading = [vec!["holon", "--json"], group.to_vec(), leaf.to_vec()].concat();
         let trailing = [vec!["holon"], group.to_vec(), leaf.to_vec(), vec!["--json"]].concat();
@@ -125,6 +133,13 @@ fn json_output_support_classifies_each_output_family() {
         &["agent", "timezone", "set"],
         &["timer", "create"],
         &["workspace", "repair"],
+        // #5646 phase two: native single-object/array results.
+        &["prompt"],
+        &["control", "start"],
+        &["control", "stop"],
+        &["control", "abort"],
+        &["transcript"],
+        &["tail"],
     ] {
         assert_eq!(json_output_support(path), Native, "{path:?}");
     }
@@ -157,20 +172,16 @@ fn json_output_support_classifies_each_output_family() {
         &["debug", "runtime-db", "audit"],
         &["models-dev", "audit"],
         &["models-dev", "coverage"],
+        &["models-dev", "refresh"],
+        &["models-dev", "validate"],
     ] {
         assert_eq!(json_output_support(path), Contract, "{path:?}");
     }
     for path in [
         &["serve"][..],
         &["tui"],
-        &["prompt"],
-        &["tail"],
-        &["transcript"],
-        &["control"],
         &["debug", "latency"],
         &["debug", "prompt"],
-        &["models-dev", "refresh"],
-        &["models-dev", "validate"],
         &["config", "credentials", "oauth", "login"],
     ] {
         assert_eq!(json_output_support(path), Unsupported, "{path:?}");
@@ -211,12 +222,12 @@ fn unsupported_json_request_is_rejected_before_any_handler() {
     assert!(reject_unsupported_json(&["serve"], false).is_ok());
     assert!(reject_unsupported_json(&["agent", "list"], true).is_ok());
 
-    let error = reject_unsupported_json(&["models-dev", "refresh"], true)
+    let error = reject_unsupported_json(&["memory-index", "rebuild"], true)
         .expect_err("--json without a JSON contract is a usage error");
     assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     assert_eq!(
         error.to_string().trim_end(),
-        "error: --json is not supported for `models-dev refresh`; omit --json"
+        "error: --json is not supported for `memory-index rebuild`; omit --json"
     );
     assert_eq!(error.exit_code(), 2);
 }

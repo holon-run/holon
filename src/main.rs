@@ -381,13 +381,19 @@ async fn run_runtime_command(
                     client.agent_briefs(&agent, options.limit).await?,
                 )?)
             } else {
-                holon::tail::observe(
+                let stop_reason = holon::tail::observe_with_stop_reason(
                     &client,
                     &agent,
                     &options,
                     &mut holon::tail::stdout::Stdout::new()?,
                 )
-                .await
+                .await?;
+                // The receipt already reports `reset_reason`; a reset means the
+                // stream was not consumed continuously, so it is not a success.
+                if stop_reason == holon::tail::RESET_REQUIRED {
+                    return Err(CliDiagnosticReported.into());
+                }
+                Ok(())
             }
         }
         Commands::Transcript { limit, agent } => {
@@ -3052,6 +3058,24 @@ fn filter_scheduler_recovery_report(
     Ok(())
 }
 
+/// A models.dev ID that Holon maps but the fetched snapshot no longer lists.
+/// It is reported as a warning: generation and validation still succeed.
+fn stale_mapping_warnings(
+    stale: &[holon::model_catalog::models_dev::MappedProviderEntry],
+) -> Vec<serde_json::Value> {
+    stale
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "code": "stale_mapping",
+                "message": "models.dev ID not in snapshot",
+                "models_dev_id": entry.models_dev_id,
+                "holon_provider_id": entry.holon_provider_id,
+            })
+        })
+        .collect()
+}
+
 async fn handle_models_dev_command(json: bool, command: ModelsDevCommands) -> Result<()> {
     use holon::model_catalog::models_dev::{
         audit_mappings, generate_artifact, parse_snapshot, MappingAuditReport, ProviderMapping,
@@ -3083,7 +3107,16 @@ async fn handle_models_dev_command(json: bool, command: ModelsDevCommands) -> Re
                     canonical
                 }
             };
-            println!("Fetching models.dev snapshot from {url} …");
+            // Progress is diagnostic: under `--json` it goes to stderr so stdout
+            // holds only the result object.
+            let progress = |message: std::fmt::Arguments<'_>| {
+                if json {
+                    eprintln!("{message}");
+                } else {
+                    println!("{message}");
+                }
+            };
+            progress(format_args!("Fetching models.dev snapshot from {url} …"));
             let response = reqwest::get(&url)
                 .await
                 .map_err(|e| anyhow!("failed to fetch models.dev snapshot: {e}"))?;
@@ -3191,6 +3224,31 @@ async fn handle_models_dev_command(json: bool, command: ModelsDevCommands) -> Re
             std::fs::write(&summary_path, &summary)
                 .map_err(|e| anyhow!("failed to write refresh summary: {e}"))?;
 
+            if json {
+                // Stale mappings are a warning, not a failed generation.
+                print_json(&serde_json::json!({
+                    "valid": true,
+                    "model_count": generated.artifact.model_count(),
+                    "mapped_providers": report.mapped.len(),
+                    "unmapped_upstream_providers": report.unmapped_upstream.len(),
+                    "stale_mappings": report.stale_holon.len(),
+                    "supplement": {
+                        "model_count": update.supplement.models.len(),
+                        "drafted": update.drafted.len(),
+                        "retained": update.retained.len(),
+                        "removed": update.removed.len(),
+                        "deferred": update.deferred.len(),
+                    },
+                    "paths": {
+                        "snapshot": snapshot_path,
+                        "artifact": artifact_path,
+                        "supplement": supplement_path,
+                        "summary": summary_path,
+                    },
+                    "warnings": stale_mapping_warnings(&report.stale_holon),
+                }))?;
+                return Ok(());
+            }
             println!("Snapshot  → {}", snapshot_path.display());
             println!(
                 "Artifact  → {} ({} models)",
@@ -3240,23 +3298,25 @@ async fn handle_models_dev_command(json: bool, command: ModelsDevCommands) -> Re
             let snapshot =
                 parse_snapshot(&raw_json).map_err(|e| anyhow!("failed to parse snapshot: {e}"))?;
             let report = audit_mappings(&snapshot, &ProviderMapping::default_mappings());
-            println!("Artifact valid ({} models)", artifact.model_count());
-            println!(
-                "Audit: mapped={}, unmapped={}, stale={}",
-                report.mapped.len(),
-                report.unmapped_upstream.len(),
-                report.stale_holon.len()
-            );
-            if !report.stale_holon.is_empty() {
-                eprintln!(
-                    "WARNING: {} stale mapping(s) need attention",
+            if !json {
+                println!("Artifact valid ({} models)", artifact.model_count());
+                println!(
+                    "Audit: mapped={}, unmapped={}, stale={}",
+                    report.mapped.len(),
+                    report.unmapped_upstream.len(),
                     report.stale_holon.len()
                 );
+                if !report.stale_holon.is_empty() {
+                    eprintln!(
+                        "WARNING: {} stale mapping(s) need attention",
+                        report.stale_holon.len()
+                    );
+                }
             }
             let explicitly_required = supplement_path.is_some();
             let supplement_path =
                 supplement_path.unwrap_or_else(|| input_dir.join("supplemental_catalog.json"));
-            if explicitly_required || supplement_path.exists() {
+            let supplement_model_count = if explicitly_required || supplement_path.exists() {
                 let raw = std::fs::read_to_string(&supplement_path)
                     .map_err(|e| anyhow!("failed to read supplement: {e}"))?;
                 let supplement = holon::model_catalog::models_dev::ModelsDevSupplement::parse(&raw)
@@ -3267,7 +3327,25 @@ async fn handle_models_dev_command(json: bool, command: ModelsDevCommands) -> Re
                 supplement
                     .apply_to(&mut catalog)
                     .map_err(|e| anyhow!("supplement validation failed: {e}"))?;
-                println!("Supplement valid ({} models)", supplement.models.len());
+                if !json {
+                    println!("Supplement valid ({} models)", supplement.models.len());
+                }
+                Some(supplement.models.len())
+            } else {
+                None
+            };
+            if json {
+                // Emitted only after every check passed; a failure exits non-zero
+                // without a partial success object.
+                print_json(&serde_json::json!({
+                    "valid": true,
+                    "artifact_model_count": artifact.model_count(),
+                    "mapped_providers": report.mapped.len(),
+                    "unmapped_upstream_providers": report.unmapped_upstream.len(),
+                    "stale_mappings": report.stale_holon.len(),
+                    "supplement_model_count": supplement_model_count,
+                    "warnings": stale_mapping_warnings(&report.stale_holon),
+                }))?;
             }
             Ok(())
         }

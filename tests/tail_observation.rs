@@ -548,6 +548,83 @@ async fn retention_reset_on_stream_attachment_is_an_explicit_receipt() -> Result
     Ok(())
 }
 
+/// A reset stream is not a completed observation: the CLI keeps the end
+/// receipt as the diagnosis and must not report success through its exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tail_follow_reset_required_exits_non_zero_after_the_end_receipt() -> Result<()> {
+    let _guard = REAL_SERVER.lock().await;
+    let (host, base, server) = support::spawn_server().await?;
+    seed(&host)?;
+    let client = LocalClient::remote(host.config().as_ref().clone(), base.clone(), "test-token")?;
+    let snapshot: Value = client
+        .get_json("/agents/default/conversation?limit=20")
+        .await?;
+    let cursor = snapshot["snapshot_cursor"]
+        .as_str()
+        .expect("snapshot cursor")
+        .to_owned();
+    append_progress(&host, "round-two", "new progress")?;
+    append_progress(&host, "round-three", "more progress")?;
+    let head = host
+        .runtime_db()
+        .audit_events()
+        .max_event_seq(Some("default"))?;
+    host.runtime_db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO audit_event_retention_watermarks (scope_key, oldest_retained_seq)
+             VALUES ('agent:default', ?1)",
+            [i64::try_from(head)?],
+        )?;
+        Ok(())
+    })?;
+
+    let home = tempfile::tempdir()?;
+    // The CLI reaches the server over HTTP. The unix-socket stream transport
+    // cannot yet surface a non-2xx stream response: it would report the reset
+    // as an open timeout instead of the end receipt.
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
+    command
+        .env_clear()
+        .env("HOME", home.path())
+        .env("HOLON_HOME", home.path())
+        .env(
+            "HOLON_SOCKET_PATH",
+            home.path().join("run").join("missing.sock"),
+        )
+        .env("HOLON_HTTP_ADDR", base.trim_start_matches("http://"))
+        .env("HOLON_CONTROL_TOKEN", "test-token")
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .kill_on_drop(true)
+        .args([
+            "--json", "tail", "--agent", "default", "--follow", "--cursor", &cursor,
+        ]);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .expect("tail --follow should end after its end receipt")?;
+    server.abort();
+    host.shutdown().await?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostics = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+    let stream = records(output.stdout.as_slice());
+    let Some(end) = stream.last() else {
+        panic!("tail should end with a receipt\n{diagnostics}");
+    };
+    assert_eq!(end["type"], "end", "{diagnostics}");
+    assert_eq!(end["stop_reason"], "reset_required", "{diagnostics}");
+    assert_eq!(
+        end["reset_reason"], "conversation_reset_required",
+        "{diagnostics}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a reset stream is not a completed observation\n{diagnostics}"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_turn_resume_exposes_a_bounded_window_not_a_false_gap() -> Result<()> {
     let _guard = REAL_SERVER.lock().await;
