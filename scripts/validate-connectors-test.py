@@ -160,29 +160,29 @@ class CatalogValidationTests(unittest.TestCase):
             ],
         )
         self.assertEqual(sorted(connectors["billing"]), ["1.0.0", "2.0.0"])
-        self.assertEqual(sorted(connectors["agentinbox-github-mcp"]), ["0.1.0"])
-        self.assertEqual(sorted(connectors["agentinbox-email-mcp"]), ["0.1.0"])
-        self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.1.0"])
-        self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.1.0"])
+        self.assertEqual(sorted(connectors["agentinbox-github-mcp"]), ["0.2.0"])
+        self.assertEqual(sorted(connectors["agentinbox-email-mcp"]), ["0.2.0"])
+        self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.2.0"])
+        self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.2.0"])
 
-        github = connectors["agentinbox-github-mcp"]["0.1.0"]
+        github = connectors["agentinbox-github-mcp"]["0.2.0"]
         self.assertEqual(github["protocol"], "mcp")
         self.assertEqual(github["command"], "npx")
         self.assertEqual(
             github["args"],
-            ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+            ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"],
         )
         self.assertEqual(
             [(slot["name"], slot["env"], slot.get("required", "true")) for slot in github["credentials"]],
             [("githubToken", "GITHUB_TOKEN", "false")],
         )
 
-        email = connectors["agentinbox-email-mcp"]["0.1.0"]
+        email = connectors["agentinbox-email-mcp"]["0.2.0"]
         self.assertEqual(email["protocol"], "mcp")
         self.assertEqual(email["command"], "npx")
         self.assertEqual(
             email["args"],
-            ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+            ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"],
         )
         self.assertEqual(
             [field["name"] for field in email["config"]],
@@ -200,24 +200,24 @@ class CatalogValidationTests(unittest.TestCase):
             ],
         )
 
-        telegram = connectors["agentinbox-telegram-mcp"]["0.1.0"]
+        telegram = connectors["agentinbox-telegram-mcp"]["0.2.0"]
         self.assertEqual(telegram["protocol"], "mcp")
         self.assertEqual(telegram["command"], "npx")
         self.assertEqual(
             telegram["args"],
-            ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"],
+            ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"],
         )
         self.assertEqual(
             [(slot["name"], slot["env"], slot.get("required", "true")) for slot in telegram["credentials"]],
             [("botToken", "TELEGRAM_BOT_TOKEN", "true")],
         )
 
-        feishu = connectors["agentinbox-feishu-mcp"]["0.1.0"]
+        feishu = connectors["agentinbox-feishu-mcp"]["0.2.0"]
         self.assertEqual(feishu["protocol"], "mcp")
         self.assertEqual(feishu["command"], "npx")
         self.assertEqual(
             feishu["args"],
-            ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"],
+            ["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"],
         )
         self.assertEqual([field["name"] for field in feishu["config"]], ["feishuApiBase"])
         feishu_region = feishu["config"][0]
@@ -667,6 +667,79 @@ class HistoryValidationTests(unittest.TestCase):
         result = self.validator("--base", self.base)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("historical connector file was deleted", result.stderr)
+
+    def test_history_check_allows_only_retired_agentinbox_0_1_0_migration(self) -> None:
+        # Simulate a base repo that starts with the superseded 0.1.0 directories.
+        for connector_id in (
+            "agentinbox-email-mcp",
+            "agentinbox-feishu-mcp",
+            "agentinbox-github-mcp",
+            "agentinbox-telegram-mcp",
+        ):
+            v02 = self.catalog / connector_id / "0.2.0"
+            v01 = self.catalog / connector_id / "0.1.0"
+            shutil.copytree(v02, v01)
+            manifest = (v01 / "connector.yaml").read_text(encoding="utf-8")
+            (v01 / "connector.yaml").write_text(
+                manifest.replace("version: 0.2.0", "version: 0.1.0").replace("@0.2.0", "@0.1.0"),
+                encoding="utf-8",
+            )
+            shutil.rmtree(v02)
+        self.run_git("add", "-A", "connectors")
+        self.run_git("commit", "-m", "seed 0.1.0 baseline")
+        v01_base = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.root, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        # In-place modification of a retired 0.1.0 file is still forbidden.
+        readme = self.catalog / "agentinbox-github-mcp/0.1.0/README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "edited\n", encoding="utf-8")
+        self.run_git("add", "connectors")
+        self.run_git("commit", "-m", "edit retired 0.1.0 in place")
+        edited = self.validator("--base", v01_base)
+        self.assertNotEqual(edited.returncode, 0)
+        self.assertIn("historical connector content changed", edited.stderr)
+
+        # Reset and replace the four retired 0.1.0 directories with 0.2.0.
+        self.run_git("reset", "--hard", v01_base)
+        for connector_id in (
+            "agentinbox-email-mcp",
+            "agentinbox-feishu-mcp",
+            "agentinbox-github-mcp",
+            "agentinbox-telegram-mcp",
+        ):
+            v01 = self.catalog / connector_id / "0.1.0"
+            v02 = self.catalog / connector_id / "0.2.0"
+            shutil.copytree(v01, v02)
+            manifest = (v02 / "connector.yaml").read_text(encoding="utf-8")
+            (v02 / "connector.yaml").write_text(
+                manifest.replace("version: 0.1.0", "version: 0.2.0").replace("@0.1.0", "@0.2.0"),
+                encoding="utf-8",
+            )
+            shutil.rmtree(v01)
+        self.run_git("add", "-A", "connectors")
+        self.run_git("commit", "-m", "migrate retired 0.1.0 to 0.2.0")
+        migrated = self.validator("--base", v01_base)
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        v02_base = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.root, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        # Deleting a non-allowlisted 0.2.0 version (even when adding 0.3.0) stays rejected.
+        v02 = self.catalog / "agentinbox-github-mcp/0.2.0"
+        v03 = self.catalog / "agentinbox-github-mcp/0.3.0"
+        shutil.copytree(v02, v03)
+        manifest = (v03 / "connector.yaml").read_text(encoding="utf-8")
+        (v03 / "connector.yaml").write_text(
+            manifest.replace("version: 0.2.0", "version: 0.3.0").replace("@0.2.0", "@0.3.0"),
+            encoding="utf-8",
+        )
+        shutil.rmtree(v02)
+        self.run_git("add", "-A", "connectors")
+        self.run_git("commit", "-m", "delete non-allowlisted 0.2.0")
+        rejected = self.validator("--base", v02_base)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("historical connector file was deleted", rejected.stderr)
 
 
 if __name__ == "__main__":

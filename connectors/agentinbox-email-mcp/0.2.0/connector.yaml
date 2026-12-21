@@ -1,15 +1,15 @@
 formatVersion: 1
 id: agentinbox-email-mcp
-version: 0.1.0
+version: 0.2.0
 name: Email MCP
-summary: Official read-only IMAP email MCP server for incoming mail events, message reading, and attachment inspection (@holon-run/agentinbox-plugin-email@0.1.0).
+summary: Official read-only IMAP email MCP server for incoming mail events, message reading, and attachment inspection (@holon-run/agentinbox-plugin-email@0.2.0).
 description: README.md
 protocol: mcp
 transport: stdio
 command: npx
 args:
   - -y
-  - '@holon-run/agentinbox-plugin-email@0.1.0'
+  - '@holon-run/agentinbox-plugin-email@0.2.0'
 config:
   - name: emailProvider
     type: enum

@@ -1,19 +1,20 @@
-# Telegram Bot MCP (0.1.0)
+# Telegram Bot MCP (0.2.0)
 
 Official MCP stdio server definition backed by
-`@holon-run/agentinbox-plugin-telegram@0.1.0` (`agentinbox-telegram-mcp`),
-providing exclusive single-consumer `telegram.bot.updates` ingestion and
-Telegram Bot API message/file reply tools.
+`@holon-run/agentinbox-plugin-telegram@0.2.0` (`agentinbox-telegram-mcp`),
+providing standard MCP Events Push `telegram.bot.updates` ingestion backed by a
+single shared `getUpdates` long-polling loop per bot instance and Telegram Bot
+API message/file reply tools.
 
 ## Launch command & prerequisites
 
 - **Command**: `npx`
-- **Arguments**: `-y`, `@holon-run/agentinbox-plugin-telegram@0.1.0`
+- **Arguments**: `-y`, `@holon-run/agentinbox-plugin-telegram@0.2.0`
 - **Prerequisites**: Node.js (`^22.23.4 || ^24.22.1 || >=26.12.1`) and `npx`
   available on the host `PATH`.
 - **Execution & network notice**: Installing or configuring this definition
   never spawns a subprocess, downloads npm packages, or grants agent tools.
-  Approving launch executes `npx -y @holon-run/agentinbox-plugin-telegram@0.1.0`
+  Approving launch executes `npx -y @holon-run/agentinbox-plugin-telegram@0.2.0`
   directly without a shell from a clean subprocess environment; on first launch
   (or when the npm cache is cold), `npx` may contact the npm registry to
   download the pinned package and execute local code. Holon never silently
@@ -38,9 +39,13 @@ containing `fields.botToken`.
 
 ## Provided events & tools
 
-- **Events** (`io.modelcontextprotocol/events`, Exclusive Single-Consumer
-  Contract v1, `offset` recovery): `telegram.bot.updates`. Do not run competing
-  pollers or a Telegram webhook for the same bot alongside this collector.
+- **Events** (`io.modelcontextprotocol/events`, standard MCP Events Push over
+  `events/stream`, `delivery: ["push"]`, best-effort shared `getUpdates`
+  long-polling per bot instance): `telegram.bot.updates`. Run one dedicated
+  connector instance per bot token; do not run competing pollers, another plugin
+  version, or a Telegram webhook for the same bot alongside this instance.
+  Version `0.2.0` exposes standard `events/stream` only and removes legacy
+  `events/resolve` / `events/collect` methods.
 - **Tools**: `send_message`, `edit_message`, `delete_message`, `get_chat`,
   `set_message_reaction`, `send_document`, `download_file`.
 
@@ -50,7 +55,7 @@ containing `fields.botToken`.
    does not launch `npx` or grant access):
 
    ```sh
-   holon config connector install agentinbox-telegram-mcp --version 0.1.0
+   holon config connector install agentinbox-telegram-mcp --version 0.2.0
    ```
 
 2. **Store a host credential profile** (pipe from your secret manager rather
@@ -65,7 +70,7 @@ containing `fields.botToken`.
 
    ```sh
    holon config connector add telegram-bot \
-     --package agentinbox-telegram-mcp@0.1.0 \
+     --package agentinbox-telegram-mcp@0.2.0 \
      --credential telegram-local
    ```
 
