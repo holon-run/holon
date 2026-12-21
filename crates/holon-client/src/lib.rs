@@ -277,6 +277,10 @@ pub struct LocalHttpError {
     pub retryable: Option<bool>,
     pub context: std::collections::BTreeMap<String, String>,
     pub correlation: Box<RuntimeErrorContext>,
+    /// Top-level error-envelope fields outside the fixed envelope, kept as
+    /// sent by the server (for example a 409 `reason`); empty when the body
+    /// was not a JSON error envelope.
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl LocalHttpError {
@@ -2567,6 +2571,10 @@ struct ParsedHttpResponseHead {
 
 #[derive(Debug, Deserialize)]
 struct ErrorPayload {
+    /// Declared only so the fixed `ok` field stays out of `extensions`.
+    #[allow(dead_code)]
+    #[serde(default)]
+    ok: bool,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -2581,6 +2589,8 @@ struct ErrorPayload {
     context: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     correlation: Box<RuntimeErrorContext>,
+    #[serde(flatten)]
+    extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -2884,6 +2894,10 @@ fn decode_or_error(status_code: u16, body: Vec<u8>, path: &str) -> Result<Vec<u8
         .as_ref()
         .map(|value| value.correlation.clone())
         .unwrap_or_default();
+    let extensions = payload
+        .as_ref()
+        .map(|value| value.extensions.clone())
+        .unwrap_or_default();
     Err(LocalHttpError {
         path: path.to_string(),
         status_code,
@@ -2894,6 +2908,7 @@ fn decode_or_error(status_code: u16, body: Vec<u8>, path: &str) -> Result<Vec<u8
         retryable,
         context,
         correlation,
+        extensions,
     }
     .into())
 }

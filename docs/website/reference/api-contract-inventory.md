@@ -150,8 +150,8 @@ Known stable error `code` values:
 
 `crates/holon-client/src/lib.rs` decodes this envelope compatibly: it requires only `error` for
 display and preserves optional `code` and `hint` in `LocalHttpError`. Unknown
-extension fields are ignored by the client unless a caller inspects the raw
-response directly.
+top-level extension fields are kept as sent in `LocalHttpError.extensions` for callers that
+read them by key; they are not added to the displayed error text.
 
 ## Endpoint inventory
 

@@ -143,8 +143,8 @@ order: 25
 | `remote_skill_install_timeout` | `504` | 远程 skill 安装器超时。 |
 
 `crates/holon-client/src/lib.rs` 以兼容方式解码该信封：显示时只要求 `error`，并在
-`LocalHttpError` 中保留可选的 `code` 和 `hint`。除非调用方直接检查原始响应，
-否则客户端会忽略未知扩展字段。
+`LocalHttpError` 中保留可选的 `code` 和 `hint`。未知的顶层扩展字段会原样保留在
+`LocalHttpError.extensions` 中，供调用方按 key 读取；这些字段不会加入错误显示文本。
 
 ## 端点清单
 
