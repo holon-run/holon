@@ -643,7 +643,7 @@ job that reached its logical terminal state (the identity is no longer admitted
 and is hidden from the normal roster) while physical cleanup could not be
 proven and durable blocker evidence remains for operator recovery. When a job
 is parked in `needs_attention` or `quarantined`, inspect `job.required_input`
-(and `job.quarantine_evidence` when quarantined) for the operator decision
+(and `job.quarantine` when quarantined) for the operator decision
 needed.
 
 **`POST /api/control/agents/:id/deletion/resolve`** — Resolve a stopped deletion
