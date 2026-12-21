@@ -15,7 +15,7 @@ use crate::{
         ProviderThrottleKind, ProviderTurnResponse,
     },
     runtime_db::provider_admission::{
-        quota_scope, ProviderAdmissionLease, ProviderAdmissionScope, ProviderCooldownCause,
+        quota_scopes, ProviderAdmissionLease, ProviderAdmissionScope, ProviderCooldownCause,
         ProviderCooldownPolicy, ProviderDispatchPause, ProviderQueueParking,
         ProviderRecoveryAdmissionPreview, ProviderRecoveryBinding, ProviderRecoveryBudgetKind,
         ProviderRecoveryBudgetState, ProviderRecoveryDispatch, ProviderRecoveryDispatchAdmission,
@@ -1440,11 +1440,13 @@ impl RuntimeHandle {
                 "request",
                 &format!("{path}:{}", route.route_ref.as_string()),
             )?;
-            let quota = provider
+            let quota_scopes_for_route = provider
                 .provider
                 .quota_identity()
                 .as_ref()
-                .map(|identity| quota_scope(identity, &route.route_ref.as_string()));
+                .map(|identity| quota_scopes(identity, &route.route_ref.as_string()))
+                .unwrap_or_default();
+            let quota = quota_scopes_for_route.first().cloned();
             let payment = ProviderAdmissionScope::candidate(&format!(
                 "{path}:{}:{:?}",
                 route.route_ref.as_string(),
@@ -1455,7 +1457,7 @@ impl RuntimeHandle {
                 route.route_ref.as_string(),
                 quota.as_ref().map(ProviderAdmissionScope::key)
             ))?;
-            let mut scopes: Vec<_> = quota.iter().cloned().collect();
+            let mut scopes = quota_scopes_for_route;
             scopes.extend([
                 connection.clone(),
                 request.clone(),

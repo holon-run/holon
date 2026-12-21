@@ -44,6 +44,26 @@ pub(crate) fn quota_scope(
     ProviderAdmissionScope::quota_key(key)
 }
 
+pub(crate) fn quota_scopes(
+    identity: &ProviderQuotaIdentity,
+    model_ref: &str,
+) -> Vec<ProviderAdmissionScope> {
+    let current = quota_scope(identity, model_ref);
+    if matches!(
+        identity.confidence,
+        crate::provider::ProviderQuotaIdentityConfidence::Coarse
+    ) {
+        vec![
+            current,
+            ProviderAdmissionScope::quota_key(
+                serde_json::to_string(identity).expect("quota identity is serializable"),
+            ),
+        ]
+    } else {
+        vec![current]
+    }
+}
+
 impl RuntimeDb {
     pub fn record_provider_quota_failure(
         &self,

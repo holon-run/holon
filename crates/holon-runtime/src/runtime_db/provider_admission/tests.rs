@@ -26,6 +26,33 @@ fn quota_scope_reads_the_existing_serialized_incident_key() -> Result<()> {
 }
 
 #[test]
+fn quota_scopes_keep_legacy_coarse_incidents_blocking_after_upgrade() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = RuntimeDb::open_and_migrate(
+        &dir.path().join("runtime.sqlite"),
+        &dir.path().join("runtime.lock"),
+    )?;
+    let now: DateTime<Utc> = "2026-10-24T17:00:00Z".parse()?;
+    let deadline = now + Duration::hours(8);
+    let identity = ProviderQuotaIdentity::coarse("provider", "shared-key");
+    let legacy_key = serde_json::to_string(&identity)?;
+    db.record_provider_quota_failure(
+        &legacy_key,
+        "legacy-coarse-incident",
+        &timestamp(now),
+        Some(&timestamp(deadline)),
+        "rate_limited",
+        "test/model-a",
+    )?;
+
+    let blocked = db
+        .provider_admission_blocked(&quota_scopes(&identity, "test/model-b"), now)?
+        .context("legacy coarse incident must block admission after upgrade")?;
+    assert_eq!(blocked.not_before, deadline);
+    Ok(())
+}
+
+#[test]
 fn credential_failure_event_is_sanitized_and_carries_route_and_status() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = RuntimeDb::open_and_migrate(
