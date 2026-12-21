@@ -1306,7 +1306,12 @@ impl AgentProvider for CompletionReportCleanupProvider {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         if *calls > 1 {
-            for name in ["ExecCommand", "ApplyPatch", "CreateWorkItem", "ListTasks"] {
+            for name in [
+                "ExecCommand",
+                "ApplyPatch",
+                "CreateWorkItem",
+                "MemorySearch",
+            ] {
                 assert!(
                     request.tools.iter().any(|tool| tool.name == name),
                     "ordinary tool {name} must remain available during the report"

@@ -1787,7 +1787,12 @@ impl AgentProvider for WaitForFinalReportProvider {
                     | WaitForFinalReportScenario::NestedLifecycleCorrective
             )
         {
-            for name in ["ExecCommand", "ApplyPatch", "CreateWorkItem", "ListTasks"] {
+            for name in [
+                "ExecCommand",
+                "ApplyPatch",
+                "CreateWorkItem",
+                "MemorySearch",
+            ] {
                 assert!(
                     request.tools.iter().any(|tool| tool.name == name),
                     "ordinary tool {name} must remain available during the wait report"
