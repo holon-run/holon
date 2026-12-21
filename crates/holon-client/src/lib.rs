@@ -497,15 +497,37 @@ impl LocalClient {
         &self,
         parent_agent_id: &str,
     ) -> Result<Vec<AgentListEntry>> {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("parent", parent_agent_id)
-            .finish();
-        self.get_control_json(&format!("/agents/list?{query}"))
+        self.list_agent_entries_filtered(Some(parent_agent_id), None, false)
             .await
     }
 
+    pub async fn list_agent_entries_filtered(
+        &self,
+        lineage_parent: Option<&str>,
+        supervisor_id: Option<&str>,
+        include_all: bool,
+    ) -> Result<Vec<AgentListEntry>> {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(lineage_parent) = lineage_parent {
+            serializer.append_pair("lineage_parent", lineage_parent);
+        }
+        if let Some(supervisor_id) = supervisor_id {
+            serializer.append_pair("supervisor_id", supervisor_id);
+        }
+        if include_all {
+            serializer.append_pair("all", "true");
+        }
+        let query = serializer.finish();
+        let path = if query.is_empty() {
+            "/agents/list".to_string()
+        } else {
+            format!("/agents/list?{query}")
+        };
+        self.get_control_json(&path).await
+    }
+
     pub async fn operator_agent_tree(&self) -> Result<AgentTreeProjection> {
-        self.get_json("/control/agents/tree").await
+        self.get_control_json("/control/agents/tree").await
     }
 
     pub async fn agent_detail(&self, agent_id: &str) -> Result<AgentDetail> {

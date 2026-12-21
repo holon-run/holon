@@ -51,7 +51,7 @@ full agent status 读模型已弃用（#5336）。在历史队列规模大的 ag
 | `active_wait_conditions` | `GET /agents/{id}/state` → `waits`（精简子集：无 `waiting_for`、完整 `wake_sources` 派生与 continuation 载荷） |
 | `active_external_triggers` | `GET /agents/{id}/state` → `external_triggers` |
 | `execution` 工作区数据 | `GET /agents/{id}/state` → `workspace`（精简工作区列表） |
-| `active_children` | `GET /agents/{id}/subagents`；CLI：`holon agent list --parent <id>`（compact 的 `active_children` 恒为空） |
+| `active_children` | `GET /agents/list?supervisor_id=<id>`（control-plane 直接监督子项；observer 名册折叠抽屉为 `GET /agents/{id}/subagents`）；CLI：`holon agent list --supervisor <id\|self>` 查询直接受监督子 Agent（含空闲子项）、`holon agent list --parent <id\|self>` 按规范血缘父节点过滤、`holon agent list --all` 包含存活的非 hot 可见条目，或用 `holon agent tree`（仅 operator 模式）查询规范血缘树（compact 的 `active_children` 恒为空） |
 | `closure` | compact `closure`（子集：无 `work_signal` / `evidence` 细节） |
 | `provider_cooldown_wait` | compact `agent.provider_cooldown_wait` |
 | summary 构建背后的队列处置数据 | `GET /control/agents/{id}/queue/dispositions`（分页，control 权限） |

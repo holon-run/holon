@@ -33,8 +33,8 @@
       "title": "Holon Local Apps & SDK Boundary"
     },
     {
-      "chars": 10196,
-      "estimated_tokens": 2624,
+      "chars": 10416,
+      "estimated_tokens": 2679,
       "slug": "agents",
       "title": "Multi-Agent Delegation, Observation, and Cleanup"
     },

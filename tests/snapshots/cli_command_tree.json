@@ -594,7 +594,35 @@
     "positionals": [],
     "flags": [
       {
+        "long": "all",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
         "long": "parent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "supervisor",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -916,6 +944,24 @@
       }
     ],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.tree",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {

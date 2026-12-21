@@ -676,7 +676,7 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
         // `--output auto|json|text` families.
         ("docs", _) => OutputFormat,
         ("work-item", ["list"]) => OutputFormat,
-        ("agent", ["send" | "invoke" | "enqueue"]) => OutputFormat,
+        ("agent", ["list" | "tree" | "send" | "invoke" | "enqueue"]) => OutputFormat,
         ("memory", ["search" | "get"]) => OutputFormat,
         ("timer", ["get"]) => OutputFormat,
         ("workspace", ["status" | "switch"]) => OutputFormat,
@@ -2444,11 +2444,32 @@ pub struct AgentCreateOptions {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommands {
+    /// List visible agents with optional canonical lineage or direct supervision filters
     List {
-        /// Filter to direct children of this parent agent; `self` means the
-        /// current caller in agent mode.
-        #[arg(long)]
+        /// Filter to direct canonical lineage children of this parent agent
+        /// (same lineage source as `holon agent tree`; never returns supervision-only children).
+        /// `self` means the current caller in agent mode.
+        #[arg(long, value_name = "AGENT_ID")]
         parent: Option<String>,
+        /// Filter to direct supervision children of this supervisor
+        /// (non-recursive; includes alive non-hot/idle supervised children).
+        /// `self` means the current caller in agent mode.
+        #[arg(long, value_name = "AGENT_ID")]
+        supervisor: Option<String>,
+        /// Include still-alive visible entries outside the default hot roster
+        /// (excludes deleted/retired agents and never expands authorization)
+        #[arg(long)]
+        all: bool,
+        /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
+        output: AgentOutputFormat,
+    },
+    /// Show the canonical lineage tree across all active agents (operator mode only)
+    #[command(name = "tree")]
+    Tree {
+        /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
+        output: AgentOutputFormat,
     },
     Get {
         agent_id: Option<String>,

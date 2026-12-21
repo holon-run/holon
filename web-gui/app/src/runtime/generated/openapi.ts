@@ -50,7 +50,7 @@ export interface paths {
         };
         /**
          * List agents
-         * @description Return lightweight public agent entries. Optional parent query parameter filters the public roster to direct children of that parent.
+         * @description Return lightweight visible agent entries. Supports explicit lineage_parent (canonical lineage only), supervisor_id (direct supervision children, non-recursive, including alive non-hot children), and all (include alive non-hot visible entries, excluding deleted/retired).
          */
         get: operations["listAgents"];
         put?: never;
@@ -16775,7 +16775,16 @@ export interface operations {
     listAgents: {
         parameters: {
             query?: {
-                /** @description Exact direct parent agent id; filters only the lightweight public roster. */
+                /** @description Exact canonical lineage parent agent id; matches canonical lineage only and never returns supervision-only children. */
+                lineage_parent?: string;
+                /** @description Exact direct supervisor agent id; returns direct supervision children (non-recursive) including alive non-hot children. */
+                supervisor_id?: string;
+                /** @description Include alive non-hot visible entries excluded from the default hot roster (excludes deleted/retired identities and never expands authorization). */
+                all?: boolean;
+                /**
+                 * @deprecated
+                 * @description Legacy alias for lineage_parent; prefer lineage_parent.
+                 */
                 parent?: string;
             };
             header?: never;

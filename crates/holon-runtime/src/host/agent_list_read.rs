@@ -98,9 +98,22 @@ impl OwnedAgentListRead {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct AgentListFilter {
+    /// Strict canonical lineage-parent filter (same lineage source as `agent tree`;
+    /// never matches supervision-only children).
+    pub lineage_parent: Option<String>,
+    /// Strict direct supervision filter (non-recursive; includes alive non-hot children).
+    pub supervisor_id: Option<String>,
+    /// Include alive non-hot visible entries excluded from the default hot roster
+    /// (excludes deleted/retired identities and never expands authorization).
+    pub include_all: bool,
+}
+
 impl RuntimeHost {
     pub async fn list_agent_entries(&self) -> Result<OwnedAgentListRead> {
-        self.list_agent_entries_for_parent(None).await
+        self.list_agent_entries_filtered(&AgentListFilter::default())
+            .await
     }
 
     pub async fn list_agent_entries_for_parent(
@@ -116,6 +129,27 @@ impl RuntimeHost {
         parent_agent_id: Option<&str>,
         db: &RuntimeDb,
     ) -> Result<OwnedAgentListRead> {
+        let filter = AgentListFilter {
+            lineage_parent: parent_agent_id.map(str::to_owned),
+            supervisor_id: None,
+            include_all: false,
+        };
+        self.list_agent_entries_filtered_in(&filter, db).await
+    }
+
+    pub async fn list_agent_entries_filtered(
+        &self,
+        filter: &AgentListFilter,
+    ) -> Result<OwnedAgentListRead> {
+        self.list_agent_entries_filtered_in(filter, self.runtime_db())
+            .await
+    }
+
+    pub async fn list_agent_entries_filtered_in(
+        &self,
+        filter: &AgentListFilter,
+        db: &RuntimeDb,
+    ) -> Result<OwnedAgentListRead> {
         use holon_domain::AgentLifecycleAttachment as Attachment;
 
         db.check_read_scope()?;
@@ -123,16 +157,20 @@ impl RuntimeHost {
             if !is_list_publication_candidate(record) {
                 return false;
             }
-            let Some(parent) = parent_agent_id else {
-                return true;
-            };
-            if record.ownership() == AgentOwnership::SelfOwned {
-                return record.agent_id == parent
-                    || record
-                        .lineage_parent_agent_id
-                        .as_deref()
-                        .or(record.parent_agent_id.as_deref())
-                        == Some(parent);
+            if filter.supervisor_id.is_none() {
+                if let Some(parent) = filter.lineage_parent.as_deref() {
+                    if record.ownership() == AgentOwnership::SelfOwned {
+                        if let Some(legacy_parent) = record
+                            .lineage_parent_agent_id
+                            .as_deref()
+                            .or(record.parent_agent_id.as_deref())
+                        {
+                            if record.agent_id != parent && legacy_parent != parent {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
             true
         })?;
@@ -215,25 +253,25 @@ impl RuntimeHost {
             }
         }
 
+        let include_non_hot = filter.include_all || filter.supervisor_id.is_some();
         let mut entries = Vec::with_capacity(observed.len());
         for (identity, projection, observation, runtime, hot) in observed {
             db.check_read_scope()?;
-            if !hot {
+            if !hot && !include_non_hot {
                 continue;
             }
             let meta = projection.roster_meta();
             let attachment = meta.effective_attachment(&identity);
-            if let Some(parent) = parent_agent_id {
-                let matches_parent = if attachment == Attachment::Independent {
-                    identity
-                        .lineage_parent_agent_id
-                        .as_deref()
-                        .or(identity.parent_agent_id.as_deref())
-                        == Some(parent)
-                } else {
-                    meta.direct_supervisor_agent_id.as_deref() == Some(parent)
-                };
-                if !matches_parent {
+            let effective_lineage_parent = meta.effective_lineage_parent(&identity);
+            if let Some(lineage_parent) = filter.lineage_parent.as_deref() {
+                if effective_lineage_parent != Some(lineage_parent) {
+                    continue;
+                }
+            }
+            if let Some(supervisor_id) = filter.supervisor_id.as_deref() {
+                if attachment != Attachment::SupervisionAttached
+                    || meta.direct_supervisor_agent_id.as_deref() != Some(supervisor_id)
+                {
                     continue;
                 }
             }
@@ -291,6 +329,10 @@ impl RuntimeHost {
                     acp_model,
                 )?
             };
+            if entry.identity.lineage_parent_agent_id.is_none() {
+                entry.identity.lineage_parent_agent_id =
+                    effective_lineage_parent.map(str::to_owned);
+            }
             entry.observation = Some(observation);
             entry.roster.lifecycle_attachment = attachment;
             entry.roster.direct_supervisor_agent_id = meta.direct_supervisor_agent_id.clone();

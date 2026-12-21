@@ -673,3 +673,241 @@ async fn cold_roster_repairs_a_failed_publication_without_a_new_mutation() -> Re
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn filtered_list_separates_lineage_supervision_non_recursive_and_all_excludes_deleted(
+) -> Result<()> {
+    use holon_domain::{
+        AgentLifecycleAttachment, AgentLifecycleAttachmentRecord, AgentLineageCreationCause,
+        AgentLineageRecord, AgentSupervisionRecord, AgentSupervisionState,
+    };
+
+    let (_home, host) = host()?;
+    host.create_named_agent("creator-a", None).await?;
+    host.create_named_agent("supervisor-b", None).await?;
+
+    let now = Utc::now();
+    let seed_child = |agent_id: &str,
+                      status: AgentRegistryStatus,
+                      attachment: AgentLifecycleAttachment,
+                      lineage_parent: Option<&str>,
+                      supervisor: Option<(&str, AgentSupervisionState)>,
+                      hot_state: bool|
+     -> Result<()> {
+        let mut record = AgentIdentityRecord::new(
+            agent_id,
+            AgentKind::Named,
+            AgentVisibility::Private,
+            if attachment == AgentLifecycleAttachment::Independent {
+                AgentOwnership::SelfOwned
+            } else {
+                AgentOwnership::ParentSupervised
+            },
+            if attachment == AgentLifecycleAttachment::Independent {
+                AgentProfilePreset::PublicNamed
+            } else {
+                AgentProfilePreset::PrivateChild
+            },
+            None,
+            None,
+        );
+        record.status = status;
+        host.append_agent_identity(&record)?;
+        host.runtime_db().agent_identities().upsert(&record)?;
+        let mut state = AgentState::new(agent_id);
+        state.status = if hot_state {
+            AgentStatus::AwakeRunning
+        } else {
+            AgentStatus::Asleep
+        };
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+        let relations = holon_storage::agent_registry::relations::AgentRelations;
+        host.runtime_db().transaction(|tx| {
+            relations.upsert_lifecycle_attachment(
+                tx,
+                &AgentLifecycleAttachmentRecord {
+                    agent_id: agent_id.into(),
+                    attachment,
+                    revision: 1,
+                    created_at: now,
+                },
+            )?;
+            if let Some(parent) = lineage_parent {
+                relations.upsert_lineage_tx(
+                    tx,
+                    &AgentLineageRecord {
+                        child_agent_id: agent_id.into(),
+                        parent_agent_id: parent.into(),
+                        creation_cause: AgentLineageCreationCause::LegacySpawn,
+                        revision: 1,
+                        created_at: now,
+                    },
+                )?;
+            }
+            if let Some((sup_id, sup_state)) = supervisor {
+                relations.upsert_supervision_tx(
+                    tx,
+                    &AgentSupervisionRecord {
+                        supervision_id: format!("sup_{agent_id}"),
+                        supervisor_agent_id: sup_id.into(),
+                        child_agent_id: agent_id.into(),
+                        delegated_from_work_item_id: None,
+                        delegated_from_task_id: None,
+                        state: sup_state,
+                        revision: 1,
+                        created_at: now,
+                        updated_at: now,
+                        supervisor_incarnation: Some(1),
+                        child_incarnation: Some(1),
+                        closed_at: (sup_state == AgentSupervisionState::Closed).then_some(now),
+                        close_reason: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    };
+
+    // 1. Dual-relation idle child: lineage_parent=creator-a, direct supervisor=supervisor-b.
+    seed_child(
+        "dual-idle-child",
+        AgentRegistryStatus::Active,
+        AgentLifecycleAttachment::SupervisionAttached,
+        Some("creator-a"),
+        Some(("supervisor-b", AgentSupervisionState::Active)),
+        false,
+    )?;
+    // 2. Supervision-only HOT child: NO lineage, direct supervisor=supervisor-b.
+    seed_child(
+        "sup-only-hot",
+        AgentRegistryStatus::Active,
+        AgentLifecycleAttachment::SupervisionAttached,
+        None,
+        Some(("supervisor-b", AgentSupervisionState::Active)),
+        true,
+    )?;
+    // 3. Grandchild supervised by dual-idle-child (tests non-recursive --supervisor supervisor-b).
+    seed_child(
+        "grandchild-idle",
+        AgentRegistryStatus::Active,
+        AgentLifecycleAttachment::SupervisionAttached,
+        Some("dual-idle-child"),
+        Some(("dual-idle-child", AgentSupervisionState::Active)),
+        false,
+    )?;
+    // 4. Promoted independent child: keeps lineage=supervisor-b, supervision Closed.
+    seed_child(
+        "promoted-lineage-only",
+        AgentRegistryStatus::Active,
+        AgentLifecycleAttachment::Independent,
+        Some("supervisor-b"),
+        Some(("supervisor-b", AgentSupervisionState::Closed)),
+        false,
+    )?;
+    // 5. Deleted/retired child: must NEVER appear even in --all / --supervisor / --parent.
+    seed_child(
+        "deleted-child",
+        AgentRegistryStatus::Deleted,
+        AgentLifecycleAttachment::SupervisionAttached,
+        Some("creator-a"),
+        Some(("supervisor-b", AgentSupervisionState::Active)),
+        false,
+    )?;
+    // 6. Non-attention Deleting child: must NOT appear in --all / --supervisor.
+    seed_child(
+        "deleting-child",
+        AgentRegistryStatus::Deleting,
+        AgentLifecycleAttachment::SupervisionAttached,
+        Some("creator-a"),
+        Some(("supervisor-b", AgentSupervisionState::Active)),
+        false,
+    )?;
+
+    host.refresh_agent_list()?;
+
+    let ids = |read: OwnedAgentListRead| -> Vec<String> {
+        read.into_iter()
+            .map(|e| e.identity.agent_id.clone())
+            .collect()
+    };
+
+    // Default hot roster: includes Independent agents + hot sup-only-hot, omits idle attached children.
+    let default_ids = ids(host.list_agent_entries().await?);
+    assert!(default_ids.contains(&"creator-a".to_string()));
+    assert!(default_ids.contains(&"supervisor-b".to_string()));
+    assert!(default_ids.contains(&"sup-only-hot".to_string()));
+    assert!(default_ids.contains(&"promoted-lineage-only".to_string()));
+    assert!(!default_ids.contains(&"dual-idle-child".to_string()));
+    assert!(!default_ids.contains(&"grandchild-idle".to_string()));
+    assert!(!default_ids.contains(&"deleted-child".to_string()));
+    assert!(!default_ids.contains(&"deleting-child".to_string()));
+
+    // --all: includes alive non-hot children, excludes deleted/deleting.
+    let all_ids = ids(host
+        .list_agent_entries_filtered(&AgentListFilter {
+            include_all: true,
+            ..Default::default()
+        })
+        .await?);
+    assert!(all_ids.contains(&"dual-idle-child".to_string()));
+    assert!(all_ids.contains(&"grandchild-idle".to_string()));
+    assert!(all_ids.contains(&"sup-only-hot".to_string()));
+    assert!(!all_ids.contains(&"deleted-child".to_string()));
+    assert!(!all_ids.contains(&"deleting-child".to_string()));
+
+    // --parent supervisor-b: ONLY canonical lineage children (promoted-lineage-only), NEVER supervision-only hot child!
+    let parent_sup_b = ids(host
+        .list_agent_entries_filtered(&AgentListFilter {
+            lineage_parent: Some("supervisor-b".into()),
+            ..Default::default()
+        })
+        .await?);
+    assert_eq!(parent_sup_b, vec!["promoted-lineage-only".to_string()]);
+
+    // --parent creator-a --all: finds idle dual-idle-child via canonical lineage, never deleted/deleting.
+    let parent_creator_a_all = ids(host
+        .list_agent_entries_filtered(&AgentListFilter {
+            lineage_parent: Some("creator-a".into()),
+            include_all: true,
+            ..Default::default()
+        })
+        .await?);
+    assert_eq!(parent_creator_a_all, vec!["dual-idle-child".to_string()]);
+
+    // --supervisor supervisor-b: ONLY direct supervision children (idle dual-idle-child + hot sup-only-hot);
+    // NEVER recurses into grandchild-idle, NEVER returns promoted-lineage-only or deleted/deleting.
+    let sup_b_children = ids(host
+        .list_agent_entries_filtered(&AgentListFilter {
+            supervisor_id: Some("supervisor-b".into()),
+            ..Default::default()
+        })
+        .await?);
+    assert_eq!(
+        sup_b_children,
+        vec!["dual-idle-child".to_string(), "sup-only-hot".to_string()]
+    );
+
+    // --supervisor dual-idle-child: returns direct grandchild-idle.
+    let nested_children = ids(host
+        .list_agent_entries_filtered(&AgentListFilter {
+            supervisor_id: Some("dual-idle-child".into()),
+            ..Default::default()
+        })
+        .await?);
+    assert_eq!(nested_children, vec!["grandchild-idle".to_string()]);
+
+    // --supervisor creator-a: empty (creator-a is lineage parent only, not supervisor).
+    let sup_creator_a = ids(host
+        .list_agent_entries_filtered(&AgentListFilter {
+            supervisor_id: Some("creator-a".into()),
+            ..Default::default()
+        })
+        .await?);
+    assert!(sup_creator_a.is_empty());
+
+    host.shutdown().await?;
+    Ok(())
+}

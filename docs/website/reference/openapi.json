@@ -43229,11 +43229,40 @@
     },
     "/api/agents/list": {
       "get": {
-        "description": "Return lightweight public agent entries. Optional parent query parameter filters the public roster to direct children of that parent.",
+        "description": "Return lightweight visible agent entries. Supports explicit lineage_parent (canonical lineage only), supervisor_id (direct supervision children, non-recursive, including alive non-hot children), and all (include alive non-hot visible entries, excluding deleted/retired).",
         "operationId": "listAgents",
         "parameters": [
           {
-            "description": "Exact direct parent agent id; filters only the lightweight public roster.",
+            "description": "Exact canonical lineage parent agent id; matches canonical lineage only and never returns supervision-only children.",
+            "in": "query",
+            "name": "lineage_parent",
+            "schema": {
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Exact direct supervisor agent id; returns direct supervision children (non-recursive) including alive non-hot children.",
+            "in": "query",
+            "name": "supervisor_id",
+            "schema": {
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Include alive non-hot visible entries excluded from the default hot roster (excludes deleted/retired identities and never expands authorization).",
+            "in": "query",
+            "name": "all",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "deprecated": true,
+            "description": "Legacy alias for lineage_parent; prefer lineage_parent.",
             "in": "query",
             "name": "parent",
             "schema": {

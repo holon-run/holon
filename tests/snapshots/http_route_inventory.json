@@ -217,7 +217,22 @@
     "tag": "agents",
     "parameters": [
       {
+        "name": "all",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "lineage_parent",
+        "location": "query",
+        "required": false
+      },
+      {
         "name": "parent",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "supervisor_id",
         "location": "query",
         "required": false
       }

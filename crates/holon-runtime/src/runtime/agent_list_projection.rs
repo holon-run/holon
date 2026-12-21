@@ -75,6 +75,7 @@ pub(crate) fn is_list_publication_candidate(identity: &AgentIdentityRecord) -> b
 #[derive(Debug, Clone)]
 pub(crate) struct AgentListRosterMeta {
     pub canonical_attachment: Option<AgentLifecycleAttachment>,
+    pub canonical_lineage_parent: Option<String>,
     pub direct_supervisor_agent_id: Option<String>,
     pub cleanup_since: Option<DateTime<Utc>>,
     pub deletion_since: Option<DateTime<Utc>>,
@@ -92,6 +93,23 @@ impl AgentListRosterMeta {
                 AgentLifecycleAttachment::SupervisionAttached
             }
         })
+    }
+
+    pub(crate) fn effective_lineage_parent<'a>(
+        &'a self,
+        identity: &'a AgentIdentityRecord,
+    ) -> Option<&'a str> {
+        if let Some(parent) = self.canonical_lineage_parent.as_deref() {
+            return Some(parent);
+        }
+        match (
+            identity.lineage_parent_agent_id.as_deref(),
+            identity.parent_agent_id.as_deref(),
+        ) {
+            (Some(lineage_parent), Some(parent)) if lineage_parent != parent => None,
+            (Some(parent), _) | (_, Some(parent)) => Some(parent),
+            (None, None) => None,
+        }
     }
 }
 
@@ -188,6 +206,7 @@ impl AgentListProjection {
             posture,
             AgentListRosterMeta {
                 canonical_attachment: None,
+                canonical_lineage_parent: None,
                 direct_supervisor_agent_id: None,
                 cleanup_since: None,
                 deletion_since: None,
@@ -409,6 +428,7 @@ impl AgentListProjectionSource {
         let deletion_since = parse_ts(rel.deletion_since)?;
         let roster_meta = AgentListRosterMeta {
             canonical_attachment,
+            canonical_lineage_parent: rel.lineage_parent,
             direct_supervisor_agent_id,
             cleanup_since,
             deletion_since,

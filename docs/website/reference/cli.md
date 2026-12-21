@@ -296,6 +296,38 @@ show <catalog_id>` returns one entry's detail from
 `GET /templates/catalog/{catalog_id}`. Both commands only read; they do not
 sync, install, remove, or create agents.
 
+### Agent discovery: relation filters and lineage tree
+
+Holon exposes two complementary Agent query commands aligned with the canonical lineage and supervision axes:
+
+```bash
+# Default hot roster (all independent agents + currently hot supervised children)
+holon agent list
+
+# Include still-alive non-hot visible entries (excludes deleted/retired)
+holon agent list --all
+
+# Direct canonical lineage children (same source as `agent tree`; never returns supervision-only children)
+holon agent list --parent reviewer
+holon agent list --parent self --all
+
+# Direct supervision children (non-recursive; always includes alive idle/non-hot supervised children)
+holon agent list --supervisor reviewer
+holon agent list --supervisor self --output text
+
+# Canonical operator lineage tree across all active agents (operator mode only)
+holon agent tree
+holon agent tree --output text
+```
+
+- `holon agent list [--parent <AGENT_ID>] [--supervisor <AGENT_ID>] [--all] [--output auto|json|text]` queries `GET /api/agents/list` using explicit `lineage_parent`, `supervisor_id`, and `all` query parameters:
+  - `--parent <AGENT_ID>` (`self` in agent mode) matches **canonical lineage parent only** (`lineage_parent`), keeping the same lineage source as `holon agent tree` and never returning supervision-only children.
+  - `--supervisor <AGENT_ID>` (`self` in agent mode) matches **direct supervision children only** (`supervisor_id`), is non-recursive (even for root agents), and includes alive non-hot/idle supervised children instead of dropping them via hot-roster filtering.
+  - `--all` includes still-alive visible entries outside the default hot roster within the caller's existing read authorization; deleted/retired identities are never returned.
+  - Both human (`--output text` or interactive TTY) and JSON (`--json`, `--output json`, or non-TTY default) outputs use the same relationship fields (`attachment`, `lineage_parent`, `supervisor`, `folded_subagents`) and total count.
+- `holon agent tree [--output auto|json|text]` reads `GET /api/control/agents/tree` and returns the canonical recursive `AgentTreeProjection` (`{ "roots": [...] }`) in JSON mode or an indented tree in text mode. It is restricted to operator mode and explicitly rejected in agent mode.
+- Observer clients that need the folded-drawer roster pagination projection keep using `GET /api/agents/{agent_id}/subagents` (`filter=folded|active|all`); there is no standalone `holon agent subagents` CLI command.
+
 ### Agent lifecycle
 
 ```bash

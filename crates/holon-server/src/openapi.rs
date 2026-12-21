@@ -62,7 +62,7 @@ const ROUTES: &[RouteSpec] = &[
     route("get", "/models/providers/{provider}/models", "providerModels", "discovery", "List models for one provider", "Return the resolved model projection for one provider id from `/models/providers`, filtered by availability and media operation and paged by `model_ref` cursor. Unknown providers return `unknown_provider`; stale cursors return `invalid_cursor`." , None, AuthKind::RemoteAccess),
     route("post", "/models/refresh", "refreshModels", "discovery", "Refresh available models", "Discover models for providers with missing or expired caches, then return the model catalog and runtime availability.", None, AuthKind::RemoteAccess),
     route_with_response("post", "/content-reports", "createContentReport", "content-reports", "Report AI content", "Save an authenticated user's report about user-visible AI content.", Some("CreateContentReportRequest"), "CreateContentReportResponse", AuthKind::RemoteAccess),
-    aide_route_with_response("get", "/agents/list", "listAgents", "agents", "List agents", "Return lightweight public agent entries. Optional parent query parameter filters the public roster to direct children of that parent.", None, "AgentListResponse", AuthKind::RemoteAccess),
+    aide_route_with_response("get", "/agents/list", "listAgents", "agents", "List agents", "Return lightweight visible agent entries. Supports explicit lineage_parent (canonical lineage only), supervisor_id (direct supervision children, non-recursive, including alive non-hot children), and all (include alive non-hot visible entries, excluding deleted/retired).", None, "AgentListResponse", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/brief-read-states", "briefReadStates", "agents", "Brief read states", "Return the authoritative per-Agent Brief read cursor and exact unread count for the current principal and visibility scope.", None, "BriefReadStates", AuthKind::RemoteAccess),
     route_with_response("get", "/agents/{agent_id}/brief-read-state", "briefReadState", "agents", "Brief read state", "Return the authoritative Brief read cursor and exact unread count for one visible public Agent.", None, "BriefReadState", AuthKind::RemoteAccess),
     route_with_response("post", "/agents/{agent_id}/brief-read-cursor", "markBriefRead", "agents", "Mark Briefs read", "Advance one Agent's Brief read cursor monotonically. Requested cursors beyond the committed event head are clamped to that head.", Some("MarkBriefReadRequest"), "MarkBriefReadResult", AuthKind::RemoteAccess),
@@ -611,13 +611,37 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         ]);
     }
     if spec.operation_id == "listAgents" {
-        parameters.push(json!({
-            "name": "parent",
-            "in": "query",
-            "required": false,
-            "description": "Exact direct parent agent id; filters only the lightweight public roster.",
-            "schema": { "type": "string" }
-        }));
+        parameters.extend([
+            json!({
+                "name": "lineage_parent",
+                "in": "query",
+                "required": false,
+                "description": "Exact canonical lineage parent agent id; matches canonical lineage only and never returns supervision-only children.",
+                "schema": { "type": "string" }
+            }),
+            json!({
+                "name": "supervisor_id",
+                "in": "query",
+                "required": false,
+                "description": "Exact direct supervisor agent id; returns direct supervision children (non-recursive) including alive non-hot children.",
+                "schema": { "type": "string" }
+            }),
+            json!({
+                "name": "all",
+                "in": "query",
+                "required": false,
+                "description": "Include alive non-hot visible entries excluded from the default hot roster (excludes deleted/retired identities and never expands authorization).",
+                "schema": { "type": "boolean", "default": false }
+            }),
+            json!({
+                "name": "parent",
+                "in": "query",
+                "required": false,
+                "deprecated": true,
+                "description": "Legacy alias for lineage_parent; prefer lineage_parent.",
+                "schema": { "type": "string" }
+            }),
+        ]);
     }
     if matches!(
         spec.operation_id,

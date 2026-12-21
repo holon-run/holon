@@ -25,6 +25,7 @@ pub struct AgentRosterAnchors {
 #[derive(Debug, Clone, Default)]
 pub struct AgentListRelationRow {
     pub attachment: Option<String>,
+    pub lineage_parent: Option<String>,
     pub has_canonical_supervision: bool,
     pub supervisor: Option<String>,
     pub cleanup_since: Option<String>,
@@ -41,6 +42,8 @@ impl ObserverSync {
         let row = connection.query_row(
             "SELECT (SELECT a.attachment FROM agent_lifecycle_attachment_records a
                      WHERE a.agent_id = ?1 ORDER BY a.revision DESC LIMIT 1),
+                    (SELECT l.parent_agent_id FROM agent_lineages l
+                     WHERE l.child_agent_id = ?1 LIMIT 1),
                     (SELECT p.supervisor_agent_id FROM agent_supervisions p
                      WHERE p.child_agent_id = ?1
                      ORDER BY p.revision DESC, p.updated_at DESC, p.supervision_id DESC LIMIT 1),
@@ -58,10 +61,11 @@ impl ObserverSync {
             rusqlite::params![agent_id, i64::from(is_deleting)],
             |row| {
                 let attachment = self.projection_optional_text(row, 0)?;
-                let supervisor_id = self.projection_optional_text(row, 1)?;
-                let supervisor_state = self.projection_optional_text(row, 2)?;
-                let supervisor_updated_at = self.projection_optional_text(row, 3)?;
-                let deletion_since = self.projection_optional_text(row, 4)?;
+                let lineage_parent = self.projection_optional_text(row, 1)?;
+                let supervisor_id = self.projection_optional_text(row, 2)?;
+                let supervisor_state = self.projection_optional_text(row, 3)?;
+                let supervisor_updated_at = self.projection_optional_text(row, 4)?;
+                let deletion_since = self.projection_optional_text(row, 5)?;
                 let has_canonical_supervision = supervisor_state.is_some();
                 let (supervisor, cleanup_since) = match supervisor_state.as_deref() {
                     Some("active") => (supervisor_id, None),
@@ -70,6 +74,7 @@ impl ObserverSync {
                 };
                 Ok(AgentListRelationRow {
                     attachment,
+                    lineage_parent,
                     has_canonical_supervision,
                     supervisor,
                     cleanup_since,

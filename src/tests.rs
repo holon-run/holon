@@ -981,7 +981,12 @@ fn agent_model_commands_use_positional_agent_id() {
     assert!(matches!(
         cli.command,
         Commands::Agent {
-            command: Some(AgentCommands::List { parent: None })
+            command: Some(AgentCommands::List {
+                parent: None,
+                supervisor: None,
+                all: false,
+                output: AgentOutputFormat::Auto,
+            })
         }
     ));
 
@@ -990,7 +995,10 @@ fn agent_model_commands_use_positional_agent_id() {
         cli.command,
         Commands::Agent {
             command: Some(AgentCommands::List {
-                parent: Some(parent)
+                parent: Some(parent),
+                supervisor: None,
+                all: false,
+                output: AgentOutputFormat::Auto,
             })
         } if parent == "self"
     ));
