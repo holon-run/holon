@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import run.holon.android.sdk.AgentSummary
+import run.holon.android.sdk.HolonAcpModelView
 import run.holon.android.sdk.HolonModelOption
 
 private sealed interface ModelPickerStep {
@@ -59,6 +60,9 @@ internal fun ModelPickerSheet(
     onRefresh: () -> Unit,
     onSelect: (String, String?) -> Unit,
     onAuto: () -> Unit,
+    onAcpRefresh: () -> Unit = {},
+    onAcpModelSelect: (String?) -> Unit = {},
+    onAcpThinkingSelect: (String?) -> Unit = {},
 ) {
     val agent = state.selectedAgent ?: return
     var search by remember(agent.id) { mutableStateOf("") }
@@ -80,7 +84,17 @@ internal fun ModelPickerSheet(
             Modifier.fillMaxWidth().fillMaxHeight(0.92f).padding(horizontal = 20.dp).navigationBarsPadding().imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (configuring != null) {
+            val acp = agent.acpModel
+            if (acp != null) {
+                AcpModelStep(
+                    state = state,
+                    agent = agent,
+                    acp = acp,
+                    onRefresh = onAcpRefresh,
+                    onModelSelect = onAcpModelSelect,
+                    onThinkingSelect = onAcpThinkingSelect,
+                )
+            } else if (configuring != null) {
                 ModelStepConfiguration(
                     state = state,
                     agent = agent,
@@ -118,6 +132,99 @@ internal fun ModelPickerSheet(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ColumnScope.AcpModelStep(
+    state: HolonUiState,
+    agent: AgentSummary,
+    acp: HolonAcpModelView,
+    onRefresh: () -> Unit,
+    onModelSelect: (String?) -> Unit,
+    onThinkingSelect: (String?) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(ui("ACP 模型"), style = MaterialTheme.typography.titleLarge)
+            Text(
+                ui("当前生效：") + (acp.currentModel ?: ui("默认")),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (acp.requestedModel != null && acp.requestedModel != acp.currentModel) {
+                Text(ui("下一轮生效：") + acp.requestedModel, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        IconButton(onClick = onRefresh, enabled = !state.modelBusy && state.online && acp.canRefreshChoices) {
+            Icon(Icons.Default.Refresh, contentDescription = ui("刷新 ACP 选项"))
+        }
+    }
+    acp.modelFailure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    acp.thinkingFailure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    if (state.modelBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    Text(ui("模型"), style = MaterialTheme.typography.titleSmall)
+    LazyColumn(
+        Modifier.fillMaxWidth().weight(1f, fill = false),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        item(key = "acp-model-default") {
+            AcpChoiceRow(
+                name = ui("默认"),
+                selected = acp.requestedModel == null && acp.currentModel == null,
+                enabled = !state.modelBusy && state.online,
+                onClick = { onModelSelect(null) },
+            )
+        }
+        items(acp.choices, key = { "acp-model-${it.id}" }) { choice ->
+            AcpChoiceRow(
+                name = choice.name.ifBlank { choice.id },
+                selected = (acp.requestedModel ?: acp.currentModel) == choice.id,
+                enabled = !state.modelBusy && state.online,
+                onClick = { onModelSelect(choice.id) },
+            )
+        }
+    }
+    Text(ui("思考级别"), style = MaterialTheme.typography.titleSmall)
+    LazyColumn(
+        Modifier.fillMaxWidth().weight(1f, fill = false),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        item(key = "acp-thinking-default") {
+            AcpChoiceRow(
+                name = ui("默认"),
+                selected = acp.requestedThinkingLevel == null && acp.currentThinkingLevel == null,
+                enabled = !state.modelBusy && state.online,
+                onClick = { onThinkingSelect(null) },
+            )
+        }
+        items(acp.thinkingChoices, key = { "acp-thinking-${it.value}" }) { choice ->
+            AcpChoiceRow(
+                name = choice.name.ifBlank { choice.value },
+                selected = (acp.requestedThinkingLevel ?: acp.currentThinkingLevel) == choice.value,
+                enabled = !state.modelBusy && state.online,
+                onClick = { onThinkingSelect(choice.value) },
+            )
+        }
+    }
+    Text(
+        ui("更改保存到此 Agent；运行中的任务不会被切换，下一轮会使用新设置。"),
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+private fun AcpChoiceRow(
+    name: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick).padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = onClick, enabled = enabled)
+        Text(name, modifier = Modifier.padding(start = 8.dp))
     }
 }
 

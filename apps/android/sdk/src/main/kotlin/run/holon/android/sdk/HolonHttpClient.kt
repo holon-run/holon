@@ -316,6 +316,30 @@ public class HolonHttpClient internal constructor(
             ),
         )
 
+    public fun setAgentAcpModel(agentId: String, modelId: String?) {
+        postJson(
+            "control/agents/${agentId.pathSegment()}/acp-model",
+            buildJsonObject {
+                put("action", if (modelId == null) "clear" else "set")
+                if (modelId == null) put("target", "model") else put("model_id", modelId)
+            },
+        )
+    }
+
+    public fun setAgentAcpThinkingLevel(agentId: String, thinkingLevel: String?) {
+        postJson(
+            "control/agents/${agentId.pathSegment()}/acp-model",
+            buildJsonObject {
+                put("action", if (thinkingLevel == null) "clear" else "set")
+                if (thinkingLevel == null) put("target", "thinking_level") else put("thinking_level", thinkingLevel)
+            },
+        )
+    }
+
+    public fun refreshAgentAcpModels(agentId: String) {
+        postJson("control/agents/${agentId.pathSegment()}/acp-model/refresh", buildJsonObject {})
+    }
+
     private fun agentModelState(document: HolonJsonDocument): HolonAgentModelState {
         val model = document.objectOrNull?.get("model") as? JsonObject
             ?: document.objectOrNull

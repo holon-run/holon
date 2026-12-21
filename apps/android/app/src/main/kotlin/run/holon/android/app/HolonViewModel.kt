@@ -1331,6 +1331,59 @@ internal class HolonViewModel(
         }
     }
 
+    fun setAgentAcpModel(modelId: String?) {
+        val agent = state.value.selectedAgent ?: return
+        if (state.value.modelBusy || agent.acpModel == null) return
+        mutableState.update { it.copy(modelBusy = true, modelError = null) }
+        viewModelScope.launch {
+            runCatching {
+                repository.setAgentAcpModel(agent.id, modelId)
+                repository.refreshAgentAcpModels(agent.id)
+                repository.refreshSessionAndRoster()
+            }.onSuccess { (_, roster) ->
+                acceptRoster(state.value.session ?: return@onSuccess, roster)
+                mutableState.update { it.copy(modelBusy = false, statusMessage = "ACP 模型已更新") }
+            }.onFailure { error ->
+                mutableState.update { it.copy(modelBusy = false, modelError = humanError(error)) }
+            }
+        }
+    }
+
+    fun setAgentAcpThinkingLevel(thinkingLevel: String?) {
+        val agent = state.value.selectedAgent ?: return
+        if (state.value.modelBusy || agent.acpModel == null) return
+        mutableState.update { it.copy(modelBusy = true, modelError = null) }
+        viewModelScope.launch {
+            runCatching {
+                repository.setAgentAcpThinkingLevel(agent.id, thinkingLevel)
+                repository.refreshAgentAcpModels(agent.id)
+                repository.refreshSessionAndRoster()
+            }.onSuccess { (_, roster) ->
+                acceptRoster(state.value.session ?: return@onSuccess, roster)
+                mutableState.update { it.copy(modelBusy = false, statusMessage = "ACP 思考级别已更新") }
+            }.onFailure { error ->
+                mutableState.update { it.copy(modelBusy = false, modelError = humanError(error)) }
+            }
+        }
+    }
+
+    fun refreshAgentAcpModels() {
+        val agent = state.value.selectedAgent ?: return
+        if (state.value.modelBusy || agent.acpModel == null) return
+        mutableState.update { it.copy(modelBusy = true, modelError = null) }
+        viewModelScope.launch {
+            runCatching {
+                repository.refreshAgentAcpModels(agent.id)
+                repository.refreshSessionAndRoster()
+            }.onSuccess { (_, roster) ->
+                acceptRoster(state.value.session ?: return@onSuccess, roster)
+                mutableState.update { it.copy(modelBusy = false) }
+            }.onFailure { error ->
+                mutableState.update { it.copy(modelBusy = false, modelError = humanError(error)) }
+            }
+        }
+    }
+
     private fun updateAgentModel(agentId: String, effectiveModel: String, source: String, override: String?, effort: String?) {
         mutableState.update { current ->
             val updated = current.agents.map { agent ->

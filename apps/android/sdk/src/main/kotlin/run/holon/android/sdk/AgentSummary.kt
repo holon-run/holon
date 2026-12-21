@@ -3,6 +3,28 @@ package run.holon.android.sdk
 import run.holon.client.wire.generated.models.AgentListEntry
 import run.holon.client.wire.generated.models.SubagentListItem
 
+public data class HolonAcpModelChoice(
+    val id: String,
+    val name: String,
+)
+
+public data class HolonAcpThinkingChoice(
+    val value: String,
+    val name: String,
+)
+
+public data class HolonAcpModelView(
+    val currentModel: String?,
+    val requestedModel: String?,
+    val choices: List<HolonAcpModelChoice>,
+    val currentThinkingLevel: String?,
+    val requestedThinkingLevel: String?,
+    val thinkingChoices: List<HolonAcpThinkingChoice>,
+    val modelFailure: String? = null,
+    val thinkingFailure: String? = null,
+    val canRefreshChoices: Boolean = false,
+)
+
 public data class AgentSummary(
     val id: String,
     val displayName: String,
@@ -13,6 +35,7 @@ public data class AgentSummary(
     val modelSource: String = "runtime_default",
     val overrideModel: String? = null,
     val overrideReasoningEffort: String? = null,
+    val acpModel: HolonAcpModelView? = null,
     val pending: Int,
     val currentRunId: String?,
     val schedulingPosture: String = "unknown",
@@ -44,6 +67,19 @@ internal fun AgentListEntry.toAgentSummary(): AgentSummary =
         modelSource = model.source.value,
         overrideModel = model.overrideModel,
         overrideReasoningEffort = model.overrideReasoningEffort,
+        acpModel = runtimeModel?.acp?.let { acp ->
+            HolonAcpModelView(
+                currentModel = acp.currentModel,
+                requestedModel = acp.requestedModel,
+                choices = acp.choices.map { HolonAcpModelChoice(it.id, it.name) },
+                currentThinkingLevel = acp.currentThinkingLevel,
+                requestedThinkingLevel = acp.requestedThinkingLevel,
+                thinkingChoices = acp.thinkingChoices.orEmpty().map { HolonAcpThinkingChoice(it.value, it.name) },
+                modelFailure = acp.failure,
+                thinkingFailure = acp.thinkingFailure,
+                canRefreshChoices = acp.canRefreshChoices == true,
+            )
+        },
         pending = pending ?: 0,
         currentRunId = currentRunId,
         schedulingPosture = schedulingPosture?.posture?.value ?: "unknown",

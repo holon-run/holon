@@ -422,6 +422,21 @@ internal class HolonRepository(
             readScoped { it.clearAgentModel(agentId) }
         }
 
+    suspend fun setAgentAcpModel(agentId: String, modelId: String?) =
+        withContext(Dispatchers.IO) {
+            readScoped { it.setAgentAcpModel(agentId, modelId) }
+        }
+
+    suspend fun setAgentAcpThinkingLevel(agentId: String, thinkingLevel: String?) =
+        withContext(Dispatchers.IO) {
+            readScoped { it.setAgentAcpThinkingLevel(agentId, thinkingLevel) }
+        }
+
+    suspend fun refreshAgentAcpModels(agentId: String) =
+        withContext(Dispatchers.IO) {
+            readScoped { it.refreshAgentAcpModels(agentId) }
+        }
+
     suspend fun cachedRoster(): List<AgentProjectionEntity> =
         requireSession().let { dao.conversations(it.scopeKey) }
 
