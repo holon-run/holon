@@ -802,6 +802,154 @@ pub struct ProviderQuotaIncident {
     pub resolved_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyQuotaIncidentRekey {
+    NotFound,
+    SkippedResolved,
+    Migrated,
+    MissingModel,
+    ModelMismatch,
+    TargetConflict,
+}
+
+fn record_legacy_rekey_diagnostic(
+    tx: &Transaction<'_>,
+    legacy_key: &str,
+    last_model_ref: Option<&str>,
+    reason: &str,
+    now: &str,
+) -> Result<()> {
+    let hash = format!("{:x}", Sha256::digest(legacy_key.as_bytes()));
+    tx.execute(
+        "INSERT INTO provider_quota_incident_migration_diagnostics
+           (diagnostic_id, legacy_identity_hash, last_model_ref, reason, guidance, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE NOT EXISTS (
+           SELECT 1 FROM provider_quota_incident_migration_diagnostics
+           WHERE legacy_identity_hash = ?2
+             AND last_model_ref IS ?3
+             AND reason = ?4
+         )",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            hash,
+            last_model_ref,
+            reason,
+            "Inspect the diagnostic and remove the legacy incident only after confirming the provider/model scope.",
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Move one pre-v2 coarse incident to its model-scoped key without losing
+/// evidence. The caller supplies the currently available model reference;
+/// mismatches fail closed so an obsolete model can never be guessed.
+pub fn rekey_legacy_quota_incident(
+    tx: &Transaction<'_>,
+    legacy_key: &str,
+    target_key: &str,
+    available_model_ref: &str,
+    now: &str,
+) -> Result<LegacyQuotaIncidentRekey> {
+    let row = tx
+        .query_row(
+            "SELECT incident_id, revision, consecutive_failures, next_retry_at,
+                    last_failure_kind, last_model_ref, opened_at, last_failed_at,
+                    resolved_at
+             FROM provider_quota_incidents WHERE identity_key = ?1",
+            [legacy_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        incident_id,
+        revision,
+        consecutive_failures,
+        next_retry_at,
+        last_failure_kind,
+        last_model_ref,
+        opened_at,
+        last_failed_at,
+        resolved_at,
+    )) = row
+    else {
+        return Ok(LegacyQuotaIncidentRekey::NotFound);
+    };
+    if resolved_at.is_some() {
+        return Ok(LegacyQuotaIncidentRekey::SkippedResolved);
+    }
+    let Some(last_model_ref) = last_model_ref.as_deref() else {
+        record_legacy_rekey_diagnostic(tx, legacy_key, None, "missing_last_model_ref", now)?;
+        return Ok(LegacyQuotaIncidentRekey::MissingModel);
+    };
+    if last_model_ref != available_model_ref {
+        return Ok(LegacyQuotaIncidentRekey::ModelMismatch);
+    }
+    let target_exists: bool = tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM provider_quota_incidents
+           WHERE identity_key = ?1 AND resolved_at IS NULL
+         )",
+        [target_key],
+        |row| row.get(0),
+    )?;
+    if target_exists {
+        record_legacy_rekey_diagnostic(
+            tx,
+            legacy_key,
+            Some(last_model_ref),
+            "target_active_incident_conflict",
+            now,
+        )?;
+        return Ok(LegacyQuotaIncidentRekey::TargetConflict);
+    }
+    tx.execute(
+        "INSERT INTO provider_quota_incidents (
+           identity_key, incident_id, revision, consecutive_failures,
+           next_retry_at, last_failure_kind, last_model_ref, opened_at,
+           last_failed_at, resolved_at, server_not_before, probe_token,
+           probe_lease_until, cooldown_policy, cause_json
+         )
+         SELECT ?2, incident_id, revision, consecutive_failures,
+                next_retry_at, last_failure_kind, last_model_ref, opened_at,
+                last_failed_at, resolved_at, server_not_before, probe_token,
+                probe_lease_until, cooldown_policy, cause_json
+         FROM provider_quota_incidents
+         WHERE identity_key = ?1 AND resolved_at IS NULL",
+        params![legacy_key, target_key],
+    )?;
+    let deleted = tx.execute(
+        "DELETE FROM provider_quota_incidents
+         WHERE identity_key = ?1 AND incident_id = ?2 AND revision = ?3
+           AND resolved_at IS NULL",
+        params![legacy_key, incident_id, revision],
+    )?;
+    if deleted != 1 {
+        anyhow::bail!("legacy quota incident changed during rekey");
+    }
+    let _ = (
+        consecutive_failures,
+        next_retry_at,
+        last_failure_kind,
+        opened_at,
+        last_failed_at,
+    );
+    Ok(LegacyQuotaIncidentRekey::Migrated)
+}
+
 pub fn record_quota_failure(
     tx: &Transaction<'_>,
     identity_key: &str,

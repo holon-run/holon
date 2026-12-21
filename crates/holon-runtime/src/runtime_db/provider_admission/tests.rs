@@ -45,10 +45,23 @@ fn quota_scopes_keep_legacy_coarse_incidents_blocking_after_upgrade() -> Result<
         "test/model-a",
     )?;
 
+    assert_eq!(
+        db.rekey_provider_quota_incident(&identity, "test/model-a", now)?,
+        holon_storage::provider_admission::LegacyQuotaIncidentRekey::Migrated
+    );
     let blocked = db
-        .provider_admission_blocked(&quota_scopes(&identity, "test/model-b"), now)?
-        .context("legacy coarse incident must block admission after upgrade")?;
+        .provider_admission_blocked(&quota_scopes(&identity, "test/model-a"), now)?
+        .context("migrated incident must block its model admission")?;
     assert_eq!(blocked.not_before, deadline);
+    assert!(
+        db.provider_admission_blocked(&quota_scopes(&identity, "test/model-b"), now)?
+            .is_none(),
+        "a migrated coarse incident must not block another model"
+    );
+    assert!(
+        db.provider_quota_incident(&legacy_key)?.is_none(),
+        "legacy incident key should be retired after migration"
+    );
     Ok(())
 }
 

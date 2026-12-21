@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use holon_storage::provider_admission::{
     self as admission, blocked_with_policy, has_unresolved_scope, lease_is_valid,
-    reserve_admission, ScopeKind,
+    rekey_legacy_quota_incident, reserve_admission, LegacyQuotaIncidentRekey, ScopeKind,
 };
 pub use holon_storage::provider_admission::{
     ProviderAdmissionBlocked, ProviderAdmissionLease, ProviderAdmissionReservation,
@@ -48,23 +48,35 @@ pub(crate) fn quota_scopes(
     identity: &ProviderQuotaIdentity,
     model_ref: &str,
 ) -> Vec<ProviderAdmissionScope> {
-    let current = quota_scope(identity, model_ref);
-    if matches!(
-        identity.confidence,
-        crate::provider::ProviderQuotaIdentityConfidence::Coarse
-    ) {
-        vec![
-            current,
-            ProviderAdmissionScope::quota_key(
-                serde_json::to_string(identity).expect("quota identity is serializable"),
-            ),
-        ]
-    } else {
-        vec![current]
-    }
+    vec![quota_scope(identity, model_ref)]
+}
+
+pub(crate) fn legacy_quota_scope(identity: &ProviderQuotaIdentity) -> ProviderAdmissionScope {
+    ProviderAdmissionScope::quota_key(
+        serde_json::to_string(identity).expect("quota identity is serializable"),
+    )
 }
 
 impl RuntimeDb {
+    pub fn rekey_provider_quota_incident(
+        &self,
+        identity: &ProviderQuotaIdentity,
+        model_ref: &str,
+        now: DateTime<Utc>,
+    ) -> Result<LegacyQuotaIncidentRekey> {
+        if !matches!(
+            identity.confidence,
+            crate::provider::ProviderQuotaIdentityConfidence::Coarse
+        ) {
+            return Ok(LegacyQuotaIncidentRekey::NotFound);
+        }
+        let legacy_key = serde_json::to_string(identity)?;
+        let target_key = quota_scope(identity, model_ref).key().to_owned();
+        self.transaction(|tx| {
+            rekey_legacy_quota_incident(tx, &legacy_key, &target_key, model_ref, &timestamp(now))
+        })
+    }
+
     pub fn record_provider_quota_failure(
         &self,
         identity_key: &str,

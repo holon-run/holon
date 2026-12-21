@@ -5312,6 +5312,22 @@ ALTER TABLE acp_profile_model_choices ADD COLUMN thinking_choices_json TEXT;
         name: "deletion_handoff_policy_v2",
         sql: "",
     },
+    Migration {
+        version: PROVIDER_QUOTA_INCIDENT_REKEY_DIAGNOSTICS_VERSION,
+        name: "provider_quota_incident_rekey_diagnostics",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS provider_quota_incident_migration_diagnostics (
+  diagnostic_id TEXT PRIMARY KEY,
+  legacy_identity_hash TEXT NOT NULL,
+  last_model_ref TEXT,
+  reason TEXT NOT NULL,
+  guidance TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provider_quota_incident_migration_diagnostics_identity
+  ON provider_quota_incident_migration_diagnostics(legacy_identity_hash, created_at);
+"#,
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5320,6 +5336,7 @@ pub const RETIRED_REDUNDANT_RECEIPTS_CLEANUP_VERSION: i64 = 145;
 pub const ACP_THINKING_LEVEL_SUPPORT_VERSION: i64 = 146;
 pub const AGENT_FORCE_DELETE_AUDITS_VERSION: i64 = 147;
 pub const DELETION_HANDOFF_POLICY_V2_VERSION: i64 = 148;
+pub const PROVIDER_QUOTA_INCIDENT_REKEY_DIAGNOSTICS_VERSION: i64 = 149;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",
