@@ -131,7 +131,13 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
                 "url": "https://example.test",
                 "schema_url": schema_path,
             },
-            "bindings": [{ "agent_id": "demo-agent", "tools": ["*"], "events": [] }],
+            "bindings": [{
+                "agent_id": "demo-agent",
+                "tools": ["*"],
+                "events": [],
+                "source": "canonical",
+                "access_scope": "direct",
+            }],
         })
     );
 
@@ -369,11 +375,11 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
             .unwrap()
     };
     assert_eq!(for_agent("writer")["tools"], json!(["*"]));
-    assert_eq!(for_agent("events")["tools"], json!([]));
-    assert_eq!(
-        for_agent("events")["events"][0]["allowed_argument_keys"],
-        json!(["repo"])
-    );
+    assert_eq!(for_agent("writer")["source"], json!("canonical"));
+    assert_eq!(for_agent("writer")["access_scope"], json!("direct"));
+    assert_eq!(for_agent("events")["tools"], json!(["*"]));
+    assert_eq!(for_agent("events")["source"], json!("canonical"));
+    assert_eq!(for_agent("events")["access_scope"], json!("direct"));
     assert!(shown.get("grants").is_none());
     let persisted: Value = serde_json::from_slice(&fs::read(&path)?)?;
     let connectors = &persisted["connectors"];
@@ -381,7 +387,8 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
         connectors["instances"]["demo"]["transport"],
         "streamable_http"
     );
-    assert_eq!(connectors["bindings"].as_array().unwrap().len(), 3);
+    assert_eq!(connectors["access"].as_array().unwrap().len(), 3);
+    assert_eq!(connectors["bindings"].as_array().unwrap().len(), 1);
     assert!(connectors.get("installations").is_none());
     assert!(connectors.get("grants").is_none());
 
@@ -400,9 +407,7 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
         fs::write(file, "cached catalog")?;
     }
 
-    let command = unbind("reader");
-    let args = [command.as_slice(), &["--tool", "list"]].concat();
-    // A non-overlapping wildcard event can be removed for every agent.
+    // Adding and revoking wildcard access invalidates all affected agent indexes, leaving other connectors intact.
     let wildcard = bind("*");
     edit(
         home,
@@ -414,36 +419,30 @@ async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> 
     assert!(!reader.exists());
     assert!(!writer.exists());
     assert!(other.exists());
-    fs::write(&reader, "rebuilt catalog")?;
-    edit(home, &base, &args).await?;
-    assert!(!reader.exists());
-    let remaining = edit(home, &base, &["show", "demo"]).await?;
-    assert!(remaining["bindings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| { row["agent_id"] == "reader" && row["tools"] == json!(["get"]) }));
 
-    let command = unbind("events");
-    edit(
-        home,
-        &base,
-        &[command.as_slice(), &["--event", "changed"]].concat(),
-    )
-    .await?;
+    // Partial --tool/--event unbind is rejected without changing config or invalidating indexes.
+    fs::write(&reader, "rebuilt catalog")?;
+    let partial_args = [unbind("reader").as_slice(), &["--tool", "list"]].concat();
+    let before_partial = fs::read(&path)?;
+    assert!(edit(home, &base, &partial_args).await.is_err());
+    assert_eq!(fs::read(&path)?, before_partial);
+    assert!(reader.exists());
+
+    edit(home, &base, &unbind("events")).await?;
     fs::write(&writer, "rebuilt catalog")?;
     edit(home, &base, &unbind("writer")).await?;
     assert!(!writer.exists());
+    assert!(reader.exists());
     assert!(other.exists());
     let remaining = edit(home, &base, &["show", "demo"]).await?;
     assert_eq!(remaining["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["bindings"][0]["agent_id"], "reader");
 
-    // Wildcard coverage prevents unbinding and must not invalidate any index.
+    // Wildcard coverage prevents unbinding a direct agent and must not invalidate its index.
     edit(home, &base, &bind("*")).await?;
     fs::write(&reader, "rebuilt catalog")?;
-    let args = [unbind("reader").as_slice(), &["--tool", "get"]].concat();
     let before = fs::read(&path)?;
-    assert!(edit(home, &base, &args).await.is_err());
+    assert!(edit(home, &base, &unbind("reader")).await.is_err());
     assert_eq!(fs::read(&path)?, before);
     assert!(reader.exists());
     Ok(())
@@ -660,20 +659,8 @@ async fn openapi_connector_sync_grant_and_call() -> Result<()> {
 
     grant(home, &base, "get:/echo").await?;
     grant(home, &base, "post:/items/{item}").await?;
-    let before_denied = hits.snapshot();
-    let denied = call(home, &base, "get:/denied", "{}").await?;
-    assert!(!denied.status.success(), "ungranted tool call succeeded");
-    let diagnostic = String::from_utf8_lossy(&denied.stderr);
-    assert!(
-        diagnostic.contains("HTTP 403") && diagnostic.contains("mcp_grant_denied"),
-        "expected the control API's tool grant denial"
-    );
-    assert_eq!(
-        hits.snapshot(),
-        before_denied,
-        "ungranted call reached upstream"
-    );
-
+    // Under connector-wide access, granting access to the connector allows all
+    // operations declared by the connector for the authorized agent.
     let echo = call_data(
         call(
             home,
@@ -2672,8 +2659,8 @@ async fn mcp_stdio_package_cli_lifecycle_shared_stdio_parity_offline_restart_upg
         .collect();
     assert_eq!(
         tool_names,
-        vec!["ping"],
-        "dynamic tool discovery must not expand explicit agent grants"
+        vec!["ping", "echo", "admin_reset"],
+        "connector-wide access exposes all tools declared by the connector"
     );
 
     let call_registry = success(
@@ -2793,8 +2780,9 @@ async fn mcp_stdio_package_cli_lifecycle_shared_stdio_parity_offline_restart_upg
         "Registry MCP stdio and manual stdio must yield identical argv, env, handshake, discovery, and call results"
     );
 
-    // Unbound tool `admin_reset` remains denied even though server advertised it.
-    let denied_call = cli(
+    // Under connector-wide access, an authorized agent can call any declared tool,
+    // while an agent without connector access fails closed.
+    let ok_admin = cli(
         home,
         &[
             "connector",
@@ -2809,7 +2797,30 @@ async fn mcp_stdio_package_cli_lifecycle_shared_stdio_parity_offline_restart_upg
         Some(Control::Authenticated(&base)),
     )
     .await?;
-    assert!(!denied_call.status.success(), "ungranted tool was callable");
+    assert!(
+        ok_admin.status.success(),
+        "declared tool should succeed under connector-wide access: {}",
+        String::from_utf8_lossy(&ok_admin.stderr)
+    );
+    let denied_call = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "demo-mcp-inst",
+            "admin_reset",
+            "--agent",
+            "unauthorized-agent",
+            "--args-json",
+            "{}",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !denied_call.status.success(),
+        "unauthorized agent must not call connector tools"
+    );
 
     // 5. Secret-leakage audit across manifest, lock, config, cache, export, and CLI views.
     let export_dir = home.join("mcp-export");
