@@ -593,4 +593,5 @@ pub(in crate::runtime) fn task_result_recovery_delivery<'a>(
 // before the plan's independent owned allocation has a guard.
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
+#[path = "task_dispatch_read/tests.rs"]
 mod tests;
