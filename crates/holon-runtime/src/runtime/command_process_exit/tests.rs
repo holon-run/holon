@@ -1,0 +1,172 @@
+use super::*;
+use crate::{
+    config::StateMemoryLimits,
+    runtime::control_cancellation::{ControlCancellationRegistry, SharedControlSignal},
+    system::{
+        CaptureSpec, EffectiveExecution, ExecutionProfile, ExecutionScopeKind, LocalSystem,
+        ProcessEnvPolicy, ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation,
+        StdioSpec, WorkspaceProjectionKind, WorkspaceView,
+    },
+    types::{TaskKind, TaskStatus},
+};
+use tokio::sync::oneshot;
+fn task() -> TaskRecord {
+    TaskRecord {
+        id: "original-command-exit".into(),
+        agent_id: "original-owner".into(),
+        kind: TaskKind::CommandTask,
+        status: TaskStatus::Running,
+        created_at: "2026-10-01T00:00:00Z".parse().unwrap(),
+        updated_at: "2026-10-01T00:00:00Z".parse().unwrap(),
+        parent_message_id: None,
+        work_item_id: None,
+        summary: None,
+        detail: None,
+        recovery: None,
+    }
+}
+fn scope() -> InputEvidenceScope {
+    InputEvidenceScope {
+        agent_id: "original-owner".into(),
+        identity_incarnation: 1,
+    }
+}
+fn execution() -> (tempfile::TempDir, EffectiveExecution) {
+    let dir = tempfile::tempdir().unwrap();
+    let view = WorkspaceView::new(
+        None,
+        dir.path().into(),
+        dir.path().into(),
+        dir.path().into(),
+        None,
+        None,
+        WorkspaceProjectionKind::CanonicalRoot,
+        None,
+    )
+    .unwrap();
+    (
+        dir,
+        EffectiveExecution {
+            profile: ExecutionProfile::default(),
+            workspace: view,
+            scope: ExecutionScopeKind::AgentTurn,
+            attached_workspaces: vec![],
+        },
+    )
+}
+fn request() -> ProcessRequest {
+    ProcessRequest {
+        program: ProgramInvocation::Shell {
+            command: "exit 0".into(),
+            shell: Some("sh".into()),
+            login: false,
+        },
+        cwd: None,
+        env: vec![],
+        env_policy: ProcessEnvPolicy::default(),
+        stdin: StdioSpec::Null,
+        tty: false,
+        capture: CaptureSpec::NONE,
+        timeout: None,
+        purpose: ProcessPurpose::CommandTask,
+    }
+}
+fn lease(registry: &ControlCancellationRegistry) -> Arc<ControlJoinLease> {
+    let (cancel, _) = oneshot::channel();
+    let (force, _) = oneshot::channel();
+    registry.command(
+        &task(),
+        SharedControlSignal::new(cancel),
+        SharedControlSignal::new(force),
+    )
+}
+
+#[tokio::test]
+async fn actual_original_wait_and_empty_group_can_mint_closed_instance_proof() -> Result<()> {
+    use anyhow::Context;
+    let (_dir, e) = execution();
+    let registry = ControlCancellationRegistry::default();
+    let lease = lease(&registry);
+    lease.attach(tokio::spawn(async {}));
+    let mut process = LocalSystem::new().spawn(&e, request()).await?;
+    let status = process.wait().await?;
+    let fact = OriginalCommandProcessExit::from_successful_process_exit(
+        &scope(),
+        &task(),
+        &lease,
+        &status,
+        process.as_ref(),
+    )?;
+    lease.record_original_command_process_exit(fact)?;
+    registry.cancel_local_producers();
+    let snapshot = registry.capture_retiring_producers(&scope(), 7)?;
+    registry.drain_retiring().await?;
+    let cap = snapshot
+        .finish(&registry)?
+        .context("actual exit and group empty must prove this closed instance")?;
+    assert_eq!(cap.scope(), &scope());
+    assert_eq!(cap.owner_epoch(), 7);
+    assert!(cap.registered_groups_still_empty());
+    drop((cap, lease, registry));
+    Ok(())
+}
+#[tokio::test]
+async fn cancelled_monitor_without_actual_process_observation_never_proves_os_exit() -> Result<()> {
+    let registry = ControlCancellationRegistry::default();
+    let lease = lease(&registry);
+    let handle = tokio::spawn(std::future::pending());
+    let abort = handle.abort_handle();
+    lease.attach(handle);
+    abort.abort();
+    registry.cancel_local_producers();
+    let snapshot = registry.capture_retiring_producers(&scope(), 7)?;
+    registry.drain_retiring().await?;
+    assert!(snapshot.finish(&registry)?.is_none());
+    assert!(lease.original_command_process_exit().is_none());
+    drop((lease, registry));
+    Ok(())
+}
+#[tokio::test]
+async fn original_exit_rejects_changed_generation_and_late_registration_invalidates_frontier(
+) -> Result<()> {
+    let (_dir, e) = execution();
+    let registry = ControlCancellationRegistry::default();
+    let lease = lease(&registry);
+    lease.attach(tokio::spawn(async {}));
+    let mut process = LocalSystem::new().spawn(&e, request()).await?;
+    let status = process.wait().await?;
+    let mut changed = task();
+    changed.created_at += chrono::Duration::seconds(1);
+    assert!(OriginalCommandProcessExit::from_successful_process_exit(
+        &scope(),
+        &changed,
+        &lease,
+        &status,
+        process.as_ref(),
+    )
+    .is_err());
+    assert!(lease.original_command_process_exit().is_none());
+    lease.record_original_command_process_exit(
+        OriginalCommandProcessExit::from_successful_process_exit(
+            &scope(),
+            &task(),
+            &lease,
+            &status,
+            process.as_ref(),
+        )?,
+    )?;
+    registry.cancel_local_producers();
+    let snapshot = registry.capture_retiring_producers(&scope(), 7)?;
+    let mut late = task();
+    late.id = "late-original-registration".into();
+    late.kind = TaskKind::AgentMessageWait;
+    let original_late = registry.task(&late);
+    original_late.attach(tokio::spawn(async {}));
+    registry.drain_retiring().await?;
+    assert!(
+        snapshot.finish(&registry)?.is_none(),
+        "a changed original frontier cannot be silently omitted"
+    );
+    drop((original_late, lease, registry));
+    Ok(())
+}
