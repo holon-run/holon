@@ -417,19 +417,28 @@ Connector Catalog — showing the installed-package count), and **Advanced**
   - **Official catalog** — opens the **Connector Catalog** library view under
     **Settings → Library → Connector Catalog** (also available from the sidebar
     footer menu, the Quick Switcher, or `/connector-catalog`). The page has
-    **Official catalog** and **Installed packages** segmented views plus
-    **Import custom package**. You can refresh the host-trusted catalog, install
-    an exact version, and view or uninstall
-    installed packages (uninstalling removes only that package version and
-    never deletes credential profiles, other instances, or other packages).
-    After registering an instance from the catalog, **Manage bindings** returns
-    to **Connectors** to configure agent bindings.
-  - **Configure instance** — open from an installed package to review the
-    package ID and version, pick a unique connector instance ID (existing
-    instances are never taken over), fill typed configuration parameters
-    declared by MCP packages (showing each target `env` name), and select or
-    create a credential profile stored in Holon `credentials.json`. For HTTP
-    packages the GUI configures `none` and `bearer` auth. For MCP stdio
+    **Official catalog** and **Local packages** segmented views plus
+    **Import custom package**. In **Official catalog**, clicking **Add instance**
+    (or **Use vX.Y.Z** under collapsible **Older versions**) automatically
+    verifies and locks that exact version locally (reusing an existing local
+    lock immediately) and opens package configuration directly, with no separate
+    install step. Cancelling configuration registers no instance and creates no
+    bindings, and MCP instances still default to `allow_launch: false`. When a
+    configured instance runs an older version, its catalog card shows an in-card
+    **Upgrade** strip (for example `billing-prod (v1.0.0 → v2.0.0)`); selecting
+    it opens the audited version switch diff and confirmation modal with the
+    latest target preselected. The **Local packages** view inspects locally
+    retained versions (for offline use and rollback), manages custom imported
+    packages, and uninstalls a package only when no references remain (removing
+    only that package version; credential profiles, other instances, and other
+    packages are never deleted). After registering an instance from the catalog,
+    **Manage bindings** returns to **Connectors** to configure agent bindings.
+  - **Configure instance** — open from a catalog entry or local package to
+    review the package ID and version, pick a unique connector instance ID
+    (existing instances are never taken over), fill typed configuration
+    parameters declared by MCP packages (showing each target `env` name), and
+    select or create a credential profile stored in Holon `credentials.json`.
+    For HTTP packages the GUI configures `none` and `bearer` auth. For MCP stdio
     packages it saves a single credential slot as a `bearer_token` profile, or
     a profile with named fields for multiple slots, and leaves the profile
     unset for anonymous packages. Registering saves the instance only; no
@@ -447,14 +456,18 @@ Connector Catalog — showing the installed-package count), and **Advanced**
     HTTP with no embedded credentials and no redirects). Set the package ID,
     version, base URL, auth type (`none` or `bearer`), and optional display
     name and summary.
-  - **Version management** — click **Versions** on a package-backed instance to
-    switch to a catalog upgrade, a newer imported version, or an installed
-    rollback. Nothing changes until **Confirm and switch**. The preview shows
-    target and header mapping changes plus parameter and request-body diffs,
-    and requires explicit confirmations for newly covered operations and (for
-    MCP packages) command/arguments, permissions, credential mappings, and
-    affected bound agents. For HTTP packages, the GUI confirms `none` and
-    `bearer` versions; other auth types stay CLI-managed.
+  - **Version management** — on the **Connectors** page, outdated package
+    connector cards display **Upgrade to vX.Y.Z** from the cached catalog
+    without making a network call on cold mount, and the header offers an
+    explicit **Check updates** action to refresh catalog and package state on
+    demand. Click **Upgrade to vX.Y.Z** or **Versions** on a package-backed
+    instance to switch to a catalog upgrade, a newer imported version, or an
+    installed rollback. Nothing changes until **Confirm and switch**. The
+    preview shows target and header mapping changes plus parameter and
+    request-body diffs, and requires explicit confirmations for newly covered
+    operations and (for MCP packages) command/arguments, permissions,
+    credential mappings, and affected bound agents. For HTTP packages, the GUI
+    confirms `none` and `bearer` versions; other auth types stay CLI-managed.
   - **Add connector** — create manual connectors (`stdio`, `streamable_http`,
     `openapi`, `graphql`, and `jsonrpc`) from generic templates (MCP Stdio, MCP
     Streamable HTTP, OpenAPI, GraphQL, and JSON-RPC) or a blank connector,

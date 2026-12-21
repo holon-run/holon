@@ -27,7 +27,11 @@ Skill management and skill use happen at different stages:
 
 The catalog can also include skills discovered in the active workspace.
 A visible entry means the agent can find the skill; it does not mean the full
-instructions are already loaded or that the workflow has run.
+instructions are already loaded or that the workflow has run. To keep the
+catalog within its prompt budget, Holon caps each skill description at 160
+characters and the whole catalog at 4,800 characters; once the budget runs out,
+entries switch to compact path-index lines so every skill path stays
+discoverable.
 
 This distinction helps diagnose problems. If a skill is missing, inspect
 discovery and enablement. If the workflow was skipped, inspect whether the

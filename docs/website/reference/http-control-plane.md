@@ -628,19 +628,32 @@ via control-plane admission:
   `no_archive`): archives user deliverables by default (`no_archive: true` opts
   out), refuses active runs, active command tasks, or unproven running state
   with zero partial deletion, and records a durable
-  `agent_force_delete_requested` audit.
+  `agent_force_delete_requested` audit. Re-running `force: true` against a
+  target with an existing parked `needs_attention` or `quarantined` job does
+  not bypass or replace it and is rejected with
+  `force_delete_existing_job_conflict`.
 
 **`GET /api/control/agents/:id/delete-status`** — Query deletion job status
 
 Returns the current `identity` and deletion `job` (`pending`, `running`,
-`retryable_failed`, `needs_attention`, `completed`, or `abandoned`). When a job
-stops in `needs_attention`, inspect `job.required_input` for the operator
-decision needed.
+`retryable_failed`, `needs_attention`, `quarantined`, `completed`, or
+`abandoned`). `needs_attention` indicates a stopped deletion waiting on an
+operator ownership or cleanup decision; `quarantined` indicates a force-delete
+job that reached its logical terminal state (the identity is no longer admitted
+and is hidden from the normal roster) while physical cleanup could not be
+proven and durable blocker evidence remains for operator recovery. When a job
+is parked in `needs_attention` or `quarantined`, inspect `job.required_input`
+(and `job.quarantine_evidence` when quarantined) for the operator decision
+needed.
 
 **`POST /api/control/agents/:id/deletion/resolve`** — Resolve a stopped deletion
 
-Resolves an agent deletion job stopped in `needs_attention` (or post-deletion
-residue for `quarantine_worktree`). Supported `decision` values:
+Resolves an agent deletion job parked in `needs_attention` or `quarantined`
+(or post-deletion residue for `quarantine_worktree`). Existing decisions apply
+to both parked statuses where valid for the blocked phase; re-running
+`DELETE /api/control/agents/:id` with `force: true` never bypasses or replaces
+a parked job (`force_delete_existing_job_conflict`). Supported `decision`
+values:
 
 - `"abandon"`: gives up on the deletion, marks the job `abandoned`, returns the
   agent identity to `Active`, and returns any remaining manual `cleanup` scope.
@@ -662,6 +675,8 @@ residue for `quarantine_worktree`). Supported `decision` values:
 - `{"retry_archive": {"incarnation": <N>, "deletion_id": "..."}}`: retries a
   failed archive phase on the original job without changing its sealed archive
   destination.
+- `{"retry_quarantined": {"incarnation": <N>, "deletion_id": "..."}}`:
+  explicitly retries a force-delete job parked in `quarantined`.
 - `{"migrate_handoff_policy": {"incarnation": <N>, "deletion_id": "...", "expected_from_policy_version": 1, "target_policy_version": 2, "reason": "...", "confirmation_token": "..."}}`:
   migrates a paused pre-handoff Workspace deletion job from `policy_version` 1
   to 2 after read-only preflight confirmation without skipping Workspace.
@@ -678,12 +693,14 @@ and `deletion_id`, and optional `target_policy_version` (defaults to `2`).
 Returns eligibility, reason code, and the evidence-bound `confirmation_token`
 required by `decision.migrate_handoff_policy`.
 
-**`GET /api/control/agent-deletions`** — List deletions needing attention
+**`GET /api/control/agent-deletions`** — List parked deletions
 
-Lists deletion jobs parked in `needs_attention` with diagnostics
-(`deletion_id`, `agent_id`, `phase`, `attempts`, `failure_kind`, `last_error`,
-`workspace_conflict`). Query parameter `status` currently accepts only
-`needs_attention`.
+Lists deletion jobs parked in `needs_attention` or `quarantined` with
+diagnostics (`deletion_id`, `agent_id`, `phase`, `attempts`, `failure_kind`,
+`last_error`, `workspace_conflict`). Query parameter `status` accepts
+`needs_attention` or `quarantined` and rejects any other value with `400 Bad
+Request`; omitting `status` returns jobs in both `needs_attention` and
+`quarantined`.
 
 **`GET /api/control/agent-deletions/{deletion_id}`** — Get durable deletion record
 

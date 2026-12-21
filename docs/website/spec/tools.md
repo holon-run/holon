@@ -53,7 +53,7 @@ subscriptions (`holon inbox sub`).
 ### Shell-enabled tool surface
 
 When an agent profile allows shell access (`ToolCapabilityFamily::LocalEnvironment`),
-15 CLI-backed management tools are omitted from the model-visible tool surface,
+22 CLI-backed management tools are omitted from the model-visible tool surface,
 and the equivalent `holon` CLI commands are used instead:
 
 | Domain | Hidden tools | Equivalent `holon` CLI commands |
@@ -61,9 +61,11 @@ and the equivalent `holon` CLI commands are used instead:
 | Timer | `CreateTimer`, `ListTimers`, `GetTimer`, `EditTimerContent`, `CancelTimer` | `holon timer create`, `list`, `get`, `edit`, `cancel` |
 | Workspace & worktree | `GetWorkspaceState`, `AttachWorkspace`, `DetachWorkspace`, `SwitchWorkspace`, `CreateWorktree`, `RemoveWorktree` | `holon workspace status`, `attach`, `detach`, `switch`; `holon workspace worktree create`, `remove` |
 | Agent introspection & identity | `GetAgent`, `ListSubagents`, `CreateAgent`, `DeleteAgent` | `holon agent get`, `list --parent self`, `create`, `delete` |
+| Task & self follow-up | `ListTasks`, `TaskStatus`, `TaskInput`, `TaskStop`, `Enqueue` | `holon task list`, `status`, `input`, `stop`; `holon agent enqueue` |
+| WorkItem (read-only) | `ListWorkItems`, `GetWorkItem` | `holon work-item list`, `get` |
 
 Profiles without shell access keep the native tools allowed by their capability
-policy. All 15 tools remain registered and executable in the runtime for replay
+policy. All 22 tools remain registered and executable in the runtime for replay
 compatibility, with the agent's capability policy still enforced on dispatch.
 
 ## Complete tool listing
@@ -221,7 +223,21 @@ rendered as a human-readable receipt:
   internal fields but must preserve semantically meaningful content.
 
 `ExecCommand` results carry additional fields: `disposition`, `exit_status`,
-`initial_output_preview`, and `task_handle` (when promoted to command_task).
+`initial_output_preview`, and `task_handle` (when promoted to `command_task`).
+For completed commands, stdout and stderr streams up to 1,024 characters stay
+inline in `stdout_preview` and `stderr_preview`; larger streams spill the
+captured raw UTF-8 output to
+`tool-artifacts/exec-command-{stdout|stderr}-<uuid>.log`. The current-round
+model view renders from the in-memory capture under the output token
+budget (default 2,500 tokens) using an exit-code adaptive head/tail split
+(70/30 on exit status `0`, 25/75 on non-zero exit), aligned to complete line
+boundaries with `lines A-B of Total` headers (ultra-long single lines fall back
+to partial-line character ranges). When output exceeded the retention budget,
+the model view falls back to the head preview with exact totals and the
+artifact pointer. Persisted envelopes trim spilled preview fields to 512
+characters and record total line and character counts
+(`stdout_total_lines`, `stdout_total_chars`, `stderr_total_lines`,
+`stderr_total_chars`).
 
 ## WaitFor delivery modes and wait ownership
 
