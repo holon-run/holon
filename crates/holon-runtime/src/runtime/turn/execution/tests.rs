@@ -331,6 +331,35 @@ fn provider_quota_incident_resolution_by_winning_route_cases() {
     }
 }
 
+#[test]
+fn provider_quota_resolution_retires_legacy_and_model_local_coarse_keys() {
+    let timeline = ProviderAttemptTimeline {
+        attempts: vec![
+            quota_attempt(
+                "primary/model",
+                ProviderAttemptOutcome::Retrying,
+                Some("rate_limited"),
+            ),
+            quota_attempt("primary/model", ProviderAttemptOutcome::Succeeded, None),
+        ],
+        requested_model_ref: "primary/model".into(),
+        active_model_ref: Some("primary/model".into()),
+        winning_model_ref: Some("primary/model".into()),
+        pending_fallback_model_ref: None,
+        pending_fallback_disposition: None,
+        aggregated_token_usage: None,
+    };
+
+    let resolved = provider_quota_incident_identities_to_resolve(&timeline, "agent").unwrap();
+    assert_eq!(resolved.len(), 2);
+    assert!(resolved
+        .iter()
+        .any(|(key, _)| key.contains("\"version\":2")));
+    assert!(resolved
+        .iter()
+        .any(|(key, _)| !key.contains("\"version\":2")));
+}
+
 fn context_error(provider_message_id: Option<&str>, streaming: bool) -> anyhow::Error {
     let now = Utc::now();
     let timeline = ProviderAttemptTimeline {

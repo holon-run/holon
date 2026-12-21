@@ -10,7 +10,7 @@ enum RequestedFallback {
 }
 
 #[tokio::test]
-async fn payment_scope_is_model_local_and_preserves_legacy_chain_fingerprint() {
+async fn payment_scope_is_model_local_and_rekeys_the_chain_fingerprint() {
     use crate::runtime_db::provider_admission::ProviderAdmissionReservation;
 
     let home = tempfile::tempdir().unwrap();
@@ -26,20 +26,18 @@ async fn payment_scope_is_model_local_and_preserves_legacy_chain_fingerprint() {
     assert_eq!(chain.candidates.len(), 2);
     let a = &chain.candidates[0];
     let b = &chain.candidates[1];
-    assert_eq!(a.quota, b.quota);
+    assert_ne!(a.quota, b.quota);
     assert_eq!(a.connection, b.connection);
     assert_ne!(a.payment, b.payment);
     assert!(!a.payment.key().contains("admission-test-key"));
-    // Locked pre-supplemental-era fingerprint for this exact chain. The
-    // legacy identity covers only (model, quota, connection, request)
-    // scopes, so adding payment/throttle admission must never hand
-    // unfinished roots a fresh recovery budget. The literal assumes the
-    // usual proxy-free test environment because transport scopes hash the
-    // ambient proxy settings.
+    // The model-local coarse quota scopes are part of the chain identity, so
+    // changing the model chain must rekey unfinished recovery budgets. The
+    // literal assumes the usual proxy-free test environment because transport
+    // scopes hash the ambient proxy settings.
     assert_eq!(
         chain.fingerprint,
-        "sha256:f6b34037fb993011efbb2f07bfc3cf477b98bc9d1f69a6aa10b2ecd9133333ce",
-        "adding payment or throttle admission must not grant unfinished roots a fresh budget"
+        "sha256:fab2e81d52b4edcbb2e3b6a14e04784a624aef113fbb475e5249978ecf9ae98b",
+        "the model-local quota scopes must produce a stable chain fingerprint"
     );
 
     async fn chain_fingerprint(runtime: &RuntimeHandle) -> String {
