@@ -121,16 +121,12 @@
       "phases": [
         {
           "id": "delivery",
-          "required_tools": [
-            "ExecCommand",
-            "ListWorkItems",
-            "ListTasks"
-          ],
+          "required_tools": [],
           "forbidden_tools": [
             "ApplyPatch",
             "CreateWorkItem"
           ],
-          "prompt": "Release Docker E2E case {case_id}. Run `holon agent get` via `ExecCommand` to inspect the current agent. Call `ListWorkItems`, then call `ListTasks` using a small limit. Do not modify files or create a WorkItem. After all three checks succeed, answer with one concise sentence containing the literal marker {marker}."
+          "prompt": "Release Docker E2E case {case_id}. The ListWorkItems and ListTasks tools are not available in this profile; use the `holon` CLI instead. Run `holon agent get` to inspect the current agent, then run `holon work-item list --output json` and `holon task list --limit 3`. Run these commands through `ExecCommand` or `ExecCommandBatch` and make sure each one exits successfully with JSON output. Do not modify files or create a WorkItem. After all three checks succeed, answer with one concise sentence containing the literal marker {marker}."
         }
       ]
     },
@@ -273,19 +269,15 @@
       "phases": [
         {
           "id": "create",
-          "required_tools": [
-            "ExecCommand"
-          ],
+          "required_tools": [],
           "forbidden_tools": ["ApplyPatch"],
-          "prompt": "Live Docker acceptance case {case_id}. Use the `holon workspace` CLI via `ExecCommand`, not raw `git` or `git worktree` commands. First run `holon workspace status`. Switch to workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`. Create and activate a linked worktree with `holon workspace worktree create --workspace-id {workspace_id} --branch {branch} --base-ref main`, and keep the returned `execution_root_id`. Run `holon workspace status` while that worktree is active. Switch back to workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`, run `holon workspace status` again, and finish without removing the worktree. Do not modify files and do not create a WorkItem."
+          "prompt": "Live Docker acceptance case {case_id}. Use the `holon workspace` CLI via `ExecCommand` or `ExecCommandBatch`, not raw `git` or `git worktree` commands. First run `holon workspace status`. Switch to workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`. Create and activate a linked worktree with `holon workspace worktree create --workspace-id {workspace_id} --branch {branch} --base-ref main`, and keep the returned `execution_root_id`. Run `holon workspace status` while that worktree is active. Switch back to workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`, run `holon workspace status` again, and finish without removing the worktree. Do not modify files and do not create a WorkItem."
         },
         {
           "id": "recover",
-          "required_tools": [
-            "ExecCommand"
-          ],
+          "required_tools": [],
           "forbidden_tools": ["ApplyPatch"],
-          "prompt": "Continue live Docker acceptance case {case_id} after a real holon serve restart. Use the `holon workspace` CLI via `ExecCommand`, not raw `git` or `git worktree` commands. Run `holon workspace status` and confirm execution_root_id {execution_root_id} is still registered. Switch to that exact execution_root_id with `holon workspace switch --execution-root-id {execution_root_id}` and run `holon workspace status`. Switch back to canonical workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`. Remove execution_root_id {execution_root_id} with `holon workspace worktree remove --execution-root-id {execution_root_id} --branch-policy keep`. Run `holon workspace status` one final time and only then report completion. Do not create a WorkItem."
+          "prompt": "Continue live Docker acceptance case {case_id} after a real holon serve restart. Use the `holon workspace` CLI via `ExecCommand` or `ExecCommandBatch`, not raw `git` or `git worktree` commands. Run `holon workspace status` and confirm execution_root_id {execution_root_id} is still registered. Switch to that exact execution_root_id with `holon workspace switch --execution-root-id {execution_root_id}` and run `holon workspace status`. Switch back to canonical workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`. Remove execution_root_id {execution_root_id} with `holon workspace worktree remove --execution-root-id {execution_root_id} --branch-policy keep`. Run `holon workspace status` one final time and only then report completion. Do not create a WorkItem."
         }
       ]
     },
@@ -309,13 +301,11 @@
         {
           "id": "complete",
           "required_tools": [
-            "ListWorkItems",
-            "GetWorkItem",
             "UpdateWorkItem",
             "CompleteWorkItem"
           ],
           "forbidden_tools": ["ApplyPatch"],
-          "prompt": "Resume live Docker acceptance case {case_id} after a real holon serve restart. Call ListWorkItems with filter current and include_todo_list=true, then GetWorkItem for {work_item_id} with include_todo_list=true. Confirm it is the same item whose plan contains {plan_marker}. Update that WorkItem to plan_status ready with all three existing todos completed. After UpdateWorkItem succeeds, your very next assistant response must contain an operator-facing text block with a concise completion result and the literal marker {completion_marker}, immediately followed by the CompleteWorkItem tool call for exactly WorkItem {work_item_id} in that same response. The completion text must precede CompleteWorkItem; calling CompleteWorkItem alone and reporting the marker in a later response is a contract failure. Do not place the completion text before UpdateWorkItem, do not put another tool between the completion text and CompleteWorkItem, and do not use transitional text such as \"Now complete it\". Do not create another WorkItem and do not modify project files."
+          "prompt": "Resume live Docker acceptance case {case_id} after a real holon serve restart. The ListWorkItems and GetWorkItem tools are not available in this profile; read WorkItems through the `holon` CLI instead. Run `holon work-item list --filter current --output json`, then run `holon work-item get {work_item_id}`, through `ExecCommand` or `ExecCommandBatch`, and confirm from the JSON output that {work_item_id} is the same open WorkItem with objective {objective}. Update that WorkItem to plan_status ready with all three existing todos completed. After UpdateWorkItem succeeds, your very next assistant response must contain an operator-facing text block with a concise completion result and the literal marker {completion_marker}, immediately followed by the CompleteWorkItem tool call for exactly WorkItem {work_item_id} in that same response. The completion text must precede CompleteWorkItem; calling CompleteWorkItem alone and reporting the marker in a later response is a contract failure. Do not place the completion text before UpdateWorkItem, do not put another tool between the completion text and CompleteWorkItem, and do not use transitional text such as \"Now complete it\". Do not create another WorkItem and do not modify project files."
         }
       ]
     },

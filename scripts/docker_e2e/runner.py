@@ -89,6 +89,14 @@ SHELL_HIDDEN_MODEL_TOOLS = frozenset(
         "ListSubagents",
         "CreateAgent",
         "DeleteAgent",
+        # Task control, self-follow-up and WorkItem reads (#5641, #5651)
+        "ListTasks",
+        "TaskStatus",
+        "TaskInput",
+        "TaskStop",
+        "Enqueue",
+        "ListWorkItems",
+        "GetWorkItem",
     }
 )
 LIVE_SHELL_UNEXPOSED_MODEL_TOOLS = HIDDEN_FROM_MODEL_TOOLS | SHELL_HIDDEN_MODEL_TOOLS
@@ -4022,6 +4030,31 @@ def extract_json_objects(text: str) -> list[dict[str, Any]]:
     return objects
 
 
+def extract_json_values(text: str) -> list[Any]:
+    """Extract top-level JSON objects and arrays from command stdout text."""
+    decoder = json.JSONDecoder()
+    values: list[Any] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        starts = [
+            position
+            for position in (text.find("{", index), text.find("[", index))
+            if position != -1
+        ]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        values.append(value)
+        index = end
+    return values
+
+
 def exec_command_cmd(event: dict[str, Any], detail: dict[str, Any]) -> str:
     payload = event.get("payload") or {}
     cmd = (
@@ -4031,6 +4064,62 @@ def exec_command_cmd(event: dict[str, Any], detail: dict[str, Any]) -> str:
         or ""
     )
     return cmd if isinstance(cmd, str) else ""
+
+
+SHELL_COMMAND_TOOL_NAMES = frozenset({"ExecCommand", "ExecCommandBatch"})
+
+
+def shell_command_records(
+    harness: CaseHarness,
+    label: str,
+    tool_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return one record per shell command executed by ``tool_events``.
+
+    ``ExecCommand`` contributes its single command. ``ExecCommandBatch``
+    contributes one record per ``items`` entry of its result
+    (``ExecCommandBatchResult``), each carrying the executed ``cmd`` and its own
+    flattened ``ExecCommandResult`` (``exit_status``, ``stdout_preview``,
+    ``stdout_artifact``, ``artifacts``). A batch item succeeds only when the
+    runtime marked it ``completed`` with exit status 0.
+    """
+    records: list[dict[str, Any]] = []
+    for event in tool_events:
+        tool_name = event["payload"].get("tool_name")
+        if tool_name not in SHELL_COMMAND_TOOL_NAMES:
+            continue
+        detail = harness.tool_detail(event, label)
+        result = result_value(detail)
+        result = result if isinstance(result, dict) else {}
+        if tool_name == "ExecCommand":
+            records.append(
+                {
+                    "tool_name": tool_name,
+                    "cmd": exec_command_cmd(event, detail),
+                    "result": result,
+                    "succeeded": result.get("exit_status") == 0,
+                }
+            )
+            continue
+        items = result.get("items")
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            item_result = item.get("result")
+            item_result = item_result if isinstance(item_result, dict) else {}
+            cmd = item.get("cmd")
+            records.append(
+                {
+                    "tool_name": tool_name,
+                    "cmd": cmd if isinstance(cmd, str) else "",
+                    "result": item_result,
+                    "succeeded": (
+                        item.get("status") == "completed"
+                        and item_result.get("exit_status") == 0
+                    ),
+                }
+            )
+    return records
 
 
 def exec_command_stdout(
@@ -4068,18 +4157,16 @@ def assert_holon_agent_get_cli(
     label: str,
     tool_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Assert a successful ``holon agent get`` ExecCommand returning the active agent."""
-    exec_details = [
-        (event, harness.tool_detail(event, label))
-        for event in tool_events
-        if event["payload"].get("tool_name") == "ExecCommand"
-    ]
-    observed_cmds: list[str] = []
-    for event, detail in exec_details:
-        cmd = exec_command_cmd(event, detail)
-        observed_cmds.append(cmd)
-        result = result_value(detail)
-        if result.get("exit_status") != 0:
+    """Assert a successful ``holon agent get`` shell command returning the active agent.
+
+    The command may run through ``ExecCommand`` or as an ``ExecCommandBatch`` item.
+    """
+    records = shell_command_records(harness, label, tool_events)
+    observed_cmds = [record["cmd"] for record in records]
+    for record in records:
+        cmd = record["cmd"]
+        result = record["result"]
+        if not record["succeeded"]:
             continue
         commands = split_shell_commands(cmd)
         if not any(
@@ -4098,10 +4185,70 @@ def assert_holon_agent_get_cli(
                 return obj
     require(
         False,
-        f"{label} missing successful `holon agent get` ExecCommand returning "
+        f"{label} missing successful `holon agent get` shell command returning "
         f"agent_id={harness.agent_id!r}; observed commands: {observed_cmds}",
     )
     raise AssertionError("unreachable")
+
+
+def require_holon_cli_success(
+    harness: CaseHarness,
+    label: str,
+    tool_events: list[dict[str, Any]],
+    subcommand: tuple[str, ...],
+) -> list[tuple[dict[str, Any], list[Any]]]:
+    """Return ``(record, json_values)`` for successful ``holon <subcommand>`` commands.
+
+    Matches ``ExecCommand`` calls and ``ExecCommandBatch`` items alike and
+    requires at least one successful invocation.
+    """
+    records = shell_command_records(harness, label, tool_events)
+    matches: list[tuple[dict[str, Any], list[Any]]] = []
+    for record in records:
+        if not record["succeeded"]:
+            continue
+        commands = split_shell_commands(record["cmd"])
+        if not any(matches_holon_subcommand(argv, subcommand) for argv in commands):
+            continue
+        stdout = exec_command_stdout(
+            harness, record["result"], f"{label}-cli-{'-'.join(subcommand)}"
+        )
+        matches.append((record, extract_json_values(stdout)))
+    require(
+        matches,
+        f"{label} missing successful `holon {' '.join(subcommand)}` shell command; "
+        f"observed commands: {[record['cmd'] for record in records]}",
+    )
+    return matches
+
+
+def require_holon_cli_json(
+    harness: CaseHarness,
+    label: str,
+    tool_events: list[dict[str, Any]],
+    subcommand: tuple[str, ...],
+    *,
+    predicate: Callable[[Any], bool],
+    description: str,
+) -> list[Any]:
+    """Require a successful ``holon <subcommand>`` whose stdout JSON matches ``predicate``.
+
+    ``ExecCommand`` calls and ``ExecCommandBatch`` items are matched alike; the
+    returned list holds every matching JSON value parsed from their stdout.
+    """
+    matches = require_holon_cli_success(harness, label, tool_events, subcommand)
+    values = [
+        value
+        for _, json_values in matches
+        for value in json_values
+        if predicate(value)
+    ]
+    require(
+        values,
+        f"{label} `holon {' '.join(subcommand)}` did not return {description}; "
+        f"observed commands: {[record['cmd'] for record, _ in matches]}",
+    )
+    return values
 
 
 def inspect_holon_workspace_cli_phase(
@@ -4110,17 +4257,18 @@ def inspect_holon_workspace_cli_phase(
     tool_events: list[dict[str, Any]],
     required_subcommands: list[tuple[str, ...]],
 ) -> list[tuple[str, dict[str, Any], list[list[str]], list[dict[str, Any]]]]:
-    """Verify ``holon workspace`` CLI calls in a phase without raw ``git worktree``."""
+    """Verify ``holon workspace`` CLI calls in a phase without raw ``git worktree``.
+
+    ``ExecCommand`` calls and ``ExecCommandBatch`` items are inspected alike.
+    """
     exec_records: list[
         tuple[str, dict[str, Any], list[list[str]], list[dict[str, Any]]]
     ] = []
     seen_subcommands: set[tuple[str, ...]] = set()
     observed_cmds: list[str] = []
-    for event in tool_events:
-        if event["payload"].get("tool_name") != "ExecCommand":
-            continue
-        detail = harness.tool_detail(event, label)
-        cmd = exec_command_cmd(event, detail)
+    records = shell_command_records(harness, label, tool_events)
+    for record in records:
+        cmd = record["cmd"]
         observed_cmds.append(cmd)
         commands = split_shell_commands(cmd)
         raw_git_worktree = [
@@ -4130,8 +4278,8 @@ def inspect_holon_workspace_cli_phase(
             not raw_git_worktree,
             f"{label} invoked forbidden raw git worktree command: {cmd!r}",
         )
-        result = result_value(detail)
-        if result.get("exit_status") != 0:
+        result = record["result"]
+        if not record["succeeded"]:
             continue
         stdout = exec_command_stdout(harness, result, f"{label}-workspace-cli")
         objects = extract_json_objects(stdout)
@@ -4199,6 +4347,25 @@ def run_runtime_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         message_id=harness.prompt_scope("runtime-delivery")["message_id"],
     )
     assert_holon_agent_get_cli(harness, "runtime-delivery", delivery_events)
+    # WorkItem and Task listing tools are hidden in the shell profile; the
+    # model must reach the same state through the equivalent holon CLI.
+    require_holon_cli_json(
+        harness,
+        "runtime-delivery",
+        delivery_events,
+        ("work-item", "list"),
+        predicate=lambda value: isinstance(value, dict)
+        and isinstance(value.get("work_items"), list),
+        description="a work_items JSON list",
+    )
+    require_holon_cli_json(
+        harness,
+        "runtime-delivery",
+        delivery_events,
+        ("task", "list"),
+        predicate=lambda value: isinstance(value, list),
+        description="a JSON task array",
+    )
 
     events = harness.events("runtime-delivery-assert")
     provider_events = [
@@ -5680,6 +5847,7 @@ def run_workitem_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         complete_phase["prompt"].format(
             case_id=case["id"],
             work_item_id=work_item_id,
+            objective=objective,
             plan_marker=plan_marker,
             completion_marker=completion_marker,
         ),
@@ -5691,12 +5859,34 @@ def run_workitem_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         work_item_id=work_item_id,
     )
     required, forbidden = phase_tools(complete_phase)
-    harness.assert_tools(
+    complete_events = harness.assert_tools(
         "workitem-complete",
         baseline,
         required,
         forbidden,
         message_id=harness.prompt_scope("workitem-complete")["message_id"],
+    )
+    # ListWorkItems/GetWorkItem are hidden in the shell profile; the model must
+    # read the resumed WorkItem through the equivalent holon CLI before the
+    # write tools fire.
+    require_holon_cli_json(
+        harness,
+        "workitem-complete",
+        complete_events,
+        ("work-item", "list"),
+        predicate=lambda value: isinstance(value, dict)
+        and isinstance(value.get("work_items"), list),
+        description="a work_items JSON list",
+    )
+    require_holon_cli_json(
+        harness,
+        "workitem-complete",
+        complete_events,
+        ("work-item", "get"),
+        predicate=lambda value: isinstance(value, dict)
+        and value.get("id") == work_item_id
+        and value.get("objective") == objective,
+        description=f"WorkItem {work_item_id} with objective {objective!r}",
     )
     final_items = harness.work_items("workitem-final")
     completed = next(item for item in final_items if item["id"] == work_item_id)
@@ -8567,6 +8757,13 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             and all(isinstance(value, str) and value for value in case_ids),
             f"profile {profile_id} case_ids must be unique strings",
         )
+    strict_live_case_ids = {
+        case_id
+        for profile in profiles.values()
+        if profile.get("provider_mode", "live") == "live"
+        and profile.get("tool_assertion_mode", "strict") == "strict"
+        for case_id in profile.get("case_ids", [])
+    }
     seen: set[str] = set()
     for case in cases:
         case_id = case.get("id")
@@ -8597,6 +8794,11 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
                 isinstance(case["requires_previous_image"], bool),
                 f"{case_id} requires_previous_image must be boolean",
             )
+        if "tool_assertion_mode" in case:
+            require(
+                case["tool_assertion_mode"] in {"strict", "observe"},
+                f"{case_id} has invalid tool_assertion_mode",
+            )
         result_schema_revision_snapshot = case.get(
             "result_schema_revision_snapshot"
         )
@@ -8626,6 +8828,18 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
                 isinstance(case.get("stub_scenario"), str) and case["stub_scenario"],
                 f"{case_id} stub provider mode requires stub_scenario",
             )
+        # Tool assertions gate a case only where they are strict. Observe-mode
+        # cases (live canaries) record a shell-hidden tool instead of failing,
+        # and a replay-compat scenario without its own live ``provider_mode``
+        # is gated through a stub profile unless a strict live profile runs it.
+        strict_tool_assertions = (
+            case.get("tool_assertion_mode", "strict") == "strict"
+            and (
+                "provider_mode" in case
+                or not case.get("stub_scenario")
+                or case_id in strict_live_case_ids
+            )
+        )
         credential_delivery = case.get("credential_delivery", "env")
         require(
             credential_delivery in {"env", "api"},
@@ -8716,7 +8930,11 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
                 not set(required).intersection(forbidden),
                 f"{case_id}/{phase_id} has required/forbidden tool overlap",
             )
-            if provider_mode == "live" and case.get("requires_model", True):
+            if (
+                provider_mode == "live"
+                and case.get("requires_model", True)
+                and strict_tool_assertions
+            ):
                 unexposed = sorted(
                     set(required).intersection(LIVE_SHELL_UNEXPOSED_MODEL_TOOLS)
                 )

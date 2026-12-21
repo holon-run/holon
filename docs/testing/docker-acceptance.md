@@ -260,9 +260,13 @@ be added to a release run without a separate harness.
    token.
 2. Assert the configured model route is exact and provider fallback is
    disabled.
-3. Ask the real model to use `GetAgent`, `ListModelProviders`, and
-   `ListProviderModels`.
-4. Assert one provider attempt, positive token usage, the exact winning model,
+3. Ask the real model to run `holon agent get`, `holon work-item list`, and
+   `holon task list` through `ExecCommand` or `ExecCommandBatch`; the
+   equivalent agent and WorkItem/Task read tools are hidden in the shell
+   profile.
+4. Assert the CLI calls exit successfully with the active agent and JSON
+   listings, plus one provider attempt, positive token usage, the exact
+   winning model,
    successful tool events, a correlated assistant round, and one canonical
    marker brief.
 
@@ -283,12 +287,13 @@ be added to a release run without a separate harness.
 2. Attach a mounted Git repository through the authenticated HTTP control
    plane.
 3. Ask the real model to inspect workspace state, switch to the repository,
-   and create a managed worktree through canonical tools.
+   and create a managed worktree through the `holon workspace` CLI.
 4. Restart the real container while retaining the home volume and workspace.
 5. Ask the model to recover the registered execution root, switch into it,
    return to the canonical root, and remove it.
-6. Assert successful workspace tool events, persisted attachment state, a
-   clean canonical repository, and exactly one remaining Git worktree.
+6. Assert successful `holon workspace` CLI calls in both `ExecCommand` and
+   `ExecCommandBatch` receipts (no raw `git worktree`), persisted attachment
+   state, a clean canonical repository, and exactly one remaining Git worktree.
 
 #### `workitem-wait-restart-complete`
 
@@ -298,10 +303,13 @@ be added to a release run without a separate harness.
    open, `needs_input`, and `waiting_for_operator`.
 3. Restart the container with the same home volume and assert focus, wait
    state, and plan artifact survived.
-4. Ask the model to rediscover the current item through `ListWorkItems` and
-   `GetWorkItem`, update its todos, and complete the exact same WorkItem.
-5. Assert the required tools succeeded and the durable completion result
-   contains the generated completion marker.
+4. Ask the model to rediscover the current item through the `holon work-item
+   list` and `holon work-item get` CLI (the `ListWorkItems` and `GetWorkItem`
+   tools are hidden in the shell profile), update its todos, and complete the
+   exact same WorkItem.
+5. Assert the CLI reads returned the same WorkItem, `UpdateWorkItem` and
+   `CompleteWorkItem` succeeded, and the durable completion result contains
+   the generated completion marker.
 
 #### `runtime-bootstrap-first-task`
 

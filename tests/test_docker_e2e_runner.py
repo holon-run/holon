@@ -1847,9 +1847,14 @@ class DockerE2ERunnerTests(unittest.TestCase):
     def test_manifest_rejects_required_case_without_stub_scenario(self) -> None:
         invalid = json.loads(json.dumps(self.manifest))
         invalid["cases"][-1].pop("stub_scenario")
+        # Dropping stub_scenario also turns the replay-compat case into a
+        # strict live case, so its shell-hidden tool requirement may be
+        # reported before the stub-profile scenario check; either rejection
+        # keeps the required profile from running a case without a scenario.
         with self.assertRaisesRegex(
             AssertionError,
-            "cases require stub_scenario",
+            "cases require stub_scenario|live real-model case requires "
+            "shell-hidden or unexposed model tools",
         ):
             runner.validate_manifest(invalid)
 
@@ -7635,6 +7640,423 @@ class ShellHiddenToolSurfaceAndCliOracleTests(unittest.TestCase):
                     [status_ev],
                     [("workspace", "status"), ("workspace", "worktree", "create")],
                 )
+
+    @staticmethod
+    def _batch_event_and_detail(
+        exec_id: str,
+        items: list[tuple[str, str, int]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build an ExecCommandBatch event/detail shaped like ExecCommandBatchResult.
+
+        ``items`` are ``(cmd, stdout, exit_status)``; a non-zero exit marks the
+        batch item ``failed`` while the batch tool event itself stays successful,
+        mirroring the runtime receipt contract.
+        """
+        detail_items = []
+        for index, (cmd, stdout, exit_status) in enumerate(items):
+            detail_items.append(
+                {
+                    "index": index,
+                    "cmd": cmd,
+                    "status": "completed" if exit_status == 0 else "failed",
+                    "result": {
+                        "disposition": "completed",
+                        "exit_status": exit_status,
+                        "stdout_preview": stdout,
+                    },
+                    "error_kind": None,
+                    "error_message": None,
+                }
+            )
+        event = {
+            "type": "tool_executed",
+            "payload": {
+                "tool_name": "ExecCommandBatch",
+                "tool_execution_id": exec_id,
+                "status": "success",
+            },
+        }
+        detail = {
+            "id": exec_id,
+            "tool_name": "ExecCommandBatch",
+            "input": {"items": [{"cmd": item[0]} for item in items]},
+            "output": {
+                "envelope": {
+                    "result": {
+                        "item_count": len(detail_items),
+                        "completed_count": sum(
+                            1 for item in detail_items if item["status"] == "completed"
+                        ),
+                        "failed_count": sum(
+                            1 for item in detail_items if item["status"] == "failed"
+                        ),
+                        "items": detail_items,
+                    }
+                }
+            },
+        }
+        return event, detail
+
+    @staticmethod
+    def _tool_details_by_execution_id(
+        *pairs: tuple[dict[str, Any], dict[str, Any]]
+    ) -> Callable[[dict[str, Any], str], dict[str, Any]]:
+        details = {
+            event["payload"]["tool_execution_id"]: detail for event, detail in pairs
+        }
+
+        def tool_detail(event: dict[str, Any], _label: str) -> dict[str, Any]:
+            return details[event["payload"]["tool_execution_id"]]
+
+        return tool_detail
+
+    def _cli_harness(self, directory: str, case_id: str) -> runner.CaseHarness:
+        return runner.CaseHarness(
+            case_id=case_id,
+            image="holon:test",
+            model="deepseek/deepseek-v4-flash",
+            credential_envs=[],
+            env_file=None,
+            runtime_env={},
+            evidence_root=Path(directory),
+            timeout_seconds=10,
+            keep=False,
+        )
+
+    def test_shell_command_records_expands_exec_command_and_batch_items(self) -> None:
+        exec_ev, exec_det = self._exec_event_and_detail(
+            "t_exec", "holon agent get", "{}"
+        )
+        batch_ev, batch_det = self._batch_event_and_detail(
+            "t_batch",
+            [
+                ("holon work-item list --output json", '{"work_items": []}', 0),
+                ("holon task list --limit 3", "holon: unknown flag", 1),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._cli_harness(directory, "runtime-auth-model-delivery")
+            with patch.object(
+                harness,
+                "tool_detail",
+                side_effect=self._tool_details_by_execution_id(
+                    (exec_ev, exec_det), (batch_ev, batch_det)
+                ),
+            ):
+                records = runner.shell_command_records(
+                    harness, "phase", [exec_ev, batch_ev]
+                )
+        self.assertEqual(
+            [record["cmd"] for record in records],
+            [
+                "holon agent get",
+                "holon work-item list --output json",
+                "holon task list --limit 3",
+            ],
+        )
+        self.assertEqual(
+            [record["succeeded"] for record in records], [True, True, False]
+        )
+        self.assertEqual(records[1]["tool_name"], "ExecCommandBatch")
+        self.assertEqual(records[1]["result"]["exit_status"], 0)
+        self.assertEqual(records[2]["result"]["exit_status"], 1)
+
+    def test_assert_holon_agent_get_cli_accepts_batch_item_and_rejects_failed_item(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._cli_harness(directory, "runtime-auth-model-delivery")
+            harness.agent_id = "main"
+            payload = json.dumps({"identity": {"agent_id": "main"}})
+            ok_ev, ok_det = self._batch_event_and_detail(
+                "t_ok", [("holon agent get", payload, 0)]
+            )
+            with patch.object(
+                harness, "tool_detail", side_effect=self._tool_details_by_execution_id((ok_ev, ok_det))
+            ):
+                parsed = runner.assert_holon_agent_get_cli(harness, "label", [ok_ev])
+            self.assertEqual(parsed["identity"]["agent_id"], "main")
+
+            failed_ev, failed_det = self._batch_event_and_detail(
+                "t_failed", [("holon agent get", payload, 1)]
+            )
+            with (
+                patch.object(
+                    harness,
+                    "tool_detail",
+                    side_effect=self._tool_details_by_execution_id((failed_ev, failed_det)),
+                ),
+                self.assertRaisesRegex(
+                    AssertionError, "missing successful `holon agent get`"
+                ),
+            ):
+                runner.assert_holon_agent_get_cli(harness, "label", [failed_ev])
+
+    def test_inspect_holon_workspace_cli_phase_accepts_batch_items_and_rejects_failures(
+        self,
+    ) -> None:
+        required = [
+            ("workspace", "status"),
+            ("workspace", "worktree", "remove"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._cli_harness(directory, "workspace-restart-lifecycle")
+            ok_ev, ok_det = self._batch_event_and_detail(
+                "t_ok",
+                [
+                    ("holon workspace status", "{}", 0),
+                    (
+                        "holon workspace worktree remove --execution-root-id r1 "
+                        "--branch-policy keep",
+                        "{}",
+                        0,
+                    ),
+                ],
+            )
+            with patch.object(
+                harness, "tool_detail", side_effect=self._tool_details_by_execution_id((ok_ev, ok_det))
+            ):
+                records = runner.inspect_holon_workspace_cli_phase(
+                    harness, "workspace-recover", [ok_ev], required
+                )
+            self.assertEqual(len(records), 2)
+            self.assertTrue(records[1][0].startswith("holon workspace worktree remove"))
+
+            failed_ev, failed_det = self._batch_event_and_detail(
+                "t_failed",
+                [
+                    ("holon workspace status", "{}", 0),
+                    (
+                        "holon workspace worktree remove --execution-root-id r1 "
+                        "--branch-policy keep",
+                        "remove failed",
+                        1,
+                    ),
+                ],
+            )
+            with (
+                patch.object(
+                    harness,
+                    "tool_detail",
+                    side_effect=self._tool_details_by_execution_id((failed_ev, failed_det)),
+                ),
+                self.assertRaisesRegex(
+                    AssertionError,
+                    r"missing successful CLI subcommands \['holon workspace worktree remove'\]",
+                ),
+            ):
+                runner.inspect_holon_workspace_cli_phase(
+                    harness, "workspace-recover", [failed_ev], required
+                )
+
+            raw_git_ev, raw_git_det = self._batch_event_and_detail(
+                "t_raw_git",
+                [
+                    ("holon workspace status", "{}", 0),
+                    ("git worktree add /tmp/wt -b branch", "fatal: not a git repo", 128),
+                ],
+            )
+            with (
+                patch.object(
+                    harness,
+                    "tool_detail",
+                    side_effect=self._tool_details_by_execution_id(
+                        (raw_git_ev, raw_git_det)
+                    ),
+                ),
+                self.assertRaisesRegex(
+                    AssertionError, "invoked forbidden raw git worktree command"
+                ),
+            ):
+                runner.inspect_holon_workspace_cli_phase(
+                    harness, "workspace-recover", [raw_git_ev], required
+                )
+
+    def test_require_holon_cli_json_matches_batch_items_and_rejects_gaps(self) -> None:
+        work_item = {"id": "wi_1", "objective": "live-workitem-abc"}
+        batch_ev, batch_det = self._batch_event_and_detail(
+            "t_batch",
+            [
+                (
+                    "holon work-item list --filter current --output json",
+                    json.dumps({"work_items": [work_item]}),
+                    0,
+                ),
+                ("holon task list --limit 3", json.dumps([{"task_id": "task_1"}]), 0),
+                ("holon work-item get wi_1", json.dumps(work_item), 0),
+                ("holon agent get", json.dumps({"identity": {}}), 1),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self._cli_harness(directory, "workitem-wait-restart-complete")
+            tool_detail = self._tool_details_by_execution_id((batch_ev, batch_det))
+            with patch.object(harness, "tool_detail", side_effect=tool_detail):
+                work_items = runner.require_holon_cli_json(
+                    harness,
+                    "workitem-complete",
+                    [batch_ev],
+                    ("work-item", "list"),
+                    predicate=lambda value: isinstance(value, dict)
+                    and isinstance(value.get("work_items"), list),
+                    description="a work_items JSON list",
+                )
+                self.assertEqual(work_items, [{"work_items": [work_item]}])
+
+                tasks = runner.require_holon_cli_json(
+                    harness,
+                    "runtime-delivery",
+                    [batch_ev],
+                    ("task", "list"),
+                    predicate=lambda value: isinstance(value, list),
+                    description="a JSON task array",
+                )
+                self.assertEqual(tasks, [[{"task_id": "task_1"}]])
+
+                reads = runner.require_holon_cli_json(
+                    harness,
+                    "workitem-complete",
+                    [batch_ev],
+                    ("work-item", "get"),
+                    predicate=lambda value: isinstance(value, dict)
+                    and value.get("id") == "wi_1"
+                    and value.get("objective") == "live-workitem-abc",
+                    description="WorkItem wi_1",
+                )
+                self.assertEqual(reads, [work_item])
+
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"`holon work-item get` did not return WorkItem wi_other",
+                ):
+                    runner.require_holon_cli_json(
+                        harness,
+                        "workitem-complete",
+                        [batch_ev],
+                        ("work-item", "get"),
+                        predicate=lambda value: isinstance(value, dict)
+                        and value.get("id") == "wi_other",
+                        description="WorkItem wi_other",
+                    )
+                # The failed batch item is not a successful invocation.
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"missing successful `holon agent get` shell command",
+                ):
+                    runner.require_holon_cli_json(
+                        harness,
+                        "runtime-delivery",
+                        [batch_ev],
+                        ("agent", "get"),
+                        predicate=lambda value: True,
+                        description="any JSON",
+                    )
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"missing successful `holon work-item update` shell command",
+                ):
+                    runner.require_holon_cli_json(
+                        harness,
+                        "workitem-complete",
+                        [batch_ev],
+                        ("work-item", "update"),
+                        predicate=lambda value: True,
+                        description="any JSON",
+                    )
+
+    def test_manifest_strict_live_cases_read_workitems_and_tasks_through_cli(self) -> None:
+        runner.validate_manifest(self.manifest)
+        hidden_reads = {"ListWorkItems", "GetWorkItem", "ListTasks"}
+        for case in self.manifest["cases"]:
+            strict_live = (
+                case.get("provider_mode", "live") == "live"
+                and case.get("requires_model", True)
+                and case.get("tool_assertion_mode", "strict") == "strict"
+                and (
+                    "provider_mode" in case
+                    or not case.get("stub_scenario")
+                )
+            )
+            if not strict_live:
+                continue
+            for phase in case["phases"]:
+                self.assertFalse(
+                    set(phase.get("required_tools", [])) & hidden_reads,
+                    f"{case['id']}/{phase['id']} still requires a hidden read tool",
+                )
+        for case_id, subcommands in (
+            (
+                "runtime-auth-model-delivery",
+                ("holon agent get", "holon work-item list", "holon task list"),
+            ),
+            (
+                "workitem-wait-restart-complete",
+                ("holon work-item list", "holon work-item get {work_item_id}"),
+            ),
+        ):
+            case = next(c for c in self.manifest["cases"] if c["id"] == case_id)
+            prompt = case["phases"][-1]["prompt"]
+            for subcommand in subcommands:
+                self.assertIn(subcommand, prompt, case_id)
+
+    def test_manifest_rejects_hidden_workitem_and_task_reads_in_strict_live_cases(
+        self,
+    ) -> None:
+        for case_id, phase_index, tool in (
+            ("runtime-auth-model-delivery", 0, "ListTasks"),
+            ("workitem-wait-restart-complete", 1, "ListWorkItems"),
+            ("workitem-wait-restart-complete", 1, "GetWorkItem"),
+        ):
+            with self.subTest(case=case_id, tool=tool):
+                invalid = copy.deepcopy(self.manifest)
+                case = next(c for c in invalid["cases"] if c["id"] == case_id)
+                case["phases"][phase_index]["required_tools"].append(tool)
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    f"live real-model case requires shell-hidden or unexposed model tools.*{tool}",
+                ):
+                    runner.validate_manifest(invalid)
+
+    def test_manifest_hidden_tool_guard_exempts_observe_and_replay_compat_cases(
+        self,
+    ) -> None:
+        # Observe-mode live canary cases record hidden tools instead of failing.
+        canary = next(
+            c for c in self.manifest["cases"] if c["id"] == "live-command-output-reentry"
+        )
+        self.assertIn("TaskStatus", canary["phases"][0]["required_tools"])
+        runner.validate_manifest(self.manifest)
+        strict = copy.deepcopy(self.manifest)
+        next(
+            c for c in strict["cases"] if c["id"] == "live-command-output-reentry"
+        )["tool_assertion_mode"] = "strict"
+        with self.assertRaisesRegex(
+            AssertionError,
+            "live real-model case requires shell-hidden or unexposed model tools.*TaskStatus",
+        ):
+            runner.validate_manifest(strict)
+
+        # Replay-compat scenarios without their own live provider_mode run through
+        # stub profiles or observe-mode canaries until a strict live profile runs them.
+        replay = next(
+            c
+            for c in self.manifest["cases"]
+            if c["id"] == "scheduler-task-wait-resume"
+        )
+        self.assertIn("GetWorkItem", replay["phases"][0]["required_tools"])
+        self.assertNotIn("provider_mode", replay)
+        runner.validate_manifest(self.manifest)
+        pinned = copy.deepcopy(self.manifest)
+        pinned["profiles"]["strict-live"] = {
+            "provider_mode": "live",
+            "tool_assertion_mode": "strict",
+            "case_ids": ["scheduler-task-wait-resume"],
+            "required_coverage_ids": [],
+        }
+        with self.assertRaisesRegex(
+            AssertionError,
+            "live real-model case requires shell-hidden or unexposed model tools.*GetWorkItem",
+        ):
+            runner.validate_manifest(pinned)
 
 
 # The Makefile names this module explicitly rather than using discovery.
