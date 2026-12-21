@@ -5725,14 +5725,14 @@ fn cli_target_agent(config: &AppConfig, explicit: Option<String>) -> Result<Stri
         .unwrap_or_else(|| config.default_agent_id.clone()))
 }
 
-fn cli_agent_list_parent(parent: String, caller: Option<&str>) -> Result<String> {
-    if parent == "self" {
+fn cli_agent_list_selector(flag: &str, value: String, caller: Option<&str>) -> Result<String> {
+    if value == "self" {
         return caller
             .map(str::to_owned)
-            .ok_or_else(|| anyhow!("--parent self requires agent mode"));
+            .ok_or_else(|| anyhow!("{flag} self requires agent mode"));
     }
-    holon::types::ids::validate_agent_id_format(&parent)?;
-    Ok(parent)
+    holon::types::ids::validate_agent_id_format(&value)?;
+    Ok(value)
 }
 
 async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Result<()> {
@@ -5931,20 +5931,51 @@ async fn handle_agent_command(
     command: Option<AgentCommands>,
 ) -> Result<()> {
     match command {
-        None | Some(AgentCommands::List { parent: None }) => {
+        None => {
             let client =
                 LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
             print_json(&serde_json::to_value(client.list_agent_entries().await?)?)
         }
         Some(AgentCommands::List {
-            parent: Some(parent),
+            parent,
+            supervisor,
+            all,
+            output,
         }) => {
+            let output = holon::cli::resolve_json_output(json, output)?;
             let caller = control_caller()?;
-            let parent = cli_agent_list_parent(parent, caller.as_deref())?;
+            let agent_mode = caller.is_some();
+            let lineage_parent = parent
+                .map(|value| cli_agent_list_selector("--parent", value, caller.as_deref()))
+                .transpose()?;
+            let supervisor_id = supervisor
+                .map(|value| cli_agent_list_selector("--supervisor", value, caller.as_deref()))
+                .transpose()?;
             let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller)?;
-            print_json(&serde_json::to_value(
-                client.list_agent_entries_for_parent(&parent).await?,
-            )?)
+            let entries = client
+                .list_agent_entries_filtered(
+                    lineage_parent.as_deref(),
+                    supervisor_id.as_deref(),
+                    all,
+                )
+                .await?;
+            let value = serde_json::to_value(&entries)?;
+            let rendered = format_agent_list_text(&entries);
+            emit_agent_command_output(output, agent_mode, &value, &rendered)
+        }
+        Some(AgentCommands::Tree { output }) => {
+            let output = holon::cli::resolve_json_output(json, output)?;
+            let caller = control_caller()?;
+            if let Some(caller_id) = caller {
+                anyhow::bail!(
+                    "holon agent tree is restricted to operator mode and cannot query the global agent tree in agent mode (caller `{caller_id}`); use `holon agent list --supervisor self` or `holon agent list --parent self` instead"
+                );
+            }
+            let client = LocalClient::new(config.clone())?;
+            let tree = client.operator_agent_tree().await?;
+            let value = serde_json::to_value(&tree)?;
+            let rendered = format_agent_tree_text(&tree);
+            emit_agent_command_output(output, false, &value, &rendered)
         }
         Some(AgentCommands::Get { agent_id, detail }) => {
             let agent = cli_target_agent(config, agent_id)?;
@@ -6429,6 +6460,119 @@ fn read_cli_text_input(inline: Option<String>, stdin: bool, label: &str) -> Resu
         .into());
     }
     Ok(text)
+}
+
+fn enum_snake_name<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|json| json.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn format_agent_entry_line(
+    entry: &holon::types::AgentListEntry,
+    canonical_relations: Option<&holon::types::AgentCanonicalRelationsProjection>,
+) -> String {
+    let identity = &entry.identity;
+    let mut line = identity.agent_id.clone();
+    if let Some(name) = identity.name.as_deref().filter(|n| *n != identity.agent_id) {
+        line.push_str(&format!(" ({name})"));
+    }
+    let attachment = canonical_relations
+        .and_then(|relations| relations.lifecycle_attachment.as_ref())
+        .map(|record| record.attachment)
+        .unwrap_or(entry.roster.lifecycle_attachment);
+    let lineage_parent = canonical_relations
+        .and_then(|relations| relations.lineage.as_ref())
+        .map(|record| record.parent_agent_id.as_str())
+        .or(identity.lineage_parent_agent_id.as_deref())
+        .or(identity.parent_agent_id.as_deref());
+    let supervisor = canonical_relations
+        .and_then(|relations| relations.supervision.as_ref())
+        .filter(|record| record.state != holon::types::AgentSupervisionState::Closed)
+        .map(|record| record.supervisor_agent_id.as_str())
+        .or(entry.roster.direct_supervisor_agent_id.as_deref());
+    let mut attrs = vec![
+        format!("status={}", enum_snake_name(&entry.status)),
+        format!(
+            "posture={}",
+            enum_snake_name(&entry.scheduling_posture.posture)
+        ),
+        format!("attachment={}", enum_snake_name(&attachment)),
+    ];
+    if let Some(lineage_parent) = lineage_parent {
+        attrs.push(format!("lineage_parent={lineage_parent}"));
+    }
+    if let Some(supervisor) = supervisor {
+        attrs.push(format!("supervisor={supervisor}"));
+    }
+    if entry.roster.folded_subagent_count > 0 {
+        attrs.push(format!(
+            "folded_subagents={}",
+            entry.roster.folded_subagent_count
+        ));
+    }
+    if let Some(task_id) = entry.scheduling_posture.task_id.as_deref() {
+        attrs.push(format!("task={task_id}"));
+    }
+    if let Some(waiting) = entry.waiting_reason.as_ref() {
+        attrs.push(format!("waiting={}", enum_snake_name(waiting)));
+    }
+    format!("{line} [{}]", attrs.join(" "))
+}
+
+fn format_agent_list_text(entries: &[holon::types::AgentListEntry]) -> String {
+    if entries.is_empty() {
+        return "total=0".to_string();
+    }
+    let mut lines = Vec::with_capacity(entries.len() + 1);
+    for entry in entries {
+        lines.push(format_agent_entry_line(entry, None));
+    }
+    lines.push(format!("total={}", entries.len()));
+    lines.join("\n")
+}
+
+fn append_agent_tree_lines(
+    nodes: &[holon::types::AgentTreeNode],
+    prefix: &str,
+    is_root_level: bool,
+    out: &mut Vec<String>,
+    count: &mut usize,
+) {
+    for (idx, node) in nodes.iter().enumerate() {
+        *count += 1;
+        let is_last = idx + 1 == nodes.len();
+        let label = format_agent_entry_line(&node.agent, Some(&node.canonical_relations));
+        if is_root_level {
+            out.push(label);
+            if !node.children.is_empty() {
+                append_agent_tree_lines(&node.children, "", false, out, count);
+            }
+        } else {
+            let connector = if is_last { "└─ " } else { "├─ " };
+            out.push(format!("{prefix}{connector}{label}"));
+            if !node.children.is_empty() {
+                let child_prefix = if is_last {
+                    format!("{prefix}   ")
+                } else {
+                    format!("{prefix}│  ")
+                };
+                append_agent_tree_lines(&node.children, &child_prefix, false, out, count);
+            }
+        }
+    }
+}
+
+fn format_agent_tree_text(tree: &holon::types::AgentTreeProjection) -> String {
+    if tree.roots.is_empty() {
+        return "total=0".to_string();
+    }
+    let mut lines = Vec::new();
+    let mut count = 0;
+    append_agent_tree_lines(&tree.roots, "", true, &mut lines, &mut count);
+    lines.push(format!("total={count}"));
+    lines.join("\n")
 }
 
 fn emit_agent_command_output(

@@ -58,7 +58,9 @@ mod child_task_summaries_read_tests;
 mod cold_scheduling;
 mod event_read;
 mod inbox_wake;
-pub use agent_list_read::{OwnedAgentListEntry, OwnedAgentListRead, OwnedAgentTreeRead};
+pub use agent_list_read::{
+    AgentListFilter, OwnedAgentListEntry, OwnedAgentListRead, OwnedAgentTreeRead,
+};
 pub use event_read::{EventPageTarget, OwnedEventPageRead};
 mod command_task_producer;
 pub(crate) mod context_resources;

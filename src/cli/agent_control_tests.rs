@@ -249,4 +249,78 @@ fn agent_send_invoke_enqueue_parse_flags_and_reject_invalid_combinations() {
     assert!(entries.iter().any(|entry| entry.path == "agent.send"));
     assert!(entries.iter().any(|entry| entry.path == "agent.invoke"));
     assert!(entries.iter().any(|entry| entry.path == "agent.enqueue"));
+    assert!(entries.iter().any(|entry| entry.path == "agent.list"));
+    assert!(entries.iter().any(|entry| entry.path == "agent.tree"));
+    assert!(!entries.iter().any(|entry| entry.path == "agent.subagents"));
+}
+
+#[test]
+fn agent_list_filters_and_tree_parse_and_help_distinguish_lineage_from_supervision() {
+    let cli = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "list",
+        "--parent",
+        "creator-a",
+        "--supervisor",
+        "self",
+        "--all",
+        "--output",
+        "text",
+    ])
+    .unwrap();
+    let Commands::Agent {
+        command:
+            Some(AgentCommands::List {
+                parent,
+                supervisor,
+                all,
+                output,
+            }),
+    } = cli.command
+    else {
+        panic!("expected agent list");
+    };
+    assert_eq!(parent.as_deref(), Some("creator-a"));
+    assert_eq!(supervisor.as_deref(), Some("self"));
+    assert!(all);
+    assert_eq!(output, AgentOutputFormat::Text);
+
+    let cli = Cli::try_parse_from(["holon", "agent", "tree", "--output", "text"]).unwrap();
+    let Commands::Agent {
+        command: Some(AgentCommands::Tree { output }),
+    } = cli.command
+    else {
+        panic!("expected agent tree");
+    };
+    assert_eq!(output, AgentOutputFormat::Text);
+
+    let cli = Cli::try_parse_from(["holon", "--json", "agent", "tree"]).unwrap();
+    assert!(cli.json);
+
+    // No standalone `agent subagents` public command.
+    assert!(Cli::try_parse_from(["holon", "agent", "subagents"]).is_err());
+
+    let mut cmd = Cli::command();
+    let agent = cmd.find_subcommand_mut("agent").expect("agent subcommand");
+    let list_help = agent
+        .find_subcommand_mut("list")
+        .expect("agent list subcommand")
+        .render_long_help()
+        .to_string();
+    assert!(
+        list_help.contains("lineage")
+            && list_help.contains("--supervisor")
+            && list_help.contains("--all"),
+        "unexpected list help: {list_help}"
+    );
+    let tree_help = agent
+        .find_subcommand_mut("tree")
+        .expect("agent tree subcommand")
+        .render_long_help()
+        .to_string();
+    assert!(
+        tree_help.contains("operator mode only") && tree_help.contains("lineage"),
+        "unexpected tree help: {tree_help}"
+    );
 }

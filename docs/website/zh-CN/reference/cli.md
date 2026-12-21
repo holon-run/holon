@@ -288,6 +288,38 @@ holon template show user_global:code-reviewer
 `holon template show <catalog_id>` 从 `GET /templates/catalog/{catalog_id}`
 返回单个模板的详情。两个命令都只读，不触发同步、安装、删除或创建 Agent。
 
+### Agent 查询：关系过滤与血缘树
+
+Holon 提供两个互补的 Agent 查询命令，分别对应规范血缘（lineage）与直接监督（supervision）关系轴：
+
+```bash
+# 默认热名册（所有独立 Agent + 当前活跃/待关注的受监督子 Agent）
+holon agent list
+
+# 在既有授权范围内包含仍存活且可见的非 hot 条目（排除 deleted/retired）
+holon agent list --all
+
+# 仅按规范血缘父节点过滤（与 `agent tree` 同源，不返回仅监督关系的子项）
+holon agent list --parent reviewer
+holon agent list --parent self --all
+
+# 仅查询直接监督子 Agent（非递归；默认包含存活的空闲/非 hot 子项）
+holon agent list --supervisor reviewer
+holon agent list --supervisor self --output text
+
+# 规范 Operator 血缘树（仅 operator 模式，默认递归展示）
+holon agent tree
+holon agent tree --output text
+```
+
+- `holon agent list [--parent <AGENT_ID>] [--supervisor <AGENT_ID>] [--all] [--output auto|json|text]` 通过显式 `lineage_parent`、`supervisor_id` 与 `all` 参数调用 `GET /api/agents/list`：
+  - `--parent <AGENT_ID>`（agent 模式下支持 `self`）**仅按规范血缘父节点过滤**（`lineage_parent`），与 `holon agent tree` 同源，不返回仅具监督关系的子项。
+  - `--supervisor <AGENT_ID>`（agent 模式下支持 `self`）**仅查询直接监督子 Agent**（`supervisor_id`），默认非递归（即使目标是根 Agent 也不会隐式展开孙子节点），且不会因默认热名册过滤漏掉存活的空闲子项。
+  - `--all` 在调用者既有读权限范围内包含存活且可见的非 hot 条目，不返回已删除/退役身份，也不扩大授权范围。
+  - 人类文本输出（`--output text` 或交互式 TTY）与 JSON 输出（`--json`、`--output json` 或非 TTY 默认）使用同一组关系字段（`attachment`、`lineage_parent`、`supervisor`、`folded_subagents`）与计数。
+- `holon agent tree [--output auto|json|text]` 同源消费 `GET /api/control/agents/tree`，在 JSON 模式输出递归 `AgentTreeProjection`（`{ "roots": [...] }`），在文本模式输出缩进树；仅限 operator 模式，在 agent 模式下会明确拒绝。
+- observer 侧的折叠名册分页视图仍由 `GET /api/agents/{agent_id}/subagents`（`filter=folded|active|all`）承担；CLI 不新增独立的 `holon agent subagents` 公共命令。
+
 ### Agent 生命周期
 
 ```bash

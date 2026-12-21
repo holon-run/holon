@@ -827,56 +827,83 @@ pub async fn list_agent_entries(
     if let Err(error) = super::control::declared_control_caller(&headers) {
         return error.into_response();
     }
+    let lineage_parent = match (query.lineage_parent, query.parent) {
+        (Some(lineage), Some(parent)) if lineage != parent => {
+            return bad_request("conflicting `parent` and `lineage_parent` query parameters")
+                .into_response();
+        }
+        (Some(lineage), _) => Some(lineage),
+        (None, parent) => parent,
+    };
+    if let Some(lineage_parent) = lineage_parent.as_deref() {
+        if let Err(error) = holon_domain::ids::validate_agent_id_format(lineage_parent) {
+            return bad_request(format!("invalid `lineage_parent` agent id: {error}"))
+                .into_response();
+        }
+    }
+    if let Some(supervisor_id) = query.supervisor_id.as_deref() {
+        if let Err(error) = holon_domain::ids::validate_agent_id_format(supervisor_id) {
+            return bad_request(format!("invalid `supervisor_id` agent id: {error}"))
+                .into_response();
+        }
+    }
+    let filter = crate::host::AgentListFilter {
+        lineage_parent,
+        supervisor_id: query.supervisor_id,
+        include_all: query.all,
+    };
+    let cache_key =
+        if !filter.include_all && filter.lineage_parent.is_none() && filter.supervisor_id.is_none()
+        {
+            ProjectionKey::AgentsList(None)
+        } else {
+            ProjectionKey::AgentsList(Some(format!(
+                "lineage={};supervisor={};all={}",
+                filter.lineage_parent.as_deref().unwrap_or(""),
+                filter.supervisor_id.as_deref().unwrap_or(""),
+                u8::from(filter.include_all),
+            )))
+        };
     let budget = super::projection_gate::DEFAULT_BUILD_BUDGET;
     let deadline = tokio::time::Instant::now() + budget;
-    // The projection cache key must distinguish parent filters; otherwise a
-    // cached list built for one query would be served for every other query.
+    // The projection cache key must distinguish every relation/all filter;
+    // otherwise a cached list built for one query would be served for another.
     let host = state.host.clone();
     let request_span = Span::current();
     let request_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let result = state
         .projection_gate
-        .run_owned(
-            ProjectionKey::AgentsList(query.parent.clone()),
-            deadline,
-            budget,
-            move |context| async move {
-                let runtime = tokio::runtime::Handle::current();
-                context
-                    .blocking(move |scope| {
-                        tracing::dispatcher::with_default(&request_dispatch, || {
-                            let _request_span = request_span.enter();
-                            let db = host.runtime_db().with_read_scope(scope.clone());
-                            // Keep list assembly and serialization under the same
-                            // cancellation, protection and material checks.
-                            crate::runtime_db::read_block::with_scope(scope, || {
-                                let projection_started = std::time::Instant::now();
-                                let agents = runtime
-                                    .block_on(host.list_agent_entries_for_parent_in(
-                                        query.parent.as_deref(),
-                                        &db,
-                                    ))
-                                    .map_err(|error| list_build_error_response("members", error))
-                                    .map_err(ProjectionFailure::from)?;
-                                crate::diagnostics::record_projection_agents_list(
-                                    projection_started.elapsed(),
-                                );
-                                let bytes = agents
-                                    .into_json_bytes()
-                                    .map_err(|error| {
-                                        list_build_error_response("serialization", error)
-                                    })
-                                    .map_err(ProjectionFailure::from)?;
-                                db.check_read_scope()
-                                    .map_err(|error| list_build_error_response("read_scope", error))
-                                    .map_err(ProjectionFailure::from)?;
-                                Ok(bytes)
-                            })
+        .run_owned(cache_key, deadline, budget, move |context| async move {
+            let runtime = tokio::runtime::Handle::current();
+            context
+                .blocking(move |scope| {
+                    tracing::dispatcher::with_default(&request_dispatch, || {
+                        let _request_span = request_span.enter();
+                        let db = host.runtime_db().with_read_scope(scope.clone());
+                        // Keep list assembly and serialization under the same
+                        // cancellation, protection and material checks.
+                        crate::runtime_db::read_block::with_scope(scope, || {
+                            let projection_started = std::time::Instant::now();
+                            let agents = runtime
+                                .block_on(host.list_agent_entries_filtered_in(&filter, &db))
+                                .map_err(|error| list_build_error_response("members", error))
+                                .map_err(ProjectionFailure::from)?;
+                            crate::diagnostics::record_projection_agents_list(
+                                projection_started.elapsed(),
+                            );
+                            let bytes = agents
+                                .into_json_bytes()
+                                .map_err(|error| list_build_error_response("serialization", error))
+                                .map_err(ProjectionFailure::from)?;
+                            db.check_read_scope()
+                                .map_err(|error| list_build_error_response("read_scope", error))
+                                .map_err(ProjectionFailure::from)?;
+                            Ok(bytes)
                         })
                     })
-                    .await?
-            },
-        )
+                })
+                .await?
+        })
         .await;
     match result {
         Ok(bytes) => traced_json_bytes("/agents/list", started_at, bytes),
@@ -905,9 +932,14 @@ fn list_build_error_response(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AgentListQuery {
-    /// Exact direct parent filter. The endpoint still returns only the
-    /// lightweight public roster; private supervised children are exposed via
-    /// the caller's AgentSummary.active_children projection.
+    /// Strict canonical lineage-parent filter (same lineage source as `agent tree`).
+    pub lineage_parent: Option<String>,
+    /// Strict direct supervision filter (non-recursive; includes alive non-hot children).
+    pub supervisor_id: Option<String>,
+    /// Include alive non-hot visible entries excluded from the default hot roster.
+    #[serde(default)]
+    pub all: bool,
+    /// Legacy alias for `lineage_parent`; new callers should use `lineage_parent`.
     pub parent: Option<String>,
 }
 

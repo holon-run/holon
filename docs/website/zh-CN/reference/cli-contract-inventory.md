@@ -151,7 +151,8 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
 | `holon agent` / `holon agents` | 可选子命令 | none | 默认为 `agent list` JSON | `stable` 候选 | `agents` 是别名。 |
-| `holon agent list` | none | none | JSON agent 条目 | `stable` 候选 | 公开的多 Agent 检查接口。 |
+| `holon agent list` | 无 | `--parent <AGENT_ID>`（agent 模式支持 `self`）；`--supervisor <AGENT_ID>`（agent 模式支持 `self`）；`--all`；`--output auto\|json\|text`（`--json` 选择 JSON） | `Vec<AgentListEntry>` JSON 或含同源关系字段与 `total=N` 的人类摘要 | `stable` 候选 | 通过 `GET /api/agents/list` 查询可见 Agent。`--parent` 仅按规范 `lineage_parent` 过滤（与 `agent tree` 同源，不返回仅监督关系的子项）；`--supervisor` 查询直接监督子 Agent（`supervisor_id`，非递归，包含存活的非 hot/空闲子项）；`--all` 在既有授权范围内包含存活的非 hot 条目（排除 deleted/retired）。 |
+| `holon agent tree` | 无 | `--output auto\|json\|text`（`--json` 选择 JSON） | `AgentTreeProjection` JSON（`{ "roots": [...] }`）或含同源关系字段与 `total=N` 的缩进树文本 | `experimental` | 规范 Operator 血缘树，同源消费 `GET /api/control/agents/tree`；agent 模式下明确拒绝。 |
 | `holon agent status` | 可选 `[AGENT_ID]` | `--detail <compact\|full>` 默认 `compact` | JSON compact agent 状态；传入 `--detail full` 时返回完整 `AgentSummary` | `stable` 候选（compact）；`--detail full` 已弃用 | 位置参数 agent id；默认为配置的默认 agent。`--detail full` 已弃用（#5336）：弃用期内 stdout 仍输出完整 `AgentSummary`，stderr 附带迁移警告；见 [Full status 弃用](./full-status-deprecation.md)。 |
 | `holon agent create` | `<AGENT_ID>` | `--template <TEMPLATE>` | 美化 JSON 控制平面响应 | `stable` 候选 | 模板标识符契约应与 Agent 初始化文档对齐。 |
 | `holon agent repair` | `<AGENT_ID>` | none | 美化 JSON `AgentDetail` | `experimental` | 重试未完成的创建后引导步骤，而不重建 Agent。 |

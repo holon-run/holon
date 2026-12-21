@@ -60,7 +60,7 @@ signals, never payload changes:
 | `active_wait_conditions` | `GET /agents/{id}/state` → `waits` (slim subset: no `waiting_for`, `wake_sources` derivation, or continuation payloads) |
 | `active_external_triggers` | `GET /agents/{id}/state` → `external_triggers` |
 | `execution` workspace data | `GET /agents/{id}/state` → `workspace` (slim workspace list) |
-| `active_children` | `GET /agents/{id}/subagents`; CLI: `holon agent list --parent <id>` (compact `active_children` is always empty) |
+| `active_children` | `GET /agents/list?supervisor_id=<id>` (control-plane direct supervision; observer roster drawer: `GET /agents/{id}/subagents`); CLI: `holon agent list --supervisor <id\|self>` for direct supervised children (including idle children), `holon agent list --parent <id\|self>` for canonical lineage children, `holon agent list --all` for alive non-hot visible entries, or `holon agent tree` (operator mode only) for the canonical lineage tree (compact `active_children` is always empty) |
 | `closure` | compact `closure` (subset: no `work_signal` / `evidence` details) |
 | `provider_cooldown_wait` | compact `agent.provider_cooldown_wait` |
 | queue dispositions behind the summary build | `GET /control/agents/{id}/queue/dispositions` (paginated, control auth) |

@@ -129,7 +129,6 @@ fn json_output_support_classifies_each_output_family() {
         &["task", "status"],
         &["work-item", "get"],
         &["work-item", "create"],
-        &["agent", "list"],
         &["agent", "timezone", "set"],
         &["timer", "create"],
         &["workspace", "repair"],
@@ -146,6 +145,8 @@ fn json_output_support_classifies_each_output_family() {
     for path in [
         &["docs"][..],
         &["work-item", "list"],
+        &["agent", "list"],
+        &["agent", "tree"],
         &["agent", "send"],
         &["agent", "invoke"],
         &["agent", "enqueue"],

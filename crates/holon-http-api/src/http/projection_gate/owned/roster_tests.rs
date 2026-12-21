@@ -12,7 +12,7 @@ async fn roster_request(state: Arc<AppState>) -> Response {
     agents::list_agent_entries(
         State(state),
         headers,
-        Query(agents::AgentListQuery { parent: None }),
+        Query(agents::AgentListQuery::default()),
     )
     .await
 }
