@@ -856,7 +856,7 @@ holon config connector remove team-events
 ### 连接器包
 
 官方连接器目录发布在 `https://holon.run/connectors/`，包含版本化索引与可搜索的目录页。
-它发布 OpenAPI 包（例如 `billing`）以及四个版本为 `0.1.0` 的官方 MCP stdio 包：
+它发布 OpenAPI 包（例如 `billing`）以及四个版本为 `0.2.0` 的官方 MCP stdio 包：
 `agentinbox-github-mcp`、`agentinbox-email-mcp`、`agentinbox-telegram-mcp` 与
 `agentinbox-feishu-mcp`。`holon config connector catalog` 会从该目录源拉取索引，
 不会安装或启动任何内容。
@@ -868,7 +868,7 @@ holon config connector catalog --id billing
 
 # 下载并校验一个精确版本到本地包仓库
 holon config connector install billing --version 1.0.0
-holon config connector install agentinbox-github-mcp --version 0.1.0
+holon config connector install agentinbox-github-mcp --version 0.2.0
 
 # 从文件、粘贴或 URL 导入自定义 OpenAPI 3 文档
 holon config connector import billing-custom --version 1.0.0 \
@@ -895,7 +895,7 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
 
 # 基于 MCP stdio 包注册实例、审阅、批准启动、同步并绑定
 holon config connector add github \
-  --package agentinbox-github-mcp@0.1.0 \
+  --package agentinbox-github-mcp@0.2.0 \
   --credential github-token
 holon config connector show github
 holon config connector approve-launch github

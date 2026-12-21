@@ -641,12 +641,41 @@ def catalog_files_at(ref: str) -> dict:
     return files
 
 
+# Narrow, auditable migration exception authorized in #5706:
+# only the four superseded 0.1.0 AgentInbox MCP catalog version directories may
+# be deleted once replaced by a newer valid version of the same connector id.
+# This does not relax general historical-version immutability: no other
+# versioned file may be deleted, and no surviving historical file (including
+# these 0.1.0 files if still present) may ever be modified in place.
+RETIRED_HISTORY_VERSION_FILES = frozenset({
+    "connectors/agentinbox-email-mcp/0.1.0/README.md",
+    "connectors/agentinbox-email-mcp/0.1.0/connector.yaml",
+    "connectors/agentinbox-feishu-mcp/0.1.0/README.md",
+    "connectors/agentinbox-feishu-mcp/0.1.0/connector.yaml",
+    "connectors/agentinbox-github-mcp/0.1.0/README.md",
+    "connectors/agentinbox-github-mcp/0.1.0/connector.yaml",
+    "connectors/agentinbox-telegram-mcp/0.1.0/README.md",
+    "connectors/agentinbox-telegram-mcp/0.1.0/connector.yaml",
+})
+
+
 def validate_history(base: str) -> None:
     base_files = catalog_files_at(base)
     head_files = catalog_files_at("HEAD")
+    head_versions_by_id: dict[str, set[str]] = {}
+    for relative in head_files:
+        parts = Path(relative).parts
+        if len(parts) >= 4:
+            head_versions_by_id.setdefault(parts[1], set()).add(parts[2])
     errors = []
     for relative, blob in sorted(base_files.items()):
         if relative not in head_files:
+            parts = Path(relative).parts
+            connector_id = parts[1] if len(parts) >= 4 else ""
+            version = parts[2] if len(parts) >= 4 else ""
+            replacement_versions = head_versions_by_id.get(connector_id, set()) - {version}
+            if relative in RETIRED_HISTORY_VERSION_FILES and replacement_versions:
+                continue
             errors.append(f"{relative}: historical connector file was deleted")
         elif head_files[relative] != blob:
             errors.append(f"{relative}: historical connector content changed (same version cannot be overwritten)")

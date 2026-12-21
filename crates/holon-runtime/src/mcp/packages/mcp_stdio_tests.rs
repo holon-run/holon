@@ -851,13 +851,13 @@ async fn mcp_switch_diff_reports_command_args_permissions_credential_mapping_and
 }
 
 const CHECKED_IN_GITHUB_MANIFEST: &str =
-    include_str!("../../../../../connectors/agentinbox-github-mcp/0.1.0/connector.yaml");
+    include_str!("../../../../../connectors/agentinbox-github-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_GITHUB_README: &str =
-    include_str!("../../../../../connectors/agentinbox-github-mcp/0.1.0/README.md");
+    include_str!("../../../../../connectors/agentinbox-github-mcp/0.2.0/README.md");
 const CHECKED_IN_EMAIL_MANIFEST: &str =
-    include_str!("../../../../../connectors/agentinbox-email-mcp/0.1.0/connector.yaml");
+    include_str!("../../../../../connectors/agentinbox-email-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_EMAIL_README: &str =
-    include_str!("../../../../../connectors/agentinbox-email-mcp/0.1.0/README.md");
+    include_str!("../../../../../connectors/agentinbox-email-mcp/0.2.0/README.md");
 
 #[tokio::test]
 async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_credential_boundaries(
@@ -876,19 +876,19 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
             BILLING_V1_README.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-github-mcp/0.1.0/connector.yaml",
+            "agentinbox-github-mcp/0.2.0/connector.yaml",
             CHECKED_IN_GITHUB_MANIFEST.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-github-mcp/0.1.0/README.md",
+            "agentinbox-github-mcp/0.2.0/README.md",
             CHECKED_IN_GITHUB_README.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-email-mcp/0.1.0/connector.yaml",
+            "agentinbox-email-mcp/0.2.0/connector.yaml",
             CHECKED_IN_EMAIL_MANIFEST.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-email-mcp/0.1.0/README.md",
+            "agentinbox-email-mcp/0.2.0/README.md",
             CHECKED_IN_EMAIL_README.as_bytes().to_vec(),
         ),
     ];
@@ -903,10 +903,10 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
                 "summary": "Official read-only IMAP email MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"],
                     "config": [
                         {"name": "emailProvider", "type": "enum", "env": "EMAIL_PROVIDER", "required": true, "values": ["imap"], "default": "imap"},
                         {"name": "imapHost", "type": "string", "env": "EMAIL_IMAP_HOST", "required": true},
@@ -929,10 +929,10 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
                 "summary": "Official GitHub MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"],
                     "config": [
                         {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
                     ],
@@ -970,7 +970,7 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
 
     // Install both checked-in MCP presets and verify manifest-vs-lock integrity.
     let (gh_entry, gh_v, _) = parsed
-        .version("agentinbox-github-mcp", Some("0.1.0"))
+        .version("agentinbox-github-mcp", Some("0.2.0"))
         .unwrap();
     let (_, gh_lock) = install_version(
         &http,
@@ -986,15 +986,15 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
         home.path(),
         ConnectorPackageSource::Official,
         "agentinbox-github-mcp",
-        "0.1.0",
+        "0.2.0",
     )
     .unwrap();
     let gh_spec = gh_loaded.lock.mcp_spec().unwrap();
-    assert_eq!(gh_lock.version, "0.1.0");
+    assert_eq!(gh_lock.version, "0.2.0");
     assert_eq!(gh_spec.command, "npx");
     assert_eq!(
         gh_spec.args,
-        vec!["-y", "@holon-run/agentinbox-plugin-github@0.1.0"]
+        vec!["-y", "@holon-run/agentinbox-plugin-github@0.2.0"]
     );
 
     // GitHub: optional credential allows anonymous public launch with default API URL.
@@ -1042,7 +1042,7 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
 
     // Install Email preset.
     let (email_entry, email_v, _) = parsed
-        .version("agentinbox-email-mcp", Some("0.1.0"))
+        .version("agentinbox-email-mcp", Some("0.2.0"))
         .unwrap();
     install_version(
         &http,
@@ -1058,14 +1058,14 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
         home.path(),
         ConnectorPackageSource::Official,
         "agentinbox-email-mcp",
-        "0.1.0",
+        "0.2.0",
     )
     .unwrap();
     let email_spec = email_loaded.lock.mcp_spec().unwrap();
     assert_eq!(email_spec.command, "npx");
     assert_eq!(
         email_spec.args,
-        vec!["-y", "@holon-run/agentinbox-plugin-email@0.1.0"]
+        vec!["-y", "@holon-run/agentinbox-plugin-email@0.2.0"]
     );
 
     // Email: missing required imapHost allowed when staged (require_complete = false)
@@ -1219,13 +1219,13 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
 }
 
 const CHECKED_IN_TELEGRAM_MANIFEST: &str =
-    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.1.0/connector.yaml");
+    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_TELEGRAM_README: &str =
-    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.1.0/README.md");
+    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.2.0/README.md");
 const CHECKED_IN_FEISHU_MANIFEST: &str =
-    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.1.0/connector.yaml");
+    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_FEISHU_README: &str =
-    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.1.0/README.md");
+    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.2.0/README.md");
 
 #[tokio::test]
 async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_and_credential_boundaries(
@@ -1244,19 +1244,19 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
             BILLING_V1_README.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-telegram-mcp/0.1.0/connector.yaml",
+            "agentinbox-telegram-mcp/0.2.0/connector.yaml",
             CHECKED_IN_TELEGRAM_MANIFEST.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-telegram-mcp/0.1.0/README.md",
+            "agentinbox-telegram-mcp/0.2.0/README.md",
             CHECKED_IN_TELEGRAM_README.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-feishu-mcp/0.1.0/connector.yaml",
+            "agentinbox-feishu-mcp/0.2.0/connector.yaml",
             CHECKED_IN_FEISHU_MANIFEST.as_bytes().to_vec(),
         ),
         (
-            "agentinbox-feishu-mcp/0.1.0/README.md",
+            "agentinbox-feishu-mcp/0.2.0/README.md",
             CHECKED_IN_FEISHU_README.as_bytes().to_vec(),
         ),
     ];
@@ -1271,10 +1271,10 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
                 "summary": "Official Feishu / Lark MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"],
                     "config": [
                         {
                             "name": "feishuApiBase",
@@ -1304,10 +1304,10 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
                 "summary": "Official Telegram Bot MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"],
                     "config": [
                         {
                             "name": "telegramApiBase",
@@ -1351,7 +1351,7 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
 
     // Telegram install & validation.
     let (tg_entry, tg_v, _) = parsed
-        .version("agentinbox-telegram-mcp", Some("0.1.0"))
+        .version("agentinbox-telegram-mcp", Some("0.2.0"))
         .unwrap();
     install_version(
         &http,
@@ -1367,14 +1367,14 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
         home.path(),
         ConnectorPackageSource::Official,
         "agentinbox-telegram-mcp",
-        "0.1.0",
+        "0.2.0",
     )
     .unwrap();
     let tg_spec = tg_loaded.lock.mcp_spec().unwrap();
     assert_eq!(tg_spec.command, "npx");
     assert_eq!(
         tg_spec.args,
-        vec!["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"]
+        vec!["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"]
     );
     assert!(
         validate_mcp_package_config_and_credentials(tg_spec, &BTreeMap::new(), None, false).is_ok()
@@ -1420,7 +1420,7 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
 
     // Feishu install & strict two-region enum validation.
     let (fs_entry, fs_v, _) = parsed
-        .version("agentinbox-feishu-mcp", Some("0.1.0"))
+        .version("agentinbox-feishu-mcp", Some("0.2.0"))
         .unwrap();
     install_version(
         &http,
@@ -1436,14 +1436,14 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
         home.path(),
         ConnectorPackageSource::Official,
         "agentinbox-feishu-mcp",
-        "0.1.0",
+        "0.2.0",
     )
     .unwrap();
     let fs_spec = fs_loaded.lock.mcp_spec().unwrap();
     assert_eq!(fs_spec.command, "npx");
     assert_eq!(
         fs_spec.args,
-        vec!["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"]
+        vec!["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"]
     );
 
     for bad_base in [
@@ -1529,7 +1529,7 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
         transport: ConnectorTransportConfigFile::Package {
             source: ConnectorPackageSource::Official,
             id: "agentinbox-telegram-mcp".into(),
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
             config: BTreeMap::new(),
             allow_launch: true,
@@ -1557,7 +1557,7 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
             program: "npx".into(),
             args: vec![
                 "-y".into(),
-                "@holon-run/agentinbox-plugin-telegram@0.1.0".into(),
+                "@holon-run/agentinbox-plugin-telegram@0.2.0".into(),
             ],
         },
         enabled: true,

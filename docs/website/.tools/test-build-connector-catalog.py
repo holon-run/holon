@@ -382,10 +382,14 @@ class ConnectorCatalogTests(unittest.TestCase):
             ],
         )
         by_id = {e["id"]: e for e in catalog["connectors"]}
-        self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"])
-        self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"])
-        self.assertEqual(by_id["agentinbox-telegram-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"])
-        self.assertEqual(by_id["agentinbox-feishu-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"])
+        self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["version"], "0.2.0")
+        self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["version"], "0.2.0")
+        self.assertEqual(by_id["agentinbox-telegram-mcp"]["versions"][0]["version"], "0.2.0")
+        self.assertEqual(by_id["agentinbox-feishu-mcp"]["versions"][0]["version"], "0.2.0")
+        self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"])
+        self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"])
+        self.assertEqual(by_id["agentinbox-telegram-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"])
+        self.assertEqual(by_id["agentinbox-feishu-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"])
         self.assertEqual(
             [f["name"] for f in by_id["agentinbox-email-mcp"]["versions"][0]["config"]],
             ["emailProvider", "imapHost", "imapPort", "mailbox"],

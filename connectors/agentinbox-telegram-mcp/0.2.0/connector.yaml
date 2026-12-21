@@ -1,15 +1,15 @@
 formatVersion: 1
 id: agentinbox-telegram-mcp
-version: 0.1.0
+version: 0.2.0
 name: Telegram Bot MCP
-summary: Official Telegram Bot MCP server for incoming bot updates and message/file reply tools (@holon-run/agentinbox-plugin-telegram@0.1.0).
+summary: Official Telegram Bot MCP server for incoming bot updates and message/file reply tools (@holon-run/agentinbox-plugin-telegram@0.2.0).
 description: README.md
 protocol: mcp
 transport: stdio
 command: npx
 args:
   - -y
-  - '@holon-run/agentinbox-plugin-telegram@0.1.0'
+  - '@holon-run/agentinbox-plugin-telegram@0.2.0'
 config:
   - name: telegramApiBase
     type: string
