@@ -2173,7 +2173,7 @@ impl LocalClient {
         include_control_auth: bool,
         runtime_contract: bool,
     ) -> Result<UnixEventStream> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::UnixStream;
 
         validate_unix_request_target(path)?;
@@ -2212,19 +2212,22 @@ impl LocalClient {
         stream.write_all(raw.as_bytes()).await?;
         stream.flush().await?;
 
-        let mut response = read_unix_response_head(&mut stream, runtime_contract)
+        let response = read_unix_response_head(&mut stream, runtime_contract)
             .await
             .with_context(|| format!("failed to parse unix-socket response for {path}"))?;
         if !(200..300).contains(&response.status_code) {
-            let mut tail = Vec::new();
-            stream.read_to_end(&mut tail).await?;
-            response.body.extend_from_slice(&tail);
-            let body = if response.chunked {
-                decode_chunked_body(&response.body)?
-            } else {
-                response.body
+            let status_code = response.status_code;
+            let content_length = response.content_length;
+            let stream = UnixEventStream {
+                stream,
+                body_buffer: response.body,
+                chunked: response.chunked,
+                contract_version: response.contract_version,
+                current_chunk_size: None,
+                eof: false,
             };
-            decode_or_error(response.status_code, body, path)?;
+            let body = stream.read_error_body(content_length).await?;
+            decode_or_error(status_code, body, path)?;
             unreachable!("decode_or_error returns Ok only for successful responses");
         }
 
@@ -2488,6 +2491,42 @@ impl UnixEventStream {
         self.body_buffer.extend_from_slice(&buffer[..read]);
         Ok(true)
     }
+
+    /// Read the whole body of a non-2xx response without waiting for connection
+    /// close. Chunked and `Content-Length` bodies end at their framing boundary
+    /// so a keep-alive connection that stays open cannot stall the error until
+    /// the open timeout; only unframed bodies are delimited by EOF.
+    async fn read_error_body(mut self, content_length: Option<usize>) -> Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+
+        if self.chunked {
+            let mut body = Vec::new();
+            while let Some(chunk) = self.read_body_chunk().await? {
+                body.extend_from_slice(&chunk);
+            }
+            return Ok(body);
+        }
+
+        let Some(len) = content_length else {
+            let mut tail = Vec::new();
+            self.stream.read_to_end(&mut tail).await?;
+            self.body_buffer.extend_from_slice(&tail);
+            return Ok(self.body_buffer);
+        };
+
+        while self.body_buffer.len() < len {
+            let mut chunk = [0u8; 8192];
+            let remaining = len - self.body_buffer.len();
+            let read_len = remaining.min(chunk.len());
+            let read = self.stream.read(&mut chunk[..read_len]).await?;
+            if read == 0 {
+                return Err(anyhow!("malformed HTTP response: truncated body"));
+            }
+            self.body_buffer.extend_from_slice(&chunk[..read]);
+        }
+        self.body_buffer.truncate(len);
+        Ok(self.body_buffer)
+    }
 }
 
 struct ParsedHttpResponse {
@@ -2498,6 +2537,8 @@ struct ParsedHttpResponse {
 struct ParsedHttpResponseHead {
     status_code: u16,
     chunked: bool,
+    /// Exact body length advertised by `Content-Length`; unused when `chunked`.
+    content_length: Option<usize>,
     contract_version: u32,
     body: Vec<u8>,
 }
@@ -2739,11 +2780,16 @@ async fn read_unix_response_head(
         .parse::<u16>()
         .context("malformed HTTP response: invalid status code")?;
     let mut chunked = false;
+    let mut content_length = None;
     let mut contract_version = None;
     for line in lines {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             chunked = true;
+        } else if let Some(value) = lower.strip_prefix("content-length:") {
+            // Chunked framing overrides `Content-Length`; a malformed value
+            // leaves the body EOF-delimited.
+            content_length = value.trim().parse::<usize>().ok();
         } else if let Some(value) =
             lower.strip_prefix(holon_domain::runtime_event::EVENT_CONTRACT_VERSION_HEADER)
         {
@@ -2754,6 +2800,7 @@ async fn read_unix_response_head(
     Ok(ParsedHttpResponseHead {
         status_code,
         chunked,
+        content_length,
         contract_version: if runtime_contract && (200..300).contains(&status_code) {
             validate_event_contract_version(contract_version.ok_or_else(|| {
                 anyhow!(
