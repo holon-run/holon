@@ -33,6 +33,7 @@ import type {
 export interface AgentBindingClassification {
   hasDirect: boolean;
   hasWildcard: boolean;
+  isLegacyMigrated: boolean;
   directBinding?: ConnectorBindingSummary;
   wildcardBinding?: ConnectorBindingSummary;
 }
@@ -40,17 +41,83 @@ export interface AgentBindingClassification {
 export function classifyAgentConnectorBinding(
   agentId: string,
   detail?: ConnectorDetail,
+  connector?: AgentConnectorSummary,
 ): AgentBindingClassification {
-  if (!detail) {
-    return { hasDirect: false, hasWildcard: false };
-  }
-  const directBinding = detail.bindings.find((binding) => binding.agentId === agentId);
-  const wildcardBinding = detail.bindings.find((binding) => binding.agentId === "*");
+  const directBinding = detail?.bindings.find((binding) => binding.agentId === agentId);
+  const wildcardBinding = detail?.bindings.find((binding) => binding.agentId === "*");
+  const scope = connector?.accessScope;
+  const hasDirect =
+    scope === "direct" || scope === "direct_and_inherited"
+      ? true
+      : scope === "inherited"
+        ? false
+        : Boolean(directBinding);
+  const hasWildcard =
+    scope === "inherited" || scope === "direct_and_inherited"
+      ? true
+      : scope === "direct"
+        ? false
+        : Boolean(wildcardBinding);
+  const isLegacyMigrated =
+    connector?.source === "legacy_migrated" ||
+    directBinding?.source === "legacy_migrated" ||
+    wildcardBinding?.source === "legacy_migrated";
   return {
-    hasDirect: Boolean(directBinding),
-    hasWildcard: Boolean(wildcardBinding),
+    hasDirect,
+    hasWildcard,
+    isLegacyMigrated,
     directBinding,
     wildcardBinding,
+  };
+}
+
+export interface ConnectorCapabilityCounts {
+  tools: number;
+  events: number;
+}
+
+export function resolveConnectorCapabilityCounts(
+  detail?: ConnectorDetail,
+): ConnectorCapabilityCounts {
+  if (detail?.catalog) {
+    return {
+      tools: detail.catalog.tools.length,
+      events: detail.catalog.events.length,
+    };
+  }
+  return {
+    tools: detail?.instance?.cachedToolCount ?? 0,
+    events: detail?.instance?.cachedEventCount ?? 0,
+  };
+}
+
+export interface ConnectorSubscriptionSummaryCounts {
+  total: number;
+  active: number;
+  degraded: number;
+  stopped: number;
+}
+
+export function summarizeConnectorSubscriptions(
+  subs: AgentInboxSubscriptionSummary[],
+): ConnectorSubscriptionSummaryCounts {
+  let active = 0;
+  let degraded = 0;
+  let stopped = 0;
+  for (const sub of subs) {
+    if (isSubscriptionDegradedOrError(sub)) {
+      degraded += 1;
+    } else if (sub.status === "active" || sub.status === "opening") {
+      active += 1;
+    } else {
+      stopped += 1;
+    }
+  }
+  return {
+    total: subs.length,
+    active,
+    degraded,
+    stopped,
   };
 }
 
@@ -367,9 +434,13 @@ export function AgentConnectorsOverviewSection({
       {connectors.length > 0 ? (
         <ul className="inspector-list agent-skill-list">
           {connectors.map((connector) => {
-            const cls = classifyAgentConnectorBinding(agentId, detailsById[connector.connectorId]);
+            const detail = detailsById[connector.connectorId];
+            const cls = classifyAgentConnectorBinding(agentId, detail, connector);
+            const capabilities = resolveConnectorCapabilityCounts(detail);
             const subs = subscriptions.filter((sub) => sub.connectorId === connector.connectorId);
-            const hasSubError = subs.some((sub) => isSubscriptionDegradedOrError(sub));
+            const subSummary = summarizeConnectorSubscriptions(subs);
+            const connectorDisabled = detail?.instance?.enabled === false;
+            const launchPending = detail?.instance?.allowLaunch === false;
             return (
               <li key={connector.connectorId}>
                 <button
@@ -381,23 +452,64 @@ export function AgentConnectorsOverviewSection({
                     <strong>{connector.connectorId}</strong>
                     <span className="agent-connector-badges">
                       <Badge tone="neutral">{connector.transport}</Badge>
+                      {connectorDisabled ? (
+                        <Badge tone="danger">{t("rightPanel.connectors.healthDisabled")}</Badge>
+                      ) : launchPending ? (
+                        <Badge tone="warning">
+                          {t("rightPanel.connectors.healthApprovalPending")}
+                        </Badge>
+                      ) : (
+                        <Badge tone="success">{t("rightPanel.connectors.healthReady")}</Badge>
+                      )}
                       {cls.hasDirect ? (
                         <Badge tone="success">{t("rightPanel.connectors.directBadge")}</Badge>
                       ) : null}
                       {cls.hasWildcard ? (
                         <Badge tone="accent">{t("rightPanel.connectors.inheritedBadge")}</Badge>
                       ) : null}
-                      {hasSubError ? (
-                        <Badge tone="danger">{t("rightPanel.connectors.errorBadge")}</Badge>
+                      {cls.isLegacyMigrated ? (
+                        <Badge tone="warning" title={t("rightPanel.connectors.migratedTooltip")}>
+                          <AlertTriangle size={10} aria-hidden="true" />{" "}
+                          {t("rightPanel.connectors.migratedBadge")}
+                        </Badge>
                       ) : null}
                     </span>
                   </div>
                   <small>
                     {t("rightPanel.connectors.overviewSummary", {
-                      tools: connector.grantedTools.length > 0 ? connector.grantedTools.join(", ") : "—",
-                      events: connector.grantedEvents.length,
+                      tools: capabilities.tools,
+                      events: capabilities.events,
                     })}
                   </small>
+                  <div className="agent-connector-badges">
+                    {subSummary.total === 0 ? (
+                      <Badge tone="muted">{t("rightPanel.connectors.subscriptionsZero")}</Badge>
+                    ) : (
+                      <>
+                        {subSummary.active > 0 ? (
+                          <Badge tone="success">
+                            {t("rightPanel.connectors.subscriptionsActive", {
+                              count: subSummary.active,
+                            })}
+                          </Badge>
+                        ) : null}
+                        {subSummary.degraded > 0 ? (
+                          <Badge tone="danger">
+                            {t("rightPanel.connectors.subscriptionsDegraded", {
+                              count: subSummary.degraded,
+                            })}
+                          </Badge>
+                        ) : null}
+                        {subSummary.stopped > 0 ? (
+                          <Badge tone="muted">
+                            {t("rightPanel.connectors.subscriptionsStopped", {
+                              count: subSummary.stopped,
+                            })}
+                          </Badge>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
                 </button>
               </li>
             );
@@ -857,7 +969,8 @@ export function AgentConnectorManagerPanel({
         <div className="agent-connector-list">
           {connectors.map((connector) => {
             const detail = detailsById[connector.connectorId];
-            const cls = classifyAgentConnectorBinding(agentId, detail);
+            const cls = classifyAgentConnectorBinding(agentId, detail, connector);
+            const capabilities = resolveConnectorCapabilityCounts(detail);
             const isBusy = busyId === connector.connectorId;
             const isEditing = editingScope?.connectorId === connector.connectorId;
             const toolsOpen = Boolean(expandedTools[connector.connectorId]);
@@ -865,6 +978,7 @@ export function AgentConnectorManagerPanel({
             const toolsLoading = Boolean(toolsLoadingByConnector[connector.connectorId]);
             const toolsError = toolsErrorByConnector[connector.connectorId];
             const connectorSubs = subscriptions.filter((sub) => sub.connectorId === connector.connectorId);
+            const subSummary = summarizeConnectorSubscriptions(connectorSubs);
 
             return (
               <div key={connector.connectorId} className="agent-connector-card">
@@ -879,16 +993,42 @@ export function AgentConnectorManagerPanel({
                     {cls.hasWildcard ? (
                       <Badge tone="accent">{t("rightPanel.connectors.inheritedBadge")}</Badge>
                     ) : null}
+                    {cls.isLegacyMigrated ? (
+                      <Badge tone="warning" title={t("rightPanel.connectors.migratedTooltip")}>
+                        <AlertTriangle size={10} aria-hidden="true" />{" "}
+                        {t("rightPanel.connectors.migratedBadge")}
+                      </Badge>
+                    ) : null}
                   </div>
                 </div>
 
                 <p className="inspector-muted">
-                  {t("settings.connectors.toolsBadge", {
-                    tools: connector.grantedTools.length > 0 ? connector.grantedTools.join(", ") : "—",
+                  {t("rightPanel.connectors.overviewSummary", {
+                    tools: capabilities.tools,
+                    events: capabilities.events,
                   })}
-                  {connector.grantedEvents.length > 0
-                    ? ` · ${t("settings.connectors.eventsBadge", { events: connector.grantedEvents.join(", ") })}`
-                    : ""}
+                  {" · "}
+                  {subSummary.total === 0
+                    ? t("rightPanel.connectors.subscriptionsZero")
+                    : [
+                        subSummary.active > 0
+                          ? t("rightPanel.connectors.subscriptionsActive", {
+                              count: subSummary.active,
+                            })
+                          : null,
+                        subSummary.degraded > 0
+                          ? t("rightPanel.connectors.subscriptionsDegraded", {
+                              count: subSummary.degraded,
+                            })
+                          : null,
+                        subSummary.stopped > 0
+                          ? t("rightPanel.connectors.subscriptionsStopped", {
+                              count: subSummary.stopped,
+                            })
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                 </p>
 
                 {cls.hasWildcard && !cls.hasDirect ? (

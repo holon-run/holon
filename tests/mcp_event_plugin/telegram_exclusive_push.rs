@@ -645,6 +645,7 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_tg_delivery("default", "tg-main", &["push", "poll"]),
             grant_tg_delivery("default", "tg-renamed", &["push"]),
@@ -868,6 +869,7 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
     // Use wildcard binding so all 10 agents share the exact #5582 effective_auth_digest on Bot A!
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             ConnectorBindingConfigFile {
                 agent_id: "*".to_owned(),
@@ -1337,6 +1339,7 @@ async fn telegram_push_recovery_in_window_409_crash_window_gap_fail_invalid_curs
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![ConnectorBindingConfigFile {
             agent_id: "*".to_owned(),
             connector_id: "tg-rec".to_owned(),
@@ -1836,6 +1839,7 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_tg_delivery("default", "tg-mig", &["poll", "push"]),
             grant_tg_delivery("ghost-deleted-agent", "tg-mig", &["poll", "push"]),

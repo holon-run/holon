@@ -93,9 +93,9 @@ order: 88
 ```
 
 **Agent 会自动完成的事**：
-- 用 `holon connector list` 与 `holon inbox sub list` 检查已绑定的 connector 和现有订阅，复用健康的匹配项而不是重复创建；
-- 确认已绑定具备 poll 交付和仓库访问权限的 GitHub MCP connector（仅有 `gh` 认证不够）。如果 connector、事件授权或凭证缺失，它会报告缺口，而不是扩大访问或退回仓库级 feed；配置方式见[连接 MCP 事件源与工具](./connect-mcp-event-sources.md)；
-- 只补缺失的单 PR 订阅：
+- 用 `holon inbox status`（或 `holon connector list` 与 `holon inbox sub list`）检查可用的 connector access 和现有订阅，复用健康的匹配项而不是重复创建；
+- 确认已获得具备 poll 交付和仓库凭证的 GitHub MCP connector 访问权限（仅有 `gh` 认证不够，且仅有 connector access 不会自动投递事件）。如果 connector access、事件或凭证缺失，它会报告缺口，而不是扩大访问或退回仓库级 feed；配置方式见[连接 MCP 事件源与工具](./connect-mcp-event-sources.md)；
+- 使用 `holon inbox follow-pr OWNER/REPO#NUMBER`（或 `holon inbox sub add`）只补缺失的单 PR 订阅：
   - `github.pr.activity`（`poll` 交付、`coalesced` 策略、60 秒静默窗口、180 秒最大等待、终态 retire），用于评论与讨论条目；
   - `github.pr.checks_settled`（`poll` 交付、`coalesced` 策略、终态 retire），用于收敛后的 CI 结果；
 - 被唤醒后读取待处理收件箱条目，先核对 GitHub 当前状态再行动，按条 ACK 已处理条目，并在 PR 合并或关闭后 retire 或移除临时订阅。
@@ -117,7 +117,7 @@ order: 88
 遇到异常时，优先在对话中直接让 `reviewer` 自检：
 
 - **跟进中的 PR 有了新评论或 CI 结果，但 reviewer 没有醒来**：
-  在对话中发送：“请运行 holon connector list 和 holon inbox sub list，检查这条 PR 的 github.pr.activity 与 github.pr.checks_settled 订阅状态，并报告缺失的 connector 授权或已暂停的 binding。”（内置 `github-pr-inbox` 路径只覆盖单条 PR；新开的 PR 需要逐条指派，或通过单独授权的 external event source 路由。）
+  在对话中发送：“请运行 holon inbox status，检查 connector access 以及这条 PR 的 github.pr.activity 与 github.pr.checks_settled 订阅状态，并报告缺失的 connector access 或已暂停的订阅。”（仅有 connector access 不会自动投递事件，且内置 `github-pr-inbox` 路径只覆盖单条 PR；新开的 PR 需要逐条指派，或通过单独授权的 external event source 路由。）
 - **作者推了新代码，但审阅仍引用旧的 CI 结果**：
   在对话中发送：“请重新核对这条 PR 的最新 head SHA 以及对应版本的 CI 状态。”
 - **想调整审阅松紧度或收回自动合并权限**：

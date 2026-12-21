@@ -894,6 +894,7 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
 
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_fs_delivery("default", "fs-main", &["push", "poll"]),
             grant_fs_delivery("default", "fs-renamed", &["push"]),
@@ -1068,6 +1069,7 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
 
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_fs_delivery("*", "fs-bot-a", &["push"]),
             grant_fs_delivery("alias-agent", "fs-bot-a-alias", &["push"]),
@@ -1574,6 +1576,7 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![grant_fs_delivery("*", "fs-rec", &["push"])],
     };
     let host = build_fs_push_host(
@@ -2042,6 +2045,7 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_fs_delivery("default", "fs-mig", &["poll", "push"]),
             grant_fs_delivery("peer-alias-agent", "fs-peer-alias", &["poll"]),

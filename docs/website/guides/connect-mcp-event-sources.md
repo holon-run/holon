@@ -349,87 +349,86 @@ holon config connector sync
   listed with a `holon config connector sync` hint instead of a fabricated
   schema path.
 
-## 2. Bind an agent with scoped access
+## 2. Grant an agent connector access
 
-Registering a connector instance does not bind it to any agent. Bind it to a
-specific agent (or `'*'` for all agents) under `connectors.bindings` with
-`holon config connector bind`. Use `--tool` to expose named tools and `--event`
-to bind an event. Using neither `--tool` nor `--event` exposes all tools
-(`tools: ["*"]`); an event-only binding does not add tool exposure.
+Registering a connector instance does not grant any agent access to it. Grant
+connector-wide access to a specific agent (or `'*'` for all agents) under
+canonical `connectors.access` with `holon config connector bind`:
 
 ```bash
-holon config connector bind --agent main --connector team-events \
-  --tool lookup_item \
-  --event example.events \
-  --allow-arg repo=example/project
+holon config connector bind --agent main --connector team-events
 ```
 
-To restrict an event to specific delivery modes, add `--delivery poll` or
-`--delivery stream` after `--event`:
+Holon uses a two-layer model:
 
-```bash
-holon config connector bind --agent main --connector team-events \
-  --event example.events \
-  --allow-arg repo=example/project \
-  --delivery poll
-```
+1. **Connector access (`connectors.access`)**: whether an agent may use a
+   connector instance's declared tools and events. Access alone **never**
+   starts event delivery.
+2. **Event subscriptions (`holon inbox sub` / `holon inbox follow-pr`)**:
+   which specific events, arguments, and delivery policies actively feed that
+   agent's inbox. Agents create, inspect, update, and remove their own
+   subscriptions on demand; ordinary PR creation, reviews, WorkItems, or
+   `WaitFor` do not create subscriptions automatically.
 
-Binding rules:
+Access and legacy migration rules:
 
-- **Tool merging:** repeated `bind` commands merge `--tool` names into the
-  exact `(agent, connector)` binding. Passing `--tool '*'` exposes every tool
-  advertised by that instance. Tool exposure filters the catalog and callable
-  tool names; it does not authorize or restrict individual tool arguments.
-- **Event constraint replacement:** naming an `--event` replaces the complete
-  binding record for that event (advisory argument hints and delivery modes).
-  `--allow-arg` and `--delivery` require `--event`.
-- **Advisory argument hints:** each `--allow-arg KEY=VALUE` parses `VALUE` as
-  JSON when valid and otherwise as a plain string, and records the result on
-  the binding. `allowed_arguments` is kept for compatibility and operator
-  inspection; it does not gate subscription admission or delivery, and the
-  event source's `inputSchema` decides which arguments are required or valid.
-  After upgrade, a binding written with `repo=A` no longer limits that agent to
-  `A`: it may subscribe to `repo=B`, and Holon does not add a per-agent
-  repository denial when the shared installation credentials can read `B`.
-- **Delivery modes:** omit `--delivery` to allow both `poll` and `stream`, or
-  pass `--delivery poll` and/or `--delivery stream`.
+- **Connector-wide access:** Once an agent has access to a connector, it can
+  call all tools and subscribe to all events declared by that connector.
+  Deprecated `--tool`, `--event`, `--allow-arg`, and `--delivery` flags remain
+  accepted on `bind` for compatibility only and do not act as runtime admission
+  ceilings.
+- **Legacy `connectors.bindings` migration:** Existing configs containing
+  `connectors.bindings` continue to work in beta: read-time normalizes them
+  in memory into connector-wide access (`source=legacy_migrated`) and logs a
+  deprecation/migration warning once. The next connector config write — or an
+  explicit `holon config connector normalize` — atomically persists canonical
+  `connectors.access` while keeping legacy `bindings` on disk for rollback
+  diagnostics. Once `connectors.access` is present (even if empty), it is the
+  sole runtime admission source.
 - **Quoting wildcards:** quote `'*'` in your shell so it is not expanded to
-  local filenames. Use `--tool '*'` only when you intend to allow every tool on
-  that instance, and use `--agent '*'` only for an intentional runtime-wide
-  binding. Exact agent bindings do not narrow a wildcard binding.
+  local filenames. Use `--agent '*'` only for intentional runtime-wide access.
+  Revoking a direct entry with `holon config connector unbind` fails if
+  wildcard (`'*'`) access still covers that agent.
 
 The host reads `$HOLON_HOME/config.json` on each new connector operation, so
-binding changes take effect immediately for subsequent commands. Already-running
-subscription workers keep their startup configuration snapshot until re-added
-or restarted.
+access changes take effect immediately. Revoking connector access rejects new
+tool calls and stops existing subscriptions on that connector
+(`authorization_revoked`).
 
-## 3. Verify bindings
+## 3. Verify connector access and subscriptions
 
-Inspect the configured instance and bindings from the operator side, then
-confirm what the running runtime exposes to the agent with `holon connector`
-(`holon mcp` is an alias):
+Inspect the configured instance and access rows from the operator side, then
+confirm what the running runtime exposes to the agent (alongside active inbox
+subscriptions):
 
 ```bash
 holon config connector show team-events
 holon connector list --agent main
+holon inbox status --agent main
 holon connector tools team-events --agent main
 ```
 
-`holon config connector show` returns `{instance, bindings}` with the instance
-summary and each binding row (`agent_id`, `tools`, and
-`events[{event_name, allowed_argument_keys, allowed_delivery}]`).
-`holon connector list` returns bound connector metadata (`connector_id`,
-`transport`, `has_credential_profile`, `granted_events`, `granted_tools`)
-without exposing raw URLs or credentials. `holon connector tools` connects to
-`team-events` through the host and filters the discovered tool list to the
-agent's bound tools (`lookup_item`).
+`holon config connector show` returns `{instance, bindings}` with each access
+row's `source` (`canonical` or `legacy_migrated`) and `access_scope`.
+`holon connector list` returns accessible connectors without exposing raw URLs
+or credentials. `holon inbox status` aggregates inbox watermarks, available
+connector access, and active subscriptions in one view.
 
 ## 4. Subscribe to events
 
-Open an MCP event subscription feeding the agent's inbox (supported for `stdio`
-and `streamable_http` MCP connectors only). Pass `--agent <ID>` right after
-`sub` (before `add`, `list`, `status`, or `remove`) when running as an operator
-for a non-default agent:
+Open an MCP event subscription feeding the agent's inbox (supported for MCP
+connectors only). For following a single GitHub PR, use the high-level
+`holon inbox follow-pr` command, which requires connector access and creates or
+reuses only the two narrow per-PR feeds (`github.pr.activity` and
+`github.pr.checks_settled`):
+
+```bash
+holon inbox follow-pr owner/repo#42 --connector github-work --agent main
+```
+
+For general MCP events, pass `--agent <ID>` right after `sub` (before `add`,
+`list`, `status`, or `remove`) when running as an operator for a non-default
+agent:
 
 ```bash
 holon inbox sub --agent main add example.events \
@@ -441,16 +440,18 @@ holon inbox sub --agent main add example.events \
   --max-hold-ms 30000
 ```
 
-`sub add` validates the connector binding and the server's event `inputSchema`,
-opens intake, and returns JSON including `binding_id`, `delivery_mode`,
-`status`, `generation`, `start_position`, and `created`. Save `start_position`:
-it is captured from the inbox head before intake opens so subsequent
-`holon inbox read --after <start_position>` calls do not miss early events.
+`sub add` validates connector access and the server's event `EventDescriptor`
+and `inputSchema`, opens intake, and returns JSON including `binding_id`,
+`delivery_mode`, `status`, `generation`, `start_position`, and `created`. Save
+`start_position`: it is captured from the inbox head before intake opens so
+subsequent `holon inbox read --after <start_position>` calls do not miss early
+events.
 
-If only one bound connector instance offers `example.events`, `--connector`
-(alias `--installation`) can be omitted. If multiple bound instances offer the
-same event name, pass `--connector <ID>` explicitly; omitting it returns
-`409 ambiguous_source` with the candidate IDs.
+If only one enabled, launch-permitted MCP connector is accessible to the agent,
+`--connector` (alias `--installation`) can be omitted and verified against the
+server's `events/list`. If multiple MCP connectors are accessible, pass
+`--connector <ID>` explicitly; omitting it returns `409 ambiguous_source` with
+the candidate IDs.
 
 For temporary, task-scoped watches (such as following a single pull request
 until it merges or closes), combine `--retire-on-terminal true` (the default)

@@ -1059,32 +1059,47 @@ MCP `streamable_http` instances may also use custom rendered header templates;
 schema-based `openapi`, `graphql`, and `jsonrpc` connectors reject profiles
 with custom header templates.
 
-### `connectors.bindings`
+### `connectors.access` (canonical) and legacy `connectors.bindings`
 
-`connectors.bindings` is an array of agent-to-instance bindings:
+`connectors.access` is the canonical array of connector-wide access grants:
+
+```json
+{
+  "connectors": {
+    "access": [
+      { "agent_id": "main", "connector_id": "team-events" },
+      { "agent_id": "*", "connector_id": "public-events" }
+    ]
+  }
+}
+```
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `agent_id` | string | Exact agent ID, or `"*"` to match all agents |
 | `connector_id` | string | Instance key declared under `connectors.instances` (legacy `installation_id` is accepted on read) |
-| `events` | array | MCP event bindings; each item has `event_name` (string), optional `allowed_arguments` (object), and optional `allowed_delivery` (string list) |
-| `tools` | string_list | Allowed tool names on this instance, or `"*"` for all exposed tools; omitting `--tool` (and `--event`) when creating a binding is equivalent to `["*"]` |
 
-`allowed_arguments` is advisory metadata kept for compatibility and operator
-inspection; it does not gate subscription admission or ongoing delivery.
-Required or invalid arguments are rejected by the event source's
-`inputSchema`. Existing bindings keep their values, but after upgrade a
-binding written with `repo=A` no longer limits that agent to `A` (for example,
-it may subscribe to `repo=B` when the shared installation credentials can read
-`B`). When `allowed_delivery` is omitted or empty, both `poll` and streaming
-(`stream` / `push`) are allowed. `push` is accepted as a standard alias for
-`stream`; both represent the JSON-RPC `events/stream` streaming capability.
-Access is fail-closed for unbound events and tools: without a
-matching binding, event subscriptions and tool calls are rejected without
-contacting the connector. If multiple bound MCP instances offer the same
-`event_name` and the caller omits `connector_id`, the host returns
-`ambiguous_source` with candidate instance IDs rather than choosing
-implicitly.
+Connector access grants permission to use all tools and events declared by that
+connector instance; it does **not** automatically start event subscriptions.
+Event subscriptions are managed separately via `holon inbox sub` or
+`holon inbox follow-pr`, and subscription cursor/generation/status state is
+never stored in `config.json`.
+
+**Legacy `connectors.bindings` migration:** Existing `connectors.bindings`
+entries (`tools`, `events`, `allowed_arguments`, `allowed_delivery`) continue
+to be read in beta and are normalized in memory to connector-wide access
+(`source=legacy_migrated`) with a deprecation warning. Legacy per-tool,
+per-event, argument, and delivery fields no longer act as runtime admission
+ceilings. Any subsequent connector config write — or `holon config connector
+normalize` — atomically persists canonical `connectors.access` while keeping
+legacy `bindings` on disk for rollback diagnostics. Once `connectors.access` is
+present (even when empty), it is the sole runtime admission source.
+
+Access is fail-closed: without connector access, tool calls and subscriptions
+are rejected and existing subscriptions on revoked access stop
+(`authorization_revoked`). If multiple accessible MCP instances exist and the
+caller omits `connector_id`, the host returns `ambiguous_source` with candidate
+instance IDs rather than choosing implicitly.
 
 ### Example
 

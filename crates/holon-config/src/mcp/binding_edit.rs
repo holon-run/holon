@@ -5,8 +5,11 @@ mod tests;
 use anyhow::bail;
 
 impl ConnectorConfigFile {
-    /// Upsert the named rights without changing unrelated rights, even in
-    /// configs with historical duplicate exact-agent rows.
+    /// Grant canonical connector-wide access for `(agent_id, installation_id)`.
+    ///
+    /// Legacy `tools` and `events` parameters are validated for compatibility
+    /// when supplied, but do not form a runtime admission ceiling. Materializes
+    /// canonical `connectors.access` without deleting legacy `bindings`.
     pub fn upsert_binding(
         &mut self,
         agent_id: &str,
@@ -15,9 +18,6 @@ impl ConnectorConfigFile {
         events: &[McpEventBindingConfigFile],
     ) -> Result<()> {
         self.check_edit_target(agent_id, installation_id)?;
-        if tools.is_empty() && events.is_empty() {
-            bail!("provide at least one --tool or --event");
-        }
         for tool in tools {
             check_name(tool, "tool", true)?;
         }
@@ -32,50 +32,28 @@ impl ConnectorConfigFile {
             }
         }
 
-        let exact = |binding: &ConnectorBindingConfigFile| {
-            binding.agent_id == agent_id && binding.connector_id == installation_id
+        self.materialize_access();
+        let access = self
+            .access
+            .as_mut()
+            .expect("materialize_access initializes canonical access");
+        let entry = ConnectorAccessConfigFile {
+            agent_id: agent_id.into(),
+            connector_id: installation_id.into(),
         };
-        let first = self.bindings.iter().position(exact).unwrap_or_else(|| {
-            self.bindings.push(ConnectorBindingConfigFile {
-                agent_id: agent_id.into(),
-                connector_id: installation_id.into(),
-                tools: Vec::new(),
-                events: Vec::new(),
-            });
-            self.bindings.len() - 1
-        });
-        if !tools.is_empty() {
-            let mut merged: BTreeSet<String> = tools.iter().cloned().collect();
-            for binding in self.bindings.iter_mut().filter(|binding| exact(binding)) {
-                merged.extend(std::mem::take(&mut binding.tools));
-            }
-            self.bindings[first].tools = if merged.contains("*") {
-                vec!["*".into()]
-            } else {
-                merged.into_iter().collect()
-            };
+        if !access.contains(&entry) {
+            access.push(entry);
+            access.sort();
+            access.dedup();
         }
-        if !events.is_empty() {
-            let replacements: BTreeMap<_, _> = events
-                .iter()
-                .map(|event| (&event.event_name, event))
-                .collect();
-            for binding in self.bindings.iter_mut().filter(|binding| exact(binding)) {
-                binding
-                    .events
-                    .retain(|event| !replacements.contains_key(&event.event_name));
-            }
-            self.bindings[first]
-                .events
-                .extend(replacements.into_values().cloned());
-        }
-        self.bindings
-            .retain(|binding| !exact(binding) || !is_empty(binding));
         Ok(())
     }
 
-    /// Remove rights from all exact-agent rows. Validate the candidate before
-    /// publishing it, including any overlapping rights in positive bindings.
+    /// Revoke canonical connector-wide access for `(agent_id, installation_id)`.
+    ///
+    /// Partial revocation with `--tool` or `--event` is rejected because access
+    /// is connector-wide. Fails without changing configuration if wildcard
+    /// access (`agent_id == "*"`) still covers the target agent.
     pub fn remove_binding(
         &mut self,
         agent_id: &str,
@@ -84,89 +62,35 @@ impl ConnectorConfigFile {
         events: &[String],
     ) -> Result<()> {
         self.check_edit_target(agent_id, installation_id)?;
-        for tool in tools {
-            check_name(tool, "tool", true)?;
-        }
-        for event in events {
-            check_name(event, "event", false)?;
-        }
-        let exact = |binding: &ConnectorBindingConfigFile| {
-            binding.agent_id == agent_id && binding.connector_id == installation_id
-        };
-        if !self.bindings.iter().any(exact) {
-            bail!("no exact MCP binding for agent '{agent_id}' on '{installation_id}'");
+        if !tools.is_empty() || !events.is_empty() {
+            bail!(
+                "connector access is connector-wide and cannot be partially revoked by --tool or --event; omit --tool and --event to revoke access for agent '{agent_id}' on '{installation_id}'"
+            );
         }
 
-        let remove_all = tools.is_empty() && events.is_empty();
-        let clear_tools = tools.iter().any(|tool| tool == "*");
-        let mut removed_tools = BTreeSet::new();
-        let mut removed_events = Vec::new();
-        let mut candidate = self.bindings.clone();
-        for binding in candidate.iter_mut().filter(|binding| exact(binding)) {
-            binding.tools.retain(|tool| {
-                let remove = remove_all || clear_tools || tools.contains(tool);
-                if remove {
-                    removed_tools.insert(tool.clone());
-                }
-                !remove
-            });
-            binding.events.retain(|event| {
-                let remove = remove_all || events.contains(&event.event_name);
-                if remove {
-                    removed_events.push(event.clone());
-                }
-                !remove
-            });
+        let mut candidate = self.clone();
+        candidate.materialize_access();
+        let access = candidate
+            .access
+            .as_mut()
+            .expect("materialize_access initializes canonical access");
+        let exact = |entry: &ConnectorAccessConfigFile| {
+            entry.agent_id == agent_id && entry.connector_id == installation_id
+        };
+        if !access.iter().any(exact) {
+            bail!("no exact connector access for agent '{agent_id}' on '{installation_id}'");
         }
-        if clear_tools && removed_tools.is_empty() {
-            bail!("no tools are granted in the exact MCP binding");
-        }
-        if !clear_tools {
-            for tool in tools {
-                if !removed_tools.contains(tool) {
-                    if candidate.iter().any(|binding| {
-                        exact(binding) && binding.tools.iter().any(|name| name == "*")
-                    }) {
-                        bail!("tool '{tool}' remains allowed by the exact binding's wildcard tool; use --tool '*' to clear or narrow that binding first");
-                    }
-                    bail!("tool '{tool}' is not granted in the exact MCP binding");
-                }
-            }
-        }
-        for event in events {
-            if !removed_events
+        if agent_id != "*"
+            && access
                 .iter()
-                .any(|removed| &removed.event_name == event)
-            {
-                bail!("event '{event}' is not granted in the exact MCP binding");
-            }
+                .any(|entry| entry.connector_id == installation_id && entry.agent_id == "*")
+        {
+            bail!(
+                "connector access for agent '{agent_id}' on '{installation_id}' remains covered by wildcard access for agent '*'; remove wildcard access before revoking"
+            );
         }
-        candidate.retain(|binding| !exact(binding) || !is_empty(binding));
-        for binding in candidate.iter().filter(|binding| {
-            binding.connector_id == installation_id
-                && (agent_id == "*" || binding.matches_agent(agent_id))
-        }) {
-            let tool_overlap = removed_tools.iter().any(|removed| {
-                binding
-                    .tools
-                    .iter()
-                    .any(|remaining| removed == remaining || removed == "*" || remaining == "*")
-            });
-            let event_overlap = removed_events.iter().any(|removed| {
-                binding
-                    .events
-                    .iter()
-                    .any(|remaining| event_grants_overlap(removed, remaining))
-            });
-            if tool_overlap || event_overlap {
-                bail!(
-                    "requested MCP rights remain covered by binding for agent '{}' on '{}'; narrow or remove that covering binding before revoking",
-                    binding.agent_id,
-                    installation_id
-                );
-            }
-        }
-        self.bindings = candidate;
+        access.retain(|entry| !exact(entry));
+        self.access = candidate.access;
         Ok(())
     }
 
@@ -189,17 +113,4 @@ fn check_name(value: &str, kind: &str, allow_wildcard: bool) -> Result<()> {
         bail!("invalid MCP {kind}");
     }
     Ok(())
-}
-
-fn is_empty(binding: &ConnectorBindingConfigFile) -> bool {
-    binding.tools.is_empty() && binding.events.is_empty()
-}
-
-fn event_grants_overlap(a: &McpEventBindingConfigFile, b: &McpEventBindingConfigFile) -> bool {
-    // Argument hints are advisory and do not gate subscription admission, so
-    // coverage depends only on the event and its intersecting delivery modes.
-    a.event_name == b.event_name
-        && ["poll", "stream"]
-            .iter()
-            .any(|mode| a.allows_delivery(mode) && b.allows_delivery(mode))
 }

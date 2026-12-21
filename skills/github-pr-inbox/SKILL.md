@@ -5,35 +5,54 @@ description: "Follow one GitHub pull request after publication using Holon's bui
 
 # Follow a GitHub pull request
 
-Use this only for explicitly authorized follow-up. Creating, fixing or reviewing
-a PR does not grant permission to subscribe, publish replies, merge or release.
-For a one-shot task, report the PR and stop. These settings apply to the two
-subscriptions below, not to the runtime defaults.
+Use this only for explicitly authorized follow-up. Connector access only grants
+permission to use a GitHub MCP connector's tools and events — it does **not**
+automatically deliver PR events. Ordinary PR creation, review, WorkItem updates,
+or `WaitFor` never create subscriptions automatically; you must explicitly
+create, inspect, update, or remove your own subscriptions when asked to follow
+a PR. For a one-shot task, report the PR and stop. These settings apply to the
+two subscriptions below, not to the runtime defaults.
 
-## Check scope and existing subscriptions
+## Check connector access and existing subscriptions
 
 Run as the agent that will handle the events. Confirm the repository, PR number
-and stop condition with the operator. Inspect the agent's bindings:
+and stop condition with the operator. Inspect available connector access and
+active subscriptions together:
 
 ```sh
+holon inbox status
 holon connector list
 holon inbox sub list
 ```
 
-Choose a GitHub MCP connector bound to this agent for both event names below,
-with poll delivery and credentials authorized for the repository. `gh` access
-alone is not enough. If either event or access is missing, report the gap to
+Choose a GitHub MCP connector accessible to this agent whose MCP server offers
+both `github.pr.activity` and `github.pr.checks_settled` with poll delivery and
+credentials authorized for the repository. `gh` access alone is not enough. If
+connector access, either event, or credentials are missing, report the gap to
 the operator; do not broaden access or fall back to a repository-wide feed.
 
-Compare connector, event name, `repo` and numeric `number`. Inspect each match
-with `holon inbox sub status "$binding_id"`. Reuse a healthy match; adding
-again can change options or resume a stopped subscription. Resolve conflicts
-with the owner instead of replacing their settings.
+## Follow a PR (preferred high-level command)
 
-## Add only missing subscriptions
+When explicitly following a single PR, prefer `holon inbox follow-pr`:
 
-Replace the example connector ID and PR coordinates with the confirmed values.
-Record each returned `binding_id` and which subscriptions this task created.
+```sh
+holon inbox follow-pr owner/repo#42 --connector github-work
+```
+
+`holon inbox follow-pr` requires connector access, creates or resumes only the
+two narrow per-PR subscriptions (`github.pr.activity` and
+`github.pr.checks_settled`), reuses compatible active subscriptions, fails on
+conflicting subscription settings, rolls back newly created subscriptions on
+partial failure, and never modifies connector definitions, credentials, access,
+or creates a repo-wide feed. Record each returned `binding_id` and which
+subscriptions this task created (`action: "created"`).
+
+## Add only missing subscriptions manually
+
+If you need to inspect or manage each subscription individually, compare
+connector, event name, `repo` and numeric `number`, inspect each match with
+`holon inbox sub status "$binding_id"`, reuse a healthy match, and add only the
+missing ones:
 
 ```sh
 connector=github-work

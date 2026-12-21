@@ -190,52 +190,49 @@ holon config connector sync
 - `add` 或 `sync` 过程中同步失败只会打印警告（`sync` 会报告 `synced: false`），不会回滚配置写入，也不会让命令失败。
 - 至少有一个已启用绑定且可用 `ExecCommand` 的 Agent 会收到按绑定范围裁剪的提示词目录，而不是把连接器 schema 加入模型工具列表。可见工具不超过 10 个时直接内联；更多时折叠为索引引用（仅当绑定暴露全部工具且覆盖所有已物化事件时才指向全局 `index.md`，否则写入裁剪后的 `$AGENT_HOME/.holon/connectors/<connector-id>/index.md`，其中的链接指向全局 JSON 文件）。事件未枚举时，只列出已绑定的事件名称并附带 `holon config connector sync` 提示，而不是编造 schema 路径。
 
-## 2. 为 Agent 绑定受限访问权限
+## 2. 为 Agent 授予连接器访问权限
 
-仅注册连接器实例不会自动将其绑定到任何 Agent。使用 `holon config connector bind` 在 `connectors.bindings` 下将其绑定到指定 Agent（或用 `'*'` 表示全部 Agent），用 `--tool` 指定暴露的工具、用 `--event` 绑定事件。既不传 `--tool` 也不传 `--event` 时会暴露全部工具（`tools: ["*"]`）；仅绑定事件不会额外暴露工具。
-
-```bash
-holon config connector bind --agent main --connector team-events \
-  --tool lookup_item \
-  --event example.events \
-  --allow-arg repo=example/project
-```
-
-如需限制事件的投递模式，在 `--event` 之后加 `--delivery poll` 或 `--delivery stream`：
+仅注册连接器实例不会自动授予任何 Agent 访问权限。使用 `holon config connector bind` 在规范配置 `connectors.access` 下为指定 Agent（或用 `'*'` 表示全部 Agent）授予连接器级访问权限：
 
 ```bash
-holon config connector bind --agent main --connector team-events \
-  --event example.events \
-  --allow-arg repo=example/project \
-  --delivery poll
+holon config connector bind --agent main --connector team-events
 ```
 
-绑定规则：
+Holon 采用清晰的两层模型：
 
-- **工具合并：** 重复执行 `bind` 会把 `--tool` 名称合并到精确的 `(agent, connector)` 绑定中。传 `--tool '*'` 会暴露该实例声明的全部工具。工具暴露只过滤目录与可调用的工具名称，不授权也不限制单个工具的参数。
-- **事件约束替换：** 指定某个 `--event` 会替换该事件的完整绑定记录（提示性参数与投递模式）。`--allow-arg` 和 `--delivery` 必须与 `--event` 一起使用。
-- **提示性参数：** 每个 `--allow-arg KEY=VALUE` 会先尝试按 JSON 解析，失败则按普通字符串处理，并把结果记录在绑定上。`allowed_arguments` 仅为兼容和操作者查看保留；它不决定订阅准入或投递，订阅参数是否必填、是否合法由事件源的 `inputSchema` 判断。
-  升级后，旧绑定中写入的 `repo=A` 不再把该 Agent 限于 `A`：它可以订阅 `repo=B`；当共享的安装级凭据能够读取 `B` 时，Holon 不会额外按 Agent 拒绝 `B`。
-- **投递模式：** 省略 `--delivery` 表示同时允许 `poll` 和 `stream`，也可以只传 `--delivery poll` 和/或 `--delivery stream`。
-- **通配符引用：** 在 shell 中给 `'*'` 加引号，避免被展开成本地文件名。只有确实想放开该实例的全部工具时才用 `--tool '*'`；只有明确需要 runtime 级全局绑定时才使用 `--agent '*'`。精确的 Agent 绑定不会收窄通配绑定。
+1. **Connector access（`connectors.access`）**：Agent 是否可以使用某个连接器实例声明的工具和事件。仅有访问权限**不会**自动开始事件投递。
+2. **Event subscription（`holon inbox sub` / `holon inbox follow-pr`）**：Agent 当前实际跟踪哪些事件、参数和投递策略。Agent 在需要跟踪新仓库或 PR 时按需创建、检查、更新或移除自己的订阅；普通的 PR 创建、审阅、WorkItem 或 `WaitFor` 不会自动创建订阅。
 
-宿主会在每次新的连接器操作时重新读取 `$HOLON_HOME/config.json`，因此绑定变更对后续命令立即生效。已在运行中的订阅 worker 会继续沿用启动时的配置快照，直到重新添加订阅或重启 daemon。
+访问权限与旧版配置迁移规则：
 
-## 3. 验证绑定
+- **连接器级访问**：获得 connector access 后，Agent 即可使用该连接器声明的全部工具与事件。旧版 `--tool`、`--event`、`--allow-arg` 和 `--delivery` 参数仅保留作兼容受理，不再作为运行时准入上限。
+- **旧版 `connectors.bindings` 迁移**：beta 期间继续读取旧版 `connectors.bindings`，读取时在内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告。下次执行连接器配置写入，或运行 `holon config connector normalize`，会原子落盘规范的 `connectors.access`（同时保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 字段存在（即使为空），它就是唯一的运行时准入来源。
+- **通配符引用**：在 shell 中给 `'*'` 加引号，避免被展开成本地文件名。只有明确需要全局访问时才使用 `--agent '*'`；存在通配访问时，`holon config connector unbind` 撤销单个 Agent 的直接访问会拒绝，避免误以为已收回权限。
 
-先从操作者侧查看已配置的实例与绑定，再用 `holon connector`（`holon mcp` 为别名）确认运行中的 runtime 向 Agent 暴露了什么：
+宿主在每次新的连接器操作时都会读取 `$HOLON_HOME/config.json`，因此访问权限变更立即生效；撤销 connector access 后，新调用会被拒绝，已有相关订阅会停止并保留可诊断状态（`authorization_revoked`）。
+
+## 3. 验证连接器访问与订阅
+
+先从操作者侧查看已配置的实例与访问行，再确认运行中的 runtime 向 Agent 暴露的访问与活跃订阅：
 
 ```bash
 holon config connector show team-events
 holon connector list --agent main
+holon inbox status --agent main
 holon connector tools team-events --agent main
 ```
 
-`holon config connector show` 返回 `{instance, bindings}`，包含实例摘要与每条绑定行（`agent_id`、`tools` 以及 `events[{event_name, allowed_argument_keys, allowed_delivery}]`）。`holon connector list` 返回已绑定连接器的元数据（`connector_id`、`transport`、`has_credential_profile`、`granted_events`、`granted_tools`），不暴露原始 URL 或凭据。`holon connector tools` 通过宿主连接 `team-events`，并将发现的工具列表过滤为该 Agent 已绑定的工具（`lookup_item`）。
+`holon config connector show` 返回 `{instance, bindings}`，其中每条访问行包含 `source`（`canonical` 或 `legacy_migrated`）和 `access_scope`。`holon connector list` 返回该 Agent 可用的连接器元数据，不暴露原始 URL 或凭据。`holon inbox status` 会聚合展示收件箱水位、可用 connector access 与活跃订阅。
 
 ## 4. 订阅事件
 
-创建一条向目标 Agent inbox 投递事件的 MCP 事件订阅（仅支持 `stdio` 和 `streamable_http` MCP 连接器）。以操作者身份为非默认 Agent 执行时，请把 `--agent <ID>` 紧跟在 `sub` 之后（位于 `add`、`list`、`status` 或 `remove` 之前）：
+创建一条向目标 Agent inbox 投递事件的 MCP 事件订阅（仅支持 MCP 连接器）。如果只需要跟进单个 GitHub PR，推荐直接使用高层命令 `holon inbox follow-pr`（要求已有 connector access，只创建或复用精确的 `github.pr.activity` 与 `github.pr.checks_settled` 两条窄订阅）：
+
+```bash
+holon inbox follow-pr owner/repo#42 --connector github-work --agent main
+```
+
+对于通用 MCP 事件，以操作者身份为非默认 Agent 执行时，请把 `--agent <ID>` 紧跟在 `sub` 之后（位于 `add`、`list`、`status` 或 `remove` 之前）：
 
 ```bash
 holon inbox sub --agent main add example.events \
@@ -247,9 +244,9 @@ holon inbox sub --agent main add example.events \
   --max-hold-ms 30000
 ```
 
-`sub add` 会先校验连接器绑定以及服务器声明的事件 `inputSchema`，再开启事件接收，并返回包含 `binding_id`、`delivery_mode`、`status`、`generation`、`start_position` 和 `created` 的 JSON。请记下 `start_position`：它在接收开启前从 inbox 头部位置捕获，供后续 `holon inbox read --after <start_position>` 使用，避免漏读早期事件。
+`sub add` 会先校验 connector access 以及服务器声明的事件 `EventDescriptor` 和 `inputSchema`，再开启事件接收，并返回包含 `binding_id`、`delivery_mode`、`status`、`generation`、`start_position` 和 `created` 的 JSON。请记下 `start_position`：它在接收开启前从 inbox 头部位置捕获，供后续 `holon inbox read --after <start_position>` 使用，避免漏读早期事件。
 
-如果只有一个已绑定的连接器实例提供 `example.events`，可以省略 `--connector`（别名 `--installation`）。若多个已绑定实例提供同名事件，必须显式传入 `--connector <ID>`；省略时会返回 `409 ambiguous_source` 并列出候选 ID。
+如果该 Agent 只拥有一个已启用且允许启动的 MCP 连接器访问权限，可以省略 `--connector`（别名 `--installation`），随后由服务器 `events/list` 校验事件是否存在。若可访问多个 MCP 连接器，必须显式传入 `--connector <ID>`；省略时会返回 `409 ambiguous_source` 并列出候选 ID。
 
 对于任务级的临时监听（例如跟进单个 Pull Request 直到合入或关闭），可以将 `--retire-on-terminal true`（默认开启）与 `--ttl` 组合使用：
 

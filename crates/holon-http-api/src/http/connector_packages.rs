@@ -826,12 +826,7 @@ fn read_instance_package_state(
             );
         }
     };
-    let bindings = connectors
-        .bindings
-        .iter()
-        .filter(|grant| grant.connector_id == connector_id)
-        .cloned()
-        .collect();
+    let bindings = connectors.effective_switch_bindings(connector_id);
     Ok(InstancePackageState {
         instance,
         source_kind,
@@ -1454,18 +1449,20 @@ fn commit_package_switch(
     let existing_allow_launch = *existing_allow_launch;
     // Recompute the diff under the write lock: a concurrent binding change
     // invalidates the operator's review and fails the commit.
+    let effective_bindings = stored.connectors.effective_switch_bindings(connector_id);
     let diff = compute_switch_diff(
         connector_id,
         current_lock,
         current_ops,
         target_lock,
         target_ops,
-        &stored.connectors.bindings,
+        &effective_bindings,
     );
     let instance_snapshot = instance.clone();
     verify_confirmations(&diff, &instance_snapshot, target_lock, request)
         .map_err(|message| bad_request(message))?;
     let existing_credential_profile = instance.credential_profile.clone();
+    stored.connectors.materialize_access();
     let instance = stored
         .connectors
         .instances

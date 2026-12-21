@@ -4336,6 +4336,22 @@
   },
   {
     "method": "post",
+    "path": "/api/control/connectors/normalize",
+    "handler": "normalize",
+    "operation_id": "normalizeConnectors",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/connectors/{connector_id}/rollback",
     "handler": "rollback",
     "operation_id": "rollbackConnectorPackage",

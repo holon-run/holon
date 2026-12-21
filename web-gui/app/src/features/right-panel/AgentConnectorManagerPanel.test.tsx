@@ -113,7 +113,8 @@ describe("AgentConnectorManagerPanel", () => {
           expect(JSON.parse(String(init?.body))).toEqual(grants);
         }
         expect(container.textContent).toContain("Updated binding for github.");
-        expect(container.textContent).toContain("Tools: list_issues · Events: issue_opened");
+        expect(container.textContent).toContain("1 tools · 1 events");
+        expect(container.textContent).toContain("0 subscriptions");
         expect(container.textContent).not.toContain("Save binding");
         expect(container.textContent).not.toContain("grant rejected");
         expect(container.textContent).toContain("Direct");
@@ -752,8 +753,11 @@ describe("AgentConnectorManagerPanel", () => {
       const overviewRows = Array.from(overviewContainer.querySelectorAll("li"));
       const cleanRow = overviewRows.find((li) => li.textContent?.includes("github-clean"))!;
       const alertRow = overviewRows.find((li) => li.textContent?.includes("github-alert"))!;
-      expect(cleanRow.textContent).not.toContain("Error");
-      expect(alertRow.textContent).toContain("Error");
+      expect(cleanRow.textContent).toContain("Ready");
+      expect(cleanRow.textContent).toContain("1 active");
+      expect(cleanRow.textContent).not.toContain("degraded");
+      expect(alertRow.textContent).toContain("Ready");
+      expect(alertRow.textContent).toContain("2 degraded");
 
       // 2. Manager panel: normal stopped history collapsed by default; alerts & gap visible!
       await act(async () => {
@@ -806,6 +810,170 @@ describe("AgentConnectorManagerPanel", () => {
       await act(async () => managerRoot.unmount());
       overviewContainer.remove();
       managerContainer.remove();
+    }
+  });
+
+  it("renders narrow right-panel Connectors card with access badges, Migrated indicator, catalog counts, and separate subscription summaries", async () => {
+    const onOpenConnectorManager = vi.fn();
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/control/agents/agent-1/connectors")) {
+        return Promise.resolve(
+          jsonResponse({
+            agent_id: "agent-1",
+            items: [
+              {
+                connector_id: "github-work",
+                transport: "stdio",
+                has_credential_profile: true,
+                granted_tools: ["*"],
+                granted_events: ["*"],
+                source: "canonical",
+                access_scope: "direct",
+              },
+              {
+                connector_id: "team-legacy",
+                transport: "streamable_http",
+                has_credential_profile: false,
+                granted_tools: ["*"],
+                granted_events: ["*"],
+                source: "legacy_migrated",
+                access_scope: "inherited",
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/api/control/agents/agent-1/inbox/subscriptions")) {
+        return Promise.resolve(
+          jsonResponse({
+            agent_id: "agent-1",
+            items: [
+              {
+                binding_id: "mcp:1",
+                owner_agent_id: "agent-1",
+                connector_id: "github-work",
+                event_name: "github.pr.activity",
+                delivery_mode: "poll",
+                status: "active",
+                stop_reason: null,
+                generation: 1,
+                notify_policy: "coalesced",
+                gap_detected: false,
+                last_error: null,
+                remote_checkpoint: null,
+                created_at: "2026-12-20T00:00:00Z",
+                updated_at: "2026-12-20T00:00:00Z",
+                expires_at: null,
+              },
+              {
+                binding_id: "mcp:2",
+                owner_agent_id: "agent-1",
+                connector_id: "github-work",
+                event_name: "github.pr.checks_settled",
+                delivery_mode: "poll",
+                status: "active",
+                stop_reason: null,
+                generation: 1,
+                notify_policy: "coalesced",
+                gap_detected: false,
+                last_error: null,
+                remote_checkpoint: null,
+                created_at: "2026-12-20T00:00:00Z",
+                updated_at: "2026-12-20T00:00:00Z",
+                expires_at: null,
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/api/control/connectors/github-work")) {
+        return Promise.resolve(
+          jsonResponse({
+            instance: {
+              connector_id: "github-work",
+              enabled: true,
+              transport: "stdio",
+              cached_tool_count: 14,
+              cached_event_count: 4,
+            },
+            definition: { enabled: true, transport: "stdio", program: "github-mcp" },
+            bindings: [{ agent_id: "agent-1", tools: ["*"], events: [], source: "canonical", access_scope: "direct" }],
+            catalog: {
+              synced: true,
+              tools: [{ name: "list_prs" }, { name: "get_pr" }, { name: "comment_pr" }],
+              events: [{ name: "github.pr.activity" }, { name: "github.pr.checks_settled" }],
+              events_enumerated: true,
+            },
+          }),
+        );
+      }
+      if (url.endsWith("/api/control/connectors/team-legacy")) {
+        return Promise.resolve(
+          jsonResponse({
+            instance: {
+              connector_id: "team-legacy",
+              enabled: true,
+              transport: "streamable_http",
+              cached_tool_count: 5,
+              cached_event_count: 2,
+            },
+            definition: { enabled: true, transport: "streamable_http", url: "https://mcp.example" },
+            bindings: [{ agent_id: "*", tools: ["*"], events: [], source: "legacy_migrated", access_scope: "inherited" }],
+            catalog: null,
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <AgentConnectorsOverviewSection
+            agentId="agent-1"
+            connection={connection}
+            onOpenConnectorManager={onOpenConnectorManager}
+          />,
+        );
+      });
+      await act(async () => {
+        container.querySelector("button")!.click();
+      });
+
+      const rows = Array.from(container.querySelectorAll("li"));
+      expect(rows).toHaveLength(2);
+
+      const githubRow = rows.find((li) => li.textContent?.includes("github-work"))!;
+      expect(githubRow.textContent).toContain("Direct");
+      expect(githubRow.textContent).not.toContain("Migrated");
+      expect(githubRow.textContent).toContain("3 tools · 2 events");
+      expect(githubRow.textContent).toContain("2 active");
+      // Narrow card must not expand individual tool/event names.
+      expect(githubRow.textContent).not.toContain("list_prs");
+      expect(githubRow.textContent).not.toContain("github.pr.activity");
+
+      const legacyRow = rows.find((li) => li.textContent?.includes("team-legacy"))!;
+      expect(legacyRow.textContent).toContain("Inherited (*)");
+      expect(legacyRow.textContent).toContain("Migrated");
+      expect(legacyRow.textContent).toContain("Ready");
+      expect(legacyRow.textContent).toContain("5 tools · 2 events");
+      // Zero subscriptions must be shown separately without marking connector unavailable.
+      expect(legacyRow.textContent).toContain("0 subscriptions");
+      expect(legacyRow.textContent).not.toContain("degraded");
+
+      await act(async () => {
+        githubRow.querySelector("button")!.click();
+      });
+      expect(onOpenConnectorManager).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
     }
   });
 });

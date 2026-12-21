@@ -2090,6 +2090,8 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
             allowedArguments: event.allowed_arguments ?? {},
             allowedDelivery: event.allowed_delivery ?? [],
           })),
+          ...(binding.source ? { source: binding.source } : {}),
+          ...(binding.access_scope ? { accessScope: binding.access_scope } : {}),
         })),
         catalog: response.catalog
           ? {
@@ -2339,6 +2341,8 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         hasCredentialProfile: item.has_credential_profile,
         grantedTools: item.granted_tools ?? [],
         grantedEvents: item.granted_events ?? [],
+        ...(item.source ? { source: item.source } : {}),
+        ...(item.access_scope ? { accessScope: item.access_scope } : {}),
       }));
     },
     async upsertAgentConnectorBinding(

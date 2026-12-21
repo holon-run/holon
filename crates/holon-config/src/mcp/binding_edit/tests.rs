@@ -19,8 +19,14 @@ fn event(scope: &str, delivery: &str) -> McpEventBindingConfigFile {
 }
 
 #[test]
-fn upsert_is_incremental_for_tools_and_replaces_only_the_named_event() {
+fn upsert_grants_canonical_connector_wide_access_and_preserves_legacy_bindings() {
     let mut config = config();
+    config.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "legacy-agent".into(),
+        connector_id: "plugin".into(),
+        tools: vec!["legacy_tool".into()],
+        events: Vec::new(),
+    });
     let mut other = event("other", "stream");
     other.event_name = "event.other".into();
     config
@@ -31,80 +37,69 @@ fn upsert_is_incremental_for_tools_and_replaces_only_the_named_event() {
             &[event("old", "poll"), other.clone()],
         )
         .unwrap();
-    for _ in 0..2 {
-        config
-            .upsert_binding(
-                "agent",
-                "plugin",
-                &["second".into()],
-                &[event("new", "stream")],
-            )
-            .unwrap();
-    }
-    let binding = &config.bindings[0];
-    assert_eq!(binding.tools, ["first", "second"]);
-    assert_eq!(binding.events, [other, event("new", "stream")]);
+    // Repeated upsert with empty tools/events is idempotent.
+    config.upsert_binding("agent", "plugin", &[], &[]).unwrap();
+    assert_eq!(
+        config.access,
+        Some(vec![
+            ConnectorAccessConfigFile {
+                agent_id: "agent".into(),
+                connector_id: "plugin".into(),
+            },
+            ConnectorAccessConfigFile {
+                agent_id: "legacy-agent".into(),
+                connector_id: "plugin".into(),
+            },
+        ])
+    );
+    // Legacy bindings are retained on disk for rollback compatibility.
+    assert_eq!(config.bindings.len(), 1);
+    assert_eq!(config.bindings[0].agent_id, "legacy-agent");
 }
 
 #[test]
-fn overlapping_or_missing_revoke_is_atomic_and_clear_prunes_empty_grants() {
+fn remove_rejects_partial_scopes_and_honors_wildcard_coverage_protection() {
     let mut config = config();
-    config
-        .upsert_binding("agent", "plugin", &["*".into()], &[event("one", "stream")])
-        .unwrap();
-    config
-        .upsert_binding("*", "plugin", &["second".into()], &[])
-        .unwrap();
+    config.upsert_binding("agent", "plugin", &[], &[]).unwrap();
+    config.upsert_binding("*", "plugin", &[], &[]).unwrap();
     let before = config.clone();
-    assert!(config
+
+    // Partial tool/event revocation is rejected with clear connector-wide guidance.
+    let err = config
         .remove_binding("agent", "plugin", &["*".into()], &[])
-        .is_err());
-    assert!(config
-        .remove_binding("agent", "plugin", &[], &["event.missing".into()])
-        .is_err());
-    assert!(config.remove_binding("*", "plugin", &[], &[]).is_err());
+        .unwrap_err();
+    assert!(err.to_string().contains("connector-wide"));
+    let err = config
+        .remove_binding("agent", "plugin", &[], &["event.sample".into()])
+        .unwrap_err();
+    assert!(err.to_string().contains("connector-wide"));
+
+    // Direct revoke fails while wildcard access still covers the agent.
+    let err = config
+        .remove_binding("agent", "plugin", &[], &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("wildcard"));
     assert_eq!(config, before);
 
-    // The bindings cover each other until the operator narrows one of them
-    // in the config. Neither revoke should report a partial success.
-    config.bindings[0].tools = vec!["first".into()];
+    // Removing wildcard first succeeds, then removing direct succeeds and leaves access = Some([]).
     config.remove_binding("*", "plugin", &[], &[]).unwrap();
-    config
-        .remove_binding("agent", "plugin", &["*".into()], &[])
-        .unwrap();
-    assert!(config.bindings[0].tools.is_empty());
-    config
-        .remove_binding("agent", "plugin", &[], &["event.sample".into()])
-        .unwrap();
-    assert!(config.bindings.is_empty());
+    config.remove_binding("agent", "plugin", &[], &[]).unwrap();
+    assert_eq!(config.access, Some(Vec::new()));
 }
 
 #[test]
-fn event_remove_honors_wildcard_coverage_regardless_of_advisory_hints() {
-    for with_hint in [true, false] {
-        let mut config = config();
-        config
-            .upsert_binding("agent", "plugin", &[], &[event("one", "stream")])
-            .unwrap();
-        let mut wildcard = event("other", "stream");
-        if !with_hint {
-            wildcard.allowed_arguments.clear();
-        }
-        config
-            .upsert_binding("*", "plugin", &[], &[wildcard])
-            .unwrap();
+fn revoking_legacy_migrated_access_leaves_empty_canonical_access_without_readmitting() {
+    let mut config = config();
+    config.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "agent".into(),
+        connector_id: "plugin".into(),
+        tools: vec!["tool_a".into()],
+        events: vec![event("one", "stream")],
+    });
+    assert!(config.has_connector_access("agent", "plugin"));
 
-        let err = config
-            .remove_binding("agent", "plugin", &[], &["event.sample".into()])
-            .expect_err("wildcard grant still covers the event");
-        assert!(err.to_string().contains("remain covered"));
-        assert_eq!(config.bindings.len(), 2);
-
-        // Coverage is mode-based: once the wildcard grant no longer
-        // allows the stream delivery mode, the revoke can proceed.
-        config.bindings[1].events[0].allowed_delivery = vec!["poll".into()];
-        config
-            .remove_binding("agent", "plugin", &[], &["event.sample".into()])
-            .unwrap();
-    }
+    config.remove_binding("agent", "plugin", &[], &[]).unwrap();
+    assert_eq!(config.access, Some(Vec::new()));
+    assert_eq!(config.bindings.len(), 1);
+    assert!(!config.has_connector_access("agent", "plugin"));
 }

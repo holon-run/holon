@@ -225,18 +225,62 @@ fn inbox_clap_rejects_conflicting_or_missing_modes() {
 }
 
 #[tokio::test]
-async fn operator_status_uses_daemon_default_and_prints_status_json() {
+async fn operator_status_uses_daemon_default_and_prints_aggregated_status_json() {
     let fixture = Fixture::new().await;
     let status = json!({
         "head_position": 8, "retained_floor_position": 2, "unread_count": 1,
         "unread_bytes": 4, "wake_hold_until": null, "bindings": []
     });
+    let connector_items = json!([{
+        "connector_id": "github-work",
+        "transport": "stdio",
+        "has_credential_profile": true,
+        "granted_tools": ["*"],
+        "granted_events": ["*"],
+        "source": "legacy_migrated",
+        "access_scope": "direct"
+    }]);
+    let sub_items = json!([{
+        "binding_id": "mcp:sub-1",
+        "owner_agent_id": "fixture-default",
+        "connector_id": "github-work",
+        "event_name": "github.pr.activity",
+        "status": "active"
+    }]);
     fixture.respond(StatusCode::OK, json!({"default_agent": "fixture-default"}));
-    fixture.respond(StatusCode::OK, status.clone());
-    assert_json_output(run(fixture.command(&["status"])).await, &status);
+    fixture.respond(StatusCode::OK, status);
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "agent_id": "fixture-default", "items": connector_items}),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "agent_id": "fixture-default", "items": sub_items}),
+    );
+
+    assert_json_output(
+        run(fixture.command(&["status"])).await,
+        &json!({
+            "head_position": 8,
+            "retained_floor_position": 2,
+            "unread_count": 1,
+            "unread_bytes": 4,
+            "wake_hold_until": null,
+            "bindings": [],
+            "connector_access": connector_items,
+            "subscriptions": sub_items,
+            "summary": {
+                "connector_access_count": 1,
+                "legacy_migrated_connectors": 1,
+                "active_subscriptions": 1,
+                "degraded_subscriptions": 0,
+                "stopped_subscriptions": 0
+            }
+        }),
+    );
 
     let requests = fixture.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].method, Method::GET);
     assert_eq!(requests[0].path, "/api");
     assert!(requests[0].caller_headers.is_empty());
@@ -244,6 +288,20 @@ async fn operator_status_uses_daemon_default_and_prints_status_json() {
         &requests[1],
         Method::GET,
         "/api/control/agents/fixture-default/inbox/status",
+        None,
+        None,
+    );
+    assert_request(
+        &requests[2],
+        Method::GET,
+        "/api/control/agents/fixture-default/connectors",
+        None,
+        None,
+    );
+    assert_request(
+        &requests[3],
+        Method::GET,
+        "/api/control/agents/fixture-default/inbox/subscriptions",
         None,
         None,
     );
@@ -843,4 +901,226 @@ async fn mcp_list_tools_and_call_hit_expected_routes_with_caller_context() {
             "arguments": { "number": 42, "repo": "holon-run/holon" }
         })),
     );
+}
+
+#[tokio::test]
+async fn inbox_follow_pr_creates_narrow_feeds_and_reuses_compatible_subscriptions() {
+    let fixture = Fixture::new().await;
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "items": [{
+                "connector_id": "github-work",
+                "transport": "stdio",
+                "has_credential_profile": true,
+                "granted_tools": ["*"],
+                "granted_events": ["*"],
+                "source": "canonical",
+                "access_scope": "direct"
+            }]
+        }),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "items": [{
+                "binding_id": "mcp:existing-activity",
+                "owner_agent_id": CALLER,
+                "connector_id": "github-work",
+                "event_name": "github.pr.activity",
+                "arguments": { "repo": "holon-run/holon", "number": 42 },
+                "delivery_mode": "poll",
+                "status": "active",
+                "notify_policy": "coalesced",
+                "quiet_window_ms": 60000,
+                "max_hold_ms": 180000,
+                "retire_on_terminal": true
+            }]
+        }),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "binding_id": "mcp:new-checks",
+            "status": "active",
+            "created": true
+        }),
+    );
+
+    assert_json_output(
+        run(fixture.caller_command(&["follow-pr", "holon-run/holon#42"])).await,
+        &json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "connector_id": "github-work",
+            "repo": "holon-run/holon",
+            "number": 42,
+            "subscriptions": [
+                {
+                    "event_name": "github.pr.activity",
+                    "binding_id": "mcp:existing-activity",
+                    "status": "active",
+                    "action": "reused"
+                },
+                {
+                    "event_name": "github.pr.checks_settled",
+                    "binding_id": "mcp:new-checks",
+                    "status": "active",
+                    "action": "created"
+                }
+            ]
+        }),
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 3);
+    assert_request(
+        &requests[2],
+        Method::POST,
+        &format!("{BASE}/subscriptions"),
+        Some(CALLER),
+        Some(json!({
+            "event_name": "github.pr.checks_settled",
+            "connector_id": "github-work",
+            "arguments": { "repo": "holon-run/holon", "number": 42 },
+            "delivery": "poll",
+            "policy": "coalesced",
+            "retire_on_terminal": true
+        })),
+    );
+}
+
+#[tokio::test]
+async fn inbox_follow_pr_fails_on_conflict_without_mutating() {
+    let fixture = Fixture::new().await;
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "items": [{
+                "connector_id": "github-work",
+                "transport": "stdio",
+                "has_credential_profile": true,
+                "granted_tools": ["*"],
+                "granted_events": ["*"]
+            }]
+        }),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "items": [{
+                "binding_id": "mcp:conflict-checks",
+                "owner_agent_id": CALLER,
+                "connector_id": "github-work",
+                "event_name": "github.pr.checks_settled",
+                "arguments": { "repo": "holon-run/holon", "number": 42 },
+                "delivery_mode": "poll",
+                "status": "active",
+                "notify_policy": "quiet",
+                "retire_on_terminal": true
+            }]
+        }),
+    );
+
+    let output = run(fixture.caller_command(&[
+        "follow-pr",
+        "holon-run/holon#42",
+        "--connector",
+        "github-work",
+    ]))
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("conflicting notify_policy"), "{stderr}");
+    // Must stop before sending any POST /subscriptions mutation.
+    assert_eq!(fixture.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn inbox_follow_pr_rolls_back_newly_created_subscription_on_partial_failure() {
+    let fixture = Fixture::new().await;
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "items": [{
+                "connector_id": "github-work",
+                "transport": "stdio",
+                "has_credential_profile": true,
+                "granted_tools": ["*"],
+                "granted_events": ["*"]
+            }]
+        }),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({ "ok": true, "agent_id": CALLER, "items": [] }),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "agent_id": CALLER,
+            "binding_id": "mcp:created-activity",
+            "status": "active",
+            "created": true
+        }),
+    );
+    fixture.respond(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({ "code": "mcp_unsupported_capability", "error": "checks_settled unavailable" }),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({ "ok": true, "binding_id": "mcp:created-activity", "status": "revoked" }),
+    );
+
+    let output = run(fixture.caller_command(&["follow-pr", "holon-run/holon#42"])).await;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("rolled back"), "{stderr}");
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 5);
+    assert_request(
+        &requests[4],
+        Method::DELETE,
+        &format!("{BASE}/subscriptions/mcp:created-activity"),
+        Some(CALLER),
+        Some(json!({})),
+    );
+}
+
+#[tokio::test]
+async fn inbox_follow_pr_rejects_missing_access_and_malformed_pr_ref() {
+    let fixture = Fixture::new().await;
+    let bad = run(fixture.caller_command(&["follow-pr", "not-a-pr-ref"])).await;
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(fixture.requests().is_empty());
+
+    fixture.respond(
+        StatusCode::OK,
+        json!({ "ok": true, "agent_id": CALLER, "items": [] }),
+    );
+    let denied = run(fixture.caller_command(&[
+        "follow-pr",
+        "holon-run/holon#42",
+        "--connector",
+        "github-work",
+    ]))
+    .await;
+    assert_eq!(denied.status.code(), Some(1));
+    let stderr = String::from_utf8(denied.stderr).unwrap();
+    assert!(stderr.contains("does not have access"), "{stderr}");
 }

@@ -876,7 +876,9 @@ async fn upgrade_with_exact_openapi_tool_grants_tracks_retention_and_allow_opera
     put_package_definition(&app, "billing", "1.0.0", Some("billing-prod")).await;
     bind_tools(&app, "agent-1", &["get:/invoices"]).await;
 
-    // Preview with only an unchanged exact tool grant: not inert, no allow_operations needed.
+    // Under canonical connector-wide access, any bound agent projects as wildcard
+    // coverage in upgrade diffs, so newly added `createInvoice` requires explicit
+    // `--allow-operation` confirmation.
     let (status, plan) = request_json(
         &app,
         "POST",
@@ -887,16 +889,15 @@ async fn upgrade_with_exact_openapi_tool_grants_tracks_retention_and_allow_opera
     assert_eq!(status, StatusCode::OK, "{plan}");
     assert_eq!(plan["committed"], false);
     assert_eq!(plan["grants_becoming_inert"], json!([]));
-    assert_eq!(plan["newly_covered_operations"], json!([]));
+    assert_eq!(plan["newly_covered_operations"], json!(["createInvoice"]));
     assert_eq!(
         plan["confirmations_required"]["allow_operations"],
-        json!([])
+        json!(["createInvoice"])
     );
-    assert_eq!(plan["bindings"][0]["wildcard"], false);
-    assert_eq!(plan["bindings"][0]["tools"], json!(["get:/invoices"]));
+    assert_eq!(plan["bindings"][0]["wildcard"], true);
+    assert_eq!(plan["bindings"][0]["tools"], json!(["*"]));
 
-    // Add an exact grant for POST /invoices, which is absent in 1.0.0 and added in 2.0.0
-    // as operationId `createInvoice`. Preview and confirmation must agree on `createInvoice`.
+    // Repeating bind with deprecated tool flags keeps canonical connector-wide access.
     bind_tools(&app, "agent-1", &["post:/invoices"]).await;
     let (status, plan) = request_json(
         &app,

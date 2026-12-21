@@ -129,7 +129,7 @@ pub struct ConfigCredentialOauthOptions {
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCommands {
-    /// Show inbox watermarks, unread totals, and binding health
+    /// Show inbox watermarks, unread totals, available connector access, and active subscriptions
     Status {
         #[arg(long)]
         agent: Option<String>,
@@ -192,7 +192,7 @@ pub enum InboxCommands {
         #[command(subcommand)]
         command: InboxWebhookCommands,
     },
-    /// Manage MCP event subscriptions feeding this agent's inbox
+    /// Manage MCP event subscriptions feeding this agent's inbox (connector access alone does not deliver events)
     Sub {
         #[arg(long)]
         agent: Option<String>,
@@ -205,6 +205,16 @@ pub enum InboxCommands {
         agent: Option<String>,
         #[command(flatten)]
         subscription: InboxSubscribeArgs,
+    },
+    /// Follow a GitHub pull request by creating or resuming narrow PR subscriptions (requires connector access)
+    #[command(name = "follow-pr")]
+    FollowPr {
+        #[arg(value_name = "OWNER/REPO#NUMBER")]
+        pr_ref: String,
+        #[arg(long, visible_alias = "installation", value_name = "CONNECTOR_ID")]
+        connector: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
     },
 }
 
@@ -1398,37 +1408,40 @@ pub enum ConfigConnectorCommands {
     Remove {
         connector_id: String,
     },
-    /// Bind an agent to a connector; expose all tools if neither --tool nor --event is supplied.
+    /// Grant connector-wide access for an agent (access allows using declared tools/events; subscriptions are managed separately via `holon inbox sub`).
     Bind {
         #[command(flatten)]
         target: ConnectorBindingTarget,
-        /// Expose a named tool (or '*' for all tools); repeat for multiple tools.
+        /// Deprecated compatibility flag; connector access is connector-wide and no longer filters individual tools.
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// Bind a named MCP event; repeat for multiple events.
+        /// Deprecated compatibility flag; connector access is connector-wide and no longer filters individual events.
         #[arg(long = "event")]
         events: Vec<String>,
-        /// Record advisory event argument hints; these do not gate subscriptions.
+        /// Deprecated compatibility flag; advisory event hints do not gate subscriptions.
         #[arg(
             long = "allow-arg",
             requires = "events",
             value_name = "KEY=JSON_OR_STRING"
         )]
         allow_args: Vec<String>,
+        /// Deprecated compatibility flag; event delivery modes are negotiated from the MCP server descriptor.
         #[arg(long = "delivery", requires = "events", value_parser = ["poll", "stream", "push"])]
         delivery: Vec<String>,
     },
-    /// Remove a binding or selected tools/events; fail if another binding still covers them.
+    /// Revoke connector-wide access for an agent; fail if wildcard ('*') access still covers the agent.
     Unbind {
         #[command(flatten)]
         target: ConnectorBindingTarget,
-        /// Remove a named tool from the binding; repeat for multiple tools.
+        /// Deprecated; connector access is connector-wide, so passing --tool is rejected (omit to revoke access).
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// Remove a named event from the binding; repeat for multiple events.
+        /// Deprecated; connector access is connector-wide, so passing --event is rejected (omit to revoke access).
         #[arg(long = "event")]
         events: Vec<String>,
     },
+    /// Materialize legacy connector bindings into canonical connectors.access on disk (idempotent).
+    Normalize,
     /// List connector packages published in the catalog (reads the catalog origin).
     Catalog {
         /// Restrict the listing to one connector package id.

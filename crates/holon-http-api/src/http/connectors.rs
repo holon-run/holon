@@ -15,9 +15,9 @@ use super::{
 use crate::config::{
     credential_store_path, load_credential_store_at, load_persisted_config_at,
     normalize_credential_profile_id, validate_http_connector_credential_profile,
-    ConnectorBindingConfigFile, ConnectorConfigFile, ConnectorInstanceConfigFile,
-    ConnectorPackageSource, ConnectorTransportConfigFile, McpEventBindingConfigFile,
-    PersistedConfigSaveOutcome, PersistedConfigTransaction,
+    ConnectorAccessConfigFile, ConnectorAccessScope, ConnectorAccessSource, ConnectorConfigFile,
+    ConnectorInstanceConfigFile, ConnectorPackageSource, ConnectorTransportConfigFile,
+    McpEventBindingConfigFile, PersistedConfigSaveOutcome, PersistedConfigTransaction,
 };
 use axum::{
     extract::{Path, State},
@@ -115,6 +115,24 @@ pub struct ConnectorBindingSummary {
     pub agent_id: String,
     pub tools: Vec<String>,
     pub events: Vec<ConnectorBindingEventSummary>,
+    /// Effective projection source (`canonical` or `legacy_migrated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ConnectorAccessSource>,
+    /// Whether this access row is direct or inherited via `"*"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_scope: Option<ConnectorAccessScope>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConnectorNormalizeResponse {
+    pub normalized: bool,
+    pub changed: bool,
+    pub already_canonical: bool,
+    pub access_count: usize,
+    pub legacy_binding_count: usize,
+    pub source: ConnectorAccessSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -313,26 +331,26 @@ fn installation_summary(
 
 fn binding_count_for(connectors: &ConnectorConfigFile, connector_id: &str) -> usize {
     connectors
-        .bindings
+        .effective_access()
         .iter()
-        .filter(|grant| grant.connector_id == connector_id)
+        .filter(|entry| entry.connector_id == connector_id)
         .count()
 }
 
-fn grant_summary(grant: &ConnectorBindingConfigFile) -> ConnectorBindingSummary {
+fn access_binding_summary(
+    entry: &ConnectorAccessConfigFile,
+    source: ConnectorAccessSource,
+) -> ConnectorBindingSummary {
     ConnectorBindingSummary {
-        agent_id: grant.agent_id.clone(),
-        tools: grant.tools.clone(),
-        events: grant
-            .events
-            .iter()
-            .map(|event| ConnectorBindingEventSummary {
-                event_name: event.event_name.clone(),
-                allowed_argument_keys: event.allowed_arguments.keys().cloned().collect(),
-                allowed_arguments: event.allowed_arguments.clone(),
-                allowed_delivery: event.allowed_delivery.clone(),
-            })
-            .collect(),
+        agent_id: entry.agent_id.clone(),
+        tools: vec!["*".to_owned()],
+        events: Vec::new(),
+        source: Some(source),
+        access_scope: Some(if entry.agent_id == "*" {
+            ConnectorAccessScope::Inherited
+        } else {
+            ConnectorAccessScope::Direct
+        }),
     }
 }
 
@@ -508,6 +526,7 @@ fn commit_connector_mutation<T>(
         PersistedConfigTransaction::begin(&config.config_file_path).map_err(edit_error)?;
     let mut stored = transaction.load().map_err(edit_error)?;
     let (result, audit) = apply(&mut stored.connectors).map_err(edit_error)?;
+    stored.connectors.materialize_access();
     stored.connectors.validate().map_err(edit_error)?;
     save_audited_connector_change(state, agent_id, audit, || {
         transaction.save_with_outcome(&stored)
@@ -595,11 +614,12 @@ pub(super) async fn definition_show(
             let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
             let installation =
                 get_installation(&connectors, &connector_id_for_read).map_err(edit_error)?;
+            let source = connectors.effective_access_source();
             let bindings: Vec<_> = connectors
-                .bindings
+                .effective_access()
                 .iter()
-                .filter(|grant| grant.connector_id == connector_id_for_read)
-                .map(grant_summary)
+                .filter(|entry| entry.connector_id == connector_id_for_read)
+                .map(|entry| access_binding_summary(entry, source))
                 .collect();
             let instance =
                 installation_summary(home, &connector_id_for_read, installation, bindings.len());
@@ -1093,12 +1113,15 @@ fn definition_remove_blocking(
     });
     let removed_bindings = commit_connector_mutation(state, None, |connectors| {
         get_installation(connectors, connector_id)?;
+        connectors.materialize_access();
         connectors.instances.remove(connector_id);
-        let before = connectors.bindings.len();
-        connectors
-            .bindings
-            .retain(|grant| grant.connector_id != connector_id);
-        Ok((before - connectors.bindings.len(), audit))
+        let access = connectors
+            .access
+            .as_mut()
+            .expect("materialize_access initializes canonical access");
+        let before = access.len();
+        access.retain(|entry| entry.connector_id != connector_id);
+        Ok((before - access.len(), audit))
     })?;
     // The per-connector gate still excludes concurrent definition recreation
     // and discovery. Cleanup cannot turn an already committed DELETE into a
@@ -1242,23 +1265,6 @@ fn binding_remove_blocking(
     validate_agent_selector(agent_id).map_err(edit_error)?;
     let home = state.host.config().home_dir.clone();
     commit_connector_mutation(state, Some(agent_id), |connectors| {
-        let remove_all = tools.is_empty() && events.is_empty();
-        let clear_tools = tools.iter().any(|tool| tool == "*");
-        let exact = || {
-            connectors.bindings.iter().filter(|binding| {
-                binding.agent_id == agent_id && binding.connector_id == connector_id
-            })
-        };
-        let removed_tools: BTreeSet<_> = exact()
-            .flat_map(|binding| &binding.tools)
-            .filter(|tool| remove_all || clear_tools || tools.contains(tool))
-            .cloned()
-            .collect();
-        let removed_events: Vec<_> = exact()
-            .flat_map(|binding| &binding.events)
-            .filter(|event| remove_all || events.contains(&event.event_name))
-            .map(event_audit_scope)
-            .collect();
         connectors.remove_binding(agent_id, connector_id, tools, events)?;
         Ok((
             (),
@@ -1267,9 +1273,9 @@ fn binding_remove_blocking(
                 "agent_id": agent_id,
                 "connector_id": connector_id,
                 "operation": "unbind",
-                "tools": removed_tools,
-                "events": removed_events.iter().map(|event| &event["event_name"]).collect::<Vec<_>>(),
-                "event_scopes": removed_events,
+                "tools": ["*"],
+                "events": [],
+                "event_scopes": [],
             }),
         ))
     })?;
@@ -1277,6 +1283,52 @@ fn binding_remove_blocking(
         tracing::warn!("configuration saved; scoped connector index cleanup failed: {error}");
     }
     Ok(())
+}
+
+pub(super) async fn normalize(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> HttpResult<Json<ConnectorNormalizeResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let source = audit_source(&headers)?;
+    let state_for_write = state.clone();
+    let response = spawn_config_task(move || normalize_blocking(&state_for_write, &source)).await?;
+    Ok(Json(response))
+}
+
+fn normalize_blocking(
+    state: &AppState,
+    source: &str,
+) -> Result<ConnectorNormalizeResponse, (StatusCode, Json<Value>)> {
+    let config = state.host.config();
+    let transaction =
+        PersistedConfigTransaction::begin(&config.config_file_path).map_err(edit_error)?;
+    let mut stored = transaction.load().map_err(edit_error)?;
+    let report = stored.connectors.materialize_access();
+    stored.connectors.validate().map_err(edit_error)?;
+    if report.materialized {
+        let audit = json!({
+            "source": source,
+            "agent_id": Value::Null,
+            "connector_id": Value::Null,
+            "operation": "normalize",
+            "access_count": report.access_count,
+            "legacy_binding_count": report.legacy_binding_count,
+            "already_canonical": report.already_canonical,
+        });
+        save_audited_connector_change(state, None, audit, || {
+            transaction.save_with_outcome(&stored)
+        })?;
+    }
+    Ok(ConnectorNormalizeResponse {
+        normalized: true,
+        changed: report.materialized,
+        already_canonical: report.already_canonical,
+        access_count: report.access_count,
+        legacy_binding_count: report.legacy_binding_count,
+        source: stored.connectors.effective_access_source(),
+        warning: report.warning,
+    })
 }
 
 pub(super) async fn sync_shared(
@@ -1363,9 +1415,7 @@ pub(super) async fn sync_agent(
         let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
         let installation =
             get_installation(&connectors, &connector_id_for_read).map_err(edit_error)?;
-        let bound = connectors.bindings.iter().any(|grant| {
-            grant.connector_id == connector_id_for_read && grant.matches_agent(&agent_id_for_read)
-        });
+        let bound = connectors.has_connector_access(&agent_id_for_read, &connector_id_for_read);
         if !bound {
             return Err(http_error(
                 StatusCode::FORBIDDEN,
