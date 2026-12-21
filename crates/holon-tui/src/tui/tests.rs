@@ -4301,6 +4301,7 @@ fn cursor_not_found_detection_uses_typed_http_error() {
         retryable: None,
         context: Default::default(),
         correlation: Default::default(),
+        extensions: Default::default(),
     };
     let err = anyhow::Error::new(err);
     assert!(is_cursor_not_found_error(&err));

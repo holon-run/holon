@@ -70,6 +70,89 @@ async fn github_rate_limit_envelope_decodes_and_displays_recovery_guidance() -> 
     Ok(())
 }
 
+/// The server's 409 `conversation_reset_required` envelope, including the
+/// top-level extensions sent beside the fixed envelope fields.
+fn conversation_reset_required_body() -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error": "conversation reset is required",
+        "code": "conversation_reset_required",
+        "hint": "restart from a fresh conversation snapshot",
+        "domain": "conflict",
+        "retryable": false,
+        "correlation": {"message_id": "msg_1", "turn_id": "turn_1"},
+        "context": {"conversation_id": "conv-1"},
+        "reason": "retention_gap",
+        "requested_seq": 41,
+        "oldest_retained_seq": 7,
+    })
+}
+
+/// Assert the top-level extensions reached the error object next to the fixed
+/// envelope fields they were sent with.
+fn assert_reset_required_extensions(http: &LocalHttpError) {
+    assert_eq!(http.status_code, 409);
+    assert!(http.has_code("conversation_reset_required"));
+    assert_eq!(
+        http.context.get("conversation_id").map(String::as_str),
+        Some("conv-1")
+    );
+    assert_eq!(
+        serde_json::to_value(&http.extensions).unwrap(),
+        serde_json::json!({
+            "reason": "retention_gap",
+            "requested_seq": 41,
+            "oldest_retained_seq": 7,
+        })
+    );
+}
+
+/// Extract the decoded HTTP error from a failed client request.
+fn decoded_http_error(result: Result<serde_json::Value>) -> Result<LocalHttpError> {
+    let error = match result {
+        Ok(_) => anyhow::bail!("a non-2xx response must be returned as an error"),
+        Err(error) => error,
+    };
+    error
+        .downcast_ref::<LocalHttpError>()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("expected a decoded HTTP error, got {error:#}"))
+}
+
+/// Send one client request over HTTP and return the decoded error.
+async fn request_error_over_http(body: &serde_json::Value) -> Result<LocalHttpError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let body = body.clone();
+    let app = axum::Router::new().route(
+        "/api/agents/default/events",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { (axum::http::StatusCode::CONFLICT, axum::Json(body)) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let config = ConnectionConfig {
+        home_dir: Default::default(),
+        default_agent_id: "default".into(),
+        socket_path: Default::default(),
+        control_token: None,
+        http_addr: address.to_string(),
+    };
+    let result: Result<serde_json::Value> = LocalClient::new(config)?
+        .get_json("/agents/default/events")
+        .await;
+    server.abort();
+    decoded_http_error(result)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_client_http_request_surfaces_error_envelope_extensions() -> Result<()> {
+    let http = request_error_over_http(&conversation_reset_required_body()).await?;
+    assert_reset_required_extensions(&http);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn local_client_unix_failure_does_not_retry_over_http() -> Result<()> {
@@ -223,22 +306,50 @@ fn chunked_response(head: &str, chunks: &[&str]) -> String {
 }
 
 #[cfg(unix)]
+/// Send one client request over the unix socket and return the decoded error.
+async fn request_error_over_unix(body: &serde_json::Value) -> Result<LocalHttpError> {
+    let socket_dir = tempdir()?;
+    let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
+    let body = serde_json::to_string(body)?;
+    let response = format!(
+        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).await?;
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let result: Result<serde_json::Value> =
+        LocalClient::new(unix_event_stream_config(&socket_dir)?)?
+            .get_json("/agents/default/events")
+            .await;
+    server.await??;
+    decoded_http_error(result)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_client_http_and_unix_requests_surface_equal_error_extensions() -> Result<()> {
+    let body = conversation_reset_required_body();
+    let http = request_error_over_http(&body).await?;
+    let unix = request_error_over_unix(&body).await?;
+    assert_reset_required_extensions(&http);
+    assert_reset_required_extensions(&unix);
+    assert_eq!(http.extensions, unix.extensions);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn local_client_unix_event_stream_decodes_content_length_error_on_keep_alive() -> Result<()> {
     let socket_dir = tempdir()?;
     let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
-    let body = serde_json::json!({
-        "ok": false,
-        "error": "conversation reset is required",
-        "code": "conversation_reset_required",
-        "hint": "restart from a fresh conversation snapshot",
-        "domain": "conflict",
-        "retryable": false,
-        "correlation": {"message_id": "msg_1", "turn_id": "turn_1"},
-        "context": {"conversation_id": "conv-1"},
-        "reason": "retention_gap",
-        "requested_seq": 41,
-    });
+    let body = conversation_reset_required_body();
     let body = serde_json::to_string(&body)?;
     let response = format!(
         "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
@@ -272,12 +383,7 @@ async fn local_client_unix_event_stream_decodes_content_length_error_on_keep_ali
         http.context.get("conversation_id").map(String::as_str),
         Some("conv-1")
     );
-    // Top-level envelope extensions such as the 409 `reason` are not surfaced
-    // by `LocalHttpError` on either transport; #5683 tracks that gap.
-    assert!(
-        !http.context.contains_key("reason"),
-        "extension preservation belongs to #5683"
-    );
+    assert_reset_required_extensions(http);
     assert!(
         started.elapsed() < holon_client::TUI_LOCAL_NETWORK_POLICY.connect_timeout,
         "the error must not wait for the stream open timeout"

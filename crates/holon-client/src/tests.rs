@@ -299,6 +299,111 @@ fn decode_or_error_falls_back_to_plain_error_message() {
 }
 
 #[test]
+fn decode_or_error_preserves_top_level_extensions_without_fixed_fields() {
+    let err = decode_or_error(
+        409,
+        br#"{"ok":false,"error":"conversation reset is required","code":"conversation_reset_required","hint":"restart from a fresh conversation snapshot","domain":"conflict","retryable":false,"context":{"conversation_id":"conv-1"},"correlation":{"message_id":"msg_1","turn_id":"turn_1"},"reason":"retention_gap","requested_seq":41,"oldest_retained_seq":7,"event_head_seq":99,"snapshot_stale":true,"reset_cursor":{"epoch":"epoch-1","seq":7}}"#.to_vec(),
+        "/agents/default/events",
+    )
+    .unwrap_err();
+    let typed = err.downcast_ref::<LocalHttpError>().unwrap();
+
+    assert_eq!(typed.status_code, 409);
+    assert_eq!(typed.message, "conversation reset is required");
+    assert!(typed.has_code("conversation_reset_required"));
+    assert_eq!(
+        typed.hint.as_deref(),
+        Some("restart from a fresh conversation snapshot")
+    );
+    assert_eq!(typed.domain, Some(RuntimeErrorDomain::Conflict));
+    assert_eq!(typed.retryable, Some(false));
+    assert_eq!(typed.context["conversation_id"], "conv-1");
+    assert_eq!(typed.correlation.message_id.as_deref(), Some("msg_1"));
+    assert_eq!(typed.correlation.turn_id.as_deref(), Some("turn_1"));
+    assert_eq!(
+        serde_json::to_value(&typed.extensions).unwrap(),
+        serde_json::json!({
+            "reason": "retention_gap",
+            "requested_seq": 41,
+            "oldest_retained_seq": 7,
+            "event_head_seq": 99,
+            "snapshot_stale": true,
+            "reset_cursor": {"epoch": "epoch-1", "seq": 7},
+        })
+    );
+    for fixed in [
+        "ok",
+        "error",
+        "code",
+        "hint",
+        "domain",
+        "retryable",
+        "context",
+        "correlation",
+    ] {
+        assert!(
+            !typed.extensions.contains_key(fixed),
+            "{fixed} is a fixed envelope field and must not be an extension"
+        );
+    }
+    // Extensions stay on the error object, out of the human-readable text.
+    assert_eq!(
+        err.to_string(),
+        "/agents/default/events returned HTTP 409: conversation reset is required [conversation_reset_required] Hint: restart from a fresh conversation snapshot"
+    );
+}
+
+#[test]
+fn decode_or_error_leaves_extensions_empty_for_a_fixed_only_envelope() {
+    let err = decode_or_error(
+        409,
+        br#"{"ok":false,"error":"agent default is stopped; start first","code":"agent_stopped"}"#
+            .to_vec(),
+        "/control/agents/default/prompt",
+    )
+    .unwrap_err();
+    let typed = err.downcast_ref::<LocalHttpError>().unwrap();
+
+    assert!(typed.has_code("agent_stopped"));
+    assert!(typed.extensions.is_empty());
+}
+
+#[test]
+fn decode_or_error_plain_body_fallback_keeps_extensions_empty() {
+    let cases: [(&[u8], &str); 5] = [
+        (
+            b"upstream closed the connection",
+            "upstream closed the connection",
+        ),
+        (
+            b"  <html>502 Bad Gateway</html>\n",
+            "<html>502 Bad Gateway</html>",
+        ),
+        (b"\xff\xfe not utf8", "\u{fffd}\u{fffd} not utf8"),
+        // Malformed and non-object JSON bodies are not error envelopes.
+        (b"{\"ok\":false,\"reason\":", "{\"ok\":false,\"reason\":"),
+        (
+            b"[{\"reason\":\"retention_gap\",\"requested_seq\":41}]",
+            "[{\"reason\":\"retention_gap\",\"requested_seq\":41}]",
+        ),
+    ];
+    for (body, message) in cases {
+        let err = decode_or_error(502, body.to_vec(), "/agents/default/events").unwrap_err();
+        let typed = err.downcast_ref::<LocalHttpError>().unwrap();
+
+        assert_eq!(typed.status_code, 502);
+        assert_eq!(typed.message, message);
+        assert_eq!(typed.code, None);
+        assert_eq!(typed.hint, None);
+        assert_eq!(typed.domain, None);
+        assert_eq!(typed.retryable, None);
+        assert!(typed.context.is_empty());
+        assert_eq!(*typed.correlation, Default::default());
+        assert!(typed.extensions.is_empty(), "{message:?}");
+    }
+}
+
+#[test]
 fn event_stream_path_includes_query_parameters() {
     let path = event_stream_path(
         "default",
