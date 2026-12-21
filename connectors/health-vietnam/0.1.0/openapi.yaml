@@ -28,50 +28,6 @@ info:
 servers:
   - url: 'https://healthvietnam.com'
 paths:
-  /.well-known/search:
-    get:
-      operationId: 'agentMarkdownSearch'
-      summary: 'Search health guides and receive passages in Markdown'
-      description: 'Returns retrieved guides formatted as Markdown with YAML frontmatter and canonical HTML source URLs for citation.'
-      parameters:
-        - name: 'q'
-          in: 'query'
-          required: true
-          schema:
-            type: 'string'
-            minLength: 1
-            maxLength: 500
-        - name: 'lang'
-          in: 'query'
-          required: false
-          schema:
-            type: 'string'
-            enum:
-              - 'vi'
-              - 'en'
-              - 'zh'
-              - 'lo'
-              - 'km'
-              - 'my'
-              - 'th'
-              - 'id'
-            default: 'vi'
-        - name: 'cursor'
-          in: 'query'
-          required: false
-          schema:
-            type: 'string'
-      responses:
-        200:
-          description: 'Markdown search results with canonical HTML URLs'
-          content:
-            text/markdown:
-              schema:
-                type: 'string'
-        400:
-          $ref: '#/components/responses/BadRequest'
-        503:
-          $ref: '#/components/responses/ServiceUnavailable'
   /api/search.json:
     get:
       operationId: 'searchHealthArticles'
