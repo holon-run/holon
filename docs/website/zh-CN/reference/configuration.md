@@ -890,18 +890,31 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 对于 `stdio` 实例，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 HTTP 传输（`streamable_http`、`openapi`、`graphql` 和 `jsonrpc`），HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码或 OAuth 状态）。MCP `streamable_http` 实例还可以使用自定义渲染请求头模板；基于 schema 的 `openapi`、`graphql` 和 `jsonrpc` 连接器会拒绝带有自定义请求头模板的凭据 profile。
 
-### `connectors.bindings`
+### `connectors.access`（规范）与旧版 `connectors.bindings`
 
-`connectors.bindings` 是 Agent 到实例的绑定数组：
+`connectors.access` 是规范的连接器级访问授权数组：
+
+```json
+{
+  "connectors": {
+    "access": [
+      { "agent_id": "main", "connector_id": "team-events" },
+      { "agent_id": "*", "connector_id": "public-events" }
+    ]
+  }
+}
+```
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `agent_id` | string | 精确的 Agent ID，或用 `"*"` 匹配全部 Agent |
 | `connector_id` | string | 在 `connectors.instances` 下声明的实例键名（读取时兼容旧版 `installation_id`） |
-| `events` | array | MCP 事件绑定列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
-| `tools` | string_list | 该实例上允许调用的工具名称列表，或用 `"*"` 允许全部已暴露工具；创建绑定时省略 `--tool`（和 `--event`）等价于 `["*"]` |
 
-`allowed_arguments` 仅为兼容和操作者查看保留，不决定订阅准入或持续投递。订阅参数是否必填、是否合法，由事件源的 `inputSchema` 判断。已有绑定会保留其字段值，但升级后写入 `repo=A` 的绑定不再把该 Agent 限于 `A`（例如共享的安装级凭据能够读取 `B` 时，它可以订阅 `repo=B`）。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和流式投递（`stream` / `push`）。`push` 被接受为 `stream` 的标准别名；两者都表示 JSON-RPC `events/stream` 流式能力。未绑定的事件与工具仍遵循 fail-closed 原则：没有匹配的绑定时，事件订阅和工具调用会直接被拒绝，不会访问连接器。若多个已绑定的 MCP 实例提供同一个 `event_name` 且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
+connector access 表示该 Agent 可以使用对应连接器实例声明的全部工具与事件，**不会**自动启动事件订阅。事件订阅由 `holon inbox sub` 或 `holon inbox follow-pr` 单独管理，订阅的 cursor/generation/status 状态不会写入 `config.json`。
+
+**旧版 `connectors.bindings` 迁移**：beta 期间继续读取旧版 `connectors.bindings`（`tools`、`events`、`allowed_arguments`、`allowed_delivery`），并在读取时于内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告；旧版按工具、按事件、参数与投递模式字段不再作为运行时准入上限。后续任意连接器配置写入或 `holon config connector normalize` 都会原子落盘规范的 `connectors.access`（保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 存在（即使为空），它就是唯一的运行时准入来源。
+
+访问控制遵循 fail-closed 原则：缺少 connector access 时，工具调用与新订阅会被拒绝，既有订阅会停止并保留 `authorization_revoked` 诊断状态。若 Agent 可访问多个 MCP 实例且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
 
 ### 示例
 

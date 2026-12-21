@@ -14672,6 +14672,19 @@
           "bindings": {
             "items": {
               "properties": {
+                "access_scope": {
+                  "description": "Whether this access row is direct or inherited via `\"*\"`.",
+                  "enum": [
+                    "direct",
+                    "inherited",
+                    "direct_and_inherited",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "agent_id": {
                   "type": "string"
                 },
@@ -14707,6 +14720,18 @@
                     "type": "object"
                   },
                   "type": "array"
+                },
+                "source": {
+                  "description": "Effective projection source (`canonical` or `legacy_migrated`).",
+                  "enum": [
+                    "canonical",
+                    "legacy_migrated",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "tools": {
                   "items": {
@@ -15690,6 +15715,53 @@
           "allow_launch"
         ],
         "title": "ConnectorLaunchApprovalRequest",
+        "type": "object"
+      },
+      "ConnectorNormalizeResponse": {
+        "properties": {
+          "access_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "already_canonical": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "legacy_binding_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "normalized": {
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Effective projection source for a connector access row.",
+            "enum": [
+              "canonical",
+              "legacy_migrated"
+            ],
+            "type": "string"
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "normalized",
+          "changed",
+          "already_canonical",
+          "access_count",
+          "legacy_binding_count",
+          "source"
+        ],
+        "title": "ConnectorNormalizeResponse",
         "type": "object"
       },
       "ConnectorPackageExportResponse": {
@@ -28689,6 +28761,19 @@
           "items": {
             "items": {
               "properties": {
+                "access_scope": {
+                  "description": "Whether access is granted directly, inherited via `\"*\"`, or both.",
+                  "enum": [
+                    "direct",
+                    "inherited",
+                    "direct_and_inherited",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "connector_id": {
                   "type": "string"
                 },
@@ -28706,6 +28791,18 @@
                 },
                 "has_credential_profile": {
                   "type": "boolean"
+                },
+                "source": {
+                  "description": "Effective projection source (`canonical` or `legacy_migrated`).",
+                  "enum": [
+                    "canonical",
+                    "legacy_migrated",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "transport": {
                   "type": "string"
@@ -53409,6 +53506,54 @@
           }
         ],
         "summary": "Sync connector catalogs",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/normalize": {
+      "post": {
+        "description": "Idempotently materialize legacy connector bindings into canonical connectors.access on disk through an audited configuration transaction without deleting legacy bindings.",
+        "operationId": "normalizeConnectors",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorNormalizeResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Normalize connector access configuration",
         "tags": [
           "control"
         ]

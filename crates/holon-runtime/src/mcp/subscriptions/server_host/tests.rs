@@ -589,19 +589,14 @@ fn delivery_mode_negotiation_matrix_for_new_bindings() {
         .resolve_event_binding("default", Some("demo"), "demo.events", &empty_args)
         .unwrap();
 
-    // Consistent capability mapping: push <-> stream equivalent; poll-only never relaxed.
-    assert!(default_grant.allows_delivery("poll"));
-    assert!(default_grant.allows_delivery("stream"));
-    assert!(default_grant.allows_delivery("push"));
-    assert!(poll_only.allows_delivery("poll"));
-    assert!(!poll_only.allows_delivery("stream"));
-    assert!(!poll_only.allows_delivery("push"));
-    assert!(!stream_only.allows_delivery("poll"));
-    assert!(stream_only.allows_delivery("stream"));
-    assert!(stream_only.allows_delivery("push"));
-    assert!(!push_only.allows_delivery("poll"));
-    assert!(push_only.allows_delivery("stream"));
-    assert!(push_only.allows_delivery("push"));
+    // Under canonical connector-wide access, legacy `allowed_delivery` is no
+    // longer a runtime ceiling: all delivery modes advertised by the MCP
+    // server's EventDescriptor are permitted.
+    for resolved in [&default_grant, &poll_only, &stream_only, &push_only] {
+        assert!(resolved.allows_delivery("poll"));
+        assert!(resolved.allows_delivery("stream"));
+        assert!(resolved.allows_delivery("push"));
+    }
 
     let adv = |modes: &[&str]| -> Vec<String> { modes.iter().map(|s| (*s).to_owned()).collect() };
 
@@ -640,20 +635,26 @@ fn delivery_mode_negotiation_matrix_for_new_bindings() {
             McpDeliveryPreference::Auto
         )
         .unwrap(),
+        "push"
+    );
+    assert_eq!(
+        super::super::select_delivery_mode(
+            &adv(&["push", "poll"]),
+            &poll_only,
+            McpDeliveryPreference::Stream
+        )
+        .unwrap(),
+        "push"
+    );
+    assert_eq!(
+        super::super::select_delivery_mode(
+            &adv(&["push", "poll"]),
+            &push_only,
+            McpDeliveryPreference::Poll
+        )
+        .unwrap(),
         "poll"
     );
-    assert!(super::super::select_delivery_mode(
-        &adv(&["push", "poll"]),
-        &poll_only,
-        McpDeliveryPreference::Stream
-    )
-    .is_err());
-    assert!(super::super::select_delivery_mode(
-        &adv(&["push", "poll"]),
-        &push_only,
-        McpDeliveryPreference::Poll
-    )
-    .is_err());
 
     // Push-only ["push"]:
     assert_eq!(
@@ -665,12 +666,15 @@ fn delivery_mode_negotiation_matrix_for_new_bindings() {
         .unwrap(),
         "push"
     );
-    assert!(super::super::select_delivery_mode(
-        &adv(&["push"]),
-        &poll_only,
-        McpDeliveryPreference::Auto
-    )
-    .is_err());
+    assert_eq!(
+        super::super::select_delivery_mode(
+            &adv(&["push"]),
+            &poll_only,
+            McpDeliveryPreference::Auto
+        )
+        .unwrap(),
+        "push"
+    );
     assert!(super::super::select_delivery_mode(
         &adv(&["push"]),
         &default_grant,
@@ -693,12 +697,11 @@ fn delivery_mode_negotiation_matrix_for_new_bindings() {
             .unwrap(),
         "poll"
     );
-    assert!(super::super::select_delivery_mode(
-        &adv(&[]),
-        &stream_only,
-        McpDeliveryPreference::Auto
-    )
-    .is_err());
+    assert_eq!(
+        super::super::select_delivery_mode(&adv(&[]), &stream_only, McpDeliveryPreference::Auto)
+            .unwrap(),
+        "poll"
+    );
     assert!(super::super::select_delivery_mode(
         &adv(&["poll"]),
         &default_grant,
@@ -1470,7 +1473,7 @@ async fn revocation_and_credential_rotation_reject_late_messages_from_old_stream
         })
         .await;
 
-        // Revoke push grant (narrow to poll-only) in config.json.
+        // Revoke connector access in config.json (canonical empty access).
         write_config(
             home.path(),
             json!({
@@ -1483,14 +1486,7 @@ async fn revocation_and_credential_rotation_reject_late_messages_from_old_stream
                         "env": { "TOKEN": "{{secret}}" }
                     }
                 },
-                "bindings": [{
-                    "agent_id": "default",
-                    "connector_id": "gh",
-                    "events": [
-                        { "event_name": "github.pr.activity", "allowed_delivery": ["poll"] }
-                    ],
-                    "tools": []
-                }]
+                "access": []
             }),
         );
 
@@ -1721,14 +1717,9 @@ async fn crash_unified_backoff_rechecks_grants_and_recovers_independent_cursors_
                     "env": { "TOKEN": "{{secret}}" }
                 }
             },
-            "bindings": [{
-                "agent_id": "default",
-                "connector_id": "gh",
-                "events": [
-                    { "event_name": "github.pr.activity", "allowed_delivery": ["push"] },
-                    { "event_name": "github.pr.checks_settled", "allowed_delivery": ["push"] }
-                ],
-                "tools": []
+            "access": [{
+                "agent_id": "*",
+                "connector_id": "gh"
             }]
         }),
     );
@@ -1768,7 +1759,7 @@ async fn crash_unified_backoff_rechecks_grants_and_recovers_independent_cursors_
     .await;
     let b_c = insert_persisted_binding(
         &host,
-        "default",
+        "agent-c",
         "gh",
         "github.pr.checks_settled",
         "push",
@@ -1795,21 +1786,21 @@ async fn crash_unified_backoff_rechecks_grants_and_recovers_independent_cursors_
     let cancel_b = CancellationToken::new();
     let cancel_c = CancellationToken::new();
 
-    let spawn_one = |b: &InboxBinding, c: &CancellationToken| {
+    let spawn_one = |owner: &str, b: &InboxBinding, c: &CancellationToken| {
         let sub_cfg: PersistedMcpSubscriptionConfig =
             serde_json::from_value(b.spec.config.clone()).unwrap();
         tokio::spawn(run_hosted_stream_worker(
             host.clone(),
-            "default".to_owned(),
+            owner.to_owned(),
             b.spec.binding_id.clone(),
             b.generation,
             sub_cfg,
             c.clone(),
         ))
     };
-    let h_a = spawn_one(&b_a, &cancel_a);
-    let h_b = spawn_one(&b_b, &cancel_b);
-    let h_c = spawn_one(&b_c, &cancel_c);
+    let h_a = spawn_one("default", &b_a, &cancel_a);
+    let h_b = spawn_one("default", &b_b, &cancel_b);
+    let h_c = spawn_one("agent-c", &b_c, &cancel_c);
 
     wait_until(Duration::from_secs(3), || {
         fake_state.lock().unwrap().opened_streams.len() == 3
@@ -1902,7 +1893,7 @@ async fn crash_unified_backoff_rechecks_grants_and_recovers_independent_cursors_
                     .remote_checkpoint
                     .as_deref()
                     == Some("cur-b1")
-                && get_binding(&host, "default", &idc)
+                && get_binding(&host, "agent-c", &idc)
                     .await
                     .remote_checkpoint
                     .as_deref()
@@ -1923,9 +1914,9 @@ async fn crash_unified_backoff_rechecks_grants_and_recovers_independent_cursors_
     );
     crashed_notify.notified().await;
 
-    // During the unified backoff window, revoke C's event grant (`github.pr.checks_settled`).
-    // Notice this also narrows default's effective event grant set -> A & B will cleanly rebind
-    // to a new instance key with the narrowed grant, while C retires with AuthorizationRevoked!
+    // During the unified backoff window, replace wildcard access with direct
+    // access for `default` only -> A & B cleanly rebind to a new instance key,
+    // while `agent-c`'s binding C retires with AuthorizationRevoked!
     write_config(
         home.path(),
         json!({
@@ -1938,20 +1929,16 @@ async fn crash_unified_backoff_rechecks_grants_and_recovers_independent_cursors_
                     "env": { "TOKEN": "{{secret}}" }
                 }
             },
-            "bindings": [{
+            "access": [{
                 "agent_id": "default",
-                "connector_id": "gh",
-                "events": [
-                    { "event_name": "github.pr.activity", "allowed_delivery": ["push"] }
-                ],
-                "tools": []
+                "connector_id": "gh"
             }]
         }),
     );
 
-    // Binding C must retire on per-binding grant recheck and never reopen a stream.
+    // Binding C must retire on per-binding access recheck and never reopen a stream.
     h_c.await.unwrap();
-    let after_c = get_binding(&host, "default", &b_c.spec.binding_id).await;
+    let after_c = get_binding(&host, "agent-c", &b_c.spec.binding_id).await;
     assert_eq!(after_c.spec.status, BindingStatus::Paused);
     assert_eq!(
         after_c.stop_reason,

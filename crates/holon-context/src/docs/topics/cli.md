@@ -97,7 +97,16 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
 
 ## MCP Tools and the Inbox
 
-- `holon connector list` shows the connector instances bound to you. Use
+- **Two-layer model (connector access vs. event subscriptions):** Connector access
+  (`connectors.access`) only grants permission to use a connector's declared
+  tools and events — it **never** automatically starts event delivery. Event
+  subscriptions (`holon inbox sub` / `holon inbox follow-pr`) are separate and
+  control which specific events, arguments, and delivery policies feed your
+  inbox. Ordinary PR creation, reviews, WorkItems, or `WaitFor` do not create
+  subscriptions automatically; create, inspect, update, or remove your own
+  subscriptions explicitly when you need to track a repo or PR.
+- `holon connector list` shows the connector instances accessible to you
+  (including `source` and `access_scope`). Use
   `holon connector tools <connector_id>` to inspect exposed tools and
   `holon connector call <connector_id> <tool_name> --arg KEY=VALUE` to call one.
   `mcp` remains an alias for `connector`.
@@ -107,14 +116,23 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
   in the agent's `tmp/` directory rather than base64; open the file with
   `ViewImage`. These commands do not install plugins or accept raw endpoint
   URLs or credentials.
-- Use `holon inbox status` to inspect the inbox, `holon inbox read` to read
-  entries, and `holon inbox ack` to acknowledge processed entries. Use
-  `holon inbox webhook` for webhook binding operations.
-- `holon inbox sub add <event_name> --connector <connector_id>`
-  subscribes to a granted MCP event. Pass arguments with `--arg KEY=VALUE`
-  and choose `--delivery poll` or `--delivery stream` only if you need to
-  override automatic negotiation. Inspect and stop bindings with
-  `holon inbox sub list`, `holon inbox sub status <binding_id>`, and
+- Use `holon inbox status` to inspect inbox watermarks, unread totals,
+  available connector access, and active subscriptions together. Use
+  `holon inbox read` to read entries, `holon inbox ack` to acknowledge
+  processed entries, and `holon inbox webhook` for webhook binding operations.
+- Use `holon inbox follow-pr OWNER/REPO#NUMBER [--connector <connector_id>]`
+  when explicitly following a GitHub PR. It requires connector access, creates
+  or resumes only the two narrow per-PR subscriptions (`github.pr.activity` and
+  `github.pr.checks_settled`), reuses compatible active subscriptions, fails on
+  configuration conflict, rolls back newly created entries on partial failure,
+  and never modifies connector definitions, credentials, access, or creates
+  repo-wide feeds.
+- `holon inbox sub add <event_name> [--connector <connector_id>]`
+  subscribes to an event offered by an accessible MCP connector. Pass arguments
+  with `--arg KEY=VALUE` and choose `--delivery poll` or `--delivery stream`
+  only if you need to override automatic negotiation. Inspect and stop
+  subscriptions with `holon inbox sub list`,
+  `holon inbox sub status <binding_id>`, and
   `holon inbox sub remove <binding_id>`. Use the read-only
   `holon inbox sub doctor [<binding_id>] [--json]` to diagnose failures and
   read recovery guidance.
@@ -154,45 +172,45 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
    installations. Both operations may connect briefly outside the runtime
    session pool. Ordinary tool calls can heal the local tool catalog;
    event enumeration requires `add` or operator `sync`.
-3. Use `holon config connector bind --agent <agent_id> --connector <id>`.
-   With neither `--tool` nor `--event`, this exposes all tools. To add
-   selected tools, repeat `--tool <name>`. To bind only an MCP event, use
-   `--event <name> [--allow-arg KEY=VALUE] [--delivery poll]` without
-   `--tool`; this does not add tool exposure. `--allow-arg` records advisory
-   argument hints for compatibility and inspection; it does not gate
-   subscription admission. Quote `'*'` under `--agent` for all agents.
-   Exact-agent and wildcard bindings are additive.
+3. Grant connector-wide access with
+   `holon config connector bind --agent <agent_id> --connector <id>`. Quote
+   `'*'` under `--agent` for all agents. Access grants permission to use the
+   connector's declared tools and events without starting any event
+   subscriptions. Legacy `--tool`, `--event`, `--allow-arg`, and `--delivery`
+   flags remain accepted on `bind` for compatibility only and no longer act as
+   runtime admission ceilings. Legacy `connectors.bindings` configurations are
+   normalized in memory (`source=legacy_migrated`) with a deprecation warning
+   and persisted into canonical `connectors.access` on the next connector
+   config write or immediately via `holon config connector normalize`.
 4. Inspect with `holon config connector list` or `show <id>`. `disable`
-   blocks access; `remove` also removes the instance's bindings. Use
-   `holon config connector unbind --agent <agent_id> --connector <id>` to
-   remove the whole binding, or pass `--tool` and/or `--event` to remove
-   selected entries. `--tool '*'` clears tools without removing events.
-   The command fails without changing the configuration if an overlapping
-   binding still covers the requested removal. Successful unbinds discard
-   stale per-agent indexes; the next prompt rebuilds those still needed.
-   Affected subscriptions stop and must be added again after restoring access.
+   blocks access; `remove` also removes the instance's access rows. Use
+   `holon config connector unbind --agent <agent_id> --connector <id>` (without
+   `--tool` or `--event`) to revoke connector-wide access. The command fails
+   without changing configuration if wildcard (`'*'`) access still covers the
+   agent or if deprecated partial `--tool`/`--event` flags are passed.
+   Successful unbinds discard stale per-agent indexes and stop affected
+   subscriptions (`authorization_revoked`), which must be re-added after
+   restoring access.
 
 ### Connector boundaries
 
-- **Security boundary:** An unbound agent sees no prompt entry for the
-  instance and cannot invoke it or use its managed credentials through Holon.
-  The host keeps credential profiles in `$HOLON_HOME/credentials.json`
-  rather than sending secrets to the agent; MCP servers must be trusted.
-  Credentialed HTTP requests to schema-based connectors stay on the
-  configured origin and do not follow redirects. MCP event subscriptions are
-  gated by the `(agent, connector, event, delivery)` binding, not by
-  `allowed_arguments`; the event source's input schema decides required and
-  invalid arguments. Existing bindings written with `--allow-arg` remain
-  readable, but after upgrade they no longer restrict which argument values
-  that agent may subscribe to. For least privilege, register the same service as separate
-  instances (for example `github-ro` and `github-rw`), attach separate
-  `credential_profile` values, and bind each agent to the instance it needs.
-- **Exposure and misuse guardrail:** `bindings[].tools` filters prompt
-  catalogs and callable names. It is not a parameter policy and does not
-  guard against path traversal through parameters, gateway rewrites, or
-  upstream business- or tenant-level authorization failures. `sync` does
-  not freeze changed routes for review, and Holon does not reverse-match
-  final OpenAPI request paths to route templates.
+- **Security boundary:** An agent without connector access sees no prompt entry
+  for the instance and cannot invoke it, subscribe to its events, or use its
+  managed credentials through Holon. The host keeps credential profiles in
+  `$HOLON_HOME/credentials.json` rather than sending secrets to the agent; MCP
+  servers must be trusted. Credentialed HTTP requests to schema-based
+  connectors stay on the configured origin and do not follow redirects. MCP
+  event subscriptions are gated by connector access plus the event source's
+  declared `EventDescriptor` and `inputSchema` (not legacy `allowed_arguments`
+  or `allowed_delivery`). For least privilege, register the same service as
+  separate instances (for example `github-ro` and `github-rw`), attach separate
+  `credential_profile` values, and grant each agent access only to the instance
+  it needs.
+- **Exposure and misuse guardrail:** Connector access is connector-wide; it is
+  not a parameter policy and does not guard against path traversal through
+  parameters, gateway rewrites, or upstream business- or tenant-level
+  authorization failures. `sync` does not freeze changed routes for review, and
+  Holon does not reverse-match final OpenAPI request paths to route templates.
 
 ### Connector packages
 

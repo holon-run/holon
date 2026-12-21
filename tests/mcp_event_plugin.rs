@@ -494,7 +494,9 @@ async fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
     read(&["disable", "one"]).await?;
     let shown = read(&["show", "one"]).await?;
     assert_eq!(shown["instance"]["enabled"], false);
-    assert_eq!(shown["bindings"][0]["tools"], json!(["echo"]));
+    assert_eq!(shown["bindings"][0]["tools"], json!(["*"]));
+    assert_eq!(shown["bindings"][0]["source"], "canonical");
+    assert_eq!(shown["bindings"][0]["access_scope"], "direct");
     read(&["enable", "one"]).await?;
     assert_eq!(read(&["show", "one"]).await?["instance"]["enabled"], true);
     assert_eq!(read(&["remove", "one"]).await?["removed_bindings"], 1);
@@ -807,37 +809,11 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
     })
     .await??;
 
-    // Narrow the already-running stream to poll-only. The pinned stream must
-    // retire even though its event grant still allows another delivery mode.
-    edit(&[
-        "bind",
-        "default",
-        "hot",
-        "--event",
-        "feishu.mentions",
-        "--delivery",
-        "poll",
-    ])
-    .await?;
-    stream_gate.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let stream_status = status(&stream).await?;
-            if stream_status["status"] == "paused" {
-                assert_eq!(stream_status["stop_reason"], "authorization_revoked");
-                assert_eq!(
-                    stream_status["last_error"],
-                    "revoked: delivery mode no longer granted"
-                );
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await??;
-    assert_ne!(status(&poll).await?["status"], "paused");
+    // Revoking connector access fences both running poll and stream workers
+    // and blocks late frames/events from reaching the inbox.
     edit(&["unbind", "default", "hot"]).await?;
     poll_gate.notify_one();
+    stream_gate.notify_one();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if status(&poll).await?["status"] == "paused"
@@ -851,6 +827,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
     .await??;
     for (id, checkpoint) in [(&poll, "poll-before-revoke"), (&stream, "stream-c2")] {
         let paused = status(id).await?;
+        assert_eq!(paused["stop_reason"], "authorization_revoked");
         assert_eq!(paused["remote_checkpoint"], checkpoint);
         assert!(paused["last_error"]
             .as_str()
@@ -1055,13 +1032,15 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
     assert_eq!(listed["items"][0]["connector_id"], "mock-http");
     assert!(listed["items"][0].get("installation_id").is_none());
-    assert_eq!(listed["items"][0]["granted_tools"], json!(["echo"]));
+    assert_eq!(listed["items"][0]["granted_tools"], json!(["*"]));
+    assert_eq!(listed["items"][0]["source"], "legacy_migrated");
+    assert_eq!(listed["items"][0]["access_scope"], "direct");
 
-    // Ungranted tool fails closed with ZERO upstream requests.
+    // An agent without connector access fails closed with ZERO upstream requests.
     let denied_tool = expect_json(
         client
             .post(format!(
-                "{base}/api/control/agents/default/connectors/mock-http/tools/call"
+                "{base}/api/control/agents/other-agent/connectors/mock-http/tools/call"
             ))
             .bearer_auth(CONTROL_TOKEN)
             .json(&json!({ "tool_name": "secret_tool" }))
@@ -1074,7 +1053,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     assert_eq!(mock_state.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Listing tools triggers OAuth refresh, persists back to `$HOLON_HOME/credentials.json`,
-    // and filters out ungranted `secret_tool`.
+    // and exposes all tools declared by the connector under connector-wide access.
     let tools = expect_json(
         client
             .get(format!(
@@ -1088,8 +1067,17 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     .await?;
     assert_eq!(tools["connector_id"], "mock-http");
     assert!(tools.get("installation_id").is_none());
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(tools["tools"][0]["name"], "echo");
+    assert!(tools["tools"].as_array().unwrap().len() >= 2);
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "echo"));
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "secret_tool"));
     assert_eq!(mock_state.oauth_refresh_count.load(Ordering::SeqCst), 1);
 
     // Calling the granted tool reuses the refreshed token without refreshing again.
@@ -1370,7 +1358,25 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     );
     assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 2. Ungranted event still fails closed with 404 source_unavailable (0 hits).
+    // 2. Unconfigured connector fails closed with 404 source_unavailable (0 upstream hits),
+    //    and an unknown event on an accessible connector is rejected after events/list.
+    let unauthorized = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "connector_id": "github-unbound",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "holon-run/holon" }
+            }))
+            .send()
+            .await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert_eq!(unauthorized["code"], "source_unavailable");
+    assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
+
     let denied = expect_json(
         client
             .post(&subs_root)
@@ -1386,7 +1392,6 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     )
     .await?;
     assert_eq!(denied["code"], "source_unavailable");
-    assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 3. Server without io.modelcontextprotocol/events is rejected without calling events/*.
     let unsupported = expect_json(
@@ -2504,7 +2509,8 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
         pb1.structured_content.as_ref().unwrap()["pid"]
     );
 
-    // 3. Pooled shared: both agents share one stateful process, while tools/list still filters by grant.
+    // 3. Pooled shared: authorized agents share one stateful process and see all declared tools,
+    //    while unauthorized agents are denied connector access.
     let sh1 = host
         .mcp_call_tool("default", "pooled-shared", "bump", None)
         .await?;
@@ -2520,8 +2526,15 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let default_tools = host.mcp_list_tools("default", "pooled-shared").await?;
     let agent_b_tools = host.mcp_list_tools("agent-b", "pooled-shared").await?;
     assert_eq!(default_tools.tools.len(), 2);
-    assert_eq!(agent_b_tools.tools.len(), 1);
-    assert_eq!(agent_b_tools.tools[0].name, "bump");
+    assert_eq!(agent_b_tools.tools.len(), 2);
+    let ungranted_err = host
+        .mcp_list_tools("agent-ungranted", "pooled-shared")
+        .await
+        .expect_err("agent without connector access must be denied tools/list");
+    assert!(matches!(
+        ungranted_err,
+        holon::mcp::McpHostError::GrantDenied(_)
+    ));
 
     // 4. Stopping the default agent evicts its per_agent session without touching agent-b or shared.
     assert_eq!(host.mcp_list_sessions().await.len(), 3);

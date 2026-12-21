@@ -1,7 +1,7 @@
 use super::*;
 use holon_config::{
-    ConnectorBindingConfigFile, ConnectorInstanceConfigFile, ConnectorTransportConfigFile,
-    McpEventBindingConfigFile,
+    ConnectorAccessConfigFile, ConnectorBindingConfigFile, ConnectorInstanceConfigFile,
+    ConnectorTransportConfigFile, McpEventBindingConfigFile,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ fn installation() -> ConnectorInstanceConfigFile {
     }
 }
 
-fn grant(agent: &str, tools: &[&str], events: &[&str]) -> ConnectorBindingConfigFile {
+fn legacy_grant(agent: &str, tools: &[&str], events: &[&str]) -> ConnectorBindingConfigFile {
     ConnectorBindingConfigFile {
         agent_id: agent.into(),
         connector_id: ID.into(),
@@ -45,9 +45,26 @@ fn grant(agent: &str, tools: &[&str], events: &[&str]) -> ConnectorBindingConfig
     }
 }
 
-fn config(bindings: Vec<ConnectorBindingConfigFile>) -> ConnectorConfigFile {
+fn canonical_config(agents: &[&str]) -> ConnectorConfigFile {
     ConnectorConfigFile {
         instances: BTreeMap::from([(ID.into(), installation())]),
+        access: Some(
+            agents
+                .iter()
+                .map(|agent| ConnectorAccessConfigFile {
+                    agent_id: (*agent).into(),
+                    connector_id: ID.into(),
+                })
+                .collect(),
+        ),
+        bindings: Vec::new(),
+    }
+}
+
+fn legacy_config(bindings: Vec<ConnectorBindingConfigFile>) -> ConnectorConfigFile {
+    ConnectorConfigFile {
+        instances: BTreeMap::from([(ID.into(), installation())]),
+        access: None,
         bindings,
     }
 }
@@ -116,22 +133,22 @@ fn ungranted_agent_or_missing_shell_omits_the_section() {
     let home = tempfile::tempdir().unwrap();
     let agent_home = tempfile::tempdir().unwrap();
     write_manifest(home.path(), &["tool_a"], &["evt.x"], "complete");
-    let foreign = config(vec![grant("other-agent", &["tool_a"], &[])]);
+    let foreign = canonical_config(&["other-agent"]);
     assert!(render(home.path(), agent_home.path(), "agent-a", &foreign, true).is_none());
-    let own = config(vec![grant("agent-a", &["tool_a"], &[])]);
+    let own = canonical_config(&["agent-a"]);
     assert!(render(home.path(), agent_home.path(), "agent-a", &own, false).is_none());
     assert!(!agent_home.path().join(".holon").exists());
 }
 
 #[test]
-fn unmaterialized_installation_lists_granted_names_without_schema_paths() {
+fn unmaterialized_installation_hints_discovery_without_schema_paths() {
     let home = tempfile::tempdir().unwrap();
     let agent_home = tempfile::tempdir().unwrap();
-    let config = config(vec![grant("agent-a", &["tool_a"], &["evt.x"])]);
+    let config = canonical_config(&["agent-a"]);
     let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-    assert!(first.contains("Configured tool exposure: `tool_a`. Run `holon connector tools`"));
+    assert!(first.contains("Connector access enabled. Run `holon connector tools`"));
     assert!(first.contains(
-        "Configured event bindings: `evt.x`. Ask the operator to run `holon config connector sync`"
+        "Event catalog not yet synced. Ask the operator to run `holon config connector sync`"
     ));
     assert!(!first.contains("tools/"));
     assert!(!first.contains("events/"));
@@ -140,7 +157,7 @@ fn unmaterialized_installation_lists_granted_names_without_schema_paths() {
 }
 
 #[test]
-fn inline_grants_list_only_authorized_entries_and_are_byte_stable() {
+fn connector_access_exposes_all_declared_tools_and_events_and_clarifies_subscriptions() {
     let home = tempfile::tempdir().unwrap();
     let agent_home = tempfile::tempdir().unwrap();
     write_manifest(
@@ -149,76 +166,38 @@ fn inline_grants_list_only_authorized_entries_and_are_byte_stable() {
         &["evt.x", "evt.y"],
         "complete",
     );
-    let config = config(vec![grant("agent-a", &["tool_b"], &["evt.y"])]);
+    // Even a legacy narrowed binding projects to connector-wide access.
+    let config = legacy_config(vec![legacy_grant("agent-a", &["tool_b"], &["evt.y"])]);
     let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
     assert!(first.starts_with("## Bound Connectors\n"));
+    assert!(first.contains("does not automatically deliver events"));
+    assert!(first.contains("holon inbox follow-pr"));
     assert!(first.contains("holon connector call <connector_id> <tool_name> --args-stdin"));
-    assert!(first.contains("Exposed tools: `tool_b`"));
-    assert!(first.contains(
-        home.path()
-            .join("connectors/catalog/tools/tool_b.json")
-            .to_string_lossy()
-            .as_ref()
-    ));
-    assert!(!first.contains("tool_a"));
-    assert!(!first.contains("tool_c"));
-    assert!(first.contains("Bound events (`holon inbox sub add`): `evt.y`"));
-    assert!(first.contains(
-        home.path()
-            .join("connectors/catalog/events/evt-y.json")
-            .to_string_lossy()
-            .as_ref()
-    ));
-    assert!(!first.contains("evt.x"));
+    assert!(first.contains("`tool_a`"));
+    assert!(first.contains("`tool_b`"));
+    assert!(first.contains("`tool_c`"));
+    assert!(first.contains("`evt.x`"));
+    assert!(first.contains("`evt.y`"));
     let second = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
     assert_eq!(first, second);
     assert!(!agent_home.path().join(".holon").exists());
 }
 
 #[test]
-fn wildcard_with_partial_events_grants_prunes_the_scoped_index() {
+fn large_tool_catalog_references_global_index_and_cleans_stale_scoped_indexes() {
     let home = tempfile::tempdir().unwrap();
     let agent_home = tempfile::tempdir().unwrap();
     let tools = twelve_tools();
     let names: Vec<&str> = tools.iter().map(String::as_str).collect();
     write_manifest(home.path(), &names, &["evt.a", "evt.b"], "complete");
-    let config = config(vec![grant("agent-a", &["*"], &["evt.a"])]);
-    let scoped = agent_home.path().join(".holon/connectors/catalog/index.md");
-    let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-    assert!(first.contains("12 exposed tools"));
-    assert!(first.contains(scoped.to_string_lossy().as_ref()));
-    let index = fs::read_to_string(&scoped).unwrap();
-    for tool in &tools {
-        assert!(index.contains(&format!("- `{tool}`")));
-        assert!(index.contains(
-            home.path()
-                .join(format!("connectors/catalog/tools/{tool}.json"))
-                .to_string_lossy()
-                .as_ref()
-        ));
-    }
-    assert!(index.contains("`evt.a`"));
-    assert!(!index.contains("evt.b"));
-    assert!(!first.contains("evt.b"));
-    assert!(!first.contains(
-        home.path()
-            .join("connectors/catalog/index.md")
-            .to_string_lossy()
-            .as_ref()
-    ));
-    let second = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-    assert_eq!(first, second);
-}
 
-#[test]
-fn wildcard_with_all_events_or_no_events_references_the_global_index() {
-    let home = tempfile::tempdir().unwrap();
-    let agent_home = tempfile::tempdir().unwrap();
-    let tools = twelve_tools();
-    let names: Vec<&str> = tools.iter().map(String::as_str).collect();
-    write_manifest(home.path(), &names, &["evt.a", "evt.b"], "complete");
-    let all = config(vec![grant("agent-a", &["*"], &["evt.a", "evt.b"])]);
-    let prompt = render(home.path(), agent_home.path(), "agent-a", &all, true).unwrap();
+    // Seed a legacy per-agent scoped index to ensure render cleans it up.
+    let stale_scoped = agent_home.path().join(".holon/connectors/catalog/index.md");
+    fs::create_dir_all(stale_scoped.parent().unwrap()).unwrap();
+    fs::write(&stale_scoped, "stale").unwrap();
+
+    let config = canonical_config(&["agent-a"]);
+    let prompt = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
     assert!(prompt.contains("12 exposed tools"));
     assert!(prompt.contains(
         home.path()
@@ -226,26 +205,7 @@ fn wildcard_with_all_events_or_no_events_references_the_global_index() {
             .to_string_lossy()
             .as_ref()
     ));
-    assert!(!agent_home.path().join(".holon").exists());
-
-    let empty_home = tempfile::tempdir().unwrap();
-    write_manifest(empty_home.path(), &names, &[], "complete");
-    let wildcard = config(vec![grant("agent-a", &["*"], &[])]);
-    let prompt = render(
-        empty_home.path(),
-        agent_home.path(),
-        "agent-a",
-        &wildcard,
-        true,
-    )
-    .unwrap();
-    assert!(prompt.contains(
-        empty_home
-            .path()
-            .join("connectors/catalog/index.md")
-            .to_string_lossy()
-            .as_ref()
-    ));
+    assert!(!stale_scoped.exists());
 }
 
 #[test]
@@ -255,56 +215,16 @@ fn not_enumerated_events_hint_sync_without_fake_schema_paths() {
     let tools = twelve_tools();
     let names: Vec<&str> = tools.iter().map(String::as_str).collect();
     write_manifest(home.path(), &names, &["evt.a"], "not_enumerated");
-    let config = config(vec![grant("agent-a", &["*"], &["evt.a"])]);
+    let config = canonical_config(&["agent-a"]);
     let prompt = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-    assert!(prompt
-            .contains("Configured event bindings: `evt.a`. Ask the operator to run `holon config connector sync` for event schemas."));
+    assert!(prompt.contains(
+        "Event catalog not yet synced. Ask the operator to run `holon config connector sync` for event schemas."
+    ));
     assert!(!prompt.contains("events/"));
-    // No visible events, so the wildcard grant may point at the global index,
-    // which itself omits unenumerated events.
     assert!(prompt.contains(
         home.path()
             .join("connectors/catalog/index.md")
             .to_string_lossy()
             .as_ref()
     ));
-    assert!(!agent_home.path().join(".holon").exists());
-}
-
-#[test]
-fn explicit_tool_subset_over_threshold_prunes_to_granted_tools() {
-    let home = tempfile::tempdir().unwrap();
-    let agent_home = tempfile::tempdir().unwrap();
-    let tools = twelve_tools();
-    let names: Vec<&str> = tools.iter().map(String::as_str).collect();
-    write_manifest(home.path(), &names, &["evt.a"], "complete");
-    let granted: Vec<&str> = names.iter().take(11).copied().collect();
-    let config = config(vec![grant("agent-a", &granted, &["evt.a"])]);
-    let scoped = agent_home.path().join(".holon/connectors/catalog/index.md");
-    let prompt = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-    assert!(prompt.contains("11 exposed tools"));
-    assert!(prompt.contains(scoped.to_string_lossy().as_ref()));
-    let index = fs::read_to_string(&scoped).unwrap();
-    assert!(index.contains("`tool_11`"));
-    assert!(!index.contains("tool_12"));
-    assert!(index.contains("`evt.a`"));
-}
-
-#[test]
-fn shrinking_grants_removes_the_stale_scoped_index() {
-    let home = tempfile::tempdir().unwrap();
-    let agent_home = tempfile::tempdir().unwrap();
-    let tools = twelve_tools();
-    let names: Vec<&str> = tools.iter().map(String::as_str).collect();
-    write_manifest(home.path(), &names, &["evt.a", "evt.b"], "complete");
-    let partial = config(vec![grant("agent-a", &["*"], &["evt.a"])]);
-    let scoped = agent_home.path().join(".holon/connectors/catalog/index.md");
-    render(home.path(), agent_home.path(), "agent-a", &partial, true).unwrap();
-    assert!(scoped.is_file());
-    let complete = config(vec![grant("agent-a", &["*"], &["evt.a", "evt.b"])]);
-    render(home.path(), agent_home.path(), "agent-a", &complete, true).unwrap();
-    assert!(!scoped.exists());
-    let revoked = config(vec![]);
-    assert!(render(home.path(), agent_home.path(), "agent-a", &revoked, true).is_none());
-    assert!(!scoped.exists());
 }

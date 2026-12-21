@@ -218,6 +218,11 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 .delete_control_json(&path, &json!({ "tools": tools, "events": events }))
                 .await
         }
+        ConfigConnectorCommands::Normalize => {
+            client
+                .post_control_json("/control/connectors/normalize", &json!({}))
+                .await
+        }
         ConfigConnectorCommands::Catalog { id } => {
             let mut path = "/control/connector-packages/catalog".to_owned();
             if let Some(id) = id.as_deref() {

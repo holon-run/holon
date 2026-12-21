@@ -1353,10 +1353,17 @@ holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] doctor [BINDING_ID]
 holon inbox sub [--agent ID] remove <BINDING_ID>
 holon inbox subscribe <EVENT_NAME> ...
+holon inbox follow-pr <OWNER/REPO#NUMBER> [--connector ID] [--agent ID]
 ```
 
 `holon inbox` reads an agent's persisted inbox ledger and manages dedicated
-inbox webhook bindings and MCP event subscriptions. Omit `--agent <AGENT>` to
+inbox webhook bindings and MCP event subscriptions. `holon inbox status`
+aggregates inbox watermarks, available connector access, and active
+subscriptions in one view. `holon inbox follow-pr OWNER/REPO#NUMBER` requires
+connector access and creates or reuses only the two narrow per-PR subscriptions
+(`github.pr.activity` and `github.pr.checks_settled`), rolling back newly
+created subscriptions on partial failure and failing on configuration conflict.
+Omit `--agent <AGENT>` to
 target the calling agent in agent subprocess mode (malformed `HOLON_CALLER_*`
 variables fail closed) or the configured default agent in operator mode. An
 explicit target takes precedence. Webhook management requires the target's

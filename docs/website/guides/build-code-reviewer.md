@@ -94,9 +94,9 @@ Follow https://github.com/owner/repo/pull/123 using your github-pr-inbox skill f
 ```
 
 **What the agent does automatically**:
-- Checks its bound connectors and existing subscriptions with `holon connector list` and `holon inbox sub list`, reusing any healthy match instead of creating duplicates;
-- Verifies that a GitHub MCP connector is bound to it with poll delivery and repository access (`gh` authentication alone is not enough). If the connector, event grant, or credentials are missing, it reports the gap instead of broadening access or falling back to a repository-wide feed; see [Connect MCP event sources and tools](./connect-mcp-event-sources.md) to configure the connector;
-- Adds only the missing per-PR subscriptions:
+- Checks its available connector access and existing subscriptions with `holon inbox status` (or `holon connector list` and `holon inbox sub list`), reusing any healthy match instead of creating duplicates;
+- Verifies that it has access to a GitHub MCP connector with poll delivery and repository credentials (`gh` authentication alone is not enough, and connector access alone does not deliver events until a subscription is created). If connector access, events, or credentials are missing, it reports the gap instead of broadening access or falling back to a repository-wide feed; see [Connect MCP event sources and tools](./connect-mcp-event-sources.md) to configure the connector;
+- Uses `holon inbox follow-pr OWNER/REPO#NUMBER` (or `holon inbox sub add`) to create or resume only the missing per-PR subscriptions:
   - `github.pr.activity` (`poll` delivery, `coalesced` policy, 60-second quiet window, 180-second max hold, retire on terminal) for review comments and discussion entries;
   - `github.pr.checks_settled` (`poll` delivery, `coalesced` policy, retire on terminal) for settled CI results;
 - Reads pending inbox entries on wake, verifies current GitHub state before acting, acknowledges each handled entry by ID, and retires or removes its temporary subscriptions once the PR merges or closes.
@@ -118,7 +118,7 @@ Let a real PR go through an update cycle without sending `"please continue"` mes
 When something looks off, ask `reviewer` to diagnose it in conversation first:
 
 - **A followed PR got new comments or CI results, but the reviewer did not wake up**:
-  Ask in chat: `"Run holon connector list and holon inbox sub list, check status for this PR's github.pr.activity and github.pr.checks_settled subscriptions, and report any missing connector grant or paused binding."` (The built-in `github-pr-inbox` path is per-PR only; newly opened PRs must be assigned individually or routed through a separately authorized external event source.)
+  Ask in chat: `"Run holon inbox status, check connector access and this PR's github.pr.activity and github.pr.checks_settled subscriptions, and report any missing connector access or paused subscription."` (Connector access alone does not deliver events, and the built-in `github-pr-inbox` path is per-PR only; newly opened PRs must be assigned individually or routed through a separately authorized external event source.)
 - **The author pushed a new commit, but the agent cited old CI results**:
   Ask in chat: `"Re-check the latest head SHA on this PR and verify the CI status for that specific commit."`
 - **You want to tighten review rules or switch to manual merging**:

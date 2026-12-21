@@ -7,6 +7,7 @@
 use super::*;
 use anyhow::{bail, Context};
 use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 use url::Url;
 
@@ -26,6 +27,14 @@ fn default_true() -> bool {
 pub struct ConnectorConfigFile {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub instances: BTreeMap<String, ConnectorInstanceConfigFile>,
+    /// Canonical connector-wide access entries (`agent_id` + `connector_id`).
+    ///
+    /// When absent (`None`), read-time projects legacy `bindings` in memory
+    /// with `source = legacy_migrated`. Once present (`Some`), even when empty,
+    /// `access` is the sole runtime admission source and legacy `bindings` are
+    /// never re-admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Vec<ConnectorAccessConfigFile>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<ConnectorBindingConfigFile>,
 }
@@ -34,6 +43,8 @@ pub struct ConnectorConfigFile {
 struct UnvalidatedConnectorConfigFile {
     #[serde(default, alias = "installations")]
     instances: BTreeMap<String, ConnectorInstanceConfigFile>,
+    #[serde(default)]
+    access: Option<Vec<ConnectorAccessConfigFile>>,
     #[serde(default, alias = "grants")]
     bindings: Vec<ConnectorBindingConfigFile>,
 }
@@ -44,6 +55,7 @@ impl TryFrom<UnvalidatedConnectorConfigFile> for ConnectorConfigFile {
     fn try_from(raw: UnvalidatedConnectorConfigFile) -> Result<Self> {
         let config = Self {
             instances: raw.instances,
+            access: raw.access,
             bindings: raw.bindings,
         };
         config.validate()?;
@@ -51,16 +63,211 @@ impl TryFrom<UnvalidatedConnectorConfigFile> for ConnectorConfigFile {
     }
 }
 
+static WARNED_LEGACY_PROJECTIONS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorNormalizeReport {
+    pub materialized: bool,
+    pub already_canonical: bool,
+    pub access_count: usize,
+    pub legacy_binding_count: usize,
+    pub warning: Option<String>,
+}
+
 impl ConnectorConfigFile {
     pub fn is_empty(&self) -> bool {
-        self.instances.is_empty() && self.bindings.is_empty()
+        self.instances.is_empty() && self.access.is_none() && self.bindings.is_empty()
     }
 
-    /// Validate the complete registry after editing, including bindings that
-    /// may have been affected by replacing an installation's transport.
+    pub fn has_canonical_access(&self) -> bool {
+        self.access.is_some()
+    }
+
+    pub fn has_legacy_bindings(&self) -> bool {
+        !self.bindings.is_empty()
+    }
+
+    pub fn is_legacy_migrated(&self) -> bool {
+        self.access.is_none() && !self.bindings.is_empty()
+    }
+
+    pub fn effective_access_source(&self) -> ConnectorAccessSource {
+        if self.access.is_some() {
+            ConnectorAccessSource::Canonical
+        } else if !self.bindings.is_empty() {
+            ConnectorAccessSource::LegacyMigrated
+        } else {
+            ConnectorAccessSource::Canonical
+        }
+    }
+
+    /// Return the stable deprecation/migration warning when legacy `bindings`
+    /// are being projected into connector-wide access in memory.
+    pub fn legacy_migration_warning(&self) -> Option<String> {
+        if !self.is_legacy_migrated() {
+            return None;
+        }
+        let projected_count = self.projected_legacy_access().len();
+        Some(format!(
+            "connectors.bindings ({} legacy row(s)) normalized in memory to connector-wide connectors.access ({} entry/entries, source=legacy_migrated); legacy per-tool/per-event scopes no longer act as runtime admission ceilings. Run `holon config connector normalize` or perform a connector config write to persist canonical connectors.access.",
+            self.bindings.len(),
+            projected_count
+        ))
+    }
+
+    /// Project legacy `bindings` into deduplicated connector-wide access entries.
+    /// Legacy rows with neither tools nor events are ignored.
+    pub fn projected_legacy_access(&self) -> Vec<ConnectorAccessConfigFile> {
+        let mut unique = BTreeSet::new();
+        for grant in &self.bindings {
+            if grant.tools.is_empty() && grant.events.is_empty() {
+                continue;
+            }
+            unique.insert((grant.agent_id.clone(), grant.connector_id.clone()));
+        }
+        unique
+            .into_iter()
+            .map(|(agent_id, connector_id)| ConnectorAccessConfigFile {
+                agent_id,
+                connector_id,
+            })
+            .collect()
+    }
+
+    fn emit_legacy_migration_warning_once(&self, projected: &[ConnectorAccessConfigFile]) {
+        if !self.is_legacy_migrated() {
+            return;
+        }
+        let signature = format!(
+            "{}:{}",
+            self.bindings.len(),
+            projected
+                .iter()
+                .map(|entry| format!("{}=>{}", entry.agent_id, entry.connector_id))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let seen = WARNED_LEGACY_PROJECTIONS.get_or_init(|| Mutex::new(BTreeSet::new()));
+        let should_warn = if let Ok(mut guard) = seen.lock() {
+            if guard.len() >= 1024 {
+                !guard.contains(&signature)
+            } else {
+                guard.insert(signature)
+            }
+        } else {
+            true
+        };
+        if should_warn {
+            if let Some(message) = self.legacy_migration_warning() {
+                tracing::warn!(
+                    event = "connector_access_legacy_migrated",
+                    source = "legacy_migrated",
+                    legacy_bindings = self.bindings.len(),
+                    normalized_access = projected.len(),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    /// Return the effective deduplicated connector-wide access list.
+    ///
+    /// When `access` is present (`Some`), it is the sole admission source
+    /// (even when empty). Only when `access` is absent (`None`) are legacy
+    /// `bindings` projected in memory (emitting one stable warning).
+    pub fn effective_access(&self) -> Vec<ConnectorAccessConfigFile> {
+        if let Some(entries) = &self.access {
+            let mut unique = BTreeSet::new();
+            for entry in entries {
+                unique.insert((entry.agent_id.clone(), entry.connector_id.clone()));
+            }
+            return unique
+                .into_iter()
+                .map(|(agent_id, connector_id)| ConnectorAccessConfigFile {
+                    agent_id,
+                    connector_id,
+                })
+                .collect();
+        }
+        if !self.bindings.is_empty() {
+            let projected = self.projected_legacy_access();
+            self.emit_legacy_migration_warning_once(&projected);
+            return projected;
+        }
+        Vec::new()
+    }
+
+    /// Materialize canonical `connectors.access` in place from legacy `bindings`
+    /// (when `access` is absent) or canonically deduplicate an existing `access`
+    /// list. Legacy `bindings` are preserved untouched on disk for beta rollback
+    /// compatibility and migration diagnostics.
+    pub fn materialize_access(&mut self) -> ConnectorNormalizeReport {
+        if let Some(entries) = &mut self.access {
+            let mut unique = BTreeSet::new();
+            for entry in entries.iter() {
+                unique.insert((entry.agent_id.clone(), entry.connector_id.clone()));
+            }
+            let deduped: Vec<_> = unique
+                .into_iter()
+                .map(|(agent_id, connector_id)| ConnectorAccessConfigFile {
+                    agent_id,
+                    connector_id,
+                })
+                .collect();
+            let changed = deduped != *entries;
+            *entries = deduped;
+            return ConnectorNormalizeReport {
+                materialized: changed,
+                already_canonical: true,
+                access_count: entries.len(),
+                legacy_binding_count: self.bindings.len(),
+                warning: None,
+            };
+        }
+        let warning = self.legacy_migration_warning();
+        let projected = self.projected_legacy_access();
+        let access_count = projected.len();
+        self.access = Some(projected);
+        ConnectorNormalizeReport {
+            materialized: true,
+            already_canonical: false,
+            access_count,
+            legacy_binding_count: self.bindings.len(),
+            warning,
+        }
+    }
+
+    /// Validate the complete registry after editing, including access entries
+    /// and legacy bindings that may have been affected by replacing an
+    /// installation's transport.
     pub fn validate(&self) -> Result<()> {
         for (connector_id, installation) in &self.instances {
             installation.validate(connector_id)?;
+        }
+        if let Some(access_entries) = &self.access {
+            for entry in access_entries {
+                if entry.agent_id.is_empty()
+                    || entry
+                        .agent_id
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    bail!("connector access contains invalid agent_id");
+                }
+                if entry.connector_id.is_empty()
+                    || entry.connector_id.len() > 128
+                    || matches!(entry.connector_id.as_str(), "." | "..")
+                    || entry
+                        .connector_id
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    bail!(
+                        "connector access contains invalid connector_id '{}'",
+                        entry.connector_id
+                    );
+                }
+            }
         }
         for grant in &self.bindings {
             if !grant.events.is_empty()
@@ -78,16 +285,63 @@ impl ConnectorConfigFile {
         Ok(())
     }
 
-    /// Resolve a single granted installation and the delivery modes admitted
-    /// by its bindings for `agent_id` and `event_name`.
+    /// Return whether `agent_id` has effective connector-wide access to `connector_id`.
+    pub fn has_connector_access(&self, agent_id: &str, connector_id: &str) -> bool {
+        self.effective_access()
+            .iter()
+            .any(|entry| entry.connector_id == connector_id && entry.matches_agent(agent_id))
+    }
+
+    /// Classify how `agent_id` obtains effective access to `connector_id`.
+    pub fn access_scope_for(
+        &self,
+        agent_id: &str,
+        connector_id: &str,
+    ) -> Option<ConnectorAccessScope> {
+        let effective = self.effective_access();
+        let has_direct = effective
+            .iter()
+            .any(|entry| entry.connector_id == connector_id && entry.agent_id == agent_id);
+        let has_inherited = effective
+            .iter()
+            .any(|entry| entry.connector_id == connector_id && entry.agent_id == "*");
+        match (has_direct, has_inherited) {
+            (true, true) => Some(ConnectorAccessScope::DirectAndInherited),
+            (true, false) => Some(ConnectorAccessScope::Direct),
+            (false, true) => Some(ConnectorAccessScope::Inherited),
+            (false, false) => None,
+        }
+    }
+
+    /// Project effective connector-wide access for `connector_id` as wildcard
+    /// bindings for package upgrade/rollback diffing (`--allow-operation` and
+    /// `--confirm-binding` confirmation gates).
+    pub fn effective_switch_bindings(&self, connector_id: &str) -> Vec<ConnectorBindingConfigFile> {
+        self.effective_access()
+            .into_iter()
+            .filter(|entry| entry.connector_id == connector_id)
+            .map(|entry| ConnectorBindingConfigFile {
+                agent_id: entry.agent_id,
+                connector_id: entry.connector_id,
+                events: Vec::new(),
+                tools: vec!["*".to_owned()],
+            })
+            .collect()
+    }
+
+    /// Resolve an accessible MCP installation for `agent_id` and `event_name`.
     ///
-    /// Enforces deterministic binding:
-    /// - 0 matching granted instances -> `SourceUnavailable`
-    /// - >1 matching granted instances when `installation_id` is omitted -> `AmbiguousSource`
+    /// Enforces deterministic connector selection:
+    /// - When `installation_id` is explicit, verifies the installation is
+    ///   enabled, supports MCP, is launch-permitted, and `agent_id` has
+    ///   connector-wide access.
+    /// - When `installation_id` is omitted, considers all enabled,
+    ///   launch-permitted MCP connectors to which `agent_id` has access:
+    ///   0 -> `SourceUnavailable`, 1 -> selected (verified against MCP
+    ///   `events/list` by the caller), >1 -> `AmbiguousSource`.
     ///
-    /// `allowed_arguments` is advisory metadata kept for compatibility and
-    /// inspection; it never rejects a subscription. The event source's input
-    /// schema is the authority for required and valid arguments.
+    /// Delivery modes are decided solely by the MCP server's `EventDescriptor.delivery`;
+    /// legacy `allowed_delivery` and `allowed_arguments` are no longer runtime ceilings.
     pub fn resolve_event_binding<'a>(
         &'a self,
         agent_id: &str,
@@ -118,45 +372,36 @@ impl ConnectorConfigFile {
                     "MCP stdio package '{explicit_id}' has not been approved for launch; approve it explicitly before launching"
                 )));
             }
-            let matching_grants: Vec<&McpEventBindingConfigFile> = self
-                .bindings_for_agent_instance(agent_id, explicit_id)
-                .flat_map(|grant| grant.events.iter())
-                .filter(|ev| ev.event_name == event_name)
-                .collect();
-            if matching_grants.is_empty() {
+            if !self.has_connector_access(agent_id, explicit_id) {
                 return Err(McpBindingError::SourceUnavailable(format!(
-                    "agent '{agent_id}' is not granted event '{event_name}' on installation '{explicit_id}'"
+                    "agent '{agent_id}' does not have access to MCP connector '{explicit_id}'"
                 )));
-            }
-            let mut poll = false;
-            let mut stream = false;
-            for grant in matching_grants {
-                poll |= grant.allows_delivery("poll");
-                stream |= grant.allows_delivery("stream");
             }
             return Ok(ResolvedMcpEventBinding {
                 installation_id: explicit_id.to_string(),
                 installation,
-                poll,
-                stream,
+                poll: true,
+                stream: true,
             });
         }
 
         let mut candidate_ids = BTreeSet::new();
-        for grant in self.bindings.iter().filter(|g| g.matches_agent(agent_id)) {
-            if !self.instances.get(&grant.connector_id).is_some_and(|cfg| {
+        for access in self
+            .effective_access()
+            .into_iter()
+            .filter(|entry| entry.matches_agent(agent_id))
+        {
+            if !self.instances.get(&access.connector_id).is_some_and(|cfg| {
                 cfg.enabled && cfg.transport.supports_mcp() && cfg.transport.launch_permitted()
             }) {
                 continue;
             }
-            if grant.events.iter().any(|ev| ev.event_name == event_name) {
-                candidate_ids.insert(grant.connector_id.clone());
-            }
+            candidate_ids.insert(access.connector_id);
         }
 
         match candidate_ids.len() {
             0 => Err(McpBindingError::SourceUnavailable(format!(
-                "no granted MCP installation offers event '{event_name}' for agent '{agent_id}'"
+                "no accessible MCP installation found for agent '{agent_id}'"
             ))),
             1 => {
                 let only_id = candidate_ids.into_iter().next().unwrap();
@@ -169,16 +414,14 @@ impl ConnectorConfigFile {
         }
     }
 
-    /// Resolve an operator-granted installation and check whether `tool_name`
-    /// is granted for `agent_id`.
+    /// Resolve an installation and check whether `agent_id` has connector-wide access.
     pub fn resolve_tool_binding<'a>(
         &'a self,
         agent_id: &str,
         installation_id: &str,
-        tool_name: &str,
+        _tool_name: &str,
     ) -> std::result::Result<&'a ConnectorInstanceConfigFile, McpBindingError> {
         let installation_id = installation_id.trim();
-        let tool_name = tool_name.trim();
         let Some(installation) = self
             .instances
             .get(installation_id)
@@ -188,17 +431,9 @@ impl ConnectorConfigFile {
                 "MCP installation '{installation_id}' is not configured or disabled"
             )));
         };
-        let granted = self
-            .bindings_for_agent_instance(agent_id, installation_id)
-            .any(|grant| {
-                grant
-                    .tools
-                    .iter()
-                    .any(|allowed| allowed == "*" || allowed == tool_name)
-            });
-        if !granted {
+        if !self.has_connector_access(agent_id, installation_id) {
             return Err(McpBindingError::GrantDenied(format!(
-                "agent '{agent_id}' is not granted tool '{tool_name}' on installation '{installation_id}'"
+                "agent '{agent_id}' does not have access to connector '{installation_id}'"
             )));
         }
         if !installation.transport.launch_permitted() {
@@ -209,8 +444,8 @@ impl ConnectorConfigFile {
         Ok(installation)
     }
 
-    /// Return the granted installation and the filter of allowed tool names for
-    /// `agent_id`. `None` filter means the operator explicitly granted `"*"`.
+    /// Return the accessible installation. With connector-wide access, all tools
+    /// declared by the connector are visible (`None` filter).
     pub fn resolve_tool_list_binding<'a>(
         &'a self,
         agent_id: &str,
@@ -219,127 +454,83 @@ impl ConnectorConfigFile {
         (&'a ConnectorInstanceConfigFile, Option<BTreeSet<String>>),
         McpBindingError,
     > {
-        let installation_id = installation_id.trim();
-        let Some(installation) = self
-            .instances
-            .get(installation_id)
-            .filter(|cfg| cfg.enabled)
-        else {
-            return Err(McpBindingError::SourceUnavailable(format!(
-                "MCP installation '{installation_id}' is not configured or disabled"
-            )));
-        };
-        let mut any_grant = false;
-        let mut wildcard = false;
-        let mut allowed = BTreeSet::new();
-        for grant in self.bindings_for_agent_instance(agent_id, installation_id) {
-            if !grant.tools.is_empty() {
-                any_grant = true;
-            }
-            for tool in &grant.tools {
-                if tool == "*" {
-                    wildcard = true;
-                } else {
-                    allowed.insert(tool.clone());
-                }
-            }
-        }
-        if !any_grant {
-            return Err(McpBindingError::GrantDenied(format!(
-                "agent '{agent_id}' has no tool bindings on installation '{installation_id}'"
-            )));
-        }
-        if !installation.transport.launch_permitted() {
-            return Err(McpBindingError::SourceUnavailable(format!(
-                "MCP stdio package '{installation_id}' has not been approved for launch; approve it explicitly before launching"
-            )));
-        }
-        Ok((installation, if wildcard { None } else { Some(allowed) }))
+        let installation = self.resolve_tool_binding(agent_id, installation_id, "*")?;
+        Ok((installation, None))
     }
 
-    /// List enabled instances for which `agent_id` has at least one event or tool grant.
+    /// List enabled, launch-permitted instances to which `agent_id` has
+    /// effective connector-wide access.
     pub fn list_bound_instances(&self, agent_id: &str) -> Vec<BoundMcpInstanceSummary> {
-        let mut by_id: BTreeMap<String, BoundMcpInstanceSummary> = BTreeMap::new();
-        for grant in self.bindings.iter().filter(|g| g.matches_agent(agent_id)) {
+        let source = self.effective_access_source();
+        let effective = self.effective_access();
+        let mut scopes_by_id: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+        for entry in effective {
+            if !entry.matches_agent(agent_id) {
+                continue;
+            }
+            let flags = scopes_by_id
+                .entry(entry.connector_id)
+                .or_insert((false, false));
+            if entry.agent_id == agent_id {
+                flags.0 = true;
+            }
+            if entry.agent_id == "*" {
+                flags.1 = true;
+            }
+        }
+        let mut summaries = Vec::new();
+        for (connector_id, (has_direct, has_inherited)) in scopes_by_id {
             let Some(installation) = self
                 .instances
-                .get(&grant.connector_id)
+                .get(&connector_id)
                 .filter(|cfg| cfg.enabled && cfg.transport.launch_permitted())
             else {
                 continue;
             };
             let supports_events = installation.transport.supports_mcp();
-            if grant.tools.is_empty() && (!supports_events || grant.events.is_empty()) {
-                continue;
-            }
-            let entry = by_id.entry(grant.connector_id.clone()).or_insert_with(|| {
-                BoundMcpInstanceSummary {
-                    connector_id: grant.connector_id.clone(),
-                    transport: installation.transport.kind_str().to_string(),
-                    has_credential_profile: installation.credential_profile.is_some(),
-                    granted_events: Vec::new(),
-                    granted_tools: Vec::new(),
-                }
+            let access_scope = match (has_direct, has_inherited) {
+                (true, true) => ConnectorAccessScope::DirectAndInherited,
+                (true, false) => ConnectorAccessScope::Direct,
+                (false, true) => ConnectorAccessScope::Inherited,
+                (false, false) => continue,
+            };
+            summaries.push(BoundMcpInstanceSummary {
+                connector_id,
+                transport: installation.transport.kind_str().to_string(),
+                has_credential_profile: installation.credential_profile.is_some(),
+                granted_events: if supports_events {
+                    vec!["*".to_string()]
+                } else {
+                    Vec::new()
+                },
+                granted_tools: vec!["*".to_string()],
+                source: Some(source),
+                access_scope: Some(access_scope),
             });
-            if supports_events {
-                for ev in &grant.events {
-                    if !entry.granted_events.contains(&ev.event_name) {
-                        entry.granted_events.push(ev.event_name.clone());
-                    }
-                }
-            }
-            for tool in &grant.tools {
-                if !entry.granted_tools.contains(tool) {
-                    entry.granted_tools.push(tool.clone());
-                }
-            }
         }
-        by_id.into_values().collect()
+        summaries
     }
 
-    /// Return the canonical sorted list of effective event grants
-    /// `(event_name, allows_poll, allows_stream)` for `(agent_id, installation_id)`,
-    /// combining exact-agent and wildcard bindings.
+    /// Return the canonical effective event capability tuple for server-host
+    /// sharing identity (`effective_auth_digest`).
     pub fn effective_event_grants(
         &self,
         agent_id: &str,
         installation_id: &str,
     ) -> Vec<(String, bool, bool)> {
-        let mut by_event: BTreeMap<String, (bool, bool)> = BTreeMap::new();
-        for binding in self.bindings_for_agent_instance(agent_id, installation_id) {
-            for ev in &binding.events {
-                let entry = by_event
-                    .entry(ev.event_name.clone())
-                    .or_insert((false, false));
-                entry.0 |= ev.allows_delivery("poll");
-                entry.1 |= ev.allows_delivery("stream");
-            }
+        if self.has_connector_access(agent_id, installation_id) {
+            vec![("*".to_string(), true, true)]
+        } else {
+            Vec::new()
         }
-        by_event
-            .into_iter()
-            .map(|(event_name, (poll, stream))| (event_name, poll, stream))
-            .collect()
     }
 
-    /// Returns true when `agent_id` has an explicit per-agent binding row on
+    /// Returns true when `agent_id` has an explicit per-agent access row on
     /// `installation_id` (rather than inheriting solely from a `"*"` wildcard).
     pub fn has_exact_agent_binding(&self, agent_id: &str, installation_id: &str) -> bool {
-        self.bindings
+        self.effective_access()
             .iter()
-            .any(|b| b.connector_id == installation_id && b.agent_id == agent_id)
-    }
-
-    fn bindings_for_agent_instance<'a, 'b>(
-        &'a self,
-        agent_id: &'b str,
-        installation_id: &'b str,
-    ) -> impl Iterator<Item = &'a ConnectorBindingConfigFile> + 'b
-    where
-        'a: 'b,
-    {
-        self.bindings
-            .iter()
-            .filter(move |g| g.connector_id == installation_id && g.matches_agent(agent_id))
+            .any(|entry| entry.connector_id == installation_id && entry.agent_id == agent_id)
     }
 }
 
@@ -800,6 +991,40 @@ impl ConnectorTransportConfigFile {
     }
 }
 
+/// Canonical connector-wide access row (`connectors.access[]`).
+#[derive(
+    Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, schemars::JsonSchema,
+)]
+pub struct ConnectorAccessConfigFile {
+    /// Exact agent ID, or `"*"` for explicit operator-wide access.
+    pub agent_id: String,
+    #[serde(alias = "installation_id")]
+    pub connector_id: String,
+}
+
+impl ConnectorAccessConfigFile {
+    pub fn matches_agent(&self, agent_id: &str) -> bool {
+        self.agent_id == "*" || self.agent_id == agent_id
+    }
+}
+
+/// Effective projection source for a connector access row.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorAccessSource {
+    Canonical,
+    LegacyMigrated,
+}
+
+/// How an agent obtains effective access to a connector instance.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorAccessScope {
+    Direct,
+    Inherited,
+    DirectAndInherited,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectorBindingConfigFile {
     /// Exact agent ID, or `"*"` for an explicit operator-wide grant.
@@ -915,6 +1140,12 @@ pub struct BoundMcpInstanceSummary {
     pub has_credential_profile: bool,
     pub granted_events: Vec<String>,
     pub granted_tools: Vec<String>,
+    /// Effective projection source (`canonical` or `legacy_migrated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ConnectorAccessSource>,
+    /// Whether access is granted directly, inherited via `"*"`, or both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_scope: Option<ConnectorAccessScope>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

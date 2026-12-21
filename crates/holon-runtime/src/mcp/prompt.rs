@@ -2,14 +2,14 @@ use super::schema::{
     self, catalog_dir, code, digest, installation_component, path_code, Entry, EventsState,
     CATALOG_ROOT,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use holon_config::ConnectorConfigFile;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write as _},
-    path::{Path, PathBuf},
+    io::ErrorKind,
+    path::Path,
 };
 
 const INLINE_TOOL_THRESHOLD: usize = 10;
@@ -22,7 +22,7 @@ pub(super) fn render(
     load_config: impl FnOnce() -> ConnectorConfigFile,
 ) -> Option<String> {
     // Both the daemon and the offline prompt preview can update this cache.
-    // Read bindings under the same lock as publication and stale-index cleanup.
+    // Read access config under the same lock as stale-index cleanup.
     let _lock = match scoped_index_lock(home, agent_id) {
         Ok(lock) => lock,
         Err(error) => {
@@ -32,22 +32,25 @@ pub(super) fn render(
     };
     let config = load_config();
     let root = agent_home.join(".holon").join(CATALOG_ROOT);
-    let mut scoped = BTreeSet::new();
+    let scoped = BTreeSet::new();
     let mut content = String::new();
     if has_shell {
-        for mut grant in config.list_bound_instances(agent_id) {
-            if grant.granted_tools.is_empty() && grant.granted_events.is_empty() {
-                continue;
-            }
-            grant.granted_tools.sort();
-            grant.granted_events.sort();
+        for grant in config.list_bound_instances(agent_id) {
             let id = &grant.connector_id;
+            let supports_events = config
+                .instances
+                .get(id)
+                .is_some_and(|instance| instance.transport.supports_mcp());
             let manifest = schema::read_manifest(home, id).ok().flatten();
-            let description = config.instances[id].description.as_deref().or_else(|| {
-                manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.server_name())
-            });
+            let description = config
+                .instances
+                .get(id)
+                .and_then(|instance| instance.description.as_deref())
+                .or_else(|| {
+                    manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.server_name())
+                });
             let _ = write!(content, "\n- **{}**", code(id));
             if let Some(description) = description {
                 let _ = write!(content, " — {}", code(description));
@@ -56,55 +59,20 @@ pub(super) fn render(
 
             let directory = catalog_dir(home, id);
             if let Some(manifest) = &manifest {
-                let wildcard = grant.granted_tools.iter().any(|name| name == "*");
-                let tools = manifest
-                    .tools
-                    .iter()
-                    .filter(|entry| {
-                        wildcard || grant.granted_tools.binary_search(&entry.name).is_ok()
-                    })
-                    .collect::<Vec<_>>();
-                let events = manifest
-                    .visible_events()
-                    .iter()
-                    .filter(|entry| grant.granted_events.binary_search(&entry.name).is_ok())
-                    .collect::<Vec<_>>();
+                let tools = manifest.tools.iter().collect::<Vec<_>>();
+                let events = if supports_events {
+                    manifest.visible_events().iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 if tools.len() > INLINE_TOOL_THRESHOLD {
-                    let index = if wildcard && events.len() == manifest.visible_events().len() {
-                        Some(directory.join("index.md"))
-                    } else {
-                        let component = installation_component(id);
-                        let index = schema::render_index(
-                            id,
-                            description,
-                            &directory,
-                            tools.iter().copied(),
-                            events.iter().copied(),
-                        );
-                        match write_scoped_index(&root, &component, &index) {
-                            Ok(index) => {
-                                scoped.insert(component);
-                                Some(index)
-                            }
-                            Err(error) => {
-                                tracing::warn!(id, %error, "could not publish scoped MCP index");
-                                None
-                            }
-                        }
-                    };
-                    let _ = write!(content, "  - {} exposed tools", tools.len());
-                    match index {
-                        Some(index) => {
-                            let _ = writeln!(
-                                content,
-                                "; read {} for tool names and schemas.",
-                                path_code(&index)
-                            );
-                        }
-                        None => content.push_str(
-                            "; use `holon connector tools` with this connector ID to inspect them.\n",
-                        ),
-                    }
+                    let index = directory.join("index.md");
+                    let _ = writeln!(
+                        content,
+                        "  - {} exposed tools; read {} for tool names and schemas.",
+                        tools.len(),
+                        path_code(&index)
+                    );
                 } else {
                     append_entries(
                         &mut content,
@@ -115,21 +83,19 @@ pub(super) fn render(
                 }
                 append_entries(
                     &mut content,
-                    "Bound events (`holon inbox sub add`)",
+                    "Available events (subscribe with `holon inbox sub add` or `holon inbox follow-pr`)",
                     &directory.join("events"),
                     &events,
                 );
-            } else if !grant.granted_tools.is_empty() {
-                let tools = names(&grant.granted_tools);
-                let _ = writeln!(content, "  - Configured tool exposure: {tools}. Run `holon connector tools` with this connector ID to fetch tool schemas.");
+            } else {
+                content.push_str("  - Connector access enabled. Run `holon connector tools` with this connector ID to fetch tool schemas.\n");
             }
-            if !grant.granted_events.is_empty()
+            if supports_events
                 && manifest
                     .as_ref()
                     .is_none_or(|manifest| manifest.events_state == EventsState::NotEnumerated)
             {
-                let events = names(&grant.granted_events);
-                let _ = writeln!(content, "  - Configured event bindings: {events}. Ask the operator to run `holon config connector sync` for event schemas.");
+                content.push_str("  - Event catalog not yet synced. Ask the operator to run `holon config connector sync` for event schemas.\n");
             }
         }
     }
@@ -138,16 +104,8 @@ pub(super) fn render(
         return None;
     }
     Some(format!(
-        "## Bound Connectors\n\nOnly exposed tools are listed. Read the tool schema before first use. Call with `holon connector call <connector_id> <tool_name> --args-stdin` and pass a JSON object on stdin.\n{content}"
+        "## Bound Connectors\n\nConnector access lets you use a connector's declared tools and events, but does not automatically deliver events. Read the tool schema before first use and call tools with `holon connector call <connector_id> <tool_name> --args-stdin` passing a JSON object on stdin. When you need to track a repository or PR, create, inspect, update, or remove your own subscriptions with `holon inbox sub` or `holon inbox follow-pr`.\n{content}"
     ))
-}
-
-fn names(values: &[String]) -> String {
-    values
-        .iter()
-        .map(|name| code(name))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn append_entries(content: &mut String, label: &str, dir: &Path, entries: &[&Entry]) {
@@ -235,34 +193,6 @@ fn scoped_index_lock(home: &Path, agent_id: &str) -> Result<File> {
     let lock = scoped_index_lock_file(home, agent_id)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     Ok(lock)
-}
-
-fn write_scoped_index(root: &Path, component: &str, content: &str) -> Result<PathBuf> {
-    let holon = root.parent().expect("scoped MCP root has a parent");
-    let directory = root.join(component);
-    for path in [holon, root, &directory] {
-        match fs::create_dir(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        ensure!(
-            real_dir(path),
-            "scoped MCP index parent is not a real directory"
-        );
-    }
-    let index = directory.join("index.md");
-    if index
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.is_file())
-        && fs::read(&index).is_ok_and(|old| old == content.as_bytes())
-    {
-        return Ok(index);
-    }
-    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
-    staged.write_all(content.as_bytes())?;
-    staged.persist(&index)?;
-    Ok(index)
 }
 
 fn remove_unused_indexes(root: &Path, scoped: &BTreeSet<String>) {

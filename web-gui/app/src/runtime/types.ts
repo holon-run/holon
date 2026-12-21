@@ -790,10 +790,15 @@ export interface ConnectorBindingEventScope {
   allowedDelivery: string[];
 }
 
+export type ConnectorAccessSource = "canonical" | "legacy_migrated";
+export type ConnectorAccessScope = "direct" | "inherited" | "direct_and_inherited";
+
 export interface ConnectorBindingSummary {
   agentId: string;
   tools: string[];
   events: ConnectorBindingEventScope[];
+  source?: ConnectorAccessSource;
+  accessScope?: ConnectorAccessScope;
 }
 
 export interface ConnectorCachedCatalogItem {
@@ -1125,6 +1130,8 @@ export interface AgentConnectorSummary {
   hasCredentialProfile: boolean;
   grantedTools: string[];
   grantedEvents: string[];
+  source?: ConnectorAccessSource;
+  accessScope?: ConnectorAccessScope;
 }
 
 export interface AgentConnectorToolSummary {

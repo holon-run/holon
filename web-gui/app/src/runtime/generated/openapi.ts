@@ -2909,6 +2909,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connectors/normalize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Normalize connector access configuration
+         * @description Idempotently materialize legacy connector bindings into canonical connectors.access on disk through an audited configuration transaction without deleting legacy bindings.
+         */
+        post: operations["normalizeConnectors"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connectors/{connector_id}": {
         parameters: {
             query?: never;
@@ -8504,6 +8524,11 @@ export interface components {
         /** ConnectorDefinitionShowResponse */
         ConnectorDefinitionShowResponse: {
             bindings: {
+                /**
+                 * @description Whether this access row is direct or inherited via `"*"`.
+                 * @enum {string|null}
+                 */
+                access_scope?: "direct" | "inherited" | "direct_and_inherited" | null;
                 agent_id: string;
                 events: {
                     allowed_argument_keys: string[];
@@ -8514,6 +8539,11 @@ export interface components {
                     allowed_delivery: string[];
                     event_name: string;
                 }[];
+                /**
+                 * @description Effective projection source (`canonical` or `legacy_migrated`).
+                 * @enum {string|null}
+                 */
+                source?: "canonical" | "legacy_migrated" | null;
                 tools: string[];
             }[];
             /** @description Locally cached tool/event catalog summary from `$HOLON_HOME/connectors/<id>/manifest.json`. */
@@ -8868,6 +8898,22 @@ export interface components {
         /** ConnectorLaunchApprovalRequest */
         ConnectorLaunchApprovalRequest: {
             allow_launch: boolean;
+        };
+        /** ConnectorNormalizeResponse */
+        ConnectorNormalizeResponse: {
+            /** Format: uint */
+            access_count: number;
+            already_canonical: boolean;
+            changed: boolean;
+            /** Format: uint */
+            legacy_binding_count: number;
+            normalized: boolean;
+            /**
+             * @description Effective projection source for a connector access row.
+             * @enum {string}
+             */
+            source: "canonical" | "legacy_migrated";
+            warning?: string | null;
         };
         /** PackageExportResponse */
         ConnectorPackageExportResponse: {
@@ -12430,10 +12476,20 @@ export interface components {
         McpInstallationListResponse: {
             agent_id: string;
             items: {
+                /**
+                 * @description Whether access is granted directly, inherited via `"*"`, or both.
+                 * @enum {string|null}
+                 */
+                access_scope?: "direct" | "inherited" | "direct_and_inherited" | null;
                 connector_id: string;
                 granted_events: string[];
                 granted_tools: string[];
                 has_credential_profile: boolean;
+                /**
+                 * @description Effective projection source (`canonical` or `legacy_migrated`).
+                 * @enum {string|null}
+                 */
+                source?: "canonical" | "legacy_migrated" | null;
                 transport: string;
             }[];
             ok: boolean;
@@ -23341,6 +23397,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorSyncResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    normalizeConnectors: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorNormalizeResponse"];
                 };
             };
             /** @description Client error JSON response. */

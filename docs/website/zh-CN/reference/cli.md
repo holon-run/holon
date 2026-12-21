@@ -1134,9 +1134,11 @@ holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] doctor [BINDING_ID]
 holon inbox sub [--agent ID] remove <BINDING_ID>
 holon inbox subscribe <EVENT_NAME> ...
+holon inbox follow-pr <OWNER/REPO#NUMBER> [--connector ID] [--agent ID]
 ```
 
 `holon inbox` 用于读取 Agent 的持久化收件箱账本，并管理专用收件箱 Webhook 绑定与 MCP 事件订阅。
+`holon inbox status` 会聚合展示收件箱水位、可用 connector access 与活跃订阅。`holon inbox follow-pr OWNER/REPO#NUMBER` 要求目标 Agent 已有 connector access，仅创建或复用精确的 `github.pr.activity` 与 `github.pr.checks_settled` 两条窄订阅；配置冲突时报错，部分失败时回滚本次新建项。
 省略 `--agent <AGENT>` 时，Agent 子进程模式默认作用于调用方自身（格式异常的
 `HOLON_CALLER_*` 环境变量会按 fail-closed 拒绝），操作者模式默认作用于已配置的默认
 Agent。显式目标优先；`webhook` 子命令要求目标 Agent 具备

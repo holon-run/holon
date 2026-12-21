@@ -808,6 +808,7 @@ pub fn router(state: AppState) -> Router {
         // fail-closed single-change audit.
         .route("/control/connectors", get(connectors::definitions_list))
         .route("/control/connectors", post(connectors::sync_shared))
+        .route("/control/connectors/normalize", post(connectors::normalize))
         .route(
             "/control/connectors/{connector_id}",
             get(connectors::definition_show)

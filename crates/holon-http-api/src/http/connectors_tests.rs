@@ -222,7 +222,7 @@ async fn caller_declaration_changes_audit_but_not_the_outcome() {
     assert_eq!(response.status(), StatusCode::OK);
 
     let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
-    assert_eq!(stored.connectors.bindings.len(), 2);
+    assert_eq!(stored.connectors.access.as_deref().unwrap().len(), 2);
 
     let intent_a = assert_write_audit(
         &audit_events(&state, Some("agent-a")),
@@ -267,8 +267,9 @@ async fn unbinding_one_agent_leaves_other_bindings_intact() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["unbound"], true);
     let stored = load_persisted_config_at(&home.path().join("config.json")).unwrap();
-    assert_eq!(stored.connectors.bindings.len(), 1);
-    assert_eq!(stored.connectors.bindings[0].agent_id, "agent-a");
+    let access = stored.connectors.access.as_deref().unwrap();
+    assert_eq!(access.len(), 1);
+    assert_eq!(access[0].agent_id, "agent-a");
 }
 
 #[tokio::test]
@@ -298,15 +299,19 @@ async fn binding_audits_scopes_on_bind_and_unbind_without_argument_values() {
         .filter(|event| event.kind == "connector_binding_write")
         .collect();
     assert_eq!(intents.len(), 2);
+    let bind_intent = intents
+        .iter()
+        .find(|intent| intent.data["operation"] == "bind")
+        .unwrap();
+    assert_eq!(bind_intent.data["tools"], serde_json::json!(["read"]));
+    let scopes = bind_intent.data["event_scopes"].as_array().unwrap();
+    assert!(scopes.contains(&serde_json::json!({
+        "event_name": "notice", "allowed_argument_keys": ["repo"], "allowed_delivery": ["poll"]
+    })));
+    assert!(scopes.contains(&serde_json::json!({
+        "event_name": "activity", "allowed_argument_keys": [], "allowed_delivery": ["poll", "stream"]
+    })));
     for intent in intents {
-        assert_eq!(intent.data["tools"], serde_json::json!(["read"]));
-        let scopes = intent.data["event_scopes"].as_array().unwrap();
-        assert!(scopes.contains(&serde_json::json!({
-            "event_name": "notice", "allowed_argument_keys": ["repo"], "allowed_delivery": ["poll"]
-        })));
-        assert!(scopes.contains(&serde_json::json!({
-            "event_name": "activity", "allowed_argument_keys": [], "allowed_delivery": ["poll", "stream"]
-        })));
         assert!(!intent.data.to_string().contains("private-test-value"));
     }
 }
@@ -655,10 +660,10 @@ async fn definition_show_returns_editable_config_env_bindings_and_cached_catalog
         show_body["definition"]["exclusive_keys"],
         serde_json::json!(["gh:org"])
     );
-    assert_eq!(
-        show_body["bindings"][0]["events"][0]["allowed_arguments"],
-        serde_json::json!({"repo": "holon-run/holon"})
-    );
+    assert_eq!(show_body["bindings"][0]["agent_id"], "agent-a");
+    assert_eq!(show_body["bindings"][0]["tools"], serde_json::json!(["*"]));
+    assert_eq!(show_body["bindings"][0]["source"], "canonical");
+    assert_eq!(show_body["bindings"][0]["access_scope"], "direct");
     assert_eq!(show_body["catalog"]["synced"], true);
     assert_eq!(show_body["catalog"]["server_name"], "agentinbox-github-mcp");
     assert_eq!(show_body["catalog"]["server_version"], "1.2.3");
@@ -782,4 +787,180 @@ async fn legacy_poll_scope_converges_shared_and_preserves_explicit_per_agent_acr
     assert!(persisted.connectors.instances["gh-isolated"].forces_isolated_polling());
     assert!(!persisted.connectors.instances["gh-shared"].forces_isolated_polling());
     assert!(!persisted.connectors.instances["gh-new"].forces_isolated_polling());
+}
+
+#[tokio::test]
+async fn legacy_read_projects_without_disk_write_and_normalize_is_audited_and_idempotent() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let config_path = crate::config::persisted_config_path(home.path());
+    let legacy_json = serde_json::json!({
+        "connectors": {
+            "instances": {
+                "github-work": {
+                    "enabled": true,
+                    "transport": "stdio",
+                    "program": "github-mcp"
+                }
+            },
+            "bindings": [
+                {
+                    "agent_id": "agent-a",
+                    "connector_id": "github-work",
+                    "tools": ["get_pr"],
+                    "events": [{ "event_name": "github.pr.activity", "allowed_delivery": ["poll"] }]
+                },
+                {
+                    "agent_id": "*",
+                    "connector_id": "github-work",
+                    "tools": [],
+                    "events": [{ "event_name": "github.pr.checks_settled" }]
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let before_bytes = config_bytes(&home);
+
+    let app = router(state.clone());
+
+    // Read-only GET must not modify config.json on disk and must project source=legacy_migrated.
+    let (status, show) =
+        request_json(&app, "GET", "/api/control/connectors/github-work", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        config_bytes(&home),
+        before_bytes,
+        "GET must have no disk side effects"
+    );
+    let bindings = show["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().all(|b| b["source"] == "legacy_migrated"));
+
+    // Explicit normalize atomically materializes canonical connectors.access while retaining legacy bindings.
+    let (status, norm) =
+        request_json(&app, "POST", "/api/control/connectors/normalize", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(norm["normalized"], true);
+    assert_eq!(norm["changed"], true);
+    assert_eq!(norm["already_canonical"], false);
+    assert_eq!(norm["access_count"], 2);
+    assert_eq!(norm["legacy_binding_count"], 2);
+    assert_eq!(norm["source"], "canonical");
+    assert!(norm["warning"]
+        .as_str()
+        .is_some_and(|w| w.contains("source=legacy_migrated")));
+
+    let persisted = load_persisted_config_at(&config_path).unwrap();
+    assert_eq!(persisted.connectors.access.as_deref().unwrap().len(), 2);
+    assert_eq!(
+        persisted.connectors.bindings.len(),
+        2,
+        "legacy bindings preserved on disk"
+    );
+
+    // Second normalize is idempotent.
+    let (status, norm2) =
+        request_json(&app, "POST", "/api/control/connectors/normalize", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(norm2["changed"], false);
+    assert_eq!(norm2["already_canonical"], true);
+    assert_eq!(norm2["source"], "canonical");
+
+    // Subsequent GET reports source=canonical.
+    let (status, show_after) =
+        request_json(&app, "GET", "/api/control/connectors/github-work", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(show_after["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["source"] == "canonical"));
+}
+
+#[tokio::test]
+async fn normalize_fails_closed_without_half_migrated_state_when_audit_unavailable() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let config_path = crate::config::persisted_config_path(home.path());
+    let legacy_json = serde_json::json!({
+        "connectors": {
+            "instances": {
+                "github-work": { "enabled": true, "transport": "stdio", "program": "github-mcp" }
+            },
+            "bindings": [
+                { "agent_id": "agent-a", "connector_id": "github-work", "tools": ["get_pr"] }
+            ]
+        }
+    });
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let before = config_bytes(&home);
+
+    drop_audit_events_table(&state);
+    let app = router(state.clone());
+
+    let (status, body) =
+        request_json(&app, "POST", "/api/control/connectors/normalize", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["code"], "audit_unavailable");
+    assert_eq!(config_bytes(&home), before);
+}
+
+#[tokio::test]
+async fn partial_unbind_is_rejected_and_full_unbind_never_readmits_legacy_bindings() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let config_path = crate::config::persisted_config_path(home.path());
+    let legacy_json = serde_json::json!({
+        "connectors": {
+            "instances": {
+                "github-work": { "enabled": true, "transport": "stdio", "program": "github-mcp" }
+            },
+            "bindings": [
+                { "agent_id": "agent-a", "connector_id": "github-work", "tools": ["get_pr"] }
+            ]
+        }
+    });
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let app = router(state.clone());
+
+    let (status, body) = request_json(
+        &app,
+        "DELETE",
+        "/api/control/agents/agent-a/connectors/github-work/binding",
+        Some(r#"{"tools":["get_pr"],"events":[]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("connector-wide"));
+
+    let (status, body) = request_json(
+        &app,
+        "DELETE",
+        "/api/control/agents/agent-a/connectors/github-work/binding",
+        Some(r#"{"tools":[],"events":[]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["unbound"], true);
+
+    let persisted = load_persisted_config_at(&config_path).unwrap();
+    assert_eq!(persisted.connectors.access, Some(Vec::new()));
+    assert_eq!(persisted.connectors.bindings.len(), 1);
+    assert!(!persisted
+        .connectors
+        .has_connector_access("agent-a", "github-work"));
 }

@@ -894,6 +894,7 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
 
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_fs_delivery("default", "fs-main", &["push", "poll"]),
             grant_fs_delivery("default", "fs-renamed", &["push"]),
@@ -977,13 +978,14 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
     assert!(matches!(err_tenant, McpHostError::GrantDenied(_)));
     assert_fs_no_secret_leaked(&err_tenant.to_string(), "feishu tenant-only error");
 
-    // Poll-only grant -> rejected!
+    // Explicit poll delivery request against an exclusive push source -> rejected!
     let err_poll_only = host
         .mcp_add_subscription(
             "poll-only-agent",
             McpSubscriptionAddRequest {
                 event_name: "feishu.mentions".to_owned(),
                 connector_id: Some("fs-main".to_owned()),
+                delivery: Some(McpDeliveryPreference::Poll),
                 ..Default::default()
             },
         )
@@ -993,6 +995,19 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
         err_poll_only,
         McpHostError::UnsupportedCapability(_)
     ));
+    // Agent without connector access -> rejected before RPC or WS open!
+    let err_no_access = host
+        .mcp_add_subscription(
+            "no-access-agent",
+            McpSubscriptionAddRequest {
+                event_name: "feishu.mentions".to_owned(),
+                connector_id: Some("fs-main".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_no_access, McpHostError::SourceUnavailable(_)));
     assert_eq!(mock.ws_discover_count(), 0);
     assert_eq!(mock.total_ws_connections(), 0);
 
@@ -1068,6 +1083,7 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
 
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_fs_delivery("*", "fs-bot-a", &["push"]),
             grant_fs_delivery("alias-agent", "fs-bot-a-alias", &["push"]),
@@ -1574,6 +1590,7 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![grant_fs_delivery("*", "fs-rec", &["push"])],
     };
     let host = build_fs_push_host(
@@ -2042,6 +2059,7 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     );
     let connectors = ConnectorConfigFile {
         instances,
+        access: None,
         bindings: vec![
             grant_fs_delivery("default", "fs-mig", &["poll", "push"]),
             grant_fs_delivery("peer-alias-agent", "fs-peer-alias", &["poll"]),

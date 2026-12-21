@@ -2523,6 +2523,8 @@ describe("connector and credential control client methods", () => {
                 has_credential_profile: true,
                 granted_tools: ["list_issues"],
                 granted_events: ["pr_review"],
+                source: "legacy_migrated",
+                access_scope: "direct_and_inherited",
               },
             ],
           }),
@@ -2634,7 +2636,10 @@ describe("connector and credential control client methods", () => {
     expect((await client.syncConnectors("github"))[0]).toEqual({ connectorId: "github", synced: true });
     expect(await client.deleteConnector("github")).toEqual({ connectorId: "github", removed: true, removedBindings: 1 });
 
-    expect((await client.listAgentConnectors("agent-a"))[0].grantedTools).toEqual(["list_issues"]);
+    const agentConnectors = await client.listAgentConnectors("agent-a");
+    expect(agentConnectors[0].grantedTools).toEqual(["list_issues"]);
+    expect(agentConnectors[0].source).toBe("legacy_migrated");
+    expect(agentConnectors[0].accessScope).toBe("direct_and_inherited");
     expect((await client.upsertAgentConnectorBinding("agent-a", "github", { tools: ["*"], events: [] })).bound).toBe(true);
     expect((await client.removeAgentConnectorBinding("agent-a", "github")).unbound).toBe(true);
     expect((await client.syncAgentConnector("agent-a", "github"))[0].synced).toBe(true);

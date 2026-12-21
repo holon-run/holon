@@ -1508,6 +1508,12 @@
     "aliases": []
   },
   {
+    "path": "config.connector.normalize",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "config.connector.remove",
     "positionals": [
       {
@@ -3810,6 +3816,34 @@
       },
       {
         "long": "before",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.follow-pr",
+    "positionals": [
+      {
+        "name": "pr_ref",
+        "value_name": "OWNER/REPO#NUMBER",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
         "short": null,
         "default_value": null,
         "possible_values": null,

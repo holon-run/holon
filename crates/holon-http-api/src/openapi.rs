@@ -8,7 +8,7 @@ use crate::http::connectors::{
     ConnectorBindingWriteResponse, ConnectorDefinitionListResponse,
     ConnectorDefinitionRemoveResponse, ConnectorDefinitionShowResponse,
     ConnectorDefinitionWriteResponse, ConnectorEnabledRequest, ConnectorLaunchApprovalRequest,
-    ConnectorSyncRequest, ConnectorSyncResponse,
+    ConnectorNormalizeResponse, ConnectorSyncRequest, ConnectorSyncResponse,
 };
 use crate::http::inbox::{
     InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxBusinessKeyPage, InboxContextWindow,
@@ -225,6 +225,10 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ConnectorSyncResponse".into(),
         component_schema::<ConnectorSyncResponse>(),
+    );
+    schemas.insert(
+        "ConnectorNormalizeResponse".into(),
+        component_schema::<ConnectorNormalizeResponse>(),
     );
     schemas.insert(
         "HandshakeResponse".into(),

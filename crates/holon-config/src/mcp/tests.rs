@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn legacy_connector_config_reads_toml_and_json_and_writes_new_keys() {
+fn legacy_connector_config_reads_toml_and_json_and_projects_legacy_migrated_access() {
     let legacy_toml = r#"
 [mcp.installations.demo]
 transport = "streamable_http"
@@ -24,14 +24,34 @@ tools = ["list"]
     let from_toml: HolonConfigFile = toml::from_str(legacy_toml).unwrap();
     let from_json: HolonConfigFile = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(from_toml.connectors, from_json.connectors);
+    assert_eq!(
+        from_toml.connectors.effective_access_source(),
+        ConnectorAccessSource::LegacyMigrated
+    );
+    assert!(from_toml
+        .connectors
+        .legacy_migration_warning()
+        .is_some_and(|w| w.contains("source=legacy_migrated")));
+    // Legacy binding expands to connector-wide access (any tool on demo is admitted).
     assert!(from_toml
         .connectors
         .resolve_tool_binding("reader", "demo", "list")
         .is_ok());
     assert!(from_toml
         .connectors
+        .resolve_tool_binding("reader", "demo", "any_other_tool")
+        .is_ok());
+    assert!(from_toml
+        .connectors
         .resolve_tool_binding("other", "demo", "list")
         .is_err());
+    let listed = from_toml.connectors.list_bound_instances("reader");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].source,
+        Some(ConnectorAccessSource::LegacyMigrated)
+    );
+    assert_eq!(listed[0].access_scope, Some(ConnectorAccessScope::Direct));
     let json = serde_json::to_value(&from_json).unwrap();
     assert!(json.get("mcp").is_none());
     let binding = &json["connectors"]["bindings"][0];
@@ -253,7 +273,7 @@ fn advisory_argument_hints_do_not_gate_subscription_admission() {
 }
 
 #[test]
-fn unbound_event_and_delivery_mode_remain_denied() {
+fn unauthorized_agent_remains_denied_and_accessible_connector_allows_all_events_and_deliveries() {
     let cfg = sample_config();
     let args = json!({ "repo": "holon-run/holon" });
     assert!(matches!(
@@ -265,41 +285,142 @@ fn unbound_event_and_delivery_mode_remain_denied() {
         ),
         Err(McpBindingError::SourceUnavailable(_))
     ));
-    assert!(matches!(
-        cfg.resolve_event_binding(
-            "agent-1",
-            Some("github-work"),
-            "github.other.events",
-            args.as_object().unwrap(),
-        ),
-        Err(McpBindingError::SourceUnavailable(_))
-    ));
+    // Under connector-wide access, legacy per-event/per-delivery ceilings no
+    // longer restrict admission; MCP server EventDescriptor decides supported
+    // events and delivery modes.
     let resolved = cfg
         .resolve_event_binding(
             "agent-1",
             Some("github-work"),
-            "github.repo.events",
+            "github.other.events",
             args.as_object().unwrap(),
         )
         .unwrap();
     assert!(resolved.allows_delivery("poll"));
-    assert!(!resolved.allows_delivery("stream"));
+    assert!(resolved.allows_delivery("stream"));
+    assert!(resolved.allows_delivery("push"));
 }
 
 #[test]
-fn tool_grant_is_fail_closed() {
+fn tool_access_is_connector_wide_and_fail_closed_for_unauthorized_agents() {
     let cfg = sample_config();
     assert!(cfg
         .resolve_tool_binding("agent-1", "github-work", "get_pr")
         .is_ok());
-    assert!(matches!(
-        cfg.resolve_tool_binding("agent-1", "github-work", "delete_repo"),
-        Err(McpBindingError::GrantDenied(_))
-    ));
+    // Legacy narrowed tool list expands to connector-wide access for agent-1.
+    assert!(cfg
+        .resolve_tool_binding("agent-1", "github-work", "delete_repo")
+        .is_ok());
+    // Event-only legacy binding on github-personal also projects to connector-wide access.
+    assert!(cfg
+        .resolve_tool_binding("agent-1", "github-personal", "any_tool")
+        .is_ok());
+    // Unauthorized agent-2 remains denied.
     assert!(matches!(
         cfg.resolve_tool_binding("agent-2", "github-work", "get_pr"),
         Err(McpBindingError::GrantDenied(_))
     ));
+}
+
+#[test]
+fn canonical_access_is_sole_admission_source_even_when_empty_and_legacy_bindings_exist() {
+    let mut cfg = sample_config();
+    assert_eq!(
+        cfg.effective_access_source(),
+        ConnectorAccessSource::LegacyMigrated
+    );
+    // Materializing canonical access preserves legacy bindings on disk while switching source.
+    let report = cfg.materialize_access();
+    assert!(report.materialized);
+    assert!(!report.already_canonical);
+    assert_eq!(report.access_count, 2);
+    assert_eq!(report.legacy_binding_count, 2);
+    assert!(report
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("source=legacy_migrated")));
+    assert_eq!(cfg.bindings.len(), 2);
+    assert_eq!(
+        cfg.effective_access_source(),
+        ConnectorAccessSource::Canonical
+    );
+
+    // Second materialize is idempotent.
+    let second = cfg.materialize_access();
+    assert!(!second.materialized);
+    assert!(second.already_canonical);
+    assert!(second.warning.is_none());
+
+    // Emptying canonical access must NOT re-admit from legacy bindings, and
+    // serializes `"access": []` so reload preserves empty canonical access.
+    cfg.access = Some(Vec::new());
+    let serialized = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(serialized["access"], json!([]));
+    assert!(serialized["bindings"].as_array().unwrap().len() == 2);
+    let reloaded: ConnectorConfigFile = serde_json::from_value(serialized).unwrap();
+    assert!(reloaded.has_canonical_access());
+    assert!(reloaded.has_legacy_bindings());
+    assert!(!reloaded.is_legacy_migrated());
+    assert!(reloaded.effective_access().is_empty());
+    assert!(reloaded
+        .resolve_tool_binding("agent-1", "github-work", "get_pr")
+        .is_err());
+    assert!(reloaded
+        .resolve_event_binding(
+            "agent-1",
+            Some("github-work"),
+            "github.repo.events",
+            &serde_json::Map::new(),
+        )
+        .is_err());
+}
+
+#[test]
+fn canonical_access_classifies_direct_inherited_and_both_scopes() {
+    let mut cfg = sample_config();
+    cfg.access = Some(vec![
+        ConnectorAccessConfigFile {
+            agent_id: "agent-1".into(),
+            connector_id: "github-work".into(),
+        },
+        ConnectorAccessConfigFile {
+            agent_id: "*".into(),
+            connector_id: "github-work".into(),
+        },
+        ConnectorAccessConfigFile {
+            agent_id: "*".into(),
+            connector_id: "github-personal".into(),
+        },
+    ]);
+    assert_eq!(
+        cfg.access_scope_for("agent-1", "github-work"),
+        Some(ConnectorAccessScope::DirectAndInherited)
+    );
+    assert_eq!(
+        cfg.access_scope_for("agent-1", "github-personal"),
+        Some(ConnectorAccessScope::Inherited)
+    );
+    assert_eq!(
+        cfg.access_scope_for("agent-2", "github-work"),
+        Some(ConnectorAccessScope::Inherited)
+    );
+    let listed = cfg.list_bound_instances("agent-1");
+    assert_eq!(listed.len(), 2);
+    let personal = listed
+        .iter()
+        .find(|i| i.connector_id == "github-personal")
+        .unwrap();
+    let work = listed
+        .iter()
+        .find(|i| i.connector_id == "github-work")
+        .unwrap();
+    assert_eq!(personal.source, Some(ConnectorAccessSource::Canonical));
+    assert_eq!(personal.access_scope, Some(ConnectorAccessScope::Inherited));
+    assert_eq!(work.source, Some(ConnectorAccessSource::Canonical));
+    assert_eq!(
+        work.access_scope,
+        Some(ConnectorAccessScope::DirectAndInherited)
+    );
 }
 
 #[test]
