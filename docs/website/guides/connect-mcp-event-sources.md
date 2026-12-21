@@ -27,11 +27,13 @@ for external event sources and tools:
 - On-demand tool calls are proxied by the runtime host so agents can fetch
   context or send replies without holding raw API tokens or OAuth credentials
   in their shell environment.
-- Access is scoped per `(agent, connector)` binding and per granted event,
-  delivery mode, and tool name under `connectors.instances` and
-  `connectors.bindings` in `$HOLON_HOME/config.json`. Event
-  `allowed_arguments` values are advisory metadata, not an authorization
-  check.
+- Access uses a two-layer model under `$HOLON_HOME/config.json`: canonical
+  `connectors.access` grants connector-wide access per `(agent, connector)` to
+  all tools and events declared by a connector instance, while event
+  subscriptions (`holon inbox sub` / `holon inbox follow-pr`) are managed
+  separately and decide which events actually feed an agent's inbox. Connector
+  access alone does not start event delivery. Event `allowed_arguments` values
+  are advisory metadata, not an authorization check.
 
 Holon does not bundle connector plugins inside the runtime binary; official MCP
 stdio packages are published in the connector catalog at
