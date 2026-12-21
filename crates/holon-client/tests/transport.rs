@@ -5,6 +5,8 @@ use tokio::net::TcpListener;
 #[cfg(unix)]
 use holon_client::EventStreamRequest;
 #[cfg(unix)]
+use holon_domain::RuntimeErrorDomain;
+#[cfg(unix)]
 use std::time::Duration;
 #[cfg(unix)]
 use tempfile::tempdir;
@@ -174,5 +176,186 @@ async fn local_client_unix_event_stream_failure_does_not_retry_over_http() -> Re
         "unix event stream failure must not connect to the configured HTTP transport"
     );
     http_server.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+/// Serve one event-stream request over a unix socket. With `close` unset the
+/// server keeps the keep-alive connection open until the task is aborted, so
+/// only response framing can end the body.
+fn spawn_unix_event_stream_server(
+    listener: UnixListener,
+    response: String,
+    close: bool,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).await?;
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await?;
+        if !close {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn unix_event_stream_config(socket_dir: &tempfile::TempDir) -> Result<ConnectionConfig> {
+    Ok(ConnectionConfig {
+        home_dir: socket_dir.path().to_path_buf(),
+        default_agent_id: "default".into(),
+        socket_path: socket_dir.path().join("holon.sock"),
+        control_token: None,
+        http_addr: "127.0.0.1:9".into(),
+    })
+}
+
+#[cfg(unix)]
+fn chunked_response(head: &str, chunks: &[&str]) -> String {
+    let mut response = String::from(head);
+    for chunk in chunks {
+        response.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+    }
+    response.push_str("0\r\n\r\n");
+    response
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_client_unix_event_stream_decodes_content_length_error_on_keep_alive() -> Result<()> {
+    let socket_dir = tempdir()?;
+    let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
+    let body = serde_json::json!({
+        "ok": false,
+        "error": "conversation reset is required",
+        "code": "conversation_reset_required",
+        "hint": "restart from a fresh conversation snapshot",
+        "domain": "conflict",
+        "retryable": false,
+        "correlation": {"message_id": "msg_1", "turn_id": "turn_1"},
+        "context": {"conversation_id": "conv-1"},
+        "reason": "retention_gap",
+        "requested_seq": 41,
+    });
+    let body = serde_json::to_string(&body)?;
+    let response = format!(
+        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+        body.len()
+    );
+    let server = spawn_unix_event_stream_server(listener, response, false);
+
+    let started = std::time::Instant::now();
+    let error = LocalClient::new(unix_event_stream_config(&socket_dir)?)?
+        .stream_agent_events("default", EventStreamRequest::default())
+        .await
+        .err()
+        .expect("a 409 event stream response must be returned as an error");
+    server.abort();
+
+    let http = error
+        .downcast_ref::<LocalHttpError>()
+        .ok_or_else(|| anyhow::anyhow!("expected a decoded HTTP error, got {error:#}"))?;
+    assert_eq!(http.status_code, 409);
+    assert!(http.has_code("conversation_reset_required"));
+    assert_eq!(
+        http.hint.as_deref(),
+        Some("restart from a fresh conversation snapshot")
+    );
+    assert_eq!(http.domain, Some(RuntimeErrorDomain::Conflict));
+    assert_eq!(http.retryable, Some(false));
+    assert_eq!(http.correlation.message_id.as_deref(), Some("msg_1"));
+    assert_eq!(http.correlation.turn_id.as_deref(), Some("turn_1"));
+    assert!(http.message.contains("conversation reset is required"));
+    assert_eq!(
+        http.context.get("conversation_id").map(String::as_str),
+        Some("conv-1")
+    );
+    // Top-level envelope extensions such as the 409 `reason` are not surfaced
+    // by `LocalHttpError` on either transport; #5683 tracks that gap.
+    assert!(
+        !http.context.contains_key("reason"),
+        "extension preservation belongs to #5683"
+    );
+    assert!(
+        started.elapsed() < holon_client::TUI_LOCAL_NETWORK_POLICY.connect_timeout,
+        "the error must not wait for the stream open timeout"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_client_unix_event_stream_decodes_chunked_error_on_keep_alive() -> Result<()> {
+    let socket_dir = tempdir()?;
+    let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
+    let body = r#"{"ok":false,"error":"conversation cursor is malformed","code":"conversation_cursor_malformed"}"#;
+    let (first, second) = body.split_at(body.len() / 2);
+    let response = chunked_response(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+        &[first, second],
+    );
+    let server = spawn_unix_event_stream_server(listener, response, false);
+
+    let error = LocalClient::new(unix_event_stream_config(&socket_dir)?)?
+        .stream_agent_events("default", EventStreamRequest::default())
+        .await
+        .err()
+        .expect("a 400 event stream response must be returned as an error");
+    server.abort();
+
+    let http = error
+        .downcast_ref::<LocalHttpError>()
+        .ok_or_else(|| anyhow::anyhow!("expected a decoded HTTP error, got {error:#}"))?;
+    assert_eq!(http.status_code, 400);
+    assert!(http.has_code("conversation_cursor_malformed"));
+    assert!(http.message.contains("conversation cursor is malformed"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_client_unix_event_stream_decodes_unframed_error_at_connection_close() -> Result<()> {
+    let socket_dir = tempdir()?;
+    let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
+    let response = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"boom\",\"code\":\"internal_error\"}".to_string();
+    let server = spawn_unix_event_stream_server(listener, response, true);
+
+    let error = LocalClient::new(unix_event_stream_config(&socket_dir)?)?
+        .stream_agent_events("default", EventStreamRequest::default())
+        .await
+        .err()
+        .expect("a 500 event stream response must be returned as an error");
+    server.await??;
+
+    let http = error
+        .downcast_ref::<LocalHttpError>()
+        .ok_or_else(|| anyhow::anyhow!("expected a decoded HTTP error, got {error:#}"))?;
+    assert_eq!(http.status_code, 500);
+    assert!(http.has_code("internal_error"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_client_unix_event_stream_success_reads_chunked_events() -> Result<()> {
+    let socket_dir = tempdir()?;
+    let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
+    let frame = "data: {\"type\":\"message\",\"id\":\"m1\"}\n\n";
+    let response = chunked_response(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+        &[frame],
+    );
+    let server = spawn_unix_event_stream_server(listener, response, false);
+
+    let mut stream = LocalClient::new(unix_event_stream_config(&socket_dir)?)?
+        .stream_read_path("/agents/default/conversation/stream")
+        .await?;
+    let event = tokio::time::timeout(Duration::from_secs(5), stream.next_json()).await??;
+    server.abort();
+
+    assert_eq!(event["type"], "message");
+    assert_eq!(event["id"], "m1");
     Ok(())
 }
