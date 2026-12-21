@@ -2954,3 +2954,334 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
             .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
     }
 }
+
+// ---------------------------------------------------------------------------
+// #5646 phase two: `models-dev refresh|validate --json`
+// ---------------------------------------------------------------------------
+
+/// One-shot snapshot stub: answers a single request with `status` and `body`,
+/// then closes the connection. The refresh tests never reach upstream network.
+fn serve_snapshot_once(status: u16, body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind snapshot stub");
+    let url = format!(
+        "http://{}/api.json",
+        listener.local_addr().expect("snapshot stub address")
+    );
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("snapshot request");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            match socket.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let _ = write!(
+            socket,
+            "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    url
+}
+
+/// A loopback port with no listener, for an unreachable upstream.
+fn closed_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port probe");
+    listener
+        .local_addr()
+        .expect("closed port probe address")
+        .port()
+}
+
+/// `models-dev refresh --url` uses the default HTTP client, which honors
+/// proxy environment variables; the snapshot stub is always loopback.
+fn loopback_holon_command(home: &tempfile::TempDir) -> Command {
+    let mut command = isolated_holon_command(home);
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+struct ModelsDevFixture {
+    output: tempfile::TempDir,
+    input_dir: PathBuf,
+    supplement_copy: PathBuf,
+    snapshot: Value,
+}
+
+/// The checked-in inputs plus a scratch output directory, so a refresh never
+/// rewrites repository files.
+fn models_dev_fixture() -> ModelsDevFixture {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let output = tempfile::tempdir().expect("create models.dev output directory");
+    let supplement_copy = output.path().join("supplemental_catalog.json");
+    std::fs::copy(
+        repo.join("crates/holon-model-catalog/data/supplemental_catalog.json"),
+        &supplement_copy,
+    )
+    .expect("copy the supplement under test");
+    let snapshot = serde_json::from_slice(
+        &std::fs::read(repo.join("models.dev/snapshot.json")).expect("read checked-in snapshot"),
+    )
+    .expect("checked-in snapshot is JSON");
+    ModelsDevFixture {
+        output,
+        input_dir: repo.join("models.dev"),
+        supplement_copy,
+        snapshot,
+    }
+}
+
+fn utf8_path(path: &std::path::Path) -> String {
+    path.to_str().expect("UTF-8 fixture path").to_owned()
+}
+
+#[test]
+fn models_dev_validate_json_is_one_object_with_structured_warnings() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let fixture = models_dev_fixture();
+    let input_dir = utf8_path(&fixture.input_dir);
+    let leading = run_json(
+        &home,
+        &[
+            "--json",
+            "models-dev",
+            "validate",
+            "--input-dir",
+            &input_dir,
+        ],
+    );
+    let trailing = run_json(
+        &home,
+        &[
+            "models-dev",
+            "validate",
+            "--input-dir",
+            &input_dir,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        leading, trailing,
+        "leading and trailing --json name the same request"
+    );
+
+    let mut keys: Vec<&str> = leading
+        .as_object()
+        .expect("validate reports one result object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "artifact_model_count",
+            "mapped_providers",
+            "stale_mappings",
+            "supplement_model_count",
+            "unmapped_upstream_providers",
+            "valid",
+            "warnings",
+        ]
+    );
+    assert_eq!(leading["valid"], json!(true));
+    assert!(leading["artifact_model_count"]
+        .as_u64()
+        .is_some_and(|count| count > 0));
+    let warnings = leading["warnings"]
+        .as_array()
+        .expect("warnings is always an array");
+    assert_eq!(
+        leading["stale_mappings"],
+        json!(warnings.len()),
+        "every stale mapping is reported as a warning"
+    );
+    for warning in warnings {
+        assert_eq!(warning["code"], json!("stale_mapping"));
+        assert!(warning["models_dev_id"].is_string());
+        assert!(warning["holon_provider_id"].is_string());
+    }
+
+    // Without `--json` the human summary is unchanged and stdout stays text.
+    let output = isolated_holon_command(&home)
+        .args(["models-dev", "validate", "--input-dir", &input_dir])
+        .output()
+        .expect("run holon models-dev validate");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.starts_with("Artifact valid ("), "{stdout}");
+}
+
+#[test]
+fn models_dev_refresh_json_reports_stale_mappings_as_warnings() {
+    use holon::model_catalog::models_dev::{
+        supplement::AUTO_SUPPLEMENT_PROVIDERS, ProviderMapping,
+    };
+
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let fixture = models_dev_fixture();
+    let output_dir = utf8_path(&fixture.output.path().join("models.dev"));
+    let supplement = utf8_path(&fixture.supplement_copy);
+    let refresh = |url: &str| {
+        let args = [
+            "models-dev",
+            "refresh",
+            "--json",
+            "--url",
+            url,
+            "--output-dir",
+            &output_dir,
+            "--supplement-path",
+            &supplement,
+        ];
+        let output = loopback_holon_command(&home)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("run holon {args:?}: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "holon {args:?} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        // Progress is a diagnostic: stdout holds only the result object.
+        assert!(
+            stderr.contains("Fetching models.dev snapshot"),
+            "progress belongs on stderr: {stderr}"
+        );
+        serde_json::from_str::<Value>(&stdout).unwrap_or_else(|error| {
+            panic!("stdout should be one JSON object for {args:?}: {error}\n{stdout}")
+        })
+    };
+
+    // The checked-in snapshot is the upstream shape: the top-level object
+    // maps provider IDs to providers. Its stale count is the baseline, so the
+    // test does not depend on which mappings an upstream refresh retires.
+    let current = refresh(&serve_snapshot_once(200, fixture.snapshot.to_string()));
+    assert_eq!(current["valid"], json!(true), "{current}");
+    let baseline_stale = current["stale_mappings"]
+        .as_u64()
+        .expect("stale_mappings is a count");
+    let current_warnings = current["warnings"]
+        .as_array()
+        .expect("warnings is always an array");
+    assert_eq!(current_warnings.len() as u64, baseline_stale, "{current}");
+
+    // A stale mapping is a dead Holon mapping, not a failed generation.
+    // Drop a mapped provider that the supplement does not draft from: a
+    // retained supplement model losing its upstream provider fails the
+    // refresh for a different reason.
+    let stale = ProviderMapping::default_mappings()
+        .iter()
+        .map(|mapping| mapping.models_dev_id.as_str())
+        .find(|id| fixture.snapshot.get(*id).is_some() && !AUTO_SUPPLEMENT_PROVIDERS.contains(id))
+        .expect("a mapped provider outside the supplement allowlist")
+        .to_owned();
+    let mut snapshot = fixture.snapshot.clone();
+    assert!(
+        snapshot
+            .as_object_mut()
+            .expect("snapshot providers")
+            .remove(stale.as_str())
+            .is_some(),
+        "{stale} is in the checked-in snapshot"
+    );
+    let value = refresh(&serve_snapshot_once(200, snapshot.to_string()));
+    assert_eq!(value["valid"], json!(true), "{value}");
+    assert_eq!(
+        value["stale_mappings"],
+        json!(baseline_stale + 1),
+        "{value}"
+    );
+    let warnings = value["warnings"]
+        .as_array()
+        .expect("warnings is always an array");
+    assert_eq!(warnings.len() as u64, baseline_stale + 1, "{value}");
+    assert!(warnings
+        .iter()
+        .all(|warning| warning["code"] == json!("stale_mapping")));
+    let warning = warnings
+        .iter()
+        .find(|warning| warning["models_dev_id"] == json!(stale))
+        .unwrap_or_else(|| panic!("the removed provider is reported: {value}"));
+    assert!(warning["holon_provider_id"].is_string());
+    assert_eq!(
+        value["paths"]["artifact"],
+        json!(fixture
+            .output
+            .path()
+            .join("models.dev")
+            .join("artifact.json")),
+        "generated files land in the requested output directory"
+    );
+}
+
+#[test]
+fn models_dev_json_failures_exit_non_zero_without_a_partial_result() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let fixture = models_dev_fixture();
+    let empty_input = tempfile::tempdir().expect("create empty models.dev input");
+    let validate = isolated_holon_command(&home)
+        .args([
+            "models-dev",
+            "validate",
+            "--json",
+            "--input-dir",
+            &utf8_path(empty_input.path()),
+        ])
+        .output()
+        .expect("run holon models-dev validate");
+    assert_eq!(validate.status.code(), Some(1));
+    assert!(
+        validate.stdout.is_empty(),
+        "a failed validation must not print a result: {}",
+        String::from_utf8_lossy(&validate.stdout)
+    );
+
+    let output_dir = utf8_path(&fixture.output.path().join("models.dev"));
+    let supplement = utf8_path(&fixture.supplement_copy);
+    let url = format!("http://127.0.0.1:{}/api.json", closed_loopback_port());
+    let refresh = loopback_holon_command(&home)
+        .args([
+            "models-dev",
+            "refresh",
+            "--json",
+            "--url",
+            &url,
+            "--output-dir",
+            &output_dir,
+            "--supplement-path",
+            &supplement,
+        ])
+        .output()
+        .expect("run holon models-dev refresh");
+    assert_eq!(refresh.status.code(), Some(1));
+    assert!(
+        refresh.stdout.is_empty(),
+        "a failed refresh must not print a result: {}",
+        String::from_utf8_lossy(&refresh.stdout)
+    );
+    let canonical = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/holon-model-catalog/data/supplemental_catalog.json"),
+    )
+    .expect("read canonical supplement");
+    assert_eq!(
+        std::fs::read(&fixture.supplement_copy).expect("read supplement copy"),
+        canonical,
+        "a failed refresh leaves the supplement untouched"
+    );
+}

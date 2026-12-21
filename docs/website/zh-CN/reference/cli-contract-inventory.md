@@ -35,7 +35,7 @@ order: 11
 | 命令解析器 | 由 Clap 派生的命令树，根级带 `--help` 和 `--version`。 | `stable` | 命令名和标志名是价值最高的 CLI 契约。 |
 | 帮助文本 | 人类可读的 Clap 输出。 | `experimental` | 对用户有用；不应把确切的间距和措辞当作机器可读。 |
 | 错误 | 由二进制运行时渲染的 Clap 校验错误或 `anyhow` 错误。 | `experimental` | 在宣布稳定前，退出码形态需要明确的测试。 |
-| JSON 输出 | 面向脚本的 JSON 命令通过共享的 `print_json` 路径向 stdout 打印美化 JSON。 | `experimental` | JSON 字段形态通常来自运行时/控制平面结构体，需要与 API 清册对齐。 |
+| JSON 输出 | 面向脚本的 JSON 命令通过共享的 `print_json` 路径向 stdout 打印美化 JSON。 | `experimental` | JSON 字段形态通常来自运行时/控制平面结构体，需要与 API 清册对齐。顶层全局 `--json` 可以写在子命令之前或之后；本身就输出原生 JSON 的命令（`prompt`、`tail`、`transcript`、`control`）接受该标志，但不改变输出形态。 |
 | 人类输出 | `run`、`solve`、`serve`、`debug latency`、`debug prompt` 以及部分 debug/export 命令向 stdout 输出人类文本。 | `experimental` | 除非命令有意面向脚本，否则不要对完整措辞做快照。 |
 | stderr | tracing 日志、Clap 错误、凭据提示以及部分 provider/运行时诊断。 | `experimental` | 凭据提示有意写到 stderr。 |
 | stdin | 目前只有 `config credentials set --stdin` 从 stdin 读取。 | `stable` 候选 | 交互细节需要专门的测试。 |
@@ -127,10 +127,10 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
-| `holon prompt` | `<TEXT>` | `--agent <AGENT>` | JSON 控制平面 prompt 响应 | `experimental` | 轻量 prompt 路径；响应形态属于控制平面 API 清册。 |
-| `holon tail`（默认） | none | `--limit <LIMIT>` 默认 `20`；`--agent <AGENT>` | JSON 近期 brief 快照 | `stable` 候选 | 保留现有 brief 快照契约；显式观测属于下列独立的实验性契约。 |
-| `holon tail`（显式观测） | none | `--include-progress`；`--follow`；`--cursor <CURSOR>`；`--timeout-ms <TIMEOUT_MS>` 默认 `5000`；`--max-events <MAX_EVENTS>` 默认 `100`；`--max-bytes <MAX_BYTES>` 默认 `65536`；`--limit <LIMIT>` 默认 `20`；`--agent <AGENT>` | NDJSON 观测记录，最后附带包含游标、停止原因、记录数和运行状态的 `end` 回执 | `experimental` | `--include-progress` 或 `--follow` 选择 NDJSON；仅 `--follow` 时跟踪 brief。游标要求 follow。整个操作的截止时间：1–30000 ms；记录预算：1–1000，不含最终回执；序列化字节预算：4096–1048576，含回执。要求 `agents.conversation-read.v1`；reset/gap 后须重新读取快照。读取不唤醒 agent、不消费任务结果，观测不等同于等待任务完成。 |
-| `holon transcript` | none | `--limit <LIMIT>` 默认 `50`；`--agent <AGENT>` | JSON transcript 条目 | `stable` 候选 | transcript 条目的稳定性需要 API 清册。 |
+| `holon prompt` | `<TEXT>` | `--agent <AGENT>`；`--json` | JSON 控制平面 prompt 响应 | `experimental` | 轻量 prompt 路径；响应形态属于控制平面 API 清册。 |
+| `holon tail`（默认） | none | `--limit <LIMIT>` 默认 `20`；`--agent <AGENT>`；`--json` | JSON 近期 brief 快照 | `stable` 候选 | 保留现有 brief 快照契约；显式观测属于下列独立的实验性契约。 |
+| `holon tail`（显式观测） | none | `--include-progress`；`--follow`；`--cursor <CURSOR>`；`--timeout-ms <TIMEOUT_MS>` 默认 `5000`；`--max-events <MAX_EVENTS>` 默认 `100`；`--max-bytes <MAX_BYTES>` 默认 `65536`；`--limit <LIMIT>` 默认 `20`；`--agent <AGENT>`；`--json` | NDJSON 观测记录，最后附带包含游标、停止原因、记录数和运行状态的 `end` 回执 | `experimental` | `--include-progress` 或 `--follow` 选择 NDJSON；仅 `--follow` 时跟踪 brief。游标要求 follow。整个操作的截止时间：1–30000 ms；记录预算：1–1000，不含最终回执；序列化字节预算：4096–1048576，含回执。要求 `agents.conversation-read.v1`；reset/gap 后须重新读取快照；停止原因为 `reset_required` 时退出码为 `1`，`end` 回执仍保留在 stdout 作为诊断。读取不唤醒 agent、不消费任务结果，观测不等同于等待任务完成。 |
+| `holon transcript` | none | `--limit <LIMIT>` 默认 `50`；`--agent <AGENT>`；`--json` | JSON transcript 条目 | `stable` 候选 | transcript 条目的稳定性需要 API 清册。 |
 | `holon task run` | `<SUMMARY>` | 必填 `--cmd <CMD>`；`--workdir <WORKDIR>`；`--shell <SHELL>`；`--login <true\|false>`；`--tty`；`--yield-time-ms <MS>`；`--max-output-tokens <N>`；`--agent <AGENT>` | 美化 JSON 控制平面响应 | `experimental` | 通过控制平面创建命令任务。 |
 | `holon task status` | `<TASK_ID>` | `--agent <AGENT>` | 美化 JSON `TaskStatusSnapshot` | `experimental` | 通过任务状态 API 读取任务生命周期状态。 |
 | `holon task input` | `<TASK_ID>` | 必填 `--text <TEXT>`；`--agent <AGENT>` | 美化 JSON `TaskInputResult` | `experimental` | 向命令任务 stdin/TTY 或受监督子 Agent 的后续输入发送可信操作者文本。 |
@@ -170,7 +170,7 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 | `holon agent send` | `<TARGET_AGENT_ID> [MESSAGE]` | `--stdin`；`--from <AGENT_ID>`；`--forward`；`--reply-context-id <ID>`；`--correlation-id <ID>`；`--idempotency-key <KEY>`；`--output auto\|json\|text` | `AgentMessageDeliveryReceipt` JSON 或摘要文本 | `experimental` | 对齐 `SendAgentMessage`；保留发送方 Agent 身份与继承权限，不提权为 Operator。 |
 | `holon agent invoke` | `[MESSAGE]` | `--stdin`；`--from <AGENT_ID>`；`--agent <AGENT_ID>` \| `--new-subagent`；`--reply-timeout-ms <MS>`；`--template <TEMPLATE>`；`--name <NAME>`；`--workspace-mode inherit\|worktree`；`--model <SPEC>`；`--driver native\|acp`；`--acp-profile <PROFILE>`；`--acp-role <ROLE>`；`--acp-model <MODEL>`；`--output auto\|json\|text` | `AgentInvocationReceipt` JSON 或摘要文本 | `experimental` | 对齐 `InvokeAgent`；`--agent` 与 `--new-subagent` 互斥，返回可查询的 `task_handle.task_id`。 |
 | `holon agent enqueue` | `[TEXT]` | `--stdin`；`--agent <AGENT_ID>`；`--priority interject\|next\|normal\|background`；`--output auto\|json\|text` | `EnqueueResult` JSON 或摘要文本 | `experimental` | 对齐 `Enqueue`；写入 `InternalFollowup` 并遵循 `for_self_enqueue()` 权限上限与当前活跃 `work_item_id`。 |
-| `holon control` | `<start\|stop\|abort>` | `--agent <AGENT>` | 美化 JSON 生命周期响应 | `deprecated` | 使用 `holon agent start|stop|abort [agent-id]`。 |
+| `holon control` | `<start\|stop\|abort>` | `--agent <AGENT>`；`--json` | 美化 JSON 生命周期响应 | `deprecated` | 使用 `holon agent start|stop|abort [agent-id]`。 |
 
 已废弃的 `holon control` 兼容性记录在
 [CLI 稳定性策略](/zh-CN/reference/cli-stability-policy.md)。

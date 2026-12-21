@@ -471,7 +471,7 @@ async fn observe_inner<W: AsyncWrite + Unpin>(
         let frame = stream.next_json().await?;
         if frame["type"] == "reset_required" {
             state.reset_reason = Some(frame["reason"].as_str().unwrap_or("unknown").into());
-            return Ok("reset_required");
+            return Ok(RESET_REQUIRED);
         }
         let Some((mut batch, cursor)) = projection.accept(frame, options.include_progress)? else {
             continue;
@@ -489,14 +489,14 @@ async fn observe_inner<W: AsyncWrite + Unpin>(
             if page.coverage != DetailCoverage::Complete {
                 state.activity_coverage = Some(page.coverage);
                 state.reset_reason = Some("activity_coverage_unavailable".into());
-                return Ok("reset_required");
+                return Ok(RESET_REQUIRED);
             }
             let oldest = page.activities.iter().map(activity_seq).min();
             if page.has_more {
                 if let Some(previous) = state.activity_heads.get(&turn_id) {
                     if !oldest.is_some_and(|first| first <= *previous) {
                         state.reset_reason = Some("activity_gap".into());
-                        return Ok("reset_required");
+                        return Ok(RESET_REQUIRED);
                     }
                 } else {
                     // Checkpoints are notification positions, not activity
@@ -532,12 +532,29 @@ async fn observe_inner<W: AsyncWrite + Unpin>(
     }
 }
 
+/// `stop_reason` of the end receipt when the stream could not continue and the
+/// caller must start over from a fresh snapshot.
+pub const RESET_REQUIRED: &str = "reset_required";
+
 pub async fn observe<W: AsyncWrite + Unpin>(
     client: &LocalClient,
     agent_id: &str,
     options: &TailOptions,
     writer: &mut W,
 ) -> Result<()> {
+    observe_with_stop_reason(client, agent_id, options, writer)
+        .await
+        .map(|_| ())
+}
+
+/// Same as [`observe`], additionally returning the receipt's `stop_reason` so
+/// a process can map it to an exit status.
+pub async fn observe_with_stop_reason<W: AsyncWrite + Unpin>(
+    client: &LocalClient,
+    agent_id: &str,
+    options: &TailOptions,
+    writer: &mut W,
+) -> Result<&'static str> {
     options.validate()?;
     ensure!(
         options
@@ -581,7 +598,7 @@ pub async fn observe<W: AsyncWrite + Unpin>(
             {
                 state.reset_reason = http.code.clone();
                 state.cursor = None;
-                result = Ok("reset_required");
+                result = Ok(RESET_REQUIRED);
             }
         }
     }
@@ -610,7 +627,7 @@ pub async fn observe<W: AsyncWrite + Unpin>(
     })
     .await
     .context("tail end receipt delivery deadline exceeded")??;
-    result.map(|_| ())
+    result
 }
 
 #[cfg(test)]
