@@ -13,6 +13,20 @@ struct SystemMenuURLOpener: MenuURLOpening {
     }
 }
 
+struct HolonStartupRecoveryPolicy: Equatable, Sendable {
+    var retryDelays: [Duration]
+
+    static let `default` = HolonStartupRecoveryPolicy(
+        retryDelays: [
+            .seconds(1),
+            .seconds(2),
+            .seconds(4),
+            .seconds(8),
+            .seconds(15),
+        ]
+    )
+}
+
 @MainActor
 final class HolonMenuViewModel: ObservableObject {
     @Published private(set) var status: HolonDaemonStatus?
@@ -45,6 +59,14 @@ final class HolonMenuViewModel: ObservableObject {
     private let client: any HolonDesiredStateClient
     private let opener: MenuURLOpening
     private let pairingLifetime: Duration
+    private let startupRecoveryPolicy: HolonStartupRecoveryPolicy
+    private let pollingIntervalNanoseconds: UInt64
+    private var bootstrapTask: Task<Void, Never>?
+    private var bootstrapGeneration: UInt64 = 0
+    private var bootstrapWaiters: Set<UInt64> = []
+    private var nextBootstrapWaiterID: UInt64 = 0
+    private var hasCompletedBootstrap = false
+    private var lifecycleStopped = false
     private var pollingTask: Task<Void, Never>?
     private var pairingExpiryTask: Task<Void, Never>?
     private var pairingRevision: UInt64 = 0
@@ -59,46 +81,99 @@ final class HolonMenuViewModel: ObservableObject {
         case commandLineTool
     }
 
+    private enum StartupReconciliationOutcome {
+        case done
+        case retry
+    }
+
+    private static let nonRetryableRecoveryCodes: Set<String> = [
+        "daemon_socket_occupied",
+        "daemon_foreign_runtime",
+        "daemon_identity_mismatch",
+        "daemon_contract_incompatible",
+        "daemon_running",
+        "missing_daemon_authentication",
+        "invalid_serve_options",
+        "invalid_legacy_daemon_metadata",
+        "unsupported_platform",
+    ]
+
     init(
         client: some HolonDesiredStateClient,
         opener: some MenuURLOpening = SystemMenuURLOpener(),
-        pairingLifetime: Duration = .seconds(120)
+        pairingLifetime: Duration = .seconds(120),
+        startupRecoveryPolicy: HolonStartupRecoveryPolicy = .default,
+        pollingIntervalNanoseconds: UInt64 = 3_000_000_000
     ) {
         self.client = client
         self.opener = opener
         self.pairingLifetime = pairingLifetime
+        self.startupRecoveryPolicy = startupRecoveryPolicy
+        self.pollingIntervalNanoseconds = pollingIntervalNanoseconds
     }
 
     deinit {
+        bootstrapTask?.cancel()
         pollingTask?.cancel()
         pairingExpiryTask?.cancel()
     }
 
+    var isBootstrapping: Bool {
+        bootstrapTask != nil
+    }
+
     func bootstrap() async {
-        await refresh()
-        if status?.desiredRunning == true {
-            switch status?.state {
-            case .stopped, .stale:
-                await start()
-            case .versionMismatch:
-                await restart()
-            default:
-                break
+        guard !Task.isCancelled, !lifecycleStopped else { return }
+        if hasCompletedBootstrap { return }
+
+        let task: Task<Void, Never>
+        if let existing = bootstrapTask {
+            task = existing
+        } else {
+            bootstrapGeneration &+= 1
+            let generation = bootstrapGeneration
+            let created = Task { [weak self] in
+                await self?.runStartupReconciliation(generation: generation)
+            }
+            bootstrapTask = created
+            task = created
+        }
+
+        nextBootstrapWaiterID &+= 1
+        let waiterID = nextBootstrapWaiterID
+        bootstrapWaiters.insert(waiterID)
+        defer {
+            bootstrapWaiters.remove(waiterID)
+        }
+
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelBootstrapWaiter(waiterID)
             }
         }
-        startPolling()
+
+        guard !Task.isCancelled, !lifecycleStopped, hasCompletedBootstrap, !isPolling else { return }
+        startPolling(intervalNanoseconds: pollingIntervalNanoseconds)
     }
 
     func refresh() async {
+        _ = await refreshReturningStatusError()
+    }
+
+    private func refreshReturningStatusError() async -> Error? {
         let previousStatus = status
         let previousConnection = connectionURL
         let previousNetwork = tailscaleStatus
         let previousLAN = lanURL
         var probeErrors: [String] = []
+        var statusProbeError: Error?
         do {
             status = try await client.status()
         } catch {
             status = nil
+            statusProbeError = error
             probeErrors.append(error.localizedDescription)
         }
         if status?.controlConnectivity == true {
@@ -142,6 +217,7 @@ final class HolonMenuViewModel: ObservableObject {
             probeErrors.append(error.localizedDescription)
         }
         statusError = probeErrors.isEmpty ? nil : probeErrors.joined(separator: "\n")
+        return statusProbeError
     }
 
     func start() async {
@@ -325,6 +401,16 @@ final class HolonMenuViewModel: ObservableObject {
         isPolling = false
     }
 
+    func stopLifecycleTasks() {
+        lifecycleStopped = true
+        bootstrapWaiters.removeAll()
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        stopPolling()
+        pairingExpiryTask?.cancel()
+        pairingExpiryTask = nil
+    }
+
     var stateTitle: String {
         status?.state.title ?? L10n.text("Unknown")
     }
@@ -404,10 +490,150 @@ final class HolonMenuViewModel: ObservableObject {
         lastErrorSource = nil
     }
 
+    private func cancelBootstrapWaiter(_ waiterID: UInt64) {
+        guard bootstrapWaiters.remove(waiterID) != nil else { return }
+        if bootstrapWaiters.isEmpty {
+            bootstrapTask?.cancel()
+        }
+    }
+
+    private func runStartupReconciliation(generation: UInt64) async {
+        defer {
+            if bootstrapGeneration == generation {
+                bootstrapTask = nil
+            }
+        }
+
+        let retryDelays = startupRecoveryPolicy.retryDelays
+        var attemptedRecoverySource: LastErrorSource?
+
+        for attempt in 0...retryDelays.count {
+            guard !Task.isCancelled, !lifecycleStopped else { return }
+
+            let outcome = await performStartupReconciliationAttempt(
+                attemptedRecoverySource: &attemptedRecoverySource
+            )
+            guard !Task.isCancelled, !lifecycleStopped else { return }
+
+            switch outcome {
+            case .done:
+                hasCompletedBootstrap = true
+                return
+            case .retry:
+                guard attempt < retryDelays.count else {
+                    hasCompletedBootstrap = true
+                    return
+                }
+                do {
+                    try await Task.sleep(for: retryDelays[attempt])
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func performStartupReconciliationAttempt(
+        attemptedRecoverySource: inout LastErrorSource?
+    ) async -> StartupReconciliationOutcome {
+        let statusProbeError = await refreshReturningStatusError()
+        guard !Task.isCancelled, !lifecycleStopped else { return .done }
+
+        guard let currentStatus = status else {
+            guard let statusProbeError else { return .done }
+            return Self.isRetryableStartupRecoveryError(statusProbeError) ? .retry : .done
+        }
+
+        guard currentStatus.desiredRunning else {
+            return .done
+        }
+
+        switch currentStatus.state {
+        case .running:
+            if currentStatus.healthy, let source = attemptedRecoverySource {
+                clearLastError(source: source)
+            }
+            return .done
+        case .degraded, .unresponsive:
+            // Fail closed: do not clean up or replace a process whose identity
+            // or health cannot be confirmed safely.
+            return .done
+        case .stopped, .stale:
+            guard activeOperation == nil else {
+                return .retry
+            }
+            attemptedRecoverySource = .start
+            return await performStartupRecoveryMutation(source: .start) {
+                try await self.client.start()
+            }
+        case .versionMismatch:
+            guard activeOperation == nil else {
+                return .retry
+            }
+            attemptedRecoverySource = .restart
+            return await performStartupRecoveryMutation(source: .restart) {
+                try await self.client.restart()
+            }
+        }
+    }
+
+    private func performStartupRecoveryMutation(
+        source: LastErrorSource,
+        _ operation: @escaping () async throws -> HolonDaemonStatus
+    ) async -> StartupReconciliationOutcome {
+        if let error = await runOperationReturningError(source: source, operation) {
+            return Self.isRetryableStartupRecoveryError(error) ? .retry : .done
+        }
+        guard let updated = status else {
+            return .retry
+        }
+        guard updated.desiredRunning else {
+            return .done
+        }
+        switch updated.state {
+        case .running, .degraded, .unresponsive:
+            // Running completes recovery; degraded/unresponsive fail closed.
+            return .done
+        case .stopped, .stale, .versionMismatch:
+            return .retry
+        }
+    }
+
+    private static func isRetryableStartupRecoveryError(_ error: Error) -> Bool {
+        guard let cliError = error as? HolonCLIError else {
+            return true
+        }
+        switch cliError {
+        case let .commandFailed(code, _, retryable):
+            guard retryable else { return false }
+            return !nonRetryableRecoveryCodes.contains(code)
+        case .processFailed, .invalidJSON:
+            return true
+        case .missingHolonBinary,
+             .missingTailscaleBinary,
+             .invalidWebAddress,
+             .invalidLANTokenFile,
+             .invalidControlTokenPath,
+             .loginItem,
+             .commandLineToolConflict,
+             .tailscaleServeConflict,
+             .controlCredentialsRequired,
+             .pairingFailed:
+            return false
+        }
+    }
+
     private func runOperation(
         source: LastErrorSource,
         _ operation: @escaping () async throws -> HolonDaemonStatus
     ) async {
+        _ = await runOperationReturningError(source: source, operation)
+    }
+
+    private func runOperationReturningError(
+        source: LastErrorSource,
+        _ operation: @escaping () async throws -> HolonDaemonStatus
+    ) async -> Error? {
         hidePairingCode()
         activeOperation = L10n.text("Updating Holon…")
         defer { activeOperation = nil }
@@ -415,8 +641,10 @@ final class HolonMenuViewModel: ObservableObject {
             let updated = try await operation()
             status = updated
             clearLastError(source: source)
+            return nil
         } catch {
             setLastError(error.localizedDescription, source: source)
+            return error
         }
     }
 
