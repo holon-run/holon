@@ -739,10 +739,27 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     assert_eq!(mock.get_updates_calls().len(), 0);
     *mock.returned_bot_id.lock().unwrap() = TG_PUSH_BOT_A_ID;
 
-    // 2c. Poll-only grant cannot open Push even when Telegram Push is admitted.
+    // 2c. Explicit poll delivery request cannot open Push even when Telegram Push is admitted,
+    //     and an agent without connector access is denied before any RPC.
     let err_poll_only = host
         .mcp_add_subscription(
             "poll-only-agent",
+            McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".to_owned(),
+                connector_id: Some("tg-main".to_owned()),
+                delivery: Some(McpDeliveryPreference::Poll),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_poll_only, McpHostError::UnsupportedCapability(_)),
+        "explicit poll delivery request must not be relaxed to push: {err_poll_only:?}"
+    );
+    let err_no_access = host
+        .mcp_add_subscription(
+            "no-access-agent",
             McpSubscriptionAddRequest {
                 event_name: "telegram.bot.updates".to_owned(),
                 connector_id: Some("tg-main".to_owned()),
@@ -752,8 +769,8 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
         .await
         .unwrap_err();
     assert!(
-        matches!(err_poll_only, McpHostError::UnsupportedCapability(_)),
-        "poll-only grant must not be relaxed to push: {err_poll_only:?}"
+        matches!(err_no_access, McpHostError::SourceUnavailable(_)),
+        "agent without connector access must be denied: {err_no_access:?}"
     );
     let rpcs = read_rpc_method_counts(&rpc_log);
     assert_eq!(rpcs.get("events/resolve").copied().unwrap_or(0), 0);

@@ -978,13 +978,14 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
     assert!(matches!(err_tenant, McpHostError::GrantDenied(_)));
     assert_fs_no_secret_leaked(&err_tenant.to_string(), "feishu tenant-only error");
 
-    // Poll-only grant -> rejected!
+    // Explicit poll delivery request against an exclusive push source -> rejected!
     let err_poll_only = host
         .mcp_add_subscription(
             "poll-only-agent",
             McpSubscriptionAddRequest {
                 event_name: "feishu.mentions".to_owned(),
                 connector_id: Some("fs-main".to_owned()),
+                delivery: Some(McpDeliveryPreference::Poll),
                 ..Default::default()
             },
         )
@@ -994,6 +995,19 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
         err_poll_only,
         McpHostError::UnsupportedCapability(_)
     ));
+    // Agent without connector access -> rejected before RPC or WS open!
+    let err_no_access = host
+        .mcp_add_subscription(
+            "no-access-agent",
+            McpSubscriptionAddRequest {
+                event_name: "feishu.mentions".to_owned(),
+                connector_id: Some("fs-main".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_no_access, McpHostError::SourceUnavailable(_)));
     assert_eq!(mock.ws_discover_count(), 0);
     assert_eq!(mock.total_ws_connections(), 0);
 

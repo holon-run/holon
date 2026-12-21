@@ -2509,7 +2509,8 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
         pb1.structured_content.as_ref().unwrap()["pid"]
     );
 
-    // 3. Pooled shared: both agents share one stateful process, while tools/list still filters by grant.
+    // 3. Pooled shared: authorized agents share one stateful process and see all declared tools,
+    //    while unauthorized agents are denied connector access.
     let sh1 = host
         .mcp_call_tool("default", "pooled-shared", "bump", None)
         .await?;
@@ -2525,8 +2526,15 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let default_tools = host.mcp_list_tools("default", "pooled-shared").await?;
     let agent_b_tools = host.mcp_list_tools("agent-b", "pooled-shared").await?;
     assert_eq!(default_tools.tools.len(), 2);
-    assert_eq!(agent_b_tools.tools.len(), 1);
-    assert_eq!(agent_b_tools.tools[0].name, "bump");
+    assert_eq!(agent_b_tools.tools.len(), 2);
+    let ungranted_err = host
+        .mcp_list_tools("agent-ungranted", "pooled-shared")
+        .await
+        .expect_err("agent without connector access must be denied tools/list");
+    assert!(matches!(
+        ungranted_err,
+        holon::mcp::McpHostError::GrantDenied(_)
+    ));
 
     // 4. Stopping the default agent evicts its per_agent session without touching agent-b or shared.
     assert_eq!(host.mcp_list_sessions().await.len(), 3);

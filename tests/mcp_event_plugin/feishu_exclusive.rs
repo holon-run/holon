@@ -1235,8 +1235,7 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
         grant_feishu(FS_AGENT_C, "feishu-dev", &["feishu.chat.messages"], &[]),
         grant_feishu(FS_AGENT_M, "feishu-ops", &["feishu.mentions"], &[]),
         grant_feishu(FS_AGENT_ALL, "feishu-dev", &["feishu.chat.messages"], &[]),
-        // FS_AGENT_UNGRANTED only has `feishu.mentions`, NEVER `feishu.chat.messages`.
-        grant_feishu(FS_AGENT_UNGRANTED, "feishu-ops", &["feishu.mentions"], &[]),
+        // FS_AGENT_UNGRANTED intentionally has no connector access to `feishu-ops`.
     ]);
     support::persist_reload_config(&mut config)?;
 
