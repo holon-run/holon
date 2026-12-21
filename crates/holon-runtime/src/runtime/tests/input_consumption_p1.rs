@@ -13,6 +13,8 @@ mod canonical_not_runnable;
 #[cfg(holon_lib_test_shard = "a")]
 pub(super) mod message_busy;
 #[cfg(holon_lib_test_shard = "a")]
+mod provider_recovery_repoll;
+#[cfg(holon_lib_test_shard = "a")]
 mod queue_disposition;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod recovery_batching;
