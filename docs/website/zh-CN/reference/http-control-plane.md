@@ -562,7 +562,7 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 表示删除已停止，等待操作者做出归属或清理决策；`quarantined` 表示强制删除作业已到达
 逻辑终态（身份不再被准入，并从常规名册中隐藏），但物理清理无法证明，且持久化的阻塞
 证据仍保留供操作者恢复。当作业停在 `needs_attention` 或 `quarantined` 时，可查看
-`job.required_input`（处于隔离状态时还有 `job.quarantine_evidence`）了解需要操作者
+`job.required_input`（处于隔离状态时还有 `job.quarantine`）了解需要操作者
 做出的决策。
 
 **`POST /api/control/agents/:id/deletion/resolve`** — 处理已暂停的删除作业
