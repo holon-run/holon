@@ -77,7 +77,10 @@ fn transport(value: &str) -> ProviderAdmissionScope {
 }
 
 fn quota(value: &str) -> ProviderAdmissionScope {
-    quota_scope(&ProviderQuotaIdentity::exact("test", value).unwrap())
+    quota_scope(
+        &ProviderQuotaIdentity::exact("test", value).unwrap(),
+        "test/model",
+    )
 }
 
 fn lease(db: &RuntimeDb, scopes: &[ProviderAdmissionScope]) -> Result<ProviderAdmissionLease> {

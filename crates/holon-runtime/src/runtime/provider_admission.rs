@@ -1440,7 +1440,11 @@ impl RuntimeHandle {
                 "request",
                 &format!("{path}:{}", route.route_ref.as_string()),
             )?;
-            let quota = provider.provider.quota_identity().as_ref().map(quota_scope);
+            let quota = provider
+                .provider
+                .quota_identity()
+                .as_ref()
+                .map(|identity| quota_scope(identity, &route.route_ref.as_string()));
             let payment = ProviderAdmissionScope::candidate(&format!(
                 "{path}:{}:{:?}",
                 route.route_ref.as_string(),

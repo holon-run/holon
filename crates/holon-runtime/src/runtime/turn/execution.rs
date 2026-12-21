@@ -1459,7 +1459,7 @@ impl RuntimeHandle {
                             &format!("{agent_id}:{}", attempt.model_ref),
                         )
                     });
-                let identity_key = serde_json::to_string(&identity)?;
+                let identity_key = quota_incident_key(&identity, &attempt.model_ref);
                 let failed_at = self.now().to_rfc3339();
                 let retry_at = recovery_delay_ms.map(|delay| {
                     (self.now()
@@ -7914,7 +7914,7 @@ fn provider_quota_incident_identities_to_resolve(
                         &format!("{agent_id}:{}", attempt.model_ref),
                     )
                 });
-            let identity_key = serde_json::to_string(&identity)?;
+            let identity_key = quota_incident_key(&identity, &attempt.model_ref);
             Ok((identity_key, attempt.model_ref.clone()))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -7945,17 +7945,36 @@ fn provider_quota_clean_success_identities(
 ) -> Result<Vec<(String, String)>> {
     let mut identities = Vec::new();
     if let Some(identity) = provider.quota_identity() {
-        identities.push((serde_json::to_string(&identity)?, model_ref.as_string()));
+        identities.push((
+            quota_incident_key(&identity, &model_ref.as_string()),
+            model_ref.as_string(),
+        ));
     }
     let coarse_identity = ProviderQuotaIdentity::coarse(
         "agent-provider-route",
         &format!("{agent_id}:{}", model_ref.as_string()),
     );
     identities.push((
-        serde_json::to_string(&coarse_identity)?,
+        quota_incident_key(&coarse_identity, &model_ref.as_string()),
         model_ref.as_string(),
     ));
     Ok(identities)
+}
+
+fn quota_incident_key(identity: &ProviderQuotaIdentity, model_ref: &str) -> String {
+    if matches!(
+        identity.confidence,
+        crate::provider::ProviderQuotaIdentityConfidence::Coarse
+    ) {
+        serde_json::json!({
+            "version": 2,
+            "identity": identity,
+            "model_ref": model_ref,
+        })
+        .to_string()
+    } else {
+        serde_json::to_string(identity).expect("quota identity is serializable")
+    }
 }
 
 #[cfg(holon_lib_test_shard = "a")]

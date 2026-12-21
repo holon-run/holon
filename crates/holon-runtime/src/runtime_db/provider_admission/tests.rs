@@ -19,7 +19,7 @@ fn quota_scope_reads_the_existing_serialized_incident_key() -> Result<()> {
     )?;
     let identity = serde_json::from_str(r#"{"scope":"sha256:legacy","confidence":"exact"}"#)?;
     let blocked = db
-        .provider_admission_blocked(&[quota_scope(&identity)], now)?
+        .provider_admission_blocked(&[quota_scope(&identity, "test/model")], now)?
         .context("legacy incident must block provider admission")?;
     assert_eq!(blocked.not_before, deadline);
     Ok(())
