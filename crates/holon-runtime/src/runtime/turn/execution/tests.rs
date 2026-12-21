@@ -302,7 +302,7 @@ fn provider_quota_incident_resolution_by_winning_route_cases() {
                 quota_attempt("primary/model", ProviderAttemptOutcome::Succeeded, None),
             ],
             "primary/model",
-            vec!["primary/model"],
+            vec!["primary/model", "primary/model"],
         ),
         (
             "clean_winning_route_success_resolves",
@@ -312,7 +312,7 @@ fn provider_quota_incident_resolution_by_winning_route_cases() {
                 None,
             )],
             "primary/model",
-            vec!["primary/model"],
+            vec!["primary/model", "primary/model"],
         ),
     ] {
         let timeline = ProviderAttemptTimeline {
@@ -328,6 +328,35 @@ fn provider_quota_incident_resolution_by_winning_route_cases() {
             .unwrap_or_else(|err| panic!("case={case}: identity resolution failed: {err}"));
         let actual_models: Vec<&str> = resolved.iter().map(|(_, m)| m.as_str()).collect();
         assert_eq!(actual_models, expected_models, "case={case}");
+        if expected_models.len() == 2 {
+            assert_ne!(resolved[0].0, resolved[1].0, "case={case}: distinct keys");
+            let parsed_keys: Vec<serde_json::Value> = resolved
+                .iter()
+                .map(|(key, _)| {
+                    serde_json::from_str(key)
+                        .unwrap_or_else(|err| panic!("case={case}: invalid key: {err}"))
+                })
+                .collect();
+            assert!(
+                parsed_keys.iter().any(|key| {
+                    key.get("version") == Some(&json!(2))
+                        && key.get("model_ref") == Some(&json!("primary/model"))
+                        && key
+                            .get("identity")
+                            .and_then(|identity| identity.get("confidence"))
+                            == Some(&json!("coarse"))
+                }),
+                "case={case}: missing model-local v2 key"
+            );
+            assert!(
+                parsed_keys.iter().any(|key| {
+                    key.get("version").is_none()
+                        && key.get("scope").is_some()
+                        && key.get("confidence") == Some(&json!("coarse"))
+                }),
+                "case={case}: missing legacy key"
+            );
+        }
     }
 }
 
@@ -352,12 +381,31 @@ fn provider_quota_resolution_retires_legacy_and_model_local_coarse_keys() {
 
     let resolved = provider_quota_incident_identities_to_resolve(&timeline, "agent").unwrap();
     assert_eq!(resolved.len(), 2);
-    assert!(resolved
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|(_, model_ref)| model_ref.as_str())
+            .collect::<Vec<_>>(),
+        vec!["primary/model", "primary/model"]
+    );
+    assert_ne!(resolved[0].0, resolved[1].0);
+    let parsed_keys: Vec<serde_json::Value> = resolved
         .iter()
-        .any(|(key, _)| key.contains("\"version\":2")));
-    assert!(resolved
-        .iter()
-        .any(|(key, _)| !key.contains("\"version\":2")));
+        .map(|(key, _)| serde_json::from_str(key).unwrap())
+        .collect();
+    assert!(parsed_keys.iter().any(|key| {
+        key.get("version") == Some(&json!(2))
+            && key.get("model_ref") == Some(&json!("primary/model"))
+            && key
+                .get("identity")
+                .and_then(|identity| identity.get("confidence"))
+                == Some(&json!("coarse"))
+    }));
+    assert!(parsed_keys.iter().any(|key| {
+        key.get("version").is_none()
+            && key.get("scope").is_some()
+            && key.get("confidence") == Some(&json!("coarse"))
+    }));
 }
 
 fn context_error(provider_message_id: Option<&str>, streaming: bool) -> anyhow::Error {
