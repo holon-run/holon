@@ -14,6 +14,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -750,6 +751,36 @@ class HolonHttpClientTest {
             assertEquals(0, agents.single().foldedSubagentCount)
             assertNull(agents.single().rootSupervisorAgentId)
             assertEquals("/agents/list", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun `agent roster keeps ACP model picker when runtime model is omitted`() {
+        MockWebServer().use { server ->
+            server.enqueue(jsonResponse("""
+                [{
+                  "identity": {
+                    "agent_id": "acp-agent",
+                    "is_default_agent": false,
+                    "status": "active",
+                    "name": "ACP agent"
+                  },
+                  "model": {
+                    "effective_model": "legacy-model",
+                    "runtime_default_model": "legacy-model",
+                    "source": "runtime_default"
+                  },
+                  "status": "awake_idle",
+                  "execution_driver": {"kind": "acp"}
+                }]
+            """.trimIndent()))
+
+            val agent = HolonHttpClient(server.url("/").toString()).listAgents().single()
+
+            assertEquals("acp-agent", agent.id)
+            assertNotNull(agent.acpModel)
+            assertTrue(agent.acpModel!!.canRefreshChoices)
+            assertTrue(agent.acpModel.choices.isEmpty())
         }
     }
 

@@ -79,7 +79,21 @@ internal fun AgentListEntry.toAgentSummary(): AgentSummary =
                 thinkingFailure = acp.thinkingFailure,
                 canRefreshChoices = acp.canRefreshChoices == true,
             )
-        },
+        } ?: executionDriver?.kind?.value
+            ?.takeIf { it == "acp" }
+            ?.let {
+                // Older runtimes expose the driver but omit runtime_model.
+                // Keep the ACP picker visible so it can refresh live choices.
+                HolonAcpModelView(
+                    currentModel = null,
+                    requestedModel = null,
+                    choices = emptyList(),
+                    currentThinkingLevel = null,
+                    requestedThinkingLevel = null,
+                    thinkingChoices = emptyList(),
+                    canRefreshChoices = true,
+                )
+            },
         pending = pending ?: 0,
         currentRunId = currentRunId,
         schedulingPosture = schedulingPosture?.posture?.value ?: "unknown",

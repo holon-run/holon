@@ -7,10 +7,10 @@ their public URLs must be deployed and verified separately before submission.
 # Google Play internal testing
 
 The **Android Play internal testing** workflow is a separate, manual publishing
-entry point. It downloads an already published stable GitHub Release's signed
-AAB, verifies its checksums, metadata and pinned signing certificate, then uploads
-it to `run.holon.android` on the `internal` track. It does not rebuild the app,
-publish on tag pushes, or allow selecting production/open/closed tracks.
+entry point. It builds a signed candidate from the selected `main` revision,
+verifies its metadata and pinned signing certificate, then uploads it to
+`run.holon.android` on the `internal` track. It does not require a GitHub
+Release, publish on tag pushes, or allow selecting production/open/closed tracks.
 The existing [signing and release workflow](./RELEASING.md) stays build-only.
 
 ## One-time setup
@@ -35,7 +35,10 @@ The existing [signing and release workflow](./RELEASING.md) stays build-only.
 5. Store the service account's JSON private key as the GitHub Actions repository
    secret `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`. Do not paste it into chat, commit
    it, or include it in workflow logs. Revoke/rotate it if it is disclosed.
-   The upload job does not need the signing-keystore secrets.
+   Configure the Android signing secrets
+   `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`,
+   `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD` as well;
+   the upload job builds and verifies a signed bundle before uploading.
 6. Configure internal testers and distribute the opt-in link in Play Console.
    Store listing, privacy/data-safety declarations and review access are separate
    obligations; an API upload does not complete them.
@@ -103,9 +106,9 @@ updates the internal track.
 
 1. Choose **Actions → Android Play internal testing → Run workflow**, using the
    `main` branch.
-2. Set `version` to a published stable tag, for example `vX.Y.Z`. Draft and
-   prerelease GitHub Releases are rejected, as are bundles with incorrect
-   metadata, checksums or signing identity.
+2. Set `version` to an unused candidate newer than the source `Cargo.toml`
+   version, for example `v0.64.2`. The workflow updates the checkout version
+   only for the build, then rejects incorrect metadata or signing identity.
 3. Choose `draft` (the default) to save the internal release without making it
    available to testers, or `completed` to release to internal testers only.
    Apps still in draft setup may only accept draft releases. No production
@@ -116,8 +119,9 @@ updates the internal track.
 
 Do not upload a versionCode already uploaded manually or by a previous API run.
 For the first manually uploaded bundle, finish its draft in Console rather than
-running this upload workflow on the same tag again. Subsequent uploads use the
-next Holon release; never repackage changed code under an existing version.
+running this upload workflow on the same version again. Subsequent uploads use
+the next candidate version; never repackage changed code under an existing
+version.
 
 Concurrent runs are serialized and are not cancelled mid-upload. If upload or
 commit fails, inspect Play Console before retrying: the bundle/versionCode may
