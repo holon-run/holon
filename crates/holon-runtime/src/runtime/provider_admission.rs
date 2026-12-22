@@ -1578,6 +1578,7 @@ impl RuntimeHandle {
         // Upgrade any legacy coarse incident only after the effective chain is
         // known. If the incident cannot be attributed to an available model,
         // retain the legacy scope on every coarse candidate (fail closed).
+        let mut migrated_legacy_incident = false;
         for candidate in &mut candidates {
             let Some(provider) = build_candidate(config, &candidate.model).ok() else {
                 continue;
@@ -1592,11 +1593,14 @@ impl RuntimeHandle {
                 continue;
             }
             let legacy_key = serde_json::to_string(&identity)?;
-            let _ = self.inner.runtime_db.rekey_provider_quota_incident(
-                &identity,
-                &candidate.model.as_string(),
-                self.inner.clock.now(),
-            )?;
+            migrated_legacy_incident |= matches!(
+                self.inner.runtime_db.rekey_provider_quota_incident(
+                    &identity,
+                    &candidate.model.as_string(),
+                    self.inner.clock.now(),
+                )?,
+                holon_storage::provider_admission::LegacyQuotaIncidentRekey::Migrated
+            );
             if self
                 .inner
                 .runtime_db
@@ -1624,11 +1628,21 @@ impl RuntimeHandle {
                 )
             })
             .collect();
+        let fingerprint = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity)?)
+        );
+        if migrated_legacy_incident {
+            self.inner
+                .runtime_db
+                .invalidate_provider_queue_parking_after_incident_rekey(
+                    &state.id,
+                    &fingerprint,
+                    self.inner.clock.now(),
+                )?;
+        }
         Ok(Some(Chain {
-            fingerprint: format!(
-                "sha256:{:x}",
-                Sha256::digest(serde_json::to_vec(&identity)?)
-            ),
+            fingerprint,
             candidates,
         }))
     }

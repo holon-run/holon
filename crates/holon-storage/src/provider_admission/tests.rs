@@ -139,6 +139,47 @@ fn rekey_model_mismatch_records_a_sanitized_diagnostic() -> Result<()> {
 }
 
 #[test]
+fn rekey_missing_last_model_ref_fails_closed_with_a_diagnostic() -> Result<()> {
+    let (_dir, db) = open_database()?;
+    let legacy_key = r#"{"confidence":"coarse","scope":"provider"}"#;
+    let target_key = r#"{"version":2,"model_ref":"test/model"}"#;
+    transaction(&db, |tx| {
+        tx.execute(
+            "INSERT INTO provider_quota_incidents (
+                identity_key, incident_id, revision, consecutive_failures,
+                next_retry_at, last_failure_kind, last_model_ref, opened_at,
+                last_failed_at, resolved_at, server_not_before, probe_token,
+                probe_lease_until, cooldown_policy, cause_json, collateral_denials
+             ) VALUES (?1, ?2, 1, 1, ?3, 'rate_limited', NULL, ?3, ?3, NULL,
+                       NULL, NULL, NULL, 'hard_quota', NULL, 0)",
+            params![legacy_key, "legacy-incident", "2026-10-24T17:00:00Z"],
+        )?;
+        Ok(())
+    })?;
+
+    let outcome = transaction(&db, |tx| {
+        rekey_legacy_quota_incident(
+            tx,
+            legacy_key,
+            target_key,
+            "test/model",
+            "2026-10-24T17:10:00Z",
+        )
+    })?;
+    assert_eq!(outcome, LegacyQuotaIncidentRekey::MissingModel);
+    assert_eq!(
+        quota_incident(&db, legacy_key)?.unwrap().incident_id,
+        "legacy-incident"
+    );
+    assert!(quota_incident(&db, target_key)?.is_none());
+    let diagnostics = diagnostics(&db, legacy_key)?;
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].0, None);
+    assert_eq!(diagnostics[0].1, "missing_last_model_ref");
+    Ok(())
+}
+
+#[test]
 fn collateral_denials_persist_only_for_a_different_active_model() -> Result<()> {
     let (_dir, db) = open_database()?;
     let key = r#"{"version":2,"model_ref":"test/model-a"}"#;

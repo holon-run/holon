@@ -392,6 +392,35 @@ impl RuntimeDb {
         })
     }
 
+    /// Make parking created under a legacy coarse incident immediately
+    /// recheckable after that incident is moved to its model-scoped key.
+    pub(crate) fn invalidate_provider_queue_parking_after_incident_rekey(
+        &self,
+        agent_id: &str,
+        chain_fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        self.transaction(|tx| {
+            let now = now.to_rfc3339();
+            tx.execute(
+                "UPDATE provider_recovery_episodes
+                 SET not_before = ?1, revision = revision + 1
+                 WHERE not_before > ?1
+                   AND episode_key IN (
+                       SELECT episode_key FROM provider_queue_parking
+                       WHERE agent_id = ?2 AND chain_fingerprint = ?3
+                   )",
+                params![now, agent_id, chain_fingerprint],
+            )?;
+            Ok(tx.execute(
+                "UPDATE provider_queue_parking
+                 SET not_before = ?1
+                 WHERE agent_id = ?2 AND chain_fingerprint = ?3 AND not_before > ?1",
+                params![now, agent_id, chain_fingerprint],
+            )?)
+        })
+    }
+
     pub(crate) fn restore_provider_parking_deadlines<'a>(
         &self,
         agent_id: &str,

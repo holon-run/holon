@@ -316,6 +316,116 @@ async fn whole_chain_cooling_keeps_input_unclaimed_and_creates_no_turn_or_charge
 }
 
 #[tokio::test]
+async fn legacy_quota_rekey_rechecks_existing_parking_and_uses_healthy_fallback() {
+    use crate::provider::ProviderQuotaIdentity;
+    use crate::runtime_db::provider_admission::ProviderQueueParking;
+
+    let (_home, runtime) = runtime();
+    let state = runtime.agent_state().await.unwrap();
+    let initial_chain = runtime.provider_admission_chain(&state).unwrap().unwrap();
+    let primary = &initial_chain.candidates[0];
+    let config_snapshot = runtime.inner.config_snapshot.load();
+    let config = &config_snapshot.provider_reconfig.as_ref().unwrap().config;
+    let endpoint = config.providers.get(&primary.model.provider).unwrap();
+    let identity = ProviderQuotaIdentity::for_api_credential(endpoint).unwrap();
+    let legacy_key = serde_json::to_string(&identity).unwrap();
+    let now = runtime.now();
+    let deadline = now + Duration::hours(8);
+    runtime
+        .runtime_db()
+        .record_provider_quota_failure(
+            &legacy_key,
+            "legacy-coarse-incident",
+            &crate::runtime_db::migrations::timestamp(now),
+            Some(&crate::runtime_db::migrations::timestamp(deadline)),
+            "rate_limited",
+            &primary.model.as_string(),
+        )
+        .unwrap();
+
+    let message = runtime.enqueue(operator()).await.unwrap();
+    runtime
+        .runtime_db()
+        .park_provider_queue(&ProviderQueueParking {
+            agent_id: "default".into(),
+            message_id: message.id.clone(),
+            chain_fingerprint: initial_chain.fingerprint.clone(),
+            episode_key: "legacy-episode".into(),
+            not_before: deadline,
+            reason: "chain_cooling".into(),
+        })
+        .unwrap();
+
+    let chain = runtime.provider_admission_chain(&state).unwrap().unwrap();
+    let target_key =
+        crate::runtime_db::provider_admission::quota_scope(&identity, &primary.model.as_string())
+            .key()
+            .to_owned();
+    assert!(
+        runtime
+            .runtime_db()
+            .provider_quota_incident(&legacy_key)
+            .unwrap()
+            .is_none(),
+        "the chain must retire the legacy incident"
+    );
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .provider_quota_incident(&target_key)
+            .unwrap()
+            .unwrap()
+            .next_retry_at
+            .as_deref(),
+        Some(crate::runtime_db::migrations::timestamp(deadline).as_str())
+    );
+    assert!(
+        runtime
+            .runtime_db()
+            .provider_admission_blocked(&chain.candidates[0].scopes, now)
+            .unwrap()
+            .is_some(),
+        "the migrated incident must still block its original model"
+    );
+    assert!(
+        runtime
+            .runtime_db()
+            .provider_admission_blocked(&chain.candidates[1].scopes, now)
+            .unwrap()
+            .is_none(),
+        "the migrated incident must not block the fallback model"
+    );
+    assert!(
+        runtime
+            .runtime_db()
+            .provider_queue_parking("default", &message.id)
+            .unwrap()
+            .unwrap()
+            .not_before
+            <= runtime.now(),
+        "successful rekey must make existing parking immediately recheckable"
+    );
+
+    let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(&runtime)
+        .poll()
+        .await
+        .unwrap()
+    else {
+        panic!("stale parking must be replanned, not left parked");
+    };
+    let admission = scheduled.dispatch_plan.provider_admission.unwrap();
+    assert_eq!(admission.model(), &chain.candidates[1].model);
+    assert!(
+        runtime
+            .runtime_db()
+            .provider_queue_parking("default", &message.id)
+            .unwrap()
+            .is_none(),
+        "a successful fallback recheck must clear queue parking"
+    );
+}
+
+#[tokio::test]
 async fn cooling_primary_does_not_park_a_healthy_fallback() {
     let (_home, runtime) = runtime();
     let state = runtime.agent_state().await.unwrap();

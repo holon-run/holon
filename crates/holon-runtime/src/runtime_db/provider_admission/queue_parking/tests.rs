@@ -95,6 +95,62 @@ fn seed_episode(db: &RuntimeDb, key: &str, not_before: DateTime<Utc>) -> Result<
 }
 
 #[test]
+fn incident_rekey_invalidates_matching_parking_and_episode_deadlines() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(&dir)?;
+    let now = legacy_base();
+    let future = now + Duration::hours(8);
+
+    let mut matching = parking("agent-a", "message-a", 28_800);
+    matching.episode_key = "episode-a".into();
+    queue_source(&db, &matching.agent_id, &matching.message_id, "queued")?;
+    db.park_provider_queue(&matching)?;
+    seed_episode(&db, &matching.episode_key, future)?;
+
+    let mut unrelated_chain = parking("agent-a", "message-b", 28_800);
+    unrelated_chain.episode_key = "episode-b".into();
+    unrelated_chain.chain_fingerprint = "chain-b".into();
+    queue_source(
+        &db,
+        &unrelated_chain.agent_id,
+        &unrelated_chain.message_id,
+        "queued",
+    )?;
+    db.park_provider_queue(&unrelated_chain)?;
+    seed_episode(&db, &unrelated_chain.episode_key, future)?;
+
+    assert_eq!(
+        db.invalidate_provider_queue_parking_after_incident_rekey("agent-a", "chain-a", now)?,
+        1
+    );
+    assert_eq!(
+        db.provider_queue_parking("agent-a", "message-a")?
+            .unwrap()
+            .not_before,
+        now
+    );
+    assert_eq!(
+        db.provider_recovery_episode("episode-a")?
+            .unwrap()
+            .not_before,
+        Some(now)
+    );
+    assert_eq!(
+        db.provider_queue_parking("agent-a", "message-b")?
+            .unwrap()
+            .not_before,
+        future
+    );
+    assert_eq!(
+        db.provider_recovery_episode("episode-b")?
+            .unwrap()
+            .not_before,
+        Some(future)
+    );
+    Ok(())
+}
+
+#[test]
 fn restore_repairs_operator_parking_written_from_raw_server_deadline() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = open(&dir)?;
