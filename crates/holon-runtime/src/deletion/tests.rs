@@ -428,9 +428,15 @@ async fn deletion_metadata_pending_parks_after_retry_budget_exhaustion() {
         parked.failure_kind,
         Some(AgentDeletionFailureKind::RetryBudgetExhausted)
     );
+    assert!(parked.phase.is_irreversible_cleanup_started());
+    assert_ne!(
+        parked.required_input,
+        Some(AgentDeletionRequiredInput::AbandonDecision),
+        "irreversible cleanup phases must never return AbandonDecision"
+    );
     assert_eq!(
         parked.required_input,
-        Some(AgentDeletionRequiredInput::AbandonDecision)
+        Some(AgentDeletionRequiredInput::RetryQuarantined)
     );
     assert!(parked.next_attempt_at.is_none());
     let message = parked.last_error.as_deref().unwrap_or_default();
