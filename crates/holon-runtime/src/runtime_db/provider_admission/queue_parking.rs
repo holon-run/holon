@@ -408,14 +408,21 @@ impl RuntimeDb {
                  WHERE not_before > ?1
                    AND episode_key IN (
                        SELECT episode_key FROM provider_queue_parking
-                       WHERE agent_id = ?2 AND chain_fingerprint = ?3
-                   )",
+                       WHERE agent_id = ?2
+                         AND chain_fingerprint = ?3
+                         AND reason = 'chain_cooling'
+                   )
+                   AND state = 'cooling'
+                 ",
                 params![now, agent_id, chain_fingerprint],
             )?;
             Ok(tx.execute(
                 "UPDATE provider_queue_parking
                  SET not_before = ?1
-                 WHERE agent_id = ?2 AND chain_fingerprint = ?3 AND not_before > ?1",
+                 WHERE agent_id = ?2
+                   AND chain_fingerprint = ?3
+                   AND reason = 'chain_cooling'
+                   AND not_before > ?1",
                 params![now, agent_id, chain_fingerprint],
             )?)
         })

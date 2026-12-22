@@ -81,14 +81,23 @@ fn seed_legacy_throttle_row(
 }
 
 fn seed_episode(db: &RuntimeDb, key: &str, not_before: DateTime<Utc>) -> Result<()> {
+    seed_episode_with_state(db, key, not_before, "cooling")
+}
+
+fn seed_episode_with_state(
+    db: &RuntimeDb,
+    key: &str,
+    not_before: DateTime<Utc>,
+    state: &str,
+) -> Result<()> {
     db.transaction(|tx| {
         tx.execute(
             "INSERT INTO provider_recovery_episodes (
                 episode_key, binding_json, budget_kind, revision, epoch, state,
                 request_count, total_requests, candidate_cursor, failed_epochs,
                 not_before, side_effect_boundary, opened_at, updated_at
-             ) VALUES (?1, '{}', 'network', 1, 1, 'cooling', 0, 0, 0, 0, ?2, 0, ?2, ?2)",
-            params![key, timestamp(not_before)],
+             ) VALUES (?1, '{}', 'network', 1, 1, ?2, 0, 0, 0, 0, ?3, 0, ?3, ?3)",
+            params![key, state, timestamp(not_before)],
         )?;
         Ok(())
     })
@@ -143,6 +152,58 @@ fn incident_rekey_invalidates_matching_parking_and_episode_deadlines() -> Result
     );
     assert_eq!(
         db.provider_recovery_episode("episode-b")?
+            .unwrap()
+            .not_before,
+        Some(future)
+    );
+    Ok(())
+}
+
+#[test]
+fn incident_rekey_does_not_invalidate_exhausted_recovery_parking() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = open(&dir)?;
+    let now = legacy_base();
+    let future = now + Duration::hours(8);
+
+    let mut cooling = parking("agent-a", "message-cooling", 28_800);
+    cooling.episode_key = "episode-cooling".into();
+    queue_source(&db, &cooling.agent_id, &cooling.message_id, "queued")?;
+    db.park_provider_queue(&cooling)?;
+    seed_episode(&db, &cooling.episode_key, future)?;
+
+    let mut exhausted = cooling.clone();
+    exhausted.message_id = "message-exhausted".into();
+    exhausted.episode_key = "episode-exhausted".into();
+    exhausted.reason = "recovery_budget_exhausted".into();
+    queue_source(&db, &exhausted.agent_id, &exhausted.message_id, "queued")?;
+    db.park_provider_queue(&exhausted)?;
+    seed_episode_with_state(&db, &exhausted.episode_key, future, "budget_exhausted")?;
+
+    assert_eq!(
+        db.invalidate_provider_queue_parking_after_incident_rekey("agent-a", "chain-a", now)?,
+        1
+    );
+    assert_eq!(
+        db.provider_queue_parking("agent-a", "message-cooling")?
+            .unwrap()
+            .not_before,
+        now
+    );
+    assert_eq!(
+        db.provider_recovery_episode("episode-cooling")?
+            .unwrap()
+            .not_before,
+        Some(now)
+    );
+    assert_eq!(
+        db.provider_queue_parking("agent-a", "message-exhausted")?
+            .unwrap()
+            .not_before,
+        future
+    );
+    assert_eq!(
+        db.provider_recovery_episode("episode-exhausted")?
             .unwrap()
             .not_before,
         Some(future)
