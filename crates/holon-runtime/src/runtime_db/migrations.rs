@@ -158,6 +158,7 @@ pub(crate) fn rewind_post_v126_schema_for_test(connection: &Connection) -> Resul
          ALTER TABLE audit_events DROP COLUMN current_read_revision;
          ALTER TABLE audit_events DROP COLUMN identity_incarnation;
          DROP TABLE current_read_prune_tombstones;
+         ALTER TABLE provider_quota_incidents DROP COLUMN collateral_denials;
          ALTER TABLE timers DROP COLUMN scheduling_publication_revision;
          ALTER TABLE timers DROP COLUMN identity_incarnation;
          ALTER TABLE timer_wakes DROP COLUMN scheduling_publication_revision;

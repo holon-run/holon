@@ -15,8 +15,8 @@ use crate::{
         ProviderThrottleKind, ProviderTurnResponse,
     },
     runtime_db::provider_admission::{
-        quota_scopes, ProviderAdmissionLease, ProviderAdmissionScope, ProviderCooldownCause,
-        ProviderCooldownPolicy, ProviderDispatchPause, ProviderQueueParking,
+        legacy_quota_scope, quota_scopes, ProviderAdmissionLease, ProviderAdmissionScope,
+        ProviderCooldownCause, ProviderCooldownPolicy, ProviderDispatchPause, ProviderQueueParking,
         ProviderRecoveryAdmissionPreview, ProviderRecoveryBinding, ProviderRecoveryBudgetKind,
         ProviderRecoveryBudgetState, ProviderRecoveryDispatch, ProviderRecoveryDispatchAdmission,
         ProviderRecoveryDispatchDenial, ProviderRecoveryEpisode, ProviderRecoveryRequestOutcome,
@@ -1298,6 +1298,83 @@ impl RuntimeHandle {
         let episode = admission
             .as_ref()
             .and_then(|admission| admission.episode().ok());
+        let evidence = admission
+            .as_ref()
+            .and_then(|admission| admission.scope_attempt_evidence());
+        let own_failure = admission.as_ref().is_some_and(|admission| {
+            evidence.as_ref().is_some_and(|(scope, _)| {
+                if scope.kind() != holon_storage::provider_admission::ScopeKind::Quota {
+                    return true;
+                }
+                self.inner
+                    .runtime_db
+                    .provider_quota_incident(scope.key())
+                    .ok()
+                    .flatten()
+                    .and_then(|incident| incident.last_model_ref)
+                    .is_none_or(|model_ref| model_ref == admission.model().as_string())
+            })
+        });
+        let trigger_model_ref = evidence.as_ref().and_then(|(scope, _)| {
+            (scope.kind() == holon_storage::provider_admission::ScopeKind::Quota)
+                .then(|| {
+                    self.inner
+                        .runtime_db
+                        .provider_quota_incident(scope.key())
+                        .ok()
+                        .flatten()
+                        .and_then(|incident| incident.last_model_ref)
+                })
+                .flatten()
+        });
+        let candidate_model_ref = admission
+            .as_ref()
+            .map(|admission| admission.model().as_string());
+        let candidate_scope_refs = admission.as_ref().map(|admission| {
+            admission
+                .candidate
+                .scopes
+                .iter()
+                .map(|scope| {
+                    serde_json::json!({
+                        "kind": format!("{:?}", scope.kind()),
+                        "key": scope.key(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let collateral_denial =
+            matches!(denial, LocalDispatchDenial::ScopeCooling { .. }) && !own_failure;
+        let mut collateral_denial_count = None;
+        if collateral_denial {
+            if let (Some((scope, _)), Some(candidate_model_ref)) =
+                (evidence.as_ref(), candidate_model_ref.as_deref())
+            {
+                if scope.kind() == holon_storage::provider_admission::ScopeKind::Quota {
+                    match self
+                        .inner
+                        .runtime_db
+                        .record_provider_quota_collateral_denial(scope.key(), candidate_model_ref)
+                    {
+                        Ok(true) => {
+                            match self.inner.runtime_db.provider_quota_incident(scope.key()) {
+                                Ok(Some(incident)) => {
+                                    collateral_denial_count = Some(incident.collateral_denials);
+                                }
+                                Ok(None) => {}
+                                Err(count_error) => {
+                                    error = error.context(count_error);
+                                }
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(count_error) => {
+                            error = error.context(count_error);
+                        }
+                    }
+                }
+            }
+        }
         if let Err(audit_error) = self
             .append_original_audit_event(AuditEvent::legacy(
                 "provider_dispatch_rejected",
@@ -1309,6 +1386,14 @@ impl RuntimeHandle {
                     "prior_dispatches": episode.as_ref().map(|episode| episode.total_requests),
                     "candidate_cursor": episode.as_ref().map(|episode| episode.candidate_cursor),
                     "recovery_disposition": disposition,
+                    "candidate_model_ref": candidate_model_ref,
+                    "candidate_route_ref": candidate_model_ref.clone(),
+                    "candidate_scope_refs": candidate_scope_refs,
+                    "own_failure": own_failure,
+                    "collateral_denial": collateral_denial,
+                    "collateral_denial_count": collateral_denial_count,
+                    "trigger_model_ref": trigger_model_ref,
+                    "trigger_route_ref": trigger_model_ref.clone(),
                 }),
             ))
             .await
@@ -1490,6 +1575,40 @@ impl RuntimeHandle {
             !candidates.is_empty(),
             "no configured model candidate is available for admission"
         );
+        // Upgrade any legacy coarse incident only after the effective chain is
+        // known. If the incident cannot be attributed to an available model,
+        // retain the legacy scope on every coarse candidate (fail closed).
+        for candidate in &mut candidates {
+            let Some(provider) = build_candidate(config, &candidate.model).ok() else {
+                continue;
+            };
+            let Some(identity) = provider.provider.quota_identity() else {
+                continue;
+            };
+            if !matches!(
+                identity.confidence,
+                crate::provider::ProviderQuotaIdentityConfidence::Coarse
+            ) {
+                continue;
+            }
+            let legacy_key = serde_json::to_string(&identity)?;
+            let _ = self.inner.runtime_db.rekey_provider_quota_incident(
+                &identity,
+                &candidate.model.as_string(),
+                self.inner.clock.now(),
+            )?;
+            if self
+                .inner
+                .runtime_db
+                .provider_quota_incident(&legacy_key)?
+                .is_some()
+            {
+                let legacy_scope = legacy_quota_scope(&identity);
+                if candidate.scopes.iter().all(|scope| scope != &legacy_scope) {
+                    candidate.scopes.push(legacy_scope);
+                }
+            }
+        }
         let identity: Vec<_> = candidates
             .iter()
             .map(|candidate| {
