@@ -1229,6 +1229,30 @@ impl LocalClient {
         .await
     }
 
+    /// Read-only dry-run inspection for historical deletion limbo.
+    pub async fn inspect_agent_deletion_repair(
+        &self,
+        agent_id: &str,
+    ) -> Result<holon_domain::AgentDeletionRepairResponse> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        self.get_control_json(&format!("/control/agents/{agent_id}/deletion/repair"))
+            .await
+    }
+
+    /// Explicit repair/reconcile. Defaults to dry-run unless `request.apply`.
+    pub async fn apply_agent_deletion_repair(
+        &self,
+        agent_id: &str,
+        request: &holon_domain::AgentDeletionRepairRequest,
+    ) -> Result<holon_domain::AgentDeletionRepairResponse> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        self.post_control_json(
+            &format!("/control/agents/{agent_id}/deletion/repair"),
+            request,
+        )
+        .await
+    }
+
     pub async fn retry_constructor_quarantine(&self, agent_id: &str) -> Result<Value> {
         holon_domain::ids::validate_agent_id_format(agent_id)?;
         self.post_control_json(&format!("/control/agents/{agent_id}/quarantine/retry"), &())

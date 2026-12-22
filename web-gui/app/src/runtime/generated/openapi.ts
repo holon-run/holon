@@ -1549,6 +1549,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/deletion/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect agent deletion repair
+         * @description Return a read-only audit diagnosis for historical deletion limbo without mutating identity, deletion, queue, task, or workspace state.
+         */
+        get: operations["inspectAgentDeletionRepair"];
+        put?: never;
+        /**
+         * Apply agent deletion repair
+         * @description Dry-run or apply an evidence-guarded repair for historical deletion limbo. Applying requires the exact evidence snapshot and dry-run confirmation token.
+         */
+        post: operations["applyAgentDeletionRepair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/deletion/resolve": {
         parameters: {
             query?: never;
@@ -4510,7 +4534,7 @@ export interface components {
                         quarantined_at: string;
                         /** @description Bounded explanation copied from the failed phase, never full payloads. */
                         reason: string;
-                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                         /**
                          * @description Whether retained resources or workload records were observed. `None`
                          *      means the quarantine path did not perform a residue inspection.
@@ -4519,7 +4543,7 @@ export interface components {
                     } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * Format: date-time
                      * @description When the residue scanner last verified the private-history purge for
@@ -4782,7 +4806,7 @@ export interface components {
                     quarantined_at: string;
                     /** @description Bounded explanation copied from the failed phase, never full payloads. */
                     reason: string;
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * @description Whether retained resources or workload records were observed. `None`
                      *      means the quarantine path did not perform a residue inspection.
@@ -4791,7 +4815,7 @@ export interface components {
                 } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
-                required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                 /**
                  * Format: date-time
                  * @description When the residue scanner last verified the private-history purge for
@@ -5093,7 +5117,7 @@ export interface components {
                         quarantined_at: string;
                         /** @description Bounded explanation copied from the failed phase, never full payloads. */
                         reason: string;
-                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                         /**
                          * @description Whether retained resources or workload records were observed. `None`
                          *      means the quarantine path did not perform a residue inspection.
@@ -5102,7 +5126,7 @@ export interface components {
                     } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * Format: date-time
                      * @description When the residue scanner last verified the private-history purge for
@@ -5221,6 +5245,122 @@ export interface components {
                 } | null;
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned";
             };
+        };
+        /**
+         * AgentDeletionRepairRequest
+         * @description Request to inspect (dry-run) or apply the deletion repair/reconcile entry.
+         */
+        AgentDeletionRepairRequest: {
+            /** @default false */
+            apply: boolean;
+            confirmation_token?: string | null;
+            deletion_id?: string | null;
+            evidence_hash: string;
+            /** Format: uint64 */
+            evidence_revision: number;
+            /** Format: uint64 */
+            expected_incarnation: number;
+            /** Format: uint64 */
+            identity_revision: number;
+            /** Format: uint64 */
+            job_revision: number;
+            /** @enum {string} */
+            observed_phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+        };
+        /**
+         * AgentDeletionRepairResponse
+         * @description Result of dry-run or applied deletion repair/reconcile.
+         */
+        AgentDeletionRepairResponse: {
+            after: {
+                deletion_id?: string | null;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+            };
+            agent_id: string;
+            applied: boolean;
+            audit_id?: string | null;
+            before: {
+                deletion_id?: string | null;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+            };
+            /**
+             * @description Read-only diagnosis for an identity with a missing canonical projection or
+             *      a stopped deletion job eligible for reconcile.
+             */
+            diagnostic: {
+                after: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                agent_id: string;
+                before: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                blockers?: string[];
+                canonical_relations_status: string;
+                confirmation_token?: string | null;
+                deletion_id?: string | null;
+                deletion_job: string;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                evidence_hash: string;
+                /** Format: uint64 */
+                evidence_revision: number;
+                /** Format: uint64 */
+                expected_incarnation: number;
+                /** Format: uint64 */
+                identity_revision: number;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                invariants: {
+                    never_restore_active: boolean;
+                    workspace_handoff_guarded: boolean;
+                };
+                irreversible_cleanup_started: boolean;
+                /** Format: uint64 */
+                job_revision?: number | null;
+                missing_evidence?: string[];
+                /**
+                 * @description Closed next-action vocabulary; never emits a rejected `abandon`.
+                 * @enum {string}
+                 */
+                next_action: "repair_reconcile" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+                runtime_presence: string;
+                safe_to_delete: boolean;
+                safe_to_repair: boolean;
+                /** @enum {string} */
+                state: "history_limbo";
+                /**
+                 * @description Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+                 * @enum {string}
+                 */
+                verdict: "repair_required" | "manual_intervention" | "blocked_workspace_handoff";
+            };
+            dry_run: boolean;
+            idempotent: boolean;
         };
         /** AgentDeletionResolveResponse */
         AgentDeletionResolveResponse: {
@@ -5412,7 +5552,7 @@ export interface components {
                     quarantined_at: string;
                     /** @description Bounded explanation copied from the failed phase, never full payloads. */
                     reason: string;
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * @description Whether retained resources or workload records were observed. `None`
                      *      means the quarantine path did not perform a residue inspection.
@@ -5421,7 +5561,7 @@ export interface components {
                 } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
-                required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                 /**
                  * Format: date-time
                  * @description When the residue scanner last verified the private-history purge for
@@ -5681,7 +5821,7 @@ export interface components {
                     quarantined_at: string;
                     /** @description Bounded explanation copied from the failed phase, never full payloads. */
                     reason: string;
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * @description Whether retained resources or workload records were observed. `None`
                      *      means the quarantine path did not perform a residue inspection.
@@ -5690,7 +5830,7 @@ export interface components {
                 } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
-                required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                 /**
                  * Format: date-time
                  * @description When the residue scanner last verified the private-history purge for
@@ -5958,7 +6098,7 @@ export interface components {
                     quarantined_at: string;
                     /** @description Bounded explanation copied from the failed phase, never full payloads. */
                     reason: string;
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * @description Whether retained resources or workload records were observed. `None`
                      *      means the quarantine path did not perform a residue inspection.
@@ -5967,7 +6107,7 @@ export interface components {
                 } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
-                required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                 /**
                  * Format: date-time
                  * @description When the residue scanner last verified the private-history purge for
@@ -6388,7 +6528,7 @@ export interface components {
                     quarantined_at: string;
                     /** @description Bounded explanation copied from the failed phase, never full payloads. */
                     reason: string;
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * @description Whether retained resources or workload records were observed. `None`
                      *      means the quarantine path did not perform a residue inspection.
@@ -6397,7 +6537,7 @@ export interface components {
                 } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
-                required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                 /**
                  * Format: date-time
                  * @description When the residue scanner last verified the private-history purge for
@@ -6496,6 +6636,73 @@ export interface components {
                 kind: "native" | "acp";
                 /** @description Role text delivered through the negotiated persona channel. */
                 role?: string | null;
+            } | null;
+            /**
+             * @description Structured diagnosis for an identity whose canonical projection is
+             *      missing (historical deletion limbo). Operators can inspect/repair it
+             *      through the deletion repair entry instead of receiving a 500.
+             */
+            history_limbo?: {
+                after: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                agent_id: string;
+                before: {
+                    deletion_id?: string | null;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                };
+                blockers?: string[];
+                canonical_relations_status: string;
+                confirmation_token?: string | null;
+                deletion_id?: string | null;
+                deletion_job: string;
+                deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                evidence_hash: string;
+                /** Format: uint64 */
+                evidence_revision: number;
+                /** Format: uint64 */
+                expected_incarnation: number;
+                /** Format: uint64 */
+                identity_revision: number;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                invariants: {
+                    never_restore_active: boolean;
+                    workspace_handoff_guarded: boolean;
+                };
+                irreversible_cleanup_started: boolean;
+                /** Format: uint64 */
+                job_revision?: number | null;
+                missing_evidence?: string[];
+                /**
+                 * @description Closed next-action vocabulary; never emits a rejected `abandon`.
+                 * @enum {string}
+                 */
+                next_action: "repair_reconcile" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                /** @enum {string|null} */
+                observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                projection_status: string;
+                runtime_presence: string;
+                safe_to_delete: boolean;
+                safe_to_repair: boolean;
+                /** @enum {string} */
+                state: "history_limbo";
+                /**
+                 * @description Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+                 * @enum {string}
+                 */
+                verdict: "repair_required" | "manual_intervention" | "blocked_workspace_handoff";
             } | null;
             identity: {
                 agent_id: string;
@@ -11553,7 +11760,7 @@ export interface components {
                         quarantined_at: string;
                         /** @description Bounded explanation copied from the failed phase, never full payloads. */
                         reason: string;
-                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                         /**
                          * @description Whether retained resources or workload records were observed. `None`
                          *      means the quarantine path did not perform a residue inspection.
@@ -11562,7 +11769,7 @@ export interface components {
                     } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * Format: date-time
                      * @description When the residue scanner last verified the private-history purge for
@@ -13993,7 +14200,7 @@ export interface components {
                         quarantined_at: string;
                         /** @description Bounded explanation copied from the failed phase, never full payloads. */
                         reason: string;
-                        required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                        required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                         /**
                          * @description Whether retained resources or workload records were observed. `None`
                          *      means the quarantine path did not perform a residue inspection.
@@ -14002,7 +14209,7 @@ export interface components {
                     } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
-                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "retry_quarantined" | "repair_reconcile" | "manual_intervention" | "unclassified") | null;
                     /**
                      * Format: date-time
                      * @description When the residue scanner last verified the private-history purge for
@@ -14101,6 +14308,73 @@ export interface components {
                     kind: "native" | "acp";
                     /** @description Role text delivered through the negotiated persona channel. */
                     role?: string | null;
+                } | null;
+                /**
+                 * @description Structured diagnosis for an identity whose canonical projection is
+                 *      missing (historical deletion limbo). Operators can inspect/repair it
+                 *      through the deletion repair entry instead of receiving a 500.
+                 */
+                history_limbo?: {
+                    after: {
+                        deletion_id?: string | null;
+                        deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                        /** @enum {string} */
+                        identity_status: "active" | "deleting" | "deleted";
+                        /** @enum {string|null} */
+                        observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                        projection_status: string;
+                    };
+                    agent_id: string;
+                    before: {
+                        deletion_id?: string | null;
+                        deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                        /** @enum {string} */
+                        identity_status: "active" | "deleting" | "deleted";
+                        /** @enum {string|null} */
+                        observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                        projection_status: string;
+                    };
+                    blockers?: string[];
+                    canonical_relations_status: string;
+                    confirmation_token?: string | null;
+                    deletion_id?: string | null;
+                    deletion_job: string;
+                    deletion_status?: (("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "quarantined" | "abandoned") | null;
+                    evidence_hash: string;
+                    /** Format: uint64 */
+                    evidence_revision: number;
+                    /** Format: uint64 */
+                    expected_incarnation: number;
+                    /** Format: uint64 */
+                    identity_revision: number;
+                    /** @enum {string} */
+                    identity_status: "active" | "deleting" | "deleted";
+                    invariants: {
+                        never_restore_active: boolean;
+                        workspace_handoff_guarded: boolean;
+                    };
+                    irreversible_cleanup_started: boolean;
+                    /** Format: uint64 */
+                    job_revision?: number | null;
+                    missing_evidence?: string[];
+                    /**
+                     * @description Closed next-action vocabulary; never emits a rejected `abandon`.
+                     * @enum {string}
+                     */
+                    next_action: "repair_reconcile" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                    /** @enum {string|null} */
+                    observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
+                    projection_status: string;
+                    runtime_presence: string;
+                    safe_to_delete: boolean;
+                    safe_to_repair: boolean;
+                    /** @enum {string} */
+                    state: "history_limbo";
+                    /**
+                     * @description Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+                     * @enum {string}
+                     */
+                    verdict: "repair_required" | "manual_intervention" | "blocked_workspace_handoff";
                 } | null;
                 identity: {
                     agent_id: string;
@@ -20161,6 +20435,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeletionPolicyMigrationPreflightResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    inspectAgentDeletionRepair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionRepairResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    applyAgentDeletionRepair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentDeletionRepairRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionRepairResponse"];
                 };
             };
             /** @description Client error JSON response. */

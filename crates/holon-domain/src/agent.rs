@@ -560,6 +560,11 @@ pub struct AgentDetail {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub canonical_relations: AgentCanonicalRelationsProjection,
+    /// Structured diagnosis for an identity whose canonical projection is
+    /// missing (historical deletion limbo). Operators can inspect/repair it
+    /// through the deletion repair entry instead of receiving a 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_limbo: Option<AgentHistoryLimboDiagnostic>,
     #[serde(
         default,
         skip_serializing_if = "AgentLineageChildrenSnapshot::is_empty"
@@ -781,8 +786,18 @@ pub enum AgentDeletionRequiredInput {
     /// cleanup can continue.
     OwnershipResolution,
     /// Cleanup cannot continue; the operator must explicitly abandon the
-    /// deletion instead of retrying it.
+    /// deletion instead of retrying it. Only valid before irreversible
+    /// cleanup begins.
     AbandonDecision,
+    /// Cleanup stopped while still retryable; an explicit retry can continue
+    /// the same deletion job.
+    RetryQuarantined,
+    /// Historical state needs the deletion repair/reconcile entry to reconcile
+    /// evidence before cleanup can continue.
+    RepairReconcile,
+    /// Evidence is insufficient or conflicting; an operator must inspect and
+    /// resolve the blocker manually.
+    ManualIntervention,
     /// The job stopped without a classifiable required input.
     Unclassified,
 }
@@ -792,6 +807,23 @@ impl AgentDeletionRequiredInput {
         match kind {
             AgentDeletionFailureKind::TerminalInvariant => Self::OwnershipResolution,
             AgentDeletionFailureKind::RetryBudgetExhausted => Self::AbandonDecision,
+        }
+    }
+
+    /// Required operator input for a stopped job, honoring the irreversible
+    /// cleanup boundary: past that boundary an abandon decision is never a
+    /// valid exit.
+    pub fn for_failure_kind_and_phase(
+        kind: AgentDeletionFailureKind,
+        phase: AgentDeletionPhase,
+    ) -> Self {
+        if phase.is_irreversible_cleanup_started() {
+            match kind {
+                AgentDeletionFailureKind::RetryBudgetExhausted => Self::RetryQuarantined,
+                AgentDeletionFailureKind::TerminalInvariant => Self::RepairReconcile,
+            }
+        } else {
+            Self::for_failure_kind(kind)
         }
     }
 }
@@ -909,6 +941,12 @@ impl AgentDeletionPhase {
     pub fn next(self) -> Option<Self> {
         let idx = Self::ALL.iter().position(|p| *p == self)?;
         Self::ALL.get(idx + 1).copied()
+    }
+
+    /// The Index phase purge and later phases are irreversible: an identity
+    /// whose private history projection is gone must never return to Active.
+    pub fn is_irreversible_cleanup_started(self) -> bool {
+        self > Self::Index
     }
 }
 
@@ -1441,7 +1479,9 @@ impl AgentDeletionJob {
     ) {
         self.status = AgentDeletionStatus::NeedsAttention;
         self.failure_kind = Some(kind);
-        self.required_input = Some(AgentDeletionRequiredInput::for_failure_kind(kind));
+        self.required_input = Some(AgentDeletionRequiredInput::for_failure_kind_and_phase(
+            kind, self.phase,
+        ));
         self.last_error = Some(message);
         self.updated_at = now;
         self.next_attempt_at = None;
@@ -1458,7 +1498,13 @@ impl AgentDeletionJob {
         now: DateTime<Utc>,
         residue_retained: Option<bool>,
     ) {
-        let required_input = AgentDeletionRequiredInput::for_failure_kind(kind);
+        let required_input =
+            AgentDeletionRequiredInput::for_failure_kind_and_phase(kind, self.phase);
+        let irreversible_started = self.phase.is_irreversible_cleanup_started()
+            || self
+                .quarantine
+                .as_ref()
+                .is_some_and(|evidence| evidence.phase.is_irreversible_cleanup_started());
         self.status = AgentDeletionStatus::Quarantined;
         self.failure_kind = Some(kind);
         self.required_input = Some(required_input);
@@ -1474,6 +1520,11 @@ impl AgentDeletionJob {
             format!(
                 "{}; or inspect with `holon agent status {}`",
                 conflict.next_step, self.agent_id
+            )
+        } else if irreversible_started {
+            format!(
+                "retry quarantined cleanup with `holon agent delete {} --resolve retry-quarantined --expected-incarnation {} --deletion-id {}`; if evidence is insufficient inspect `holon agent deletion repair {}` (never abandon after irreversible cleanup)",
+                self.agent_id, expected_incarnation, self.deletion_id, self.agent_id
             )
         } else {
             format!(
@@ -1498,6 +1549,141 @@ impl AgentDeletionJob {
             quarantined_at: now,
         });
     }
+}
+
+/// Closed verdict vocabulary for historical deletion limbo / repair diagnostics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDeletionRepairVerdict {
+    RepairRequired,
+    ManualIntervention,
+    BlockedWorkspaceHandoff,
+}
+
+/// Closed next-action vocabulary; never emits a rejected `abandon`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDeletionRepairNextAction {
+    RepairReconcile,
+    InspectOnly,
+    RetryQuarantined,
+    ManualIntervention,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHistoryLimboState {
+    HistoryLimbo,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentHistoryLimboInvariants {
+    pub never_restore_active: bool,
+    pub workspace_handoff_guarded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionRepairBeforeAfter {
+    pub identity_status: AgentRegistryStatus,
+    pub projection_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_status: Option<AgentDeletionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_phase: Option<AgentDeletionPhase>,
+}
+
+/// Read-only diagnosis for an identity with a missing canonical projection or
+/// a stopped deletion job eligible for reconcile.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentHistoryLimboDiagnostic {
+    pub state: AgentHistoryLimboState,
+    pub agent_id: String,
+    pub identity_status: AgentRegistryStatus,
+    pub expected_incarnation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_status: Option<AgentDeletionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_phase: Option<AgentDeletionPhase>,
+    pub identity_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_revision: Option<u64>,
+    pub evidence_revision: u64,
+    pub projection_status: String,
+    pub canonical_relations_status: String,
+    pub runtime_presence: String,
+    pub deletion_job: String,
+    pub safe_to_delete: bool,
+    pub safe_to_repair: bool,
+    pub irreversible_cleanup_started: bool,
+    pub verdict: AgentDeletionRepairVerdict,
+    pub next_action: AgentDeletionRepairNextAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_evidence: Vec<String>,
+    pub invariants: AgentHistoryLimboInvariants,
+    pub before: AgentDeletionRepairBeforeAfter,
+    pub after: AgentDeletionRepairBeforeAfter,
+    pub evidence_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+}
+
+/// Request to inspect (dry-run) or apply the deletion repair/reconcile entry.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionRepairRequest {
+    pub expected_incarnation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_id: Option<String>,
+    pub observed_phase: AgentDeletionPhase,
+    pub identity_revision: u64,
+    pub job_revision: u64,
+    pub evidence_revision: u64,
+    pub evidence_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+    #[serde(default)]
+    pub apply: bool,
+}
+
+/// Result of dry-run or applied deletion repair/reconcile.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionRepairResponse {
+    pub applied: bool,
+    pub dry_run: bool,
+    pub idempotent: bool,
+    pub agent_id: String,
+    pub diagnostic: AgentHistoryLimboDiagnostic,
+    pub before: AgentDeletionRepairBeforeAfter,
+    pub after: AgentDeletionRepairBeforeAfter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_id: Option<String>,
+}
+
+/// Audit record for each dry-run/apply repair evaluation. It intentionally
+/// excludes private history bodies, message content and credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionRepairAudit {
+    pub audit_id: String,
+    pub agent_id: String,
+    pub operator: String,
+    pub scope: String,
+    pub evidence_hash: String,
+    pub verdict: AgentDeletionRepairVerdict,
+    pub before: AgentDeletionRepairBeforeAfter,
+    pub after: AgentDeletionRepairBeforeAfter,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
+    pub result: String,
+    pub created_at: DateTime<Utc>,
+    /// Stored idempotency snapshot so an exact replay can return the original
+    /// response without partial writes or re-derived evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_response: Option<Box<AgentDeletionRepairResponse>>,
 }
 
 /// Read-only preflight classification for explicit safe cleanup of an ephemeral

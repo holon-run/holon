@@ -730,6 +730,12 @@ pub fn router(state: AppState) -> Router {
             post(control::resolve_agent_deletion),
         )
         .route(
+            "/control/agents/{agent_id}/deletion/repair",
+            get(control::inspect_agent_deletion_repair)
+                .layer(map_response(prevent_agent_read_caching))
+                .post(control::apply_agent_deletion_repair),
+        )
+        .route(
             "/control/agents/{agent_id}/reset-callback",
             post(control::reset_callback),
         )
@@ -2033,6 +2039,39 @@ pub(crate) fn agent_access_error(error: PublicAgentError) -> (StatusCode, Json<V
             StatusCode::CONFLICT,
             HttpErrorEnvelope::new("agent_delete_forbidden", reason)
                 .extension("agent_id", agent_id),
+        ),
+        PublicAgentError::IrreversibleCleanupStarted {
+            agent_id,
+            deletion_id,
+            phase,
+        } => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new(
+                "irreversible_cleanup_started",
+                format!(
+                    "agent {agent_id} deletion {deletion_id} crossed the irreversible cleanup boundary at phase {phase:?}; abandon is rejected"
+                ),
+            )
+            .hint("Use the deletion repair/reconcile path or continue the same cleanup job; the identity will never return to Active.")
+            .extension("agent_id", agent_id)
+            .extension("deletion_id", deletion_id)
+            .extension("phase", format!("{phase:?}").to_lowercase()),
+        ),
+        PublicAgentError::StaleRepairEvidence { agent_id, reason } => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new("stale_repair_evidence", reason)
+                .hint("Run the read-only deletion repair inspection again and apply with the current evidence.")
+                .extension("agent_id", agent_id),
+        ),
+        PublicAgentError::DeletionRepairBlocked {
+            agent_id,
+            blockers,
+            reason,
+        } => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new("deletion_repair_blocked", reason)
+                .extension("agent_id", agent_id)
+                .extension("blockers", blockers),
         ),
         PublicAgentError::RenameForbidden { agent_id, reason } => http_error(
             StatusCode::CONFLICT,

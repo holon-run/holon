@@ -74,9 +74,10 @@ use holon::{
     storage::AppStorage,
     tui::run_tui,
     types::{
-        AgentDeletionPhase, AgentDeletionResolution, AgentDeletionStatus, AgentInvocationContext,
-        AgentRegistryStatus, AuditEvent, AuthorityClass, ControlAction, TimerStatus, TodoItem,
-        WorkItemPlanStatus, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        AgentDeletionPhase, AgentDeletionRepairRequest, AgentDeletionResolution,
+        AgentDeletionStatus, AgentInvocationContext, AgentRegistryStatus, AuditEvent,
+        AuthorityClass, ControlAction, TimerStatus, TodoItem, WorkItemPlanStatus,
+        HOLON_CALLER_AUTHORITY_CLASS_ENV,
     },
 };
 use tokio::net::TcpListener;
@@ -6151,6 +6152,64 @@ async fn handle_agent_command(
             };
             print_json(&serde_json::to_value(detail)?)
         }
+        Some(AgentCommands::DeletionRepair {
+            agent_id,
+            apply,
+            expected_incarnation,
+            deletion_id,
+            observed_phase,
+            identity_revision,
+            job_revision,
+            evidence_revision,
+            evidence_hash,
+            confirmation_token,
+        }) => {
+            let client = LocalClient::new(config.clone())?;
+            if !apply {
+                let response = client.inspect_agent_deletion_repair(&agent_id).await?;
+                return print_json(&serde_json::to_value(response)?);
+            }
+            let observed_phase = match observed_phase
+                .context("--apply requires --observed-phase")?
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "fence" => AgentDeletionPhase::Fence,
+                "quiesce" => AgentDeletionPhase::Quiesce,
+                "ingress" => AgentDeletionPhase::Ingress,
+                "scheduler" => AgentDeletionPhase::Scheduler,
+                "workspace" => AgentDeletionPhase::Workspace,
+                "archive" => AgentDeletionPhase::Archive,
+                "index" => AgentDeletionPhase::Index,
+                "home" => AgentDeletionPhase::Home,
+                "finalize" => AgentDeletionPhase::Finalize,
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "invalid --observed-phase `{other}`; expected one of fence, quiesce, ingress, scheduler, workspace, archive, index, home, finalize"
+                    ));
+                }
+            };
+            let request = AgentDeletionRepairRequest {
+                apply: true,
+                expected_incarnation: expected_incarnation
+                    .context("--apply requires --expected-incarnation")?,
+                deletion_id: Some(deletion_id.context("--apply requires --deletion-id")?),
+                observed_phase,
+                identity_revision: identity_revision
+                    .context("--apply requires --identity-revision")?,
+                job_revision: job_revision.context("--apply requires --job-revision")?,
+                evidence_revision: evidence_revision
+                    .context("--apply requires --evidence-revision")?,
+                evidence_hash: evidence_hash.context("--apply requires --evidence-hash")?,
+                confirmation_token: Some(
+                    confirmation_token.context("--apply requires --confirmation-token")?,
+                ),
+            };
+            let response = client
+                .apply_agent_deletion_repair(&agent_id, &request)
+                .await?;
+            print_json(&serde_json::to_value(response)?)
+        }
         Some(AgentCommands::Rename { agent_id, name }) => {
             // Agent-mode renames carry the ambient caller so the rename audit
             // keeps a caller trace (#5180); control auth stays the gate.
@@ -7510,7 +7569,10 @@ async fn handle_agent_deletions(
                     job.agent_id, job.deletion_id
                 );
             } else {
-                eprintln!("  preserve an unowned checkout and continue: holon agent delete {} --resolve quarantine-worktree --execution-root-id <id>", job.agent_id);
+                eprintln!(
+                    "  preserve an unowned checkout and continue: holon agent delete {} --resolve quarantine-worktree --execution-root-id <id>",
+                    job.agent_id
+                );
             }
         } else if job.phase == AgentDeletionPhase::Archive && job.archive_path.is_some() {
             eprintln!(
@@ -7667,6 +7729,27 @@ async fn handle_agent_deletion_record(
             audit.disposition_summary.external_root_ids.len()
         );
     }
+    if let Some(quarantine) = record.job.as_ref().and_then(|job| job.quarantine.as_ref()) {
+        eprintln!(
+            "  quarantine: phase={:?}, failure_kind={}, required_input={}, residue_retained={}, attempts={}, next_action={}, reason={}",
+            quarantine.phase,
+            quarantine
+                .failure_kind
+                .map(|kind| format!("{kind:?}"))
+                .unwrap_or_else(|| "none".into()),
+            quarantine
+                .required_input
+                .map(|input| format!("{input:?}"))
+                .unwrap_or_else(|| "none".into()),
+            quarantine
+                .residue_retained
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            quarantine.attempts,
+            quarantine.next_action,
+            quarantine.reason
+        );
+    }
     if !record.recovery_decisions.is_empty() {
         eprintln!("  recovery decisions:");
         for decision in &record.recovery_decisions {
@@ -7724,7 +7807,11 @@ async fn wait_for_deletion(
                     if let Some(counts) = status.resources {
                         eprintln!(
                             "External roots: pending={}, checking={}, removed={}, retained={}, resolved elsewhere={}",
-                            counts.pending, counts.checking, counts.removed, counts.retained, counts.resolved_elsewhere
+                            counts.pending,
+                            counts.checking,
+                            counts.removed,
+                            counts.retained,
+                            counts.resolved_elsewhere
                         );
                         if counts.retained > 0 {
                             eprintln!("Operator attention: holon agent deletions --resources");

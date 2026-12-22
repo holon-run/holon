@@ -2521,6 +2521,31 @@ pub enum AgentCommands {
     Repair {
         agent_id: String,
     },
+    /// Inspect or explicitly repair historical deletion limbo (default dry-run;
+    /// --apply requires the full evidence snapshot and confirmation token)
+    #[command(name = "deletion-repair")]
+    DeletionRepair {
+        agent_id: String,
+        /// Apply the repair using the exact evidence printed by dry-run
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        expected_incarnation: Option<u64>,
+        #[arg(long)]
+        deletion_id: Option<String>,
+        #[arg(long)]
+        observed_phase: Option<String>,
+        #[arg(long)]
+        identity_revision: Option<u64>,
+        #[arg(long)]
+        job_revision: Option<u64>,
+        #[arg(long)]
+        evidence_revision: Option<u64>,
+        #[arg(long)]
+        evidence_hash: Option<String>,
+        #[arg(long)]
+        confirmation_token: Option<String>,
+    },
     Start {
         agent_id: Option<String>,
     },

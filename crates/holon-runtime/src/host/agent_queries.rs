@@ -1188,11 +1188,55 @@ impl RuntimeHost {
             .agent_bootstraps()
             .latest(&identity.agent_id)?
             .map(AgentBootstrapRecord::into_summary);
-        let canonical_relations = self
+        let runtime_present = match self.inner.runtimes.try_read() {
+            Ok(registry) => registry.agents.contains_key(&identity.agent_id),
+            Err(_) => true,
+        };
+        let history_limbo = self
             .runtime_db()
-            .agent_canonical_relations()
-            .latest(&identity.agent_id)?
-            .ok_or_else(|| anyhow!("missing canonical relations for {}", identity.agent_id))?;
+            .agent_deletions()
+            .history_limbo_diagnostic(&identity.agent_id, runtime_present)?;
+        let canonical_relations = if history_limbo.is_some() {
+            let (identity_lifecycle, lifecycle_fence) = match identity.status {
+                AgentRegistryStatus::Active => (
+                    crate::types::AgentIdentityLifecycle::Active,
+                    crate::types::AgentLifecycleFenceState::Open,
+                ),
+                AgentRegistryStatus::Deleting => (
+                    crate::types::AgentIdentityLifecycle::Deleting,
+                    crate::types::AgentLifecycleFenceState::DeletionFenced,
+                ),
+                AgentRegistryStatus::Deleted => (
+                    crate::types::AgentIdentityLifecycle::Deleted,
+                    crate::types::AgentLifecycleFenceState::Tombstoned,
+                ),
+            };
+            crate::types::AgentCanonicalRelationsProjection {
+                agent_id: identity.agent_id.clone(),
+                identity_lifecycle,
+                lifecycle_fence,
+                lineage: None,
+                supervision: None,
+                durability: None,
+                lifecycle_attachment: None,
+                capability_policy: None,
+                message_policy: None,
+                sources: Default::default(),
+                resolution: crate::types::AgentCanonicalResolution::MissingEvidence,
+                issues: vec![crate::types::AgentCanonicalProjectionIssue {
+                    axis: crate::types::AgentCanonicalRelationAxis::Lineage,
+                    resolution: crate::types::AgentCanonicalResolution::MissingEvidence,
+                    detail:
+                        "historical deletion limbo: canonical relations projection is missing; inspect deletion repair"
+                            .into(),
+                }],
+            }
+        } else {
+            self.runtime_db()
+                .agent_canonical_relations()
+                .latest(&identity.agent_id)?
+                .ok_or_else(|| anyhow!("missing canonical relations for {}", identity.agent_id))?
+        };
         let lineage_children = self
             .runtime_db()
             .agent_canonical_relations()
@@ -1265,6 +1309,7 @@ impl RuntimeHost {
                 &self.config().default_agent_id,
             ),
             canonical_relations,
+            history_limbo,
             lineage_children,
             bootstrap,
             deletion,

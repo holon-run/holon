@@ -1513,7 +1513,22 @@
                             },
                             {
                               "const": "abandon_decision",
-                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "retry_quarantined",
+                              "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "repair_reconcile",
+                              "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "manual_intervention",
+                              "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                               "type": "string"
                             },
                             {
@@ -1563,7 +1578,22 @@
                         },
                         {
                           "const": "abandon_decision",
-                          "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                          "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "retry_quarantined",
+                          "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "repair_reconcile",
+                          "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "manual_intervention",
+                          "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                           "type": "string"
                         },
                         {
@@ -2276,7 +2306,22 @@
                                 },
                                 {
                                   "const": "abandon_decision",
-                                  "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                  "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "retry_quarantined",
+                                  "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "repair_reconcile",
+                                  "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "manual_intervention",
+                                  "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                                   "type": "string"
                                 },
                                 {
@@ -2326,7 +2371,22 @@
                             },
                             {
                               "const": "abandon_decision",
-                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "retry_quarantined",
+                              "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "repair_reconcile",
+                              "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "manual_intervention",
+                              "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                               "type": "string"
                             },
                             {

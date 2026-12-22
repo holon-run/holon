@@ -848,7 +848,22 @@
                               },
                               {
                                 "const": "abandon_decision",
-                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_quarantined",
+                                "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "repair_reconcile",
+                                "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "manual_intervention",
+                                "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                                 "type": "string"
                               },
                               {
@@ -898,7 +913,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -1734,7 +1764,22 @@
                             },
                             {
                               "const": "abandon_decision",
-                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "retry_quarantined",
+                              "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "repair_reconcile",
+                              "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "manual_intervention",
+                              "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                               "type": "string"
                             },
                             {
@@ -1784,7 +1829,22 @@
                         },
                         {
                           "const": "abandon_decision",
-                          "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                          "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "retry_quarantined",
+                          "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "repair_reconcile",
+                          "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "manual_intervention",
+                          "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                           "type": "string"
                         },
                         {
@@ -2688,7 +2748,22 @@
                               },
                               {
                                 "const": "abandon_decision",
-                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_quarantined",
+                                "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "repair_reconcile",
+                                "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "manual_intervention",
+                                "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                                 "type": "string"
                               },
                               {
@@ -2738,7 +2813,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -3173,6 +3263,626 @@
           "record"
         ],
         "title": "AgentDeletionRecordResponse",
+        "type": "object"
+      },
+      "AgentDeletionRepairRequest": {
+        "description": "Request to inspect (dry-run) or apply the deletion repair/reconcile entry.",
+        "properties": {
+          "apply": {
+            "default": false,
+            "type": "boolean"
+          },
+          "confirmation_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deletion_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_hash": {
+            "type": "string"
+          },
+          "evidence_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_incarnation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "identity_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed_phase": {
+            "enum": [
+              "fence",
+              "quiesce",
+              "ingress",
+              "scheduler",
+              "workspace",
+              "archive",
+              "index",
+              "home",
+              "finalize"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_incarnation",
+          "observed_phase",
+          "identity_revision",
+          "job_revision",
+          "evidence_revision",
+          "evidence_hash"
+        ],
+        "title": "AgentDeletionRepairRequest",
+        "type": "object"
+      },
+      "AgentDeletionRepairResponse": {
+        "description": "Result of dry-run or applied deletion repair/reconcile.",
+        "properties": {
+          "after": {
+            "properties": {
+              "deletion_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_status": {
+                "anyOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted"
+                ],
+                "type": "string"
+              },
+              "observed_phase": {
+                "enum": [
+                  "fence",
+                  "quiesce",
+                  "ingress",
+                  "scheduler",
+                  "workspace",
+                  "archive",
+                  "index",
+                  "home",
+                  "finalize",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projection_status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "identity_status",
+              "projection_status"
+            ],
+            "type": "object"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "audit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "properties": {
+              "deletion_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_status": {
+                "anyOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted"
+                ],
+                "type": "string"
+              },
+              "observed_phase": {
+                "enum": [
+                  "fence",
+                  "quiesce",
+                  "ingress",
+                  "scheduler",
+                  "workspace",
+                  "archive",
+                  "index",
+                  "home",
+                  "finalize",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projection_status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "identity_status",
+              "projection_status"
+            ],
+            "type": "object"
+          },
+          "diagnostic": {
+            "description": "Read-only diagnosis for an identity with a missing canonical projection or\n a stopped deletion job eligible for reconcile.",
+            "properties": {
+              "after": {
+                "properties": {
+                  "deletion_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_status": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "pending",
+                              "running",
+                              "retryable_failed",
+                              "completed"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "needs_attention",
+                            "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "quarantined",
+                            "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandoned",
+                            "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "identity_status": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  },
+                  "observed_phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "projection_status": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "identity_status",
+                  "projection_status"
+                ],
+                "type": "object"
+              },
+              "agent_id": {
+                "type": "string"
+              },
+              "before": {
+                "properties": {
+                  "deletion_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_status": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "pending",
+                              "running",
+                              "retryable_failed",
+                              "completed"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "needs_attention",
+                            "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "quarantined",
+                            "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandoned",
+                            "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "identity_status": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  },
+                  "observed_phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "projection_status": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "identity_status",
+                  "projection_status"
+                ],
+                "type": "object"
+              },
+              "blockers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "canonical_relations_status": {
+                "type": "string"
+              },
+              "confirmation_token": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_job": {
+                "type": "string"
+              },
+              "deletion_status": {
+                "anyOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "evidence_hash": {
+                "type": "string"
+              },
+              "evidence_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expected_incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "identity_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted"
+                ],
+                "type": "string"
+              },
+              "invariants": {
+                "properties": {
+                  "never_restore_active": {
+                    "type": "boolean"
+                  },
+                  "workspace_handoff_guarded": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "never_restore_active",
+                  "workspace_handoff_guarded"
+                ],
+                "type": "object"
+              },
+              "irreversible_cleanup_started": {
+                "type": "boolean"
+              },
+              "job_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "missing_evidence": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "next_action": {
+                "description": "Closed next-action vocabulary; never emits a rejected `abandon`.",
+                "enum": [
+                  "repair_reconcile",
+                  "inspect_only",
+                  "retry_quarantined",
+                  "manual_intervention"
+                ],
+                "type": "string"
+              },
+              "observed_phase": {
+                "enum": [
+                  "fence",
+                  "quiesce",
+                  "ingress",
+                  "scheduler",
+                  "workspace",
+                  "archive",
+                  "index",
+                  "home",
+                  "finalize",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projection_status": {
+                "type": "string"
+              },
+              "runtime_presence": {
+                "type": "string"
+              },
+              "safe_to_delete": {
+                "type": "boolean"
+              },
+              "safe_to_repair": {
+                "type": "boolean"
+              },
+              "state": {
+                "enum": [
+                  "history_limbo"
+                ],
+                "type": "string"
+              },
+              "verdict": {
+                "description": "Closed verdict vocabulary for historical deletion limbo / repair diagnostics.",
+                "enum": [
+                  "repair_required",
+                  "manual_intervention",
+                  "blocked_workspace_handoff"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "agent_id",
+              "identity_status",
+              "expected_incarnation",
+              "identity_revision",
+              "evidence_revision",
+              "projection_status",
+              "canonical_relations_status",
+              "runtime_presence",
+              "deletion_job",
+              "safe_to_delete",
+              "safe_to_repair",
+              "irreversible_cleanup_started",
+              "verdict",
+              "next_action",
+              "invariants",
+              "before",
+              "after",
+              "evidence_hash"
+            ],
+            "type": "object"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "idempotent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "applied",
+          "dry_run",
+          "idempotent",
+          "agent_id",
+          "diagnostic",
+          "before",
+          "after"
+        ],
+        "title": "AgentDeletionRepairResponse",
         "type": "object"
       },
       "AgentDeletionResolveResponse": {
@@ -3724,7 +4434,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -3774,7 +4499,22 @@
                       },
                       {
                         "const": "abandon_decision",
-                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "retry_quarantined",
+                        "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "repair_reconcile",
+                        "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual_intervention",
+                        "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                         "type": "string"
                       },
                       {
@@ -4557,7 +5297,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -4607,7 +5362,22 @@
                       },
                       {
                         "const": "abandon_decision",
-                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "retry_quarantined",
+                        "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "repair_reconcile",
+                        "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual_intervention",
+                        "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                         "type": "string"
                       },
                       {
@@ -5425,7 +6195,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -5475,7 +6260,22 @@
                       },
                       {
                         "const": "abandon_decision",
-                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "retry_quarantined",
+                        "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "repair_reconcile",
+                        "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual_intervention",
+                        "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                         "type": "string"
                       },
                       {
@@ -6897,7 +7697,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -6947,7 +7762,22 @@
                       },
                       {
                         "const": "abandon_decision",
-                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                        "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "retry_quarantined",
+                        "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "repair_reconcile",
+                        "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "manual_intervention",
+                        "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                         "type": "string"
                       },
                       {
@@ -7235,6 +8065,369 @@
                 ]
               }
             },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "history_limbo": {
+            "description": "Structured diagnosis for an identity whose canonical projection is\n missing (historical deletion limbo). Operators can inspect/repair it\n through the deletion repair entry instead of receiving a 500.",
+            "properties": {
+              "after": {
+                "properties": {
+                  "deletion_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_status": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "pending",
+                              "running",
+                              "retryable_failed",
+                              "completed"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "needs_attention",
+                            "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "quarantined",
+                            "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandoned",
+                            "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "identity_status": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  },
+                  "observed_phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "projection_status": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "identity_status",
+                  "projection_status"
+                ],
+                "type": "object"
+              },
+              "agent_id": {
+                "type": "string"
+              },
+              "before": {
+                "properties": {
+                  "deletion_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_status": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "pending",
+                              "running",
+                              "retryable_failed",
+                              "completed"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "needs_attention",
+                            "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "quarantined",
+                            "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandoned",
+                            "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "identity_status": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  },
+                  "observed_phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "projection_status": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "identity_status",
+                  "projection_status"
+                ],
+                "type": "object"
+              },
+              "blockers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "canonical_relations_status": {
+                "type": "string"
+              },
+              "confirmation_token": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_job": {
+                "type": "string"
+              },
+              "deletion_status": {
+                "anyOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "quarantined",
+                        "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "evidence_hash": {
+                "type": "string"
+              },
+              "evidence_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "expected_incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "identity_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted"
+                ],
+                "type": "string"
+              },
+              "invariants": {
+                "properties": {
+                  "never_restore_active": {
+                    "type": "boolean"
+                  },
+                  "workspace_handoff_guarded": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "never_restore_active",
+                  "workspace_handoff_guarded"
+                ],
+                "type": "object"
+              },
+              "irreversible_cleanup_started": {
+                "type": "boolean"
+              },
+              "job_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "missing_evidence": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "next_action": {
+                "description": "Closed next-action vocabulary; never emits a rejected `abandon`.",
+                "enum": [
+                  "repair_reconcile",
+                  "inspect_only",
+                  "retry_quarantined",
+                  "manual_intervention"
+                ],
+                "type": "string"
+              },
+              "observed_phase": {
+                "enum": [
+                  "fence",
+                  "quiesce",
+                  "ingress",
+                  "scheduler",
+                  "workspace",
+                  "archive",
+                  "index",
+                  "home",
+                  "finalize",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projection_status": {
+                "type": "string"
+              },
+              "runtime_presence": {
+                "type": "string"
+              },
+              "safe_to_delete": {
+                "type": "boolean"
+              },
+              "safe_to_repair": {
+                "type": "boolean"
+              },
+              "state": {
+                "enum": [
+                  "history_limbo"
+                ],
+                "type": "string"
+              },
+              "verdict": {
+                "description": "Closed verdict vocabulary for historical deletion limbo / repair diagnostics.",
+                "enum": [
+                  "repair_required",
+                  "manual_intervention",
+                  "blocked_workspace_handoff"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "agent_id",
+              "identity_status",
+              "expected_incarnation",
+              "identity_revision",
+              "evidence_revision",
+              "projection_status",
+              "canonical_relations_status",
+              "runtime_presence",
+              "deletion_job",
+              "safe_to_delete",
+              "safe_to_repair",
+              "irreversible_cleanup_started",
+              "verdict",
+              "next_action",
+              "invariants",
+              "before",
+              "after",
+              "evidence_hash"
+            ],
             "type": [
               "object",
               "null"
@@ -25218,7 +26411,22 @@
                               },
                               {
                                 "const": "abandon_decision",
-                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_quarantined",
+                                "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "repair_reconcile",
+                                "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "manual_intervention",
+                                "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                                 "type": "string"
                               },
                               {
@@ -25268,7 +26476,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -33129,7 +34352,22 @@
                               },
                               {
                                 "const": "abandon_decision",
-                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                                "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "retry_quarantined",
+                                "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "repair_reconcile",
+                                "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "manual_intervention",
+                                "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                                 "type": "string"
                               },
                               {
@@ -33179,7 +34417,22 @@
                           },
                           {
                             "const": "abandon_decision",
-                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it. Only valid before irreversible\n cleanup begins.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_quarantined",
+                            "description": "Cleanup stopped while still retryable; an explicit retry can continue\n the same deletion job.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "repair_reconcile",
+                            "description": "Historical state needs the deletion repair/reconcile entry to reconcile\n evidence before cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "manual_intervention",
+                            "description": "Evidence is insufficient or conflicting; an operator must inspect and\n resolve the blocker manually.",
                             "type": "string"
                           },
                           {
@@ -33467,6 +34720,369 @@
                     ]
                   }
                 },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "history_limbo": {
+                "description": "Structured diagnosis for an identity whose canonical projection is\n missing (historical deletion limbo). Operators can inspect/repair it\n through the deletion repair entry instead of receiving a 500.",
+                "properties": {
+                  "after": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_status": {
+                        "anyOf": [
+                          {
+                            "oneOf": [
+                              {
+                                "enum": [
+                                  "pending",
+                                  "running",
+                                  "retryable_failed",
+                                  "completed"
+                                ],
+                                "type": "string"
+                              },
+                              {
+                                "const": "needs_attention",
+                                "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "quarantined",
+                                "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "abandoned",
+                                "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "identity_status": {
+                        "enum": [
+                          "active",
+                          "deleting",
+                          "deleted"
+                        ],
+                        "type": "string"
+                      },
+                      "observed_phase": {
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "projection_status": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "identity_status",
+                      "projection_status"
+                    ],
+                    "type": "object"
+                  },
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "before": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_status": {
+                        "anyOf": [
+                          {
+                            "oneOf": [
+                              {
+                                "enum": [
+                                  "pending",
+                                  "running",
+                                  "retryable_failed",
+                                  "completed"
+                                ],
+                                "type": "string"
+                              },
+                              {
+                                "const": "needs_attention",
+                                "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "quarantined",
+                                "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "abandoned",
+                                "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "identity_status": {
+                        "enum": [
+                          "active",
+                          "deleting",
+                          "deleted"
+                        ],
+                        "type": "string"
+                      },
+                      "observed_phase": {
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "projection_status": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "identity_status",
+                      "projection_status"
+                    ],
+                    "type": "object"
+                  },
+                  "blockers": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "canonical_relations_status": {
+                    "type": "string"
+                  },
+                  "confirmation_token": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_job": {
+                    "type": "string"
+                  },
+                  "deletion_status": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "enum": [
+                              "pending",
+                              "running",
+                              "retryable_failed",
+                              "completed"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "const": "needs_attention",
+                            "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "quarantined",
+                            "description": "Logical force-delete succeeded, but non-provable residue (retained\n resources, a blocked phase, or a missing cleanup proof) still has a\n durable receipt. The identity is no longer admitted; cleanup can\n continue through explicit operator resolution or a later force delete.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandoned",
+                            "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "evidence_hash": {
+                    "type": "string"
+                  },
+                  "evidence_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "expected_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "identity_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "identity_status": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  },
+                  "invariants": {
+                    "properties": {
+                      "never_restore_active": {
+                        "type": "boolean"
+                      },
+                      "workspace_handoff_guarded": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "never_restore_active",
+                      "workspace_handoff_guarded"
+                    ],
+                    "type": "object"
+                  },
+                  "irreversible_cleanup_started": {
+                    "type": "boolean"
+                  },
+                  "job_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "missing_evidence": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "next_action": {
+                    "description": "Closed next-action vocabulary; never emits a rejected `abandon`.",
+                    "enum": [
+                      "repair_reconcile",
+                      "inspect_only",
+                      "retry_quarantined",
+                      "manual_intervention"
+                    ],
+                    "type": "string"
+                  },
+                  "observed_phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "projection_status": {
+                    "type": "string"
+                  },
+                  "runtime_presence": {
+                    "type": "string"
+                  },
+                  "safe_to_delete": {
+                    "type": "boolean"
+                  },
+                  "safe_to_repair": {
+                    "type": "boolean"
+                  },
+                  "state": {
+                    "enum": [
+                      "history_limbo"
+                    ],
+                    "type": "string"
+                  },
+                  "verdict": {
+                    "description": "Closed verdict vocabulary for historical deletion limbo / repair diagnostics.",
+                    "enum": [
+                      "repair_required",
+                      "manual_intervention",
+                      "blocked_workspace_handoff"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state",
+                  "agent_id",
+                  "identity_status",
+                  "expected_incarnation",
+                  "identity_revision",
+                  "evidence_revision",
+                  "projection_status",
+                  "canonical_relations_status",
+                  "runtime_presence",
+                  "deletion_job",
+                  "safe_to_delete",
+                  "safe_to_repair",
+                  "irreversible_cleanup_started",
+                  "verdict",
+                  "next_action",
+                  "invariants",
+                  "before",
+                  "after",
+                  "evidence_hash"
+                ],
                 "type": [
                   "object",
                   "null"
@@ -48505,6 +50121,130 @@
           }
         ],
         "summary": "Preflight deletion handoff policy migration",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/deletion/repair": {
+      "get": {
+        "description": "Return a read-only audit diagnosis for historical deletion limbo without mutating identity, deletion, queue, task, or workspace state.",
+        "operationId": "inspectAgentDeletionRepair",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeletionRepairResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Inspect agent deletion repair",
+        "tags": [
+          "control"
+        ]
+      },
+      "post": {
+        "description": "Dry-run or apply an evidence-guarded repair for historical deletion limbo. Applying requires the exact evidence snapshot and dry-run confirmation token.",
+        "operationId": "applyAgentDeletionRepair",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentDeletionRepairRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeletionRepairResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Apply agent deletion repair",
         "tags": [
           "control"
         ]
