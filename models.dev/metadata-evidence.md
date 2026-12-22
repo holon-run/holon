@@ -5,6 +5,47 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-23
+
+Pinned models.dev SHA-256
+`eab587395d22ed4bff24a6b69d8c9c2ccb9c85f09c01e20438a5d54ab5be73c0`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-23-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 619 → 621 routes
+(three additions and one removal). The supplement ledger shrinks 66 → 65
+models because `dashscope/qwen4-35b-a3b` is promoted into reviewed built-in
+metadata; its explicit plan/route table stays at 16 routes.
+
+- `dashscope@token-plan/qwen4-35b-a3b`: Alibaba's Token Plan overview lists
+  the model for the Token Plan, the Anthropic-compatible Messages page lists
+  it for Messages compatibility, and its model page publishes 1,000,000
+  context, 128k non-thinking / 256k thinking output, vision input, tool calling
+  and reasoning. The reviewed card
+  mirrors the existing `qwen4-35b-a3b` model metadata: 95% effective context,
+  950,000 compaction trigger, 131,072 default output, 262,144 output upper
+  limit, and `none`/`low`/`high`/`xhigh` efforts. Token Plan cache
+  breakpoints remain explicitly unsupported (`cache_control: false`) because
+  the model page does not establish that entitlement; no generic Messages
+  cache capability is copied onto the subscription endpoint.
+- `opencode-go@default/kimi-k3.2-flash` and
+  `opencode-go@messages/kimi-k3.2-flash`: the official `/v1/models` response
+  confirms the new December 22 chat model and the Go docs confirm cross-API
+  text translation. Both translated shells keep context, output default and
+  ceiling, vision, reasoning and explicit cache facts unknown. No native
+  listing capacity or vendor limit is inherited. `default` is the reviewed
+  preferred protocol because the native listing is `chat-completions` and
+  other Kimi opt-ins prefer `default`.
+- `stepfun@plan/step-router-v1` is removed after StepFun's official
+  retirement announcement states it stopped serving on Step Plan at
+  December 22, 2026 12:00 Beijing time. Its unknown capacity placeholders are
+  removed with the route; all other StepFun routes keep their reviewed facts.
+- No other capacity fact changes: the December 22 Anthropic 5.6 admissions,
+  OpenCode Go fast/muse opt-ins and the December 21 Qianfan `glm-5.4`
+  addition stand. The DashScope `deepseek-v4.1-flash` alias now maps to
+  `1214`; all existing default and Token Plan routes keep their facts. The
+  `openai/gpt-realtime-2.1` MissingUpstream draft is declined a thirteenth
+  time, and OpenAI Codex 5.6 Sol/Terra keep their existing reviewed facts
+  pending affirmative retirement evidence.
+
 ## Capacity review: 2026-12-22
 
 Pinned models.dev SHA-256

@@ -1560,6 +1560,12 @@ fn stepfun_plan_shares_canonical_models_with_exact_routes() {
     }
     assert!(
         catalog
+            .get_route(&ModelRouteRef::parse("stepfun@plan/step-router-v1").unwrap())
+            .is_none(),
+        "stepfun@plan/step-router-v1 retired from Step Plan on 2026-12-22 12:00 Beijing time"
+    );
+    assert!(
+        catalog
             .get_route(&ModelRouteRef::parse("stepfun@plan/step-5-preview").unwrap())
             .is_none(),
         "stepfun@plan/step-5-preview retired from Step Plan on 2026-12-18 12:00 Beijing time"
@@ -1944,6 +1950,7 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         "dashscope@token-plan/qwen3.7-max",
         "dashscope@token-plan/qwen3.8-max-preview",
         "dashscope@token-plan/qwen3.8-max",
+        "dashscope@token-plan/qwen4-35b-a3b",
         "dashscope@token-plan/qwen3.8-flash",
         "dashscope@token-plan/deepseek-v4-flash-0731",
         "dashscope@token-plan/deepseek-v4.1-flash",
@@ -3448,9 +3455,9 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         .filter(|model| model.model_ref.provider == provider)
         .collect::<Vec<_>>();
 
-    // The static catalog no longer tracks Go membership: only the 30 reviewed
+    // The static catalog no longer tracks Go membership: only the 31 reviewed
     // translation opt-in pairs remain as conservative shells.
-    assert_eq!(models.len(), 30);
+    assert_eq!(models.len(), 31);
     for model in &models {
         assert_eq!(model.capabilities, ModelCapabilityFlags::default());
         assert!(model.reasoning_effort_options.is_empty());
@@ -3899,4 +3906,51 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
         ]),
         "the reviewed Messages route carries the per-model effort facts"
     );
+}
+
+#[test]
+fn dashscope_qwen4_35b_a3b_token_plan_route_uses_reviewed_metadata() {
+    for catalog in [
+        legacy_builtin_catalog().unwrap(),
+        BuiltInModelCatalog::new(),
+    ] {
+        let route =
+            ModelRouteRef::parse("dashscope@token-plan/qwen4-35b-a3b").expect("valid route");
+        let registered = catalog.get_route(&route).expect("registered route");
+        let metadata = catalog.get(&route.model_ref()).expect("registered model");
+        assert_eq!(metadata.context_window_tokens, Some(1_000_000));
+        assert_eq!(metadata.auto_compact_token_limit, Some(950_000));
+        assert_eq!(metadata.default_max_output_tokens, Some(131_072));
+        assert_eq!(metadata.max_output_tokens_upper_limit, Some(262_144));
+        assert_eq!(
+            metadata.reasoning_effort_options,
+            ["none", "low", "high", "xhigh"]
+        );
+        assert_eq!(
+            registered
+                .cache_capabilities
+                .as_ref()
+                .and_then(|cache| cache.cache_control),
+            Some(false),
+            "Token Plan cache breakpoints are not assumed from the model page"
+        );
+        let policy = catalog.resolve_route_policy(
+            &route,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &ContextConfig::default(),
+            8_192,
+        );
+        assert_eq!(policy.runtime_max_output_tokens, 131_072);
+        assert_eq!(policy.context_window_tokens, Some(1_000_000));
+        assert_eq!(policy.max_output_tokens_upper_limit, Some(262_144));
+        assert_eq!(
+            policy.reasoning_effort_options,
+            ["none", "low", "high", "xhigh"]
+        );
+        assert!(policy.capabilities.agent_turn);
+        assert!(policy.capabilities.image_input);
+        assert!(policy.capabilities.supports_reasoning);
+    }
 }

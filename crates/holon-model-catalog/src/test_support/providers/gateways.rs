@@ -22,6 +22,7 @@ pub(crate) const OPENCODE_GO_TRANSLATION_OPT_IN: &[(&str, &str)] = &[
     ("glm-5.3", "default"),
     ("kimi-k3.1-pro", "default"),
     ("kimi-k3.1-pro-fast", "default"),
+    ("kimi-k3.2-flash", "default"),
     ("kimi-k3", "default"),
     ("deepseek-v4.1-flash", "default"),
     ("deepseek-v4.1-flash-fast", "default"),

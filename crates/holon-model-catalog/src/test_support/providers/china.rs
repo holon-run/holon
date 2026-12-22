@@ -360,7 +360,7 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
         });
     }
     // Append admissions without changing the existing preferred plan model.
-    for model in ["qwen4-max"] {
+    for model in ["qwen4-max", "qwen4-35b-a3b"] {
         let mut definition = route_definition(
             "dashscope-token-plan",
             "dashscope",
@@ -1404,14 +1404,6 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
                 true,
             )
         },
-        reviewed_subscription_model(
-            "stepfun",
-            "plan",
-            "step-router-v1",
-            "Step Router V1",
-            false,
-            false,
-        ),
     ]);
     // Messages eligibility and the three model cards independently confirm
     // these limits and modalities, but not subscription eligibility or effort.
@@ -1588,20 +1580,42 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         }),
     );
-    for (model, endpoint, context, upper, efforts) in [(
-        "qwen4-max",
-        "default",
-        Some(1_000_000),
-        262_144,
-        &["low", "high", "xhigh"][..],
-    )] {
+    for (model, endpoint, context, upper, efforts) in [
+        (
+            "qwen4-max",
+            "default",
+            Some(1_000_000),
+            262_144,
+            &["low", "high", "xhigh"][..],
+        ),
+        (
+            "qwen4-35b-a3b",
+            "default",
+            Some(1_000_000),
+            262_144,
+            &["none", "low", "high", "xhigh"][..],
+        ),
+    ] {
         let mut entry =
             reviewed_subscription_model("dashscope", endpoint, model, model, true, true);
-        entry.description = format!(
-            "DashScope {model} Messages model; max_tokens is required, \
-             not an omitted protocol default."
-        );
+        entry.display_name = match model {
+            "qwen4-35b-a3b" => "Qwen4 35B-A3B".into(),
+            _ => model.into(),
+        };
+        entry.description = match model {
+            "qwen4-35b-a3b" => {
+                "Qwen4 open-weight sparse MoE model (35B total, 3B active) with vision, \
+                 tool calling, and reasoning"
+                    .into()
+            }
+            _ => format!(
+                "DashScope {model} Messages model; max_tokens is required, \
+                 not an omitted protocol default."
+            ),
+        };
         entry.context_window_tokens = context;
+        entry.auto_compact_token_limit = (model == "qwen4-35b-a3b").then_some(950_000);
+        entry.default_max_output_tokens = (model == "qwen4-35b-a3b").then_some(131_072);
         entry.max_output_tokens_upper_limit = Some(upper);
         entry.reasoning_effort_options =
             efforts.iter().map(|effort| (*effort).to_owned()).collect();
@@ -1904,7 +1918,6 @@ fn subscription_routers_do_not_inherit_underlying_model_capabilities() {
     ] {
         for (provider, endpoint, model) in [
             ("dashscope", "token-plan", "auto"),
-            ("stepfun", "plan", "step-router-v1"),
             ("volcengine", "coding", "minimax-latest"),
             ("volcengine", "plan", "minimax-latest"),
             ("volcengine", "coding", "kimi-latest"),

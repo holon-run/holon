@@ -9,6 +9,108 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-23: endpoint review
+
+The December 23 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`eab587395d22ed4bff24a6b69d8c9c2ccb9c85f09c01e20438a5d54ab5be73c0`,
+7,431,643 bytes, sampled **December 22, 2026 20:33 UTC**) against main
+`a3bf2fd7e555`. The pinned refresh (with `--supplement-path`) reported 14
+drafted, 65 retained, 1 removed, 135 deferred. All fourteen drafted entries
+repeat previously declined candidates (three macaron international variants,
+seven OpenAI healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`,
+Volcengine `glm-5-4-261123` and `kimi-k3-1-pro-261024`). The
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a thirteenth
+time because the official OpenAI model index and model docs still list it.
+
+**Adopted and removed this cycle.**
+
+- `dashscope@token-plan/qwen4-35b-a3b`: Alibaba's official
+  [Token Plan overview](https://help.aliyun.com/zh/model-studio/token-plan-personal-overview)
+  lists `qwen4-35b-a3b` in the Qwen Token Plan table, the
+  [Anthropic-compatible Messages page](https://help.aliyun.com/zh/model-studio/anthropic-api-messages)
+  lists it among supported models, and its
+  [model page](https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b)
+  publishes 1,000,000 context with 128k non-thinking / 256k thinking output.
+  Promote the existing supplemental model card into reviewed built-in metadata
+  and add the Token Plan route using the reviewed 1M context, 95% effective
+  950k compaction trigger, default output 131,072, output upper limit 262,144,
+  and `none`/`low`/`high`/`xhigh` efforts. Token Plan `cache_control` remains
+  `false`: the model page does not establish Token Plan cache-breakpoint
+  entitlement, matching the reviewed `qwen4-max` subscription policy.
+- `opencode-go@default/kimi-k3.2-flash` and
+  `opencode-go@messages/kimi-k3.2-flash`: the official
+  [`/v1/models`](https://opencode.ai/inference/go/v1/models) response lists
+  `kimi-k3.2-flash` as a chat model added December 22, 2026, and the
+  [Go Console](https://opencode.ai/console/go) advertises its availability.
+  The [Go docs](https://opencode.ai/docs/console/go.md) state that every text
+  model also works through the other APIs via Console translation. Add the
+  reviewed translation opt-in pair with preferred `default`; keep capacities,
+  vision, reasoning and explicit cache unknown rather than copying vendor
+  limits or the native listing's 1M context. Route count 619 → 621.
+- `stepfun@plan/step-router-v1` is removed. StepFun's official
+  [Step Router V1 retirement announcement](https://platform.stepfun.com/docs/zh/announcements/step-router-v1-retirement.md)
+  states that the model stopped serving on Step Plan at **December 22, 2026
+  12:00 Beijing time**, and the current
+  [model list](https://platform.stepfun.com/docs/zh/guides/models/list.md)
+  omits it. This affirmative post-retirement announcement, not a listing
+  omission alone, supports the removal.
+
+**Declined or deferred this cycle.**
+
+- DashScope `deepseek-v4.1-flash`: the
+  [official model page](https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash)
+  now confirms that the undated alias maps to `deepseek-v4.1-flash-1214`.
+  Keep the existing `dashscope@default/deepseek-v4.1-flash-1214` route and the
+  Token Plan `deepseek-v4.1-flash` / `-1017` / `-1214` routes unchanged; the
+  historical `-1017` snapshot is still documented. `glm-5.4` remains unadded
+  because the Anthropic-compatible Messages list still omits it;
+  `glm-5.2-fast-preview` stays deferred.
+- StepFun `stepaudio-3-chat` stays rejected: official audio docs classify it
+  as an audio conversation model rather than a standard text token-context
+  model, so no text route is registered.
+- Kimi Code Plan `k3.2-flash` (`kimi-code-plan-global` and `kimi-code-plan-cn`)
+  is a new sample entry on December 22, and the Kimi Code model page announces
+  K3.2 Flash with plan-tier eligibility on the membership page. However these
+  plan endpoints are not registered in Holon and lack an endpoint contract and
+  API details; record and defer rather than opening a new plan endpoint from a
+  generic model announcement.
+- Qianfan's six December 31, 2026 retirements (`glm-5.1`, `glm-5.2`,
+  `qwen3.5-397b-a17b`, `qwen3.5-122b-a10b`, `qwen3.5-27b`,
+  `qwen3.5-35b-a3b`) stay until that date, and
+  `qianfan@default/ernie-5.5-flash-preview` stays deferred. Tencent TokenHub
+  `hy3` stays until 2026-12-30 00:00 Beijing (automatic switch to
+  `hy4-flash`); Volcengine `doubao-seed-2-0-pro-260215` stays until EOS
+  2027-01-22 14:00 Beijing; Moonshot's `kimi-k2.6` / `kimi-k2.7-code*` stay
+  pending a firm shutdown notice. Volcengine now marks `glm-5.3` as
+  "retiring soon" without a date; record it and keep the existing coding/plan
+  routes until affirmative dated retirement evidence exists. The sample and
+  official Volcengine tables no longer list `kimi-k3`, which has no
+  registered route, so no route changes.
+- OpenAI Codex's
+  [model list](https://developers.openai.com/codex/models) still says Codex
+  will automatically switch `GPT-5.6 Sol` → `GPT-6.2 Sol` and
+  `GPT-5.6 Terra` → `GPT-6.1 Terra` starting December 23. As of December 22
+  20:43 UTC the page remains future tense and the OpenAI API model index
+  still lists 5.6 Sol/Terra; `openai-codex@default` already contains all four
+  IDs. Keep both 5.6 routes and the existing 6.2/6.1 routes without adding
+  or replacing anything, and recheck after the Pacific December 23 boundary
+  (after December 23 16:00 Beijing) for affirmative retirement language.
+  `gpt-image-2` stays until its 2027-02-10 retirement.
+- OpenCode Go's remaining 21 sampled IDs absent from the official listing have
+  no per-model retirement notice and stay deferred; the eight official
+  decision/embedding IDs are non-chat and are not registered. `gemini-4-argon`
+  stays declined on the direct Gemini endpoint because official docs
+  auto-route it to `gemini-4-carbon`; `gemini-3.1-flash-lite` stays until
+  2027-05-07 and `gemini-3.5-flash` remains auto-routed to `3.6-flash`
+  without a shutdown date. Anthropic's `claude-opus-5-6` / `sonnet-5-6` are
+  Active and `claude-opus-4-5` stays until 2027-01-22. xAI's
+  `grok-imagine-image-quality` remains a callable compatibility alias and
+  `grok-4.7` is unchanged. Mistral direct docs still fail with a TLS reset
+  (HTTP 000); treat Mistral facts as unconfirmed rather than retired.
+  OpenRouter keeps only `openrouter@default/auto`, GitHub Copilot has no
+  registered routes, Bedrock/Azure have no routes, and the four Vercel routes
+  remain in the official API.
+
 ## 2026-12-22: endpoint review
 
 The December 22 Beijing cycle pinned the live `models.dev` payload (SHA-256
