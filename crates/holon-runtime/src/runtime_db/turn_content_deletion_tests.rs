@@ -137,6 +137,7 @@ fn seed_agent_state(db: &RuntimeDb) -> Result<()> {
                     "status": "asleep",
                     "working_memory": {
                         "compression_epoch": 4,
+                        "active_episode_id": "ep-builder-1",
                         "active_episode_builder": {
                             "id": "ep-builder-1",
                             "started_at": TIME,
@@ -400,20 +401,22 @@ fn delete_turn_removes_exclusive_content_and_is_idempotent() -> Result<()> {
         1
     );
     // Working memory: epoch bumped, builder that named turn-b reset.
-    let (epoch, builder): (i64, Option<String>) = db
+    let (epoch, alias, builder): (i64, Option<String>, Option<String>) = db
         .with_read(|connection| {
             connection
                 .query_row(
                     "SELECT json_extract(payload_json, '$.working_memory.compression_epoch'), \
+                            json_extract(payload_json, '$.working_memory.active_episode_id'), \
                             json_extract(payload_json, '$.working_memory.active_episode_builder') \
                      FROM agent_states WHERE agent_id = 'agent-a'",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(anyhow::Error::from)
         })
         .unwrap();
     assert_eq!(epoch, 5);
+    assert!(alias.is_none());
     assert!(builder.is_none());
 
     // Idempotent retry keeps the first timestamp.

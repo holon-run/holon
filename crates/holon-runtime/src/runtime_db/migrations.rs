@@ -1,8 +1,9 @@
 //! Runtime qualification hooks for SQLite schema upgrades.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use holon_storage::migrations::{self, RuntimeBackfill};
 use rusqlite::{Connection, Transaction};
+use serde_json::json;
 
 #[path = "input_evidence_ownership_repair.rs"]
 mod input_evidence_ownership_repair;
@@ -410,6 +411,74 @@ fn apply_runtime_backfill(
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;
         }
+        RuntimeBackfill::ActiveEpisodeAliasBuilderRepair => {
+            repair_active_episode_alias_builder_tx(transaction)?;
+        }
+    }
+    Ok(())
+}
+
+const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_REASON: &str = "active_episode_alias_builder_mismatch";
+
+fn repair_active_episode_alias_builder_tx(transaction: &Transaction<'_>) -> Result<()> {
+    let rows = transaction
+        .prepare(
+            "SELECT agent_id,
+                    json_extract(payload_json, '$.working_memory.active_episode_id'),
+                    json_extract(payload_json, '$.working_memory.active_episode_builder.id')
+               FROM agent_states
+              WHERE json_type(payload_json, '$.working_memory.active_episode_id') IS NOT NULL
+                 OR json_type(payload_json, '$.working_memory.active_episode_builder') IS NOT NULL",
+        )
+        .context("prepare active episode alias/builder repair scan")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .context("scan active episode alias/builder repair candidates")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("collect active episode alias/builder repair candidates")?;
+
+    for (agent_id, alias, builder_id) in rows {
+        if alias == builder_id {
+            continue;
+        }
+
+        let original_shape = match (alias.is_some(), builder_id.is_some()) {
+            (true, false) => "alias_only",
+            (false, true) => "builder_only",
+            (true, true) => "id_mismatch",
+            // Explicit JSON null is equivalent to an absent field for the
+            // persisted working-memory contract.
+            (false, false) => continue,
+        };
+        transaction
+            .execute(
+                "UPDATE agent_states
+                    SET payload_json = json_remove(
+                          payload_json,
+                          '$.working_memory.active_episode_builder',
+                          '$.working_memory.active_episode_id')
+                  WHERE agent_id = ?1",
+                [&agent_id],
+            )
+            .with_context(|| format!("clear mismatched active episode state for {agent_id}"))?;
+
+        let event = crate::types::AuditEvent::legacy(
+            "active_episode_state_repaired",
+            json!({
+                "agent_id": agent_id,
+                "original_shape": original_shape,
+                "original_alias": alias,
+                "original_builder_id": builder_id,
+                "reason": ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_REASON,
+                "migration_version": migrations::ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_VERSION,
+            }),
+        );
+        super::evidence::append_audit_event_tx(transaction, Some(&agent_id), &event)?;
     }
     Ok(())
 }

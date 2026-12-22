@@ -80,6 +80,8 @@ pub(crate) mod task_result_settlement;
 pub(crate) mod task_worktree_settlement;
 pub(crate) mod transitions;
 pub use transitions::WorkCommandLane;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod active_episode_alias_builder_repair_tests;
 pub mod turn_content_deletion;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod turn_content_deletion_projection_proof_tests;

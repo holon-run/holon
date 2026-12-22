@@ -5362,6 +5362,11 @@ ALTER TABLE provider_quota_incidents
   CHECK (collateral_denials >= 0);
 "#,
     },
+    Migration {
+        version: ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_VERSION,
+        name: ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5372,6 +5377,8 @@ pub const AGENT_FORCE_DELETE_AUDITS_VERSION: i64 = 147;
 pub const DELETION_HANDOFF_POLICY_V2_VERSION: i64 = 148;
 pub const PROVIDER_QUOTA_INCIDENT_REKEY_DIAGNOSTICS_VERSION: i64 = 149;
 pub const PROVIDER_QUOTA_INCIDENT_COLLATERAL_DENIALS_VERSION: i64 = 150;
+pub const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_VERSION: i64 = 151;
+pub const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_NAME: &str = "active_episode_alias_builder_repair";
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",
@@ -5961,6 +5968,7 @@ pub enum RuntimeBackfill<'a> {
     CanonicalInputEvidenceOwnership,
     CanonicalTaskOwnership,
     RepairInputEvidenceOwnership,
+    ActiveEpisodeAliasBuilderRepair,
     RetireShadowQualificationTables(&'a V133Progress),
     DispatchMemory,
 }
@@ -6178,6 +6186,9 @@ fn apply_migration_transaction(
         }
         "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "repair_input_evidence_ownership" => Some(RuntimeBackfill::RepairInputEvidenceOwnership),
+        ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_NAME => {
+            Some(RuntimeBackfill::ActiveEpisodeAliasBuilderRepair)
+        }
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };
