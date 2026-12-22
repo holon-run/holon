@@ -26,6 +26,8 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+const CHILD_OBSERVER_PUBLICATION_RETRIES: usize = 2;
+
 pub(crate) struct PreparedSchedulerRead {
     pub state: Arc<AgentState>,
     pub projection: SchedulerProjection,
@@ -462,11 +464,39 @@ impl RuntimeHandle {
         now: chrono::DateTime<Utc>,
         db: &RuntimeDb,
     ) -> Result<PreparedSchedulerRead> {
-        self.capture_observer_scheduler_from_root(
-            root,
-            now,
-            SchedulerAdapterRoot::ObservedPublication(db),
-        )
+        let mut refreshed_root = None;
+        for attempt in 0..=CHILD_OBSERVER_PUBLICATION_RETRIES {
+            let read_root = refreshed_root.as_deref().unwrap_or(root);
+            let read = self.capture_observer_scheduler_from_root(
+                read_root,
+                now,
+                SchedulerAdapterRoot::ObservedPublication(db),
+            )?;
+            db.check_read_scope()?;
+            if read_root
+                .current
+                .as_ref()
+                .and_then(|current| current.query.as_ref())
+                .is_some()
+            {
+                return Ok(read);
+            }
+
+            let current = self.observer_ready_root(db)?;
+            if current.token == read_root.token {
+                return Ok(read);
+            }
+            if attempt == CHILD_OBSERVER_PUBLICATION_RETRIES {
+                return Err(crate::runtime_db::RuntimeDbRetryableError::new(
+                    "child observer publication",
+                    db.path(),
+                    "publication changed during read",
+                )
+                .into());
+            }
+            refreshed_root = Some(current);
+        }
+        unreachable!("child observer publication retry loop always returns")
     }
 
     fn capture_observer_scheduler_from_root(
@@ -508,25 +538,6 @@ impl RuntimeHandle {
                 &self.inner.runtime_db,
             )
         })?;
-        if let SchedulerAdapterRoot::ObservedPublication(db) = adapter_root {
-            db.check_read_scope()?;
-            if root
-                .current
-                .as_ref()
-                .and_then(|current| current.query.as_ref())
-                .is_none()
-            {
-                let current = self.observer_ready_root(db)?;
-                anyhow::ensure!(
-                    current.token == root.token,
-                    crate::runtime_db::RuntimeDbRetryableError::new(
-                        "child observer publication",
-                        db.path(),
-                        "publication changed during read",
-                    )
-                );
-            }
-        }
         Ok(read)
     }
 
