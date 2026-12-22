@@ -190,6 +190,21 @@ impl RuntimeHandle {
             {
                 continue;
             }
+            // Discovery never grants source authority: only a pending source
+            // that still qualifies for this scope may be attached. Rejected
+            // sources (for example an isolated foreign-owner message whose
+            // queue entry outlived the ownership move) stay hidden here and
+            // are quarantined by the scheduler's own selection pass.
+            if !matches!(
+                crate::runtime_db::queue_source::selected_pending_source_tx(
+                    read.tx,
+                    &read.scope,
+                    &candidate.id,
+                )?,
+                crate::runtime_db::queue_source::PendingSourceRead::Verified(_)
+            ) {
+                continue;
+            }
             let Some(message) = read.shared_message(&candidate.id)? else {
                 continue;
             };
