@@ -184,8 +184,8 @@ fn recent_turns_covers_transcript_sequence_and_fallback_references() {
         },
         &turn,
         std::slice::from_ref(&operator),
-        &[sequenced_brief, fallback_brief],
-        &[sequenced_tool, unsequenced_tool],
+        &[sequenced_brief.clone(), fallback_brief.clone()],
+        &[sequenced_tool.clone(), unsequenced_tool.clone()],
         &transcript,
         None,
         RecentTurnProjectionMode::Continuity,
@@ -203,6 +203,35 @@ fn recent_turns_covers_transcript_sequence_and_fallback_references() {
         rendered.contains("result fallback: fallback brief preview brief_ref=brief:brief-fallback"),
         "{rendered}"
     );
+
+    for mode in [
+        RecentTurnProjectionMode::Older,
+        RecentTurnProjectionMode::Nearby,
+    ] {
+        let rendered = render_turn_record_projection_with_transcript_from_snapshot(
+            &CapturedTurn {
+                owned_message_ids: &[operator.id.as_str()],
+                trigger_summary_valid: true,
+            },
+            &turn,
+            std::slice::from_ref(&operator),
+            &[sequenced_brief.clone(), fallback_brief.clone()],
+            &[sequenced_tool.clone(), unsequenced_tool.clone()],
+            &transcript,
+            None,
+            mode,
+            20_000,
+        )
+        .expect("older and nearby projections should render");
+
+        assert_eq!(
+            rendered
+                .matches("tool_execution_id=tool-unsequenced")
+                .count(),
+            1,
+            "{mode:?}: {rendered}"
+        );
+    }
 }
 
 #[test]

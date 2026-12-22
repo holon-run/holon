@@ -870,8 +870,7 @@ fn render_captured_turn(
         })
         .collect::<Vec<_>>();
     let rolled_up_tools = match mode {
-        RecentTurnProjectionMode::Older => related_tools.clone(),
-        RecentTurnProjectionMode::Nearby => related_tools
+        RecentTurnProjectionMode::Older | RecentTurnProjectionMode::Nearby => related_tools
             .iter()
             .copied()
             .filter(|tool| !rendered_tool_ids.contains(tool.id.as_str()))
@@ -1111,19 +1110,20 @@ fn render_captured_execution_sequence<'a>(
                 })
             })
             .collect::<Vec<_>>();
-        rendered.extend(unsequenced_tools.into_iter().map(|tool| {
+        for tool in unsequenced_tools {
             let limit = match mode {
                 RecentTurnProjectionMode::Continuity => 480,
                 RecentTurnProjectionMode::Nearby => 240,
                 RecentTurnProjectionMode::Older => 120,
             };
-            format!(
+            rendered_tool_ids.insert(tool.id.as_str());
+            rendered.push(format!(
                 "    - tool (unsequenced): {} summary={} tool_execution_id={}",
                 sanitize_inline(&tool.tool_name),
                 sanitize_inline(&truncate_text(&tool.summary.replace('\n', " "), limit)),
                 sanitize_inline(&tool.id)
-            )
-        }));
+            ));
+        }
     }
     (
         rendered,
