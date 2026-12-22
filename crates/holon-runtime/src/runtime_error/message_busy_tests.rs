@@ -16,6 +16,17 @@ fn busy() -> AnyhowError {
     .into()
 }
 
+fn full() -> AnyhowError {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::DiskFull,
+            extended_code: rusqlite::ffi::SQLITE_FULL,
+        },
+        Some("SQL secret".into()),
+    )
+    .into()
+}
+
 #[test]
 fn missing_mandatory_tool_evidence_is_non_retryable_and_safe() {
     let error: AnyhowError = InputEvidenceReadError::MissingMandatory(InputEvidenceKey::new(
@@ -114,6 +125,33 @@ fn ordinary_busy_across_error_boundaries() {
         assert!(msg_desc.source_chain.is_empty());
         assert!(!format!("{msg_desc:?}").contains("secret"));
     }
+}
+
+#[test]
+fn runtime_db_full_message_error_is_sanitized() {
+    let error = rollback(full());
+    let public_desc = describe_runtime_error(&error);
+    let msg_desc = describe_message_error(&error);
+
+    assert_eq!(public_desc.code, "runtime_db_full");
+    assert!(public_desc.retryable);
+    assert_eq!(msg_desc.code, "runtime_db_full");
+    assert!(msg_desc.retryable);
+    assert_eq!(msg_desc.safe_context["phase"], "callback");
+    assert_eq!(msg_desc.safe_context["sqlite_code"], "13");
+    assert_eq!(msg_desc.safe_context["sqlite_extended_code"], "13");
+    assert_eq!(
+        msg_desc.safe_context["persistence_certainty"],
+        "definitely_not_committed"
+    );
+    assert!(msg_desc.source_chain.is_empty());
+    assert_eq!(
+        msg_desc.recovery_hint.as_deref(),
+        Some(
+            "Check the original receipt, tool executions and external effects; do not resend without confirmation"
+        )
+    );
+    assert!(!format!("{msg_desc:?}").contains("secret"));
 }
 
 #[test]

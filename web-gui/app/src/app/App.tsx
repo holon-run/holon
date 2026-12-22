@@ -42,6 +42,7 @@ import {
   buildSidebarRosterModel,
   deriveSidebarSubtreeState,
   resolveAgentDisplayName,
+  resolveSidebarAgentRootId,
   SIDEBAR_SUBAGENT_INITIAL_LIMIT,
   SIDEBAR_SUBAGENT_LOAD_STEP,
 } from "./sidebar-roster";
@@ -585,6 +586,95 @@ export function App() {
       }),
     [mobileNavOpen, navCollapsed, sidebarRoster, subagentLimitByRootId, subtreeOpenByRootId],
   );
+
+  const selectedSidebarRootId = useMemo(() => {
+    if (route !== "agent" || !selectedAgentId) return undefined;
+    return (
+      resolveSidebarAgentRootId(sidebarRoster, selectedAgentId)
+      ?? selectedAgent?.rootSupervisorAgentId
+      ?? selectedAgent?.directSupervisorAgentId
+    );
+  }, [route, selectedAgentId, selectedAgent, sidebarRoster]);
+
+  const pendingSidebarSelectionRef = useRef<string | undefined>(undefined);
+  const lastAutoLocatedSelectionRef = useRef<string | undefined>(undefined);
+
+  // Opening a subagent should make its parent subtree visible before trying
+  // to locate the row. This keeps the selected conversation reachable even
+  // when activity sorting or folded-subagent pagination changed the list.
+  useLayoutEffect(() => {
+    if (route !== "agent" || !selectedAgentId) {
+      pendingSidebarSelectionRef.current = undefined;
+      lastAutoLocatedSelectionRef.current = undefined;
+      return;
+    }
+
+    const selectionChanged = lastAutoLocatedSelectionRef.current !== selectedAgentId;
+    if (selectionChanged) {
+      lastAutoLocatedSelectionRef.current = selectedAgentId;
+      pendingSidebarSelectionRef.current = selectedAgentId;
+    }
+    if (pendingSidebarSelectionRef.current !== selectedAgentId || !selectedSidebarRootId) return;
+
+    const group = sidebarRoster.roots.find((entry) => entry.root.id === selectedSidebarRootId);
+    if (!group) return;
+
+    const subtree = deriveSidebarSubtreeState(group, {
+      openOverride: subtreeOpenByRootId[selectedSidebarRootId],
+      visibleLimit: subagentLimitByRootId[selectedSidebarRootId] ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT,
+      navCompact: navCollapsed && !mobileNavOpen,
+    });
+    if (selectionChanged && subtree.subtreeCollapsed && !subtree.lockedOpenByFilter) {
+      setSubtreeOpenByRootId((current) => ({ ...current, [selectedSidebarRootId]: true }));
+    }
+
+    if (selectionChanged) {
+      const foldedIndex = group.foldedChildren.findIndex((entry) => entry.item.agentId === selectedAgentId);
+      if (foldedIndex >= 0) {
+        const requiredLimit = group.activeChildren.length + foldedIndex + 1;
+        const currentLimit = subagentLimitByRootId[selectedSidebarRootId] ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT;
+        if (currentLimit < requiredLimit) {
+          setSubagentLimitByRootId((current) => ({
+            ...current,
+            [selectedSidebarRootId]: requiredLimit,
+          }));
+        }
+      }
+    }
+
+    const target = agentListRef.current?.querySelector<HTMLElement>(
+      `[data-sidebar-agent-id="${CSS.escape(selectedAgentId)}"]`,
+    );
+    if (target) {
+      target.scrollIntoView({ block: "center" });
+      pendingSidebarSelectionRef.current = undefined;
+      return;
+    }
+
+    // Folded subagents are loaded on demand. Fetch a bounded first page when
+    // the selected row is not present yet, then the effect retries after the
+    // roster updates.
+    if (
+      selectedAgentId !== selectedSidebarRootId
+      && group.foldedCount > 0
+      && !group.foldedState?.loading
+      && !group.foldedState?.error
+      && (!group.foldedState?.loaded || group.foldedState.stale)
+    ) {
+      void loadFoldedSubagents(selectedSidebarRootId, { limit: 100 });
+    }
+  }, [
+    loadFoldedSubagents,
+    mobileNavOpen,
+    navCollapsed,
+    route,
+    selectedAgentId,
+    selectedAgent,
+    selectedSidebarRootId,
+    sidebarRoster,
+    subagentLimitByRootId,
+    subtreeOpenByRootId,
+  ]);
 
   const orderedLiveAgents = useMemo(() => {
     const out: AgentSummary[] = [];
@@ -1496,6 +1586,26 @@ export function App() {
               </select>
             ) : null}
           </div>
+          {route === "agent"
+          && selectedAgent
+          && !navigableSidebarAgents.some((target) => target.agentId === selectedAgent.id) ? (
+            <button
+              className="current-agent-shortcut"
+              type="button"
+              data-sidebar-current-agent="true"
+              onClick={() => {
+                navigateAgent(selectedAgent.id, undefined, {
+                  incarnation: selectedAgent.incarnation,
+                  fromAgentId: selectedAgent.directSupervisorAgentId ?? undefined,
+                });
+                setAgentFilter("");
+                setSidebarWorkspaceFilter(ALL_WORKSPACES_FILTER);
+              }}
+            >
+              <span className="current-agent-shortcut-label">{t("shortcuts.currentAgent")}</span>
+              <strong>{selectedAgent.name ?? selectedAgent.id}</strong>
+            </button>
+          ) : null}
           <div id="sidebar-agent-list" className="agent-list" ref={agentListRef}>
             {bootstrap.agents.length === 0 ? (
               <div className="agent-list-state" role="status">

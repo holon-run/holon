@@ -168,7 +168,10 @@ pub(crate) fn describe_message_error(error: &AnyhowError) -> RuntimeErrorDescrip
     if descriptor.domain == RuntimeErrorDomain::Storage
         && matches!(
             descriptor.code.as_str(),
-            "runtime_db_busy" | "runtime_db_locked" | "runtime_db_outcome_unknown"
+            "runtime_db_busy"
+                | "runtime_db_locked"
+                | "runtime_db_full"
+                | "runtime_db_outcome_unknown"
         )
     {
         // Only static storage labels, result codes, and outcome facts cross
@@ -389,6 +392,25 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
                     .into(),
             ),
             safe_context,
+            source_chain,
+        };
+    }
+
+    if holon_storage::persistence::persistence_certainty(error)
+        == Some(PersistenceCertainty::DefinitelyNotCommitted)
+        && error.chain().any(|source| {
+            source
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(crate::runtime_db::connection::is_sqlite_full)
+        })
+    {
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Storage,
+            code: "runtime_db_full".into(),
+            retryable: true,
+            operator_message: "runtime database is full".into(),
+            recovery_hint: Some("retry the operation after storage space is available".into()),
+            safe_context: runtime_db_failure_context(error),
             source_chain,
         };
     }

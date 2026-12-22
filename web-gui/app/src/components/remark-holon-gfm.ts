@@ -17,7 +17,7 @@ const literalAutolinkOptions = {
   }],
 };
 
-const cjkProseBoundary = /[，。；：！？、（）【】《》「」『』〈〉“”‘’…](?=\s|[\u3400-\u9fff]|$)/u;
+const cjkProseBoundary = /[（【《「『〈]|[，。；：！？、）】》」』〉“”‘’…](?=\s|[\u3400-\u9fff]|$)/u;
 
 function splitLiteralAutolinkLabel(label: string): [string, string] {
   const boundary = label.search(cjkProseBoundary);

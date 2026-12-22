@@ -226,12 +226,14 @@ export MAGPIE_API_KEY=magpie-<app-id>
 
 发现缓存按推导出的 `/v1/models` 地址隔离。修改 provider 的 `base_url` 会立即让缓存列表失效（即使在 24 小时 TTL 内），下一次刷新即反映新网关。发现失败（404、超时、缺少密钥）会体现在 `models refresh` 结果和 provider 的发现状态中，不会导致启动或 Agent Turn 失败。
 
-`models.catalog` 仍是可选的覆盖手段，用于发现无法提供模型集合的场景，例如设置上下文窗口或输出上限，或非 chat 传输（`anthropic_messages`、`openai_responses` 的模型目录不会自动发现）：
+`models.catalog` 仍是可选的覆盖手段，用于发现无法提供模型集合的场景，例如设置上下文窗口或输出上限，或非 chat 传输（`anthropic_messages`、`openai_responses` 的模型目录不会自动发现）。目录 key 是逻辑模型引用（`provider/model`，不带 `@endpoint` 段）：
 ```bash
-holon config set models.catalog '{"my-gateway@default/my-model":{"context_window_tokens":131072}}'
+holon config set models.catalog '{"my-gateway/my-model":{"context_window_tokens":131072}}'
 ```
 
-> 自动发现目前只覆盖 OpenAI 兼容的 `GET /v1/models` 形态，响应中的厂商扩展字段尚未解析；需要显式预算或能力时请使用 `models.catalog` 覆盖。
+`my-gateway@default/my-model` 这类路由引用用于 `model.default` 与 Agent 覆盖等路由字段，不能用作 `models.catalog` 的 key。
+
+> 自动发现目前只覆盖 OpenAI 兼容的 `GET /v1/models` 形态，响应中的厂商扩展字段尚未解析；例如 llama.cpp 的 `meta.n_ctx` 会被忽略，发现结果没有上下文窗口时请在 `models.catalog` 中设置 `context_window_tokens`。需要显式预算或能力时请使用 `models.catalog` 覆盖。
 
 <a id="multi-protocol-gateways"></a>
 

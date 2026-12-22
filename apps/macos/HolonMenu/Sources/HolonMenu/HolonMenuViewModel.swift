@@ -132,8 +132,9 @@ final class HolonMenuViewModel: ObservableObject {
         } else {
             bootstrapGeneration &+= 1
             let generation = bootstrapGeneration
-            let created = Task { [weak self] in
-                await self?.runStartupReconciliation(generation: generation)
+            let created: Task<Void, Never> = Task { [weak self] in
+                guard let self else { return }
+                await self.runStartupReconciliation(generation: generation)
             }
             bootstrapTask = created
             task = created

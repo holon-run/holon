@@ -239,12 +239,14 @@ The built-in entry declares only the Anthropic Messages endpoint. To call Magpie
 
 Discovery cache is scoped to the derived `/v1/models` URL. Changing a provider's `base_url` invalidates the cached list immediately, even within the 24-hour TTL, so the next refresh reflects the new gateway. Discovery failures (404, timeout, missing key) are reported on the `models refresh` result and in the provider's discovery status; they do not fail startup or agent turns.
 
-`models.catalog` remains available as an optional override for routes where discovery cannot supply the model set — for example setting context window or output limits, or non-chat transports (`anthropic_messages`, `openai_responses`) whose model catalogs are not auto-discovered:
+`models.catalog` remains available as an optional override for routes where discovery cannot supply the model set — for example setting context window or output limits, or non-chat transports (`anthropic_messages`, `openai_responses`) whose model catalogs are not auto-discovered. Catalog keys are logical model refs (`provider/model`, without an `@endpoint` segment):
 ```bash
-holon config set models.catalog '{"my-gateway@default/my-model":{"context_window_tokens":131072}}'
+holon config set models.catalog '{"my-gateway/my-model":{"context_window_tokens":131072}}'
 ```
 
-> Automatic discovery currently covers only the OpenAI-compatible `GET /v1/models` shape, which standard responses expose as model IDs. Vendor extensions in the response body are not parsed yet; use `models.catalog` overrides when you need explicit budgets or capabilities.
+Route refs such as `my-gateway@default/my-model` belong in route fields such as `model.default` and agent overrides, not in `models.catalog` keys.
+
+> Automatic discovery currently covers only the OpenAI-compatible `GET /v1/models` shape, which standard responses expose as model IDs. Vendor extensions in the response body are not parsed yet; for example, llama.cpp's `meta.n_ctx` field is ignored, so set `context_window_tokens` in `models.catalog` when discovery reports no context window. Use `models.catalog` overrides when you need explicit budgets or capabilities.
 
 <a id="multi-protocol-gateways"></a>
 

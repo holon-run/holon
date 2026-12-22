@@ -7865,28 +7865,36 @@ impl<'a> TurnExecution<'a> {
                     // successful provider round.  Use the next provider round
                     // so this checkpoint shares the safe point of the
                     // pre-round checkpoint, and never repeats a batch.
-                    let context_config = runtime.current_context_config().await;
-                    let available_bytes = live_input_budget(
-                        &effective_prompt,
-                        &completed_rounds,
-                        &available_tools,
-                        &context_config,
-                        turn_model
-                            .model
-                            .resolved_policy
-                            .tool_output_truncation_estimated_tokens,
-                        &compaction_constraints,
-                        &active_compaction_cut,
-                    );
-                    let attached = Box::pin(runtime.attach_live_inputs(
-                        agent_id,
-                        round + 1,
-                        available_bytes,
-                        false,
-                    ))
-                    .await?;
-                    if let Some(last) = completed_rounds.last_mut() {
-                        append_follow_up_user_texts(last, attached);
+                    // Only run the bounded checkpoint when the next provider
+                    // request will actually be issued; a round-limit stop must
+                    // not consume queued input it cannot deliver.
+                    if loop_control
+                        .max_tool_rounds
+                        .is_none_or(|max| round + 1 <= max)
+                    {
+                        let context_config = runtime.current_context_config().await;
+                        let available_bytes = live_input_budget(
+                            &effective_prompt,
+                            &completed_rounds,
+                            &available_tools,
+                            &context_config,
+                            turn_model
+                                .model
+                                .resolved_policy
+                                .tool_output_truncation_estimated_tokens,
+                            &compaction_constraints,
+                            &active_compaction_cut,
+                        );
+                        let attached = Box::pin(runtime.attach_live_inputs(
+                            agent_id,
+                            round + 1,
+                            available_bytes,
+                            false,
+                        ))
+                        .await?;
+                        if let Some(last) = completed_rounds.last_mut() {
+                            append_follow_up_user_texts(last, attached);
+                        }
                     }
                 }
                 ProviderResponseControl::Terminal(outcome) => {
@@ -7896,11 +7904,13 @@ impl<'a> TurnExecution<'a> {
                         return Ok(outcome);
                     }
                     // A terminal response can still have produced a queued
-                    // result while its tools were executing.  Check that
-                    // boundary before persisting the terminal state so the
-                    // result can continue in the same turn.  The pre-round
-                    // checkpoint already used the safe point for this round,
-                    // so only unseen live input is attached here.
+                    // same-turn task result while its tools were executing.
+                    // Check that boundary before persisting the terminal state
+                    // so the result can continue in the same turn.  Ordinary
+                    // inbound (including late fresh arrivals) and older-parent
+                    // input stay queued for a later boundary turn: the
+                    // pre-round checkpoint already used the safe point for this
+                    // round, so only same-turn results are attached here.
                     let context_config = runtime.current_context_config().await;
                     let available_bytes = live_input_budget(
                         &effective_prompt,
@@ -7918,7 +7928,7 @@ impl<'a> TurnExecution<'a> {
                         agent_id,
                         round + 1,
                         available_bytes,
-                        false,
+                        true,
                     ))
                     .await?;
                     if attached.is_empty() {

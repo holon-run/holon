@@ -172,7 +172,12 @@ async fn remote_source_needs_sync_when_never_synced_but_not_after_recent_success
     );
 }
 
-fn remote_source_reader_fixture() -> Result<(
+const REMOTE_SOURCE_READER_HANG_GUARD_BUDGET: Duration = Duration::from_secs(60);
+const REMOTE_SOURCE_READER_SATURATION_BUDGET: Duration = Duration::from_millis(100);
+
+fn remote_source_reader_fixture(
+    checkout_budget: Duration,
+) -> Result<(
     tempfile::TempDir,
     RuntimeDb,
     AgentTemplateRemoteSourceConfigFile,
@@ -182,7 +187,7 @@ fn remote_source_reader_fixture() -> Result<(
         home.path().join("runtime.sqlite"),
         home.path().join("runtime.sqlite.lock"),
     )?;
-    db.configure_reader_pool_for_tests(1, Duration::from_millis(100))?;
+    db.configure_reader_pool_for_tests(1, checkout_budget)?;
     let config = AgentTemplateRemoteSourceConfigFile {
         url: "https://github.com/owner/repo".into(),
         git_ref: Some("main".into()),
@@ -233,7 +238,9 @@ fn remote_source_stored_payload(db: &RuntimeDb) -> Result<(String, String, Strin
 
 #[test]
 fn remote_source_readers_reuse_capacity_one_and_release_before_failure_write() -> Result<()> {
-    let (_home, db, config) = remote_source_reader_fixture()?;
+    // This case verifies capacity-1 reuse and lease release rather than checkout
+    // latency, so the checkout budget only acts as a hang guard.
+    let (_home, db, config) = remote_source_reader_fixture(REMOTE_SOURCE_READER_HANG_GUARD_BUDGET)?;
     let sources = BTreeMap::from([("official".into(), config.clone())]);
     let catalog = load_remote_source_row(&db, "official")?.unwrap().catalog;
     assert!(!catalog.is_empty());
@@ -271,7 +278,7 @@ fn remote_source_readers_reuse_capacity_one_and_release_before_failure_write() -
 
 #[test]
 fn remote_source_reader_saturation_propagates_without_overwriting_catalog() -> Result<()> {
-    let (_home, db, config) = remote_source_reader_fixture()?;
+    let (_home, db, config) = remote_source_reader_fixture(REMOTE_SOURCE_READER_SATURATION_BUDGET)?;
     let sources = BTreeMap::from([("official".into(), config.clone())]);
     let before = remote_source_stored_payload(&db)?;
     let worker_db = db.clone();
@@ -323,7 +330,9 @@ fn remote_source_reader_saturation_propagates_without_overwriting_catalog() -> R
 
 #[test]
 fn remote_source_decode_failure_does_not_overwrite_catalog() -> Result<()> {
-    let (_home, db, config) = remote_source_reader_fixture()?;
+    // This case verifies decode-failure preservation rather than checkout latency,
+    // so the checkout budget only acts as a hang guard.
+    let (_home, db, config) = remote_source_reader_fixture(REMOTE_SOURCE_READER_HANG_GUARD_BUDGET)?;
     db.transaction(|tx| {
         tx.execute(
             "UPDATE agent_template_remote_source_syncs SET diagnostics_json = 'invalid json' \

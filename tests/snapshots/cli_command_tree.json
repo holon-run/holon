@@ -5712,6 +5712,13 @@
         "required": false
       },
       {
+        "long": "at",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "calendar-expression",
         "short": null,
         "default_value": null,

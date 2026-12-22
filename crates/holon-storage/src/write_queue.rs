@@ -774,7 +774,7 @@ impl RuntimeDbWriterState {
                             retry_delay_ms = retry_delay.as_millis(),
                             active_reader_leases = reader_snapshot.active_leases,
                             oldest_active_reader_lease_ms = reader_snapshot.oldest_active_lease_ms(),
-                            "runtime db transaction still locked"
+                            "runtime db transaction retry still pending"
                         );
                         next_warn_at += RUNTIME_DB_TRANSACTION_RETRY_WARN_INTERVAL;
                     }

@@ -164,7 +164,14 @@ fn test_exec_command_and_holon_cli_invariants() {
     assert!(cli.content.contains("holon docs"));
     assert!(cli
         .content
-        .contains("holon timer create | list | get | edit | cancel"));
+        .contains("holon timer create | list | get | edit | pause | resume | cancel"));
+    assert!(cli.content.contains("--after-ms <ms> [--every-ms <ms>]"));
+    assert!(cli.content.contains("--at <rfc3339>"));
+    assert!(cli
+        .content
+        .contains("--calendar-expression <expr> --timezone <tz>"));
+    assert!(cli.content.contains("--title"));
+    assert!(cli.content.contains("--instruction"));
     assert!(cli
         .content
         .contains("holon workspace status | attach | detach | switch"));

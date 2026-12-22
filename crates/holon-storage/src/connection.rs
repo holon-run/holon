@@ -1053,6 +1053,21 @@ pub fn is_sqlite_locked(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// Match SQLite's base `SQLITE_FULL` result without broadening the retry
+/// policy to unrelated I/O or operating-system capacity errors.
+pub fn is_sqlite_full(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DiskFull,
+                ..
+            },
+            _
+        )
+    )
+}
+
 fn is_retryable_state_transition_conflict(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         source
@@ -1070,6 +1085,15 @@ fn is_reader_reprepare_requested(error: &anyhow::Error) -> bool {
 pub(crate) fn is_retryable_transaction_error(error: &anyhow::Error) -> bool {
     if persistence_certainty(error) == Some(PersistenceCertainty::Indeterminate) {
         return false;
+    }
+    if persistence_certainty(error) == Some(PersistenceCertainty::DefinitelyNotCommitted)
+        && error.chain().any(|source| {
+            source
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(is_sqlite_full)
+        })
+    {
+        return true;
     }
     error.downcast_ref::<RuntimeDbRetryableError>().is_some()
         || error.chain().any(|source| {

@@ -285,6 +285,96 @@ fn sqlite_lock_classification_requires_a_known_transaction_outcome() {
     assert_eq!(unknown.safe_context["phase"], "commit");
     assert_eq!(unknown.safe_context["sqlite_extended_code"], "517");
 }
+
+#[test]
+fn sqlite_full_is_retryable_only_after_confirmed_rollback() {
+    use crate::runtime_db::persistence::mark_persistence_failure;
+
+    fn full() -> AnyhowError {
+        AnyhowError::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DiskFull,
+                extended_code: 13,
+            },
+            Some("database or disk is full".into()),
+        ))
+    }
+
+    let rolled_back = mark_persistence_failure(
+        full(),
+        PersistenceCertainty::DefinitelyNotCommitted,
+        PersistenceFailurePhase::Callback,
+        None,
+    );
+    let descriptor = describe_runtime_error(&rolled_back);
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Storage);
+    assert_eq!(descriptor.code, "runtime_db_full");
+    assert!(descriptor.retryable);
+    assert_eq!(descriptor.safe_context["sqlite_code"], "13");
+    assert_eq!(descriptor.safe_context["sqlite_extended_code"], "13");
+    assert_eq!(descriptor.safe_context["phase"], "callback");
+    assert_eq!(
+        descriptor.safe_context["persistence_certainty"],
+        "definitely_not_committed"
+    );
+    assert!(holon_storage::connection::is_retryable_db_error(
+        &rolled_back
+    ));
+
+    let indeterminate = mark_persistence_failure(
+        full(),
+        PersistenceCertainty::Indeterminate,
+        PersistenceFailurePhase::Commit,
+        None,
+    );
+    let descriptor = describe_runtime_error(&indeterminate);
+    assert_eq!(descriptor.code, "runtime_db_outcome_unknown");
+    assert!(!descriptor.retryable);
+    assert_eq!(descriptor.safe_context["phase"], "commit");
+    assert_eq!(
+        descriptor.safe_context["persistence_certainty"],
+        "indeterminate"
+    );
+    assert!(!holon_storage::connection::is_retryable_db_error(
+        &indeterminate
+    ));
+}
+
+#[test]
+fn sqlite_full_does_not_expand_retry_policy_to_other_storage_errors() {
+    use crate::runtime_db::persistence::mark_persistence_failure;
+
+    for code in [
+        rusqlite::ErrorCode::DiskFull,
+        rusqlite::ErrorCode::SystemIoFailure,
+        rusqlite::ErrorCode::ReadOnly,
+        rusqlite::ErrorCode::DatabaseCorrupt,
+        rusqlite::ErrorCode::OutOfMemory,
+        rusqlite::ErrorCode::CannotOpen,
+    ] {
+        let error = AnyhowError::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code,
+                extended_code: code as i32,
+            },
+            None,
+        ));
+        let error = mark_persistence_failure(
+            error,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        );
+        let descriptor = describe_runtime_error(&error);
+        if code == rusqlite::ErrorCode::DiskFull {
+            assert_eq!(descriptor.code, "runtime_db_full");
+            assert!(descriptor.retryable);
+        } else {
+            assert_ne!(descriptor.code, "runtime_db_full");
+            assert!(!holon_storage::connection::is_retryable_db_error(&error));
+        }
+    }
+}
 #[test]
 fn storage_busy_and_locked_safe_context_carry_operation_phase_certainty() {
     use crate::runtime_db::persistence::mark_persistence_failure;

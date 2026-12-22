@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { buildSidebarRosterModel, deriveSidebarSubtreeState } from "./sidebar-roster";
+import {
+  buildSidebarRosterModel,
+  deriveSidebarSubtreeState,
+  resolveSidebarAgentRootId,
+} from "./sidebar-roster";
 import type { AgentSummary, SubagentSummary } from "../runtime/types";
 import type { FoldedSubagentsState } from "../runtime/runtime-store";
 
@@ -45,6 +49,33 @@ function makeFolded(agentId: string, overrides: Partial<SubagentSummary> = {}): 
 }
 
 describe("buildSidebarRosterModel", () => {
+  it("resolves active and loaded folded subagents to their stable Level 0 root", () => {
+    const root = makeAgent("root-a", { foldedSubagentCount: 1 });
+    const active = makeAgent("sub-active", {
+      lifecycleAttachment: "supervision_attached",
+      directSupervisorAgentId: "root-a",
+      rootSupervisorAgentId: "root-a",
+    });
+    const model = buildSidebarRosterModel(
+      [root, active],
+      {
+        foldedByRootId: {
+          "root-a": {
+            loaded: true,
+            loading: false,
+            nextCursor: null,
+            items: [makeFolded("sub-folded")],
+          },
+        },
+      },
+    );
+
+    expect(resolveSidebarAgentRootId(model, "root-a")).toBe("root-a");
+    expect(resolveSidebarAgentRootId(model, "sub-active")).toBe("root-a");
+    expect(resolveSidebarAgentRootId(model, "sub-folded")).toBe("root-a");
+    expect(resolveSidebarAgentRootId(model, "unknown")).toBeUndefined();
+  });
+
   it("orders Level 0 roots by operator signal first, then coarse activity bucket, then display name, with stopped last, without promoting running or pinning default", () => {
     const model = buildSidebarRosterModel(
       [
