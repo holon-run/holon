@@ -5060,3 +5060,212 @@ async fn manual_stdio_add_enable_validation_and_sync_partial_failure_cli_contrac
 
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_http_modern_strict_session_add_sync_and_call() -> Result<()> {
+    const STRICT_SESSION: &str = "strict-modern-session-5709";
+    const MODERN_VERSION: &str = "2026-07-28";
+
+    let app = Router::new().route(
+        "/mcp",
+        post(|headers: HeaderMap, Json(rpc): Json<Value>| async move {
+            let method = rpc["method"].as_str().unwrap_or("");
+            let id = rpc.get("id").cloned().unwrap_or(json!(null));
+            let session_hdr = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
+            let proto_hdr = headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok());
+            let method_hdr = headers.get("mcp-method").and_then(|v| v.to_str().ok());
+
+            if method == "server/discover" {
+                if proto_hdr != Some(MODERN_VERSION) || method_hdr != Some("server/discover") {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        HeaderMap::new(),
+                        Json(json!({"error": "missing modern discover headers"})),
+                    );
+                }
+                let mut resp_headers = HeaderMap::new();
+                resp_headers.insert(
+                    header::HeaderName::from_static("mcp-session-id"),
+                    header::HeaderValue::from_static(STRICT_SESSION),
+                );
+                return (
+                    StatusCode::OK,
+                    resp_headers,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "supportedVersions": [MODERN_VERSION],
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "strict-modern-mcp", "version": "1.0.0" }
+                        }
+                    })),
+                );
+            }
+
+            if session_hdr != Some(STRICT_SESSION) {
+                return (
+                    StatusCode::NOT_FOUND,
+                    HeaderMap::new(),
+                    Json(json!({"error": "missing or invalid Mcp-Session-Id"})),
+                );
+            }
+            if proto_hdr != Some(MODERN_VERSION) || method_hdr != Some(method) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    HeaderMap::new(),
+                    Json(json!({"error": "missing modern request headers"})),
+                );
+            }
+
+            let result = match method {
+                "tools/list" => json!({
+                    "tools": [{
+                        "name": "ping",
+                        "description": "Echo input under strict session",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "message": { "type": "string" }
+                            }
+                        }
+                    }]
+                }),
+                "tools/call" => {
+                    if headers.get("mcp-name").and_then(|v| v.to_str().ok()) != Some("ping") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            HeaderMap::new(),
+                            Json(json!({"error": "missing mcp-name header"})),
+                        );
+                    }
+                    let message = rpc["params"]["arguments"]["message"].as_str().unwrap_or("");
+                    json!({
+                        "content": [{ "type": "text", "text": format!("pong:{message}") }],
+                        "structuredContent": {
+                            "message": message,
+                            "session_id": session_hdr,
+                        }
+                    })
+                }
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        HeaderMap::new(),
+                        Json(json!({"error": "unexpected method"})),
+                    );
+                }
+            };
+
+            (
+                StatusCode::OK,
+                HeaderMap::new(),
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                })),
+            )
+        })
+        .delete(|headers: HeaderMap| async move {
+            if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some(STRICT_SESSION) {
+                return StatusCode::NOT_FOUND;
+            }
+            StatusCode::NO_CONTENT
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mcp_url = format!("http://{}/mcp", listener.local_addr()?);
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Verify the strict-session mock rejects missing and mismatched Mcp-Session-Id headers.
+    let raw_client = reqwest::Client::new();
+    let list_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/list",
+        "params": {
+            "_meta": { "io.modelcontextprotocol/protocolVersion": MODERN_VERSION }
+        }
+    });
+    let missing = raw_client
+        .post(&mcp_url)
+        .header("MCP-Protocol-Version", MODERN_VERSION)
+        .header("Mcp-Method", "tools/list")
+        .json(&list_payload)
+        .send()
+        .await?;
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    let wrong = raw_client
+        .post(&mcp_url)
+        .header("MCP-Protocol-Version", MODERN_VERSION)
+        .header("Mcp-Method", "tools/list")
+        .header("Mcp-Session-Id", "wrong-session")
+        .json(&list_payload)
+        .send()
+        .await?;
+    assert_eq!(wrong.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    let added = edit(
+        home,
+        &base,
+        &["add", "--mcp-http", &mcp_url, "strict-modern-mcp"],
+    )
+    .await?;
+    assert_eq!(added["connector_id"], "strict-modern-mcp");
+
+    let synced = edit(home, &base, &["sync", "strict-modern-mcp"]).await?;
+    assert_eq!(synced["instances"][0]["connector_id"], "strict-modern-mcp");
+    assert_eq!(synced["instances"][0]["synced"], true);
+
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "strict-modern-mcp",
+            "--tool",
+            "ping",
+        ],
+    )
+    .await?;
+
+    let called = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "strict-modern-mcp",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"hello-5709"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "strict-modern-mcp call",
+    )?;
+    assert_eq!(called["is_error"], false);
+    assert_eq!(called["content"][0]["text"], "pong:hello-5709");
+    assert_eq!(called["structured_content"]["message"], "hello-5709");
+    assert_eq!(called["structured_content"]["session_id"], STRICT_SESSION);
+
+    server.abort();
+    mock_server.abort();
+    Ok(())
+}
