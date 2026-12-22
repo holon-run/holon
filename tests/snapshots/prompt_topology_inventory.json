@@ -157,11 +157,11 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22993,
-      "rendered_system_estimated_tokens": 5859,
-      "shared_prefix_chars": 19188,
-      "shared_prefix_estimated_tokens": 4893,
-      "shared_prefix_fingerprint": "481060641ec87fd3963218f236638c7b3ec672ed90f1505e247bad682b0d4101",
+      "rendered_system_chars": 22968,
+      "rendered_system_estimated_tokens": 5852,
+      "shared_prefix_chars": 19163,
+      "shared_prefix_estimated_tokens": 4887,
+      "shared_prefix_fingerprint": "7273072809acace559af8c899f93deb02b479e7e9a231d5fa00b8d0d634d911f",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -261,8 +261,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1625,
-          "estimated_tokens": 415,
+          "chars": 1600,
+          "estimated_tokens": 409,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -352,11 +352,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 24226,
-      "rendered_system_estimated_tokens": 6196,
-      "shared_prefix_chars": 20759,
-      "shared_prefix_estimated_tokens": 5318,
-      "shared_prefix_fingerprint": "27d7b54f950f887a992a740b40428a0e45f781836ba090cd55bafaf1e1fa9f60",
+      "rendered_system_chars": 24208,
+      "rendered_system_estimated_tokens": 6191,
+      "shared_prefix_chars": 20741,
+      "shared_prefix_estimated_tokens": 5313,
+      "shared_prefix_fingerprint": "a8e7db51cca8ef6ecf85bd84244757e7d5a4d566dccb4887b8d144ca88723899",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -432,8 +432,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1541,
-          "estimated_tokens": 394,
+          "chars": 1523,
+          "estimated_tokens": 389,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -528,11 +528,11 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 24065,
-      "rendered_system_estimated_tokens": 6154,
-      "shared_prefix_chars": 20598,
-      "shared_prefix_estimated_tokens": 5276,
-      "shared_prefix_fingerprint": "f0693fe1f06a309791bffdcef53cc61665e169aad83fcfeb85e947c61027b40a",
+      "rendered_system_chars": 24047,
+      "rendered_system_estimated_tokens": 6149,
+      "shared_prefix_chars": 20580,
+      "shared_prefix_estimated_tokens": 5271,
+      "shared_prefix_fingerprint": "ee2d0121b667e19b4abf55b369ae706b610f81a294993eb7d166507ea6097f9b",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -608,8 +608,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1541,
-          "estimated_tokens": 394,
+          "chars": 1523,
+          "estimated_tokens": 389,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -853,11 +853,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 28539,
-      "rendered_system_estimated_tokens": 7297,
-      "shared_prefix_chars": 23921,
-      "shared_prefix_estimated_tokens": 6122,
-      "shared_prefix_fingerprint": "3ca457d968f7324da508bef2bfba4df81938bb4253434674da0e7a3a29b082c0",
+      "rendered_system_chars": 28521,
+      "rendered_system_estimated_tokens": 7292,
+      "shared_prefix_chars": 23903,
+      "shared_prefix_estimated_tokens": 6118,
+      "shared_prefix_fingerprint": "cc0b592c581c2a6421e2777c41b6e177d637cc753a7a1c458765a696006eecaa",
       "shared_prefix_sections": 15,
       "system_sections": [
         {
@@ -941,8 +941,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1625,
-          "estimated_tokens": 415,
+          "chars": 1607,
+          "estimated_tokens": 411,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",

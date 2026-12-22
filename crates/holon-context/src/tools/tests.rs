@@ -192,12 +192,56 @@ fn test_work_item_sections_preserve_lifecycle_invariants() {
         .find(|s| s.name == "tool_work_item_write")
         .expect("work item write section");
     assert!(write.content.contains("plan_artifact.path"));
-    assert!(write.content.contains("holon work-item list"));
+    assert!(write.content.contains("current_work_item"));
+    assert!(write.content.contains("in-turn recap footprint"));
+    assert!(
+        !write.content.contains("ListWorkItems"),
+        "ListWorkItems guidance must be gated out when ListWorkItems is absent"
+    );
+    assert!(
+        !write.content.contains("holon work-item list"),
+        "CLI work-item guidance must be gated out when ExecCommand is absent"
+    );
     assert!(write.content.contains("plan_status"));
     assert!(write.content.contains("WaitFor"));
     assert!(write.content.contains("CompleteWorkItem"));
     assert!(!write.content.contains("complete it first"));
     assert!(!write.content.contains("result_summary"));
+
+    let write_with_shell_sections = tool_sections(&[spec("CreateWorkItem"), spec("ExecCommand")]);
+    let write_with_shell = write_with_shell_sections
+        .iter()
+        .find(|s| s.name == "tool_work_item_write")
+        .expect("work item write section with ExecCommand");
+    assert!(write_with_shell.content.contains("holon work-item list"));
+    assert!(
+        !write_with_shell.content.contains("ListWorkItems"),
+        "ListWorkItems guidance must be omitted when shell hides ListWorkItems"
+    );
+
+    let write_with_list_sections = tool_sections(&[spec("CreateWorkItem"), spec("ListWorkItems")]);
+    let write_with_list = write_with_list_sections
+        .iter()
+        .find(|s| s.name == "tool_work_item_write")
+        .expect("work item write section with ListWorkItems");
+    assert!(write_with_list.content.contains("ListWorkItems"));
+    assert!(
+        !write_with_list.content.contains("holon work-item list"),
+        "CLI work-item guidance must be omitted when ExecCommand is absent"
+    );
+
+    let write_with_both_sections = tool_sections(&[
+        spec("CreateWorkItem"),
+        spec("ListWorkItems"),
+        spec("ExecCommand"),
+    ]);
+    let write_with_both = write_with_both_sections
+        .iter()
+        .find(|s| s.name == "tool_work_item_write")
+        .expect("work item write section with ListWorkItems and ExecCommand");
+    assert!(write_with_both
+        .content
+        .contains("`ListWorkItems` / `holon work-item list`"));
 
     let sched = write_sections
         .iter()
