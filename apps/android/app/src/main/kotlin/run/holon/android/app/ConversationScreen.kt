@@ -300,6 +300,9 @@ internal fun ConversationScreen(state: HolonUiState, viewModel: ConversationActi
         onRefresh = { viewModel.loadModelCatalog(refresh = true) },
         onSelect = { model, effort -> viewModel.setAgentModel(model, effort) },
         onAuto = viewModel::clearAgentModel,
+        onAcpRefresh = viewModel::refreshAgentAcpModels,
+        onAcpModelSelect = viewModel::setAgentAcpModel,
+        onAcpThinkingSelect = viewModel::setAgentAcpThinkingLevel,
     )
 }
 

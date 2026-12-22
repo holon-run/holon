@@ -484,6 +484,14 @@ internal data class HolonUiState(
             }
 }
 
+internal fun HolonUiState.withRosterAgents(agents: List<AgentSummary>): HolonUiState {
+    val selected = selectedAgent
+    return copy(
+        agents = agents,
+        selectedAgent = agents.firstOrNull { it.id == selected?.id } ?: selected,
+    )
+}
+
 internal fun HolonUiState.forSwitchingNetwork(profile: NetworkProfile): HolonUiState =
     // Only shell-owned state crosses identities; projections and selections do not.
     HolonUiState(

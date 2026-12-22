@@ -88,6 +88,9 @@ internal interface ConversationActions : WorkActions, FilesActions {
     fun retryMessage(message: OutboxEntity): Unit
     fun send(): Unit
     fun setAgentModel(model: String, reasoningEffort: String?): Unit
+    fun setAgentAcpModel(modelId: String?): Unit
+    fun setAgentAcpThinkingLevel(thinkingLevel: String?): Unit
+    fun refreshAgentAcpModels(): Unit
     fun setTurnFullScreen(fullScreen: Boolean): Unit
     fun stopCurrentTurn(): Unit
     fun updateDraft(value: String): Unit
@@ -215,6 +218,9 @@ internal class AndroidScreenActions(private val delegate: HolonViewModel) {
         override fun selectWorkspace(workspace: HolonWorkspace): Unit { delegate.selectWorkspace(workspace) }
         override fun send(): Unit { delegate.send() }
         override fun setAgentModel(model: String, reasoningEffort: String?): Unit { delegate.setAgentModel(model, reasoningEffort) }
+        override fun setAgentAcpModel(modelId: String?): Unit { delegate.setAgentAcpModel(modelId) }
+        override fun setAgentAcpThinkingLevel(thinkingLevel: String?): Unit { delegate.setAgentAcpThinkingLevel(thinkingLevel) }
+        override fun refreshAgentAcpModels(): Unit { delegate.refreshAgentAcpModels() }
         override fun setTurnFullScreen(fullScreen: Boolean): Unit { delegate.setTurnFullScreen(fullScreen) }
         override fun stopCurrentTurn(): Unit { delegate.stopCurrentTurn() }
         override fun updateDraft(value: String): Unit { delegate.updateDraft(value) }

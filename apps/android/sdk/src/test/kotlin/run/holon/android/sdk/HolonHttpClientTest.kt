@@ -472,6 +472,44 @@ class HolonHttpClientTest {
     }
 
     @Test
+    fun `ACP model endpoints send set clear and refresh requests`() {
+        MockWebServer().use { server ->
+            repeat(4) { server.enqueue(jsonResponse("{}")) }
+            val client = HolonHttpClient(server.url("/").toString())
+
+            client.setAgentAcpModel("agent-a", "claude-sonnet")
+            client.setAgentAcpThinkingLevel("agent-a", "high")
+            client.setAgentAcpModel("agent-a", null)
+            client.refreshAgentAcpModels("agent-a")
+
+            val setModel = server.takeRequest()
+            assertEquals("/control/agents/agent-a/acp-model", setModel.path)
+            assertEquals(
+                """{"action":"set","model_id":"claude-sonnet"}""",
+                setModel.body.readUtf8(),
+            )
+
+            val setThinking = server.takeRequest()
+            assertEquals("/control/agents/agent-a/acp-model", setThinking.path)
+            assertEquals(
+                """{"action":"set","thinking_level":"high"}""",
+                setThinking.body.readUtf8(),
+            )
+
+            val clearModel = server.takeRequest()
+            assertEquals("/control/agents/agent-a/acp-model", clearModel.path)
+            assertEquals(
+                """{"action":"clear","target":"model"}""",
+                clearModel.body.readUtf8(),
+            )
+
+            val refresh = server.takeRequest()
+            assertEquals("/control/agents/agent-a/acp-model/refresh", refresh.path)
+            assertEquals("{}", refresh.body.readUtf8())
+        }
+    }
+
+    @Test
     fun `model catalog parses available model metadata and availability`() {
         MockWebServer().use { server ->
             server.enqueue(jsonResponse(fixture("models-v1.json")))
