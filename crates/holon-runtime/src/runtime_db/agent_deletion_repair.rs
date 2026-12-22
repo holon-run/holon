@@ -561,11 +561,10 @@ pub(crate) fn history_limbo_diagnostic(
 pub(crate) fn inspect_deletion_repair(
     db: &RuntimeDb,
     agent_id: &str,
-    operator: &str,
     runtime_present: bool,
 ) -> Result<Option<AgentDeletionRepairResponse>> {
     db.transaction(|tx| {
-        let Some((mut diagnostic, _)) = build_diagnostic_tx(tx, agent_id, runtime_present)? else {
+        let Some((diagnostic, _)) = build_diagnostic_tx(tx, agent_id, runtime_present)? else {
             return Ok(None);
         };
         let response = AgentDeletionRepairResponse {

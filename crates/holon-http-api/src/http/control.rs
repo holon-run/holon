@@ -1787,13 +1787,10 @@ pub async fn inspect_agent_deletion_repair(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    let admission =
-        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
-    declared_control_caller(&headers)?;
-    let operator = operator_principal(admission);
+    require_resource_operator(&headers, &state)?;
     let response = state
         .host
-        .inspect_deletion_repair(&agent_id, &operator)
+        .inspect_deletion_repair(&agent_id)
         .await
         .map_err(agent_access_error)?;
     Ok(Json(response))
@@ -1808,9 +1805,9 @@ pub async fn apply_agent_deletion_repair(
     headers: HeaderMap,
     ApiJson(request): ApiJson<holon_domain::AgentDeletionRepairRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    require_resource_operator(&headers, &state)?;
     let admission =
         super::control_admission(&headers, &state).map_err(authentication_error_response)?;
-    declared_control_caller(&headers)?;
     let operator = operator_principal(admission);
     let response = state
         .host

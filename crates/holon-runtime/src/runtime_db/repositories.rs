@@ -2398,15 +2398,9 @@ impl AgentDeletionRepository<'_> {
     pub(crate) fn inspect_deletion_repair(
         &self,
         agent_id: &str,
-        operator: &str,
         runtime_present: bool,
     ) -> Result<Option<crate::types::AgentDeletionRepairResponse>> {
-        super::agent_deletion_repair::inspect_deletion_repair(
-            self.db,
-            agent_id,
-            operator,
-            runtime_present,
-        )
+        super::agent_deletion_repair::inspect_deletion_repair(self.db, agent_id, runtime_present)
     }
 
     pub(crate) fn apply_deletion_repair(

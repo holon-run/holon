@@ -45,7 +45,7 @@ async fn status_reports_history_limbo_without_runtime_error() {
 }
 
 #[tokio::test]
-async fn inspect_repair_is_repeatable_zero_side_effect_and_apply_is_idempotent_audited() {
+async fn inspect_repair_is_zero_side_effect_and_apply_is_idempotent_audited() {
     let (_home, host) = test_host();
     let agent_id = "limbo-repair";
     let mut identity = AgentIdentityRecord::new(
@@ -98,15 +98,9 @@ async fn inspect_repair_is_repeatable_zero_side_effect_and_apply_is_idempotent_a
         Ok(())
     }).unwrap();
 
-    let first = host
-        .inspect_deletion_repair(agent_id, "operator")
-        .await
-        .unwrap();
+    let first = host.inspect_deletion_repair(agent_id).await.unwrap();
     assert!(first.dry_run && !first.applied);
-    let second = host
-        .inspect_deletion_repair(agent_id, "operator")
-        .await
-        .unwrap();
+    let second = host.inspect_deletion_repair(agent_id).await.unwrap();
     assert_eq!(
         first.diagnostic.evidence_hash,
         second.diagnostic.evidence_hash
@@ -152,10 +146,7 @@ async fn inspect_repair_is_repeatable_zero_side_effect_and_apply_is_idempotent_a
     // Once reconciled, the job is visible as a resumable deleting job rather
     // than an invisible Active identity. Applying again without apply=true is
     // still a read-only dry-run and does not mutate the reconciled job.
-    let reconciled = host
-        .inspect_deletion_repair(agent_id, "operator")
-        .await
-        .unwrap();
+    let reconciled = host.inspect_deletion_repair(agent_id).await.unwrap();
     assert_eq!(
         reconciled.diagnostic.identity_status,
         AgentRegistryStatus::Deleting
@@ -174,10 +165,7 @@ async fn inspect_repair_is_repeatable_zero_side_effect_and_apply_is_idempotent_a
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
-    assert_eq!(
-        audit_count, 4,
-        "each inspection is audited separately from the apply audit"
-    );
+    assert_eq!(audit_count, 1, "only the applied repair is audited");
 
     let _ = &mut job;
     host.shutdown().await.unwrap();
@@ -189,7 +177,7 @@ async fn inspect_repair_fails_closed_when_canonical_relations_are_missing() {
     seed_history_limbo_identity(&host, "limbo-blocked", 1);
 
     let response = host
-        .inspect_deletion_repair("limbo-blocked", "operator")
+        .inspect_deletion_repair("limbo-blocked")
         .await
         .expect("inspection should return a fail-closed diagnostic without mutating state");
     assert!(!response.diagnostic.safe_to_repair);

@@ -900,22 +900,19 @@ impl RuntimeHost {
             .contains_key(agent_id)
     }
 
-    /// Read-only inspection for historical deletion limbo. Records a
-    /// structured audit row for the dry-run verdict but never mutates identity,
-    /// deletion, queue, task, or workspace state.
+    /// Read-only inspection for historical deletion limbo. It never mutates
+    /// identity, deletion, audit, queue, task, or workspace state.
     pub async fn inspect_deletion_repair(
         &self,
         agent_id: &str,
-        operator: &str,
     ) -> std::result::Result<crate::types::AgentDeletionRepairResponse, PublicAgentError> {
         self.validate_agent_id(agent_id)
             .map_err(PublicAgentError::Runtime)?;
         let runtime_present = !self.deletion_runtime_absent(agent_id).await;
-        let result = self.runtime_db().agent_deletions().inspect_deletion_repair(
-            agent_id,
-            operator,
-            runtime_present,
-        );
+        let result = self
+            .runtime_db()
+            .agent_deletions()
+            .inspect_deletion_repair(agent_id, runtime_present);
         match result {
             Ok(Some(response)) => Ok(response),
             Ok(None) => Err(PublicAgentError::DeletionRepairBlocked {
@@ -928,8 +925,8 @@ impl RuntimeHost {
     }
 
     /// Explicit repair/reconcile. Dry-run (the default) has no state side
-    /// effect beyond the required audit row; apply requires the full evidence
-    /// snapshot plus the dry-run confirmation token and fails closed on any
+    /// effect; apply requires the full evidence snapshot plus the dry-run
+    /// confirmation token and fails closed on any
     /// mismatch, active runtime, unsettled Workspace handoff, or residue.
     pub async fn apply_deletion_repair(
         &self,
