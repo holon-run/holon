@@ -47,16 +47,40 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 
 ## Timers
 
-- Use `holon timer get <timer_id> [--agent <id>] [--output auto|json|text]` to
-  read one timer by id. Omitted `--agent` targets the declared caller in agent
-  mode or the configured default in operator mode; explicit `--agent <id>`
-  selects that target without changing caller provenance.
-- `--output json` and `auto` return the same `TimerRecord` payload as
-  `GET /api/agents/{agent_id}/timers/{timer_id}` (`auto` chooses compact JSON
-  for non-TTY or agent-mode invocations and human text otherwise).
-- A missing timer exits `1`: JSON output modes (including `auto` when it selects
+- `holon timer create (--after-ms <ms> [--every-ms <ms>] | --at <rfc3339> | --calendar-expression <expr> --timezone <tz>) [--title <title>] [--instruction <text>] [--agent <id>]`
+  schedules a relative, one-shot absolute, or calendar timer via
+  `POST /api/control/agents/{agent_id}/timers`. Exactly one schedule selector
+  (`--after-ms`, `--at`, or `--calendar-expression`) is required. `--at <rfc3339>`
+  schedules a single future UTC or offset timestamp (invalid or non-future
+  timestamps exit `2`, and `--at` cannot be combined with `--every-ms` or
+  `--timezone`). Compatibility aliases: `--duration-ms` for `--after-ms`,
+  `--interval-ms` for `--every-ms`, and `--reason` or legacy `--summary` for
+  `--instruction` (passing more than one of `--instruction`, `--summary`, or
+  `--reason` exits `2`). In agent mode, `authority_class` inherits
+  `HOLON_CALLER_AUTHORITY_CLASS` rather than escalating to operator authority.
+- `holon timer list [--limit <n>] [--agent <id>]` lists timers via
+  `GET /api/agents/{agent_id}/timers?limit=<n>` (`--limit` defaults to `50` and
+  must be positive).
+- `holon timer get <timer_id> [--agent <id>] [--output auto|json|text]` reads
+  one timer by id. `--output json` and `auto` return the same `TimerRecord`
+  payload as `GET /api/agents/{agent_id}/timers/{timer_id}` (`auto` chooses
+  compact JSON for non-TTY or agent-mode invocations and human text otherwise).
+  A missing timer exits `1`: JSON output modes (including `auto` when it selects
   JSON) emit a structured error whose `code` is `timer_not_found` on stderr,
-  while text mode prints a human-readable error; malformed `HOLON_CALLER_*`
+  while text mode prints a human-readable error.
+- `holon timer edit <timer_id> [--agent <id>] [--title <title> | --clear-title] [--instruction <text> | --clear-instruction]`
+  updates only a timer's display title or wake instruction via
+  `PATCH /api/control/agents/{agent_id}/timers/{timer_id}` without changing its
+  schedule (`--summary` and `--clear-summary` remain compatibility aliases; at
+  least one content flag is required).
+- `holon timer pause <timer_id> [--agent <id>]`,
+  `holon timer resume <timer_id> [--agent <id>]`, and
+  `holon timer cancel <timer_id> [--agent <id>]` pause, resume, or cancel a
+  timer via `POST /api/control/agents/{agent_id}/timers/{timer_id}/{pause|resume|cancel}`.
+- All `holon timer` subcommands follow the peer control-plane contract: omitted
+  `--agent` targets the declared caller in agent mode or the configured default
+  in operator mode; explicit `--agent <id>` selects that target without changing
+  caller provenance (`x-holon-caller-agent-id`); malformed `HOLON_CALLER_*`
   context fails closed before any request is sent.
 
 ## Memory Search and Source Fetch

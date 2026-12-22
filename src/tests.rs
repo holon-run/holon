@@ -1097,6 +1097,114 @@ fn timer_command_flag_rules() {
         (Some(100), Some("runner")),
         "case=create"
     );
+
+    let Commands::Timer {
+        command: Some(TimerCommands::Create { options }),
+        ..
+    } = parse(
+        "create_aliases",
+        &[
+            "create",
+            "--duration-ms",
+            "2500",
+            "--interval-ms",
+            "5000",
+            "--reason",
+            "Re-check health gate",
+            "--agent",
+            "runner",
+        ],
+    )
+    else {
+        panic!("case=create_aliases");
+    };
+    assert_eq!(options.after_ms, Some(2500), "case=create_aliases");
+    assert_eq!(options.every_ms, Some(5000), "case=create_aliases");
+    assert_eq!(
+        options.instruction.as_deref(),
+        Some("Re-check health gate"),
+        "case=create_aliases"
+    );
+    assert_eq!(options.summary, None, "case=create_aliases");
+    assert_eq!(options.at, None, "case=create_aliases");
+    assert_eq!(
+        options.agent.as_deref(),
+        Some("runner"),
+        "case=create_aliases"
+    );
+
+    let Commands::Timer {
+        command: Some(TimerCommands::Create { options }),
+        ..
+    } = parse(
+        "create_at_utc",
+        &[
+            "create",
+            "--at",
+            "2026-12-22T15:56:00Z",
+            "--reason",
+            "Check deployment",
+        ],
+    )
+    else {
+        panic!("case=create_at_utc");
+    };
+    let expected_at = chrono::DateTime::parse_from_rfc3339("2026-12-22T15:56:00Z")
+        .expect("valid test timestamp")
+        .with_timezone(&chrono::Utc);
+    assert_eq!(options.at, Some(expected_at), "case=create_at_utc");
+    assert_eq!(
+        options.instruction.as_deref(),
+        Some("Check deployment"),
+        "case=create_at_utc"
+    );
+    let now_before = expected_at - chrono::Duration::milliseconds(45_000);
+    assert_eq!(
+        options
+            .resolve_duration_ms(now_before)
+            .expect("future --at should resolve"),
+        Some(45_000)
+    );
+    let now_sub_ms = expected_at - chrono::Duration::microseconds(500);
+    assert_eq!(
+        options
+            .resolve_duration_ms(now_sub_ms)
+            .expect("sub-ms future --at should clamp to 1ms"),
+        Some(1)
+    );
+    for (label, now) in [
+        ("equal_now", expected_at),
+        ("past", expected_at + chrono::Duration::seconds(1)),
+    ] {
+        let err = options
+            .resolve_duration_ms(now)
+            .expect_err(&format!("case={label} must reject non-future --at"));
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string()
+                .contains("--at timestamp must be in the future"),
+            "case={label}: {err}"
+        );
+    }
+
+    let Commands::Timer {
+        command: Some(TimerCommands::Create { options }),
+        ..
+    } = parse(
+        "create_at_offset",
+        &["create", "--at", "2026-12-22T23:56:00+08:00"],
+    )
+    else {
+        panic!("case=create_at_offset");
+    };
+    assert_eq!(options.at, Some(expected_at), "case=create_at_offset");
+    assert_eq!(
+        options
+            .resolve_duration_ms(now_before)
+            .expect("offset --at should convert to UTC"),
+        Some(45_000)
+    );
     let Commands::Timer {
         command: Some(TimerCommands::Edit {
             timer_id, content, ..
@@ -1182,6 +1290,137 @@ fn timer_command_flag_rules() {
             ),
             ("legacy and list", &["--after-ms", "100", "list"]),
             ("missing schedule", &["create"]),
+            (
+                "invalid --at format",
+                &["create", "--at", "not-a-timestamp"],
+            ),
+            ("invalid --at date only", &["create", "--at", "2026-12-22"]),
+            (
+                "--at with --after-ms",
+                &[
+                    "create",
+                    "--at",
+                    "2026-12-22T15:56:00Z",
+                    "--after-ms",
+                    "1000",
+                ],
+            ),
+            (
+                "--at with --duration-ms",
+                &[
+                    "create",
+                    "--at",
+                    "2026-12-22T15:56:00Z",
+                    "--duration-ms",
+                    "1000",
+                ],
+            ),
+            (
+                "--at with --every-ms",
+                &[
+                    "create",
+                    "--at",
+                    "2026-12-22T15:56:00Z",
+                    "--every-ms",
+                    "1000",
+                ],
+            ),
+            (
+                "--at with --interval-ms",
+                &[
+                    "create",
+                    "--at",
+                    "2026-12-22T15:56:00Z",
+                    "--interval-ms",
+                    "1000",
+                ],
+            ),
+            (
+                "--at with --calendar-expression",
+                &[
+                    "create",
+                    "--at",
+                    "2026-12-22T15:56:00Z",
+                    "--calendar-expression",
+                    "0 9 * * *",
+                ],
+            ),
+            (
+                "--at with --timezone",
+                &[
+                    "create",
+                    "--at",
+                    "2026-12-22T15:56:00Z",
+                    "--timezone",
+                    "UTC",
+                ],
+            ),
+            (
+                "--after-ms with --duration-ms",
+                &["create", "--after-ms", "100", "--duration-ms", "200"],
+            ),
+            (
+                "--every-ms with --interval-ms",
+                &[
+                    "create",
+                    "--after-ms",
+                    "100",
+                    "--every-ms",
+                    "100",
+                    "--interval-ms",
+                    "200",
+                ],
+            ),
+            (
+                "--instruction with --summary",
+                &[
+                    "create",
+                    "--after-ms",
+                    "100",
+                    "--instruction",
+                    "one",
+                    "--summary",
+                    "two",
+                ],
+            ),
+            (
+                "--instruction with --reason",
+                &[
+                    "create",
+                    "--after-ms",
+                    "100",
+                    "--instruction",
+                    "one",
+                    "--reason",
+                    "two",
+                ],
+            ),
+            (
+                "--reason with --summary",
+                &[
+                    "create",
+                    "--after-ms",
+                    "100",
+                    "--reason",
+                    "one",
+                    "--summary",
+                    "two",
+                ],
+            ),
+            (
+                "--instruction with --summary and --reason",
+                &[
+                    "create",
+                    "--after-ms",
+                    "100",
+                    "--instruction",
+                    "one",
+                    "--summary",
+                    "two",
+                    "--reason",
+                    "three",
+                ],
+            ),
             ("zero limit", &["list", "--limit", "0"]),
             (
                 "invalid get output",

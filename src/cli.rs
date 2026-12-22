@@ -587,17 +587,31 @@ impl TimerEditArgs {
     }
 }
 
+fn parse_rfc3339_utc(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|err| format!("invalid RFC3339 timestamp for --at: {err}"))
+}
+
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("schedule")
         .required(true)
-        .args(["after_ms", "calendar_expression"])
+        .args(["after_ms", "at", "calendar_expression"])
 ))]
 pub struct TimerCreateArgs {
-    #[arg(long)]
+    #[arg(long, visible_alias = "duration-ms")]
     pub after_ms: Option<u64>,
-    #[arg(long)]
+    #[arg(long, visible_alias = "interval-ms")]
     pub every_ms: Option<u64>,
+    #[arg(
+        long,
+        value_name = "RFC3339",
+        value_parser = parse_rfc3339_utc,
+        conflicts_with_all = ["every_ms", "timezone"],
+        help = "One-shot fire time as an RFC3339 timestamp (UTC or with offset)"
+    )]
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
     #[arg(long)]
     pub calendar_expression: Option<String>,
     #[arg(long)]
@@ -606,6 +620,7 @@ pub struct TimerCreateArgs {
     pub title: Option<String>,
     #[arg(
         long,
+        visible_alias = "reason",
         conflicts_with = "summary",
         help = "Text for each new timer wake"
     )]
@@ -614,6 +629,24 @@ pub struct TimerCreateArgs {
     pub summary: Option<String>,
     #[arg(long)]
     pub agent: Option<String>,
+}
+
+impl TimerCreateArgs {
+    pub fn resolve_duration_ms(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, clap::Error> {
+        if let Some(target) = self.at {
+            if target <= now {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    "--at timestamp must be in the future",
+                ));
+            }
+            return Ok(Some((target - now).num_milliseconds().max(1) as u64));
+        }
+        Ok(self.after_ms)
+    }
 }
 
 #[derive(Debug, Args)]

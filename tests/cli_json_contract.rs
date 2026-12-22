@@ -2479,6 +2479,563 @@ fn timer_get_supports_output_formats_http_parity_and_structured_404() {
         .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
 }
 
+struct CapturedHttpRequest {
+    request_line: String,
+    headers: std::collections::BTreeMap<String, String>,
+    body: String,
+}
+
+fn spawn_one_shot_timer_stub(
+    response_body: String,
+) -> (String, mpsc::Receiver<CapturedHttpRequest>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind timer stub");
+    let addr = listener.local_addr().expect("stub addr").to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept timer request");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            match socket.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in header_str.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let end = header_end.unwrap_or(raw.len());
+        let header_str = String::from_utf8_lossy(&raw[..end.saturating_sub(4)]);
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = std::collections::BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let body = String::from_utf8_lossy(&raw[end..]).into_owned();
+        let _ = tx.send(CapturedHttpRequest {
+            request_line,
+            headers,
+            body,
+        });
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+    });
+    (addr, rx)
+}
+
+fn stub_timer_record(agent_id: &str, timer_id: &str) -> String {
+    json!({
+        "id": timer_id,
+        "agent_id": agent_id,
+        "created_at": "2026-12-22T15:00:00Z",
+        "duration_ms": 60000,
+        "interval_ms": null,
+        "repeat": false,
+        "status": "active",
+        "title": null,
+        "instruction": "wake",
+        "next_fire_at": "2026-12-22T15:01:00Z",
+        "last_fired_at": null,
+        "fire_count": 0
+    })
+    .to_string()
+}
+
+#[test]
+fn timer_create_at_and_aliases_validate_usage_and_wire_payload() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind nonblocking probe");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let unused_addr = listener.local_addr().expect("probe addr").to_string();
+
+    let run_usage_error = |args: &[&str]| {
+        let mut cmd = isolated_holon_command(&home);
+        cmd.env("HOLON_HTTP_ADDR", &unused_addr);
+        cmd.args(args);
+        let output = cmd.output().expect("run holon timer create");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit=2 for args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "usage error must not emit stdout for args={args:?}"
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("usage error must not connect to daemon")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let past_stderr = run_usage_error(&["timer", "create", "--at", "2020-01-01T00:00:00Z"]);
+    assert!(
+        past_stderr.contains("--at timestamp must be in the future"),
+        "{past_stderr}"
+    );
+    run_usage_error(&["timer", "create", "--at", "not-a-timestamp"]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--at",
+        "2030-01-01T00:00:00Z",
+        "--every-ms",
+        "5000",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--at",
+        "2030-01-01T00:00:00Z",
+        "--interval-ms",
+        "5000",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--at",
+        "2030-01-01T00:00:00Z",
+        "--timezone",
+        "UTC",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--after-ms",
+        "1000",
+        "--instruction",
+        "a",
+        "--reason",
+        "b",
+    ]);
+    run_usage_error(&[
+        "timer",
+        "create",
+        "--after-ms",
+        "1000",
+        "--reason",
+        "a",
+        "--summary",
+        "b",
+    ]);
+
+    let future_at = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+    let (addr, rx) = spawn_one_shot_timer_stub(stub_timer_record("caller-a", "timer-at"));
+    let agent_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "caller-a"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    let created = run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--at",
+            &future_at,
+            "--reason",
+            "Verify health gate",
+        ],
+        &agent_envs,
+    );
+    assert_eq!(created["id"], "timer-at");
+    let captured = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture --at create request");
+    assert_eq!(
+        captured.request_line,
+        "POST /api/control/agents/caller-a/timers HTTP/1.1"
+    );
+    assert_eq!(
+        captured
+            .headers
+            .get("x-holon-caller-agent-id")
+            .map(String::as_str),
+        Some("caller-a")
+    );
+    let body: Value = serde_json::from_str(&captured.body).expect("parse create body");
+    let duration_ms = body["duration_ms"].as_u64().expect("duration_ms u64");
+    assert!(
+        (60_000..=120_000).contains(&duration_ms),
+        "unexpected duration_ms={duration_ms}"
+    );
+    assert_eq!(body["interval_ms"], Value::Null);
+    assert_eq!(body["instruction"], "Verify health gate");
+    assert_eq!(body["summary"], Value::Null);
+    assert_eq!(body["authority_class"], "runtime_instruction");
+
+    let (addr, rx) = spawn_one_shot_timer_stub(stub_timer_record("target-b", "timer-alias"));
+    let peer_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "caller-a"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "external_evidence"),
+    ];
+    run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--duration-ms",
+            "15000",
+            "--interval-ms",
+            "30000",
+            "--reason",
+            "Alias payload",
+            "--agent",
+            "target-b",
+        ],
+        &peer_envs,
+    );
+    let captured = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture alias create request");
+    assert_eq!(
+        captured.request_line,
+        "POST /api/control/agents/target-b/timers HTTP/1.1"
+    );
+    assert_eq!(
+        captured
+            .headers
+            .get("x-holon-caller-agent-id")
+            .map(String::as_str),
+        Some("caller-a")
+    );
+    let body: Value = serde_json::from_str(&captured.body).expect("parse alias body");
+    assert_eq!(body["duration_ms"], 15000);
+    assert_eq!(body["interval_ms"], 30000);
+    assert_eq!(body["instruction"], "Alias payload");
+    assert_eq!(body["authority_class"], "external_evidence");
+
+    let (addr, rx) = spawn_one_shot_timer_stub(stub_timer_record("timer-default", "timer-op"));
+    let op_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+    ];
+    run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--after-ms",
+            "10000",
+            "--instruction",
+            "Op",
+        ],
+        &op_envs,
+    );
+    let captured = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture operator create request");
+    assert_eq!(
+        captured.request_line,
+        "POST /api/control/agents/timer-default/timers HTTP/1.1"
+    );
+    assert!(
+        !captured.headers.contains_key("x-holon-caller-agent-id"),
+        "operator mode must not send caller header"
+    );
+    let body: Value = serde_json::from_str(&captured.body).expect("parse operator body");
+    assert_eq!(body["authority_class"], "operator_instruction");
+}
+
+#[test]
+fn timer_subcommands_honor_peer_control_plane_routing_and_fail_closed() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+
+    let op_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+    ];
+    let caller_a_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "caller-a"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    let caller_b_envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "timer-default"),
+        ("HOLON_CALLER_AGENT_ID", "target-b"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+
+    for agent_id in ["timer-default", "caller-a", "target-b"] {
+        run_json_with_env(&home, &["agent", "create", agent_id], &op_envs);
+    }
+
+    let exercise_lifecycle =
+        |label: &str, envs: &[(&str, &str)], explicit_agent: Option<&str>, expected_agent: &str| {
+            let mut create_args = vec![
+                "timer",
+                "create",
+                "--after-ms",
+                "120000",
+                "--title",
+                label,
+                "--instruction",
+                "initial",
+            ];
+            if let Some(agent) = explicit_agent {
+                create_args.extend(["--agent", agent]);
+            }
+            let created = run_json_with_env(&home, &create_args, envs);
+            assert_eq!(created["agent_id"], expected_agent, "case={label} create");
+            let id = created["id"].as_str().expect("timer ID").to_string();
+
+            let mut list_args = vec!["timer", "list"];
+            if let Some(agent) = explicit_agent {
+                list_args.extend(["--agent", agent]);
+            }
+            let listed = run_json_with_env(&home, &list_args, envs);
+            assert!(
+                listed
+                    .as_array()
+                    .expect("timer list")
+                    .iter()
+                    .any(|item| item["id"] == id && item["agent_id"] == expected_agent),
+                "case={label} list missing {id}: {listed}"
+            );
+
+            let mut edit_args = vec!["timer", "edit", &id, "--instruction", "updated"];
+            if let Some(agent) = explicit_agent {
+                edit_args.extend(["--agent", agent]);
+            }
+            let edited = run_json_with_env(&home, &edit_args, envs);
+            assert_eq!(edited["agent_id"], expected_agent, "case={label} edit");
+            assert_eq!(edited["instruction"], "updated", "case={label} edit");
+
+            let mut pause_args = vec!["timer", "pause", &id];
+            if let Some(agent) = explicit_agent {
+                pause_args.extend(["--agent", agent]);
+            }
+            let paused = run_json_with_env(&home, &pause_args, envs);
+            assert_eq!(paused["agent_id"], expected_agent, "case={label} pause");
+            assert_eq!(paused["status"], "paused", "case={label} pause");
+
+            let mut resume_args = vec!["timer", "resume", &id];
+            if let Some(agent) = explicit_agent {
+                resume_args.extend(["--agent", agent]);
+            }
+            let resumed = run_json_with_env(&home, &resume_args, envs);
+            assert_eq!(resumed["agent_id"], expected_agent, "case={label} resume");
+            assert_eq!(resumed["status"], "active", "case={label} resume");
+
+            let mut cancel_args = vec!["timer", "cancel", &id];
+            if let Some(agent) = explicit_agent {
+                cancel_args.extend(["--agent", agent]);
+            }
+            let cancelled = run_json_with_env(&home, &cancel_args, envs);
+            assert_eq!(cancelled["agent_id"], expected_agent, "case={label} cancel");
+            assert_eq!(cancelled["status"], "cancelled", "case={label} cancel");
+            id
+        };
+
+    // Operator mode omitted --agent targets default agent.
+    let op_default_id = exercise_lifecycle("op-default", &op_envs, None, "timer-default");
+
+    // Agent mode (caller A) omitted --agent targets caller A, never default.
+    let caller_a_self_id = exercise_lifecycle("caller-a-self", &caller_a_envs, None, "caller-a");
+    let default_timers = run_json_with_env(&home, &["timer", "list"], &op_envs);
+    assert!(
+        default_timers
+            .as_array()
+            .expect("default timers")
+            .iter()
+            .any(|item| item["id"] == op_default_id)
+            && !default_timers
+                .as_array()
+                .expect("default timers")
+                .iter()
+                .any(|item| item["id"] == caller_a_self_id),
+        "caller A omitted --agent must not leak into default agent: {default_timers}"
+    );
+
+    // Peer control-plane matrix: explicit target B with no declaration, caller A, and caller B.
+    exercise_lifecycle("op-target-b", &op_envs, Some("target-b"), "target-b");
+    exercise_lifecycle(
+        "caller-a-target-b",
+        &caller_a_envs,
+        Some("target-b"),
+        "target-b",
+    );
+    exercise_lifecycle(
+        "caller-b-target-b",
+        &caller_b_envs,
+        Some("target-b"),
+        "target-b",
+    );
+
+    // Verify caller provenance header is forwarded on list/edit/pause/resume/cancel.
+    // Use a separate HOLON_HOME without a live Unix socket so LocalClient uses HOLON_HTTP_ADDR.
+    let stub_home = tempfile::tempdir().expect("create isolated stub HOLON_HOME");
+    for (args, expected_request, response_body) in [
+        (
+            vec!["timer", "list", "--agent", "target-b"],
+            "GET /api/agents/target-b/timers?limit=50 HTTP/1.1",
+            "[]".to_string(),
+        ),
+        (
+            vec![
+                "timer", "edit", "timer-1", "--agent", "target-b", "--title", "New",
+            ],
+            "PATCH /api/control/agents/target-b/timers/timer-1 HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+        (
+            vec!["timer", "pause", "timer-1", "--agent", "target-b"],
+            "POST /api/control/agents/target-b/timers/timer-1/pause HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+        (
+            vec!["timer", "resume", "timer-1", "--agent", "target-b"],
+            "POST /api/control/agents/target-b/timers/timer-1/resume HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+        (
+            vec!["timer", "cancel", "timer-1", "--agent", "target-b"],
+            "POST /api/control/agents/target-b/timers/timer-1/cancel HTTP/1.1",
+            stub_timer_record("target-b", "timer-1"),
+        ),
+    ] {
+        let (stub_addr, rx) = spawn_one_shot_timer_stub(response_body);
+        let stub_envs = [
+            ("HOLON_HTTP_ADDR", stub_addr.as_str()),
+            ("HOLON_AGENT_ID", "timer-default"),
+            ("HOLON_CALLER_AGENT_ID", "caller-a"),
+            ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+        ];
+        run_json_with_env(&stub_home, &args, &stub_envs);
+        let captured = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|err| panic!("capture request for {args:?}: {err}"));
+        assert_eq!(captured.request_line, expected_request, "args={args:?}");
+        assert_eq!(
+            captured
+                .headers
+                .get("x-holon-caller-agent-id")
+                .map(String::as_str),
+            Some("caller-a"),
+            "args={args:?}"
+        );
+    }
+
+    // Malformed HOLON_CALLER_* must fail closed before any request leaves the CLI.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fail-closed probe");
+    probe.set_nonblocking(true).expect("set nonblocking");
+    let probe_addr = probe.local_addr().expect("probe addr").to_string();
+    let malformed_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "invalid_agent_id",
+            vec![
+                ("HOLON_HTTP_ADDR", probe_addr.as_str()),
+                ("HOLON_AGENT_ID", "timer-default"),
+                ("HOLON_CALLER_AGENT_ID", "bad/id"),
+                ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+            ],
+        ),
+        (
+            "missing_authority_class",
+            vec![
+                ("HOLON_HTTP_ADDR", probe_addr.as_str()),
+                ("HOLON_AGENT_ID", "timer-default"),
+                ("HOLON_CALLER_AGENT_ID", "caller-a"),
+            ],
+        ),
+        (
+            "invalid_authority_class",
+            vec![
+                ("HOLON_HTTP_ADDR", probe_addr.as_str()),
+                ("HOLON_AGENT_ID", "timer-default"),
+                ("HOLON_CALLER_AGENT_ID", "caller-a"),
+                ("HOLON_CALLER_AUTHORITY_CLASS", "bogus_authority"),
+            ],
+        ),
+    ];
+    let subcommands: &[&[&str]] = &[
+        &[
+            "timer",
+            "create",
+            "--after-ms",
+            "1000",
+            "--agent",
+            "target-b",
+        ],
+        &["timer", "list", "--agent", "target-b"],
+        &[
+            "timer", "edit", "timer-1", "--title", "New", "--agent", "target-b",
+        ],
+        &["timer", "pause", "timer-1", "--agent", "target-b"],
+        &["timer", "resume", "timer-1", "--agent", "target-b"],
+        &["timer", "cancel", "timer-1", "--agent", "target-b"],
+    ];
+    for (case_name, envs) in &malformed_cases {
+        for args in subcommands {
+            let (stdout, stderr) = run_failure_with_env(&stub_home, args, envs);
+            assert!(
+                stdout.is_empty(),
+                "case={case_name} args={args:?} emitted stdout: {stdout}"
+            );
+            assert!(
+                !stderr.trim().is_empty(),
+                "case={case_name} args={args:?} missing stderr diagnostic"
+            );
+            assert_eq!(
+                probe
+                    .accept()
+                    .expect_err("malformed caller context must fail before connecting")
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
+                "case={case_name} args={args:?} attempted HTTP request"
+            );
+        }
+    }
+}
+
 #[test]
 fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
     let _serve_guard = serve_test_lock()
