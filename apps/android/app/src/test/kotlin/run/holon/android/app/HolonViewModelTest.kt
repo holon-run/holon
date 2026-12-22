@@ -18,8 +18,41 @@ import run.holon.android.sdk.HolonProtocolException
 import run.holon.android.sdk.HolonCurrentUser
 import run.holon.android.sdk.HolonServerInfo
 import run.holon.android.sdk.HolonWorkspace
+import run.holon.android.sdk.AgentSummary
+import run.holon.android.sdk.HolonAcpModelChoice
+import run.holon.android.sdk.HolonAcpModelView
+import run.holon.android.sdk.HolonAcpThinkingChoice
 
 class HolonViewModelTest {
+    @Test
+    fun `online selected agent tracks ACP model after setting it`() {
+        val before = acpAgent(model = "old-model")
+        val after = before.copy(acpModel = before.acpModel!!.copy(currentModel = "new-model"))
+
+        assertEquals(after, onlineRosterState(before).withRosterAgents(listOf(after)).selectedAgent)
+    }
+
+    @Test
+    fun `online selected agent tracks cleared ACP model`() {
+        val before = acpAgent(model = "old-model")
+        val after = before.copy(acpModel = before.acpModel!!.copy(currentModel = null, requestedModel = null))
+
+        assertEquals(after, onlineRosterState(before).withRosterAgents(listOf(after)).selectedAgent)
+    }
+
+    @Test
+    fun `online selected agent tracks refreshed ACP choices`() {
+        val before = acpAgent(model = "old-model")
+        val after = before.copy(
+            acpModel = before.acpModel!!.copy(
+                choices = listOf(HolonAcpModelChoice("new-model", "New model")),
+                thinkingChoices = listOf(HolonAcpThinkingChoice("high", "High")),
+            ),
+        )
+
+        assertEquals(after, onlineRosterState(before).withRosterAgents(listOf(after)).selectedAgent)
+    }
+
     @Test
     fun `network transition clears the previous identity before loading target cache`() {
         val target = NetworkProfile("network-b", "Lab", "https://lab.example/api/", false)
@@ -508,4 +541,28 @@ class HolonViewModelTest {
         assertTrue(afterTransientFailure.briefReadStatesLoaded)
         assertEquals(null, afterTransientFailure.error)
     }
+
+    private fun onlineRosterState(agent: AgentSummary): HolonUiState =
+        HolonUiState(online = true, agents = listOf(agent), selectedAgent = agent)
+
+    private fun acpAgent(model: String): AgentSummary =
+        AgentSummary(
+            id = "agent-a",
+            displayName = "Agent A",
+            isDefault = false,
+            registryStatus = "active",
+            runtimeStatus = "awake_idle",
+            effectiveModel = "runtime-model",
+            acpModel = HolonAcpModelView(
+                currentModel = model,
+                requestedModel = model,
+                choices = listOf(HolonAcpModelChoice(model, model)),
+                currentThinkingLevel = "medium",
+                requestedThinkingLevel = "medium",
+                thinkingChoices = listOf(HolonAcpThinkingChoice("medium", "Medium")),
+                canRefreshChoices = true,
+            ),
+            pending = 0,
+            currentRunId = null,
+        )
 }

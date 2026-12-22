@@ -939,9 +939,8 @@ internal class HolonViewModel(
         refreshConversationOnRoster = false
         mutableState.update {
             val scopeChanged = it.session?.scopeKey != session.scopeKey
-            it.copy(
+            it.withRosterAgents(roster.agents).copy(
                 session = session,
-                agents = roster.agents,
                 subagents = if (scopeChanged) emptyMap() else it.agentsState.reconcileSubagents(roster.agents, it.rosterRefreshing),
                 rosterState = AgentRosterState.Synced,
                 briefReadStates = if (scopeChanged) emptyMap() else it.briefReadStates,
