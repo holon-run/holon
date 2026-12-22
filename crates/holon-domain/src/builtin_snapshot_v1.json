@@ -2235,6 +2235,33 @@
       "source": "built_in_catalog"
     },
     {
+      "model_ref": "dashscope/qwen4-35b-a3b",
+      "display_name": "Qwen4 35B-A3B",
+      "description": "Qwen4 open-weight sparse MoE model (35B total, 3B active) with vision, tool calling, and reasoning",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 950000,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 262144,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "dashscope/qwen4-max",
       "display_name": "qwen4-max",
       "description": "DashScope qwen4-max Messages model; max_tokens is required, not an omitted protocol default.",
@@ -4310,6 +4337,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "opencode-go/kimi-k3.2-flash",
+      "display_name": "kimi-k3.2-flash",
+      "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "opencode-go/mimo-v2.6-flash",
       "display_name": "mimo-v2.6-flash",
       "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
@@ -4985,27 +5033,6 @@
         "interactive_exec": false
       },
       "source": "built_in_catalog"
-    },
-    {
-      "model_ref": "stepfun/step-router-v1",
-      "display_name": "Step Router V1",
-      "description": "stepfun plan subscription Step Router V1; exact token limits unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
     },
     {
       "model_ref": "synthetic/hf:MiniMaxAI/MiniMax-M3",
@@ -9212,6 +9239,16 @@
       }
     },
     {
+      "route_ref": "dashscope@default/qwen4-35b-a3b",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "dashscope@default/qwen4-max",
       "policy": {
         "display_name": null,
@@ -9484,6 +9521,19 @@
     {
       "route_ref": "dashscope@token-plan/qwen3.8-max-preview",
       "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "dashscope@token-plan/qwen4-35b-a3b",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
         "display_name": null,
         "description": null,
         "effective_context_window_percent": null,
@@ -10808,6 +10858,29 @@
       }
     },
     {
+      "route_ref": "opencode-go@default/kimi-k3.2-flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": []
+      }
+    },
+    {
       "route_ref": "opencode-go@default/mimo-v2.6-flash",
       "policy": {
         "cache_capabilities": {
@@ -11462,6 +11535,27 @@
       }
     },
     {
+      "route_ref": "opencode-go@messages/kimi-k3.2-flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_generation": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "opencode-go@messages/mimo-v2.6-flash",
       "policy": {
         "cache_capabilities": {
@@ -11924,16 +12018,6 @@
     },
     {
       "route_ref": "stepfun@plan/step-3.7-flash",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "stepfun@plan/step-router-v1",
       "policy": {
         "display_name": null,
         "description": null,
@@ -14573,6 +14657,10 @@
       "target": "dashscope/qwen3.8-max-preview"
     },
     {
+      "alias": "dashscope-token-plan/qwen4-35b-a3b",
+      "target": "dashscope/qwen4-35b-a3b"
+    },
+    {
       "alias": "dashscope-token-plan/qwen4-max",
       "target": "dashscope/qwen4-max"
     },
@@ -15799,6 +15887,10 @@
       "route_ref": "dashscope@default/qwen3.8-max-preview"
     },
     {
+      "model_ref": "dashscope/qwen4-35b-a3b",
+      "route_ref": "dashscope@default/qwen4-35b-a3b"
+    },
+    {
       "model_ref": "dashscope/qwen4-max",
       "route_ref": "dashscope@default/qwen4-max"
     },
@@ -16171,6 +16263,10 @@
       "route_ref": "opencode-go@default/kimi-k3.1-pro-fast"
     },
     {
+      "model_ref": "opencode-go/kimi-k3.2-flash",
+      "route_ref": "opencode-go@default/kimi-k3.2-flash"
+    },
+    {
       "model_ref": "opencode-go/mimo-v2.6-flash",
       "route_ref": "opencode-go@default/mimo-v2.6-flash"
     },
@@ -16297,10 +16393,6 @@
     {
       "model_ref": "stepfun/step-3.7-flash",
       "route_ref": "stepfun@default/step-3.7-flash"
-    },
-    {
-      "model_ref": "stepfun/step-router-v1",
-      "route_ref": "stepfun@plan/step-router-v1"
     },
     {
       "model_ref": "synthetic/hf:MiniMaxAI/MiniMax-M3",

@@ -1560,6 +1560,12 @@ fn stepfun_plan_shares_canonical_models_with_exact_routes() {
     }
     assert!(
         catalog
+            .get_route(&ModelRouteRef::parse("stepfun@plan/step-router-v1").unwrap())
+            .is_none(),
+        "stepfun@plan/step-router-v1 retired from Step Plan on 2026-12-22 12:00 Beijing time"
+    );
+    assert!(
+        catalog
             .get_route(&ModelRouteRef::parse("stepfun@plan/step-5-preview").unwrap())
             .is_none(),
         "stepfun@plan/step-5-preview retired from Step Plan on 2026-12-18 12:00 Beijing time"
@@ -1944,6 +1950,7 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         "dashscope@token-plan/qwen3.7-max",
         "dashscope@token-plan/qwen3.8-max-preview",
         "dashscope@token-plan/qwen3.8-max",
+        "dashscope@token-plan/qwen4-35b-a3b",
         "dashscope@token-plan/qwen3.8-flash",
         "dashscope@token-plan/deepseek-v4-flash-0731",
         "dashscope@token-plan/deepseek-v4.1-flash",
@@ -3448,9 +3455,9 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         .filter(|model| model.model_ref.provider == provider)
         .collect::<Vec<_>>();
 
-    // The static catalog no longer tracks Go membership: only the 30 reviewed
+    // The static catalog no longer tracks Go membership: only the 31 reviewed
     // translation opt-in pairs remain as conservative shells.
-    assert_eq!(models.len(), 30);
+    assert_eq!(models.len(), 31);
     for model in &models {
         assert_eq!(model.capabilities, ModelCapabilityFlags::default());
         assert!(model.reasoning_effort_options.is_empty());
