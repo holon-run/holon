@@ -817,7 +817,18 @@ impl AgentDeletionRequiredInput {
         kind: AgentDeletionFailureKind,
         phase: AgentDeletionPhase,
     ) -> Self {
-        if phase.is_irreversible_cleanup_started() {
+        Self::for_failure_kind_and_cleanup_state(kind, phase, false)
+    }
+
+    /// Required operator input when the runtime has observed the private
+    /// history purge proof. The proof is separate from the phase because the
+    /// Index purge is written in batches while the job remains at Index.
+    pub fn for_failure_kind_and_cleanup_state(
+        kind: AgentDeletionFailureKind,
+        phase: AgentDeletionPhase,
+        private_history_cleanup_started: bool,
+    ) -> Self {
+        if phase.is_irreversible_cleanup_started() || private_history_cleanup_started {
             match kind {
                 AgentDeletionFailureKind::RetryBudgetExhausted => Self::RetryQuarantined,
                 AgentDeletionFailureKind::TerminalInvariant => Self::RepairReconcile,
@@ -1477,11 +1488,26 @@ impl AgentDeletionJob {
         message: String,
         now: DateTime<Utc>,
     ) {
+        self.park_for_attention_with_cleanup_state(kind, message, now, false);
+    }
+
+    /// Park this job using the runtime's private-history cleanup boundary.
+    pub fn park_for_attention_with_cleanup_state(
+        &mut self,
+        kind: AgentDeletionFailureKind,
+        message: String,
+        now: DateTime<Utc>,
+        private_history_cleanup_started: bool,
+    ) {
         self.status = AgentDeletionStatus::NeedsAttention;
         self.failure_kind = Some(kind);
-        self.required_input = Some(AgentDeletionRequiredInput::for_failure_kind_and_phase(
-            kind, self.phase,
-        ));
+        self.required_input = Some(
+            AgentDeletionRequiredInput::for_failure_kind_and_cleanup_state(
+                kind,
+                self.phase,
+                private_history_cleanup_started,
+            ),
+        );
         self.last_error = Some(message);
         self.updated_at = now;
         self.next_attempt_at = None;
@@ -1498,9 +1524,33 @@ impl AgentDeletionJob {
         now: DateTime<Utc>,
         residue_retained: Option<bool>,
     ) {
-        let required_input =
-            AgentDeletionRequiredInput::for_failure_kind_and_phase(kind, self.phase);
+        self.quarantine_force_delete_with_cleanup_state(
+            kind,
+            message,
+            now,
+            residue_retained,
+            false,
+        );
+    }
+
+    /// Quarantine this job using the runtime's private-history cleanup
+    /// boundary. `purge_started` is irreversible even while the phase remains
+    /// `Index`.
+    pub fn quarantine_force_delete_with_cleanup_state(
+        &mut self,
+        kind: AgentDeletionFailureKind,
+        message: String,
+        now: DateTime<Utc>,
+        residue_retained: Option<bool>,
+        private_history_cleanup_started: bool,
+    ) {
+        let required_input = AgentDeletionRequiredInput::for_failure_kind_and_cleanup_state(
+            kind,
+            self.phase,
+            private_history_cleanup_started,
+        );
         let irreversible_started = self.phase.is_irreversible_cleanup_started()
+            || private_history_cleanup_started
             || self
                 .quarantine
                 .as_ref()

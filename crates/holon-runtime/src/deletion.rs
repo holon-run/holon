@@ -1360,7 +1360,19 @@ impl RuntimeHost {
                         }
                     }
                     let residue_retained = self.observed_quarantine_residue_retained(&job);
-                    settle_deletion_failure(&mut job, &err, error_msg, now, residue_retained)?;
+                    let private_history_cleanup_started = self.runtime_db().transaction(|tx| {
+                        crate::runtime_db::agent_deletion_cleanup::private_history_cleanup_started_tx(
+                            tx, &agent_id,
+                        )
+                    })?;
+                    settle_deletion_failure(
+                        &mut job,
+                        &err,
+                        error_msg,
+                        now,
+                        residue_retained,
+                        private_history_cleanup_started,
+                    )?;
                     self.runtime_db().agent_deletions().update(&job)?;
                     if job.status == AgentDeletionStatus::NeedsAttention || job.status.is_terminal()
                     {
@@ -2510,6 +2522,7 @@ fn settle_deletion_failure(
     message: String,
     now: chrono::DateTime<Utc>,
     residue_retained: Option<bool>,
+    private_history_cleanup_started: bool,
 ) -> Result<()> {
     job.updated_at = now;
     match classify_deletion_failure(error) {
@@ -2517,30 +2530,38 @@ fn settle_deletion_failure(
             job.workspace_conflict =
                 crate::types::deletion_failure::workspace_conflict_diagnostic(error).cloned();
             if job.force_delete_audit.is_some() {
-                job.quarantine_force_delete(
+                job.quarantine_force_delete_with_cleanup_state(
                     AgentDeletionFailureKind::TerminalInvariant,
                     message,
                     now,
                     residue_retained,
+                    private_history_cleanup_started,
                 );
             } else {
-                job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
+                job.park_for_attention_with_cleanup_state(
+                    AgentDeletionFailureKind::TerminalInvariant,
+                    message,
+                    now,
+                    private_history_cleanup_started,
+                );
             }
         }
         DeletionFailureClass::Retryable if job.attempts >= DELETION_MAX_ATTEMPTS => {
             job.workspace_conflict = None;
             if job.force_delete_audit.is_some() {
-                job.quarantine_force_delete(
+                job.quarantine_force_delete_with_cleanup_state(
                     AgentDeletionFailureKind::RetryBudgetExhausted,
                     message,
                     now,
                     residue_retained,
+                    private_history_cleanup_started,
                 );
             } else {
-                job.park_for_attention(
+                job.park_for_attention_with_cleanup_state(
                     AgentDeletionFailureKind::RetryBudgetExhausted,
                     message,
                     now,
+                    private_history_cleanup_started,
                 );
             }
         }

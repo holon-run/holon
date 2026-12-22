@@ -55,3 +55,52 @@ fn deletion_job_deserializes_legacy_cascade_private_children_alias() {
     });
     assert!(serde_json::from_value::<AgentDeletionJob>(conflicting_json).is_err());
 }
+
+#[test]
+fn index_purge_started_uses_irreversible_guidance_for_parked_and_quarantined_jobs() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let job_json = serde_json::json!({
+        "deletion_id": "del-index-purge-started",
+        "agent_id": "agent-a",
+        "status": "pending",
+        "phase": "index",
+        "requested_by": "operator",
+        "expected_identity_revision": 4,
+        "attempts": 2,
+        "created_at": now,
+        "updated_at": now
+    });
+
+    let mut parked: AgentDeletionJob = serde_json::from_value(job_json.clone()).unwrap();
+    parked.park_for_attention_with_cleanup_state(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "purge stopped".into(),
+        now,
+        true,
+    );
+    assert_eq!(
+        parked.required_input,
+        Some(AgentDeletionRequiredInput::RetryQuarantined)
+    );
+
+    let mut quarantined: AgentDeletionJob = serde_json::from_value(job_json).unwrap();
+    quarantined.quarantine_force_delete_with_cleanup_state(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "purge stopped".into(),
+        now,
+        None,
+        true,
+    );
+    assert_eq!(
+        quarantined.required_input,
+        Some(AgentDeletionRequiredInput::RetryQuarantined)
+    );
+    assert!(!quarantined
+        .quarantine
+        .as_ref()
+        .unwrap()
+        .next_action
+        .contains("--resolve abandon"));
+}
