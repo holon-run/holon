@@ -896,25 +896,46 @@ pub fn rekey_legacy_quota_incident(
         return Ok(LegacyQuotaIncidentRekey::MissingModel);
     };
     if last_model_ref != available_model_ref {
-        return Ok(LegacyQuotaIncidentRekey::ModelMismatch);
-    }
-    let target_exists: bool = tx.query_row(
-        "SELECT EXISTS(
-           SELECT 1 FROM provider_quota_incidents
-           WHERE identity_key = ?1 AND resolved_at IS NULL
-         )",
-        [target_key],
-        |row| row.get(0),
-    )?;
-    if target_exists {
         record_legacy_rekey_diagnostic(
             tx,
             legacy_key,
             Some(last_model_ref),
-            "target_active_incident_conflict",
+            "model_mismatch:expected_model_ref_missing_or_redacted",
             now,
         )?;
-        return Ok(LegacyQuotaIncidentRekey::TargetConflict);
+        return Ok(LegacyQuotaIncidentRekey::ModelMismatch);
+    }
+    let target_state: Option<Option<String>> = tx
+        .query_row(
+            "SELECT resolved_at
+             FROM provider_quota_incidents
+             WHERE identity_key = ?1",
+            [target_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match target_state {
+        Some(None) => {
+            record_legacy_rekey_diagnostic(
+                tx,
+                legacy_key,
+                Some(last_model_ref),
+                "target_active_incident_conflict",
+                now,
+            )?;
+            return Ok(LegacyQuotaIncidentRekey::TargetConflict);
+        }
+        Some(Some(_)) => {
+            // The target key is unique even for resolved incidents. Replace
+            // the stale resolved row before copying the still-active legacy
+            // evidence into that key.
+            tx.execute(
+                "DELETE FROM provider_quota_incidents
+                 WHERE identity_key = ?1 AND resolved_at IS NOT NULL",
+                [target_key],
+            )?;
+        }
+        None => {}
     }
     tx.execute(
         "INSERT INTO provider_quota_incidents (
@@ -1063,3 +1084,6 @@ pub fn resolve_quota_incident(
     )?;
     Ok(updated == 1)
 }
+
+#[cfg(test)]
+mod tests;
