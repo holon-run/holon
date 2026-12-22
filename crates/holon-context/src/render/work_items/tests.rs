@@ -88,3 +88,52 @@ fn candidates_follow_prepared_ranking_and_omit_unreported_completion() {
         ))
     );
 }
+
+#[test]
+fn waiting_on_tasks_work_items_render_when_not_focused() {
+    let mut task_waiting = candidate(
+        "work_pr_5720",
+        WorkItemCandidateClass::Blocked,
+        WorkItemState::Open,
+    );
+    task_waiting.scheduling_state = WorkItemSchedulingState::WaitingTask;
+    task_waiting.readiness = WorkItemReadiness::Blocked;
+    task_waiting.is_runnable = false;
+    task_waiting.has_active_waits = true;
+    task_waiting.has_active_task_waits = true;
+    task_waiting.active_wait_conditions = vec![WaitConditionRecord {
+        id: "wait_1".into(),
+        agent_id: "agent".into(),
+        work_item_id: Some("work_pr_5720".into()),
+        status: holon_domain::WaitConditionStatus::Active,
+        kind: holon_domain::WaitConditionKind::Task,
+        source: Some("WaitFor".into()),
+        subject_ref: Some("task_1".into()),
+        waiting_for: "cargo test targeted suite".into(),
+        wake_sources: Vec::new(),
+        continuation: None,
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        updated_at: chrono::DateTime::UNIX_EPOCH,
+        expires_at: None,
+        resolved_at: None,
+        cancelled_at: None,
+        turn_id: None,
+        trigger_message_id: None,
+        triggered_at: None,
+    }
+    .into()];
+
+    let queue = ContextWorkQueue {
+        waiting_on_tasks: vec![task_waiting],
+        ..Default::default()
+    };
+    let content = render_work_item_candidates(&queue, None, |_| None, &BTreeMap::new());
+    assert_eq!(
+        content.as_deref(),
+        Some(concat!(
+            "Work item candidates by scheduler ranking:\n",
+            "Waiting on tasks:\n",
+            "- [waiting_task] work_pr_5720 :: work_pr_5720 objective :: waiting_for=cargo test targeted suite"
+        ))
+    );
+}

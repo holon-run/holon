@@ -173,7 +173,11 @@ fn test_exec_command_and_holon_cli_invariants() {
         .contains("holon workspace worktree create | remove"));
     assert!(cli
         .content
-        .contains("holon agent get | list --parent self | create | delete"));
+        .contains("holon agent get | list --parent self | create | delete | enqueue"));
+    assert!(cli.content.contains("holon work-item list | get"));
+    assert!(cli
+        .content
+        .contains("holon task list | status | input | stop"));
     assert!(cli.content.contains("--expected-incarnation"));
     assert!(cli.content.contains("recursive `holon run`"));
     assert!(!cli.content.contains("DeleteAgent(agent_id, incarnation)"));
@@ -188,6 +192,7 @@ fn test_work_item_sections_preserve_lifecycle_invariants() {
         .find(|s| s.name == "tool_work_item_write")
         .expect("work item write section");
     assert!(write.content.contains("plan_artifact.path"));
+    assert!(write.content.contains("holon work-item list"));
     assert!(write.content.contains("plan_status"));
     assert!(write.content.contains("WaitFor"));
     assert!(write.content.contains("CompleteWorkItem"));

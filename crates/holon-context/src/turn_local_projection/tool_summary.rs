@@ -1,6 +1,6 @@
 //! Tool result summarization, changed-file footprint, and frozen recap generation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -138,29 +138,172 @@ fn collect_apply_patch_modified_files(rounds: &[TurnRoundRecord]) -> Vec<String>
     paths
 }
 
-fn collect_work_item_mutation_receipts(rounds: &[TurnRoundRecord]) -> Vec<String> {
+fn normalize_work_item_objective(raw: &str) -> Option<String> {
+    let normalized = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "'");
+    (!normalized.is_empty()).then(|| truncate_receipt_text(&normalized, 100))
+}
+
+fn collect_work_item_footprint(rounds: &[TurnRoundRecord]) -> (Option<String>, Vec<String>) {
     let mut receipts = Vec::new();
+    let mut objectives_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut completed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut active_focus_id: Option<String> = None;
+
     for round in rounds {
-        for envelope in &round.tool_result_envelopes {
+        for (idx, envelope) in round.tool_result_envelopes.iter().enumerate() {
             if envelope.status != ToolResultStatus::Success {
                 continue;
             }
-            if matches!(
+            if !matches!(
                 envelope.tool_name.as_str(),
                 tn::CREATE_WORK_ITEM
                     | tn::PICK_WORK_ITEM
                     | tn::UPDATE_WORK_ITEM
                     | tn::COMPLETE_WORK_ITEM
             ) {
-                receipts.push(format!(
-                    "  - Round {}: {}",
-                    round.round,
-                    summarize_tool_result_envelope(envelope)
-                ));
+                continue;
             }
+            let matching_call = round
+                .tool_calls
+                .get(idx)
+                .filter(|call| call.name == envelope.tool_name);
+            let result = envelope.result.as_ref();
+            let wi_obj = result
+                .and_then(|res| {
+                    res.get("work_item")
+                        .or_else(|| res.get("current_work_item"))
+                })
+                .and_then(Value::as_object);
+            let id = wi_obj
+                .and_then(|wi| wi.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    result
+                        .and_then(|res| res.get("current_work_item_id"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    result
+                        .and_then(|res| res.get("work_item_id"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    matching_call
+                        .and_then(|call| call.input.get("work_item_id"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+
+            let objective = wi_obj
+                .and_then(|wi| wi.get("objective"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    matching_call
+                        .and_then(|call| call.input.get("objective"))
+                        .and_then(Value::as_str)
+                })
+                .and_then(normalize_work_item_objective);
+
+            if let (Some(id), Some(obj)) = (&id, &objective) {
+                objectives_by_id.insert(id.clone(), obj.clone());
+            }
+
+            let is_completed = (envelope.tool_name == tn::COMPLETE_WORK_ITEM
+                && result
+                    .and_then(|res| res.get("completed_transition"))
+                    .and_then(Value::as_bool)
+                    != Some(false))
+                || wi_obj
+                    .and_then(|wi| wi.get("state"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|state| state.eq_ignore_ascii_case("completed"));
+
+            if is_completed {
+                if let Some(id) = &id {
+                    completed_ids.insert(id.clone());
+                }
+                if let Some(resumed_id) = result
+                    .and_then(|res| res.get("continuation_resumed"))
+                    .and_then(|cont| cont.get("active_work_item_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|resumed| !resumed.is_empty())
+                {
+                    active_focus_id = Some(resumed_id.to_owned());
+                } else if active_focus_id.as_deref() == id.as_deref() {
+                    active_focus_id = None;
+                }
+            } else {
+                if let Some(id) = &id {
+                    completed_ids.remove(id);
+                }
+                match envelope.tool_name.as_str() {
+                    tn::PICK_WORK_ITEM => {
+                        let terminal_transition = result
+                            .and_then(|res| res.get("terminal_transition"))
+                            .and_then(Value::as_bool)
+                            == Some(true);
+                        if !terminal_transition {
+                            if let Some(id) = &id {
+                                active_focus_id = Some(id.clone());
+                            }
+                        }
+                    }
+                    tn::CREATE_WORK_ITEM | tn::UPDATE_WORK_ITEM => {
+                        let is_current = wi_obj
+                            .and_then(|wi| wi.get("is_current"))
+                            .and_then(Value::as_bool)
+                            == Some(true);
+                        if is_current || active_focus_id.is_none() {
+                            if let Some(id) = &id {
+                                active_focus_id = Some(id.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut summary = summarize_tool_result_envelope(envelope);
+            if let Some(id) = &id {
+                if !summary.contains(id.as_str()) {
+                    summary.push_str(&format!(" id={id}"));
+                }
+            }
+            if !summary.contains("objective=") {
+                if let Some(obj) = id
+                    .as_ref()
+                    .and_then(|id| objectives_by_id.get(id))
+                    .or(objective.as_ref())
+                {
+                    summary.push_str(&format!(" objective=\"{obj}\""));
+                }
+            }
+            receipts.push(format!("  - Round {}: {summary}", round.round));
         }
     }
-    receipts
+
+    let active_focus_line = active_focus_id
+        .filter(|id| !completed_ids.contains(id))
+        .map(|focus_id| {
+            if let Some(obj) = objectives_by_id.get(&focus_id) {
+                format!(
+                    "- Active WorkItem in this turn (supersedes frozen turn-start current_work_item snapshot; reuse instead of creating a duplicate): id={focus_id} objective=\"{obj}\""
+                )
+            } else {
+                format!(
+                    "- Active WorkItem in this turn (supersedes frozen turn-start current_work_item snapshot; reuse instead of creating a duplicate): id={focus_id}"
+                )
+            }
+        });
+
+    (active_focus_line, receipts)
 }
 
 fn build_footprint_block(rounds: &[TurnRoundRecord], max_tokens: usize) -> Option<String> {
@@ -168,16 +311,24 @@ fn build_footprint_block(rounds: &[TurnRoundRecord], max_tokens: usize) -> Optio
         return None;
     }
     let modified_files = collect_apply_patch_modified_files(rounds);
-    let work_item_receipts = collect_work_item_mutation_receipts(rounds);
-    if modified_files.is_empty() && work_item_receipts.is_empty() {
+    let (active_focus_line, work_item_receipts) = collect_work_item_footprint(rounds);
+    if modified_files.is_empty() && work_item_receipts.is_empty() && active_focus_line.is_none() {
         return None;
     }
     let header = "[Changed files and work item footprint]";
-    let format_block = |file_limit: usize, wi_limit: usize| -> Option<String> {
-        if file_limit == 0 && wi_limit == 0 {
+    let format_block = |file_limit: usize,
+                        wi_limit: usize,
+                        include_focus: bool|
+     -> Option<String> {
+        if file_limit == 0 && wi_limit == 0 && !include_focus {
             return None;
         }
         let mut lines = vec![header.to_string()];
+        if include_focus {
+            if let Some(focus_line) = active_focus_line.as_ref() {
+                lines.push(focus_line.clone());
+            }
+        }
         if file_limit > 0 && !modified_files.is_empty() {
             let take = file_limit.min(modified_files.len());
             let start = modified_files.len().saturating_sub(take);
@@ -206,15 +357,16 @@ fn build_footprint_block(rounds: &[TurnRoundRecord], max_tokens: usize) -> Optio
             }
             lines.extend(work_item_receipts[start..].iter().cloned());
         }
-        Some(lines.join("\n"))
+        (lines.len() > 1).then(|| lines.join("\n"))
     };
 
     let mut file_limit = modified_files.len().min(MAX_FOOTPRINT_MODIFIED_FILES);
     let mut wi_limit = work_item_receipts
         .len()
         .min(MAX_FOOTPRINT_WORK_ITEM_RECEIPTS);
-    while file_limit > 0 || wi_limit > 0 {
-        if let Some(block) = format_block(file_limit, wi_limit) {
+    let mut include_focus = active_focus_line.is_some();
+    while file_limit > 0 || wi_limit > 0 || include_focus {
+        if let Some(block) = format_block(file_limit, wi_limit, include_focus) {
             if estimate_text_tokens(&block) <= max_tokens {
                 return Some(block);
             }
@@ -227,6 +379,9 @@ fn build_footprint_block(rounds: &[TurnRoundRecord], max_tokens: usize) -> Optio
             wi_limit = 0;
         } else if file_limit > 1 {
             file_limit = 1;
+        } else if include_focus {
+            include_focus = false;
+            file_limit = 0;
         } else {
             break;
         }

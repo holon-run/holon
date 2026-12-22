@@ -320,3 +320,55 @@ fn context_borrows_complete_inventory_and_owns_only_original_display_window() ->
     assert_eq!(actual.queued_runnable.len(), 5);
     Ok(())
 }
+
+#[test]
+fn context_work_queue_surfaces_waiting_task_items_without_changing_read_model_blocked_window(
+) -> Result<()> {
+    let mut records = Vec::new();
+    for index in 0..8 {
+        let item = work(index, WorkItemState::Open);
+        records.push(CanonicalWorkRecord::Wait(wait(
+            &item,
+            WaitConditionKind::Task,
+        )));
+        records.push(CanonicalWorkRecord::Work(item));
+    }
+    for index in 10..18 {
+        let mut item = work(index, WorkItemState::Open);
+        item.blocked_by = Some("external review".into());
+        records.push(CanonicalWorkRecord::Wait(wait(
+            &item,
+            WaitConditionKind::External,
+        )));
+        records.push(CanonicalWorkRecord::Work(item));
+    }
+    let captured = capture(records)?;
+    let state = AgentState::new(scope().agent_id);
+
+    let full = captured.work_queue(&state, vec![])?;
+    // Read-model / scheduler blocked window keeps its existing 3-item non-WaitingTask contract.
+    assert_eq!(full.blocked.len(), 3);
+    assert!(full
+        .blocked
+        .iter()
+        .all(|item| item.scheduling_state != crate::types::WorkItemSchedulingState::WaitingTask));
+
+    // Context prompt queue exposes WaitingTask open items and widened open windows identically
+    // across both resident and read-model paths.
+    let from_full = ContextWorkQueue::from(full);
+    let actual = captured.context_work_queue(&state, &[])?;
+    assert_eq!(actual, from_full);
+    assert_eq!(
+        actual.waiting_on_tasks.len(),
+        holon_context::render::work_items::CONTEXT_WAITING_ON_TASKS_LIMIT
+    );
+    assert!(actual
+        .waiting_on_tasks
+        .iter()
+        .all(|item| item.scheduling_state == crate::types::WorkItemSchedulingState::WaitingTask));
+    assert_eq!(
+        actual.blocked.len(),
+        holon_context::render::work_items::CONTEXT_BLOCKED_LIMIT
+    );
+    Ok(())
+}

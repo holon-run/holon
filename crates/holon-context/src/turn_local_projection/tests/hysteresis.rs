@@ -644,3 +644,163 @@ fn footprint_block_is_bounded_and_filters_failed_work_item_calls() {
         "failed WorkItem calls must not be recorded in footprint: {footprint_section}"
     );
 }
+
+#[test]
+fn footprint_block_preserves_nested_work_item_objective_and_active_in_turn_focus() {
+    let frame = fixture_prompt_frame();
+    let mut round1 = exec_tool_round(1, "", "inbox read ok");
+    round1.tool_calls = vec![ToolCall {
+        id: "call_create".into(),
+        name: "CreateWorkItem".into(),
+        input: serde_json::json!({
+            "objective": "Review & merge holon-run/holon PR #5719: fix quota incidents"
+        }),
+    }];
+    round1.tool_result_envelopes = vec![ToolResultEnvelope {
+        tool_name: "CreateWorkItem".into(),
+        status: ToolResultStatus::Success,
+        summary_text: None,
+        input_coercion: None,
+        result: Some(serde_json::json!({
+            "work_item": {
+                "id": "work_pr_5719",
+                "objective": "Review & merge holon-run/holon PR #5719: fix quota incidents",
+                "state": "open",
+                "plan_status": "ready",
+                "is_current": false
+            }
+        })),
+        error: None,
+    }];
+
+    let mut round2 = exec_tool_round(2, "", "picked");
+    round2.tool_calls = vec![ToolCall {
+        id: "call_pick".into(),
+        name: "PickWorkItem".into(),
+        input: serde_json::json!({ "work_item_id": "work_pr_5719" }),
+    }];
+    round2.tool_result_envelopes = vec![ToolResultEnvelope {
+        tool_name: "PickWorkItem".into(),
+        status: ToolResultStatus::Success,
+        summary_text: Some("Selected work item work_pr_5719; terminal_transition=false.".into()),
+        input_coercion: None,
+        result: Some(serde_json::json!({
+            "current_work_item_id": "work_pr_5719",
+            "terminal_transition": false,
+            "current_work_item": {
+                "id": "work_pr_5719",
+                "objective": "Review & merge holon-run/holon PR #5719: fix quota incidents",
+                "state": "Open",
+                "plan_status": "Ready"
+            }
+        })),
+        error: None,
+    }];
+
+    let mut rounds = vec![round1, round2];
+    for idx in 3..=10 {
+        rounds.push(exec_tool_round(idx, "", "diff chunk output"));
+    }
+
+    let mut active_cut = ActiveCompactionCut::default();
+    let constraints = TurnLocalCompactionConstraints {
+        min_compacted_rounds: 6,
+        ..Default::default()
+    };
+    let TurnLocalProjectionOutcome::Projection(proj) = build_turn_local_projection_with_hysteresis(
+        &frame,
+        &rounds,
+        &[],
+        TurnLocalProjectionOptions {
+            request_prompt_budget: 2_400,
+            compaction_trigger_budget: 2_040,
+            keep_recent_budget: 400,
+            tool_output_budget: 2_500,
+            active_tail_tool_output_trigger: Some(usize::MAX),
+            remote_window_effective_tokens: None,
+        },
+        None,
+        None,
+        &constraints,
+        &mut active_cut,
+        |estimate, _| estimate.original_tokens,
+    ) else {
+        panic!("expected projection");
+    };
+    let recap = find_recap_text(&proj.conversation).expect("recap");
+    assert!(
+        recap.contains("- Active WorkItem in this turn (supersedes frozen turn-start current_work_item snapshot; reuse instead of creating a duplicate): id=work_pr_5719 objective=\"Review & merge holon-run/holon PR #5719: fix quota incidents\""),
+        "recap must explicitly surface active in-turn WorkItem focus and objective: {recap}"
+    );
+    assert!(
+        recap.contains("Round 1: CreateWorkItem id=work_pr_5719 state=open plan_status=ready objective=\"Review & merge holon-run/holon PR #5719: fix quota incidents\""),
+        "CreateWorkItem must not degrade to bare 'CreateWorkItem completed': {recap}"
+    );
+    assert!(
+        recap.contains("Round 2: PickWorkItem selected id=work_pr_5719"),
+        "PickWorkItem receipt must preserve selected id and objective: {recap}"
+    );
+
+    // Completing the WorkItem without a continuation target clears the active focus line.
+    let mut complete_round = exec_tool_round(11, "", "completed");
+    complete_round.tool_calls = vec![ToolCall {
+        id: "call_complete".into(),
+        name: "CompleteWorkItem".into(),
+        input: serde_json::json!({ "work_item_id": "work_pr_5719" }),
+    }];
+    complete_round.tool_result_envelopes = vec![ToolResultEnvelope {
+        tool_name: "CompleteWorkItem".into(),
+        status: ToolResultStatus::Success,
+        summary_text: None,
+        input_coercion: None,
+        result: Some(serde_json::json!({
+            "completed_transition": true,
+            "work_item": {
+                "id": "work_pr_5719",
+                "objective": "Review & merge holon-run/holon PR #5719: fix quota incidents",
+                "state": "completed",
+                "plan_status": "ready"
+            }
+        })),
+        error: None,
+    }];
+    rounds.push(complete_round);
+    rounds.push(exec_tool_round(12, "", "post-complete tail"));
+
+    let mut cut_after_complete = ActiveCompactionCut::default();
+    let constraints_after_complete = TurnLocalCompactionConstraints {
+        min_compacted_rounds: 11,
+        ..Default::default()
+    };
+    let TurnLocalProjectionOutcome::Projection(proj_after) =
+        build_turn_local_projection_with_hysteresis(
+            &frame,
+            &rounds,
+            &[],
+            TurnLocalProjectionOptions {
+                request_prompt_budget: 2_400,
+                compaction_trigger_budget: 2_040,
+                keep_recent_budget: 400,
+                tool_output_budget: 2_500,
+                active_tail_tool_output_trigger: Some(usize::MAX),
+                remote_window_effective_tokens: None,
+            },
+            None,
+            None,
+            &constraints_after_complete,
+            &mut cut_after_complete,
+            |estimate, _| estimate.original_tokens,
+        )
+    else {
+        panic!("expected projection after completion");
+    };
+    let recap_after = find_recap_text(&proj_after.conversation).expect("recap after complete");
+    assert!(
+        !recap_after.contains("- Active WorkItem in this turn"),
+        "completed WorkItem without resumed continuation must clear active focus banner: {recap_after}"
+    );
+    assert!(
+        recap_after.contains("Round 11: CompleteWorkItem id=work_pr_5719 state=completed"),
+        "CompleteWorkItem receipt must record completed state and id: {recap_after}"
+    );
+}

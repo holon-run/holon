@@ -157,11 +157,11 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22845,
-      "rendered_system_estimated_tokens": 5820,
-      "shared_prefix_chars": 19040,
-      "shared_prefix_estimated_tokens": 4854,
-      "shared_prefix_fingerprint": "b35d5a753fa70b6e0f8f28565b50f59edaa53e88323c3e0f24a58809a6edbb59",
+      "rendered_system_chars": 22993,
+      "rendered_system_estimated_tokens": 5859,
+      "shared_prefix_chars": 19188,
+      "shared_prefix_estimated_tokens": 4893,
+      "shared_prefix_fingerprint": "481060641ec87fd3963218f236638c7b3ec672ed90f1505e247bad682b0d4101",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -261,8 +261,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1477,
-          "estimated_tokens": 377,
+          "chars": 1625,
+          "estimated_tokens": 415,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -352,11 +352,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 23634,
-      "rendered_system_estimated_tokens": 6043,
-      "shared_prefix_chars": 20167,
-      "shared_prefix_estimated_tokens": 5164,
-      "shared_prefix_fingerprint": "a849c6a064d1df83486ad62844a7ee48a96056ae743f55f8ab8dbe2c00b0de9a",
+      "rendered_system_chars": 24226,
+      "rendered_system_estimated_tokens": 6196,
+      "shared_prefix_chars": 20759,
+      "shared_prefix_estimated_tokens": 5318,
+      "shared_prefix_fingerprint": "27d7b54f950f887a992a740b40428a0e45f781836ba090cd55bafaf1e1fa9f60",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -432,8 +432,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1393,
-          "estimated_tokens": 355,
+          "chars": 1541,
+          "estimated_tokens": 394,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -448,8 +448,8 @@
           "stability": "stable"
         },
         {
-          "chars": 2123,
-          "estimated_tokens": 552,
+          "chars": 2567,
+          "estimated_tokens": 667,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -528,11 +528,11 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 23473,
-      "rendered_system_estimated_tokens": 6000,
-      "shared_prefix_chars": 20006,
-      "shared_prefix_estimated_tokens": 5122,
-      "shared_prefix_fingerprint": "f9015ed777976e3794a7d8887923df225588fab7ed1a1988a233142f59af9c8f",
+      "rendered_system_chars": 24065,
+      "rendered_system_estimated_tokens": 6154,
+      "shared_prefix_chars": 20598,
+      "shared_prefix_estimated_tokens": 5276,
+      "shared_prefix_fingerprint": "f0693fe1f06a309791bffdcef53cc61665e169aad83fcfeb85e947c61027b40a",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -608,8 +608,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1393,
-          "estimated_tokens": 355,
+          "chars": 1541,
+          "estimated_tokens": 394,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -624,8 +624,8 @@
           "stability": "stable"
         },
         {
-          "chars": 2123,
-          "estimated_tokens": 552,
+          "chars": 2567,
+          "estimated_tokens": 667,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -704,11 +704,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 22948,
-      "rendered_system_estimated_tokens": 5864,
-      "shared_prefix_chars": 19259,
-      "shared_prefix_estimated_tokens": 4930,
-      "shared_prefix_fingerprint": "749fb9d4d4100d8c552bfff49aab345a8944ffe28149b8b3ddfb55edbb0301a7",
+      "rendered_system_chars": 23392,
+      "rendered_system_estimated_tokens": 5978,
+      "shared_prefix_chars": 19703,
+      "shared_prefix_estimated_tokens": 5045,
+      "shared_prefix_fingerprint": "b8e7c3b2d90e7bbf723a8cbbf10deea73d3b2bd7f538bfc578ea9e0312d9ecb2",
       "shared_prefix_sections": 12,
       "system_sections": [
         {
@@ -792,8 +792,8 @@
           "stability": "stable"
         },
         {
-          "chars": 2123,
-          "estimated_tokens": 552,
+          "chars": 2567,
+          "estimated_tokens": 667,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -853,11 +853,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 27947,
-      "rendered_system_estimated_tokens": 7143,
-      "shared_prefix_chars": 23329,
-      "shared_prefix_estimated_tokens": 5969,
-      "shared_prefix_fingerprint": "2395ae34c0c5c41a18215ad9ad77e13c377a4ca85ab9fa03c5c28a4d5f287976",
+      "rendered_system_chars": 28539,
+      "rendered_system_estimated_tokens": 7297,
+      "shared_prefix_chars": 23921,
+      "shared_prefix_estimated_tokens": 6122,
+      "shared_prefix_fingerprint": "3ca457d968f7324da508bef2bfba4df81938bb4253434674da0e7a3a29b082c0",
       "shared_prefix_sections": 15,
       "system_sections": [
         {
@@ -941,8 +941,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1477,
-          "estimated_tokens": 377,
+          "chars": 1625,
+          "estimated_tokens": 415,
           "id": "tool_work_item_write",
           "layout": "shared_prefix",
           "name": "tool_work_item_write",
@@ -957,8 +957,8 @@
           "stability": "stable"
         },
         {
-          "chars": 2123,
-          "estimated_tokens": 552,
+          "chars": 2567,
+          "estimated_tokens": 667,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",

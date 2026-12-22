@@ -29,6 +29,12 @@ pub fn tool_result_summary(envelope: &ToolResultEnvelope) -> String {
                 tn::EXEC_COMMAND => Some(summarize_exec_command_result(result)),
                 tn::CREATE_AGENT | tn::INVOKE_AGENT => summarize_agent_result(result),
                 tn::VIEW_IMAGE => summarize_view_image_result(result),
+                tn::CREATE_WORK_ITEM
+                | tn::UPDATE_WORK_ITEM
+                | tn::COMPLETE_WORK_ITEM
+                | tn::PICK_WORK_ITEM => {
+                    summarize_work_item_result(envelope.tool_name.as_str(), result)
+                }
                 _ => None,
             })
             .or_else(|| envelope.summary_text.clone())
@@ -172,6 +178,65 @@ fn summarize_view_image_result(result: &Value) -> Option<String> {
     Some(parts.join(" "))
 }
 
+fn summarize_work_item_result(tool_name: &str, result: &Value) -> Option<String> {
+    let work_item = result
+        .get("work_item")
+        .or_else(|| result.get("current_work_item"))
+        .and_then(Value::as_object)?;
+    let id = work_item
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| result.get("current_work_item_id").and_then(Value::as_str))
+        .or_else(|| result.get("work_item_id").and_then(Value::as_str))?;
+
+    let mut parts = vec![if tool_name == tn::PICK_WORK_ITEM {
+        format!("selected id={id}")
+    } else {
+        format!("id={id}")
+    }];
+
+    let state_lower = work_item
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    if let Some(state) = state_lower.as_deref() {
+        parts.push(format!("state={state}"));
+    }
+    if state_lower.as_deref() != Some("completed") {
+        if let Some(plan_status) = work_item.get("plan_status").and_then(Value::as_str) {
+            parts.push(format!("plan_status={}", plan_status.to_ascii_lowercase()));
+        }
+    }
+    if tool_name == tn::PICK_WORK_ITEM {
+        if let Some(terminal_transition) =
+            result.get("terminal_transition").and_then(Value::as_bool)
+        {
+            parts.push(format!("terminal_transition={terminal_transition}"));
+        }
+    } else if work_item.get("is_current").and_then(Value::as_bool) == Some(true) {
+        parts.push("is_current=true".to_string());
+    }
+    if let Some(resumed_id) = result
+        .get("continuation_resumed")
+        .and_then(|resumed| resumed.get("active_work_item_id"))
+        .and_then(Value::as_str)
+    {
+        parts.push(format!("resumed_id={resumed_id}"));
+    }
+    if let Some(objective) = work_item.get("objective").and_then(Value::as_str) {
+        let normalized = objective
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('"', "'");
+        if !normalized.is_empty() {
+            parts.push(format!("objective=\"{}\"", truncate_text(&normalized, 100)));
+        }
+    }
+
+    Some(parts.join(" "))
+}
+
 fn summary_from_result_payload(value: Option<&Value>) -> Option<String> {
     let object = value?.as_object()?;
     for field in [
@@ -180,6 +245,8 @@ fn summary_from_result_payload(value: Option<&Value>) -> Option<String> {
         "status",
         "task_id",
         "agent_id",
+        "current_work_item_id",
+        "work_item_id",
         "id",
     ] {
         if let Some(summary) = object.get(field).and_then(Value::as_str) {
