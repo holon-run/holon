@@ -65,8 +65,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-casefold = "0.2"
 url = "2.5"
-uxc-mcp = { git = "https://github.com/holon-run/uxc.git", rev = "614c13168152a9092046bd4a0c9df05913192860" }
-uxc-client = { git = "https://github.com/holon-run/uxc.git", rev = "614c13168152a9092046bd4a0c9df05913192860", default-features = false, features = ["openapi", "graphql", "jsonrpc"] }
+uxc-mcp = { git = "https://github.com/holon-run/uxc.git", rev = "2e16f47e555d6b1f5ddbbc9140b954cc6a2e076f" }
+uxc-client = { git = "https://github.com/holon-run/uxc.git", rev = "2e16f47e555d6b1f5ddbbc9140b954cc6a2e076f", default-features = false, features = ["openapi", "graphql", "jsonrpc"] }
 uuid = { version = "1.11", features = ["serde", "v4"] }
 fs2 = "0.4"
 
