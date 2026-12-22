@@ -1345,6 +1345,36 @@ impl RuntimeHandle {
         });
         let collateral_denial =
             matches!(denial, LocalDispatchDenial::ScopeCooling { .. }) && !own_failure;
+        let mut collateral_denial_count = None;
+        if collateral_denial {
+            if let (Some((scope, _)), Some(candidate_model_ref)) =
+                (evidence.as_ref(), candidate_model_ref.as_deref())
+            {
+                if scope.kind() == holon_storage::provider_admission::ScopeKind::Quota {
+                    match self
+                        .inner
+                        .runtime_db
+                        .record_provider_quota_collateral_denial(scope.key(), candidate_model_ref)
+                    {
+                        Ok(true) => {
+                            match self.inner.runtime_db.provider_quota_incident(scope.key()) {
+                                Ok(Some(incident)) => {
+                                    collateral_denial_count = Some(incident.collateral_denials);
+                                }
+                                Ok(None) => {}
+                                Err(count_error) => {
+                                    error = error.context(count_error);
+                                }
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(count_error) => {
+                            error = error.context(count_error);
+                        }
+                    }
+                }
+            }
+        }
         if let Err(audit_error) = self
             .append_original_audit_event(AuditEvent::legacy(
                 "provider_dispatch_rejected",
@@ -1361,6 +1391,7 @@ impl RuntimeHandle {
                     "candidate_scope_refs": candidate_scope_refs,
                     "own_failure": own_failure,
                     "collateral_denial": collateral_denial,
+                    "collateral_denial_count": collateral_denial_count,
                     "trigger_model_ref": trigger_model_ref,
                     "trigger_route_ref": trigger_model_ref.clone(),
                 }),

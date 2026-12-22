@@ -800,6 +800,7 @@ pub struct ProviderQuotaIncident {
     pub opened_at: String,
     pub last_failed_at: String,
     pub resolved_at: Option<String>,
+    pub collateral_denials: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -942,12 +943,12 @@ pub fn rekey_legacy_quota_incident(
            identity_key, incident_id, revision, consecutive_failures,
            next_retry_at, last_failure_kind, last_model_ref, opened_at,
            last_failed_at, resolved_at, server_not_before, probe_token,
-           probe_lease_until, cooldown_policy, cause_json
+           probe_lease_until, cooldown_policy, cause_json, collateral_denials
          )
          SELECT ?2, incident_id, revision, consecutive_failures,
                 next_retry_at, last_failure_kind, last_model_ref, opened_at,
                 last_failed_at, resolved_at, server_not_before, probe_token,
-                probe_lease_until, cooldown_policy, cause_json
+                probe_lease_until, cooldown_policy, cause_json, collateral_denials
          FROM provider_quota_incidents
          WHERE identity_key = ?1 AND resolved_at IS NULL",
         params![legacy_key, target_key],
@@ -1036,7 +1037,7 @@ fn read_quota_incident(
     connection.query_row(
         "SELECT identity_key, incident_id, revision, consecutive_failures,
             next_retry_at, last_failure_kind, last_model_ref,
-            opened_at, last_failed_at, resolved_at
+            opened_at, last_failed_at, resolved_at, collateral_denials
      FROM provider_quota_incidents WHERE identity_key = ?1",
         [identity_key],
         |row| {
@@ -1051,9 +1052,29 @@ fn read_quota_incident(
                 opened_at: row.get(7)?,
                 last_failed_at: row.get(8)?,
                 resolved_at: row.get(9)?,
+                collateral_denials: row.get(10)?,
             })
         },
     )
+}
+
+/// Count a rejection of a different model while this model's quota incident
+/// remains the active trigger. Same-model failures are not collateral denials.
+pub fn record_quota_collateral_denial(
+    tx: &Transaction<'_>,
+    identity_key: &str,
+    candidate_model_ref: &str,
+) -> Result<bool> {
+    let updated = tx.execute(
+        "UPDATE provider_quota_incidents
+         SET collateral_denials = collateral_denials + 1
+         WHERE identity_key = ?1
+           AND resolved_at IS NULL
+           AND last_model_ref IS NOT NULL
+           AND last_model_ref <> ?2",
+        params![identity_key, candidate_model_ref],
+    )?;
+    Ok(updated == 1)
 }
 
 pub fn update_quota_retry_at(

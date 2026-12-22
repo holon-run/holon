@@ -106,6 +106,16 @@ impl RuntimeDb {
         self.with_read(|connection| admission::quota_incident(connection, identity_key))
     }
 
+    pub fn record_provider_quota_collateral_denial(
+        &self,
+        identity_key: &str,
+        candidate_model_ref: &str,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            admission::record_quota_collateral_denial(tx, identity_key, candidate_model_ref)
+        })
+    }
+
     pub fn update_provider_quota_retry_at(
         &self,
         identity_key: &str,

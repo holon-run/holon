@@ -137,3 +137,33 @@ fn rekey_model_mismatch_records_a_sanitized_diagnostic() -> Result<()> {
     assert!(!diagnostics[0].1.contains("test/new"));
     Ok(())
 }
+
+#[test]
+fn collateral_denials_persist_only_for_a_different_active_model() -> Result<()> {
+    let (_dir, db) = open_database()?;
+    let key = r#"{"version":2,"model_ref":"test/model-a"}"#;
+    record(&db, key, "incident", "test/model-a")?;
+
+    assert!(transaction(&db, |tx| {
+        record_quota_collateral_denial(tx, key, "test/model-b")
+    })?);
+    assert!(!transaction(&db, |tx| {
+        record_quota_collateral_denial(tx, key, "test/model-a")
+    })?);
+    let incident = quota_incident(&db, key)?.expect("active incident remains present");
+    assert_eq!(incident.collateral_denials, 1);
+
+    transaction(&db, |tx| {
+        resolve_quota_incident(tx, key, "2026-10-24T17:05:00Z")
+    })?;
+    assert!(!transaction(&db, |tx| {
+        record_quota_collateral_denial(tx, key, "test/model-b")
+    })?);
+    assert_eq!(
+        quota_incident(&db, key)?
+            .expect("resolved incident remains readable")
+            .collateral_denials,
+        1
+    );
+    Ok(())
+}

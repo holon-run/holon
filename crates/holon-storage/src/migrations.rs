@@ -5328,6 +5328,15 @@ CREATE INDEX IF NOT EXISTS idx_provider_quota_incident_migration_diagnostics_ide
   ON provider_quota_incident_migration_diagnostics(legacy_identity_hash, created_at);
 "#,
     },
+    Migration {
+        version: PROVIDER_QUOTA_INCIDENT_COLLATERAL_DENIALS_VERSION,
+        name: "provider_quota_incident_collateral_denials",
+        sql: r#"
+ALTER TABLE provider_quota_incidents
+  ADD COLUMN collateral_denials INTEGER NOT NULL DEFAULT 0
+  CHECK (collateral_denials >= 0);
+"#,
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5337,6 +5346,7 @@ pub const ACP_THINKING_LEVEL_SUPPORT_VERSION: i64 = 146;
 pub const AGENT_FORCE_DELETE_AUDITS_VERSION: i64 = 147;
 pub const DELETION_HANDOFF_POLICY_V2_VERSION: i64 = 148;
 pub const PROVIDER_QUOTA_INCIDENT_REKEY_DIAGNOSTICS_VERSION: i64 = 149;
+pub const PROVIDER_QUOTA_INCIDENT_COLLATERAL_DENIALS_VERSION: i64 = 150;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",
