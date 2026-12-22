@@ -417,6 +417,7 @@ async fn run_runtime_command(
                     options: TimerCreateArgs {
                         after_ms: legacy.after_ms,
                         every_ms: legacy.every_ms,
+                        at: None,
                         calendar_expression: legacy.calendar_expression,
                         timezone: legacy.timezone,
                         title: None,
@@ -5306,7 +5307,19 @@ async fn handle_timer_command(
     json: bool,
     command: TimerCommands,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+    if let TimerCommands::Get {
+        timer_id,
+        agent,
+        output,
+    } = command
+    {
+        let output = holon::cli::resolve_json_output(json, output)?;
+        return handle_timer_get(config, &timer_id, agent, output).await;
+    }
+
+    let (invocation_context, authority_class) = control_caller_context()?;
+    let caller = invocation_context.map(|context| context.caller_agent_id);
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller)?;
     match command {
         TimerCommands::Create { options } => {
             if options.calendar_expression.is_some() && options.every_ms.is_some() {
@@ -5315,45 +5328,37 @@ async fn handle_timer_command(
                      provide either a calendar or relative schedule"
                 );
             }
-            let agent = options
-                .agent
-                .unwrap_or_else(|| config.default_agent_id.clone());
+            let duration_ms = options.resolve_duration_ms(chrono::Utc::now())?;
+            let agent = cli_target_agent(config, options.agent)?;
             print_json(&serde_json::to_value(
                 client
                     .create_timer_with_request(
                         &agent,
                         &holon::client::wire::CreateTimerRequest {
-                            duration_ms: options.after_ms,
+                            duration_ms,
                             interval_ms: options.every_ms,
                             calendar_expression: options.calendar_expression,
                             timezone: options.timezone,
                             title: options.title,
                             instruction: options.instruction,
                             summary: options.summary,
-                            authority_class: Some(AuthorityClass::OperatorInstruction),
+                            authority_class: Some(authority_class),
                         },
                     )
                     .await?,
             )?)
         }
         TimerCommands::List { limit, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(config, agent)?;
             print_json(&serde_json::to_value(client.timers(&agent, limit).await?)?)
         }
-        TimerCommands::Get {
-            timer_id,
-            agent,
-            output,
-        } => {
-            let output = holon::cli::resolve_json_output(json, output)?;
-            handle_timer_get(config, &timer_id, agent, output).await
-        }
+        TimerCommands::Get { .. } => unreachable!("handled above"),
         TimerCommands::Edit {
             timer_id,
             agent,
             content,
         } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(config, agent)?;
             print_json(&serde_json::to_value(
                 client
                     .edit_timer_content(&agent, &timer_id, &content.into_patch())
@@ -5361,19 +5366,19 @@ async fn handle_timer_command(
             )?)
         }
         TimerCommands::Pause { timer_id, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(config, agent)?;
             print_json(&serde_json::to_value(
                 client.pause_timer(&agent, &timer_id).await?,
             )?)
         }
         TimerCommands::Resume { timer_id, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(config, agent)?;
             print_json(&serde_json::to_value(
                 client.resume_timer(&agent, &timer_id).await?,
             )?)
         }
         TimerCommands::Cancel { timer_id, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(config, agent)?;
             print_json(&serde_json::to_value(
                 client.cancel_timer(&agent, &timer_id).await?,
             )?)
