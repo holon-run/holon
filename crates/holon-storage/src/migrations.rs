@@ -1087,6 +1087,29 @@ fn table_exists_on_connection(connection: &Connection, name: &str) -> Result<boo
     )?)
 }
 
+fn migrate_provider_quota_incident_collateral_denials(
+    connection: &mut Connection,
+    migration: &Migration,
+) -> Result<()> {
+    let transaction = begin_migration_transaction(connection)?;
+    if table_exists_tx(&transaction, "provider_quota_incidents")? {
+        let columns = transaction
+            .prepare("PRAGMA table_info(provider_quota_incidents)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !columns.iter().any(|column| column == "collateral_denials") {
+            transaction.execute_batch(
+                "ALTER TABLE provider_quota_incidents
+                   ADD COLUMN collateral_denials INTEGER NOT NULL DEFAULT 0
+                   CHECK (collateral_denials >= 0);",
+            )?;
+        }
+    }
+    record_migration(&transaction, migration)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn migrate_wait_trigger_identity(connection: &mut Connection, migration: &Migration) -> Result<()> {
     let transaction = begin_migration_transaction(connection)?;
     apply_wait_trigger_identity_transaction(&transaction, migration)?;
@@ -5331,6 +5354,8 @@ CREATE INDEX IF NOT EXISTS idx_provider_quota_incident_migration_diagnostics_ide
     Migration {
         version: PROVIDER_QUOTA_INCIDENT_COLLATERAL_DENIALS_VERSION,
         name: "provider_quota_incident_collateral_denials",
+        // The column helper is idempotent for downgrade/re-upgrade paths that
+        // retain additive schema while losing its migration record.
         sql: r#"
 ALTER TABLE provider_quota_incidents
   ADD COLUMN collateral_denials INTEGER NOT NULL DEFAULT 0
@@ -6017,6 +6042,9 @@ fn apply_migration_observed(
         }
         if migration.name == "deletion_handoff_policy_v2" {
             return migrate_deletion_handoff_policy_v2(connection, migration);
+        }
+        if migration.name == "provider_quota_incident_collateral_denials" {
+            return migrate_provider_quota_incident_collateral_denials(connection, migration);
         }
 
         let transaction = begin_migration_transaction(connection)?;
