@@ -432,7 +432,9 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
     since: "2026-12-13T09:10:00Z",
   };
   agents.get("sub-2")!.posture = "waiting_for_operator";
-  await page.reload({ waitUntil: "domcontentloaded" });
+  // Leave the agent conversation to exercise the collapsed aggregate
+  // attention state without selecting another root (which would expand it).
+  await page.goto("/", { waitUntil: "domcontentloaded" });
   await expect(alphaGroup).toBeVisible();
 
   await expect(page.locator(".needs-you-section")).toHaveCount(0);
