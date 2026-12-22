@@ -32,6 +32,23 @@ export interface SidebarRosterModel {
   totalRootCount: number;
 }
 
+/**
+ * Resolve the Level 0 root that owns an agent in the flattened sidebar.
+ * Returns undefined for detached/orphan subagents and agents outside the
+ * current filtered roster.
+ */
+export function resolveSidebarAgentRootId(
+  roster: SidebarRosterModel,
+  agentId: string,
+): string | undefined {
+  for (const group of roster.roots) {
+    if (group.root.id === agentId) return group.root.id;
+    if (group.activeChildren.some((entry) => entry.agent.id === agentId)) return group.root.id;
+    if (group.foldedChildren.some((entry) => entry.item.agentId === agentId)) return group.root.id;
+  }
+  return undefined;
+}
+
 export interface SidebarRosterOptions {
   filterText?: string;
   workspaceMatcher?: (agent: AgentSummary) => boolean;
