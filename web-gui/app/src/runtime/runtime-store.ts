@@ -769,6 +769,18 @@ function skillCatalogScopeKey(state: RuntimeStoreState, agentId?: string): strin
   ]);
 }
 
+function skillCatalogContextKey(scopeKey: string | undefined): string | undefined {
+  if (!scopeKey) return undefined;
+  try {
+    const parsed = JSON.parse(scopeKey);
+    return Array.isArray(parsed) && parsed.length >= 2
+      ? JSON.stringify(parsed.slice(0, 2))
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function refreshSkillCatalogResource(
   set: StoreSet,
   get: () => RuntimeStoreState,
@@ -788,6 +800,8 @@ function refreshSkillCatalogResource(
   const request = { ...captureClientRequest(), scopeKey, promise: Promise.resolve() };
   const current = () => skillCatalogInFlight.get(key) === request && isCurrentClientRequest(request)
     && skillCatalogScopeKey(get(), agentId) === scopeKey;
+  const canRetainCachedData = cached?.scopeKey === scopeKey
+    || skillCatalogContextKey(cached?.scopeKey) === skillCatalogContextKey(scopeKey);
   const patch = (state: RuntimeStoreState, catalog: SkillCatalogState, loading: boolean): Partial<RuntimeStoreState> =>
     agentId ? {
       agentSkillCatalogByAgentId: { ...state.agentSkillCatalogByAgentId, [agentId]: catalog },
@@ -796,10 +810,11 @@ function refreshSkillCatalogResource(
     } : { skillCatalog: catalog, skillCatalogLoading: loading, skillCatalogError: catalog.error };
   skillCatalogInFlight.set(key, request);
   set((state) => patch(state, {
-    ...(cached?.scopeKey === scopeKey ? cached : emptySkillCatalog),
+    ...(canRetainCachedData ? cached : emptySkillCatalog),
     scopeKey,
     incarnation: agentId ? state.bootstrap.agents.find((agent) => agent.id === agentId)?.incarnation : undefined,
     error: undefined,
+    stale: canRetainCachedData ? true : undefined,
   }, true));
   request.promise = Promise.resolve().then(async () => {
     try {
