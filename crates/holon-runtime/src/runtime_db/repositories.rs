@@ -2933,6 +2933,12 @@ impl AgentDeletionRepository<'_> {
         let expected_payload = serde_json::to_string(expected)?;
         let mut parked = expected.clone();
         let parked_at = std::cmp::max(now, expected.updated_at + chrono::Duration::nanoseconds(1));
+        let private_history_cleanup_started = self.db.transaction(|tx| {
+            super::agent_deletion_cleanup::private_history_cleanup_started_tx(
+                tx,
+                &expected.agent_id,
+            )
+        })?;
         if parked.force_delete_audit.is_some() {
             let residue_retained = match self.db.deletion_resource_counts(&expected.deletion_id) {
                 Ok(Some(counts)) => Some(
@@ -2943,17 +2949,19 @@ impl AgentDeletionRepository<'_> {
                 ),
                 _ => None,
             };
-            parked.quarantine_force_delete(
+            parked.quarantine_force_delete_with_cleanup_state(
                 AgentDeletionFailureKind::RetryBudgetExhausted,
                 error.to_string(),
                 parked_at,
                 residue_retained,
+                private_history_cleanup_started,
             );
         } else {
-            parked.park_for_attention(
+            parked.park_for_attention_with_cleanup_state(
                 AgentDeletionFailureKind::RetryBudgetExhausted,
                 error.to_string(),
                 parked_at,
+                private_history_cleanup_started,
             );
         }
         let parked_status = parked.status;

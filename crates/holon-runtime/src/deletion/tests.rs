@@ -944,6 +944,121 @@ fn retry_job(attempts: u32) -> AgentDeletionJob {
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+#[cfg(unix)]
+#[tokio::test]
+async fn index_purge_interrupted_recovery_preserves_irreversible_guidance() {
+    let (_home, host) = metadata_test_host();
+    for (agent_id, force_delete) in [
+        ("index-purge-parked", false),
+        ("index-purge-quarantined", true),
+    ] {
+        let identity = metadata_identity(&host, agent_id);
+        let (mut job, _owner) = metadata_finalization_fixture(&host, &identity).await;
+        job.status = AgentDeletionStatus::Running;
+        job.phase = AgentDeletionPhase::Index;
+        job.last_error = None;
+        job.next_attempt_at = None;
+        job.attempts = DELETION_MAX_ATTEMPTS - 1;
+        // A failed attempt records the purge proof before settlement so the
+        // boundary is visible while the phase remains Index.
+        job.status = AgentDeletionStatus::RetryableFailed;
+        if force_delete {
+            job.force_delete_audit = Some(AgentForceDeleteAudit {
+                event_kind: "agent_force_delete_requested".into(),
+                deletion_id: job.deletion_id.clone(),
+                control_principal: "test".into(),
+                declared_caller_agent_id: None,
+                target_agent_id: agent_id.into(),
+                target_incarnation: identity.incarnation,
+                reason: "test".into(),
+                requested_at: job.created_at,
+                original_sleeping_until: None,
+                cascade_supervised_children: false,
+                cascade_descendants: Vec::new(),
+                disposition_summary: ForceDeleteDispositionSummary {
+                    archive_enabled: false,
+                    archive_path: None,
+                    pending_timers: 0,
+                    pending_timer_wakes: 0,
+                    active_waits: 0,
+                    queued_inputs: 0,
+                    pending_deliveries: 0,
+                    open_work_items: 0,
+                    unfinished_inbound_tasks: 0,
+                    had_pending_wake_hint: false,
+                    external_root_ids: Vec::new(),
+                },
+            });
+        }
+        host.runtime_db().agent_deletions().update(&job).unwrap();
+        let mut claimed = job.clone();
+        let now = Utc::now();
+        claimed.status = AgentDeletionStatus::Running;
+        claimed.attempts = job.attempts.saturating_add(1);
+        claimed.last_error = None;
+        claimed.failure_kind = None;
+        claimed.required_input = None;
+        claimed.workspace_conflict = None;
+        claimed.next_attempt_at = None;
+        claimed.updated_at = now;
+        assert!(host
+            .runtime_db()
+            .agent_deletions()
+            .claim_due(&claimed, now)
+            .unwrap());
+        let started = host
+            .runtime_db()
+            .transaction(|tx| {
+                crate::runtime_db::agent_deletion_cleanup::private_history_cleanup_started_tx(
+                    tx, agent_id,
+                )
+            })
+            .unwrap();
+        assert!(
+            started,
+            "fixture must retain the irreversible cleanup proof"
+        );
+        let error = anyhow::anyhow!("deliberate deletion failure at Index");
+        let message = deletion_failure_message(&error);
+        let residue_retained = host.observed_quarantine_residue_retained(&job);
+        settle_deletion_failure(
+            &mut claimed,
+            &error,
+            message,
+            now,
+            residue_retained,
+            started,
+        )
+        .unwrap();
+        host.runtime_db()
+            .agent_deletions()
+            .update(&claimed)
+            .unwrap();
+        let settled = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.required_input,
+            Some(AgentDeletionRequiredInput::RetryQuarantined)
+        );
+        if force_delete {
+            assert_eq!(settled.status, AgentDeletionStatus::Quarantined);
+            assert!(!settled
+                .quarantine
+                .as_ref()
+                .unwrap()
+                .next_action
+                .contains("--resolve abandon"));
+        } else {
+            assert_eq!(settled.status, AgentDeletionStatus::NeedsAttention);
+        }
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 #[test]
 fn deletion_retry_delay_is_deterministic_exponential_and_capped() {
     let first = deletion_retry_delay(&retry_job(1));
