@@ -107,6 +107,17 @@ describe("MarkdownContent GFM formatting", () => {
     expect(html).toContain("grpc 的支持我们要废弃，可以先做清理。");
   });
 
+  it("stops bare web links before an opening CJK punctuation mark", () => {
+    const url = "https://github.com/holon-run/holon/pull/5756";
+    const html = renderToStaticMarkup(
+      <MarkdownContent text={`${url}（OPEN、MERGEABLE）`} />,
+    );
+
+    expect(html).toContain(`href="${url}"`);
+    expect(html).not.toContain(`href="${url}%EF%BC%88`);
+    expect(html).toContain(`${url}</a>（OPEN、MERGEABLE）`);
+  });
+
   it("preserves localhost links and stops at non-breaking spaces", () => {
     const url = "http://localhost:3000/api";
     const html = renderToStaticMarkup(
