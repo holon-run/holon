@@ -353,3 +353,157 @@ fn history_window_bounds_the_closure_selection_size() -> Result<()> {
     assert_eq!(full.records, 12);
     Ok(())
 }
+
+#[test]
+fn owner_change_source_override_attributes_to_owner_change() -> Result<()> {
+    let (_directory, db) = seeded(&[("msg-owner-change".into(), 24)])?;
+    let before = stage_count("db.input.prepare.source.owner_change");
+    let request = exact_roots(&["msg-owner-change"]);
+    db.transaction(|tx| {
+        let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
+        load_input_evidence_with_scope_read_for_source_tx(
+            tx,
+            &scope(),
+            request.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+            Some(InputPreparationSource::OwnerChange),
+        )
+    })?;
+    let run = prepare_attribution::take_last_run().expect("published run");
+    assert_eq!(run.source, "owner_change");
+    assert_eq!(run.records, 1);
+    assert!(stage_count("db.input.prepare.source.owner_change") >= before + 1);
+    Ok(())
+}
+
+#[test]
+fn batched_prefetch_handles_multi_batch_families_tombstones_and_large_tool_projection() -> Result<()>
+{
+    let (_directory, db) = fresh()?;
+    let total_messages = INPUT_PREPARE_PREFETCH_BATCH_SIZE + 14;
+    let mut message_ids = Vec::with_capacity(total_messages);
+    let mut large_tool = tool();
+    large_tool.id = "tool-batched-large".into();
+    large_tool.turn_id = Some("turn-batched".into());
+
+    db.transaction(|tx| {
+        let mut canonical_records = Vec::new();
+        for idx in 0..total_messages {
+            let id = format!("batch-msg-{idx:03}");
+            message_ids.push(id.clone());
+            let (committed, _) = append_message_tx(tx, &message(&id))?;
+            canonical_records.push(CanonicalInputEvidence::Message(committed));
+        }
+        let (pruned_msg, _) = append_message_tx(tx, &message("batch-msg-pruned"))?;
+        canonical_records.push(CanonicalInputEvidence::Message(pruned_msg));
+
+        insert_tool_evidence_tx(tx, &large_tool)?;
+        let mut turn = TurnRecord::new("agent-a", "turn-batched", 1);
+        turn.owner = Some(TurnOwner::AgentLifecycle {
+            agent_id: "agent-a".into(),
+        });
+        turn.input_message_ids = vec!["batch-msg-pruned".into()];
+        turn.tool_execution_ids = vec![large_tool.id.clone()];
+        upsert_turn_record_tx(tx, &turn)?;
+        let turn_record = ContextDurableRead::new(tx, "agent-a")
+            .turn_by_id("turn-batched")?
+            .context("fixture turn")?;
+        canonical_records.push(CanonicalInputEvidence::Turn(turn_record));
+        canonical_records.push(CanonicalInputEvidence::ToolExecution(large_tool.clone()));
+
+        register_committed_input_evidence_tx(tx, &scope(), &canonical_records)?;
+        prune_input_evidence_for_test_tx(
+            tx,
+            &scope(),
+            &[Key::new(Family::Message, "batch-msg-pruned")],
+        )?;
+        Ok(())
+    })?;
+
+    let mandatory_roots: BTreeSet<Key> = message_ids
+        .iter()
+        .map(|id| Key::new(Family::Message, id))
+        .collect();
+    let request = InputEvidenceLoadRequest {
+        query: None,
+        selected_completion_brief_ids: Default::default(),
+        interrupted_sources: Default::default(),
+        windows: vec![InputWindowRequest {
+            selector: InputWindowSelector::GlobalTurns,
+            limit: 4,
+        }],
+        mandatory_roots,
+        record_limit: 1024,
+        byte_limit: 4 * 1024 * 1024,
+    };
+
+    let prepared = db.transaction(|tx| {
+        let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
+        load_input_evidence_with_scope_read_for_source_tx(
+            tx,
+            &scope(),
+            request.borrowed(),
+            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+            read,
+            Some(InputPreparationSource::OwnerChange),
+        )
+    })?;
+    let snapshot = current(prepared);
+    let captured = snapshot.resident.capture()?;
+    // 270 live messages + 1 turn + 1 projected tool = 272 records; pruned message is unavailable.
+    assert_eq!(captured.records.len(), total_messages + 2);
+    assert!(captured
+        .unavailable
+        .contains(&Key::new(Family::Message, "batch-msg-pruned")));
+    let tool_entry = captured
+        .records
+        .iter()
+        .find(|entry| entry.locator.key == Key::new(Family::ToolExecution, "tool-batched-large"))
+        .context("projected tool missing")?;
+    assert!(
+        tool_entry.resident_bytes < 4096,
+        "projected tool must remain bounded in memory (got {} bytes)",
+        tool_entry.resident_bytes
+    );
+
+    // Confirm SQLite uses index SEARCH (not table SCAN) for batched IN (...) lookups.
+    let conn = db.connection()?;
+    for (label, sql) in [
+        (
+            "tombstones",
+            "EXPLAIN QUERY PLAN SELECT record_id FROM input_evidence_prune_tombstones \
+             WHERE agent_id='agent-a' AND identity_incarnation=1 AND family='message' \
+             AND record_id IN ('batch-msg-000','batch-msg-001')",
+        ),
+        (
+            "messages",
+            "EXPLAIN QUERY PLAN SELECT evidence_id, payload_json FROM messages \
+             WHERE agent_id='agent-a' AND evidence_id IN ('batch-msg-000','batch-msg-001')",
+        ),
+        (
+            "turn_records",
+            "EXPLAIN QUERY PLAN SELECT turn_id, payload_json FROM turn_records \
+             WHERE agent_id='agent-a' AND turn_id IN ('turn-batched')",
+        ),
+        (
+            "tool_executions",
+            "EXPLAIN QUERY PLAN SELECT evidence_id, payload_json FROM tool_executions \
+             WHERE agent_id='agent-a' AND evidence_id IN ('tool-batched-large')",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        let plans: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(
+            plans.iter().any(|p| p.contains("SEARCH")),
+            "{label} plan should use index SEARCH, got: {plans:?}"
+        );
+        assert!(
+            !plans.iter().any(|p| p.starts_with("SCAN ")),
+            "{label} plan must not table-SCAN, got: {plans:?}"
+        );
+    }
+    Ok(())
+}

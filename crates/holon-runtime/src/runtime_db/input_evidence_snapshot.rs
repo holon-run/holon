@@ -80,6 +80,16 @@ const MAX_RECORDS: usize = 65_536;
 const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const TOOL_SUMMARY_CHARS: usize = 4096;
+/// Maximum number of canonical rows fetched per family in one SQLite `IN (...)`
+/// batch during reference-closure preparation. Keeps parameter counts well
+/// below SQLite's `SQLITE_MAX_VARIABLE_NUMBER` while amortizing statement setup
+/// and B-tree traversal across hundreds of records.
+const INPUT_PREPARE_PREFETCH_BATCH_SIZE: usize = 256;
+/// Maximum lookahead entries inspected in the BFS queue when filling one
+/// per-family prefetch batch, preventing quadratic queue scans on mixed graphs.
+const INPUT_PREPARE_PREFETCH_SCAN_LIMIT: usize = 2048;
+
+pub(crate) use prepare_attribution::Source as InputPreparationSource;
 
 #[path = "input_evidence_maintenance.rs"]
 pub(crate) mod maintenance;
@@ -1461,6 +1471,7 @@ pub(crate) fn prepare_input_evidence_with_scope_read_tx(
     };
     snapshot_request_tx(tx, scope, request, liveness, Some(read), source)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_input_evidence_with_scope_read_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -1468,11 +1479,24 @@ pub(crate) fn load_input_evidence_with_scope_read_tx(
     liveness: crate::runtime::versioned_domain::ScopeLiveness,
     read: ContextScopeRead<'_>,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    let source = if liveness.allows_deleting_recovery() {
-        prepare_attribution::Source::ValidatedRecovery
-    } else {
-        prepare_attribution::Source::Generic
-    };
+    load_input_evidence_with_scope_read_for_source_tx(tx, scope, request, liveness, read, None)
+}
+
+pub(crate) fn load_input_evidence_with_scope_read_for_source_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: InputEvidenceLoadRequestView<'_>,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
+    read: ContextScopeRead<'_>,
+    source_override: Option<InputPreparationSource>,
+) -> Result<InputEvidenceBootstrapSnapshot> {
+    let source = source_override.unwrap_or_else(|| {
+        if liveness.allows_deleting_recovery() {
+            prepare_attribution::Source::ValidatedRecovery
+        } else {
+            prepare_attribution::Source::Generic
+        }
+    });
     snapshot_request_tx(tx, scope, request, liveness, Some(read), source)
 }
 
@@ -1619,7 +1643,15 @@ fn observe_input_qualification_tx(
     }
     let canonical = payload
         .as_ref()
-        .map(|payload| decode_canonical_on(tx, &scope.agent_id, key, payload))
+        .map(|payload| {
+            decode_canonical_with_marker_on(
+                tx,
+                &scope.agent_id,
+                key,
+                payload,
+                &fingerprint.revision_marker,
+            )
+        })
         .transpose()?;
     let attempt_turn_proof = match canonical.as_ref() {
         Some(CanonicalInputEvidence::Attempt(attempt)) => {
@@ -1789,6 +1821,7 @@ fn prepare_input_records_tx(
     let mut provider_sources =
         BTreeMap::<String, (String, crate::types::TurnTerminalKind, usize)>::new();
     let mut expanded_provider_sources = BTreeSet::new();
+    let mut prefetched: BTreeMap<Key, PrefetchedRecord> = BTreeMap::new();
     let mut bytes = 0usize;
     loop {
         attribution_edges = attribution_edges.saturating_add(1);
@@ -1879,60 +1912,70 @@ fn prepare_input_records_tx(
             continue;
         }
 
-        // A retained, unbound canonical row is not evidence that a
-        // generation-scoped tombstone has reappeared.
-        if canonical_input::prune_revision_on(tx, scope, &key)?.is_some() {
-            ensure!(
-                canonical_input::revision_on(tx, scope, &key)?.is_none(),
-                "pruned evidence reappeared without committed writer"
-            );
-            unavailable.insert(key);
-            continue;
+        if !prefetched.contains_key(&key) {
+            let batch_ids =
+                collect_prefetch_ids(&key, &pending, &records, &unavailable, &prefetched);
+            prefetch_family_batch_tx(tx, scope, key.family, &batch_ids, &mut prefetched)?;
         }
-        let Some(fingerprint) = fingerprint_on(tx, &scope.agent_id, &key)? else {
-            if key.family == Family::WorkExecution && execution_coverage.work_items.get(&key.id)
-                .is_some_and(|x| x.presence == crate::runtime::resident_input_evidence::ExecutionWorkPresence::Absent) {
+        let prefetched_record = prefetched
+            .remove(&key)
+            .context("prefetched input evidence entry missing")?;
+        let row = match prefetched_record {
+            PrefetchedRecord::Tombstoned => {
+                // A retained, unbound canonical row is not evidence that a
+                // generation-scoped tombstone has reappeared.
+                ensure!(
+                    canonical_input::revision_on(tx, scope, &key)?.is_none(),
+                    "pruned evidence reappeared without committed writer"
+                );
                 unavailable.insert(key);
                 continue;
             }
-            // A strictly referenced record that is neither retained,
-            // tombstoned, nor covered by an explicit work-item absence is a
-            // persistent agent-local inconsistency. At bootstrap the same
-            // transaction has confirmed this scope's incarnation, so the
-            // error carries the typed proof the constructor needs to
-            // isolate this one agent (#4976); every other reader keeps the
-            // ordinary preparation requirement.
-            return Err(if fail_unproven_current {
-                InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
-                    agent_id: scope.agent_id.clone(),
-                    incarnation: scope.identity_incarnation,
-                    evidence_id: format!("{}:{}", key.family.as_str(), key.id),
+            PrefetchedRecord::Missing => {
+                if key.family == Family::WorkExecution
+                    && execution_coverage.work_items.get(&key.id).is_some_and(|x| {
+                        x.presence
+                            == crate::runtime::resident_input_evidence::ExecutionWorkPresence::Absent
+                    })
+                {
+                    unavailable.insert(key);
+                    continue;
                 }
-            } else {
-                InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "{}:{} unavailable without tombstone",
-                    key.family.as_str(),
-                    key.id
-                ))
+                // A strictly referenced record that is neither retained,
+                // tombstoned, nor covered by an explicit work-item absence is a
+                // persistent agent-local inconsistency. At bootstrap the same
+                // transaction has confirmed this scope's incarnation, so the
+                // error carries the typed proof the constructor needs to
+                // isolate this one agent (#4976); every other reader keeps the
+                // ordinary preparation requirement.
+                return Err(if fail_unproven_current {
+                    InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                        agent_id: scope.agent_id.clone(),
+                        incarnation: scope.identity_incarnation,
+                        evidence_id: format!("{}:{}", key.family.as_str(), key.id),
+                    }
+                } else {
+                    InputEvidenceSnapshotError::NeedsPreparation(format!(
+                        "{}:{} unavailable without tombstone",
+                        key.family.as_str(),
+                        key.id
+                    ))
+                }
+                .into());
             }
-            .into());
+            PrefetchedRecord::Row(row) => row,
         };
-        let ObservedInputQualification {
-            canonical,
-            digest,
-            fingerprint,
-            attempt_turn_proof,
-            revision,
-        } = observe_input_qualification_tx(tx, scope, &binding, &key, fingerprint)?;
-        let record = prepare_record_on(tx, &scope.agent_id, &key, canonical)?;
+        let (observed, record) =
+            observe_prefetched_qualification_tx(tx, scope, &binding, &key, row)?;
+        let message_related_turn_id = observed.fingerprint.related_turn_id.clone();
         let qualified = Arc::new(qualified(
             scope,
             key.clone(),
-            revision,
-            digest,
-            fingerprint,
+            observed.revision,
+            observed.digest,
+            observed.fingerprint,
             record,
-            attempt_turn_proof,
+            observed.attempt_turn_proof,
         )?);
         bytes = bytes.saturating_add(qualified.resident_bytes);
 
@@ -1941,7 +1984,10 @@ fn prepare_input_records_tx(
         }
         let mut refs = replay_references(&qualified, &replay_source_absences)?;
         if let PreparedInputEvidence::Message(message) = &qualified.record {
-            let assigned = present_input_turn_on(tx, scope, &message.id)?;
+            let assigned = match message_related_turn_id.as_deref() {
+                Some(turn) if optional_turn_present_tx(tx, scope, turn)? => Some(turn.to_owned()),
+                _ => None,
+            };
             if let Some(turn) = assigned.as_ref() {
                 refs.insert(Key::new(Family::Turn, turn));
             }
@@ -2479,9 +2525,10 @@ mod prepare_attribution {
     use std::time::Duration;
 
     /// Entry surface that triggered a preparation pass.
-    #[derive(Clone, Copy)]
-    pub(super) enum Source {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Source {
         Bootstrap,
+        OwnerChange,
         ValidatedRecovery,
         Context,
         Generic,
@@ -2490,7 +2537,9 @@ mod prepare_attribution {
     impl Source {
         pub(super) fn stage(self) -> &'static Stage {
             match self {
-                Source::Bootstrap => &attribution::INPUT_PREPARE_SOURCE_OWNER_CHANGE,
+                Source::Bootstrap | Source::OwnerChange => {
+                    &attribution::INPUT_PREPARE_SOURCE_OWNER_CHANGE
+                }
                 Source::ValidatedRecovery => &attribution::INPUT_PREPARE_SOURCE_VALIDATED_RECOVERY,
                 Source::Context => &attribution::INPUT_PREPARE_SOURCE_CONTEXT,
                 Source::Generic => &attribution::INPUT_PREPARE_SOURCE_GENERIC,
@@ -2570,7 +2619,7 @@ mod prepare_attribution {
     impl Source {
         pub(super) fn label(self) -> &'static str {
             match self {
-                Source::Bootstrap => "owner_change",
+                Source::Bootstrap | Source::OwnerChange => "owner_change",
                 Source::ValidatedRecovery => "validated_recovery",
                 Source::Context => "context",
                 Source::Generic => "generic",
@@ -2657,6 +2706,26 @@ mod prepare_attribution {
     }
 }
 
+/// Zero-allocation byte counter for sizing serialized JSON projections.
+struct ByteCountWriter(usize);
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: Serialize>(value: &T) -> Result<usize> {
+    let mut counter = ByteCountWriter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 fn qualified(
     scope: &InputEvidenceScope,
     key: Key,
@@ -2676,9 +2745,20 @@ fn qualified(
         matches!(record, PreparedInputEvidence::Attempt(_)) == attempt_turn_keys.is_some(),
         "Attempt relation metadata differs from record family"
     );
-    let resident_bytes = serde_json::to_vec(&record)?
-        .len()
-        .saturating_add(serde_json::to_vec(&attempt_turn_keys)?.len());
+    let attempt_keys_bytes = match &attempt_turn_keys {
+        None => 4, // JSON "null"
+        Some(keys) => json_encoded_len(keys)?,
+    };
+    let record_bytes = match &record {
+        // ToolExecution retains only a bounded scalar projection, never raw
+        // payload_json, so size the projected struct without heap allocation.
+        PreparedInputEvidence::ToolExecution(_) => json_encoded_len(&record)?,
+        // All other families retain the decoded canonical payload; use its
+        // exact raw payload_json byte length plus the enum tag wrapper instead
+        // of re-serializing every record back to JSON.
+        _ => fingerprint.payload_bytes.saturating_add(16),
+    };
+    let resident_bytes = record_bytes.saturating_add(attempt_keys_bytes);
     sizing_timer.rows(resident_bytes);
 
     if let PreparedInputEvidence::Transcript(entry) = &record {
@@ -3443,10 +3523,23 @@ fn decode_canonical_on(
     let marker = fingerprint_on(tx, agent, key)?
         .context("WorkExecution metadata disappeared")?
         .revision_marker;
+    decode_canonical_with_marker_on(tx, agent, key, payload, &marker)
+}
+
+fn decode_canonical_with_marker_on(
+    tx: &Transaction<'_>,
+    agent: &str,
+    key: &Key,
+    payload: &str,
+    marker: &str,
+) -> Result<CanonicalInputEvidence> {
+    if key.family != Family::WorkExecution {
+        return decode_canonical(key, payload, Some(marker));
+    }
     let mut decode_timer = crate::diagnostics::attribution::INPUT_PREPARE_DECODE.start();
     decode_timer.rows(payload.len());
     let (record, legacy_projection) = holon_storage::execution::project_legacy_in_flight_work_item(
-        tx, agent, &key.id, payload, &marker,
+        tx, agent, &key.id, payload, marker,
     )?;
     if let Some(evidence) = legacy_projection {
         tracing::info!(
@@ -3563,36 +3656,19 @@ fn prepare_record_on(
     ensure!(record.key() == *key, "evidence payload ID mismatch");
     Ok(record)
 }
-/// Read only bounded scalar projections into Rust. SQLite may inspect a large
-/// JSON value, but stdout/full input/output never become a retained Arc record.
-fn tool_projection_on(
-    tx: &Transaction<'_>,
-    agent: &str,
-    id: &str,
-) -> Result<ToolContextProjection> {
-    // Failed calls retain arbitrary JSON arguments/results. Match the writer's
-    // Value accessors, including present-null precedence, without loading bodies.
-    let source = "WITH tool AS (
-        SELECT *, CASE
-            WHEN json_type(payload_json,'$.output.result') IS NOT NULL
-                THEN '$.output.result'
-            WHEN json_type(payload_json,'$.output.envelope.result') IS NOT NULL
-                THEN '$.output.envelope.result'
-            ELSE '$.output' END AS output_path
-        FROM tool_executions WHERE agent_id=?1 AND evidence_id=?2
-            AND COALESCE(json_extract(payload_json,'$.agent_id'),json_extract(payload_json,'$.session_id'))=?1
-            AND json_extract(payload_json,'$.id')=?2
-    )";
-    let text_at = |path: &str| {
-        format!("CASE WHEN json_type(payload_json,{path})='text' THEN json_extract(payload_json,{path}) END")
-    };
-    let exit_status_at = |path: &str| {
-        let field = format!("CASE WHEN json_type(payload_json,{path}||'.exit_status') IS NOT NULL THEN {path}||'.exit_status' ELSE {path}||'.exit_code' END");
-        format!("CASE WHEN json_type(payload_json,{field})='integer' AND typeof(json_extract(payload_json,{field}))='integer' THEN json_extract(payload_json,{field}) END")
-    };
-    let disposition = text_at("output_path||'.disposition'");
-    let task_id = text_at("output_path||'.task_handle.task_id'");
-    let exit_status = exit_status_at("output_path");
+fn tool_projection_text_at(path: &str) -> String {
+    format!("CASE WHEN json_type(payload_json,{path})='text' THEN json_extract(payload_json,{path}) END")
+}
+
+fn tool_projection_exit_status_at(path: &str) -> String {
+    let field = format!("CASE WHEN json_type(payload_json,{path}||'.exit_status') IS NOT NULL THEN {path}||'.exit_status' ELSE {path}||'.exit_code' END");
+    format!("CASE WHEN json_type(payload_json,{field})='integer' AND typeof(json_extract(payload_json,{field}))='integer' THEN json_extract(payload_json,{field}) END")
+}
+
+fn tool_projection_json_expr() -> String {
+    let disposition = tool_projection_text_at("output_path||'.disposition'");
+    let task_id = tool_projection_text_at("output_path||'.task_handle.task_id'");
+    let exit_status = tool_projection_exit_status_at("output_path");
     let truncated = [
         "truncated",
         "initial_output_truncated",
@@ -3602,8 +3678,8 @@ fn tool_projection_on(
     ]
     .map(|field| format!("json_type(payload_json,output_path||'.{field}')='true'"))
     .join(" OR ");
-    let sql = format!(
-        "{source} SELECT json_object(
+    format!(
+        "json_object(
             'id',evidence_id,'agent_id',agent_id,'work_item_id',work_item_id,'turn_id',turn_id,
             'turn_index',COALESCE(json_extract(payload_json,'$.turn_index'),0),
             'tool_name',json_extract(payload_json,'$.tool_name'),
@@ -3631,10 +3707,17 @@ fn tool_projection_on(
                     json_type(payload_json,output_path||'.output_artifact') IS NOT NULL THEN 'true' ELSE 'false' END)),
             'batch_total',COALESCE(json_array_length(payload_json,'$.input.items'),0),
             'batch_succeeded',0,'batch_failed',0,'batch_promoted',0,'batch_unknown',0
-        ) FROM tool"
-    );
-    let json: String = tx.query_row(&sql, params![agent, id], |r| r.get(0))?;
-    let mut record: ToolContextProjection = serde_json::from_str(&json).with_context(|| {
+        )"
+    )
+}
+
+fn finalize_tool_projection_tx(
+    tx: &Transaction<'_>,
+    agent: &str,
+    id: &str,
+    json: &str,
+) -> Result<ToolContextProjection> {
+    let mut record: ToolContextProjection = serde_json::from_str(json).with_context(|| {
         format!("decoding tool_execution {id} context projection for agent {agent}")
     })?;
     record.command.command_preview = record
@@ -3643,8 +3726,19 @@ fn tool_projection_on(
         .as_deref()
         .map(safe_command_preview);
     if record.tool_name == "ExecCommandBatch" {
-        let disposition = text_at("item_path||'.disposition'");
-        let exit_status = exit_status_at("item_path");
+        let source = "WITH tool AS (
+            SELECT *, CASE
+                WHEN json_type(payload_json,'$.output.result') IS NOT NULL
+                    THEN '$.output.result'
+                WHEN json_type(payload_json,'$.output.envelope.result') IS NOT NULL
+                    THEN '$.output.envelope.result'
+                ELSE '$.output' END AS output_path
+            FROM tool_executions WHERE agent_id=?1 AND evidence_id=?2
+                AND COALESCE(json_extract(payload_json,'$.agent_id'),json_extract(payload_json,'$.session_id'))=?1
+                AND json_extract(payload_json,'$.id')=?2
+        )";
+        let disposition = tool_projection_text_at("item_path||'.disposition'");
+        let exit_status = tool_projection_exit_status_at("item_path");
         // Keep values in SQLite; even scalar or null items have no typed body.
         let sql = format!(
             "{source}, items AS (
@@ -3679,6 +3773,447 @@ fn tool_projection_on(
         record.batch_unknown += record.batch_total.saturating_sub(seen);
     }
     Ok(record)
+}
+
+/// Read only bounded scalar projections into Rust. SQLite may inspect a large
+/// JSON value, but stdout/full input/output never become a retained Arc record.
+fn tool_projection_on(
+    tx: &Transaction<'_>,
+    agent: &str,
+    id: &str,
+) -> Result<ToolContextProjection> {
+    // Failed calls retain arbitrary JSON arguments/results. Match the writer's
+    // Value accessors, including present-null precedence, without loading bodies.
+    let source = "WITH tool AS (
+        SELECT *, CASE
+            WHEN json_type(payload_json,'$.output.result') IS NOT NULL
+                THEN '$.output.result'
+            WHEN json_type(payload_json,'$.output.envelope.result') IS NOT NULL
+                THEN '$.output.envelope.result'
+            ELSE '$.output' END AS output_path
+        FROM tool_executions WHERE agent_id=?1 AND evidence_id=?2
+            AND COALESCE(json_extract(payload_json,'$.agent_id'),json_extract(payload_json,'$.session_id'))=?1
+            AND json_extract(payload_json,'$.id')=?2
+    )";
+    let projection = tool_projection_json_expr();
+    let sql = format!("{source} SELECT {projection} FROM tool");
+    let json: String = tx.query_row(&sql, params![agent, id], |r| r.get(0))?;
+    finalize_tool_projection_tx(tx, agent, id, &json)
+}
+
+struct PrefetchedRow {
+    fingerprint: Fingerprint,
+    revision: Option<u64>,
+    payload_json: Option<String>,
+    tool_projection_json: Option<String>,
+}
+
+enum PrefetchedRecord {
+    Tombstoned,
+    Missing,
+    Row(PrefetchedRow),
+}
+
+fn collect_prefetch_ids(
+    first: &Key,
+    pending: &VecDeque<(
+        Key,
+        usize,
+        crate::runtime::completion_sources::CompletionInputPath,
+    )>,
+    records: &BTreeMap<Key, Arc<QualifiedInputEvidence>>,
+    unavailable: &BTreeSet<Key>,
+    prefetched: &BTreeMap<Key, PrefetchedRecord>,
+) -> Vec<String> {
+    let mut ids = Vec::with_capacity(INPUT_PREPARE_PREFETCH_BATCH_SIZE.min(pending.len() + 1));
+    let mut seen = BTreeSet::new();
+    seen.insert(first.id.as_str());
+    ids.push(first.id.clone());
+    for (candidate, depth, _) in pending.iter().take(INPUT_PREPARE_PREFETCH_SCAN_LIMIT) {
+        if ids.len() >= INPUT_PREPARE_PREFETCH_BATCH_SIZE {
+            break;
+        }
+        if candidate.family != first.family || *depth > MAX_DEPTH {
+            continue;
+        }
+        if records.contains_key(candidate)
+            || unavailable.contains(candidate)
+            || prefetched.contains_key(candidate)
+        {
+            continue;
+        }
+        if seen.insert(candidate.id.as_str()) {
+            ids.push(candidate.id.clone());
+        }
+    }
+    ids
+}
+
+fn build_placeholders(start_index: usize, count: usize) -> String {
+    (start_index..start_index + count)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Batch-load tombstones, scope ownership revision, fingerprint metadata, and
+/// body/projection for up to `INPUT_PREPARE_PREFETCH_BATCH_SIZE` keys of one
+/// family in at most 2 SQLite queries (1 tombstone batch + 1 canonical batch).
+fn prefetch_family_batch_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: Family,
+    ids: &[String],
+    prefetched: &mut BTreeMap<Key, PrefetchedRecord>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut timer = crate::diagnostics::attribution::INPUT_PREPARE_FINGERPRINT_READ.start();
+
+    // 1. Batched tombstone lookup for this family chunk.
+    let tombstone_placeholders = build_placeholders(4, ids.len());
+    let tombstone_sql = format!(
+        "SELECT record_id FROM input_evidence_prune_tombstones
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3
+           AND record_id IN ({tombstone_placeholders})"
+    );
+    let mut tombstone_values = Vec::with_capacity(ids.len() + 3);
+    tombstone_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+    tombstone_values.push(rusqlite::types::Value::Integer(i64::try_from(
+        scope.identity_incarnation,
+    )?));
+    tombstone_values.push(rusqlite::types::Value::Text(family.as_str().to_owned()));
+    tombstone_values.extend(ids.iter().cloned().map(rusqlite::types::Value::Text));
+    let mut tombstoned = BTreeSet::new();
+    {
+        let mut statement = tx.prepare(&tombstone_sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(tombstone_values), |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            tombstoned.insert(row?);
+        }
+    }
+
+    let mut live_ids = Vec::with_capacity(ids.len().saturating_sub(tombstoned.len()));
+    for id in ids {
+        if tombstoned.contains(id) {
+            prefetched.insert(Key::new(family, id), PrefetchedRecord::Tombstoned);
+        } else {
+            live_ids.push(id.as_str());
+        }
+    }
+    if live_ids.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Single batched canonical read for all non-tombstoned keys in this chunk.
+    let row_placeholders = build_placeholders(3, live_ids.len());
+    let mut row_values = Vec::with_capacity(live_ids.len() + 2);
+    row_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+    row_values.push(rusqlite::types::Value::Integer(i64::try_from(
+        scope.identity_incarnation,
+    )?));
+    row_values.extend(
+        live_ids
+            .iter()
+            .map(|id| rusqlite::types::Value::Text((*id).to_owned())),
+    );
+
+    let mut fetched_rows = 0usize;
+    if family == Family::ToolExecution {
+        let projection = tool_projection_json_expr();
+        let sql = format!(
+            "WITH tool AS (
+                SELECT
+                    r.evidence_id,
+                    r.agent_id,
+                    r.work_item_id,
+                    r.turn_id,
+                    r.content_hash,
+                    r.created_at,
+                    r.identity_incarnation,
+                    r.input_evidence_revision,
+                    r.payload_json,
+                    CASE
+                        WHEN json_type(r.payload_json,'$.output.result') IS NOT NULL
+                            THEN '$.output.result'
+                        WHEN json_type(r.payload_json,'$.output.envelope.result') IS NOT NULL
+                            THEN '$.output.envelope.result'
+                        ELSE '$.output' END AS output_path,
+                    (COALESCE(json_extract(r.payload_json,'$.agent_id'),json_extract(r.payload_json,'$.session_id'))=?1
+                        AND json_extract(r.payload_json,'$.id')=r.evidence_id) AS scope_id_valid
+                FROM tool_executions r
+                WHERE r.agent_id=?1 AND r.evidence_id IN ({row_placeholders})
+            )
+            SELECT
+                evidence_id,
+                content_hash,
+                created_at,
+                CASE WHEN identity_incarnation=?2 THEN input_evidence_revision ELSE NULL END,
+                CASE WHEN scope_id_valid THEN {projection} ELSE NULL END
+            FROM tool"
+        );
+        let mut statement = tx.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(row_values), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<u64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, content_hash, created_at, revision, tool_projection_json) = row?;
+            fetched_rows += 1;
+            prefetched.insert(
+                Key::new(Family::ToolExecution, id),
+                PrefetchedRecord::Row(PrefetchedRow {
+                    fingerprint: Fingerprint {
+                        content_hash,
+                        sequence: None,
+                        turn_index: None,
+                        created_at,
+                        owner_kind: None,
+                        owner_id: None,
+                        revision_marker: "canonical_body".to_owned(),
+                        payload_bytes: 0,
+                        related_turn_id: None,
+                        frozen_payload_digest: None,
+                    },
+                    revision,
+                    payload_json: None,
+                    tool_projection_json,
+                }),
+            );
+        }
+    } else {
+        let (table, id_col) = table(family);
+        let (hash, seq, index, created, owner_kind, owner_id, revision_marker) = match family {
+            Family::Turn => (
+                "NULL",
+                "NULL",
+                "r.turn_index",
+                "r.created_at",
+                "r.owner_kind",
+                "r.owner_id",
+                "'canonical_body'",
+            ),
+            Family::Message => (
+                "r.content_hash",
+                "r.message_seq",
+                "NULL",
+                "r.created_at",
+                "NULL",
+                "NULL",
+                "'canonical_body'",
+            ),
+            Family::Transcript => (
+                "r.content_hash",
+                "r.transcript_seq",
+                "NULL",
+                "r.created_at",
+                "NULL",
+                "NULL",
+                "'canonical_body'",
+            ),
+            Family::Brief => (
+                "r.content_hash",
+                "NULL",
+                "NULL",
+                "r.created_at",
+                "NULL",
+                "NULL",
+                "CAST(COALESCE(r.created_event_seq,0) AS TEXT)",
+            ),
+            Family::Attempt => (
+                "NULL",
+                "NULL",
+                "NULL",
+                "COALESCE(json_extract(r.payload_json,'$.admitted_at'),'')",
+                "NULL",
+                "NULL",
+                "r.lifecycle_state||':'||r.source_generation||':'||COALESCE(r.terminal_outcome_id,'')||':'||COALESCE(r.recovery_of_attempt_id,'')",
+            ),
+            Family::Outcome => (
+                "NULL",
+                "NULL",
+                "NULL",
+                "COALESCE(json_extract(r.payload_json,'$.created_at'),'')",
+                "NULL",
+                "NULL",
+                "r.attempt_id",
+            ),
+            Family::WorkExecution => (
+                "NULL",
+                "NULL",
+                "NULL",
+                "''",
+                "NULL",
+                "NULL",
+                "r.source_revision||':'||r.generation||':'||r.lifecycle_state",
+            ),
+            Family::ToolExecution => unreachable!("ToolExecution handled above"),
+        };
+        let related_turn = match family {
+            Family::Transcript => "r.turn_id",
+            Family::Message => "(SELECT a.turn_id FROM conversation_input_assignments a WHERE a.agent_id=r.agent_id AND a.message_id=r.evidence_id)",
+            _ => "NULL",
+        };
+        let sql = format!(
+            "SELECT
+                r.{id_col},
+                {hash},
+                {seq},
+                {index},
+                {created},
+                {owner_kind},
+                {owner_id},
+                {revision_marker},
+                {related_turn},
+                CASE WHEN r.identity_incarnation=?2 THEN r.input_evidence_revision ELSE NULL END,
+                r.payload_json
+             FROM {table} r
+             WHERE r.agent_id=?1 AND r.{id_col} IN ({row_placeholders})"
+        );
+        let mut statement = tx.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(row_values), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<u64>>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                id,
+                content_hash,
+                sequence,
+                turn_index,
+                created_at,
+                owner_kind,
+                owner_id,
+                revision_marker,
+                related_turn_id,
+                revision,
+                payload_json,
+            ) = row?;
+            fetched_rows += 1;
+            let payload_bytes = payload_json.len();
+            prefetched.insert(
+                Key::new(family, id),
+                PrefetchedRecord::Row(PrefetchedRow {
+                    fingerprint: Fingerprint {
+                        content_hash,
+                        sequence: sequence.map(u64::try_from).transpose()?,
+                        turn_index: turn_index.map(u64::try_from).transpose()?,
+                        created_at,
+                        owner_kind,
+                        owner_id,
+                        revision_marker,
+                        payload_bytes,
+                        related_turn_id,
+                        frozen_payload_digest: None,
+                    },
+                    revision,
+                    payload_json: Some(payload_json),
+                    tool_projection_json: None,
+                }),
+            );
+        }
+    }
+
+    if fetched_rows > 0 {
+        timer.rows(fetched_rows);
+    }
+    for id in live_ids {
+        let key = Key::new(family, id);
+        prefetched.entry(key).or_insert(PrefetchedRecord::Missing);
+    }
+    Ok(())
+}
+
+fn observe_prefetched_qualification_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &Binding,
+    key: &Key,
+    row: PrefetchedRow,
+) -> Result<(ObservedInputQualification, PreparedInputEvidence)> {
+    let revision = row
+        .revision
+        .ok_or_else(|| InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()))?;
+    let fingerprint = row.fingerprint;
+    if key.family == Family::ToolExecution {
+        let actual_digest = normalized_payload_digest(
+            fingerprint
+                .content_hash
+                .as_deref()
+                .context("Tool projection needs canonical normalized content hash")?,
+        )?;
+        let projected = match row.tool_projection_json {
+            Some(json) => finalize_tool_projection_tx(tx, &scope.agent_id, &key.id, &json)?,
+            None => tool_projection_on(tx, &scope.agent_id, &key.id)?,
+        };
+        prepare_attribution::count(prepare_attribution::family_stage(Family::ToolExecution), 0);
+        prepare_attribution::record_family_load(Family::ToolExecution, 0);
+        return Ok((
+            ObservedInputQualification {
+                fingerprint,
+                digest: actual_digest,
+                canonical: None,
+                attempt_turn_proof: None,
+                revision,
+            },
+            PreparedInputEvidence::ToolExecution(projected),
+        ));
+    }
+    let payload = row
+        .payload_json
+        .context("prefetched non-tool evidence missing payload_json")?;
+    prepare_attribution::count(
+        prepare_attribution::family_stage(key.family),
+        payload.len() as u64,
+    );
+    prepare_attribution::record_family_load(key.family, payload.len() as u64);
+    let actual_digest = prepare_attribution::hash(payload.as_bytes());
+    if validate_canonical_payload_digest(key, &fingerprint, &actual_digest).is_err() {
+        observed_projection_drift(&key.id);
+    }
+    let canonical = decode_canonical_with_marker_on(
+        tx,
+        &scope.agent_id,
+        key,
+        &payload,
+        &fingerprint.revision_marker,
+    )?;
+    let attempt_turn_proof = match &canonical {
+        CanonicalInputEvidence::Attempt(attempt) => {
+            Some(attempt_turn::for_load(tx, scope, binding, attempt)?)
+        }
+        _ => None,
+    };
+    let record = prepare_record_on(tx, &scope.agent_id, key, Some(canonical))?;
+    Ok((
+        ObservedInputQualification {
+            fingerprint,
+            digest: actual_digest,
+            canonical: None,
+            attempt_turn_proof,
+            revision,
+        },
+        record,
+    ))
 }
 
 /// Called after actual retention/removal SQL in that same transaction. No

@@ -732,6 +732,8 @@ fn run_transaction_attempt<T>(
                     operation = context.operation,
                     table = context.table,
                     mode = context.mode.as_str(),
+                    priority = context.priority.as_str(),
+                    detail = context.detail_field(),
                     agent_id = context.agent_id_field(),
                     begin_mode = begin.as_str(),
                     origin_file,

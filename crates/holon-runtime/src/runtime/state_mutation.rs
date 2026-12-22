@@ -1230,16 +1230,26 @@ impl RuntimeMutation {
         &'a mut self,
         _storage: &AppStorage,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.persist_state_inner(None, None, None, None, None))
+        Box::pin(self.persist_state_inner(None, None, None, None, None, false))
     }
 
     pub(super) async fn persist_state_with_audit(&mut self, audit: AuditEvent) -> Result<()> {
-        self.persist_state_inner(None, None, None, None, Some(audit))
+        self.persist_state_inner(None, None, None, None, Some(audit), false)
+            .await
+    }
+
+    /// Atomically persist an interactive control-plane state mutation and its
+    /// audit event in a single high-priority write-queue turn.
+    pub(super) async fn persist_control_state_with_audit(
+        &mut self,
+        audit: AuditEvent,
+    ) -> Result<()> {
+        self.persist_state_inner(None, None, None, None, Some(audit), true)
             .await
     }
 
     pub(super) async fn persist_state_with_started_turn(&mut self, turn: TurnRecord) -> Result<()> {
-        self.persist_state_inner(Some(turn), None, None, None, None)
+        self.persist_state_inner(Some(turn), None, None, None, None, false)
             .await
     }
 
@@ -1249,8 +1259,15 @@ impl RuntimeMutation {
         start: crate::runtime_db::dispatch_memory::DispatchMemoryStart,
         original_claim: Option<super::started_dispatch::OriginalDispatchClaim>,
     ) -> Result<()> {
-        Box::pin(self.persist_state_inner(Some(turn), Some(start), original_claim, None, None))
-            .await
+        Box::pin(self.persist_state_inner(
+            Some(turn),
+            Some(start),
+            original_claim,
+            None,
+            None,
+            false,
+        ))
+        .await
     }
 
     #[inline(never)]
@@ -1258,7 +1275,7 @@ impl RuntimeMutation {
         &'a mut self,
         intent: crate::runtime_db::current_run_abort::CurrentRunAbortIntent,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.persist_state_inner(None, None, None, Some(intent), None))
+        Box::pin(self.persist_state_inner(None, None, None, Some(intent), None, true))
     }
 
     async fn persist_state_inner(
@@ -1268,6 +1285,7 @@ impl RuntimeMutation {
         original_claim: Option<super::started_dispatch::OriginalDispatchClaim>,
         abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
         audit: Option<AuditEvent>,
+        control_priority: bool,
     ) -> Result<()> {
         self.validate_candidate_identity()?;
         if &self.candidate.state == self.committed_state()
@@ -1330,6 +1348,11 @@ impl RuntimeMutation {
         let prepared = match original_claim {
             Some(claim) => prepared.with_original_dispatch_claim(claim)?,
             None => prepared,
+        };
+        let prepared = if control_priority {
+            prepared.with_control_priority()
+        } else {
+            prepared
         };
         let result = self.commit_prepared_input_transition(prepared).await;
         crate::diagnostics::record_storage_persist_state(started.elapsed());

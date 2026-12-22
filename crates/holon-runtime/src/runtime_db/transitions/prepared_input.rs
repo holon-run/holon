@@ -582,7 +582,32 @@ impl InputTransitionCommand {
             Self::Wait { .. } => "runtime_db.prepared_input.wait",
         };
         // These commands may write several tables in one transaction.
-        RuntimeDbWriteContext::sync(operation, "unknown")
+        let mut context = RuntimeDbWriteContext::sync(operation, "unknown");
+        let detail = match self {
+            Self::Audit { events, .. } => {
+                let kinds: Vec<&str> = events
+                    .iter()
+                    .map(|event| event.kind.as_str())
+                    .take(3)
+                    .collect();
+                (!kinds.is_empty()).then(|| kinds.join(","))
+            }
+            Self::Posture { command, .. } => {
+                let kinds: Vec<&str> = command
+                    .audit_events
+                    .iter()
+                    .map(|event| event.kind.as_str())
+                    .filter(|kind| *kind != "agent_state_mutated")
+                    .take(3)
+                    .collect();
+                (!kinds.is_empty()).then(|| kinds.join(","))
+            }
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            context = context.with_detail(detail);
+        }
+        context
     }
 
     fn family(&self) -> InputMutationFamily {
@@ -776,8 +801,14 @@ pub(crate) struct PreparedInputTransition {
     task_bases: Vec<PreparedTaskBaseline>,
     work_command_lane: Option<WorkCommandLane>,
     inactive_queue_execution_binding: Option<InactiveQueueExecutionBinding>,
+    priority: crate::runtime_db::write_queue::RuntimeDbWritePriority,
 }
 impl PreparedInputTransition {
+    pub(crate) fn with_control_priority(mut self) -> Self {
+        self.priority = crate::runtime_db::write_queue::RuntimeDbWritePriority::ControlInteractive;
+        self
+    }
+
     pub(crate) fn with_work_command_lane(mut self, lane: Option<WorkCommandLane>) -> Self {
         self.work_command_lane = lane;
         self
@@ -1264,6 +1295,7 @@ impl PreparedInputTransition {
             task_bases: Vec::new(),
             work_command_lane: None,
             inactive_queue_execution_binding: None,
+            priority: crate::runtime_db::write_queue::RuntimeDbWritePriority::Normal,
         })
     }
     pub(crate) fn with_original_dispatch_claim(
@@ -4186,9 +4218,12 @@ impl RuntimeTransitionRepository<'_> {
         // A State candidate owns control changes. Project pending from the
         // Queue after the complete business transition, before finalizers
         // validate the result and the owner receives its ACK.
-        let queue_pending = (value.effects.changes_queue() || value.effects.agent_state.is_some())
-            .then(|| crate::runtime_db::current_query::pending_queue_count(tx, &scope.agent_id))
-            .transpose()?;
+        let queue_pending = {
+            let _phase = WriteCallbackPhase::QueueFinalizePending.start(phases);
+            (value.effects.changes_queue() || value.effects.agent_state.is_some())
+                .then(|| crate::runtime_db::current_query::pending_queue_count(tx, &scope.agent_id))
+                .transpose()?
+        };
         if let (Some(state), Some(pending)) = (&mut value.effects.agent_state, queue_pending) {
             state.record.pending = pending;
         }
@@ -4198,11 +4233,9 @@ impl RuntimeTransitionRepository<'_> {
         // D3 Result writes, once, before the whole-transaction receipt.
         let actual_work = prepared.actual_work_keys(&value.effects);
         if let Some(budget) = &mut preflight.memory_budget {
-            {
-                let _stage =
-                    measure_queue.then(|| attribution::QUEUE_FINALIZER_MEMORY_BUDGET.start());
-                budget.before_finalizer_tx(tx)?;
-            }
+            let _phase = WriteCallbackPhase::QueueFinalizeMemoryBudget.start(phases);
+            let _stage = measure_queue.then(|| attribution::QUEUE_FINALIZER_MEMORY_BUDGET.start());
+            budget.before_finalizer_tx(tx)?;
         }
         let final_request = preflight
             .memory_budget
@@ -4213,6 +4246,7 @@ impl RuntimeTransitionRepository<'_> {
         let projected_work_state;
         let mut final_memory_work = None;
         if let Some(proof) = &preflight.work_proof {
+            let _phase = WriteCallbackPhase::QueueFinalizeWork.start(phases);
             let actual = &actual_work;
             let result_briefs = value
                 .effects
@@ -4280,6 +4314,10 @@ impl RuntimeTransitionRepository<'_> {
             value.effects.work_delta = Some(work.delta);
         }
         let mut memory_refs = BTreeSet::new();
+        let _dispatch_memory_phase = (prepared.memory.is_some()
+            || preflight.detached_memory.is_some()
+            || preflight.finish_memory.is_some())
+        .then(|| WriteCallbackPhase::QueueFinalizeDispatchMemory.start(phases));
         if let Some(crate::runtime_db::dispatch_memory::DispatchMemoryIntent::Started { start }) =
             &prepared.memory
         {
@@ -4388,11 +4426,13 @@ impl RuntimeTransitionRepository<'_> {
             value.effects.notify_scheduler |= memory.effects.notify_scheduler;
             value.applied |= memory.applied;
         }
+        drop(_dispatch_memory_phase);
         if preflight.task_transaction.is_none()
             && preflight.unchanged_live_task.is_none()
             && value.effects.task_delta.is_none()
             && !matches!(prepared.command.as_ref(), InputTransitionCommand::Timer(_))
         {
+            let _phase = WriteCallbackPhase::QueueFinalizeTask.start(phases);
             mark_write_upgrade();
             if let Some(delta) = crate::runtime_db::task_snapshot::register_task_source_metadata_tx(
                 tx,
@@ -4410,6 +4450,7 @@ impl RuntimeTransitionRepository<'_> {
             unchanged.finish(&mut value)?;
         }
         if let Some(tasks) = preflight.task_transaction {
+            let _phase = WriteCallbackPhase::QueueFinalizeTask.start(phases);
             mark_write_upgrade();
             let _defer_finalization =
                 measure_defer.then(|| attribution::TASK_RESULT_DEFER_FINALIZATION.start());
@@ -4441,6 +4482,7 @@ impl RuntimeTransitionRepository<'_> {
             value.effects.fault = task.command.fault;
         }
         if let Some(scheduling) = preflight.scheduling_transaction {
+            let _phase = WriteCallbackPhase::QueueFinalizeScheduling.start(phases);
             mark_write_upgrade();
             scheduling.finish(
                 tx,
@@ -4451,6 +4493,7 @@ impl RuntimeTransitionRepository<'_> {
             )?;
         }
         if let Some(current) = preflight.original_current {
+            let _phase = WriteCallbackPhase::QueueFinalizeCurrent.start(phases);
             value.effects.current_read_writes = Some(
                 current
                     .finish_with_audit_acks(&value.effects.audit_events, |visit| {
@@ -4480,6 +4523,7 @@ impl RuntimeTransitionRepository<'_> {
             );
         }
         if let Some(native) = preflight.native_input {
+            let _phase = WriteCallbackPhase::QueueFinalizeNative.start(phases);
             mark_write_upgrade();
             native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
         }
@@ -4679,7 +4723,11 @@ impl RuntimeTransitionRepository<'_> {
             "prepared input transition scope differs from its repository"
         );
         let measure_defer = prepared.is_task_result_defer();
-        let write_context = prepared.command.write_context();
+        let write_context = prepared
+            .command
+            .write_context()
+            .with_priority(prepared.priority)
+            .with_agent_id(scope.agent_id.as_str());
         let queue = match prepared.command.as_ref() {
             InputTransitionCommand::Queue(queue)
                 if matches!(

@@ -901,6 +901,9 @@ impl EvidenceRepository<'_> {
         let phases = tool_write.then(WriteCallbackPhases::default);
         let phase_recorder = phases.as_ref();
         let commit = |tx: &Transaction<'_>| {
+            let tool_preflight_phase =
+                holon_storage::write_callback_phases::WriteCallbackPhase::ToolPreflight
+                    .start(phase_recorder);
             ensure!(
                 scope.agent_id == agent && prepared.descriptor.scopes().contains(scope),
                 "prepared evidence primary scope differs from its command group"
@@ -1008,9 +1011,13 @@ impl EvidenceRepository<'_> {
             };
             // The read-only validation prefix ends here; from the first write
             // statement on, a DEFERRED attempt holds the SQLite write lock.
+            drop(tool_preflight_phase);
             if let Some(phases) = phase_recorder {
                 phases.mark_write_upgrade();
             }
+            let tool_business_phase =
+                holon_storage::write_callback_phases::WriteCallbackPhase::ToolBusiness
+                    .start(phase_recorder);
             let (record, fact, actual_seq, created_event_seq, mut audit_events) = match prepared
                 .command
                 .as_ref()
@@ -1196,6 +1203,10 @@ impl EvidenceRepository<'_> {
                 }
             }
             let audit_events = super::transitions::AuditEventAck::from_events(audit_events)?;
+            drop(tool_business_phase);
+            let _tool_finalize_phase =
+                holon_storage::write_callback_phases::WriteCallbackPhase::ToolFinalize
+                    .start(phase_recorder);
             // Original acknowledgement closes qualification and actual Message
             // count before the receipt. These are never reconstructed late.
             let mut value = acknowledge_input_evidence_tx(tx, scope, record, &facts)?;

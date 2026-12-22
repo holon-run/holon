@@ -1,7 +1,7 @@
 //! Background writer task, write queue, and write context.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,10 +136,33 @@ struct SharedWorkspaceContext {
     publication: Weak<RwLock<WorkspaceContextPublication>>,
 }
 
+/// Maximum consecutive `ControlInteractive` write turns served while normal
+/// writers are waiting before yielding one turn to the normal queue.
+const MAX_CONSECUTIVE_CONTROL_TURNS: u32 = 4;
+
 #[derive(Default)]
 pub(crate) struct RuntimeDbWriteQueueState {
     next_ticket: u64,
-    serving_ticket: u64,
+    busy: bool,
+    active_ticket: Option<u64>,
+    control_waiters: VecDeque<u64>,
+    normal_waiters: VecDeque<u64>,
+    consecutive_control_turns: u32,
+}
+
+impl RuntimeDbWriteQueueState {
+    fn next_serving_ticket(&self) -> Option<u64> {
+        if !self.control_waiters.is_empty()
+            && (self.normal_waiters.is_empty()
+                || self.consecutive_control_turns < MAX_CONSECUTIVE_CONTROL_TURNS)
+        {
+            self.control_waiters.front().copied()
+        } else if !self.normal_waiters.is_empty() {
+            self.normal_waiters.front().copied()
+        } else {
+            self.control_waiters.front().copied()
+        }
+    }
 }
 
 pub struct RuntimeDbWriteTurn {
@@ -156,14 +179,39 @@ pub(crate) struct RuntimeDbWriteRequest {
     completion: Option<mpsc::Sender<Result<(), String>>>,
 }
 
+/// Queue scheduling priority for synchronous runtime DB writes.
+///
+/// Interactive control-plane mutations (e.g. model switches and run aborts)
+/// jump ahead of queued background writes subject to a bounded fairness cap so
+/// normal writes never starve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeDbWritePriority {
+    #[default]
+    Normal,
+    ControlInteractive,
+}
+
+impl RuntimeDbWritePriority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::ControlInteractive => "control_interactive",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeDbWriteContext {
     pub(crate) operation: &'static str,
     pub(crate) table: &'static str,
     pub(crate) mode: RuntimeDbWriteMode,
+    pub(crate) priority: RuntimeDbWritePriority,
     /// Explicit write-scope attribution. `None` for non-agent scopes: the
     /// slow-write diagnostics must not fabricate a default agent identity.
     pub(crate) agent_id: Option<std::sync::Arc<str>>,
+    /// Optional sub-operation attribution (e.g. audit event kind) surfaced in
+    /// slow-write diagnostics.
+    pub(crate) detail: Option<std::sync::Arc<str>>,
     origin: Option<&'static Location<'static>>,
 }
 
@@ -172,9 +220,30 @@ impl RuntimeDbWriteContext {
         self.operation
     }
 
+    pub const fn priority(&self) -> RuntimeDbWritePriority {
+        self.priority
+    }
+
+    /// Assign explicit write-queue scheduling priority.
+    pub const fn with_priority(mut self, priority: RuntimeDbWritePriority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Mark this write as an interactive control-plane mutation.
+    pub const fn with_control_priority(self) -> Self {
+        self.with_priority(RuntimeDbWritePriority::ControlInteractive)
+    }
+
     /// Attach an explicit agent attribution to this write context.
     pub fn with_agent_id(mut self, agent_id: impl Into<std::sync::Arc<str>>) -> Self {
         self.agent_id = Some(agent_id.into());
+        self
+    }
+
+    /// Attach optional sub-operation detail (e.g. audit event kind) for slow-write logs.
+    pub fn with_detail(mut self, detail: impl Into<std::sync::Arc<str>>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 
@@ -182,6 +251,10 @@ impl RuntimeDbWriteContext {
     /// non-agent-scope writes gain no fabricated default.
     pub(crate) fn agent_id_field(&self) -> Option<tracing::field::DisplayValue<&str>> {
         self.agent_id.as_deref().map(tracing::field::display)
+    }
+
+    pub(crate) fn detail_field(&self) -> Option<tracing::field::DisplayValue<&str>> {
+        self.detail.as_deref().map(tracing::field::display)
     }
 
     pub(crate) const TRANSACTION: Self = Self::sync("runtime_db.transaction", "unknown");
@@ -195,7 +268,9 @@ impl RuntimeDbWriteContext {
             operation,
             table,
             mode,
+            priority: RuntimeDbWritePriority::Normal,
             agent_id: None,
+            detail: None,
             origin: None,
         }
     }
@@ -372,7 +447,9 @@ impl RuntimeDbWriter {
     #[cfg(any(test, feature = "test-support"))]
     pub fn outstanding_writes_for_tests(&self) -> u64 {
         let queue = self.state.queue.state.lock().unwrap();
-        queue.next_ticket - queue.serving_ticket
+        u64::from(queue.busy)
+            + (queue.control_waiters.len() as u64)
+            + (queue.normal_waiters.len() as u64)
     }
 
     pub fn activate_sidecar_protection(&self) -> Result<()> {
@@ -719,7 +796,10 @@ impl RuntimeDbWriterState {
         mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let queue_wait_started_at = Instant::now();
-        let _turn = self.queue.wait_turn().map_err(before_begin_failure)?;
+        let _turn = self
+            .queue
+            .wait_turn_with_priority(context.priority)
+            .map_err(before_begin_failure)?;
         let queue_wait = queue_wait_started_at.elapsed();
         let mutex_wait_started_at = Instant::now();
         let connection = self
@@ -796,7 +876,10 @@ impl RuntimeDbWriterState {
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let queue_wait_started_at = Instant::now();
-        let _turn = self.queue.wait_turn().map_err(before_begin_failure)?;
+        let _turn = self
+            .queue
+            .wait_turn_with_priority(context.priority)
+            .map_err(before_begin_failure)?;
         let queue_wait = queue_wait_started_at.elapsed();
         let mutex_wait_started_at = Instant::now();
         let connection = self
@@ -828,7 +911,10 @@ impl RuntimeDbWriterState {
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let queue_wait_started_at = Instant::now();
-        let _turn = self.queue.wait_turn().map_err(before_begin_failure)?;
+        let _turn = self
+            .queue
+            .wait_turn_with_priority(context.priority)
+            .map_err(before_begin_failure)?;
         let queue_wait = queue_wait_started_at.elapsed();
         let mutex_wait_started_at = Instant::now();
         let connection = self
@@ -1169,28 +1255,52 @@ impl RuntimeDbWriteQueue {
     }
 
     pub(crate) fn wait_turn(self: &Arc<Self>) -> Result<RuntimeDbWriteTurn> {
-        let ticket = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| anyhow!("runtime db write queue mutex poisoned"))?;
-            let ticket = state.next_ticket;
-            state.next_ticket = state
-                .next_ticket
-                .checked_add(1)
-                .context("runtime db write queue ticket overflow")?;
-            ticket
-        };
+        self.wait_turn_with_priority(RuntimeDbWritePriority::Normal)
+    }
 
+    pub(crate) fn wait_turn_with_priority(
+        self: &Arc<Self>,
+        priority: RuntimeDbWritePriority,
+    ) -> Result<RuntimeDbWriteTurn> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow!("runtime db write queue mutex poisoned"))?;
-        while state.serving_ticket != ticket {
+        let ticket = state.next_ticket;
+        state.next_ticket = state
+            .next_ticket
+            .checked_add(1)
+            .context("runtime db write queue ticket overflow")?;
+        match priority {
+            RuntimeDbWritePriority::ControlInteractive => state.control_waiters.push_back(ticket),
+            RuntimeDbWritePriority::Normal => state.normal_waiters.push_back(ticket),
+        }
+
+        while state.busy || state.next_serving_ticket() != Some(ticket) {
             state = self
                 .available
                 .wait(state)
                 .map_err(|_| anyhow!("runtime db write queue mutex poisoned"))?;
+        }
+        let popped = match priority {
+            RuntimeDbWritePriority::ControlInteractive => state.control_waiters.pop_front(),
+            RuntimeDbWritePriority::Normal => state.normal_waiters.pop_front(),
+        };
+        debug_assert_eq!(popped, Some(ticket));
+        state.busy = true;
+        state.active_ticket = Some(ticket);
+        match priority {
+            RuntimeDbWritePriority::ControlInteractive => {
+                if state.normal_waiters.is_empty() {
+                    state.consecutive_control_turns = 0;
+                } else {
+                    state.consecutive_control_turns =
+                        state.consecutive_control_turns.saturating_add(1);
+                }
+            }
+            RuntimeDbWritePriority::Normal => {
+                state.consecutive_control_turns = 0;
+            }
         }
         Ok(RuntimeDbWriteTurn {
             queue: Arc::clone(self),
@@ -1201,7 +1311,8 @@ impl RuntimeDbWriteQueue {
 impl Drop for RuntimeDbWriteTurn {
     fn drop(&mut self) {
         if let Ok(mut state) = self.queue.state.lock() {
-            state.serving_ticket = state.serving_ticket.saturating_add(1);
+            state.busy = false;
+            state.active_ticket = None;
             self.queue.available.notify_all();
         }
     }
@@ -1256,6 +1367,9 @@ fn runtime_db_write_queue_key(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod persistence_tests;
+
+#[cfg(test)]
+mod priority_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
