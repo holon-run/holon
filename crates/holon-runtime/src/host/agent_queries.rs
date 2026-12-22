@@ -1197,10 +1197,24 @@ impl RuntimeHost {
             .agent_deletions()
             .history_limbo_diagnostic(&identity.agent_id, runtime_present)?;
         let canonical_relations = if history_limbo.is_some() {
+            let (identity_lifecycle, lifecycle_fence) = match identity.status {
+                AgentRegistryStatus::Active => (
+                    crate::types::AgentIdentityLifecycle::Active,
+                    crate::types::AgentLifecycleFenceState::Open,
+                ),
+                AgentRegistryStatus::Deleting => (
+                    crate::types::AgentIdentityLifecycle::Deleting,
+                    crate::types::AgentLifecycleFenceState::DeletionFenced,
+                ),
+                AgentRegistryStatus::Deleted => (
+                    crate::types::AgentIdentityLifecycle::Deleted,
+                    crate::types::AgentLifecycleFenceState::Tombstoned,
+                ),
+            };
             crate::types::AgentCanonicalRelationsProjection {
                 agent_id: identity.agent_id.clone(),
-                identity_lifecycle: crate::types::AgentIdentityLifecycle::Active,
-                lifecycle_fence: crate::types::AgentLifecycleFenceState::Open,
+                identity_lifecycle,
+                lifecycle_fence,
                 lineage: None,
                 supervision: None,
                 durability: None,

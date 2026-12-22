@@ -140,6 +140,14 @@ async fn inspect_repair_is_repeatable_zero_side_effect_and_apply_is_idempotent_a
         .unwrap();
     assert!(replay.applied && replay.idempotent);
     assert_eq!(replay.audit_id, applied.audit_id);
+    let mut stale_request = request.clone();
+    stale_request.evidence_revision = stale_request.evidence_revision.saturating_add(1);
+    assert!(
+        host.apply_deletion_repair(agent_id, "operator", &stale_request)
+            .await
+            .is_err(),
+        "same evidence hash must not make a request with a different evidence revision idempotent"
+    );
 
     // Once reconciled, the job is visible as a resumable deleting job rather
     // than an invisible Active identity. Applying again without apply=true is

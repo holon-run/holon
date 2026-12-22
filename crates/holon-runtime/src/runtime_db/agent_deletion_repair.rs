@@ -142,6 +142,7 @@ fn evidence_hash(
     projection_present: bool,
     relations_present: bool,
     irreversible: bool,
+    runtime_present: bool,
 ) -> String {
     let job_part = match job {
         Some(job) => format!(
@@ -155,7 +156,7 @@ fn evidence_hash(
         None => "none".to_owned(),
     };
     sha256_hex(&format!(
-        "deletion-repair-v1|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}",
+        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}",
         identity.incarnation, identity.revision, identity.status
     ))
 }
@@ -171,7 +172,11 @@ struct RepairFacts {
     evidence_hash: String,
 }
 
-fn collect_facts_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<RepairFacts>> {
+fn collect_facts_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    runtime_present: bool,
+) -> Result<Option<RepairFacts>> {
     let Some(identity) = identity_tx(tx, agent_id)? else {
         return Ok(None);
     };
@@ -218,6 +223,7 @@ fn collect_facts_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<Repai
         projection_present,
         relations_present,
         irreversible,
+        runtime_present,
     );
     Ok(Some(RepairFacts {
         identity,
@@ -373,7 +379,7 @@ fn build_diagnostic_tx(
     agent_id: &str,
     runtime_present: bool,
 ) -> Result<Option<(AgentHistoryLimboDiagnostic, RepairFacts)>> {
-    let Some(facts) = collect_facts_tx(tx, agent_id)? else {
+    let Some(facts) = collect_facts_tx(tx, agent_id, runtime_present)? else {
         return Ok(None);
     };
     let stopped_job = facts.job.as_ref().is_some_and(|job| {
@@ -562,9 +568,6 @@ pub(crate) fn inspect_deletion_repair(
         let Some((mut diagnostic, _)) = build_diagnostic_tx(tx, agent_id, runtime_present)? else {
             return Ok(None);
         };
-        let now = Utc::now();
-        let audit = audit_record(agent_id, operator, &diagnostic, "dry_run", None, now);
-        write_audit_tx(tx, &audit)?;
         let response = AgentDeletionRepairResponse {
             applied: false,
             dry_run: true,
@@ -573,9 +576,8 @@ pub(crate) fn inspect_deletion_repair(
             diagnostic: diagnostic.clone(),
             before: diagnostic.before.clone(),
             after: diagnostic.after.clone(),
-            audit_id: Some(audit.audit_id),
+            audit_id: None,
         };
-        diagnostic.confirmation_token = diagnostic.confirmation_token.take();
         Ok(Some(response))
     })
 }
@@ -583,7 +585,7 @@ pub(crate) fn inspect_deletion_repair(
 fn find_applied_replay_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
-    evidence_hash: &str,
+    request: &AgentDeletionRepairRequest,
 ) -> Result<Option<AgentDeletionRepairResponse>> {
     let mut statement = tx.prepare(
         "SELECT data_json FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_deletion_repair' ORDER BY created_at DESC LIMIT 100",
@@ -594,8 +596,19 @@ fn find_applied_replay_tx(
         let Ok(audit) = serde_json::from_str::<AgentDeletionRepairAudit>(&raw) else {
             continue;
         };
-        if audit.evidence_hash == evidence_hash && audit.result == "applied" {
+        if audit.evidence_hash == request.evidence_hash && audit.result == "applied" {
             if let Some(mut response) = audit.repair_response {
+                if response.diagnostic.runtime_presence
+                    != if runtime_present { "present" } else { "absent" }
+                {
+                    return Err(stale(
+                        agent_id,
+                        "runtime presence changed since the applied repair evidence",
+                    ));
+                }
+                if validate_evidence(request, &response.diagnostic, agent_id).is_err() {
+                    continue;
+                }
                 response.applied = true;
                 response.dry_run = false;
                 response.idempotent = true;
@@ -696,7 +709,7 @@ pub(crate) fn apply_deletion_repair(
     db.transaction(|tx| {
         if request.apply {
             if let Some(mut replay) =
-                find_applied_replay_tx(tx, agent_id, &request.evidence_hash)?
+                find_applied_replay_tx(tx, agent_id, request)?
             {
                 if request.confirmation_token.as_deref()
                     != replay

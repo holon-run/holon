@@ -577,6 +577,14 @@ fn component_schemas() -> Map<String, Value> {
         component_schema::<AgentDeletionStatusResponse>(),
     );
     schemas.insert(
+        "AgentDeletionRepairRequest".into(),
+        component_schema::<holon_domain::AgentDeletionRepairRequest>(),
+    );
+    schemas.insert(
+        "AgentDeletionRepairResponse".into(),
+        component_schema::<holon_domain::AgentDeletionRepairResponse>(),
+    );
+    schemas.insert(
         "ForceDeletePreviewResponse".into(),
         component_schema::<ForceDeletePreviewResponse>(),
     );

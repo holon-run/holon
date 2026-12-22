@@ -1464,6 +1464,28 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/deletion/repair",
+    "handler": "inspect_agent_deletion_repair",
+    "operation_id": "inspectAgentDeletionRepair",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/detail",
     "handler": "agent_detail",
     "operation_id": "agentDetail",
@@ -3207,6 +3229,28 @@
     ],
     "request_schema": "DebugPromptRequest",
     "request_strict": false,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/deletion/repair",
+    "handler": "apply_agent_deletion_repair",
+    "operation_id": "applyAgentDeletionRepair",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "AgentDeletionRepairRequest",
+    "request_strict": null,
     "response_content_types": [
       "application/json"
     ],
