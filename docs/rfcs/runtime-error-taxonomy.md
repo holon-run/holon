@@ -43,8 +43,10 @@ read lock failure or a transaction failure with a confirmed rollback is
 certainty is `storage/runtime_db_locked`, with retry disabled until its original
 outcome is inspected. An indeterminate COMMIT or rollback remains
 `storage/runtime_db_outcome_unknown` and takes precedence over any nested busy
-error. These classifications never replay external commands or a completed
-business callback.
+error. A `SQLITE_FULL` transaction failure with a confirmed rollback is
+`storage/runtime_db_full` and retryable after storage space is available. These
+classifications never replay external commands or a completed business
+callback.
 Recovery errors report the recovery transaction's certainty; that certainty
 cannot establish absence of the original business receipt or release its
 frozen command descriptor.

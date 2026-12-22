@@ -168,7 +168,10 @@ pub(crate) fn describe_message_error(error: &AnyhowError) -> RuntimeErrorDescrip
     if descriptor.domain == RuntimeErrorDomain::Storage
         && matches!(
             descriptor.code.as_str(),
-            "runtime_db_busy" | "runtime_db_locked" | "runtime_db_outcome_unknown"
+            "runtime_db_busy"
+                | "runtime_db_locked"
+                | "runtime_db_full"
+                | "runtime_db_outcome_unknown"
         )
     {
         // Only static storage labels, result codes, and outcome facts cross
