@@ -177,8 +177,10 @@ impl InboxStore {
         Ok((unread_count, entries))
     }
 
-    /// Fetch one bounded metadata page. A requested ACK affects the owner's
-    /// unfiltered prefix, regardless of the filters applied to the page.
+    /// Fetch one bounded metadata page. An omitted `after_position` starts at
+    /// the retained floor; an explicit cursor below the floor reports a gap.
+    /// A requested ACK affects the owner's unfiltered prefix, regardless of
+    /// the filters applied to the page.
     pub fn read_entries(
         &mut self,
         owner: &str,
@@ -213,7 +215,8 @@ impl InboxStore {
                 head_position: head,
             });
         }
-        validate_floor(query.after_position, floor)?;
+        let after = query.after_position.unwrap_or(floor);
+        validate_floor(after, floor)?;
         let acked_count = match query.ack_through {
             Some(position) => ack_prefix(&tx, owner, position, head, &stamp(now))?,
             None => 0,
@@ -222,10 +225,10 @@ impl InboxStore {
         let mut page = ReadPage {
             entries: Vec::new(),
             last_position: None,
-            next_after_position: query.after_position,
+            next_after_position: after,
             has_more: false,
         };
-        if query.after_position < head {
+        if after < head {
             let mut sql = format!(
                 "SELECT {ENTRY_COLUMNS} FROM inbox_entries e
                  WHERE e.owner_agent_id = ?1 AND e.position > ?2
@@ -240,7 +243,7 @@ impl InboxStore {
             let mut stmt = tx.prepare(&sql)?;
             let mut rows = stmt.query(params![
                 owner,
-                query.after_position,
+                after,
                 query.binding_id,
                 query.group_key,
                 limit + 1,

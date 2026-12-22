@@ -825,7 +825,7 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
     }
     if spec.operation_id == "listInboxEntries" {
         parameters.extend([
-            json!({"name": "after_position", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}}),
+            json!({"name": "after_position", "in": "query", "description": "Exclusive cursor. Defaults to the current retained floor; an explicit value below the floor returns 409 gap_detected.", "schema": {"type": "integer", "minimum": 0}}),
             json!({"name": "binding_id", "in": "query", "schema": {"type": "string"}}),
             json!({"name": "group_key", "in": "query", "schema": {"type": "string"}}),
             json!({"name": "group_by_key", "in": "query", "schema": {"type": "boolean", "default": false}}),

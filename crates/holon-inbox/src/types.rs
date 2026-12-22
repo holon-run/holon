@@ -473,7 +473,8 @@ pub struct EntryDetail {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadQuery<'a> {
-    pub after_position: u64,
+    /// Exclusive cursor. `None` starts at the agent's current `retained_floor_position`.
+    pub after_position: Option<u64>,
     pub binding_id: Option<&'a str>,
     pub group_key: Option<&'a str>,
     pub group_by_key: bool,
