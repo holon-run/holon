@@ -7,10 +7,10 @@ their public URLs must be deployed and verified separately before submission.
 # Google Play internal testing
 
 The **Android Play internal testing** workflow is a separate, manual publishing
-entry point. It downloads an already published stable GitHub Release's signed
-AAB, verifies its checksums, metadata and pinned signing certificate, then uploads
-it to `run.holon.android` on the `internal` track. It does not rebuild the app,
-publish on tag pushes, or allow selecting production/open/closed tracks.
+entry point. It builds a signed candidate from the selected `main` revision,
+verifies its metadata and pinned signing certificate, then uploads it to
+`run.holon.android` on the `internal` track. It does not require a GitHub
+Release, publish on tag pushes, or allow selecting production/open/closed tracks.
 The existing [signing and release workflow](./RELEASING.md) stays build-only.
 
 ## One-time setup
@@ -103,9 +103,9 @@ updates the internal track.
 
 1. Choose **Actions → Android Play internal testing → Run workflow**, using the
    `main` branch.
-2. Set `version` to a published stable tag, for example `vX.Y.Z`. Draft and
-   prerelease GitHub Releases are rejected, as are bundles with incorrect
-   metadata, checksums or signing identity.
+2. Set `version` to an unused candidate newer than the source `Cargo.toml`
+   version, for example `v0.64.2`. The workflow updates the checkout version
+   only for the build, then rejects incorrect metadata or signing identity.
 3. Choose `draft` (the default) to save the internal release without making it
    available to testers, or `completed` to release to internal testers only.
    Apps still in draft setup may only accept draft releases. No production
@@ -116,8 +116,9 @@ updates the internal track.
 
 Do not upload a versionCode already uploaded manually or by a previous API run.
 For the first manually uploaded bundle, finish its draft in Console rather than
-running this upload workflow on the same tag again. Subsequent uploads use the
-next Holon release; never repackage changed code under an existing version.
+running this upload workflow on the same version again. Subsequent uploads use
+the next candidate version; never repackage changed code under an existing
+version.
 
 Concurrent runs are serialized and are not cancelled mid-upload. If upload or
 commit fails, inspect Play Console before retrying: the bundle/versionCode may

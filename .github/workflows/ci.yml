@@ -26,6 +26,7 @@ on:
       - "scripts/package-ios-archive.sh"
       - "apps/ios/**"
       - ".github/workflows/android-release.yml"
+      - ".github/workflows/android-play-internal.yml"
       - ".github/workflows/release.yml"
       - "scripts/*android-release*"
       - "packages/client-wire-kotlin/**"
@@ -89,6 +90,7 @@ on:
       - "scripts/package-ios-archive.sh"
       - "apps/ios/**"
       - ".github/workflows/android-release.yml"
+      - ".github/workflows/android-play-internal.yml"
       - ".github/workflows/release.yml"
       - "scripts/*android-release*"
       - "packages/client-wire-kotlin/**"
@@ -272,6 +274,7 @@ jobs:
             android:
               - 'apps/android/**'
               - '.github/workflows/android-release.yml'
+              - '.github/workflows/android-play-internal.yml'
               - '.github/workflows/release.yml'
               - 'scripts/*android-release*'
               - 'packages/client-wire-kotlin/**'

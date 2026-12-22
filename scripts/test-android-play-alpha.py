@@ -399,6 +399,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("group: android-play-upload", upload)
         internal = (ROOT / ".github/workflows/android-play-internal.yml").read_text()
         self.assertIn("group: android-play-upload", internal)
+        self.assertIn("Prepare Internal candidate version", internal)
+        self.assertIn("python3 scripts/android-play-alpha.py prepare", internal)
+        self.assertNotIn("releases/tags/", internal)
+        self.assertNotIn("gh release download", internal)
         self.assertNotIn("cancel-in-progress: true", upload)
 
 
