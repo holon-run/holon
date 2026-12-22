@@ -392,6 +392,20 @@ pub enum PublicAgentError {
         agent_id: String,
         reason: String,
     },
+    IrreversibleCleanupStarted {
+        agent_id: String,
+        deletion_id: String,
+        phase: crate::types::AgentDeletionPhase,
+    },
+    StaleRepairEvidence {
+        agent_id: String,
+        reason: String,
+    },
+    DeletionRepairBlocked {
+        agent_id: String,
+        blockers: Vec<String>,
+        reason: String,
+    },
     RenameForbidden {
         agent_id: String,
         reason: String,
@@ -431,6 +445,19 @@ impl std::fmt::Display for PublicAgentError {
             Self::DeleteForbidden { agent_id, reason } => {
                 write!(f, "agent {} cannot be deleted: {}", agent_id, reason)
             }
+            Self::IrreversibleCleanupStarted {
+                agent_id,
+                deletion_id,
+                phase,
+            } => write!(f, "agent {agent_id} deletion {deletion_id} crossed the irreversible cleanup boundary at phase {phase:?}; abandon is rejected"),
+            Self::StaleRepairEvidence { agent_id, reason } => {
+                write!(f, "deletion repair evidence for agent {agent_id} is stale: {reason}")
+            }
+            Self::DeletionRepairBlocked {
+                agent_id,
+                blockers,
+                reason,
+            } => write!(f, "deletion repair for agent {agent_id} is blocked ({blockers:?}): {reason}"),
             Self::RenameForbidden { agent_id, reason } => {
                 write!(f, "agent {} cannot be renamed: {}", agent_id, reason)
             }

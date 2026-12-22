@@ -900,6 +900,99 @@ impl RuntimeHost {
             .contains_key(agent_id)
     }
 
+    /// Read-only inspection for historical deletion limbo. Records a
+    /// structured audit row for the dry-run verdict but never mutates identity,
+    /// deletion, queue, task, or workspace state.
+    pub async fn inspect_deletion_repair(
+        &self,
+        agent_id: &str,
+        operator: &str,
+    ) -> std::result::Result<crate::types::AgentDeletionRepairResponse, PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let runtime_present = !self.deletion_runtime_absent(agent_id).await;
+        let result = self.runtime_db().agent_deletions().inspect_deletion_repair(
+            agent_id,
+            operator,
+            runtime_present,
+        );
+        match result {
+            Ok(Some(response)) => Ok(response),
+            Ok(None) => Err(PublicAgentError::DeletionRepairBlocked {
+                agent_id: agent_id.to_owned(),
+                blockers: vec!["not_in_historical_limbo".into()],
+                reason: "agent is not in historical deletion limbo or a stopped repairable deletion state".into(),
+            }),
+            Err(error) => Err(self.map_deletion_repair_error(agent_id, error)),
+        }
+    }
+
+    /// Explicit repair/reconcile. Dry-run (the default) has no state side
+    /// effect beyond the required audit row; apply requires the full evidence
+    /// snapshot plus the dry-run confirmation token and fails closed on any
+    /// mismatch, active runtime, unsettled Workspace handoff, or residue.
+    pub async fn apply_deletion_repair(
+        &self,
+        agent_id: &str,
+        operator: &str,
+        request: &crate::types::AgentDeletionRepairRequest,
+    ) -> std::result::Result<crate::types::AgentDeletionRepairResponse, PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
+        let _bootstrap_guard = bootstrap_lock.lock().await;
+        let _reservations = self
+            .reserve_agent_mutations(&[agent_id.to_string()])
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        let runtime_present = !self.deletion_runtime_absent(agent_id).await;
+        let result = self.runtime_db().agent_deletions().apply_deletion_repair(
+            agent_id,
+            operator,
+            runtime_present,
+            request,
+        );
+        match result {
+            Ok(response) => {
+                if response.applied && !response.idempotent {
+                    self.notify_deletion_coordinator();
+                }
+                Ok(response)
+            }
+            Err(error) => Err(self.map_deletion_repair_error(agent_id, error)),
+        }
+    }
+
+    fn map_deletion_repair_error(&self, agent_id: &str, error: anyhow::Error) -> PublicAgentError {
+        if let Some(kind) = crate::runtime_db::agent_deletion_repair::deletion_repair_error(&error)
+        {
+            return match kind {
+                crate::runtime_db::agent_deletion_repair::DeletionRepairError::NotFound {
+                    ..
+                } => PublicAgentError::NotFound {
+                    agent_id: agent_id.to_owned(),
+                },
+                crate::runtime_db::agent_deletion_repair::DeletionRepairError::Stale {
+                    reason,
+                    ..
+                } => PublicAgentError::StaleRepairEvidence {
+                    agent_id: agent_id.to_owned(),
+                    reason: reason.clone(),
+                },
+                crate::runtime_db::agent_deletion_repair::DeletionRepairError::Blocked {
+                    blockers,
+                    reason,
+                    ..
+                } => PublicAgentError::DeletionRepairBlocked {
+                    agent_id: agent_id.to_owned(),
+                    blockers: blockers.clone(),
+                    reason: reason.clone(),
+                },
+            };
+        }
+        PublicAgentError::Runtime(error)
+    }
+
     /// Read-only preflight for explicit handoff policy migration
     /// (`policy_version 1 -> 2`) on a paused pre-handoff Workspace deletion
     /// job (#5602). Zero writes, wakes, or runtime loads.
@@ -1132,6 +1225,15 @@ impl RuntimeHost {
                                 agent_id,
                             } => PublicAgentError::NotFound {
                                 agent_id: agent_id.clone(),
+                            },
+                            crate::runtime_db::repositories::AgentDeletionAbandonConflict::IrreversibleCleanupStarted {
+                                agent_id,
+                                deletion_id,
+                                phase,
+                            } => PublicAgentError::IrreversibleCleanupStarted {
+                                agent_id: agent_id.clone(),
+                                deletion_id: deletion_id.clone(),
+                                phase: *phase,
                             },
                             conflict => PublicAgentError::DeleteForbidden {
                                 agent_id: agent_id.to_string(),

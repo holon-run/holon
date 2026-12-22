@@ -2387,6 +2387,44 @@ impl AgentDeletionRepository<'_> {
         })
     }
 
+    pub(crate) fn history_limbo_diagnostic(
+        &self,
+        agent_id: &str,
+        runtime_present: bool,
+    ) -> Result<Option<crate::types::AgentHistoryLimboDiagnostic>> {
+        super::agent_deletion_repair::history_limbo_diagnostic(self.db, agent_id, runtime_present)
+    }
+
+    pub(crate) fn inspect_deletion_repair(
+        &self,
+        agent_id: &str,
+        operator: &str,
+        runtime_present: bool,
+    ) -> Result<Option<crate::types::AgentDeletionRepairResponse>> {
+        super::agent_deletion_repair::inspect_deletion_repair(
+            self.db,
+            agent_id,
+            operator,
+            runtime_present,
+        )
+    }
+
+    pub(crate) fn apply_deletion_repair(
+        &self,
+        agent_id: &str,
+        operator: &str,
+        runtime_present: bool,
+        request: &crate::types::AgentDeletionRepairRequest,
+    ) -> Result<crate::types::AgentDeletionRepairResponse> {
+        super::agent_deletion_repair::apply_deletion_repair(
+            self.db,
+            agent_id,
+            operator,
+            runtime_present,
+            request,
+        )
+    }
+
     pub fn begin(
         &self,
         agent_id: &str,

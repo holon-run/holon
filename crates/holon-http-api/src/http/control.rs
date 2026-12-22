@@ -1780,6 +1780,46 @@ pub async fn resolve_agent_deletion(
     }))
 }
 
+/// Read-only inspection for historical deletion limbo. Audit-only dry-run;
+/// never mutates identity, deletion, queue, task, or workspace state.
+pub async fn inspect_agent_deletion_repair(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
+    let operator = operator_principal(admission);
+    let response = state
+        .host
+        .inspect_deletion_repair(&agent_id, &operator)
+        .await
+        .map_err(agent_access_error)?;
+    Ok(Json(response))
+}
+
+/// Explicit repair/reconcile for historical deletion limbo. Defaults to
+/// dry-run; `apply=true` requires the exact evidence snapshot plus the
+/// dry-run confirmation token and fails closed on blockers or stale evidence.
+pub async fn apply_agent_deletion_repair(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<holon_domain::AgentDeletionRepairRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
+    let operator = operator_principal(admission);
+    let response = state
+        .host
+        .apply_deletion_repair(&agent_id, &operator, &request)
+        .await
+        .map_err(agent_access_error)?;
+    Ok(Json(response))
+}
+
 fn operator_principal(admission: super::ControlAdmission) -> String {
     match admission {
         super::ControlAdmission::TrustedLocal => "trusted_local_operator".to_owned(),
