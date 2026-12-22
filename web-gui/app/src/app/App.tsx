@@ -596,11 +596,26 @@ export function App() {
     );
   }, [route, selectedAgentId, selectedAgent, sidebarRoster]);
 
+  const pendingSidebarSelectionRef = useRef<string | undefined>(undefined);
+  const lastAutoLocatedSelectionRef = useRef<string | undefined>(undefined);
+
   // Opening a subagent should make its parent subtree visible before trying
   // to locate the row. This keeps the selected conversation reachable even
   // when activity sorting or folded-subagent pagination changed the list.
   useLayoutEffect(() => {
-    if (route !== "agent" || !selectedAgentId || !selectedSidebarRootId) return;
+    if (route !== "agent" || !selectedAgentId) {
+      pendingSidebarSelectionRef.current = undefined;
+      lastAutoLocatedSelectionRef.current = undefined;
+      return;
+    }
+
+    const selectionChanged = lastAutoLocatedSelectionRef.current !== selectedAgentId;
+    if (selectionChanged) {
+      lastAutoLocatedSelectionRef.current = selectedAgentId;
+      pendingSidebarSelectionRef.current = selectedAgentId;
+    }
+    if (pendingSidebarSelectionRef.current !== selectedAgentId || !selectedSidebarRootId) return;
+
     const group = sidebarRoster.roots.find((entry) => entry.root.id === selectedSidebarRootId);
     if (!group) return;
 
@@ -609,19 +624,21 @@ export function App() {
       visibleLimit: subagentLimitByRootId[selectedSidebarRootId] ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT,
       navCompact: navCollapsed && !mobileNavOpen,
     });
-    if (subtree.subtreeCollapsed && !subtree.lockedOpenByFilter) {
+    if (selectionChanged && subtree.subtreeCollapsed && !subtree.lockedOpenByFilter) {
       setSubtreeOpenByRootId((current) => ({ ...current, [selectedSidebarRootId]: true }));
     }
 
-    const foldedIndex = group.foldedChildren.findIndex((entry) => entry.item.agentId === selectedAgentId);
-    if (foldedIndex >= 0) {
-      const requiredLimit = group.activeChildren.length + foldedIndex + 1;
-      const currentLimit = subagentLimitByRootId[selectedSidebarRootId] ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT;
-      if (currentLimit < requiredLimit) {
-        setSubagentLimitByRootId((current) => ({
-          ...current,
-          [selectedSidebarRootId]: requiredLimit,
-        }));
+    if (selectionChanged) {
+      const foldedIndex = group.foldedChildren.findIndex((entry) => entry.item.agentId === selectedAgentId);
+      if (foldedIndex >= 0) {
+        const requiredLimit = group.activeChildren.length + foldedIndex + 1;
+        const currentLimit = subagentLimitByRootId[selectedSidebarRootId] ?? SIDEBAR_SUBAGENT_INITIAL_LIMIT;
+        if (currentLimit < requiredLimit) {
+          setSubagentLimitByRootId((current) => ({
+            ...current,
+            [selectedSidebarRootId]: requiredLimit,
+          }));
+        }
       }
     }
 
@@ -630,6 +647,7 @@ export function App() {
     );
     if (target) {
       target.scrollIntoView({ block: "center" });
+      pendingSidebarSelectionRef.current = undefined;
       return;
     }
 
@@ -640,6 +658,7 @@ export function App() {
       selectedAgentId !== selectedSidebarRootId
       && group.foldedCount > 0
       && !group.foldedState?.loading
+      && !group.foldedState?.error
       && (!group.foldedState?.loaded || group.foldedState.stale)
     ) {
       void loadFoldedSubagents(selectedSidebarRootId, { limit: 100 });
@@ -1580,9 +1599,10 @@ export function App() {
                   fromAgentId: selectedAgent.directSupervisorAgentId ?? undefined,
                 });
                 setAgentFilter("");
+                setSidebarWorkspaceFilter(ALL_WORKSPACES_FILTER);
               }}
             >
-              <span className="current-agent-shortcut-label">{t("quickSwitcher.currentAgent")}</span>
+              <span className="current-agent-shortcut-label">{t("shortcuts.currentAgent")}</span>
               <strong>{selectedAgent.name ?? selectedAgent.id}</strong>
             </button>
           ) : null}
