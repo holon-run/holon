@@ -186,6 +186,7 @@ pub(crate) fn prepare_original_input_recovery_with_task_candidate_tx(
         None,
         SnapshotLoadAccess::PublishCoverage,
         Some(candidate),
+        None,
     )
 }
 
@@ -348,6 +349,7 @@ pub(in crate::runtime_db) fn prepare_child_terminal_input_recovery_tx(
 }
 
 /// Rebuild from existing qualifications without reserving SQLite's writer.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_input_with_scheduling_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -358,7 +360,7 @@ pub(crate) fn load_input_with_scheduling_tx(
     scheduling: &crate::runtime::resident_scheduling::SchedulingCaptureRequest,
     liveness: ScopeLiveness,
 ) -> Result<PreparedInputRead> {
-    prepare_input_domains_inner_tx(
+    prepare_input_domains_with_task_candidate_tx(
         tx,
         scope,
         state,
@@ -371,6 +373,40 @@ pub(crate) fn load_input_with_scheduling_tx(
         None,
         Some(scheduling),
         SnapshotLoadAccess::ReadOnly,
+        None,
+        None,
+    )
+}
+
+/// Rebuild from existing qualifications with explicit preparation attribution
+/// (e.g. `OwnerChange` vs `ValidatedRecovery`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_input_with_scheduling_for_source_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    state: &AgentState,
+    request: &InputEvidenceLoadRequest,
+    recent_episode_limit: usize,
+    budget: &InputEvidenceBudgetLedger,
+    scheduling: &crate::runtime::resident_scheduling::SchedulingCaptureRequest,
+    liveness: ScopeLiveness,
+    source: super::input_evidence_snapshot::InputPreparationSource,
+) -> Result<PreparedInputRead> {
+    prepare_input_domains_with_task_candidate_tx(
+        tx,
+        scope,
+        state,
+        request,
+        recent_episode_limit,
+        budget,
+        liveness,
+        None,
+        None,
+        None,
+        Some(scheduling),
+        SnapshotLoadAccess::ReadOnly,
+        None,
+        Some(source),
     )
 }
 
@@ -481,6 +517,7 @@ fn prepare_input_domains_inner_tx(
         scheduling_capture,
         access,
         None,
+        None,
     )
 }
 
@@ -499,6 +536,7 @@ fn prepare_input_domains_with_task_candidate_tx(
     scheduling_capture: Option<&crate::runtime::resident_scheduling::SchedulingCaptureRequest>,
     access: SnapshotLoadAccess,
     task_candidate: Option<super::task_recovery::TaskRecoveryCandidate>,
+    source_override: Option<super::input_evidence_snapshot::InputPreparationSource>,
 ) -> Result<PreparedInputRead> {
     let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
     let facts = scope_read.facts();
@@ -689,8 +727,13 @@ fn prepare_input_domains_with_task_candidate_tx(
             prepare_input_evidence_with_scope_read_tx(tx, scope, request, liveness, scope_read)?
         }
         SnapshotLoadAccess::ReadOnly => {
-            super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
-                tx, scope, request, liveness, scope_read,
+            super::input_evidence_snapshot::load_input_evidence_with_scope_read_for_source_tx(
+                tx,
+                scope,
+                request,
+                liveness,
+                scope_read,
+                source_override,
             )?
         }
     };

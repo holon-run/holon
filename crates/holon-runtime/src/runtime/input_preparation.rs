@@ -28,6 +28,32 @@ pub(crate) enum InputPreparationCause {
     ExistingAdmissionCleanup,
 }
 
+impl InputPreparationCause {
+    pub(crate) fn read_label(self) -> &'static str {
+        match self {
+            Self::ValidatedRecovery => "input_preparation.validated_recovery",
+            Self::OwnerChange => "input_preparation.owner_change",
+            Self::ExistingAdmissionCleanup => "input_preparation.existing_admission_cleanup",
+        }
+    }
+
+    pub(crate) fn attribution_source(
+        self,
+    ) -> crate::runtime_db::input_evidence_snapshot::InputPreparationSource {
+        match self {
+            Self::ValidatedRecovery => {
+                crate::runtime_db::input_evidence_snapshot::InputPreparationSource::ValidatedRecovery
+            }
+            Self::OwnerChange => {
+                crate::runtime_db::input_evidence_snapshot::InputPreparationSource::OwnerChange
+            }
+            Self::ExistingAdmissionCleanup => {
+                crate::runtime_db::input_evidence_snapshot::InputPreparationSource::Generic
+            }
+        }
+    }
+}
+
 pub(crate) struct PreparedInputDomains {
     pub original_token: PublicationToken,
     pub facts: ContextScopeFacts,
@@ -210,17 +236,19 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
             identity_incarnation=scope.identity_incarnation, ?cause)
         .entered();
         let started = std::time::Instant::now();
-        let result = db.read_for_preparation(|tx| {
-            let prepared = crate::runtime_db::input_preparation::load_input_with_scheduling_tx(
-                tx,
-                &scope,
-                &published.state,
-                request,
-                recent_episode_limit,
-                budget,
-                scheduling,
-                liveness,
-            )?;
+        let result = db.read_for_preparation_labelled(cause.read_label(), |tx| {
+            let prepared =
+                crate::runtime_db::input_preparation::load_input_with_scheduling_for_source_tx(
+                    tx,
+                    &scope,
+                    &published.state,
+                    request,
+                    recent_episode_limit,
+                    budget,
+                    scheduling,
+                    liveness,
+                    cause.attribution_source(),
+                )?;
             Ok((prepared, current_query(tx)?))
         });
         tracing::trace!(
@@ -290,7 +318,8 @@ pub(super) fn read_owner_input<T>(
     liveness: super::versioned_domain::ScopeLiveness,
     mut observe: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    let mut loaded = db.read_for_preparation(&mut observe);
+    let mut loaded =
+        db.read_for_preparation_labelled("input_preparation.read_owner_input", &mut observe);
     if loaded
         .as_ref()
         .err()
@@ -307,7 +336,8 @@ pub(super) fn read_owner_input<T>(
                 )
             },
         )?;
-        loaded = db.read_for_preparation(&mut observe);
+        loaded =
+            db.read_for_preparation_labelled("input_preparation.read_owner_input", &mut observe);
     }
     loaded
 }

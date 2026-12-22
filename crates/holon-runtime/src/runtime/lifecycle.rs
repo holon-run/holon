@@ -1466,14 +1466,7 @@ impl RuntimeHandle {
         }
 
         let model_state = self.model_state_for(&next_state);
-        {
-            let mut guard = self.begin_mutation().await?;
-            guard.state.model_override = Some(model_override);
-            guard.state.model_override_reasoning_effort = reasoning_effort;
-            guard.state.model_override_service_tier = service_tier;
-            guard.persist_state(&self.inner.storage).await?;
-        }
-        self.append_audit_event(
+        let audit = AuditEvent::legacy(
             if turn_in_progress {
                 "agent_model_override_requested"
             } else {
@@ -1484,8 +1477,14 @@ impl RuntimeHandle {
                 &model_state,
                 turn_in_progress,
             )),
-        )
-        .await?;
+        );
+        {
+            let mut guard = self.begin_mutation().await?;
+            guard.state.model_override = Some(model_override);
+            guard.state.model_override_reasoning_effort = reasoning_effort;
+            guard.state.model_override_service_tier = service_tier;
+            guard.persist_control_state_with_audit(audit).await?;
+        }
         Ok(model_state)
     }
 
@@ -1500,14 +1499,7 @@ impl RuntimeHandle {
         }
 
         let model_state = self.model_state_for(&next_state);
-        {
-            let mut guard = self.begin_mutation().await?;
-            guard.state.model_override = None;
-            guard.state.model_override_reasoning_effort = None;
-            guard.state.model_override_service_tier = None;
-            guard.persist_state(&self.inner.storage).await?;
-        }
-        self.append_audit_event(
+        let audit = AuditEvent::legacy(
             if turn_in_progress {
                 "agent_model_override_clear_requested"
             } else {
@@ -1518,8 +1510,14 @@ impl RuntimeHandle {
                 &model_state,
                 turn_in_progress,
             )),
-        )
-        .await?;
+        );
+        {
+            let mut guard = self.begin_mutation().await?;
+            guard.state.model_override = None;
+            guard.state.model_override_reasoning_effort = None;
+            guard.state.model_override_service_tier = None;
+            guard.persist_control_state_with_audit(audit).await?;
+        }
         Ok(model_state)
     }
 

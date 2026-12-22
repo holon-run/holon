@@ -969,6 +969,27 @@ impl RuntimeDb {
         })
     }
 
+    /// Canonical preparation read with an explicit diagnostic label so slow-read
+    /// warnings report the preparation cause rather than `unlabelled`.
+    #[track_caller]
+    pub(crate) fn read_for_preparation_labelled<T>(
+        &self,
+        label: &'static str,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let origin =
+            read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
+        blocking::at_blocking_boundary(|| {
+            self.preparation_readers.with_read_at(origin, |connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(value)
+            })
+        })
+    }
+
     /// Check a preparation fact without blocking an async worker or requiring
     /// an ordinary reader. Use `read_for_preparation` for multi-query snapshots.
     #[track_caller]

@@ -856,3 +856,89 @@ fn resolve_enter_cwd_accepts_contained_paths_and_rejects_escapes() {
         );
     }
 }
+
+#[tokio::test]
+async fn model_override_set_and_clear_coalesce_state_and_audit_into_single_write_turn() {
+    use crate::runtime::tests::support::{context_config, CountingProvider};
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let provider = Arc::new(CountingProvider {
+        calls: Mutex::new(0),
+        reply: "unused",
+    });
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider,
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+
+    {
+        let mut guard = runtime.inner.agent.lock().await;
+        guard.state.current_run_id = Some("run-1".into());
+        guard.persist_state(&runtime.inner.storage).unwrap();
+    }
+
+    let writer = runtime
+        .inner
+        .runtime_db
+        .reader_pool_writer_weak_for_tests()
+        .upgrade()
+        .unwrap();
+    let model_override = crate::config::ModelRouteRef::parse("unconfigured@default/model").unwrap();
+    let before_set = writer.write_channel_admissions_for_tests().unwrap();
+    let updated = runtime
+        .set_model_override_with_service_tier(model_override.clone(), Some("high".into()), None)
+        .await
+        .unwrap();
+    let after_set = writer.write_channel_admissions_for_tests().unwrap();
+    assert_eq!(
+        after_set - before_set,
+        1,
+        "set_model_override should persist state and audit in one write-queue turn"
+    );
+    assert_eq!(updated.override_model, Some(model_override));
+    assert_eq!(updated.override_reasoning_effort.as_deref(), Some("high"));
+
+    let audit_after_set = runtime
+        .inner
+        .runtime_db
+        .audit_events()
+        .recent(Some("default"), 10)
+        .unwrap();
+    assert!(
+        audit_after_set
+            .iter()
+            .any(|event| event.kind == "agent_model_override_requested"),
+        "expected agent_model_override_requested audit event"
+    );
+
+    let cleared = runtime.clear_model_override().await.unwrap();
+    let after_clear = writer.write_channel_admissions_for_tests().unwrap();
+    assert_eq!(
+        after_clear - after_set,
+        1,
+        "clear_model_override should persist state and audit in one write-queue turn"
+    );
+    assert_eq!(cleared.override_model, None);
+    assert_eq!(cleared.override_reasoning_effort, None);
+
+    let audit_after_clear = runtime
+        .inner
+        .runtime_db
+        .audit_events()
+        .recent(Some("default"), 10)
+        .unwrap();
+    assert!(
+        audit_after_clear
+            .iter()
+            .any(|event| event.kind == "agent_model_override_clear_requested"),
+        "expected agent_model_override_clear_requested audit event"
+    );
+}
