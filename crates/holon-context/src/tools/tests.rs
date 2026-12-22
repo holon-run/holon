@@ -180,7 +180,7 @@ fn test_exec_command_and_holon_cli_invariants() {
         .contains("holon workspace worktree create | remove"));
     assert!(cli
         .content
-        .contains("holon agent get | list --parent self | create | delete | enqueue"));
+        .contains("holon agent get | list --supervisor self | list --parent self | list --all | create | delete | enqueue"));
     assert!(cli.content.contains("holon work-item list | get"));
     assert!(cli
         .content
