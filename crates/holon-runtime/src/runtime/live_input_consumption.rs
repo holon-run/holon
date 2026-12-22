@@ -118,6 +118,16 @@ impl RuntimeHandle {
                 if !selected.contains(reply_id)
                     && !turn.input_message_ids.iter().any(|id| id == reply_id)
                 {
+                    if !matches!(
+                        crate::runtime_db::queue_source::selected_pending_source_tx(
+                            read.tx,
+                            &read.scope,
+                            reply_id,
+                        )?,
+                        crate::runtime_db::queue_source::PendingSourceRead::Verified(_)
+                    ) {
+                        continue;
+                    }
                     let Some(reply) = read.shared_message(reply_id)? else {
                         continue;
                     };
