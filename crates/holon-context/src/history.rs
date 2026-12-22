@@ -851,11 +851,44 @@ fn render_captured_turn(
         lines.push(render_recent_turn_input_line(trigger_message, mode));
     }
 
-    let (execution_sequence, has_execution_sequence, sequence_brief_ids) =
+    let (execution_sequence, has_execution_sequence, sequence_brief_ids, rendered_tool_ids) =
         render_captured_execution_sequence(record, index, mode);
     if has_execution_sequence {
         lines.push("  - execution sequence:".to_string());
         lines.extend(execution_sequence);
+    }
+
+    let related_tools = record
+        .tool_execution_ids
+        .iter()
+        .filter_map(|id| {
+            index
+                .tools_by_id
+                .get(id.as_str())
+                .copied()
+                .filter(|tool| turn_record_owns_object(record, tool.turn_id.as_deref()))
+        })
+        .collect::<Vec<_>>();
+    let rolled_up_tools = match mode {
+        RecentTurnProjectionMode::Older => related_tools.clone(),
+        RecentTurnProjectionMode::Nearby => related_tools
+            .iter()
+            .copied()
+            .filter(|tool| !rendered_tool_ids.contains(tool.id.as_str()))
+            .collect(),
+        RecentTurnProjectionMode::Continuity => Vec::new(),
+    };
+    if !rolled_up_tools.is_empty() {
+        lines.push(match mode {
+            RecentTurnProjectionMode::Older => "  - tool execution rollup:".to_string(),
+            RecentTurnProjectionMode::Nearby => "  - earlier tool execution rollup:".to_string(),
+            RecentTurnProjectionMode::Continuity => unreachable!(),
+        });
+        lines.extend(
+            render_recent_tool_execution_rollup(&rolled_up_tools)
+                .into_iter()
+                .map(|tool| format!("    {tool}")),
+        );
     }
 
     if !has_execution_sequence {
@@ -914,17 +947,6 @@ fn render_captured_turn(
     }
 
     if !has_execution_sequence {
-        let related_tools = record
-            .tool_execution_ids
-            .iter()
-            .filter_map(|id| {
-                index
-                    .tools_by_id
-                    .get(id.as_str())
-                    .copied()
-                    .filter(|tool| turn_record_owns_object(record, tool.turn_id.as_deref()))
-            })
-            .collect::<Vec<_>>();
         if !related_tools.is_empty() {
             lines.push("  - tool executions:".to_string());
             lines.extend(
@@ -951,7 +973,7 @@ pub fn render_turn_execution_sequence(
         CapturedRecords::from_slice(&tools),
         CapturedRecords::from_slice(&transcript),
     );
-    let (rendered, has_execution_sequence, _) =
+    let (rendered, has_execution_sequence, _, _) =
         render_captured_execution_sequence(record, &index, mode);
     (rendered, has_execution_sequence)
 }
@@ -960,17 +982,46 @@ fn render_captured_execution_sequence<'a>(
     record: &TurnRecord,
     index: &HistoryRenderIndex<'a>,
     mode: RecentTurnProjectionMode,
-) -> (Vec<String>, bool, HashSet<&'a str>) {
+) -> (Vec<String>, bool, HashSet<&'a str>, HashSet<&'a str>) {
     let mut rendered = Vec::new();
     let mut rendered_tool_ids = BTreeSet::new();
     let mut sequence_brief_ids = HashSet::new();
     let turn_entries = index.turn_transcript(record).collect::<Vec<_>>();
+    let nearby_rounds = if mode == RecentTurnProjectionMode::Nearby {
+        turn_entries
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                TranscriptEntryKind::AssistantRound | TranscriptEntryKind::ToolResults => {
+                    entry.round
+                }
+                _ => None,
+            })
+            .rev()
+            .take(2)
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
     let last_projectable_assistant_round_id = turn_entries
         .iter()
         .rev()
         .find(|entry| is_projectable_assistant_round(entry))
         .map(|entry| entry.id.as_str());
-    for entry in turn_entries {
+    for (entry_index, entry) in turn_entries.iter().enumerate() {
+        if mode == RecentTurnProjectionMode::Nearby
+            && entry
+                .round
+                .is_some_and(|round| !nearby_rounds.contains(&round))
+        {
+            continue;
+        }
+        if mode == RecentTurnProjectionMode::Older
+            && !(entry.kind == TranscriptEntryKind::AssistantRound
+                && is_projectable_assistant_round(entry)
+                && Some(entry.id.as_str()) == last_projectable_assistant_round_id)
+        {
+            continue;
+        }
         match entry.kind {
             TranscriptEntryKind::AssistantRound if is_projectable_assistant_round(entry) => {
                 if let Some(text) = assistant_round_text_preview(entry) {
@@ -979,7 +1030,9 @@ fn render_captured_execution_sequence<'a>(
                         sequence_brief_ids.insert(brief.id.as_str());
                     }
                     let is_final_reply = finalizing_brief.is_some()
-                        || last_projectable_assistant_round_id == Some(entry.id.as_str());
+                        || last_projectable_assistant_round_id == Some(entry.id.as_str())
+                        || (mode == RecentTurnProjectionMode::Older
+                            && entry_index + 1 == turn_entries.len());
                     let limit = match mode {
                         RecentTurnProjectionMode::Continuity if is_final_reply => 4800,
                         RecentTurnProjectionMode::Continuity => 1200,
@@ -1072,7 +1125,12 @@ fn render_captured_execution_sequence<'a>(
             )
         }));
     }
-    (rendered, has_execution_sequence, sequence_brief_ids)
+    (
+        rendered,
+        has_execution_sequence,
+        sequence_brief_ids,
+        rendered_tool_ids.into_iter().collect(),
+    )
 }
 
 fn render_current_continuation_turn_record_projection_from_snapshot(

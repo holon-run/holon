@@ -48,7 +48,7 @@ impl Default for ContextConfig {
             max_relevant_episodes: 3,
             turn_projection_budget_ratio: 0.30,
             turn_projection_min_budget: 4096,
-            turn_projection_max_budget: 64000,
+            turn_projection_max_budget: 16_000,
             callback_base_url: String::new(),
         }
     }
