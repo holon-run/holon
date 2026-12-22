@@ -115,7 +115,6 @@ async fn runtime_time_uses_execution_clock_and_appends_across_midnight() {
     });
     let config = ContextConfig {
         prompt_budget_estimated_tokens: 100_000,
-        turn_projection_min_budget: 64_000,
         compaction_trigger_estimated_tokens: 100_000,
         ..context_config()
     };
