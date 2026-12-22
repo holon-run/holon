@@ -80,8 +80,10 @@ mod task_monitor_read_tests;
 #[cfg(holon_lib_test_shard = "d")]
 #[cfg(test)]
 mod task_observability_tests;
+pub(crate) mod task_result_wake;
 mod task_status_metadata;
 mod task_stop_phases;
+pub(crate) use task_result_wake::TaskResultWakeTarget;
 mod task_stop_worktree;
 pub(crate) use task_stop_worktree::TaskStopWorktreeCleanupObserved;
 mod task_stop_supervisor;
@@ -583,6 +585,8 @@ pub(crate) struct HostInner {
     runtime_recovery_rx: Mutex<Option<mpsc::UnboundedReceiver<RuntimeRecoveryNotice>>>,
     runtime_recovery_token: CancellationToken,
     runtime_recovery_handle: Mutex<Option<JoinHandle<()>>>,
+    task_result_wakes: std::sync::Mutex<std::collections::VecDeque<TaskResultWakeTarget>>,
+    task_result_wake_coordinator: Mutex<Option<JoinHandle<()>>>,
     config_reload_requested_generation: AtomicU64,
     config_reload_completed_generation: AtomicU64,
     config_reload_state: AtomicU8,
