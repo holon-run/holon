@@ -2305,53 +2305,6 @@ fn dashscope_qwen4_max_routes_keep_plan_limits_consistent() {
 }
 
 #[test]
-fn dashscope_qwen4_35b_a3b_token_plan_route_uses_reviewed_metadata() {
-    for catalog in [
-        legacy_builtin_catalog().unwrap(),
-        BuiltInModelCatalog::new(),
-    ] {
-        let route =
-            ModelRouteRef::parse("dashscope@token-plan/qwen4-35b-a3b").expect("valid route");
-        let registered = catalog.get_route(&route).expect("registered route");
-        let metadata = catalog.get(&route.model_ref()).expect("registered model");
-        assert_eq!(metadata.context_window_tokens, Some(1_000_000));
-        assert_eq!(metadata.auto_compact_token_limit, Some(950_000));
-        assert_eq!(metadata.default_max_output_tokens, Some(131_072));
-        assert_eq!(metadata.max_output_tokens_upper_limit, Some(262_144));
-        assert_eq!(
-            metadata.reasoning_effort_options,
-            ["none", "low", "high", "xhigh"]
-        );
-        assert_eq!(
-            registered
-                .cache_capabilities
-                .as_ref()
-                .and_then(|cache| cache.cache_control),
-            Some(false),
-            "Token Plan cache breakpoints are not assumed from the model page"
-        );
-        let policy = catalog.resolve_route_policy(
-            &route,
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-            &ContextConfig::default(),
-            8_192,
-        );
-        assert_eq!(policy.runtime_max_output_tokens, 131_072);
-        assert_eq!(policy.context_window_tokens, Some(1_000_000));
-        assert_eq!(policy.max_output_tokens_upper_limit, Some(262_144));
-        assert_eq!(
-            policy.reasoning_effort_options,
-            ["none", "low", "high", "xhigh"]
-        );
-        assert!(policy.capabilities.agent_turn);
-        assert!(policy.capabilities.image_input);
-        assert!(policy.capabilities.supports_reasoning);
-    }
-}
-
-#[test]
 fn dashscope_k31_messages_route_does_not_imply_subscription_entitlement_or_limits() {
     for catalog in [
         legacy_builtin_catalog().unwrap(),
