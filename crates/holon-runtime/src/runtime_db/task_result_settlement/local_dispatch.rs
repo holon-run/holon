@@ -328,3 +328,201 @@ pub(super) fn source_was_locally_rejected_tx(
     }
     Ok(false)
 }
+
+/// A `caller_admitted` row whose replay source was locally dispatch-rejected and
+/// is still explicitly paused (no rearm, no live owner). Only this strictly
+/// matched shape may be finalized during DeleteAgent cleanup or bounded repair;
+/// the ordinary recovery loop and obligation classifier never settle it.
+pub(crate) fn is_paused_provider_dispatch_rejected_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    if record.state != TaskResultSettlementState::CallerAdmitted
+        || record.recovery_paused_at.is_none()
+        || record.deferred_reason.as_deref() != Some("provider_dispatch_rejected")
+        || record.next_recheck_at.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(source_was_locally_rejected_tx(tx, record)?)
+}
+
+/// Finalize one strictly matched, unrecoverable paused row in the caller's
+/// transaction. The row is re-read and fenced by identity, state, pause marker
+/// and the unchanged local-rejection witness before the single conditional
+/// update, so repeats and concurrent cleanups are idempotent.
+
+pub(crate) fn reconcile_provider_dispatch_rejected_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    result_identity: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let expected = super::recovery_budget::by_identity_tx(tx, result_identity)?
+        .filter(|record| record.agent_id == agent_id)
+        .filter(|record| {
+            record.state == TaskResultSettlementState::CallerAdmitted
+                && record.recovery_paused_at.is_some()
+                && record.deferred_reason.as_deref() == Some("provider_dispatch_rejected")
+                && record.next_recheck_at.is_none()
+        });
+    let Some(mut record) = expected else {
+        return Ok(false);
+    };
+    if !is_paused_provider_dispatch_rejected_tx(tx, &record)?
+        || !record_matches_durable_task_tx(tx, &record)?
+    {
+        return Ok(false);
+    }
+    if latest_for_message_tx(tx, &record.message_id)?.as_ref() != Some(&record) {
+        return Ok(false);
+    }
+    // Verify the queue/turn/attempt/result identity before the conditional
+    // update; partially missing evidence is retained rather than settled.
+    let Some(activation_id) = record.activation_id.as_deref() else {
+        return Ok(false);
+    };
+    let Some(attempt) = reply_admission_attempt_tx(tx, &record.agent_id, activation_id)? else {
+        return Ok(false);
+    };
+    if attempt.source_message_id.as_deref() != Some(record.message_id.as_str())
+        || attempt.agent_id != record.agent_id
+    {
+        return Ok(false);
+    }
+    let prior_state = record.state;
+    let prior_disposition = record.disposition;
+    record.state = TaskResultSettlementState::Settled;
+    record.disposition = Some(TaskResultSettlementDisposition::InterruptedReplaySourceFinal);
+    record.settled_at = Some(now);
+    record.updated_at = now;
+    record.next_recheck_at = None;
+    let changed = tx.execute(
+        "UPDATE task_result_settlements
+         SET state = ?2, disposition = ?3, settled_at = ?4, updated_at = ?5,
+             next_recheck_at = NULL, payload_json = ?6
+         WHERE result_identity = ?1
+           AND agent_id = ?7
+           AND state = 'caller_admitted'
+           AND recovery_paused_at IS NOT NULL
+           AND deferred_reason = 'provider_dispatch_rejected'
+           AND next_recheck_at IS NULL",
+        params![
+            record.result_identity,
+            record.state.as_str(),
+            record
+                .disposition
+                .map(TaskResultSettlementDisposition::as_str),
+            timestamp(now),
+            timestamp(now),
+            serde_json::to_string(&record)?,
+            agent_id,
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let mut event = crate::types::AuditEvent::legacy(
+        "task_result_provider_dispatch_recovery_reconciled",
+        serde_json::json!({
+            "agent_id": agent_id,
+            "reason": reason,
+            "result_identity": record.result_identity,
+            "task_id": record.task_id,
+            "work_item_id": record.work_item_id,
+            "message_id": record.message_id,
+            "activation_id": record.activation_id,
+            "recovery_epoch": record.recovery_epoch,
+            "prior_state": prior_state.as_str(),
+            "prior_disposition": prior_disposition.map(|d| d.as_str()),
+            "new_state": record.state.as_str(),
+            "new_disposition": record.disposition.map(|d| d.as_str()),
+            "settled_at": timestamp(now),
+        }),
+    );
+    event.created_at = now;
+    crate::runtime_db::evidence::append_audit_event_tx(tx, Some(agent_id), &event)?;
+    Ok(true)
+}
+
+/// Strict predicate for the final DeleteAgent cleanup gate: only paused
+/// provider-dispatch-rejected rows settle; every other unsettled category
+/// keeps blocking deletion.
+pub(crate) fn final_cleanup_reconcilable_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    result_identity: &str,
+) -> Result<bool> {
+    let Some(record) = super::recovery_budget::by_identity_tx(tx, result_identity)?
+        .filter(|record| record.agent_id == agent_id)
+    else {
+        return Ok(false);
+    };
+    if !is_paused_provider_dispatch_rejected_tx(tx, &record)?
+        || !record_matches_durable_task_tx(tx, &record)?
+    {
+        return Ok(false);
+    }
+    Ok(latest_for_message_tx(tx, &record.message_id)?.as_ref() == Some(&record))
+}
+
+/// Idempotent re-check of one row right before deletion commits.
+pub(crate) fn final_cleanup_reconcile_row_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    result_identity: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if !final_cleanup_reconcilable_tx(tx, agent_id, result_identity)? {
+        return Ok(false);
+    }
+    reconcile_provider_dispatch_rejected_tx(
+        tx,
+        agent_id,
+        result_identity,
+        "delete_agent_cleanup",
+        now,
+    )
+}
+
+/// Bounded, idempotent repair of legacy paused rows for one target agent.
+/// Never touches active/recoverable rows; returns settled identities and
+/// blockers retained because they do not satisfy the strict predicate.
+pub(crate) struct ProviderDispatchRepairReport {
+    pub settled: Vec<String>,
+    pub retained: Vec<String>,
+}
+
+pub(crate) fn repair_provider_dispatch_rejected_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> Result<ProviderDispatchRepairReport> {
+    let mut statement = tx.prepare(
+        "SELECT result_identity FROM task_result_settlements
+         WHERE agent_id = ?1 AND state = 'caller_admitted'
+           AND recovery_paused_at IS NOT NULL
+           AND deferred_reason = 'provider_dispatch_rejected'
+           AND next_recheck_at IS NULL
+         ORDER BY created_at ASC, result_identity ASC LIMIT ?2",
+    )?;
+    let rows: Vec<String> = statement
+        .query_map(params![agent_id, limit as i64], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(statement);
+    let mut report = ProviderDispatchRepairReport {
+        settled: Vec::new(),
+        retained: Vec::new(),
+    };
+    for identity in rows {
+        if reconcile_provider_dispatch_rejected_tx(tx, agent_id, &identity, "bounded_repair", now)?
+        {
+            report.settled.push(identity);
+        } else {
+            report.retained.push(identity);
+        }
+    }
+    Ok(report)
+}

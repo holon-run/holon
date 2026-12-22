@@ -1379,3 +1379,129 @@ fn local_dispatch_pause_does_not_bypass_task_or_canonical_attachment_fences() {
         );
     }
 }
+
+#[test]
+fn paused_provider_dispatch_rejected_row_is_reconciled_only_by_strict_reconciliation() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    let parked = latest(&db, &original);
+    assert!(parked.recovery_paused_at.is_some());
+    assert!(parked.next_recheck_at.is_none());
+
+    // Ordinary recovery loop must keep it paused and never auto-settle it.
+    assert_eq!(
+        db.transaction(|tx| classify_obligation_tx(tx, &parked, None, Some("work-a")))
+            .unwrap(),
+        TaskResultObligation::Paused,
+    );
+
+    let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+    assert!(db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::is_paused_provider_dispatch_rejected_tx(
+                tx, &parked,
+            )
+        })
+        .unwrap());
+
+    // A row whose pause marker is missing is not reconciled.
+    let mut unpaused = parked.clone();
+    unpaused.recovery_paused_at = None;
+    db.transaction(|tx| update_tx(tx, &unpaused)).unwrap();
+    assert!(!db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::reconcile_provider_dispatch_rejected_tx(
+                tx,
+                "agent-a",
+                &parked.result_identity,
+                "unit_cleanup",
+                now,
+            )
+        })
+        .unwrap());
+    let still = latest(&db, &original);
+    assert_eq!(still.state, TaskResultSettlementState::CallerAdmitted);
+
+    // Restore the strict pause shape and reconcile exactly once.
+    db.transaction(|tx| update_tx(tx, &parked)).unwrap();
+    assert!(db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::reconcile_provider_dispatch_rejected_tx(
+                tx,
+                "agent-a",
+                &parked.result_identity,
+                "unit_cleanup",
+                now,
+            )
+        })
+        .unwrap());
+    let settled = latest(&db, &original);
+    assert_eq!(settled.state, TaskResultSettlementState::Settled);
+    assert_eq!(
+        settled.disposition,
+        Some(TaskResultSettlementDisposition::InterruptedReplaySourceFinal)
+    );
+
+    // Repeating reconciliation is idempotent and does not duplicate audit.
+    assert!(!db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::reconcile_provider_dispatch_rejected_tx(
+                tx,
+                "agent-a",
+                &parked.result_identity,
+                "unit_cleanup",
+                now,
+            )
+        })
+        .unwrap());
+    let audits: i64 = db
+        .with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE kind = 'task_result_provider_dispatch_recovery_reconciled'
+                   AND agent_id = 'agent-a'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(audits, 1);
+}
+
+#[test]
+fn bounded_repair_settles_matching_rows_and_retains_mismatched_ones() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    let parked = latest(&db, &original);
+    let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+
+    // Repair only looks at paused rows, so a matching row settles.
+    let report = db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::repair_provider_dispatch_rejected_tx(
+                tx, "agent-a", 32, now,
+            )
+        })
+        .unwrap();
+    assert_eq!(report.settled, vec![parked.result_identity.clone()]);
+    assert!(report.retained.is_empty());
+    assert_eq!(
+        latest(&db, &original).state,
+        TaskResultSettlementState::Settled
+    );
+
+    // Re-running repair is idempotent.
+    let again = db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::repair_provider_dispatch_rejected_tx(
+                tx, "agent-a", 32, now,
+            )
+        })
+        .unwrap();
+    assert!(again.settled.is_empty());
+    assert!(again.retained.is_empty());
+}

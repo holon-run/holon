@@ -358,6 +358,12 @@ pub(crate) fn settle_execution(
                 upsert_queue_entry_tx(tx, &queue)?;
             }
         }
+        // Every other deletion prerequisite has already been cleared by the
+        // caller before this final cleanup runs. Rows parked by a local
+        // provider dispatch rejection name an unrecoverable replay source and
+        // are finalized idempotently here with an independent audit. Every
+        // other unsettled row keeps the normal owner-closed cleanup below; the
+        // global `pending_result_settlement` blocker stays unchanged.
         let activations = {
             let mut statement = tx.prepare(
                 "SELECT DISTINCT activation_id FROM task_result_settlements
@@ -369,13 +375,41 @@ pub(crate) fn settle_execution(
             activations
         };
         for activation in activations {
-            settle_activation_tx(
-                tx,
-                agent_id,
-                &activation,
-                TaskResultSettlementDisposition::OwnerClosed,
-                now,
-            )?;
+            let identities = {
+                let mut statement = tx.prepare(
+                    "SELECT result_identity FROM task_result_settlements
+                     WHERE agent_id = ?1 AND activation_id = ?2
+                       AND state = 'caller_admitted'",
+                )?;
+                let rows = statement
+                    .query_map(params![agent_id, activation], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let mut unreconciled = false;
+            for identity in identities {
+                if crate::runtime_db::task_result_settlement::
+                    reconcile_provider_dispatch_rejected_tx(
+                        tx,
+                        agent_id,
+                        &identity,
+                        "delete_agent_cleanup",
+                        now,
+                    )?
+                {
+                    continue;
+                }
+                unreconciled = true;
+            }
+            if unreconciled {
+                settle_activation_tx(
+                    tx,
+                    agent_id,
+                    &activation,
+                    TaskResultSettlementDisposition::OwnerClosed,
+                    now,
+                )?;
+            }
         }
         for mut state in payloads::<AgentState>(tx, "agent_states", agent_id)? {
             ensure!(state.id == agent_id, "runtime state ownership mismatch");

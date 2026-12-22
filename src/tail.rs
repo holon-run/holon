@@ -494,7 +494,7 @@ async fn observe_inner<W: AsyncWrite + Unpin>(
             let oldest = page.activities.iter().map(activity_seq).min();
             if page.has_more {
                 if let Some(previous) = state.activity_heads.get(&turn_id) {
-                    if !oldest.is_some_and(|first| first <= *previous) {
+                    if oldest.is_none_or(|first| first > *previous) {
                         state.reset_reason = Some("activity_gap".into());
                         return Ok(RESET_REQUIRED);
                     }
