@@ -691,14 +691,17 @@ pub fn write_human<W: Write>(envelope: &DaemonEnvelope, out: &mut W) -> std::io:
         writeln!(out, "error: {} (code: {})", error.message, error.code)?;
         writeln!(out, "next: {}", next_action(error))?;
     }
-    if let (Some(data), error) = (&envelope.data, &envelope.error) {
-        for line in human_detail_lines(&envelope.command, data) {
-            writeln!(out, "{line}")?;
+    match (&envelope.data, &envelope.error) {
+        (Some(data), error) => {
+            for line in human_detail_lines(&envelope.command, data) {
+                writeln!(out, "{line}")?;
+            }
+            if let Some(error) = error {
+                writeln!(out, "error: {} (code: {})", error.message, error.code)?;
+                writeln!(out, "next: {}", next_action(error))?;
+            }
         }
-        if let Some(error) = error {
-            writeln!(out, "error: {} (code: {})", error.message, error.code)?;
-            writeln!(out, "next: {}", next_action(error))?;
-        }
+        (None, _) => {}
     }
     Ok(())
 }
@@ -1054,7 +1057,9 @@ fn redact_urls(text: &str) -> String {
 
 fn redact_url_token(token: &str) -> String {
     let mut out = String::new();
-    let authority_end = token.find(['/', '?', '#']).unwrap_or(token.len());
+    let authority_end = token
+        .find(|character| matches!(character, '/' | '?' | '#'))
+        .unwrap_or(token.len());
     let (authority, remainder) = token.split_at(authority_end);
     match authority.rfind('@') {
         Some(at) => {
@@ -1066,7 +1071,9 @@ fn redact_url_token(token: &str) -> String {
     if remainder.is_empty() {
         return out;
     }
-    let path_end = remainder.find(['?', '#']).unwrap_or(remainder.len());
+    let path_end = remainder
+        .find(|character| matches!(character, '?' | '#'))
+        .unwrap_or(remainder.len());
     out.push_str(&remainder[..path_end]);
     if path_end < remainder.len() {
         out.push_str(REDACTED);

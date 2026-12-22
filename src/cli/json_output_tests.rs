@@ -37,7 +37,7 @@ fn json_flag_is_global_across_the_command_tree() {
         &["holon", "timer", "get", "timer-1", "--output", "json"][..],
     ] {
         assert!(
-            !parse(argv).json,
+            !parse(&argv).json,
             "{argv:?} should not request JSON implicitly"
         );
     }

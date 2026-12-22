@@ -1505,3 +1505,31 @@ fn bounded_repair_settles_matching_rows_and_retains_mismatched_ones() {
     assert!(again.settled.is_empty());
     assert!(again.retained.is_empty());
 }
+
+#[test]
+fn safe_cleanup_does_not_block_on_reconcilable_provider_dispatch_pause() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    db.transaction(|tx| {
+        let mut state = crate::types::AgentState::new("agent-a");
+        state.status = crate::types::AgentStatus::AwakeIdle;
+        super::super::super::evidence::upsert_agent_state_tx(tx, &state)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let blocker = db
+        .transaction(|tx| {
+            Ok(super::super::super::reclamation::parent_cleanup_blocker_tx(
+                tx, "agent-a",
+            )?)
+        })
+        .unwrap();
+    assert!(blocker.is_none(), "safe cleanup remained blocked");
+    assert_eq!(
+        latest(&db, &original).state,
+        TaskResultSettlementState::CallerAdmitted
+    );
+}
