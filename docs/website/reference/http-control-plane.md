@@ -1180,9 +1180,11 @@ Returns `head_position`, `retained_floor_position`, `eligible_wake_position`,
 
 **`GET /api/control/agents/:id/inbox/entries`** — Page inbox entries
 
-Returns a bounded page (`limit` 1–200, default 50). Supports `after_position`,
-`binding_id`, `group_key`, `group_by_key`, and `include_acked`. Returns `409
-gap_detected` if `after_position` falls below `retained_floor_position`.
+Returns a bounded page (`limit` 1–200, default 50). Supports optional
+`after_position` (exclusive cursor; omitting it starts at
+`retained_floor_position`, while an explicit value below
+`retained_floor_position` returns `409 gap_detected`), `binding_id`,
+`group_key`, `group_by_key`, and `include_acked`.
 
 **`GET /api/control/agents/:id/inbox/entries/:entry_id`** — Read inbox entry detail
 
@@ -1214,7 +1216,9 @@ not prove an operation never occurred.
 **`POST /api/control/agents/:id/inbox/ack`** — Acknowledge inbox entries
 
 Accepts `{"entry_ids": ["..."]}` or `{"through_position": N, "read_next": {...}}`.
-Returns `ok`, `agent_id`, `acked_count`, and optional `page`. Returns `409
+Returns `ok`, `agent_id`, `acked_count`, and optional `page`. In `read_next`, an
+omitted `after_position` defaults to `through_position`, while an explicit
+cursor below `retained_floor_position` returns `409 gap_detected`. Returns `409
 position_beyond_head` if `through_position` exceeds `head_position`.
 
 **`GET /api/control/agents/:id/inbox/webhooks`** — List inbox webhook bindings

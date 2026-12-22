@@ -253,15 +253,43 @@ async fn inbox_pruner_keeps_protected_suffix_and_owner_cursors() {
     assert_eq!(ledger_counts(&path), (4, 4, 6));
     host.with_inbox(|store| {
         assert!(matches!(
-            store.read_entries("alice", ReadQuery::default(), at(24)),
+            store.read_entries(
+                "alice",
+                ReadQuery {
+                    after_position: Some(0),
+                    ..Default::default()
+                },
+                at(24),
+            ),
             Err(InboxError::GapDetected {
                 retained_floor_position: 1
             })
         ));
+        let omitted = store.read_entries(
+            "alice",
+            ReadQuery {
+                include_acked: true,
+                ..Default::default()
+            },
+            at(24),
+        )?;
+        assert_eq!(
+            omitted
+                .entries
+                .iter()
+                .map(|e| e.last_position)
+                .collect::<Vec<_>>(),
+            [2, 3, 4, 5]
+        );
+        assert_eq!(omitted.next_after_position, 5);
+        let bob_empty = store.read_entries("bob", ReadQuery::default(), at(24))?;
+        assert!(bob_empty.entries.is_empty());
+        assert_eq!(bob_empty.last_position, None);
+        assert_eq!(bob_empty.next_after_position, 1);
         let result = store.read_entries(
             "alice",
             ReadQuery {
-                after_position: 1,
+                after_position: Some(1),
                 include_acked: true,
                 ..Default::default()
             },

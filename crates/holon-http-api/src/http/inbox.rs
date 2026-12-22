@@ -32,7 +32,7 @@ type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct InboxReadQuery {
-    /// Exclusive cursor. Defaults to zero on GET, or the acknowledged position with read_next.
+    /// Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.
     after_position: Option<u64>,
     binding_id: Option<String>,
     group_key: Option<String>,
@@ -44,7 +44,7 @@ pub struct InboxReadQuery {
 impl InboxReadQuery {
     fn ledger_query(&self, ack_through: Option<u64>) -> ReadQuery<'_> {
         ReadQuery {
-            after_position: self.after_position.or(ack_through).unwrap_or_default(),
+            after_position: self.after_position.or(ack_through),
             binding_id: self.binding_id.as_deref(),
             group_key: self.group_key.as_deref(),
             group_by_key: self.group_by_key,
@@ -1161,3 +1161,7 @@ pub(super) async fn webhooks_revoke(
         generation: binding.generation,
     }))
 }
+
+#[cfg(test)]
+#[path = "inbox_tests.rs"]
+mod tests;

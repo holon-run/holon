@@ -25824,7 +25824,7 @@
                 "properties": {
                   "after_position": {
                     "default": null,
-                    "description": "Exclusive cursor. Defaults to zero on GET, or the acknowledged position with read_next.",
+                    "description": "Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.",
                     "format": "uint64",
                     "minimum": 0,
                     "type": [
@@ -49209,10 +49209,10 @@
             }
           },
           {
+            "description": "Exclusive cursor. Defaults to the current retained floor; an explicit value below the floor returns 409 gap_detected.",
             "in": "query",
             "name": "after_position",
             "schema": {
-              "default": 0,
               "minimum": 0,
               "type": "integer"
             }

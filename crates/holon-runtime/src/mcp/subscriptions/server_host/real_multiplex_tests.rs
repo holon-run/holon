@@ -394,7 +394,7 @@ async fn read_event_ids(host: &RuntimeHost, agent_id: &str, binding_id: &str) ->
         let page = store.read_entries(
             &owner,
             ReadQuery {
-                after_position: 0,
+                after_position: Some(0),
                 limit: Some(200),
                 include_acked: true,
                 binding_id: Some(&bid),

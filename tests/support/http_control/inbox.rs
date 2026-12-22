@@ -328,11 +328,54 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     assert_eq!(retained["retained_floor_position"], 2);
     assert_eq!(retained["before"], "retention_truncated");
     assert_eq!(retained["after"], "natural_end");
-    let gap = expect_json(get("entries?after_position=1").send().await?, conflict).await?;
-    assert_eq!(gap["code"], "gap_detected");
-    assert_eq!(gap["retained_floor_position"], 2);
+    for query in ["entries", "entries?include_acked=true"] {
+        let omitted = expect_json(get(query).send().await?, ok).await?;
+        assert_eq!(omitted["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(omitted["entries"][0]["latest"]["entry"]["entry_id"], ids[2]);
+        assert_eq!(omitted["entries"][0]["latest"]["entry"]["position"], 3);
+        assert_eq!(omitted["next_after_position"], 3);
+        assert_eq!(omitted["has_more"], false);
+    }
+    let omitted_empty = expect_json(get("entries?group_key=missing").send().await?, ok).await?;
+    assert_eq!(omitted_empty["entries"].as_array().unwrap().len(), 0);
+    assert!(omitted_empty["last_position"].is_null());
+    assert_eq!(omitted_empty["next_after_position"], 2);
+    assert_eq!(omitted_empty["has_more"], false);
+    for cursor in [0, 1] {
+        let gap = expect_json(
+            get(&format!("entries?after_position={cursor}"))
+                .send()
+                .await?,
+            conflict,
+        )
+        .await?;
+        assert_eq!(gap["code"], "gap_detected");
+        assert_eq!(gap["retained_floor_position"], 2);
+    }
     let at_floor = expect_json(get("entries?after_position=2").send().await?, ok).await?;
     assert_eq!(at_floor["next_after_position"], 3);
+    let read_next_at_floor = expect_json(
+        ack(json!({"through_position": 2, "read_next": {}}))
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(read_next_at_floor["acked_count"], 0);
+    assert_eq!(
+        read_next_at_floor["page"]["entries"][0]["latest"]["entry"]["entry_id"],
+        ids[2]
+    );
+    assert_eq!(read_next_at_floor["page"]["next_after_position"], 3);
+    let read_next_below_floor = expect_json(
+        ack(json!({"through_position": 1, "read_next": {}}))
+            .send()
+            .await?,
+        conflict,
+    )
+    .await?;
+    assert_eq!(read_next_below_floor["code"], "gap_detected");
+    assert_eq!(read_next_below_floor["retained_floor_position"], 2);
     let rollback = expect_json(
         ack(json!({"through_position": 3, "read_next":{"after_position": 0}}))
             .send()
@@ -358,6 +401,22 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
         expect_json(get("status").send().await?, ok).await?["unread_count"],
         0
     );
+    let empty_after_ack = expect_json(get("entries").send().await?, ok).await?;
+    assert_eq!(empty_after_ack["entries"].as_array().unwrap().len(), 0);
+    assert!(empty_after_ack["last_position"].is_null());
+    assert_eq!(empty_after_ack["next_after_position"], 2);
+    assert_eq!(empty_after_ack["has_more"], false);
+    let include_acked_after_ack =
+        expect_json(get("entries?include_acked=true").send().await?, ok).await?;
+    assert_eq!(
+        include_acked_after_ack["entries"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        include_acked_after_ack["entries"][0]["latest"]["entry"]["entry_id"],
+        ids[2]
+    );
+    assert_eq!(include_acked_after_ack["next_after_position"], 3);
     server.abort();
     Ok(())
 }

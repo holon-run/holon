@@ -17,7 +17,7 @@ order: 39
 |---|---|
 | `POST /api/inbox/webhooks/:webhook_token` | 公开 capability-token 入口；返回 `202 Accepted` 及 `binding_id`、`disposition`（`inserted`、`duplicate` 或 `coalesced_ping`）、`entry_id` 与 `position` |
 | `GET /api/control/agents/:agent_id/inbox/status` | 返回收件箱水位线、未读条数与字节数、唤醒重试状态及绑定健康状态 |
-| `GET /api/control/agents/:agent_id/inbox/entries` | 分页读取收件箱条目（`after_position`、`binding_id`、`group_key`、`group_by_key`、`include_acked`、`limit` 1–200 默认 50）；游标低于 `retained_floor_position` 时返回 `409 gap_detected` |
+| `GET /api/control/agents/:agent_id/inbox/entries` | 分页读取收件箱条目（可选 `after_position`，省略时默认从 `retained_floor_position` 开始；另支持 `binding_id`、`group_key`、`group_by_key`、`include_acked`、`limit` 1–200 默认 50）；显式游标低于 `retained_floor_position` 时返回 `409 gap_detected` |
 | `GET /api/control/agents/:agent_id/inbox/entries/:entry_id` | 读取单条条目元数据及解码后的载荷（`Cache-Control: no-store`） |
 | `GET /api/control/agents/:agent_id/inbox/context` | 读取同一已记录的会话中锚点前后各至多 50 条（默认 10 条）相邻条目且不确认；边界返回 `more`、`natural_end`、`retention_truncated`（仅 `before`）或 `uncertain`（`position`、`before`、`after`；`Cache-Control: no-store`；条目缺失或已过期时返回 `404`） |
 | `GET /api/control/agents/:agent_id/inbox/lookup` | 按单个精确的结构化业务键（`entity_key` 或 `operation_key`，可选 `after_position`，`limit` 1–200 默认 50）按位置升序查找已保留的投递元数据（包括已确认条目）；低于保留下限时返回 `409 gap_detected`；未命中不证明操作从未发生 |

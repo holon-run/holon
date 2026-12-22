@@ -1039,9 +1039,10 @@ Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 
 **`GET /api/control/agents/:id/inbox/entries`** — 分页读取收件箱条目
 
-返回有界分页（`limit` 为 1–200，默认 50），支持 `after_position`、`binding_id`、
-`group_key`、`group_by_key` 与 `include_acked`。若 `after_position` 低于
-`retained_floor_position`，返回 `409 gap_detected`。
+返回有界分页（`limit` 为 1–200，默认 50），支持可选的 `after_position`
+（排他游标；省略时默认从 `retained_floor_position` 开始，显式游标低于
+`retained_floor_position` 时返回 `409 gap_detected`）、`binding_id`、
+`group_key`、`group_by_key` 与 `include_acked`。
 
 **`GET /api/control/agents/:id/inbox/entries/:entry_id`** — 读取单条收件箱条目详情
 
@@ -1069,8 +1070,10 @@ Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 **`POST /api/control/agents/:id/inbox/ack`** — 确认收件箱条目
 
 接收 `{"entry_ids": ["..."]}` 或 `{"through_position": N, "read_next": {...}}`。返回
-`ok`、`agent_id`、`acked_count` 及可选的 `page`。若 `through_position` 超过
-`head_position`，返回 `409 position_beyond_head`。
+`ok`、`agent_id`、`acked_count` 及可选的 `page`。在 `read_next` 中，省略
+`after_position` 时默认取 `through_position`，显式游标低于 `retained_floor_position`
+时返回 `409 gap_detected`。若 `through_position` 超过 `head_position`，返回
+`409 position_beyond_head`。
 
 **`GET /api/control/agents/:id/inbox/webhooks`** — 列出收件箱 Webhook 绑定
 
