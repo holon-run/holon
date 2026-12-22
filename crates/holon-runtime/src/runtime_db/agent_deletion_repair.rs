@@ -586,6 +586,7 @@ fn find_applied_replay_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     request: &AgentDeletionRepairRequest,
+    runtime_present: bool,
 ) -> Result<Option<AgentDeletionRepairResponse>> {
     let mut statement = tx.prepare(
         "SELECT data_json FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_deletion_repair' ORDER BY created_at DESC LIMIT 100",
@@ -709,7 +710,7 @@ pub(crate) fn apply_deletion_repair(
     db.transaction(|tx| {
         if request.apply {
             if let Some(mut replay) =
-                find_applied_replay_tx(tx, agent_id, request)?
+                find_applied_replay_tx(tx, agent_id, request, runtime_present)?
             {
                 if request.confirmation_token.as_deref()
                     != replay
