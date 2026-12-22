@@ -7817,7 +7817,7 @@ impl<'a> TurnExecution<'a> {
                 ProviderRoundResult::Completed(round) => round,
                 ProviderRoundResult::Terminal(outcome) => return Ok(outcome),
             };
-            match runtime
+            let response_control = runtime
                 .process_provider_response(
                     ProviderResponseContext {
                         agent_id,
@@ -7858,10 +7858,76 @@ impl<'a> TurnExecution<'a> {
                     },
                     provider_round,
                 )
-                .await?
-            {
-                ProviderResponseControl::Continue => {}
-                ProviderResponseControl::Terminal(outcome) => return Ok(outcome),
+                .await?;
+            match response_control {
+                ProviderResponseControl::Continue => {
+                    // Re-check live input at the turn boundary after every
+                    // successful provider round.  Use the next provider round
+                    // so this checkpoint shares the safe point of the
+                    // pre-round checkpoint, and never repeats a batch.
+                    let context_config = runtime.current_context_config().await;
+                    let available_bytes = live_input_budget(
+                        &effective_prompt,
+                        &completed_rounds,
+                        &available_tools,
+                        &context_config,
+                        turn_model
+                            .model
+                            .resolved_policy
+                            .tool_output_truncation_estimated_tokens,
+                        &compaction_constraints,
+                        &active_compaction_cut,
+                    );
+                    let attached = Box::pin(runtime.attach_live_inputs(
+                        agent_id,
+                        round + 1,
+                        available_bytes,
+                        false,
+                    ))
+                    .await?;
+                    if let Some(last) = completed_rounds.last_mut() {
+                        append_follow_up_user_texts(last, attached);
+                    }
+                }
+                ProviderResponseControl::Terminal(outcome) => {
+                    if outcome.prepared_wait_for.is_some()
+                        || outcome.prepared_work_item_completion.is_some()
+                    {
+                        return Ok(outcome);
+                    }
+                    // A terminal response can still have produced a queued
+                    // result while its tools were executing.  Check that
+                    // boundary before persisting the terminal state so the
+                    // result can continue in the same turn.  The pre-round
+                    // checkpoint already used the safe point for this round,
+                    // so only unseen live input is attached here.
+                    let context_config = runtime.current_context_config().await;
+                    let available_bytes = live_input_budget(
+                        &effective_prompt,
+                        &completed_rounds,
+                        &available_tools,
+                        &context_config,
+                        turn_model
+                            .model
+                            .resolved_policy
+                            .tool_output_truncation_estimated_tokens,
+                        &compaction_constraints,
+                        &active_compaction_cut,
+                    );
+                    let attached = Box::pin(runtime.attach_live_inputs(
+                        agent_id,
+                        round + 1,
+                        available_bytes,
+                        false,
+                    ))
+                    .await?;
+                    if attached.is_empty() {
+                        return Ok(outcome);
+                    }
+                    if let Some(last) = completed_rounds.last_mut() {
+                        append_follow_up_user_texts(last, attached);
+                    }
+                }
             }
         }
     }
