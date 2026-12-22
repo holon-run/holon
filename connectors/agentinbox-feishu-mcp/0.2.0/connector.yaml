@@ -1,15 +1,15 @@
 formatVersion: 1
 id: agentinbox-feishu-mcp
-version: 0.1.0
+version: 0.2.0
 name: Feishu / Lark MCP
-summary: Official Feishu / Lark MCP server for live bot mention/chat events and message/attachment tools (@holon-run/agentinbox-plugin-feishu@0.1.0).
+summary: Official Feishu / Lark MCP server for live bot mention/chat events and message/attachment tools (@holon-run/agentinbox-plugin-feishu@0.2.0).
 description: README.md
 protocol: mcp
 transport: stdio
 command: npx
 args:
   - -y
-  - '@holon-run/agentinbox-plugin-feishu@0.1.0'
+  - '@holon-run/agentinbox-plugin-feishu@0.2.0'
 config:
   - name: feishuApiBase
     type: enum

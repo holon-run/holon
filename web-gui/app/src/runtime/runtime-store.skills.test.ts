@@ -162,7 +162,7 @@ describe("Skill catalog freshness and invalidation", () => {
     expect([reads(), reads("agent-a")]).toEqual([3, 3]);
   });
 
-  it("does not reuse a recreated Agent's catalog or merge its old in-flight response", async () => {
+  it("keeps a recreated Agent's catalog visible while replacing it and ignores its old in-flight response", async () => {
     await refreshBoth();
     let finish!: (response: Response) => void;
     read = () => new Promise<Response>((resolve) => { finish = resolve; });
@@ -171,7 +171,11 @@ describe("Skill catalog freshness and invalidation", () => {
     setIncarnation(2);
     read = () => json({ skills: [skill("new-incarnation")] });
     const fresh = useRuntimeStore.getState().refreshAgentSkillCatalog("agent-a", { force: false });
-    expect(useRuntimeStore.getState().agentSkillCatalogByAgentId["agent-a"].catalog).toEqual([]);
+    expect(useRuntimeStore.getState().agentSkillCatalogByAgentId["agent-a"]).toMatchObject({
+      catalog: [expect.objectContaining({ name: "enabled" })],
+      incarnation: 2,
+      stale: true,
+    });
     await fresh;
     finish(json({ skills: [skill("old-incarnation")] }));
     await old;

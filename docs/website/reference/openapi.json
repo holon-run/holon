@@ -17247,6 +17247,25 @@
                 "connector_id": {
                   "type": "string"
                 },
+                "error": {
+                  "description": "Secret-free diagnostic when `synced` is `false`.",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "skipped_operations": {
                   "additionalProperties": {
                     "type": "string"
@@ -25805,7 +25824,7 @@
                 "properties": {
                   "after_position": {
                     "default": null,
-                    "description": "Exclusive cursor. Defaults to zero on GET, or the acknowledged position with read_next.",
+                    "description": "Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.",
                     "format": "uint64",
                     "minimum": 0,
                     "type": [
@@ -47793,7 +47812,7 @@
     },
     "/api/control/agents/{agent_id}/connectors/{connector_id}/sync": {
       "post": {
-        "description": "Refresh the catalog of one enabled connector already bound to the target agent and return one result row. Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.",
+        "description": "Refresh the catalog of one enabled connector already bound to the target agent and return one result row (with a secret-free error object when synced is false). Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.",
         "operationId": "syncAgentConnector",
         "parameters": [
           {
@@ -49190,10 +49209,10 @@
             }
           },
           {
+            "description": "Exclusive cursor. Defaults to the current retained floor; an explicit value below the floor returns 409 gap_detected.",
             "in": "query",
             "name": "after_position",
             "schema": {
-              "default": 0,
               "minimum": 0,
               "type": "integer"
             }
@@ -53455,7 +53474,7 @@
         ]
       },
       "post": {
-        "description": "Refresh the catalogs of enabled connector instances in the daemon and return per-instance results. Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.",
+        "description": "Refresh the catalogs of enabled connector instances in the daemon and return HTTP 200 with per-instance results (each row with synced: false includes a secret-free error object; bulk sync executes targets independently without rolling back successful catalogs). Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.",
         "operationId": "syncConnectors",
         "parameters": [],
         "requestBody": {
@@ -53673,7 +53692,7 @@
         ]
       },
       "put": {
-        "description": "Create or update one connector instance registration and return its sanitized view. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.",
+        "description": "Create or update one connector instance registration and return its sanitized view. Enabled manual MCP stdio connectors validate that the configured command exists and is executable before committing, failing with 400 connector_command_unavailable otherwise. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.",
         "operationId": "ensureConnector",
         "parameters": [
           {
@@ -53741,7 +53760,7 @@
     },
     "/api/control/connectors/{connector_id}/enabled": {
       "put": {
-        "description": "Enable or disable one connector instance without deleting the registration or credential profile. Both changes require shared management admission.",
+        "description": "Enable or disable one connector instance without deleting the registration or credential profile. Enabling a manual MCP stdio connector validates that the configured command exists and is executable before committing, failing with 400 connector_command_unavailable otherwise. Both changes require shared management admission.",
         "operationId": "setConnectorEnabled",
         "parameters": [
           {

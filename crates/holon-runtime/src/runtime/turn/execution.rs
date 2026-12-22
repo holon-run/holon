@@ -1459,7 +1459,7 @@ impl RuntimeHandle {
                             &format!("{agent_id}:{}", attempt.model_ref),
                         )
                     });
-                let identity_key = serde_json::to_string(&identity)?;
+                let identity_key = quota_incident_key(&identity, &attempt.model_ref);
                 let failed_at = self.now().to_rfc3339();
                 let retry_at = recovery_delay_ms.map(|delay| {
                     (self.now()
@@ -7896,7 +7896,7 @@ fn provider_quota_incident_identities_to_resolve(
         return Ok(Vec::new());
     }
 
-    let rate_limit_candidates = timeline
+    let rate_limit_candidates: Vec<(String, String)> = timeline
         .attempts
         .iter()
         .filter(|attempt| {
@@ -7914,10 +7914,15 @@ fn provider_quota_incident_identities_to_resolve(
                         &format!("{agent_id}:{}", attempt.model_ref),
                     )
                 });
-            let identity_key = serde_json::to_string(&identity)?;
-            Ok((identity_key, attempt.model_ref.clone()))
+            Ok(quota_incident_keys(&identity, &attempt.model_ref)
+                .into_iter()
+                .map(|identity_key| (identity_key, attempt.model_ref.clone()))
+                .collect::<Vec<_>>())
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     let mut candidates = rate_limit_candidates;
     if winning_model_ref == timeline.requested_model_ref
         || candidates
@@ -7928,8 +7933,11 @@ fn provider_quota_incident_identities_to_resolve(
             "agent-provider-route",
             &format!("{agent_id}:{winning_model_ref}"),
         );
-        let coarse_identity_key = serde_json::to_string(&coarse_identity)?;
-        candidates.push((coarse_identity_key, winning_model_ref.to_string()));
+        candidates.extend(
+            quota_incident_keys(&coarse_identity, winning_model_ref)
+                .into_iter()
+                .map(|identity_key| (identity_key, winning_model_ref.to_string())),
+        );
     }
     let mut resolved = HashSet::new();
     Ok(candidates
@@ -7945,17 +7953,53 @@ fn provider_quota_clean_success_identities(
 ) -> Result<Vec<(String, String)>> {
     let mut identities = Vec::new();
     if let Some(identity) = provider.quota_identity() {
-        identities.push((serde_json::to_string(&identity)?, model_ref.as_string()));
+        identities.extend(
+            quota_incident_keys(&identity, &model_ref.as_string())
+                .into_iter()
+                .map(|identity_key| (identity_key, model_ref.as_string())),
+        );
     }
     let coarse_identity = ProviderQuotaIdentity::coarse(
         "agent-provider-route",
         &format!("{agent_id}:{}", model_ref.as_string()),
     );
-    identities.push((
-        serde_json::to_string(&coarse_identity)?,
-        model_ref.as_string(),
-    ));
+    identities.extend(
+        quota_incident_keys(&coarse_identity, &model_ref.as_string())
+            .into_iter()
+            .map(|identity_key| (identity_key, model_ref.as_string())),
+    );
     Ok(identities)
+}
+
+fn quota_incident_keys(identity: &ProviderQuotaIdentity, model_ref: &str) -> Vec<String> {
+    let current = quota_incident_key(identity, model_ref);
+    if matches!(
+        identity.confidence,
+        crate::provider::ProviderQuotaIdentityConfidence::Coarse
+    ) {
+        vec![
+            current,
+            serde_json::to_string(identity).expect("quota identity is serializable"),
+        ]
+    } else {
+        vec![current]
+    }
+}
+
+fn quota_incident_key(identity: &ProviderQuotaIdentity, model_ref: &str) -> String {
+    if matches!(
+        identity.confidence,
+        crate::provider::ProviderQuotaIdentityConfidence::Coarse
+    ) {
+        serde_json::json!({
+            "version": 2,
+            "identity": identity,
+            "model_ref": model_ref,
+        })
+        .to_string()
+    } else {
+        serde_json::to_string(identity).expect("quota identity is serializable")
+    }
 }
 
 #[cfg(holon_lib_test_shard = "a")]

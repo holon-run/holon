@@ -1,15 +1,15 @@
 formatVersion: 1
 id: agentinbox-github-mcp
-version: 0.1.0
+version: 0.2.0
 name: GitHub MCP
-summary: Official GitHub MCP server for repository/PR/CI events and review/comment reply tools (@holon-run/agentinbox-plugin-github@0.1.0).
+summary: Official GitHub MCP server for repository/PR/CI events and review/comment reply tools (@holon-run/agentinbox-plugin-github@0.2.0).
 description: README.md
 protocol: mcp
 transport: stdio
 command: npx
 args:
   - -y
-  - '@holon-run/agentinbox-plugin-github@0.1.0'
+  - '@holon-run/agentinbox-plugin-github@0.2.0'
 config:
   - name: githubApiUrl
     type: string

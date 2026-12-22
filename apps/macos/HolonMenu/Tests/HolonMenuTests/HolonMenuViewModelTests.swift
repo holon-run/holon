@@ -485,4 +485,476 @@ final class HolonMenuViewModelTests: XCTestCase {
         viewModel.dismissLastError()
         XCTAssertNil(viewModel.lastError)
     }
+
+    func testConcurrentAndRepeatedBootstrapCallsRunSingleReconciliation() async {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            statusDelay: .milliseconds(25),
+            startDelay: .milliseconds(25)
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(retryDelays: [.milliseconds(10)]),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        let first = Task { await viewModel.bootstrap() }
+        let second = Task { await viewModel.bootstrap() }
+        await first.value
+        await second.value
+        viewModel.stopPolling()
+
+        let commandsAfterConcurrent = await client.recordedCommands()
+        XCTAssertEqual(commandsAfterConcurrent.filter { $0 == .start }.count, 1)
+        XCTAssertEqual(viewModel.status?.state, .running)
+        XCTAssertEqual(viewModel.status?.healthy, true)
+
+        await viewModel.bootstrap()
+        let commandsAfterRepeat = await client.recordedCommands()
+        XCTAssertEqual(commandsAfterRepeat, commandsAfterConcurrent)
+    }
+
+    func testBootstrapRecoversAfterInitialStatusProbeFailure() async {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            statusResults: [
+                .failure(
+                    HolonCLIError.processFailed(
+                        command: ["holon", "daemon", "status", "--json"],
+                        terminationStatus: 1,
+                        stderr: "transient boot error"
+                    )
+                ),
+                .success(stale),
+            ]
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(10), .milliseconds(10)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .status }.count, 2)
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 1)
+        XCTAssertEqual(viewModel.status?.state, .running)
+        XCTAssertEqual(viewModel.status?.healthy, true)
+        XCTAssertNil(viewModel.statusError)
+        XCTAssertNil(viewModel.lastError)
+    }
+
+    func testBootstrapStopsRetryingAfterStatusProbeBudgetExhausted() async {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            fallbackStatusError: HolonCLIError.processFailed(
+                command: ["holon", "daemon", "status", "--json"],
+                terminationStatus: 1,
+                stderr: "daemon unreachable"
+            )
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(5), .milliseconds(5)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .status }.count, 3)
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 0)
+        XCTAssertNil(viewModel.status)
+        XCTAssertNotNil(viewModel.statusError)
+    }
+
+    func testBootstrapRecoversAfterInitialStartFailure() async {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            startResults: [
+                .failure(
+                    HolonCLIError.commandFailed(
+                        code: "daemon_start_failed",
+                        message: "transient start failure",
+                        retryable: true
+                    )
+                ),
+            ]
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(10), .milliseconds(10)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 2)
+        XCTAssertEqual(viewModel.status?.state, .running)
+        XCTAssertEqual(viewModel.status?.healthy, true)
+        XCTAssertNil(viewModel.lastError)
+    }
+
+    func testBootstrapRecoversWhenDaemonBecomesRunningAfterTransientStartFailure() async {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let running = daemonStatus(.running, controlConnectivity: true)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            statusResults: [
+                .success(stale),
+                .success(running),
+            ],
+            startResults: [
+                .failure(
+                    HolonCLIError.commandFailed(
+                        code: "daemon_start_failed",
+                        message: "timed out waiting for healthy runtime",
+                        retryable: true
+                    )
+                ),
+            ]
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(10), .milliseconds(10)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .status }.count, 2)
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 1)
+        XCTAssertEqual(viewModel.status?.state, .running)
+        XCTAssertEqual(viewModel.status?.healthy, true)
+        XCTAssertNil(viewModel.lastError)
+    }
+
+    func testBootstrapCancellationStopsRetriesAndDoesNotStartPolling() async throws {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            fallbackStartError: HolonCLIError.commandFailed(
+                code: "daemon_lease_held",
+                message: "another holon process is holding the daemon lifecycle lock; retry shortly",
+                retryable: true
+            )
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(retryDelays: [.seconds(60)]),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        let task = Task { await viewModel.bootstrap() }
+        for _ in 0..<100 {
+            let commands = await client.recordedCommands()
+            if commands.contains(.start) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        task.cancel()
+        await task.value
+
+        XCTAssertFalse(viewModel.isBootstrapping)
+        XCTAssertFalse(viewModel.isPolling)
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 1)
+    }
+
+    func testBootstrapStopsSafelyOnOccupiedSocketWithoutRetrying() async {
+        var occupied = daemonStatus(.stale, controlConnectivity: false)
+        occupied.message = "control socket is occupied by a non-Holon process"
+        let occupiedMessage =
+            "the control socket is occupied by a non-Holon process; inspect the socket path before clearing it"
+        let client = ScriptedHolonClient(
+            currentStatus: occupied,
+            fallbackStartError: HolonCLIError.commandFailed(
+                code: "daemon_socket_occupied",
+                message: occupiedMessage,
+                retryable: false
+            )
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(10), .milliseconds(10)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 1)
+        XCTAssertEqual(commands.filter { $0 == .restart }.count, 0)
+        XCTAssertEqual(viewModel.status?.state, .stale)
+        XCTAssertEqual(viewModel.lastError, occupiedMessage)
+    }
+
+    func testBootstrapStopsSafelyOnDegradedDaemonWithoutCleanupOrRestart() async {
+        var degraded = daemonStatus(.degraded, controlConnectivity: false)
+        degraded.healthy = false
+        degraded.message = "runtime process is alive, but the control surface is unavailable"
+        let client = ScriptedHolonClient(currentStatus: degraded)
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(10), .milliseconds(10)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .status }.count, 1)
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 0)
+        XCTAssertEqual(commands.filter { $0 == .restart }.count, 0)
+        XCTAssertEqual(viewModel.status?.state, .degraded)
+        XCTAssertEqual(viewModel.status?.healthy, false)
+        XCTAssertEqual(
+            viewModel.status?.message,
+            "runtime process is alive, but the control surface is unavailable"
+        )
+    }
+
+    func testBootstrapStopsSafelyOnControlCredentialsRequiredWithoutRetrying() async {
+        let stale = daemonStatus(.stale, controlConnectivity: false)
+        let client = ScriptedHolonClient(
+            currentStatus: stale,
+            fallbackStartError: HolonCLIError.controlCredentialsRequired
+        )
+        let viewModel = HolonMenuViewModel(
+            client: client,
+            startupRecoveryPolicy: HolonStartupRecoveryPolicy(
+                retryDelays: [.milliseconds(10), .milliseconds(10)]
+            ),
+            pollingIntervalNanoseconds: 60_000_000_000
+        )
+        defer { viewModel.stopLifecycleTasks() }
+
+        await viewModel.bootstrap()
+        viewModel.stopPolling()
+
+        let commands = await client.recordedCommands()
+        XCTAssertEqual(commands.filter { $0 == .start }.count, 1)
+        XCTAssertEqual(
+            viewModel.lastError,
+            HolonCLIError.controlCredentialsRequired.localizedDescription
+        )
+    }
+}
+
+private actor ScriptedHolonClient: HolonDesiredStateClient {
+    enum Command: Equatable, Sendable {
+        case status
+        case start
+        case stop
+        case restart
+        case launchAtLoginEnabled
+        case tailscaleStatus
+        case lanURL
+    }
+
+    private(set) var commands: [Command] = []
+    private var currentStatus: HolonDaemonStatus
+    private var statusQueue: [Result<HolonDaemonStatus, Error>]
+    private var startQueue: [Result<HolonDaemonStatus, Error>]
+    private var restartQueue: [Result<HolonDaemonStatus, Error>]
+    private let fallbackStatusError: Error?
+    private let fallbackStartError: Error?
+    private let statusDelay: Duration?
+    private let startDelay: Duration?
+
+    init(
+        currentStatus: HolonDaemonStatus,
+        statusResults: [Result<HolonDaemonStatus, Error>] = [],
+        startResults: [Result<HolonDaemonStatus, Error>] = [],
+        restartResults: [Result<HolonDaemonStatus, Error>] = [],
+        fallbackStatusError: Error? = nil,
+        fallbackStartError: Error? = nil,
+        statusDelay: Duration? = nil,
+        startDelay: Duration? = nil
+    ) {
+        self.currentStatus = currentStatus
+        self.statusQueue = statusResults
+        self.startQueue = startResults
+        self.restartQueue = restartResults
+        self.fallbackStatusError = fallbackStatusError
+        self.fallbackStartError = fallbackStartError
+        self.statusDelay = statusDelay
+        self.startDelay = startDelay
+    }
+
+    func status() async throws -> HolonDaemonStatus {
+        commands.append(.status)
+        if let statusDelay {
+            try await Task.sleep(for: statusDelay)
+        }
+        if !statusQueue.isEmpty {
+            let value = try statusQueue.removeFirst().get()
+            currentStatus = value
+            return value
+        }
+        if let fallbackStatusError {
+            throw fallbackStatusError
+        }
+        return currentStatus
+    }
+
+    func start() async throws -> HolonDaemonStatus {
+        commands.append(.start)
+        if let startDelay {
+            try await Task.sleep(for: startDelay)
+        }
+        if !startQueue.isEmpty {
+            let value = try startQueue.removeFirst().get()
+            currentStatus = value
+            return value
+        }
+        if let fallbackStartError {
+            throw fallbackStartError
+        }
+        currentStatus.state = .running
+        currentStatus.healthy = true
+        currentStatus.ok = true
+        currentStatus.desiredRunning = true
+        currentStatus.controlConnectivity = true
+        currentStatus.pid = currentStatus.pid ?? 42
+        currentStatus.message = "Holon runtime is running."
+        return currentStatus
+    }
+
+    func stop() async throws -> HolonDaemonStatus {
+        commands.append(.stop)
+        currentStatus.state = .stopped
+        currentStatus.healthy = false
+        currentStatus.ok = true
+        currentStatus.desiredRunning = false
+        currentStatus.controlConnectivity = false
+        currentStatus.message = "Holon runtime is stopped."
+        return currentStatus
+    }
+
+    func restart() async throws -> HolonDaemonStatus {
+        commands.append(.restart)
+        if !restartQueue.isEmpty {
+            let value = try restartQueue.removeFirst().get()
+            currentStatus = value
+            return value
+        }
+        currentStatus.state = .running
+        currentStatus.healthy = true
+        currentStatus.ok = true
+        currentStatus.desiredRunning = true
+        currentStatus.controlConnectivity = true
+        currentStatus.pid = currentStatus.pid ?? 42
+        currentStatus.message = "Holon runtime restarted."
+        return currentStatus
+    }
+
+    func webURL() async throws -> URL {
+        guard let url = currentStatus.webURL else {
+            throw HolonCLIError.invalidWebAddress(currentStatus.httpAddr)
+        }
+        return url
+    }
+
+    func authenticatedWebURL() async throws -> URL {
+        URL(string: "http://127.0.0.1:7878/login#pair=test-ticket")!
+    }
+
+    func pairingURL(for destination: URL) async throws -> URL {
+        URL(string: "\(destination.absoluteString)/login#pair=test-ticket")!
+    }
+
+    func logsURL() async throws -> URL {
+        currentStatus.logURL
+    }
+
+    func launchAtLoginEnabled() async throws -> Bool {
+        commands.append(.launchAtLoginEnabled)
+        return false
+    }
+
+    func setLaunchAtLoginEnabled(_ enabled: Bool) async throws {}
+
+    func installCommandLineTool() async throws -> URL {
+        URL(fileURLWithPath: "/Users/holon/.local/bin/holon")
+    }
+
+    func controlTokenFilePath() async throws -> String? {
+        nil
+    }
+
+    func setControlTokenFilePath(_ path: String) async throws {}
+
+    func tailscaleStatus() async throws -> HolonTailscaleStatus {
+        commands.append(.tailscaleStatus)
+        return HolonTailscaleStatus(
+            state: .connected,
+            hostname: "holon.example.ts.net",
+            serveURL: nil,
+            message: "Tailscale is connected; Serve is not enabled.",
+            statusKnown: true,
+            available: true,
+            connected: true
+        )
+    }
+
+    func enableTailscaleServe() async throws -> HolonTailscaleStatus {
+        try await tailscaleStatus()
+    }
+
+    func disableTailscaleServe() async throws -> HolonTailscaleStatus {
+        try await tailscaleStatus()
+    }
+
+    func lanURL() async throws -> URL? {
+        commands.append(.lanURL)
+        return nil
+    }
+
+    func enableLAN() async throws -> URL {
+        URL(string: "http://192.168.1.20:7878")!
+    }
+
+    func disableLAN() async throws -> HolonDaemonStatus {
+        currentStatus
+    }
+
+    func recordedCommands() -> [Command] {
+        commands
+    }
 }

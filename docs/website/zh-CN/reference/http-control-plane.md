@@ -1039,9 +1039,10 @@ Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 
 **`GET /api/control/agents/:id/inbox/entries`** — 分页读取收件箱条目
 
-返回有界分页（`limit` 为 1–200，默认 50），支持 `after_position`、`binding_id`、
-`group_key`、`group_by_key` 与 `include_acked`。若 `after_position` 低于
-`retained_floor_position`，返回 `409 gap_detected`。
+返回有界分页（`limit` 为 1–200，默认 50），支持可选的 `after_position`
+（排他游标；省略时默认从 `retained_floor_position` 开始，显式游标低于
+`retained_floor_position` 时返回 `409 gap_detected`）、`binding_id`、
+`group_key`、`group_by_key` 与 `include_acked`。
 
 **`GET /api/control/agents/:id/inbox/entries/:entry_id`** — 读取单条收件箱条目详情
 
@@ -1069,8 +1070,10 @@ Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 **`POST /api/control/agents/:id/inbox/ack`** — 确认收件箱条目
 
 接收 `{"entry_ids": ["..."]}` 或 `{"through_position": N, "read_next": {...}}`。返回
-`ok`、`agent_id`、`acked_count` 及可选的 `page`。若 `through_position` 超过
-`head_position`，返回 `409 position_beyond_head`。
+`ok`、`agent_id`、`acked_count` 及可选的 `page`。在 `read_next` 中，省略
+`after_position` 时默认取 `through_position`，显式游标低于 `retained_floor_position`
+时返回 `409 gap_detected`。若 `through_position` 超过 `head_position`，返回
+`409 position_beyond_head`。
 
 **`GET /api/control/agents/:id/inbox/webhooks`** — 列出收件箱 Webhook 绑定
 
@@ -1212,8 +1215,10 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 **`PUT /api/control/connectors/:connector_id`** — 注册或更新连接器实例
 
 创建或更新一个连接器实例的注册，并返回其脱敏视图。请求体包含 transport
-及其专用设置、可选凭据 profile 名称及启用状态。写入同步提交，响应不回显
-端点、环境变量值或凭据。
+及其专用设置、可选凭据 profile 名称及启用状态。对于已启用的手动 MCP `stdio`
+连接器，daemon 在提交前会校验 `program` 是否存在且为可执行文件，不可用时返回
+`400 connector_command_unavailable` 且不落盘（`enabled: false` 允许先保存
+待安装命令的配置）。写入同步提交，响应不回显端点、环境变量值或凭据。
 
 **`DELETE /api/control/connectors/:connector_id`** — 删除连接器实例
 
@@ -1224,7 +1229,9 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 **`PUT /api/control/connectors/:connector_id/enabled`** — 设置连接器实例启用状态
 
 启用或禁用一个连接器实例。禁用会停止新的分发与订阅，但不会删除注册
-或其凭据。这是共享管理写，要求与其他实例写相同的准入。请求体：
+或其凭据。启用手动 MCP `stdio` 连接器时，daemon 会在提交前校验 `program`
+是否存在且可执行，不可用时返回 `400 connector_command_unavailable` 且保持
+禁用状态。这是共享管理写，要求与其他实例写相同的准入。请求体：
 
 ```json
 { "enabled": false }
@@ -1244,11 +1251,12 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 **`POST /api/control/connectors`** — 同步连接器目录
 
-在 daemon 中刷新目录，并在 `instances` 中返回结果。发送 `{}` 同步所有
-已启用实例，或在 JSON 请求体中设置 `connector_id` 同步一个已启用实例。
-每项结果包含 `connector_id`、`synced` 和适用时的 `skipped_operations`。
-要同步特定 Agent 已绑定的连接器，请使用 per-agent 同步路由。共享同步与
-实例写入要求相同的受信管理准入。
+在 daemon 中刷新目录，并返回 HTTP `200` 及 `instances` 逐目标结果。发送 `{}`
+同步所有已启用实例，或在 JSON 请求体中设置 `connector_id` 同步一个已启用实例。
+每项结果包含 `connector_id`、`synced`、适用时的 `skipped_operations`，以及在
+`synced` 为 `false` 时附带的脱敏 `error: { code, message }`。批量同步按目标独立
+执行，成功项不会回滚。要同步特定 Agent 已绑定的连接器，请使用 per-agent 同步路由。
+共享同步与实例写入要求相同的受信管理准入。
 
 以下连接器包路由使用标准控制平面准入。安装、卸载、升级与回滚包会写入
 `connector_package_write` 审计事件。

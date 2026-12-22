@@ -24,11 +24,44 @@ pub use queue_parking::*;
 mod repair_block;
 pub use repair_block::*;
 
-pub(crate) fn quota_scope(identity: &ProviderQuotaIdentity) -> ProviderAdmissionScope {
-    // Preserve the existing incident identity, including confidence.
-    ProviderAdmissionScope::quota_key(
-        serde_json::to_string(identity).expect("quota identity is serializable"),
-    )
+pub(crate) fn quota_scope(
+    identity: &ProviderQuotaIdentity,
+    model_ref: &str,
+) -> ProviderAdmissionScope {
+    let key = if matches!(
+        identity.confidence,
+        crate::provider::ProviderQuotaIdentityConfidence::Coarse
+    ) {
+        serde_json::json!({
+            "version": 2,
+            "identity": identity,
+            "model_ref": model_ref,
+        })
+        .to_string()
+    } else {
+        serde_json::to_string(identity).expect("quota identity is serializable")
+    };
+    ProviderAdmissionScope::quota_key(key)
+}
+
+pub(crate) fn quota_scopes(
+    identity: &ProviderQuotaIdentity,
+    model_ref: &str,
+) -> Vec<ProviderAdmissionScope> {
+    let current = quota_scope(identity, model_ref);
+    if matches!(
+        identity.confidence,
+        crate::provider::ProviderQuotaIdentityConfidence::Coarse
+    ) {
+        vec![
+            current,
+            ProviderAdmissionScope::quota_key(
+                serde_json::to_string(identity).expect("quota identity is serializable"),
+            ),
+        ]
+    } else {
+        vec![current]
+    }
 }
 
 impl RuntimeDb {

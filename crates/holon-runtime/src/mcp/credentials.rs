@@ -465,15 +465,46 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn is_stdio_command_available(program: &str) -> bool {
+pub fn is_stdio_command_available(program: &str) -> bool {
+    if program.is_empty() {
+        return false;
+    }
     let path = Path::new(program);
-    if path.components().count() > 1 || path.is_absolute() {
+    if path.is_absolute()
+        || path.components().count() > 1
+        || program.chars().any(std::path::is_separator)
+    {
         return is_executable_file(path);
     }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
+}
+
+/// Build the secret-free diagnostic for an unavailable stdio command.
+pub fn missing_stdio_command_message(installation_id: &str, program: &str) -> String {
+    format!(
+        "MCP stdio runtime command '{program}' for connector '{installation_id}' \
+         was not found or is not executable on this host; install the required \
+         runtime tool independently (Holon does not install runtime tools or switch \
+         versions automatically)"
+    )
+}
+
+/// Validate that a stdio command exists and is executable on this host.
+pub fn validate_stdio_command_available(
+    installation_id: &str,
+    program: &str,
+) -> Result<(), McpHostError> {
+    if is_stdio_command_available(program) {
+        Ok(())
+    } else {
+        Err(McpHostError::StdioLaunchFailed {
+            kind: StdioLaunchFailureKind::MissingCommand,
+            message: missing_stdio_command_message(installation_id, program),
+        })
+    }
 }
 
 /// Extract the stdio program name (if any) before consuming `McpConnectOptions`.
@@ -498,12 +529,7 @@ pub(crate) fn map_stdio_connect_error(
         McpError::Configuration if !is_stdio_command_available(program) => {
             McpHostError::StdioLaunchFailed {
                 kind: StdioLaunchFailureKind::MissingCommand,
-                message: format!(
-                    "MCP stdio runtime command '{program}' for connector '{installation_id}' \
-                     was not found or is not executable on this host; install the required \
-                     runtime tool independently (Holon does not install runtime tools or switch \
-                     versions automatically)"
-                ),
+                message: missing_stdio_command_message(installation_id, program),
             }
         }
         McpError::Disconnected => McpHostError::StdioLaunchFailed {
@@ -716,3 +742,6 @@ pub(crate) async fn build_connect_options_with_fingerprint(
         credential_fingerprint,
     ))
 }
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod tests;

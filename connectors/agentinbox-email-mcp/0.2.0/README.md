@@ -1,22 +1,23 @@
-# Email MCP (0.1.0)
+# Email MCP (0.2.0)
 
 Official read-only IMAP MCP stdio server definition backed by
-`@holon-run/agentinbox-plugin-email@0.1.0` (`agentinbox-email-mcp`), providing
+`@holon-run/agentinbox-plugin-email@0.2.0` (`agentinbox-email-mcp`), providing
 incoming IMAP mail events, bounded message body reading, and attachment
 inspection/download without enabling outbound mail delivery.
 
 ## Launch command & prerequisites
 
 - **Command**: `npx`
-- **Arguments**: `-y`, `@holon-run/agentinbox-plugin-email@0.1.0`
+- **Arguments**: `-y`, `@holon-run/agentinbox-plugin-email@0.2.0`
 - **Prerequisites**: Node.js (`^22.23.4 || ^24.22.1 || >=26.12.1`) and `npx`
   available on the host `PATH`.
 - **Execution & network notice**: Installing or configuring this definition
   never spawns a subprocess, downloads npm packages, or grants agent tools.
-  Approving launch executes `npx -y @holon-run/agentinbox-plugin-email@0.1.0`
-  directly without a shell; on first launch (or when the npm cache is cold),
-  `npx` may contact the npm registry to download the pinned package and execute
-  local code. Holon never silently upgrades or falls back to another version.
+  Approving launch executes `npx -y @holon-run/agentinbox-plugin-email@0.2.0`
+  directly without a shell from a clean subprocess environment; on first launch
+  (or when the npm cache is cold), `npx` may contact the npm registry to
+  download the pinned package and execute local code. Holon never silently
+  upgrades or falls back to another version.
 
 ## Read-only IMAP boundary
 
@@ -29,8 +30,11 @@ This official preset is strictly **IMAP read-only**:
   pass undeclared configuration keys are rejected by Holon.
 - Only the three read-side tools (`read_message_body`, `inspect_attachment`,
   `download_attachment`) and the `email.message.received` event plane are
-  intended for use; grant `download_attachment` only when an agent explicitly
-  needs to save attachment bytes.
+  exposed; outbound mail tools (`send_text`, `reply_text`) remain disabled.
+  Starting in `0.2.0`, the plugin advertises `download_attachment` by default
+  (writing into the connector's managed temporary directory with bounded
+  default limits); restrict host grants when an agent should only read message
+  metadata and bodies.
 
 ## Configuration & credentials
 
@@ -60,7 +64,7 @@ manual instances are never migrated or rebound automatically.
    does not launch `npx` or grant access):
 
    ```sh
-   holon config connector install agentinbox-email-mcp --version 0.1.0
+   holon config connector install agentinbox-email-mcp --version 0.2.0
    ```
 
 2. **Store a host credential profile with `fields.emailUsername` and
@@ -82,7 +86,7 @@ manual instances are never migrated or rebound automatically.
 
    ```sh
    holon config connector add email-inbox \
-     --package agentinbox-email-mcp@0.1.0 \
+     --package agentinbox-email-mcp@0.2.0 \
      --config emailProvider=imap \
      --config imapHost=imap.example.com \
      --config imapPort=993 \

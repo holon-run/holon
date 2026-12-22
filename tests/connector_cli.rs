@@ -85,6 +85,23 @@ async fn edit(home: &Path, base: &str, args: &[&str]) -> Result<Value> {
     )
 }
 
+async fn edit_failed_json(home: &Path, base: &str, args: &[&str]) -> Result<(Value, String)> {
+    let command = ["config", "connector"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    let output = cli(home, &command, Some(Control::Authenticated(base))).await?;
+    ensure!(
+        !output.status.success(),
+        "{} unexpectedly succeeded",
+        args[0]
+    );
+    let stdout = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("{}: expected JSON stdout on failure", args[0]))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((stdout, stderr))
+}
+
 #[tokio::test]
 async fn config_connector_json_uses_connector_id() -> Result<()> {
     let config = fixture_config()?;
@@ -154,10 +171,23 @@ async fn config_connector_json_uses_connector_id() -> Result<()> {
     assert_eq!(enabled, bound_instance);
 
     // Both sync outcomes identify the connector, without contacting any server.
-    assert_eq!(
-        edit(home, &base, &["sync", connector_id]).await?,
-        json!({ "instances": [{ "connector_id": connector_id, "synced": false }] })
+    let (failed_sync, failed_stderr) =
+        edit_failed_json(home, &base, &["sync", connector_id]).await?;
+    assert_eq!(failed_sync["instances"][0]["connector_id"], connector_id);
+    assert_eq!(failed_sync["instances"][0]["synced"], false);
+    assert!(
+        failed_sync["instances"][0]["error"]["code"]
+            .as_str()
+            .is_some_and(|code| !code.is_empty()),
+        "failed sync must include error code: {failed_sync}"
     );
+    assert!(
+        failed_sync["instances"][0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "failed sync must include error message: {failed_sync}"
+    );
+    assert!(failed_stderr.contains(connector_id), "{failed_stderr}");
     fs::write(
         schema,
         serde_json::to_vec(&json!({
@@ -1658,11 +1688,17 @@ async fn config_connector_custom_package_loads_offline_without_falling_back() ->
         home.join("connector-packages/custom/billing-custom/1.0.0/openapi.yaml"),
         "tampered",
     )?;
-    let synced = edit(home, &base2, &["sync", "billing-custom"]).await?;
+    let (synced, synced_stderr) =
+        edit_failed_json(home, &base2, &["sync", "billing-custom"]).await?;
     assert_eq!(
         synced["instances"][0]["synced"], false,
         "corrupted copy loaded"
     );
+    assert_eq!(
+        synced["instances"][0]["error"]["code"],
+        "source_unavailable"
+    );
+    assert!(synced_stderr.contains("billing-custom"), "{synced_stderr}");
     assert_eq!(
         counter.load(Ordering::SeqCst),
         requests,
@@ -2568,8 +2604,17 @@ async fn mcp_stdio_package_cli_lifecycle_shared_stdio_parity_offline_restart_upg
         .contains("network"));
 
     // Sync BEFORE explicit launch approval fails closed with zero subprocesses.
-    let pre_sync = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
+    let (pre_sync, pre_sync_stderr) =
+        edit_failed_json(home, &base, &["sync", "demo-mcp-inst"]).await?;
     assert_eq!(pre_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        pre_sync["instances"][0]["error"]["code"],
+        "mcp_unsupported_capability"
+    );
+    assert!(
+        pre_sync_stderr.contains("demo-mcp-inst"),
+        "{pre_sync_stderr}"
+    );
     assert!(!marker.exists(), "unapproved MCP package must never spawn");
 
     // 3. Explicit launch approval -> handshake + dynamic tool discovery via sync.
@@ -3134,13 +3179,13 @@ async fn serve_checked_in_s6_phase1_catalog(
     let billing_schema = include_bytes!("../connectors/billing/1.0.0/openapi.yaml").to_vec();
     let billing_readme = include_bytes!("../connectors/billing/1.0.0/README.md").to_vec();
     let github_manifest =
-        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/connector.yaml").to_vec();
+        include_bytes!("../connectors/agentinbox-github-mcp/0.2.0/connector.yaml").to_vec();
     let github_readme =
-        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/README.md").to_vec();
+        include_bytes!("../connectors/agentinbox-github-mcp/0.2.0/README.md").to_vec();
     let email_manifest =
-        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/connector.yaml").to_vec();
+        include_bytes!("../connectors/agentinbox-email-mcp/0.2.0/connector.yaml").to_vec();
     let email_readme =
-        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/README.md").to_vec();
+        include_bytes!("../connectors/agentinbox-email-mcp/0.2.0/README.md").to_vec();
 
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     let mut records = |id: &str, version: &str, list: &[(&str, Vec<u8>)]| -> Vec<Value> {
@@ -3168,7 +3213,7 @@ async fn serve_checked_in_s6_phase1_catalog(
     );
     let github_files = records(
         "agentinbox-github-mcp",
-        "0.1.0",
+        "0.2.0",
         &[
             ("connector.yaml", github_manifest),
             ("README.md", github_readme),
@@ -3176,7 +3221,7 @@ async fn serve_checked_in_s6_phase1_catalog(
     );
     let email_files = records(
         "agentinbox-email-mcp",
-        "0.1.0",
+        "0.2.0",
         &[
             ("connector.yaml", email_manifest),
             ("README.md", email_readme),
@@ -3198,10 +3243,10 @@ async fn serve_checked_in_s6_phase1_catalog(
                 "summary": "Official read-only IMAP email MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"],
                     "config": [
                         {"name": "emailProvider", "type": "enum", "env": "EMAIL_PROVIDER", "required": true, "values": ["imap"], "default": "imap"},
                         {"name": "imapHost", "type": "string", "env": "EMAIL_IMAP_HOST", "required": true},
@@ -3224,10 +3269,10 @@ async fn serve_checked_in_s6_phase1_catalog(
                 "summary": "Official GitHub MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"],
                     "config": [
                         {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
                     ],
@@ -3400,18 +3445,18 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
         vec!["agentinbox-email-mcp", "agentinbox-github-mcp", "billing"]
     );
 
-    // 2. Install pinned 0.1.0 official MCP definitions + Billing OpenAPI regression.
+    // 2. Install pinned 0.2.0 official MCP definitions + Billing OpenAPI regression.
     let gh_installed = edit(
         home,
         &base,
-        &["install", "agentinbox-github-mcp", "--version", "0.1.0"],
+        &["install", "agentinbox-github-mcp", "--version", "0.2.0"],
     )
     .await?;
     assert_eq!(gh_installed["protocol"], "mcp");
     let email_installed = edit(
         home,
         &base,
-        &["install", "agentinbox-email-mcp", "--version", "0.1.0"],
+        &["install", "agentinbox-email-mcp", "--version", "0.2.0"],
     )
     .await?;
     assert_eq!(email_installed["protocol"], "mcp");
@@ -3428,7 +3473,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "github-official",
             "--package",
-            "agentinbox-github-mcp@0.1.0",
+            "agentinbox-github-mcp@0.2.0",
         ],
     )
     .await?;
@@ -3437,7 +3482,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
     assert_eq!(gh_preview["launch_preview"]["command"], "npx");
     assert_eq!(
         gh_preview["launch_preview"]["args"],
-        json!(["-y", "@holon-run/agentinbox-plugin-github@0.1.0"])
+        json!(["-y", "@holon-run/agentinbox-plugin-github@0.2.0"])
     );
     assert!(gh_preview["launch_preview"]["execution_warning"]
         .as_str()
@@ -3453,7 +3498,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "github-official",
             "--package",
-            "agentinbox-github-mcp@0.1.0",
+            "agentinbox-github-mcp@0.2.0",
             "--config",
             "githubApiUrl=http://127.0.0.1:4101",
             "--credential",
@@ -3480,7 +3525,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "email-official",
             "--package",
-            "agentinbox-email-mcp@0.1.0",
+            "agentinbox-email-mcp@0.2.0",
             "--config",
             "emailProvider=jmap",
         ],
@@ -3497,7 +3542,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "email-official",
             "--package",
-            "agentinbox-email-mcp@0.1.0",
+            "agentinbox-email-mcp@0.2.0",
             "--config",
             "imapHost=imap.example.test",
             "--config",
@@ -3516,7 +3561,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "email-official",
             "--package",
-            "agentinbox-email-mcp@0.1.0",
+            "agentinbox-email-mcp@0.2.0",
             "--credential",
             "email-fields-cred",
         ],
@@ -3539,7 +3584,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "email-official",
             "--package",
-            "agentinbox-email-mcp@0.1.0",
+            "agentinbox-email-mcp@0.2.0",
             "--config",
             "imapHost=imap.example.test",
             "--credential",
@@ -3565,7 +3610,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "add",
             "email-official",
             "--package",
-            "agentinbox-email-mcp@0.1.0",
+            "agentinbox-email-mcp@0.2.0",
             "--config",
             "emailProvider=imap",
             "--config",
@@ -3586,7 +3631,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
     assert_eq!(email_show["launch_preview"]["command"], "npx");
     assert_eq!(
         email_show["launch_preview"]["args"],
-        json!(["-y", "@holon-run/agentinbox-plugin-email@0.1.0"])
+        json!(["-y", "@holon-run/agentinbox-plugin-email@0.2.0"])
     );
     let email_approved = edit(home, &base, &["approve-launch", "email-official"]).await?;
     assert_eq!(email_approved["allow_launch"], true);
@@ -3627,7 +3672,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
     edit(
         home,
         &base2,
-        &["uninstall", "agentinbox-email-mcp", "--version", "0.1.0"],
+        &["uninstall", "agentinbox-email-mcp", "--version", "0.2.0"],
     )
     .await?;
     let creds_text = fs::read_to_string(credential_store_path(home))?;
@@ -3714,21 +3759,21 @@ async fn serve_checked_in_s6_phase2_catalog(
     let billing_schema = include_bytes!("../connectors/billing/1.0.0/openapi.yaml").to_vec();
     let billing_readme = include_bytes!("../connectors/billing/1.0.0/README.md").to_vec();
     let github_manifest =
-        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/connector.yaml").to_vec();
+        include_bytes!("../connectors/agentinbox-github-mcp/0.2.0/connector.yaml").to_vec();
     let github_readme =
-        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/README.md").to_vec();
+        include_bytes!("../connectors/agentinbox-github-mcp/0.2.0/README.md").to_vec();
     let email_manifest =
-        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/connector.yaml").to_vec();
+        include_bytes!("../connectors/agentinbox-email-mcp/0.2.0/connector.yaml").to_vec();
     let email_readme =
-        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/README.md").to_vec();
+        include_bytes!("../connectors/agentinbox-email-mcp/0.2.0/README.md").to_vec();
     let telegram_manifest =
-        include_bytes!("../connectors/agentinbox-telegram-mcp/0.1.0/connector.yaml").to_vec();
+        include_bytes!("../connectors/agentinbox-telegram-mcp/0.2.0/connector.yaml").to_vec();
     let telegram_readme =
-        include_bytes!("../connectors/agentinbox-telegram-mcp/0.1.0/README.md").to_vec();
+        include_bytes!("../connectors/agentinbox-telegram-mcp/0.2.0/README.md").to_vec();
     let feishu_manifest =
-        include_bytes!("../connectors/agentinbox-feishu-mcp/0.1.0/connector.yaml").to_vec();
+        include_bytes!("../connectors/agentinbox-feishu-mcp/0.2.0/connector.yaml").to_vec();
     let feishu_readme =
-        include_bytes!("../connectors/agentinbox-feishu-mcp/0.1.0/README.md").to_vec();
+        include_bytes!("../connectors/agentinbox-feishu-mcp/0.2.0/README.md").to_vec();
 
     let python_yaml = serde_json::to_string(python_bin)?;
     let probe_arg_yaml = serde_json::to_string(probe_script_path)?;
@@ -3865,7 +3910,7 @@ requires:
     );
     let github_files = records(
         "agentinbox-github-mcp",
-        "0.1.0",
+        "0.2.0",
         &[
             ("connector.yaml", github_manifest),
             ("README.md", github_readme),
@@ -3873,7 +3918,7 @@ requires:
     );
     let email_files = records(
         "agentinbox-email-mcp",
-        "0.1.0",
+        "0.2.0",
         &[
             ("connector.yaml", email_manifest),
             ("README.md", email_readme),
@@ -3881,7 +3926,7 @@ requires:
     );
     let telegram_files = records(
         "agentinbox-telegram-mcp",
-        "0.1.0",
+        "0.2.0",
         &[
             ("connector.yaml", telegram_manifest),
             ("README.md", telegram_readme),
@@ -3889,7 +3934,7 @@ requires:
     );
     let feishu_files = records(
         "agentinbox-feishu-mcp",
-        "0.1.0",
+        "0.2.0",
         &[
             ("connector.yaml", feishu_manifest),
             ("README.md", feishu_readme),
@@ -3943,10 +3988,10 @@ requires:
                 "summary": "Official read-only IMAP email MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"],
                     "config": [
                         {"name": "emailProvider", "type": "enum", "env": "EMAIL_PROVIDER", "required": true, "values": ["imap"], "default": "imap"},
                         {"name": "imapHost", "type": "string", "env": "EMAIL_IMAP_HOST", "required": true},
@@ -3969,10 +4014,10 @@ requires:
                 "summary": "Official Feishu and Lark MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"],
                     "config": [
                         {
                             "name": "feishuApiBase",
@@ -4002,10 +4047,10 @@ requires:
                 "summary": "Official GitHub MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"],
                     "config": [
                         {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
                     ],
@@ -4024,10 +4069,10 @@ requires:
                 "summary": "Official Telegram Bot MCP server.",
                 "protocol": "mcp",
                 "versions": [{
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "transport": "stdio",
                     "command": "npx",
-                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"],
+                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"],
                     "config": [
                         {"name": "telegramApiBase", "type": "string", "env": "TELEGRAM_API_BASE", "required": false, "default": "https://api.telegram.org"},
                     ],
@@ -4309,17 +4354,17 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     }
 
     // 2. Install Telegram, Feishu, probe fixtures, and failure-diagnostic fixtures.
-    for pkg in [
-        "agentinbox-telegram-mcp",
-        "agentinbox-feishu-mcp",
-        "env-probe-mcp",
-        "env-probe-anon-mcp",
-        "missing-cmd-mcp",
-        "failing-launch-mcp",
+    for (pkg, version) in [
+        ("agentinbox-telegram-mcp", "0.2.0"),
+        ("agentinbox-feishu-mcp", "0.2.0"),
+        ("env-probe-mcp", "0.1.0"),
+        ("env-probe-anon-mcp", "0.1.0"),
+        ("missing-cmd-mcp", "0.1.0"),
+        ("failing-launch-mcp", "0.1.0"),
     ] {
         let out = cli(
             home,
-            &["config", "connector", "install", pkg, "--version", "0.1.0"],
+            &["config", "connector", "install", pkg, "--version", version],
             Some(Control::Authenticated(&base)),
         )
         .await?;
@@ -4549,7 +4594,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
             "add",
             "telegram-official",
             "--package",
-            "agentinbox-telegram-mcp@0.1.0",
+            "agentinbox-telegram-mcp@0.2.0",
         ],
     )
     .await?;
@@ -4571,7 +4616,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
             "add",
             "feishu-official",
             "--package",
-            "agentinbox-feishu-mcp@0.1.0",
+            "agentinbox-feishu-mcp@0.2.0",
         ],
     )
     .await?;
@@ -4593,7 +4638,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
             "add",
             "feishu-official",
             "--package",
-            "agentinbox-feishu-mcp@0.1.0",
+            "agentinbox-feishu-mcp@0.2.0",
             "--credential",
             "feishu-partial-cred",
         ],
@@ -4623,7 +4668,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
                 "add",
                 "feishu-official",
                 "--package",
-                "agentinbox-feishu-mcp@0.1.0",
+                "agentinbox-feishu-mcp@0.2.0",
                 "--config",
                 bad_base,
                 "--credential",
@@ -4646,7 +4691,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
             "add",
             "telegram-official",
             "--package",
-            "agentinbox-telegram-mcp@0.1.0",
+            "agentinbox-telegram-mcp@0.2.0",
             "--config",
             "telegramApiBase=http://127.0.0.1:4202",
             "--credential",
@@ -4658,7 +4703,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     assert_eq!(tg_show["launch_preview"]["command"], "npx");
     assert_eq!(
         tg_show["launch_preview"]["args"],
-        json!(["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"])
+        json!(["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"])
     );
     assert!(!serde_json::to_string(&tg_show)?.contains(tg_cred_secret));
     assert_eq!(
@@ -4673,7 +4718,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
             "add",
             "feishu-official",
             "--package",
-            "agentinbox-feishu-mcp@0.1.0",
+            "agentinbox-feishu-mcp@0.2.0",
             "--config",
             "feishuApiBase=https://open.larksuite.com/open-apis",
             "--credential",
@@ -4685,7 +4730,7 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     assert_eq!(fs_show["launch_preview"]["command"], "npx");
     assert_eq!(
         fs_show["launch_preview"]["args"],
-        json!(["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"])
+        json!(["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"])
     );
     let fs_show_text = serde_json::to_string(&fs_show)?;
     assert!(!fs_show_text.contains(feishu_app_secret));
@@ -4707,8 +4752,24 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     )
     .await?;
     edit(home, &base, &["approve-launch", "missing-cmd"]).await?;
-    let missing_sync = edit(home, &base, &["sync", "missing-cmd"]).await?;
+    let (missing_sync, missing_sync_stderr) =
+        edit_failed_json(home, &base, &["sync", "missing-cmd"]).await?;
     assert_eq!(missing_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        missing_sync["instances"][0]["error"]["code"],
+        "connector_command_unavailable"
+    );
+    assert!(
+        missing_sync["instances"][0]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not found or is not executable"),
+        "{missing_sync}"
+    );
+    assert!(
+        missing_sync_stderr.contains("missing-cmd"),
+        "{missing_sync_stderr}"
+    );
     edit(
         home,
         &base,
@@ -4758,8 +4819,24 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     )
     .await?;
     edit(home, &base, &["approve-launch", "failing-launch"]).await?;
-    let failing_sync = edit(home, &base, &["sync", "failing-launch"]).await?;
+    let (failing_sync, failing_sync_stderr) =
+        edit_failed_json(home, &base, &["sync", "failing-launch"]).await?;
     assert_eq!(failing_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        failing_sync["instances"][0]["error"]["code"],
+        "mcp_dependency_launch_failed"
+    );
+    assert!(
+        failing_sync["instances"][0]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exited before completing the MCP handshake"),
+        "{failing_sync}"
+    );
+    assert!(
+        failing_sync_stderr.contains("failing-launch"),
+        "{failing_sync_stderr}"
+    );
     edit(
         home,
         &base,
@@ -4839,5 +4916,147 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
     );
 
     server2.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_stdio_add_enable_validation_and_sync_partial_failure_cli_contract() -> Result<()> {
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. Enabled manual stdio add with missing command fails non-zero and does not persist.
+    let missing_bin = home.join("missing-stdio-bin");
+    let add_missing = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "bad-stdio",
+            "--mcp-stdio",
+            missing_bin.to_str().unwrap(),
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!add_missing.status.success());
+    let add_missing_stderr = String::from_utf8_lossy(&add_missing.stderr);
+    assert!(
+        add_missing_stderr.contains("connector_command_unavailable"),
+        "{add_missing_stderr}"
+    );
+    assert!(
+        add_missing_stderr.contains("bad-stdio"),
+        "{add_missing_stderr}"
+    );
+    assert_eq!(
+        edit(home, &base, &["list"]).await?,
+        json!({ "instances": [] })
+    );
+
+    // 2. Disabled add succeeds for a deferred command; enable fails until executable exists.
+    let deferred_bin = home.join("deferred-stdio-bin");
+    let added_disabled = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "deferred-stdio",
+            "--disabled",
+            "--mcp-stdio",
+            deferred_bin.to_str().unwrap(),
+        ],
+    )
+    .await?;
+    assert_eq!(added_disabled["enabled"], false);
+
+    let enable_missing = cli(
+        home,
+        &["config", "connector", "enable", "deferred-stdio"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!enable_missing.status.success());
+    let enable_missing_stderr = String::from_utf8_lossy(&enable_missing.stderr);
+    assert!(
+        enable_missing_stderr.contains("connector_command_unavailable"),
+        "{enable_missing_stderr}"
+    );
+    let shown = edit(home, &base, &["show", "deferred-stdio"]).await?;
+    assert_eq!(shown["instance"]["enabled"], false);
+
+    // Create executable file -> enable succeeds.
+    fs::write(&deferred_bin, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&deferred_bin, fs::Permissions::from_mode(0o755))?;
+    }
+    let enabled = edit(home, &base, &["enable", "deferred-stdio"]).await?;
+    assert_eq!(enabled["enabled"], true);
+
+    // 3. Remove the binary after enable -> single sync prints structured error JSON and exits non-zero.
+    fs::remove_file(&deferred_bin)?;
+    let (single_sync, single_stderr) =
+        edit_failed_json(home, &base, &["sync", "deferred-stdio"]).await?;
+    assert_eq!(single_sync["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        single_sync["instances"][0]["connector_id"],
+        "deferred-stdio"
+    );
+    assert_eq!(single_sync["instances"][0]["synced"], false);
+    assert_eq!(
+        single_sync["instances"][0]["error"]["code"],
+        "connector_command_unavailable"
+    );
+    assert!(single_stderr.contains("deferred-stdio"), "{single_stderr}");
+
+    // 4. Add a valid OpenAPI connector and run bulk sync: all rows printed, non-zero exit, good catalog kept.
+    let good_schema = home.join("bulk-good.openapi.json");
+    fs::write(
+        &good_schema,
+        serde_json::to_vec(&json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Bulk Good API", "version": "1.0.0" },
+            "paths": { "/health": { "get": { "responses": { "200": { "description": "OK" } } } } },
+        }))?,
+    )?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "a-good-openapi",
+            "--openapi",
+            "https://example.test",
+            "--schema-url",
+            good_schema.to_str().unwrap(),
+        ],
+    )
+    .await?;
+
+    let (bulk_sync, bulk_stderr) = edit_failed_json(home, &base, &["sync"]).await?;
+    let rows = bulk_sync["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{bulk_sync}");
+    let good_row = rows
+        .iter()
+        .find(|row| row["connector_id"] == "a-good-openapi")
+        .unwrap();
+    assert_eq!(good_row["synced"], true);
+    assert!(good_row.get("error").is_none());
+    let bad_row = rows
+        .iter()
+        .find(|row| row["connector_id"] == "deferred-stdio")
+        .unwrap();
+    assert_eq!(bad_row["synced"], false);
+    assert_eq!(bad_row["error"]["code"], "connector_command_unavailable");
+    assert!(bulk_stderr.contains("deferred-stdio"), "{bulk_stderr}");
+    assert!(
+        home.join("connectors/a-good-openapi/manifest.json")
+            .exists(),
+        "successful bulk sync catalog must remain on disk"
+    );
+
     Ok(())
 }

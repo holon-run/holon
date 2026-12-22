@@ -1391,7 +1391,7 @@ fn retention_stops_at_active_claim_then_prunes_the_newly_eligible_prefix() {
 
     for after_position in [0, later.position - 1] {
         let below = ReadQuery {
-            after_position,
+            after_position: Some(after_position),
             ..ReadQuery::default()
         };
         assert!(matches!(
@@ -1405,11 +1405,34 @@ fn retention_stops_at_active_claim_then_prunes_the_newly_eligible_prefix() {
                 if retained_floor_position == later.position
         ));
     }
+    let omitted_page = store
+        .read_entries("alice", ReadQuery::default(), at(1_203))
+        .unwrap();
+    assert_eq!(omitted_page.entries.len(), 1);
+    assert_eq!(omitted_page.entries[0].latest.entry, newest);
+    assert_eq!(omitted_page.next_after_position, newest.position);
+    assert!(!omitted_page.has_more);
+
+    let omitted_empty = store
+        .read_entries(
+            "alice",
+            ReadQuery {
+                binding_id: Some("missing-binding"),
+                ..ReadQuery::default()
+            },
+            at(1_203),
+        )
+        .unwrap();
+    assert!(omitted_empty.entries.is_empty());
+    assert_eq!(omitted_empty.last_position, None);
+    assert_eq!(omitted_empty.next_after_position, later.position);
+    assert!(!omitted_empty.has_more);
+
     let page = store
         .read_entries(
             "alice",
             ReadQuery {
-                after_position: later.position,
+                after_position: Some(later.position),
                 ..ReadQuery::default()
             },
             at(1_203),

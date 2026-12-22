@@ -26,3 +26,37 @@ async fn binding_path_round_trips_selectors_through_route_extraction() {
     let selectors: (String, String) = serde_json::from_slice(&body).unwrap();
     assert_eq!(selectors, ("*".to_owned(), "天气%预报".to_owned()));
 }
+
+#[test]
+fn ensure_sync_succeeded_accepts_empty_and_all_synced_rows() {
+    ensure_sync_succeeded(&json!({ "instances": [] })).unwrap();
+    ensure_sync_succeeded(&json!({
+        "instances": [
+            { "connector_id": "alpha", "synced": true },
+            { "connector_id": "beta", "synced": true, "skipped_operations": { "patch:/x": "unsupported" } }
+        ]
+    }))
+    .unwrap();
+}
+
+#[test]
+fn ensure_sync_succeeded_fails_and_names_every_failed_connector() {
+    let err = ensure_sync_succeeded(&json!({
+        "instances": [
+            { "connector_id": "good", "synced": true },
+            {
+                "connector_id": "bad-stdio",
+                "synced": false,
+                "error": {
+                    "code": "connector_command_unavailable",
+                    "message": "MCP stdio runtime command '/missing' for connector 'bad-stdio' was not found"
+                }
+            }
+        ]
+    }))
+    .expect_err("mixed bulk sync should fail");
+    let text = err.to_string();
+    assert!(text.contains("bad-stdio"), "{text}");
+    assert!(text.contains("was not found"), "{text}");
+    assert!(!text.contains("good"), "{text}");
+}

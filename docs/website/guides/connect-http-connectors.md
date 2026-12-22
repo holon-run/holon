@@ -193,8 +193,12 @@ holon config connector sync
 disabled instances. MCP transports sync automatically when added.
 
 Sync writes the materialized cache under `$HOLON_HOME/connectors/<ID>/`
-(`manifest.json`, `index.md`, `tools/`, and related files). If sync fails,
-Holon prints a warning and keeps the saved configuration.
+(`manifest.json`, `index.md`, `tools/`, and related files) and prints the full
+JSON result rows. Failed targets report `synced: false` with a secret-free
+`error: { code, message }` object; if any target fails, `holon config connector
+sync` exits non-zero while keeping the saved configuration and any successful
+catalogs refreshed during a bulk sync (syncing zero enabled targets still exits
+`0`).
 
 Remote OpenAPI and OpenRPC schema documents must be fetched anonymously: even
 when `--credential` is configured, Holon does not send credentials to fetch the

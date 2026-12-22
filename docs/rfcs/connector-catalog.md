@@ -39,7 +39,11 @@ Source spec: issue #5351 and the "规格定稿 · A" and "拆分口径" comments
   against the PR base branch tip, so historical versions cannot be edited or
   deleted and a same version can never be re-published with different
   content. Fixes ship as new versions. Root-level files
-  (`connector.schema.json`, `README.md`) may evolve.
+  (`connector.schema.json`, `README.md`) may evolve. One deliberate, narrow
+  migration exception ([#5706](https://github.com/holon-run/holon/issues/5706))
+  allowlists deleting the superseded `0.1.0` directories of the four official
+  AgentInbox MCP connectors once replaced by newer versions, without relaxing
+  general historical-version immutability.
 - The comparison base is the base branch tip rather than the merge-base.
   This is equivalent for versioned files because they are immutable once
   merged, and it keeps CI independent of merge-base availability.

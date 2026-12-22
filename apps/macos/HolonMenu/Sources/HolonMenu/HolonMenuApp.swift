@@ -6,14 +6,20 @@ enum HolonMenuApp {
     @MainActor
     static func main() {
         let application = NSApplication.shared
+        let viewModel = HolonMenuViewModel(client: HolonCLIClient())
         let statusController = HolonMenuStatusController()
         let updater = HolonUpdater()
-        let delegate = HolonMenuAppDelegate(startUpdater: updater.start) {
-            statusController.install(
-                viewModel: HolonMenuViewModel(client: HolonCLIClient()),
-                updater: updater
-            )
-        }
+        let delegate = HolonMenuAppDelegate(
+            startUpdater: updater.start,
+            installStatusItem: {
+                statusController.install(
+                    viewModel: viewModel,
+                    updater: updater
+                )
+            },
+            startStartupRecovery: { await viewModel.bootstrap() },
+            stopStartupRecovery: { viewModel.stopLifecycleTasks() }
+        )
         application.delegate = delegate
         // NSApplication holds its delegate weakly.
         withExtendedLifetime(delegate) {
@@ -29,6 +35,19 @@ final class HolonMenuStatusController: NSObject {
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
 
+    func makePopoverContentViewController(
+        viewModel: HolonMenuViewModel,
+        updater: HolonUpdater
+    ) -> NSHostingController<HolonMenuPopoverView> {
+        NSHostingController(
+            rootView: HolonMenuPopoverView(
+                layout: layout, viewModel: viewModel, updater: updater,
+                openSettings: { [weak self] in self?.showSettings(viewModel: viewModel) },
+                contentHeightChanged: { [weak self] in self?.updatePopoverSize() }
+            )
+        )
+    }
+
     func install(viewModel: HolonMenuViewModel, updater: HolonUpdater) {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -39,13 +58,9 @@ final class HolonMenuStatusController: NSObject {
         statusItem = item
         popover.behavior = .transient
         popover.contentSize = layout.contentSize
-        popover.contentViewController = NSHostingController(
-            rootView: HolonMenuPopoverView(
-                layout: layout, viewModel: viewModel, updater: updater,
-                openSettings: { [weak self] in self?.showSettings(viewModel: viewModel) },
-                contentHeightChanged: { [weak self] in self?.updatePopoverSize() }
-            )
-                .task { await viewModel.bootstrap() }
+        popover.contentViewController = makePopoverContentViewController(
+            viewModel: viewModel,
+            updater: updater
         )
     }
 

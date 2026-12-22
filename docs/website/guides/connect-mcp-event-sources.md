@@ -46,7 +46,7 @@ JSON-RPC connectors provide tools only—see
 ## Official MCP connector packages
 
 The official catalog at `https://holon.run/connectors/` publishes four MCP
-stdio packages at version `0.1.0` alongside OpenAPI packages (such as
+stdio packages at version `0.2.0` alongside OpenAPI packages (such as
 `billing`):
 
 - `agentinbox-github-mcp` (GitHub MCP)
@@ -57,7 +57,7 @@ stdio packages at version `0.1.0` alongside OpenAPI packages (such as
 The same catalog powers the CLI (`holon config connector catalog`), Web GUI
 (**Official catalog**), and HTTP API (`GET /api/control/connector-packages/catalog`).
 Each MCP package declares a literal `command` and `args` (for example
-`npx -y @holon-run/agentinbox-plugin-github@0.1.0`), typed `config` fields
+`npx -y @holon-run/agentinbox-plugin-github@0.2.0`), typed `config` fields
 mapped to child-process `env` names, declared `credentials` slots mapped to
 `env` names, and required `permissions`.
 
@@ -66,10 +66,10 @@ package:
 
 ```bash
 holon config connector catalog
-holon config connector install agentinbox-github-mcp --version 0.1.0
+holon config connector install agentinbox-github-mcp --version 0.2.0
 holon config credentials set --kind bearer_token --stdin github-token
 holon config connector add github \
-  --package agentinbox-github-mcp@0.1.0 \
+  --package agentinbox-github-mcp@0.2.0 \
   --credential github-token
 holon config connector show github
 holon config connector approve-launch github
@@ -337,9 +337,18 @@ holon config connector sync
 - `manifest.json` records `events_state` as `complete` or `not_enumerated`.
 - Calling `sync` without an ID refreshes all enabled connector instances;
   naming a disabled instance returns an error.
-- Sync failure during `add` or `sync` prints a warning (and `sync` reports
-  `synced: false`) without rolling back the config write or failing the
-  command.
+- For enabled manual `--stdio` connectors, `add` and `enable` validate before
+  committing that the configured command exists and is an executable file
+  (checking explicit paths directly and bare commands against the daemon's
+  `PATH`), failing with `connector_command_unavailable` without modifying config
+  when unavailable. Pass `--disabled` on `add` to save a command that will be
+  installed later before enabling it.
+- During `add`, a best-effort post-commit schema sync failure logs a warning
+  without rolling back the saved config. During `config connector sync`, every
+  target row is printed as JSON (`synced: false` always includes a secret-free
+  `error: { code, message }`), successful bulk targets keep their refreshed
+  catalogs, and the CLI exits non-zero whenever any row has `synced: false`
+  (syncing zero enabled targets exits `0`).
 - Agents with at least one enabled binding and `ExecCommand` available receive
   a prompt catalog pruned to their bound scope instead of adding connector
   schemas to the model tool list. Up to 10 visible tools are inlined; larger

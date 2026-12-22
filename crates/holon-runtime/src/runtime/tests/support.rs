@@ -1143,6 +1143,10 @@ pub(crate) struct RecoveringContextLengthProvider {
 
 pub(crate) struct DeferredFallbackProvider;
 
+pub(crate) struct RecoveryRepollProvider {
+    pub(crate) calls: Arc<Mutex<usize>>,
+}
+
 pub(crate) struct DeferredNetworkFallbackProvider;
 
 pub(crate) struct TextThenFailingFallbackProvider {
@@ -2583,6 +2587,44 @@ impl AgentProvider for DeferredFallbackProvider {
             "openai/gpt-5.4",
             "anthropic/claude-sonnet-4-6",
         ))
+    }
+}
+
+#[async_trait]
+impl AgentProvider for RecoveryRepollProvider {
+    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let call = {
+            let mut calls = self.calls.lock().await;
+            *calls += 1;
+            *calls
+        };
+        if call == 1 {
+            return DeferredFallbackProvider
+                .complete_turn(ProviderTurnRequest::plain("unused", Vec::new(), Vec::new()))
+                .await;
+        }
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks: vec![ModelBlock::Text {
+                text: "provider recovery completed".into(),
+            }],
+            stop_reason: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+
+    fn select_model_lineage(
+        &self,
+        _: &crate::config::ModelRouteRef,
+    ) -> Option<Arc<dyn AgentProvider>> {
+        Some(Arc::new(Self {
+            calls: self.calls.clone(),
+        }))
     }
 }
 

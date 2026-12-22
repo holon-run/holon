@@ -28,8 +28,42 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     // leaves this process; the declaration itself never authorizes.
     let caller = super::control_caller()?;
     let client = LocalClient::new(AppConfig::load()?)?.with_caller_agent_id(caller)?;
+    let is_sync = matches!(command, ConfigConnectorCommands::Sync { .. });
     let response = forward(&client, command).await?;
-    super::print_json(&response)
+    super::print_json(&response)?;
+    if is_sync {
+        ensure_sync_succeeded(&response)?;
+    }
+    Ok(())
+}
+
+fn ensure_sync_succeeded(response: &Value) -> Result<()> {
+    let Some(instances) = response.get("instances").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let failures: Vec<String> = instances
+        .iter()
+        .filter(|row| row.get("synced").and_then(Value::as_bool) != Some(true))
+        .map(|row| {
+            let connector_id = row
+                .get("connector_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>");
+            let detail = row
+                .get("error")
+                .and_then(|err| err.get("message").and_then(Value::as_str))
+                .unwrap_or("schema sync failed");
+            format!("{connector_id}: {detail}")
+        })
+        .collect();
+    if failures.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "connector sync failed for {} connector(s): {}",
+        failures.len(),
+        failures.join("; ")
+    );
 }
 
 async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Result<Value> {

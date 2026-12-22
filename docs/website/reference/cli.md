@@ -1017,14 +1017,22 @@ one transport on `add`:
 
 Only MCP transports support events. `--arg` and `--env KEY=TEMPLATE` apply to
 `--stdio` only, and session-pooling flags (`--idle-ttl-secs`, `--session-scope`,
-`--exclusive-key`) apply to MCP transports only. `add` writes config
+`--exclusive-key`) apply to MCP transports only. For enabled manual `--stdio`
+connectors, `add` and `enable` verify before committing that `<PROGRAM>` exists
+and is an executable file (checking paths directly and bare commands against
+the daemon's `PATH`), failing with `connector_command_unavailable` without
+saving or flipping `enabled` when unavailable; pass `--disabled` on `add` to
+save a connector before installing its command. `add` writes config
 transactionally and, for enabled MCP instances, attempts one schema sync into
 `$HOLON_HOME/connectors/<connector-id>/` (a sync failure warns without rolling
 back the write); re-running `add` replaces the stored definition while keeping
 the `enabled` flag and existing bindings. `sync` materializes public schemas
 under `$HOLON_HOME/connectors/<connector-id>/` (without an ID, it syncs all
-enabled instances). `remove` deletes the instance, its bindings, and its schema
-cache (including legacy `$HOLON_HOME/mcp/` caches). See
+enabled instances), prints every per-connector JSON row—including a secret-free
+`error: { code, message }` object whenever `synced` is `false`—and exits
+non-zero if any row failed while preserving successful catalogs on bulk sync
+(syncing zero enabled targets exits `0`). `remove` deletes the instance, its
+bindings, and its schema cache (including legacy `$HOLON_HOME/mcp/` caches). See
 [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
 and [Connectors](./configuration.md#connectors) for full workflow and
 configuration details.
@@ -1034,7 +1042,7 @@ configuration details.
 The official connector catalog is published at
 `https://holon.run/connectors/` with a versioned index and searchable catalog
 pages. It publishes OpenAPI packages (such as `billing`) and four official MCP
-stdio packages at version `0.1.0`: `agentinbox-github-mcp`,
+stdio packages at version `0.2.0`: `agentinbox-github-mcp`,
 `agentinbox-email-mcp`, `agentinbox-telegram-mcp`, and
 `agentinbox-feishu-mcp`. `holon config connector catalog` fetches the index
 from that catalog origin without installing or launching anything.
@@ -1046,7 +1054,7 @@ holon config connector catalog --id billing
 
 # Download and verify one exact version into the local package store
 holon config connector install billing --version 1.0.0
-holon config connector install agentinbox-github-mcp --version 0.1.0
+holon config connector install agentinbox-github-mcp --version 0.2.0
 
 # Import a custom OpenAPI 3 document from a file, a paste, or a URL
 holon config connector import billing-custom --version 1.0.0 \
@@ -1073,7 +1081,7 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
 
 # Register an MCP stdio package instance, review, approve launch, sync, and bind
 holon config connector add github \
-  --package agentinbox-github-mcp@0.1.0 \
+  --package agentinbox-github-mcp@0.2.0 \
   --credential github-token
 holon config connector show github
 holon config connector approve-launch github

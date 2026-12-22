@@ -3448,9 +3448,9 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         .filter(|model| model.model_ref.provider == provider)
         .collect::<Vec<_>>();
 
-    // The static catalog no longer tracks Go membership: only the 26 reviewed
+    // The static catalog no longer tracks Go membership: only the 30 reviewed
     // translation opt-in pairs remain as conservative shells.
-    assert_eq!(models.len(), 26);
+    assert_eq!(models.len(), 30);
     for model in &models {
         assert_eq!(model.capabilities, ModelCapabilityFlags::default());
         assert!(model.reasoning_effort_options.is_empty());
@@ -3473,6 +3473,23 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
             preferred,
             "{model}"
         );
+    }
+    for (model, preferred) in [
+        ("deepseek-v4.1-flash-fast", "default"),
+        ("glm-5.3-fast", "default"),
+        ("kimi-k3.1-pro-fast", "default"),
+        ("muse-ember-1.1", "messages"),
+    ] {
+        let model_ref = ModelRef::new(provider.clone(), model);
+        let route = catalog
+            .preferred_route_for_model(&model_ref)
+            .unwrap_or_else(|| panic!("{model} must have a reviewed route"));
+        assert_eq!(route.endpoint.as_str(), "messages", "{model}");
+        let preferred_route = catalog
+            .preferred_routes_by_model
+            .get(&model_ref)
+            .unwrap_or_else(|| panic!("{model} must have a reviewed endpoint preference"));
+        assert_eq!(preferred_route.endpoint.as_str(), preferred, "{model}");
     }
     for model in [
         "grok-4.6",

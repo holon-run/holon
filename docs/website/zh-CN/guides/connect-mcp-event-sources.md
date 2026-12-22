@@ -22,23 +22,23 @@ Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发
 
 ## 官方 MCP 连接器包
 
-官方目录 `https://holon.run/connectors/` 与 OpenAPI 包（例如 `billing`）一起发布四个版本为 `0.1.0` 的 MCP stdio 包：
+官方目录 `https://holon.run/connectors/` 与 OpenAPI 包（例如 `billing`）一起发布四个版本为 `0.2.0` 的 MCP stdio 包：
 
 - `agentinbox-github-mcp`（GitHub MCP）
 - `agentinbox-email-mcp`（Email MCP）
 - `agentinbox-telegram-mcp`（Telegram Bot MCP）
 - `agentinbox-feishu-mcp`（飞书 / Lark MCP）
 
-同一目录同时支撑 CLI（`holon config connector catalog`）、Web GUI（**官方目录**）与 HTTP API（`GET /api/control/connector-packages/catalog`）。每个 MCP 包声明字面量 `command` 与 `args`（例如 `npx -y @holon-run/agentinbox-plugin-github@0.1.0`）、映射到子进程 `env` 名称的类型化 `config` 字段、映射到 `env` 名称的 `credentials` 槽位，以及必需的 `permissions`。
+同一目录同时支撑 CLI（`holon config connector catalog`）、Web GUI（**官方目录**）与 HTTP API（`GET /api/control/connector-packages/catalog`）。每个 MCP 包声明字面量 `command` 与 `args`（例如 `npx -y @holon-run/agentinbox-plugin-github@0.2.0`）、映射到子进程 `env` 名称的类型化 `config` 字段、映射到 `env` 名称的 `credentials` 槽位，以及必需的 `permissions`。
 
 安装、注册、审阅、审批启动、同步并绑定一个官方 MCP 包：
 
 ```bash
 holon config connector catalog
-holon config connector install agentinbox-github-mcp --version 0.1.0
+holon config connector install agentinbox-github-mcp --version 0.2.0
 holon config credentials set --kind bearer_token --stdin github-token
 holon config connector add github \
-  --package agentinbox-github-mcp@0.1.0 \
+  --package agentinbox-github-mcp@0.2.0 \
   --credential github-token
 holon config connector show github
 holon config connector approve-launch github
@@ -187,7 +187,8 @@ holon config connector sync
 - `config connector sync` 直接连接（不经过 runtime 会话池），把公开工具 schema 以及服务器声明该能力时的事件 schema 物化到 `$HOLON_HOME/connectors/<connector-id>/` 下（`manifest.json`、`index.md`、`tools/` 和 `events/`）。
 - `manifest.json` 用 `events_state` 记录 `complete` 或 `not_enumerated`。
 - 不带 ID 的 `sync` 会刷新所有已启用的连接器实例；指定已停用的实例会返回错误。
-- `add` 或 `sync` 过程中同步失败只会打印警告（`sync` 会报告 `synced: false`），不会回滚配置写入，也不会让命令失败。
+- 对于已启用的手动 `--stdio` 连接器，`add` 和 `enable` 在提交前会校验命令是否存在且为可执行文件（带路径直接检查可执行文件，裸命令按 daemon 当前 `PATH` 查找），不可用时返回 `connector_command_unavailable` 且不会改写配置或启用状态；可在 `add` 时传入 `--disabled` 先保存待安装命令的配置，待就绪后再 `enable`。
+- `add` 提交后的尽力 schema 同步失败只会记录警告，不会回滚已保存的配置；执行 `config connector sync` 时会输出完整的 JSON 结果行（`synced: false` 必带脱敏的 `error: { code, message }`），批量同步保留成功项的目录，且只要存在任意失败行进程即非零退出（无已启用目标时退出码为 `0`）。
 - 至少有一个已启用绑定且可用 `ExecCommand` 的 Agent 会收到按绑定范围裁剪的提示词目录，而不是把连接器 schema 加入模型工具列表。可见工具不超过 10 个时直接内联；更多时折叠为索引引用（仅当绑定暴露全部工具且覆盖所有已物化事件时才指向全局 `index.md`，否则写入裁剪后的 `$AGENT_HOME/.holon/connectors/<connector-id>/index.md`，其中的链接指向全局 JSON 文件）。事件未枚举时，只列出已绑定的事件名称并附带 `holon config connector sync` 提示，而不是编造 schema 路径。
 
 ## 2. 为 Agent 授予连接器访问权限

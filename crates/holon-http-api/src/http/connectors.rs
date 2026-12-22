@@ -25,7 +25,10 @@ use axum::{
     Json,
 };
 use holon_domain::ids::validate_agent_id_format;
-use holon_runtime::mcp::{invalidate_scoped_indexes, schema};
+use holon_runtime::mcp::{
+    credentials, invalidate_scoped_indexes, schema, McpClientErrorKind, McpHostError,
+    StdioLaunchFailureKind,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -262,6 +265,12 @@ pub struct ConnectorSyncRequest {
     pub connector_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ConnectorSyncError {
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConnectorSyncRow {
     pub connector_id: String,
@@ -269,6 +278,9 @@ pub struct ConnectorSyncRow {
     /// Operations the schema sync skipped, keyed by operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_operations: Option<std::collections::BTreeMap<String, String>>,
+    /// Secret-free diagnostic when `synced` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ConnectorSyncError>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -492,9 +504,38 @@ fn append_connector_audit(
         .append(agent_id, &AuditEvent::legacy(kind, data))
 }
 
+#[derive(Debug)]
+struct ConnectorCommandUnavailableError(String);
+
+impl std::fmt::Display for ConnectorCommandUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConnectorCommandUnavailableError {}
+
+fn validate_manual_stdio_command(
+    connector_id: &str,
+    transport: &ConnectorTransportConfigFile,
+) -> anyhow::Result<()> {
+    if let ConnectorTransportConfigFile::Stdio { program, .. } = transport {
+        if let Err(error) = credentials::validate_stdio_command_available(connector_id, program) {
+            return Err(ConnectorCommandUnavailableError(error.to_string()).into());
+        }
+    }
+    Ok(())
+}
+
 /// Map config edit failures onto control-plane statuses: unknown connectors
 /// are 404, validation problems are 400, anything else is a runtime error.
 fn edit_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if let Some(unavailable) = error.downcast_ref::<ConnectorCommandUnavailableError>() {
+        return http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new("connector_command_unavailable", unavailable.0.clone()),
+        );
+    }
     let message = error.to_string();
     if message.starts_with("unknown connector") {
         return http_error(
@@ -829,6 +870,9 @@ fn definition_put_blocking(
         }
         // An overwrite cannot undo a disable already committed by another writer.
         definition.enabled &= existing.is_none_or(|installation| installation.enabled);
+        if definition.enabled {
+            validate_manual_stdio_command(connector_id, &definition.transport)?;
+        }
         // Converge legacy `poll_scope`: omit redundant `shared`, and preserve an
         // existing explicit `per_agent` isolation override across unrelated edits
         // so round-trips never silently relax isolation.
@@ -1063,6 +1107,7 @@ fn definition_set_enabled_blocking(
         let installation = get_installation(connectors, connector_id)?;
         if enabled {
             installation.validate(connector_id)?;
+            validate_manual_stdio_command(connector_id, &installation.transport)?;
         }
         let binding_count = binding_count_for(connectors, connector_id);
         let installation = connectors
@@ -1456,6 +1501,88 @@ pub(super) async fn sync_agent(
     }))
 }
 
+pub(super) fn connector_sync_error(connector_id: &str, error: &McpHostError) -> ConnectorSyncError {
+    match error {
+        McpHostError::StdioLaunchFailed { kind, message } => {
+            let code = match kind {
+                StdioLaunchFailureKind::MissingCommand => "connector_command_unavailable",
+                StdioLaunchFailureKind::StartupOrDependencyFailed => "mcp_dependency_launch_failed",
+            };
+            ConnectorSyncError {
+                code: code.to_owned(),
+                message: message.clone(),
+            }
+        }
+        McpHostError::UnsupportedCapability(message) => ConnectorSyncError {
+            code: "mcp_unsupported_capability".to_owned(),
+            message: message.clone(),
+        },
+        McpHostError::InvalidArguments(message) => ConnectorSyncError {
+            code: "connector_configuration_error".to_owned(),
+            message: message.clone(),
+        },
+        McpHostError::SourceUnavailable(message) => ConnectorSyncError {
+            code: "source_unavailable".to_owned(),
+            message: message.clone(),
+        },
+        McpHostError::Client(_) => {
+            let (code, message) = match error.client_error_kind() {
+                Some(McpClientErrorKind::Configuration) => (
+                    "mcp_configuration_error",
+                    format!(
+                        "schema sync for connector '{connector_id}' failed: invalid connector configuration"
+                    ),
+                ),
+                Some(McpClientErrorKind::Authentication) => (
+                    "mcp_authentication_failed",
+                    format!(
+                        "schema sync for connector '{connector_id}' failed: authentication failed"
+                    ),
+                ),
+                Some(McpClientErrorKind::Timeout) => (
+                    "mcp_timeout",
+                    format!(
+                        "schema sync for connector '{connector_id}' failed: operation timed out"
+                    ),
+                ),
+                Some(McpClientErrorKind::Disconnected) => (
+                    "mcp_transport_error",
+                    format!(
+                        "schema sync for connector '{connector_id}' failed: connection closed before completing discovery"
+                    ),
+                ),
+                Some(McpClientErrorKind::UnsupportedCapability) => (
+                    "mcp_unsupported_capability",
+                    format!(
+                        "schema sync for connector '{connector_id}' failed: server does not support a required capability"
+                    ),
+                ),
+                _ => (
+                    "mcp_transport_error",
+                    format!(
+                        "schema sync for connector '{connector_id}' failed: schema discovery or protocol error"
+                    ),
+                ),
+            };
+            ConnectorSyncError {
+                code: code.to_owned(),
+                message,
+            }
+        }
+        McpHostError::Storage(_)
+        | McpHostError::AmbiguousSource { .. }
+        | McpHostError::SourceConflict(_)
+        | McpHostError::GrantDenied(_)
+        | McpHostError::SubscriptionNotFound(_)
+        | McpHostError::SessionNotFound(_) => ConnectorSyncError {
+            code: "connector_sync_failed".to_owned(),
+            message: format!(
+                "schema sync failed for connector '{connector_id}'; inspect daemon logs for details"
+            ),
+        },
+    }
+}
+
 async fn sync_one(
     home: &std::path::Path,
     id: &str,
@@ -1466,11 +1593,13 @@ async fn sync_one(
             connector_id: id.to_owned(),
             synced: true,
             skipped_operations: Some(skipped),
+            error: None,
         },
         Ok(_) => ConnectorSyncRow {
             connector_id: id.to_owned(),
             synced: true,
             skipped_operations: None,
+            error: None,
         },
         Err(error) => {
             tracing::warn!("schema sync for connector {id:?} failed: {error}");
@@ -1478,6 +1607,7 @@ async fn sync_one(
                 connector_id: id.to_owned(),
                 synced: false,
                 skipped_operations: None,
+                error: Some(connector_sync_error(id, &error)),
             }
         }
     }

@@ -1360,7 +1360,7 @@ export interface paths {
         put?: never;
         /**
          * Sync one agent connector
-         * @description Refresh the catalog of one enabled connector already bound to the target agent and return one result row. Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.
+         * @description Refresh the catalog of one enabled connector already bound to the target agent and return one result row (with a secret-free error object when synced is false). Unbound connectors fail closed with 403 grant_denied; the route never registers instances or creates bindings and keeps generic control admission.
          */
         post: operations["syncAgentConnector"];
         delete?: never;
@@ -2900,7 +2900,7 @@ export interface paths {
         put?: never;
         /**
          * Sync connector catalogs
-         * @description Refresh the catalogs of enabled connector instances in the daemon and return per-instance results. Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.
+         * @description Refresh the catalogs of enabled connector instances in the daemon and return HTTP 200 with per-instance results (each row with synced: false includes a secret-free error object; bulk sync executes targets independently without rolling back successful catalogs). Omit connector_id in the JSON body to sync all enabled instances. Requires shared management admission.
          */
         post: operations["syncConnectors"];
         delete?: never;
@@ -2943,7 +2943,7 @@ export interface paths {
         get: operations["getConnector"];
         /**
          * Ensure connector instance
-         * @description Create or update one connector instance registration and return its sanitized view. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.
+         * @description Create or update one connector instance registration and return its sanitized view. Enabled manual MCP stdio connectors validate that the configured command exists and is executable before committing, failing with 400 connector_command_unavailable otherwise. The write commits synchronously with no offline deferred-write mode, and requires shared management admission: trusted Unix socket, valid control token, or authenticated session.
          */
         put: operations["ensureConnector"];
         post?: never;
@@ -2967,7 +2967,7 @@ export interface paths {
         get?: never;
         /**
          * Set connector instance enabled
-         * @description Enable or disable one connector instance without deleting the registration or credential profile. Both changes require shared management admission.
+         * @description Enable or disable one connector instance without deleting the registration or credential profile. Enabling a manual MCP stdio connector validates that the configured command exists and is executable before committing, failing with 400 connector_command_unavailable otherwise. Both changes require shared management admission.
          */
         put: operations["setConnectorEnabled"];
         post?: never;
@@ -9412,6 +9412,11 @@ export interface components {
         ConnectorSyncResponse: {
             instances: {
                 connector_id: string;
+                /** @description Secret-free diagnostic when `synced` is `false`. */
+                error?: {
+                    code: string;
+                    message: string;
+                } | null;
                 /** @description Operations the schema sync skipped, keyed by operation. */
                 skipped_operations?: {
                     [key: string]: string;
@@ -11716,7 +11721,7 @@ export interface components {
             read_next?: {
                 /**
                  * Format: uint64
-                 * @description Exclusive cursor. Defaults to zero on GET, or the acknowledged position with read_next.
+                 * @description Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.
                  * @default null
                  */
                 after_position: number | null;
@@ -20606,6 +20611,7 @@ export interface operations {
     listInboxEntries: {
         parameters: {
             query?: {
+                /** @description Exclusive cursor. Defaults to the current retained floor; an explicit value below the floor returns 409 gap_detected. */
                 after_position?: number;
                 binding_id?: string;
                 group_key?: string;

@@ -3995,6 +3995,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "opencode-go/deepseek-v4.1-flash-fast",
+      "display_name": "deepseek-v4.1-flash-fast",
+      "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "opencode-go/gemini-4-argon",
       "display_name": "gemini-4-argon",
       "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
@@ -4018,6 +4039,27 @@
     {
       "model_ref": "opencode-go/glm-5.3",
       "display_name": "glm-5.3",
+      "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "opencode-go/glm-5.3-fast",
+      "display_name": "glm-5.3-fast",
       "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
@@ -4247,6 +4289,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "opencode-go/kimi-k3.1-pro-fast",
+      "display_name": "kimi-k3.1-pro-fast",
+      "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "opencode-go/mimo-v2.6-flash",
       "display_name": "mimo-v2.6-flash",
       "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
@@ -4312,6 +4375,27 @@
     {
       "model_ref": "opencode-go/minimax-m3.1-flash",
       "display_name": "minimax-m3.1-flash",
+      "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "opencode-go/muse-ember-1.1",
+      "display_name": "muse-ember-1.1",
       "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
@@ -10377,6 +10461,29 @@
       }
     },
     {
+      "route_ref": "opencode-go@default/deepseek-v4.1-flash-fast",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": []
+      }
+    },
+    {
       "route_ref": "opencode-go@default/gemini-4-argon",
       "policy": {
         "cache_capabilities": {
@@ -10401,6 +10508,29 @@
     },
     {
       "route_ref": "opencode-go@default/glm-5.3",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": []
+      }
+    },
+    {
+      "route_ref": "opencode-go@default/glm-5.3-fast",
       "policy": {
         "cache_capabilities": {
           "cache_control": false
@@ -10655,6 +10785,29 @@
       }
     },
     {
+      "route_ref": "opencode-go@default/kimi-k3.1-pro-fast",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": []
+      }
+    },
+    {
       "route_ref": "opencode-go@default/mimo-v2.6-flash",
       "policy": {
         "cache_capabilities": {
@@ -10725,6 +10878,29 @@
     },
     {
       "route_ref": "opencode-go@default/minimax-m3.1-flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": []
+      }
+    },
+    {
+      "route_ref": "opencode-go@default/muse-ember-1.1",
       "policy": {
         "cache_capabilities": {
           "cache_control": false
@@ -10969,6 +11145,27 @@
       }
     },
     {
+      "route_ref": "opencode-go@messages/deepseek-v4.1-flash-fast",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_generation": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "opencode-go@messages/gemini-4-argon",
       "policy": {
         "cache_capabilities": {
@@ -10991,6 +11188,27 @@
     },
     {
       "route_ref": "opencode-go@messages/glm-5.3",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_generation": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "opencode-go@messages/glm-5.3-fast",
       "policy": {
         "cache_capabilities": {
           "cache_control": false
@@ -11223,6 +11441,27 @@
       }
     },
     {
+      "route_ref": "opencode-go@messages/kimi-k3.1-pro-fast",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_generation": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "opencode-go@messages/mimo-v2.6-flash",
       "policy": {
         "cache_capabilities": {
@@ -11287,6 +11526,27 @@
     },
     {
       "route_ref": "opencode-go@messages/minimax-m3.1-flash",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
+        "context_window_tokens": null,
+        "effective_context_window_percent": null,
+        "auto_compact_token_limit": null,
+        "default_max_output_tokens": null,
+        "default_verbosity": null,
+        "capabilities": {
+          "parallel_tool_calls": false,
+          "image_generation": false,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "opencode-go@messages/muse-ember-1.1",
       "policy": {
         "cache_capabilities": {
           "cache_control": false
@@ -15851,12 +16111,20 @@
       "route_ref": "opencode-go@default/deepseek-v4.1-flash"
     },
     {
+      "model_ref": "opencode-go/deepseek-v4.1-flash-fast",
+      "route_ref": "opencode-go@default/deepseek-v4.1-flash-fast"
+    },
+    {
       "model_ref": "opencode-go/gemini-4-argon",
       "route_ref": "opencode-go@default/gemini-4-argon"
     },
     {
       "model_ref": "opencode-go/glm-5.3",
       "route_ref": "opencode-go@default/glm-5.3"
+    },
+    {
+      "model_ref": "opencode-go/glm-5.3-fast",
+      "route_ref": "opencode-go@default/glm-5.3-fast"
     },
     {
       "model_ref": "opencode-go/glm-5.3-flash",
@@ -15899,6 +16167,10 @@
       "route_ref": "opencode-go@default/kimi-k3.1-pro"
     },
     {
+      "model_ref": "opencode-go/kimi-k3.1-pro-fast",
+      "route_ref": "opencode-go@default/kimi-k3.1-pro-fast"
+    },
+    {
       "model_ref": "opencode-go/mimo-v2.6-flash",
       "route_ref": "opencode-go@default/mimo-v2.6-flash"
     },
@@ -15913,6 +16185,10 @@
     {
       "model_ref": "opencode-go/minimax-m3.1-flash",
       "route_ref": "opencode-go@default/minimax-m3.1-flash"
+    },
+    {
+      "model_ref": "opencode-go/muse-ember-1.1",
+      "route_ref": "opencode-go@messages/muse-ember-1.1"
     },
     {
       "model_ref": "opencode-go/muse-spark-1.2-contributor",

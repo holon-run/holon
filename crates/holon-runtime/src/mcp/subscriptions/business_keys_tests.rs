@@ -606,7 +606,7 @@ async fn poll_and_push_missing_or_invalid_business_keys_do_not_dedup_or_drop() {
             let page = store.read_entries(
                 AGENT_ID,
                 ReadQuery {
-                    after_position: 0,
+                    after_position: Some(0),
                     binding_id: None,
                     group_key: None,
                     group_by_key: false,
