@@ -159,6 +159,23 @@ pub fn tool_sections_with_context(
             transition_tools[..transition_tools.len() - 1].join(", "),
             transition_tools[transition_tools.len() - 1]
         );
+        let existing_work_item_sources = match (
+            names.contains(&tn::LIST_WORK_ITEMS),
+            names.contains(&tn::EXEC_COMMAND),
+        ) {
+            (true, true) => {
+                "`current_work_item`, `queued_blocked_work_items`, in-turn recap footprint, or `ListWorkItems` / `holon work-item list`"
+            }
+            (true, false) => {
+                "`current_work_item`, `queued_blocked_work_items`, in-turn recap footprint, or `ListWorkItems`"
+            }
+            (false, true) => {
+                "`current_work_item`, `queued_blocked_work_items`, in-turn recap footprint, or `holon work-item list`"
+            }
+            (false, false) => {
+                "`current_work_item`, `queued_blocked_work_items`, or in-turn recap footprint"
+            }
+        };
         let pick_work_item_clause = if names.contains(&tn::PICK_WORK_ITEM) {
             "`PickWorkItem` activates an open item and records any runnable caller continuation; "
         } else {
@@ -177,7 +194,10 @@ pub fn tool_sections_with_context(
             PromptStability::Stable,
             guidance_template(
                 include_str!("tool_guidance/tool_work_item_write.md"),
-                &[("{pick_work_item_clause}", pick_work_item_clause)],
+                &[
+                    ("{existing_work_item_sources}", existing_work_item_sources),
+                    ("{pick_work_item_clause}", pick_work_item_clause),
+                ],
             ),
         ));
     }

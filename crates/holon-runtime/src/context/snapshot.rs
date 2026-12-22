@@ -893,6 +893,7 @@ fn candidate_items(
         .chain(projection.queued_runnable.iter())
         .chain(projection.yielded.iter())
         .chain(projection.waiting_for_operator.iter())
+        .chain(projection.waiting_on_tasks.iter())
         .chain(projection.blocked.iter())
         .chain(projection.completing.iter())
         .chain(projection.completed_recent.iter())

@@ -3,6 +3,11 @@ use crate::work_item_scheduling::{
     compare_queue_work_rank, derive_borrowed_queue_work_item_scheduling, queue_work_rank,
     ContextWorkQueue, QueueWorkRank, WorkItemCandidateClass, WorkItemSchedulingProjection,
 };
+use holon_context::render::work_items::{
+    CONTEXT_BLOCKED_LIMIT, CONTEXT_COMPLETED_RECENT_LIMIT, CONTEXT_COMPLETING_LIMIT,
+    CONTEXT_QUEUED_RUNNABLE_LIMIT, CONTEXT_TRIGGERED_BLOCKED_LIMIT,
+    CONTEXT_WAITING_FOR_OPERATOR_LIMIT, CONTEXT_WAITING_ON_TASKS_LIMIT, CONTEXT_YIELDED_LIMIT,
+};
 
 impl CapturedWork {
     pub(crate) fn context_work_queue(
@@ -13,16 +18,10 @@ impl CapturedWork {
         let ranked = self.queue_work_ranks(state, triggers)?;
         let materialize =
             |rank: &QueueWorkRank<'_>| self.materialize_queue_work(state, triggers, rank.work_item);
-        let select = |class, limit| -> Result<Vec<WorkItemSchedulingProjection>> {
-            let rows = ranked
-                .iter()
-                .filter(|rank| {
-                    rank.candidate_class == class
-                        && (class != WorkItemCandidateClass::Blocked
-                            || rank.scheduling_state
-                                != crate::types::WorkItemSchedulingState::WaitingTask)
-                })
-                .take(limit);
+        let select_by = |predicate: &dyn Fn(&QueueWorkRank<'_>) -> bool,
+                         limit|
+         -> Result<Vec<WorkItemSchedulingProjection>> {
+            let rows = ranked.iter().filter(|rank| predicate(rank)).take(limit);
             let mut selected = context_slots(rows.clone().count())?;
             for rank in rows {
                 selected.push(materialize(rank)?);
@@ -43,13 +42,46 @@ impl CapturedWork {
                 .find(|rank| rank.candidate_class == WorkItemCandidateClass::CurrentRunnable)
                 .map(materialize)
                 .transpose()?,
-            triggered_blocked: select(WorkItemCandidateClass::TriggeredBlocked, 3)?,
-            queued_runnable: select(WorkItemCandidateClass::QueuedRunnable, 5)?,
-            yielded: select(WorkItemCandidateClass::Yielded, 5)?,
-            waiting_for_operator: select(WorkItemCandidateClass::WaitingForOperator, 3)?,
-            blocked: select(WorkItemCandidateClass::Blocked, 3)?,
-            completing: select(WorkItemCandidateClass::Completing, 3)?,
-            completed_recent: select(WorkItemCandidateClass::CompletedRecent, 3)?,
+            triggered_blocked: select_by(
+                &|rank| rank.candidate_class == WorkItemCandidateClass::TriggeredBlocked,
+                CONTEXT_TRIGGERED_BLOCKED_LIMIT,
+            )?,
+            queued_runnable: select_by(
+                &|rank| rank.candidate_class == WorkItemCandidateClass::QueuedRunnable,
+                CONTEXT_QUEUED_RUNNABLE_LIMIT,
+            )?,
+            yielded: select_by(
+                &|rank| rank.candidate_class == WorkItemCandidateClass::Yielded,
+                CONTEXT_YIELDED_LIMIT,
+            )?,
+            waiting_for_operator: select_by(
+                &|rank| rank.candidate_class == WorkItemCandidateClass::WaitingForOperator,
+                CONTEXT_WAITING_FOR_OPERATOR_LIMIT,
+            )?,
+            waiting_on_tasks: select_by(
+                &|rank| {
+                    rank.candidate_class == WorkItemCandidateClass::Blocked
+                        && rank.scheduling_state
+                            == crate::types::WorkItemSchedulingState::WaitingTask
+                },
+                CONTEXT_WAITING_ON_TASKS_LIMIT,
+            )?,
+            blocked: select_by(
+                &|rank| {
+                    rank.candidate_class == WorkItemCandidateClass::Blocked
+                        && rank.scheduling_state
+                            != crate::types::WorkItemSchedulingState::WaitingTask
+                },
+                CONTEXT_BLOCKED_LIMIT,
+            )?,
+            completing: select_by(
+                &|rank| rank.candidate_class == WorkItemCandidateClass::Completing,
+                CONTEXT_COMPLETING_LIMIT,
+            )?,
+            completed_recent: select_by(
+                &|rank| rank.candidate_class == WorkItemCandidateClass::CompletedRecent,
+                CONTEXT_COMPLETED_RECENT_LIMIT,
+            )?,
         })
     }
 

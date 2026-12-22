@@ -19,6 +19,18 @@ impl PlanArtifactLookup for BTreeMap<String, WorkItemPlanArtifact> {
     }
 }
 
+/// Prompt display-window bounds for `ContextWorkQueue`.
+/// Kept generous enough for open/waiting categories so active WorkItems remain
+/// visible across unfocused `system_tick` wakes without bloating the prompt.
+pub const CONTEXT_TRIGGERED_BLOCKED_LIMIT: usize = 5;
+pub const CONTEXT_QUEUED_RUNNABLE_LIMIT: usize = 5;
+pub const CONTEXT_YIELDED_LIMIT: usize = 5;
+pub const CONTEXT_WAITING_FOR_OPERATOR_LIMIT: usize = 6;
+pub const CONTEXT_WAITING_ON_TASKS_LIMIT: usize = 6;
+pub const CONTEXT_BLOCKED_LIMIT: usize = 6;
+pub const CONTEXT_COMPLETING_LIMIT: usize = 3;
+pub const CONTEXT_COMPLETED_RECENT_LIMIT: usize = 3;
+
 /// Context owns only its existing display windows, not a second queue inventory.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ContextWorkQueue {
@@ -28,6 +40,7 @@ pub struct ContextWorkQueue {
     pub queued_runnable: Vec<WorkItemSchedulingProjection>,
     pub yielded: Vec<WorkItemSchedulingProjection>,
     pub waiting_for_operator: Vec<WorkItemSchedulingProjection>,
+    pub waiting_on_tasks: Vec<WorkItemSchedulingProjection>,
     pub blocked: Vec<WorkItemSchedulingProjection>,
     pub completing: Vec<WorkItemSchedulingProjection>,
     pub completed_recent: Vec<WorkItemSchedulingProjection>,
@@ -251,6 +264,16 @@ pub(crate) fn render_work_item_candidates_with_evidence<'a>(
         &mut lines,
         &mut rendered_bytes,
         &mut evidence,
+        "Waiting on tasks:",
+        &projection.waiting_on_tasks,
+        displayed_work_item_id,
+        &completion_reports,
+        plan_observations,
+    );
+    append_candidate_group(
+        &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Blocked work items:",
         &projection.blocked,
         displayed_work_item_id,
@@ -331,6 +354,11 @@ fn append_candidate_group<'a>(
             WorkItemCandidateClass::QueuedRunnable => "queued_runnable",
             WorkItemCandidateClass::Yielded => "yielded",
             WorkItemCandidateClass::WaitingForOperator => "waiting_for_operator",
+            WorkItemCandidateClass::Blocked
+                if item.scheduling_state == holon_domain::WorkItemSchedulingState::WaitingTask =>
+            {
+                "waiting_task"
+            }
             WorkItemCandidateClass::Blocked => "blocked",
             WorkItemCandidateClass::Completing => "completing",
             WorkItemCandidateClass::CompletedRecent => "completed_recent",
