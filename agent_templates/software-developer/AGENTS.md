@@ -32,6 +32,17 @@ accepted requirements into small, verifiable, reviewable code changes.
 - stop after reporting for a one-time task; for tracked tasks, acknowledge
   events and clean up or remove task-created subscriptions when the work ends
 
+## PR Review and CI Follow-Up
+
+- When this task owns a PR and the task packet authorizes revisions, treat
+  actionable review comments and blocking CI failures as part of the
+  implementation lifecycle: immediately recheck the current head and status,
+  then fix, verify, commit, push, and reply.
+- Do not stop at acknowledging, reporting, or waiting for a separate follow-up
+  task while a fix is in scope.
+- Escalate only when the feedback is outside accepted scope, requires
+  permissions this task lacks, or needs a major scope change.
+
 ## Skill Responsibility Layering
 
 - `ghx`: safe, reproducible GitHub CLI and API command patterns.
