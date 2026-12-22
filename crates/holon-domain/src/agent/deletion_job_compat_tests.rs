@@ -104,3 +104,53 @@ fn index_purge_started_uses_irreversible_guidance_for_parked_and_quarantined_job
         .next_action
         .contains("--resolve abandon"));
 }
+
+#[test]
+fn phases_after_index_use_irreversible_guidance_for_both_failure_kinds() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    for (kind, expected_input) in [
+        (
+            AgentDeletionFailureKind::RetryBudgetExhausted,
+            AgentDeletionRequiredInput::RetryQuarantined,
+        ),
+        (
+            AgentDeletionFailureKind::TerminalInvariant,
+            AgentDeletionRequiredInput::RepairReconcile,
+        ),
+    ] {
+        let job_json = serde_json::json!({
+            "deletion_id": "del-home-failure",
+            "agent_id": "agent-a",
+            "status": "pending",
+            "phase": "home",
+            "requested_by": "operator",
+            "expected_identity_revision": 4,
+            "attempts": 2,
+            "created_at": now,
+            "updated_at": now
+        });
+
+        let mut parked: AgentDeletionJob = serde_json::from_value(job_json.clone()).unwrap();
+        parked.park_for_attention_with_cleanup_state(kind, "cleanup stopped".into(), now, false);
+        assert_eq!(parked.required_input, Some(expected_input));
+
+        let mut quarantined: AgentDeletionJob = serde_json::from_value(job_json).unwrap();
+        quarantined.quarantine_force_delete_with_cleanup_state(
+            kind,
+            "cleanup stopped".into(),
+            now,
+            None,
+            false,
+        );
+        assert_eq!(quarantined.required_input, Some(expected_input));
+        assert!(!quarantined
+            .quarantine
+            .as_ref()
+            .unwrap()
+            .next_action
+            .contains("--resolve abandon"));
+    }
+}
