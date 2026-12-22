@@ -17,6 +17,10 @@ use crate::render::{
     body_preview, bounded_inline, indent_block, message_body_text, sanitize_inline,
 };
 
+pub const CONTINUITY_INPUT_PREVIEW_MAX_CHARS: usize = 4_800;
+pub const CONTINUITY_RECENT_ROUND_WINDOW: usize = 12;
+const NEARBY_RECENT_ROUND_WINDOW: usize = 2;
+
 /// Facts that have already been qualified and captured by the runtime.
 pub trait TurnHistoryObservations {
     fn message_belongs_to_turn(&self, turn: &TurnRecord, id: &str) -> bool;
@@ -53,6 +57,36 @@ pub fn history_turns_without_current_input(
     records
 }
 
+fn head_tail_preview(text: &str, max_chars: usize) -> String {
+    const SEPARATOR: &str = " ... ";
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let sep_chars = SEPARATOR.chars().count();
+    if max_chars <= sep_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let content_budget = max_chars - sep_chars;
+    let head_chars = content_budget.div_ceil(2);
+    let tail_chars = content_budget - head_chars;
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let tail_start = text
+        .char_indices()
+        .nth(total_chars - tail_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let mut out = String::with_capacity(head_end + SEPARATOR.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(SEPARATOR);
+    out.push_str(&text[tail_start..]);
+    out
+}
+
 fn render_recent_turn_input_line(
     message: &MessageEnvelope,
     mode: RecentTurnProjectionMode,
@@ -61,17 +95,22 @@ fn render_recent_turn_input_line(
     if is_trusted_operator_input(message) {
         let body = message_body_text(&message.body);
         let preview_limit = match mode {
-            RecentTurnProjectionMode::Continuity => usize::MAX,
+            RecentTurnProjectionMode::Continuity => CONTINUITY_INPUT_PREVIEW_MAX_CHARS,
             RecentTurnProjectionMode::Nearby => 360,
             RecentTurnProjectionMode::Older => 180,
         };
         let sanitized = sanitize_inline(&body);
-        if matches!(mode, RecentTurnProjectionMode::Continuity)
-            || sanitized.chars().count() <= preview_limit
-        {
+        if sanitized.chars().count() <= preview_limit {
             format!("  - operator input full: {sanitized} message_ref={message_ref}")
         } else {
-            let preview = truncate_text(&sanitized, preview_limit);
+            let preview = match mode {
+                RecentTurnProjectionMode::Continuity => {
+                    head_tail_preview(&sanitized, preview_limit)
+                }
+                RecentTurnProjectionMode::Nearby | RecentTurnProjectionMode::Older => {
+                    truncate_text(&sanitized, preview_limit)
+                }
+            };
             format!(
                 "  - operator input preview: {preview} [truncated; full via message_ref={message_ref}]"
             )
@@ -79,10 +118,13 @@ fn render_recent_turn_input_line(
     } else if matches!(mode, RecentTurnProjectionMode::Continuity)
         && provider_recovery_source_turn_id(message).is_some()
     {
-        format!(
-            "  - input full: {} message_ref={message_ref}",
-            sanitize_inline(&message_body_text(&message.body))
-        )
+        let sanitized = sanitize_inline(&message_body_text(&message.body));
+        if sanitized.chars().count() <= CONTINUITY_INPUT_PREVIEW_MAX_CHARS {
+            format!("  - input full: {sanitized} message_ref={message_ref}")
+        } else {
+            let preview = head_tail_preview(&sanitized, CONTINUITY_INPUT_PREVIEW_MAX_CHARS);
+            format!("  - input preview: {preview} [truncated; full via message_ref={message_ref}]")
+        }
     } else {
         render_recent_turn_runtime_input_line(message, &message_ref).unwrap_or_else(|| {
             format!(
@@ -869,19 +911,21 @@ fn render_captured_turn(
                 .filter(|tool| turn_record_owns_object(record, tool.turn_id.as_deref()))
         })
         .collect::<Vec<_>>();
-    let rolled_up_tools = match mode {
-        RecentTurnProjectionMode::Older | RecentTurnProjectionMode::Nearby => related_tools
+    let rolled_up_tools: Vec<_> = if has_execution_sequence {
+        related_tools
             .iter()
             .copied()
             .filter(|tool| !rendered_tool_ids.contains(tool.id.as_str()))
-            .collect(),
-        RecentTurnProjectionMode::Continuity => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
     if !rolled_up_tools.is_empty() {
         lines.push(match mode {
             RecentTurnProjectionMode::Older => "  - tool execution rollup:".to_string(),
-            RecentTurnProjectionMode::Nearby => "  - earlier tool execution rollup:".to_string(),
-            RecentTurnProjectionMode::Continuity => unreachable!(),
+            RecentTurnProjectionMode::Nearby | RecentTurnProjectionMode::Continuity => {
+                "  - earlier tool execution rollup:".to_string()
+            }
         });
         lines.extend(
             render_recent_tool_execution_rollup(&rolled_up_tools)
@@ -977,6 +1021,27 @@ pub fn render_turn_execution_sequence(
     (rendered, has_execution_sequence)
 }
 
+fn collect_recent_distinct_rounds(
+    turn_entries: &[&TranscriptEntry],
+    window: usize,
+) -> HashSet<usize> {
+    let mut rounds = HashSet::new();
+    for round in turn_entries
+        .iter()
+        .rev()
+        .filter_map(|entry| match entry.kind {
+            TranscriptEntryKind::AssistantRound | TranscriptEntryKind::ToolResults => entry.round,
+            _ => None,
+        })
+    {
+        if rounds.len() >= window {
+            break;
+        }
+        rounds.insert(round);
+    }
+    rounds
+}
+
 fn render_captured_execution_sequence<'a>(
     record: &TurnRecord,
     index: &HistoryRenderIndex<'a>,
@@ -986,31 +1051,61 @@ fn render_captured_execution_sequence<'a>(
     let mut rendered_tool_ids = BTreeSet::new();
     let mut sequence_brief_ids = HashSet::new();
     let turn_entries = index.turn_transcript(record).collect::<Vec<_>>();
-    let nearby_rounds = if mode == RecentTurnProjectionMode::Nearby {
-        turn_entries
-            .iter()
-            .filter_map(|entry| match entry.kind {
-                TranscriptEntryKind::AssistantRound | TranscriptEntryKind::ToolResults => {
-                    entry.round
-                }
-                _ => None,
-            })
-            .rev()
-            .take(2)
-            .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
+    let recent_rounds = match mode {
+        RecentTurnProjectionMode::Continuity => {
+            collect_recent_distinct_rounds(&turn_entries, CONTINUITY_RECENT_ROUND_WINDOW)
+        }
+        RecentTurnProjectionMode::Nearby => {
+            collect_recent_distinct_rounds(&turn_entries, NEARBY_RECENT_ROUND_WINDOW)
+        }
+        RecentTurnProjectionMode::Older => HashSet::new(),
     };
+    let mut sequenced_tool_ids = HashSet::new();
+    for entry in &turn_entries {
+        if entry.kind != TranscriptEntryKind::ToolResults {
+            continue;
+        }
+        for reference in entry
+            .data
+            .get("refs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(tool_id) = reference["tool_execution_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+            {
+                if let Some(tool) = index
+                    .tools_by_id
+                    .get(tool_id)
+                    .copied()
+                    .filter(|tool| turn_record_owns_object(record, tool.turn_id.as_deref()))
+                {
+                    sequenced_tool_ids.insert(tool.id.as_str());
+                }
+            }
+        }
+    }
     let last_projectable_assistant_round_id = turn_entries
         .iter()
         .rev()
         .find(|entry| is_projectable_assistant_round(entry))
         .map(|entry| entry.id.as_str());
+    let is_preserved_final_assistant_entry = |entry: &TranscriptEntry| {
+        entry.kind == TranscriptEntryKind::AssistantRound
+            && is_projectable_assistant_round(entry)
+            && (Some(entry.id.as_str()) == last_projectable_assistant_round_id
+                || index.finalizing_brief(record, &entry.id).is_some())
+    };
     for (entry_index, entry) in turn_entries.iter().enumerate() {
-        if mode == RecentTurnProjectionMode::Nearby
-            && entry
-                .round
-                .is_some_and(|round| !nearby_rounds.contains(&round))
+        if matches!(
+            mode,
+            RecentTurnProjectionMode::Continuity | RecentTurnProjectionMode::Nearby
+        ) && entry
+            .round
+            .is_some_and(|round| !recent_rounds.contains(&round))
+            && !is_preserved_final_assistant_entry(entry)
         {
             continue;
         }
@@ -1106,6 +1201,7 @@ fn render_captured_execution_sequence<'a>(
             .filter_map(|id| {
                 index.tools_by_id.get(id.as_str()).copied().filter(|tool| {
                     turn_record_owns_object(record, tool.turn_id.as_deref())
+                        && !sequenced_tool_ids.contains(tool.id.as_str())
                         && !rendered_tool_ids.contains(tool.id.as_str())
                 })
             })
@@ -1116,7 +1212,9 @@ fn render_captured_execution_sequence<'a>(
                 RecentTurnProjectionMode::Nearby => 240,
                 RecentTurnProjectionMode::Older => 120,
             };
-            rendered_tool_ids.insert(tool.id.as_str());
+            if !rendered_tool_ids.insert(tool.id.as_str()) {
+                continue;
+            }
             rendered.push(format!(
                 "    - tool (unsequenced): {} summary={} tool_execution_id={}",
                 sanitize_inline(&tool.tool_name),
