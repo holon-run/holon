@@ -8,7 +8,7 @@ fn context_defaults_share_the_internal_prompt_budget_policy() {
     assert_eq!(config.compaction_keep_recent_estimated_tokens, 41_344);
     assert_eq!(config.budget_overrides, ContextBudgetOverrides::default());
     assert_eq!(config.turn_projection_min_budget, 4_096);
-    assert_eq!(config.turn_projection_max_budget, 64_000);
+    assert_eq!(config.turn_projection_max_budget, 16_000);
 }
 
 #[test]
