@@ -276,6 +276,7 @@ jobs:
               - '.github/workflows/android-release.yml'
               - '.github/workflows/android-play-internal.yml'
               - '.github/workflows/release.yml'
+              - 'scripts/android-play-alpha.py'
               - 'scripts/*android-release*'
               - 'packages/client-wire-kotlin/**'
               - '.github/workflows/ci.yml'

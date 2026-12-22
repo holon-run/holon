@@ -35,7 +35,10 @@ The existing [signing and release workflow](./RELEASING.md) stays build-only.
 5. Store the service account's JSON private key as the GitHub Actions repository
    secret `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`. Do not paste it into chat, commit
    it, or include it in workflow logs. Revoke/rotate it if it is disclosed.
-   The upload job does not need the signing-keystore secrets.
+   Configure the Android signing secrets
+   `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`,
+   `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD` as well;
+   the upload job builds and verifies a signed bundle before uploading.
 6. Configure internal testers and distribute the opt-in link in Play Console.
    Store listing, privacy/data-safety declarations and review access are separate
    obligations; an API upload does not complete them.
