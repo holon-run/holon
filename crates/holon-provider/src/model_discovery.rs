@@ -1387,6 +1387,7 @@ struct LlamaCppModel {
 struct LlamaCppModelMeta {
     n_params: Option<u64>,
     n_ctx_train: Option<usize>,
+    n_ctx: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1406,6 +1407,7 @@ impl LlamaCppModelsResponse {
                     return None;
                 }
                 let meta = model.meta.unwrap_or_default();
+                let context_window_tokens = meta.n_ctx.filter(|&tokens| tokens > 0);
                 let architecture = model.architecture.unwrap_or_default();
                 let advertised = AdvertisedModelMetadata {
                     n_params: meta.n_params,
@@ -1419,7 +1421,7 @@ impl LlamaCppModelsResponse {
                     model_ref: ModelRef::new(provider.clone(), id),
                     display_name: id.to_string(),
                     description: "Model discovered from llama-server.".to_string(),
-                    context_window_tokens: None,
+                    context_window_tokens,
                     effective_context_window_percent: 95,
                     auto_compact_token_limit: None,
                     default_max_output_tokens: None,
@@ -1461,6 +1463,8 @@ struct OpenAiCompatibleModel {
     id: String,
     #[serde(default)]
     supported_endpoints: Vec<String>,
+    #[serde(default)]
+    meta: Option<serde_json::Value>,
 }
 
 impl OpenAiCompatibleModel {
@@ -1483,12 +1487,19 @@ impl OpenAiCompatibleModel {
                     .expect("valid Copilot chat-completions endpoint id")
             }
         });
+        let context_window_tokens = self
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("n_ctx"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&tokens| tokens > 0)
+            .and_then(|tokens| usize::try_from(tokens).ok());
         Some(BuiltInModelMetadata {
             advertised_metadata: None,
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: id.to_string(),
             description: "Remote discovered OpenAI-compatible model.".to_string(),
-            context_window_tokens: None,
+            context_window_tokens,
             effective_context_window_percent: 95,
             auto_compact_token_limit: None,
             default_max_output_tokens: None,

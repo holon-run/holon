@@ -200,7 +200,17 @@ async fn named_doctor_uses_only_the_selected_llama_server_and_keeps_budget_indep
     assert!(empty.get("advertised_metadata").is_none());
     assert!(id_only.get("advertised_metadata").is_none());
     assert_eq!(id_only["available"], true);
-    for row in [full, partial, empty, id_only] {
+    assert_eq!(full["policy"]["context_window_tokens"], 262_144);
+    assert_eq!(full["policy"]["capabilities"]["image_input"], false);
+    assert!(
+        full["policy"]["prompt_budget_estimated_tokens"]
+            .as_u64()
+            .unwrap()
+            > id_only["policy"]["prompt_budget_estimated_tokens"]
+                .as_u64()
+                .unwrap()
+    );
+    for row in [partial, empty, id_only] {
         assert!(row["policy"]["context_window_tokens"].is_null());
         assert_eq!(row["policy"]["capabilities"]["image_input"], false);
         for key in [
@@ -278,5 +288,76 @@ async fn doctor_reports_interface_and_connection_failures_without_fallback() {
     assert_eq!(
         malformed.take_requests(),
         [(Method::GET, "/v1/models".into(), false)]
+    );
+}
+
+#[tokio::test]
+async fn custom_openai_compatible_llama_server_models_list_uses_meta_n_ctx() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Recorder::start(
+        r#"{"object":"list","data":[{"id":"qwen4-35b-a3b","object":"model","meta":{"n_ctx":65536,"n_ctx_train":1048576}}]}"#,
+    )
+    .await;
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "providers": {
+                "llama-local": {
+                    "transport": "openai_chat_completions",
+                    "base_url": format!("{}/v1", server.url),
+                    "auth": {"source": "none", "kind": "none"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    holon_json(
+        &home,
+        &[
+            "config",
+            "models",
+            "refresh",
+            "--provider",
+            "llama-local",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        server.take_requests(),
+        [(Method::GET, "/v1/models".into(), false)]
+    );
+
+    let listed = holon_json(
+        &home,
+        &[
+            "config",
+            "models",
+            "list",
+            "--provider",
+            "llama-local",
+            "--json",
+        ],
+    )
+    .await;
+    let entry = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model_ref"] == "llama-local@default/qwen4-35b-a3b")
+        .unwrap_or_else(|| panic!("missing llama-local@default/qwen4-35b-a3b: {listed}"));
+    assert_eq!(entry["policy"]["context_window_tokens"], 65_536);
+    assert_eq!(
+        entry["policy"]["evidence"]["fields"]["context_window_tokens"],
+        "remote_discovered"
+    );
+    assert_eq!(entry["policy"]["prompt_budget_estimated_tokens"], 62_259);
+    assert!(
+        entry["policy"]["compaction_trigger_estimated_tokens"]
+            .as_u64()
+            .unwrap()
+            < 65_536
     );
 }
