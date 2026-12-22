@@ -839,6 +839,26 @@ async fn task_status_child_observation_crosses_transient_publication_window() ->
 }
 
 #[tokio::test]
+async fn child_observer_scheduler_retries_after_publication_changes_during_read() -> Result<()> {
+    let home = tempdir()?;
+    let runtime = runtime(home.path())?;
+    runtime.await_initial_resources().await;
+    let stale = runtime.inner.mutation_owner.capture()?.unwrap();
+
+    // Replace the observed cut after the caller captured its root. The first
+    // scheduler read must reject that stale cut; the bounded retry rereads the
+    // newly published cut instead of surfacing child-observer busy.
+    runtime.schedule_timer(3_600_000, None, None).await?;
+    let read = runtime.capture_child_observer_scheduler_from_root(
+        &stale,
+        runtime.now(),
+        runtime.runtime_db(),
+    )?;
+    assert_eq!(read.state.id, "scheduling-reader");
+    Ok(())
+}
+
+#[tokio::test]
 async fn narrow_owner_preparation_retains_the_full_history_window() -> Result<()> {
     let home = tempdir()?;
     let runtime = runtime(home.path())?;
