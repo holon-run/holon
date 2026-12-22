@@ -1545,6 +1545,37 @@ fn openai_compatible_discovery_keeps_only_non_empty_server_model_ids() {
 }
 
 #[test]
+fn openai_compatible_discovery_maps_meta_n_ctx_to_context_window_tokens() {
+    let payload: OpenAiCompatibleModelsResponse = serde_json::from_str(
+        r#"{"object":"list","data":[
+                {"id":"with-n-ctx","object":"model","meta":{"n_ctx":65536,"n_ctx_train":1048576}},
+                {"id":"zero-n-ctx","object":"model","meta":{"n_ctx":0,"n_ctx_train":131072}},
+                {"id":"train-only","object":"model","meta":{"n_ctx_train":32768}},
+                {"id":"no-meta","object":"model"},
+                {"id":"non-object-meta","object":"model","meta":"v1"},
+                {"id":"non-numeric-n-ctx","object":"model","meta":{"n_ctx":"65536"}}
+            ]}"#,
+    )
+    .unwrap();
+
+    let models = payload
+        .into_model_metadata(&ProviderId::parse("llama-local").unwrap())
+        .into_iter()
+        .map(|model| (model.model_ref.model.clone(), model))
+        .collect::<BTreeMap<_, _>>();
+
+    assert_eq!(models["with-n-ctx"].context_window_tokens, Some(65_536));
+    assert_eq!(models["zero-n-ctx"].context_window_tokens, None);
+    assert_eq!(models["train-only"].context_window_tokens, None);
+    assert_eq!(models["no-meta"].context_window_tokens, None);
+    assert_eq!(models["non-object-meta"].context_window_tokens, None);
+    assert_eq!(models["non-numeric-n-ctx"].context_window_tokens, None);
+    assert!(models
+        .values()
+        .all(|model| model.advertised_metadata.is_none()));
+}
+
+#[test]
 fn magpie_models_decoder_maps_metadata_and_degrades_invalid_fields() {
     let payload: MagpieModelsResponse =
         serde_json::from_str(include_str!("fixtures/magpie_models.json")).unwrap();
@@ -1715,6 +1746,7 @@ fn github_copilot_discovery_cache_load_preserves_previous_transports() {
             let mut model = OpenAiCompatibleModel {
                 id: name.to_string(),
                 supported_endpoints: Vec::new(),
+                meta: None,
             }
             .into_model_metadata(id)
             .unwrap();
@@ -2521,24 +2553,74 @@ fn llamacpp_v1_decoder_preserves_only_per_model_advertisements() {
     );
     assert_eq!(models["empty"].advertised_metadata, None);
     assert_eq!(models["id-only"].advertised_metadata, None);
+    assert_eq!(models["full"].context_window_tokens, Some(262_144));
+    assert_eq!(models["partial"].context_window_tokens, None);
+    assert_eq!(models["empty"].context_window_tokens, None);
+    assert_eq!(models["id-only"].context_window_tokens, None);
     for model in models.values() {
-        assert_eq!(model.context_window_tokens, None);
         assert_eq!(model.auto_compact_token_limit, None);
         assert_eq!(model.capabilities, ModelCapabilityFlags::default());
     }
 
-    // Sharing the URL route does not change the generic decoder.
+    // Sharing the URL route preserves generic advertisement behavior while
+    // mapping llama.cpp's runtime `meta.n_ctx` window when present.
     let generic = decode_discovered_models(
         &custom_openai_provider("http://127.0.0.1:8080".into()),
         ModelDiscoveryDecoder::OpenAiCompatible,
         payload,
         Utc::now(),
     )
-    .unwrap();
+    .unwrap()
+    .into_iter()
+    .map(|model| (model.model_ref.model.clone(), model))
+    .collect::<BTreeMap<_, _>>();
     assert_eq!(generic.len(), 4);
     assert!(generic
-        .iter()
+        .values()
         .all(|model| model.advertised_metadata.is_none()));
+    assert_eq!(generic["full"].context_window_tokens, Some(262_144));
+    assert_eq!(generic["partial"].context_window_tokens, None);
+    assert_eq!(generic["empty"].context_window_tokens, None);
+    assert_eq!(generic["id-only"].context_window_tokens, None);
+}
+
+#[test]
+fn llamacpp_v1_decoder_ignores_zero_meta_n_ctx_and_keeps_n_ctx_train_advertised_only() {
+    let provider = llamacpp_provider("http://127.0.0.1:9931");
+    let payload = br#"{"object":"list","data":[
+        {"id":"active-window","meta":{"n_ctx":65536,"n_ctx_train":1048576}},
+        {"id":"zero-window","meta":{"n_ctx":0,"n_ctx_train":131072}},
+        {"id":"n-ctx-only","meta":{"n_ctx":32768}}
+    ]}"#;
+    let models = decode_discovered_models(
+        &provider,
+        ModelDiscoveryDecoder::LlamaCpp,
+        payload,
+        Utc::now(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|model| (model.model_ref.model.clone(), model))
+    .collect::<BTreeMap<_, _>>();
+
+    assert_eq!(models["active-window"].context_window_tokens, Some(65_536));
+    assert_eq!(
+        models["active-window"].advertised_metadata,
+        Some(AdvertisedModelMetadata {
+            n_ctx_train: Some(1_048_576),
+            ..Default::default()
+        })
+    );
+    assert_eq!(models["zero-window"].context_window_tokens, None);
+    assert_eq!(
+        models["zero-window"].advertised_metadata,
+        Some(AdvertisedModelMetadata {
+            n_ctx_train: Some(131_072),
+            ..Default::default()
+        })
+    );
+    assert_eq!(models["n-ctx-only"].context_window_tokens, Some(32_768));
+    assert_eq!(models["n-ctx-only"].advertised_metadata, None);
 }
 
 #[tokio::test]
