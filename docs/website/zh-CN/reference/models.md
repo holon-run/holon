@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **405 static models**.
+across **54 endpoints** and **407 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -108,8 +108,10 @@ and capabilities.
 | `anthropic` | `claude-opus-4-8` | `anthropic/claude-opus-4-8` | 1000000 | 128000 | ✅ | ✅ |
 | `anthropic` | `claude-opus-5` | `anthropic/claude-opus-5` | 1000000 | 128000 | ✅ | ✅ |
 | `anthropic` | `claude-opus-5-5` | `anthropic/claude-opus-5-5` | 1000000 | 128000 | ✅ | ✅ |
+| `anthropic` | `claude-opus-5-6` | `anthropic/claude-opus-5-6` | 1000000 | 128000 | ✅ | ✅ |
 | `anthropic` | `claude-sonnet-5` | `anthropic/claude-sonnet-5` | 1000000 | 128000 | ✅ | ✅ |
 | `anthropic` | `claude-sonnet-5-5` | `anthropic/claude-sonnet-5-5` | 1000000 | 128000 | ✅ | ✅ |
+| `anthropic` | `claude-sonnet-5-6` | `anthropic/claude-sonnet-5-6` | 1000000 | 128000 | ✅ | ✅ |
 | `arcee` | `trinity-large-preview` | `arcee/trinity-large-preview` | 131072 | — | — | — |
 | `arcee` | `trinity-mini` | `arcee/trinity-mini` | 131072 | — | — | — |
 | `bigmodel` | `glm-4-flash-250414` | `bigmodel/glm-4-flash-250414` | 131072 | 16384 | — | — |
