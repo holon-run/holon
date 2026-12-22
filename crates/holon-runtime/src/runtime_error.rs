@@ -393,6 +393,25 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         };
     }
 
+    if holon_storage::persistence::persistence_certainty(error)
+        == Some(PersistenceCertainty::DefinitelyNotCommitted)
+        && error.chain().any(|source| {
+            source
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(crate::runtime_db::connection::is_sqlite_full)
+        })
+    {
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Storage,
+            code: "runtime_db_full".into(),
+            retryable: true,
+            operator_message: "runtime database is full".into(),
+            recovery_hint: Some("retry the operation after storage space is available".into()),
+            safe_context: runtime_db_failure_context(error),
+            source_chain,
+        };
+    }
+
     if let Some(post_commit) = error
         .chain()
         .find_map(|source| source.downcast_ref::<crate::runtime::StateMutationPostCommitError>())
