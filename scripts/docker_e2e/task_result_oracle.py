@@ -108,11 +108,27 @@ def task_identity(
     require(len(tasks) == 1, f"missing or duplicate real task: {tasks}")
     task = tasks[0]
     detail = task.get("detail", {})
+    # New creators derive obligation and generation from the task ID and marker.
+    # Upgraded databases can also contain a complete legacy pair, never a mix.
+    if "task_rejoin" in detail:
+        require(
+            detail["task_rejoin"] is True
+            and "rejoin_obligation_id" not in detail
+            and "rejoin_generation" not in detail,
+            f"invalid task rejoin marker: {detail}",
+        )
+        generation = 1
+    else:
+        generation = detail.get("rejoin_generation")
+        require(
+            detail.get("rejoin_obligation_id") == task_id
+            and type(generation) is int and generation > 0,
+            f"invalid legacy task rejoin pair: {detail}",
+        )
     require(
         task["id"] == task_id
         and task.get("status") in {"completed", "failed", "cancelled", "interrupted"}
-        and detail.get("rejoin_obligation_id") == task_id
-        and detail.get("rejoin_generation") == record["rejoin_generation"]
+        and generation == record["rejoin_generation"]
         and detail.get("parent_turn_id") == parent_turn_id
         and task.get("work_item_id") == record["work_item_id"],
         f"task/result owner or generation migrated: {task}",

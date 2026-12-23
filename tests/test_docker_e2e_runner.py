@@ -6812,7 +6812,7 @@ class LiveAcceptanceEvidenceTests(unittest.TestCase):
                 "task_id": "task-1",
                 "payload_json": json.dumps({
                     "id": "task-1", "status": "completed", "detail": {
-                        "rejoin_obligation_id": "task-1", "rejoin_generation": 1,
+                        "task_rejoin": True,
                         "parent_turn_id": "parent-turn",
                     },
                 }),
@@ -6849,6 +6849,28 @@ class LiveAcceptanceEvidenceTests(unittest.TestCase):
                 duplicated, agent_id="parent", task_id="task-1",
                 parent_turn_id="parent-turn",
             )
+
+    def test_task_reentry_accepts_complete_legacy_pair_but_not_ambiguous_creators(self) -> None:
+        def verify(creator):
+            snapshot = self.task_snapshot()
+            row = snapshot["tasks"][0]
+            task = json.loads(row["payload_json"])
+            task["detail"] = {"parent_turn_id": "parent-turn", **creator}
+            row["payload_json"] = json.dumps(task)
+            runner.require_live_task_reentry(
+                snapshot, agent_id="parent", task_id="task-1", parent_turn_id="parent-turn"
+            )
+
+        legacy = {"rejoin_obligation_id": "task-1", "rejoin_generation": 1}
+        verify(legacy)
+        for invalid in (
+            {}, {"task_rejoin": False}, {"task_rejoin": 1},
+            {**legacy, "task_rejoin": True}, {"rejoin_generation": 1},
+            {"rejoin_obligation_id": "task-1"}, {**legacy, "rejoin_obligation_id": "other"},
+            {**legacy, "rejoin_generation": 2},
+        ):
+            with self.subTest(creator=invalid), self.assertRaises(AssertionError):
+                verify(invalid)
 
     def test_task_reentry_rejects_false_positive_completion_evidence(self) -> None:
         mutations = [
