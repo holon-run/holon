@@ -1297,6 +1297,7 @@ struct CompletionReportCleanupProvider {
     runtime: Mutex<Option<RuntimeHandle>>,
     attempt_nested_lifecycle: bool,
     calls: Mutex<usize>,
+    round1_tools: Mutex<Option<serde_json::Value>>,
 }
 
 #[async_trait]
@@ -1305,7 +1306,20 @@ impl AgentProvider for CompletionReportCleanupProvider {
         assert_valid_provider_tool_result_sequence(&request.conversation);
         let mut calls = self.calls.lock().await;
         *calls += 1;
-        if *calls > 1 {
+        let request_tools_json = serde_json::to_value(&request.tools).unwrap();
+        if *calls == 1 {
+            *self.round1_tools.lock().await = Some(request_tools_json);
+        } else {
+            let expected_tools = self
+                .round1_tools
+                .lock()
+                .await
+                .clone()
+                .expect("round 1 tools recorded");
+            assert_eq!(
+                request_tools_json, expected_tools,
+                "pending completion report continuation rounds must keep ProviderTurnRequest.tools identical to round 1 to preserve KV cache prefix"
+            );
             for name in [
                 "ExecCommand",
                 "ApplyPatch",
@@ -1317,12 +1331,10 @@ impl AgentProvider for CompletionReportCleanupProvider {
                     "ordinary tool {name} must remain available during the report"
                 );
             }
-            for name in ["CompleteWorkItem", "WaitFor", "PickWorkItem", "Sleep"] {
-                assert!(
-                    request.tools.iter().all(|tool| tool.name != name),
-                    "nested lifecycle tool {name} must not be exposed"
-                );
-            }
+            assert!(
+                request.tools.iter().all(|tool| tool.name != "Sleep"),
+                "Sleep must stay hidden from the provider tool surface"
+            );
             let runtime = self.runtime.lock().await.clone().unwrap();
             assert_ne!(
                 runtime
@@ -6436,6 +6448,7 @@ async fn assert_completion_report_cleanup_with_compaction(
         runtime: Mutex::new(None),
         attempt_nested_lifecycle,
         calls: Mutex::new(0),
+        round1_tools: Mutex::new(None),
     });
     let compaction_provider = Arc::new(ReportCompactionProvider {
         inner: provider.clone(),

@@ -1182,6 +1182,7 @@ pub(crate) struct WaitForFinalReportProvider {
     pub(crate) saw_settlement_error_follow_up: Mutex<bool>,
     pub(crate) settlement_result_count: Mutex<usize>,
     pub(crate) settlement_timer: Mutex<Option<(RuntimeHandle, String)>>,
+    pub(crate) round1_tools: Mutex<Option<serde_json::Value>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1783,6 +1784,21 @@ impl AgentProvider for WaitForFinalReportProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         let mut calls = self.calls.lock().await;
         *calls += 1;
+        let request_tools_json = serde_json::to_value(&request.tools).unwrap();
+        if *calls == 1 {
+            *self.round1_tools.lock().await = Some(request_tools_json);
+        } else if self.silent_progress.is_none() {
+            let expected_tools = self
+                .round1_tools
+                .lock()
+                .await
+                .clone()
+                .expect("round 1 tools recorded");
+            assert_eq!(
+                request_tools_json, expected_tools,
+                "pending wait report continuation rounds must keep ProviderTurnRequest.tools identical to round 1 to preserve KV cache prefix"
+            );
+        }
         if *calls > 1
             && self.silent_progress.is_none()
             && matches!(
@@ -1802,12 +1818,10 @@ impl AgentProvider for WaitForFinalReportProvider {
                     "ordinary tool {name} must remain available during the wait report"
                 );
             }
-            for name in ["WaitFor", "CompleteWorkItem", "PickWorkItem", "Sleep"] {
-                assert!(
-                    request.tools.iter().all(|tool| tool.name != name),
-                    "nested lifecycle tool {name} must not be exposed"
-                );
-            }
+            assert!(
+                request.tools.iter().all(|tool| tool.name != "Sleep"),
+                "Sleep must stay hidden from the provider tool surface"
+            );
             let runtime = self.report_runtime.lock().await.clone().unwrap();
             assert!(
                 runtime
