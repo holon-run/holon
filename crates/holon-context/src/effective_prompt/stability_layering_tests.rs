@@ -266,6 +266,11 @@ fn sample_agent(with_worktree: bool, with_recovery_notice: bool) -> AgentState {
         agent.projection_recovery_notice = Some(Box::new(ProjectionRecoveryNotice {
             old_execution_root_id: "git_worktree_root:old".into(),
             old_execution_root: PathBuf::from("/workspace/missing-worktree"),
+            old_workspace_id: None,
+            last_known_repo: None,
+            last_known_branch: None,
+            last_known_head_commit: None,
+            unavailable_reason: None,
         }));
     }
     agent

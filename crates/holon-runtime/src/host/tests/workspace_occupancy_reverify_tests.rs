@@ -225,6 +225,7 @@ async fn projection_recovery_and_workspace_reconciliation_write_canonical_releas
         old_execution_root_id: wt_root_id.clone(),
         expected_occupancies,
         data_dir: host.config().data_dir.clone(),
+        unavailable_reason: Some("directory_missing".into()),
         audit_event: AuditEvent::legacy(
             "projection_recovery_test",
             serde_json::json!({ "agent_id": agent_id }),
@@ -284,6 +285,7 @@ async fn projection_recovery_and_workspace_reconciliation_write_canonical_releas
             }),
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
         created_at: now,
         removed_at: None,
@@ -414,6 +416,7 @@ async fn handoff_accepts_legacy_and_canonical_released_at_preserving_boundaries_
                 generation: None,
                 removal_intent: None,
                 last_cleanup: None,
+                availability: None,
             }),
         };
         db.execution_root_entries().upsert(&hist_wt).unwrap();

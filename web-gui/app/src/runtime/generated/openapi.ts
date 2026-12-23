@@ -11210,6 +11210,12 @@ export interface components {
                 workspace_id: string;
                 worktree?: {
                     authorized_agent_ids?: string[];
+                    /**
+                     * @description Live availability observed during state inspection (`available`,
+                     *      `removed`, or `unavailable`). Persisted registrations leave this `None`.
+                     * @enum {string|null}
+                     */
+                    availability?: "available" | "removed" | "unavailable" | null;
                     branch?: string | null;
                     branch_ref?: string | null;
                     /** @default false */
@@ -16952,6 +16958,12 @@ export interface components {
                 workspace_id: string;
                 worktree?: {
                     authorized_agent_ids?: string[];
+                    /**
+                     * @description Live availability observed during state inspection (`available`,
+                     *      `removed`, or `unavailable`). Persisted registrations leave this `None`.
+                     * @enum {string|null}
+                     */
+                    availability?: "available" | "removed" | "unavailable" | null;
                     branch?: string | null;
                     branch_ref?: string | null;
                     /** @default false */

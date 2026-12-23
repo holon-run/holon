@@ -9398,6 +9398,7 @@ CREATE TABLE storage_domains (
                 generation: None,
                 removal_intent: None,
                 last_cleanup: None,
+                availability: None,
             }),
             created_at: existing_created_at,
             removed_at: None,

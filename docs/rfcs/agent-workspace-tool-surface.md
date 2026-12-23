@@ -50,7 +50,12 @@ registered execution roots, worktree provenance and lifecycle metadata, and
 live occupancy and Git cleanup evidence when available.
 
 The result is derived from durable runtime state and refreshed against live Git
-state. Retained and removed artifacts remain inspectable.
+state. Retained and removed artifacts remain inspectable. Linked worktree
+artifacts report live `availability` (`available`, `removed`, or `unavailable`):
+actively removed tombstones report `removed`; missing directories (including
+lingering Git records), replaced directories, and identity mismatches report
+`unavailable` without inferring safe cleanup and without overwriting last-known
+branch or commit metadata. Pure state reads trigger no recovery mutation.
 
 Each read uses a request-local Git inventory: `git worktree list` runs at most
 once per workspace with inspectable live Git roots, including a failed attempt.
@@ -208,14 +213,15 @@ abandoned: agents must still respect their task scope.
 
 The runtime validates the durable artifact generation against live Git
 common-directory, worktree git-directory, path, branch, and checkout state. It
-refuses canonical roots, arbitrary directories, force removal, dirty
-worktrees, locked worktrees, and roots with any additional active occupancy.
+refuses canonical roots, arbitrary directories, force removal, dirty or
+untracked or ignored files, dirty submodules, non-empty Git stashes, locked
+worktrees, and roots with any active task, projection, or additional occupancy.
 
 An active target requires `return_to`. All read-only identity, occupancy,
-dirty-state, and reachability checks complete before the switch. After the
-switch, the shared runtime registry atomically grants a cleanup lease only
-when no occupancy remains. The lease blocks new occupancy until Git removal
-and the execution-root tombstone are complete.
+active-task, dirty/untracked/ignored, stash, and reachability checks complete
+before the switch. After the switch, the shared runtime registry atomically
+grants a cleanup lease only when no occupancy remains. The lease blocks new
+occupancy until Git removal and the execution-root tombstone are complete.
 
 `branch_policy="keep"` removes only the worktree. `delete_if_merged` deletes
 the branch only after proving its tip is an ancestor of `merged_into`.

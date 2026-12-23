@@ -48,6 +48,7 @@ fn fixture() -> Result<(
             }),
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
         created_at: now,
         removed_at: None,

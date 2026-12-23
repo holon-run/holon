@@ -182,12 +182,35 @@ pub fn assemble_context(
             entry.workspace_id == holon_domain::agent_home_workspace_id(&agent.id)
         })
     }) {
+        let mut details = Vec::new();
+        if let Some(repo) = notice.last_known_repo.as_ref() {
+            details.push(format!("repository: {}", repo.display()));
+        }
+        if let Some(branch) = notice.last_known_branch.as_deref() {
+            details.push(format!("branch: {branch}"));
+        }
+        if let Some(commit) = notice.last_known_head_commit.as_deref() {
+            details.push(format!("commit: {commit}"));
+        }
+        let last_known_line = if details.is_empty() {
+            String::new()
+        } else {
+            format!("\nLast known worktree metadata: {}.", details.join(", "))
+        };
+        let reason_line = match notice.unavailable_reason.as_deref() {
+            Some("directory_missing_lingering_git_record") => {
+                " The directory is missing while its Git worktree record still exists; do not assume it was safely cleaned up."
+            }
+            _ => " Do not assume it was safely cleaned up.",
+        };
         let recovery = turn_section(
             "workspace_recovery",
             format!(
-                "The previous worktree root {:?} is missing. Execution is now in your AgentHome.\n\
+                "The previous worktree root {:?} is missing (unavailable). Execution is now in your AgentHome.{reason_line}{last_known_line}\n\
+                 Project commands targeting the unavailable root or implicit default directory are refused until you explicitly select or create a verified workspace.\n\
                  Verify that the task is still valid before acting on the input. \
-                 Select a valid workspace (via `holon workspace switch` or the workspace switch tool when exposed) before project operations.",
+                 Select a valid workspace (via `holon workspace switch` / `SwitchWorkspace` or `CreateWorktree` when exposed) before project operations, \
+                 and ask the operator if the original branch is missing or conflicts rather than guessing a default branch.",
                 notice.old_execution_root,
             ),
         );

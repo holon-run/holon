@@ -127,6 +127,43 @@ remain under task disposition. A legacy root
 with missing identity needs read-only operator inspection; its name, path, or
 presence in `git worktree list` is not proof of ownership.
 
+### Decoupled linked worktree lifecycle and explicit continuation (#5184)
+
+Agent identity residency and linked Git worktree residency are independent.
+Keeping an agent wakeable does not require its linked worktree directory to
+stay resident, and Holon does not perform transparent remount-on-wake or
+automatic idle worktree reclamation:
+
+- **No automatic reclamation in v1**: Idle duration, WorkItem completion,
+  sidebar folding, and timers do not remove linked worktrees. Active removal
+  reuses `RemoveWorktree` with no new control-plane surface and no `force`
+  option.
+- **Conservative active-removal admission**: Active removal validates identity
+  and occupancy, refuses dirty files, untracked files, gitignored files, dirty
+  submodules, non-empty Git stashes, locked worktrees, and active/admitted
+  execution or third-party occupancy before switching away, removes only the
+  checkout directory, and retains the local branch ref by default (no PR merge
+  or push required).
+- **Wake and state reflection**: Whether a linked worktree was actively removed
+  by Holon or lost/replaced externally, the agent remains wakeable for
+  conversation, history inspection, wait-result delivery, and read-only status
+  queries. Active removal marks the root `removed`; a missing directory
+  (including a deleted directory with a lingering Git worktree record) or a
+  replaced/mismatched path marks the root `unavailable` and never infers safe
+  cleanup. Pure conversation and status queries trigger no recovery mutation.
+- **Refusal on unavailable roots**: Project commands (`ExecCommand`,
+  `ExecCommandBatch`, `ApplyPatch`) targeting an unavailable or removed root
+  (or implicit default cwd after missing-root fallback before an explicit
+  workspace switch) fail explicitly with `execution_root_unavailable` and
+  preserve last-known repository, branch, and commit metadata instead of
+  redirecting to a default directory or `agent_home`.
+- **Explicit continuation**: To resume project work, the agent explicitly
+  selects or creates a verified worktree within existing permissions via
+  `SwitchWorkspace` or `CreateWorktree`. Branch conflicts, externally merged
+  and deleted branches, or replaced target paths are surfaced without guessing
+  a default branch, auto-resetting, or silently switching so the agent can ask
+  the operator.
+
 ### One-shot task worktree completion
 
 For a one-shot invocation with automatic worktree cleanup, the original task

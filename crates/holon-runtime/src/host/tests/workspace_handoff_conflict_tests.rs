@@ -46,6 +46,7 @@ fn seed_worktree_row(
             generation: None,
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
     };
     let payload_json = serde_json::to_string(&entry).unwrap();

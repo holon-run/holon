@@ -209,9 +209,22 @@ batches, scheduled or paused recovery, and replayable sources to their owners.
 
 Automatic fallback does not pause dispatch or change queue admission. Original
 inputs keep their priorities and authority. The model context in fallback
-AgentHome identifies the missing directory and asks the agent to revalidate
-the work before acting and use `SwitchWorkspace` before project operations.
-The notice survives restart; it is not an input and does not authorize work.
+AgentHome identifies the missing directory along with its last-known
+repository, branch, and commit, notes that safe cleanup is not assumed, and
+asks the agent to revalidate the work before acting and explicitly switch or
+create a verified workspace before project operations. The notice survives
+restart; it is not an input and does not authorize work.
+
+A registered linked worktree whose path is replaced, non-directory, removed
+while still occupied on disk, or identity-mismatched does not block wake,
+conversation, history inspection, wait-result delivery, or read-only status
+queries, and triggers no automatic switch to AgentHome. Instead, live state
+inspection marks the root `unavailable` while preserving its last-known
+repository, branch, and commit, and project commands (`ExecCommand`,
+`ExecCommandBatch`, `ApplyPatch`) targeting the unavailable root—or omitting
+`workdir` while operating under a missing-root recovery notice—fail explicitly
+with `execution_root_unavailable` and the last-known repository, branch, and
+commit rather than redirecting to a default directory or `agent_home`.
 Unresolved projection blocks report the reason, first observation, and
 condition for release. Existing independent recovery pauses keep their
 confirmation and queue rules.

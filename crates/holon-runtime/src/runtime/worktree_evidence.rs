@@ -14,7 +14,7 @@ const MARKER: &str = "holon-worktree-generation";
 
 /// Check each path component without following links. An inaccessible or
 /// replaced ancestor must not look like a missing leaf.
-fn ordinary_directory(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn ordinary_directory(path: &Path) -> Result<Option<fs::Metadata>> {
     ensure!(path.is_absolute(), "expected absolute registered path");
     let mut prefix = PathBuf::new();
     let mut directory = None;
@@ -549,7 +549,19 @@ pub(crate) fn require_double_absent(
     Ok(())
 }
 
-pub(crate) fn verify_live_generation(
+pub(crate) fn inventory_lists_registered_root(
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+) -> Result<bool> {
+    let admin = root
+        .worktree
+        .as_ref()
+        .and_then(|tree| tree.git_dir.as_deref())
+        .unwrap_or(&root.filesystem_path);
+    inventory_contains(workspace, &root.filesystem_path, admin)
+}
+
+pub(crate) fn verify_live_generation_without_inventory(
     workspace: &WorkspaceEntry,
     root: &ExecutionRootEntry,
 ) -> Result<()> {
@@ -563,16 +575,34 @@ pub(crate) fn verify_live_generation(
         "historical removal intent has no generation evidence"
     );
     ensure!(
+        fs::symlink_metadata(root.filesystem_path.join(".git"))
+            .map(|metadata| metadata.is_file())
+            .unwrap_or(false),
+        "linked worktree .git metadata link is missing or replaced"
+    );
+    ensure!(
         birth(&root.filesystem_path)? == generation.checkout_birth
             && ordinary_directory(admin)?.is_some()
             && git_path(&root.filesystem_path, "--git-dir")? == admin
-            && git_path(&root.filesystem_path, "--git-common-dir")? == common
-            && inventory_contains(workspace, &root.filesystem_path, admin)?,
+            && git_path(&root.filesystem_path, "--git-common-dir")? == common,
         "registered worktree did not match the live Git generation"
     );
     ensure!(
         read_generation_marker(admin)? == generation.token,
         "worktree generation marker changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn verify_live_generation(
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+) -> Result<()> {
+    verify_live_generation_without_inventory(workspace, root)?;
+    let (_, _, admin) = registered_repository(workspace, root)?;
+    ensure!(
+        inventory_contains(workspace, &root.filesystem_path, admin)?,
+        "registered worktree is missing from live Git inventory"
     );
     Ok(())
 }

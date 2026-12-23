@@ -53,6 +53,7 @@ fn register_deletion_worktree_fixture(
             generation: Some(generation),
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
         created_at: Utc::now(),
         removed_at: None,

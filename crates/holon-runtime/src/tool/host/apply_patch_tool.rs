@@ -25,6 +25,13 @@ pub async fn execute(
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
         .await?;
+    runtime
+        .ensure_project_execution_root_available(
+            None,
+            Some(execution.workspace.execution_root()),
+            true,
+        )
+        .await?;
     let admission = runtime.execution_admission_lease()?;
     let resource_runtime = runtime.clone();
     let (send, receive) = tokio::sync::oneshot::channel();

@@ -8,6 +8,7 @@ use crate::runtime::workspace_control::{
 };
 use crate::types::{WorkspaceOccupancyRecord, WorktreeProvenance};
 
+mod decoupled_lifecycle_5184;
 mod explicit_removal;
 
 fn git(repo: &Path, args: &[&str]) -> String {

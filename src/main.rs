@@ -5132,17 +5132,35 @@ fn emit_workspace_command_output(
 
 fn workspace_status_text(state: &holon::types::WorkspaceStateResult) -> String {
     match &state.active {
-        Some(active) => format!(
-            "agent {} active workspace {} ({} {}) at {}; {} attached, {} execution roots, {} occupancies",
-            state.agent_id,
-            active.workspace_id,
-            workspace_projection_label(&active.projection_kind),
-            workspace_access_label(&active.access_mode),
-            active.execution_root.display(),
-            state.workspaces.len(),
-            state.execution_roots.len(),
-            state.occupancies.len(),
-        ),
+        Some(active) => {
+            let availability = state
+                .execution_roots
+                .iter()
+                .find(|root| root.execution_root_id == active.execution_root_id)
+                .and_then(|root| root.worktree.as_ref())
+                .and_then(|worktree| worktree.availability)
+                .filter(|availability| {
+                    *availability != holon::types::WorktreeAvailability::Available
+                })
+                .map(|availability| match availability {
+                    holon::types::WorktreeAvailability::Available => "",
+                    holon::types::WorktreeAvailability::Removed => " [removed]",
+                    holon::types::WorktreeAvailability::Unavailable => " [unavailable]",
+                })
+                .unwrap_or("");
+            format!(
+                "agent {} active workspace {} ({} {}) at {}{}; {} attached, {} execution roots, {} occupancies",
+                state.agent_id,
+                active.workspace_id,
+                workspace_projection_label(&active.projection_kind),
+                workspace_access_label(&active.access_mode),
+                active.execution_root.display(),
+                availability,
+                state.workspaces.len(),
+                state.execution_roots.len(),
+                state.occupancies.len(),
+            )
+        }
         None => format!(
             "agent {} has no active workspace; {} attached, {} execution roots, {} occupancies",
             state.agent_id,

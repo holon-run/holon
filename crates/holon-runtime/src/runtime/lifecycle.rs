@@ -1910,6 +1910,8 @@ impl RuntimeHandle {
             }
             guard.state.active_workspace_entry = Some(entry);
             guard.state.worktree_session = None;
+            guard.state.projection_dispatch_block = None;
+            guard.state.projection_recovery_notice = None;
             guard.persist_state(&self.inner.storage).await?;
         }
         if let Some(occupancy_id) = previous_occupancy_id.as_deref() {

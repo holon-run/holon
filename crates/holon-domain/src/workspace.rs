@@ -159,6 +159,14 @@ pub enum WorktreeProvenance {
     Discovered,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeAvailability {
+    Available,
+    Removed,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct WorktreeCleanupEvidence {
     pub status: String,
@@ -214,6 +222,10 @@ pub struct WorktreeArtifactMetadata {
     pub removal_intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cleanup: Option<WorktreeCleanupEvidence>,
+    /// Live availability observed during state inspection (`available`,
+    /// `removed`, or `unavailable`). Persisted registrations leave this `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<WorktreeAvailability>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

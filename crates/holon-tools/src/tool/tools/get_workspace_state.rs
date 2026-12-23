@@ -195,6 +195,7 @@ fn execution_root_summary(root: &ExecutionRootEntry) -> Value {
         "created_at": root.created_at,
         "removed_at": root.removed_at,
         "worktree": root.worktree.as_ref().map(|worktree| serde_json::json!({
+            "availability": worktree.availability,
             "branch": worktree.branch.as_deref().map(|value| truncate_chars(value, STRING_LIMIT)),
             "branch_ref": worktree.branch_ref.as_deref().map(|value| truncate_chars(value, STRING_LIMIT)),
             "head_commit": worktree.head_commit.as_deref().map(|value| truncate_chars(value, STRING_LIMIT)),

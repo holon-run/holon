@@ -488,6 +488,16 @@ pub struct ProjectionRecoveryPause {
 pub struct ProjectionRecoveryNotice {
     pub old_execution_root_id: String,
     pub old_execution_root: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_repo: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 /// Durable status evidence for a projection gate that still defers dispatch.

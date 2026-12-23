@@ -1374,6 +1374,7 @@ async fn force_delete_joint_workspace_handoff_5574_unrelated_and_conflict_recove
             generation: None,
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
     };
     db.transaction(|tx| {
@@ -1441,6 +1442,7 @@ async fn force_delete_joint_workspace_handoff_5574_unrelated_and_conflict_recove
             generation: None,
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
     };
     db.transaction(|tx| {
