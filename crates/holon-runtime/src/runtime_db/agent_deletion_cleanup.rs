@@ -387,6 +387,7 @@ pub(crate) fn settle_execution(
                 rows
             };
             let mut unreconciled = false;
+            let mut retained_provider_dispatch = false;
             for identity in identities {
                 if crate::runtime_db::task_result_settlement::
                     reconcile_provider_dispatch_rejected_tx(
@@ -399,7 +400,20 @@ pub(crate) fn settle_execution(
                 {
                     continue;
                 }
+                let provider_dispatch_paused = crate::runtime_db::task_result_settlement::
+                    is_paused_provider_dispatch_rejected_by_identity_tx(tx, agent_id, &identity)?;
+                if provider_dispatch_paused {
+                    // Strict reconciliation deliberately retains incomplete
+                    // evidence. Never disguise that blocker as OwnerClosed.
+                    retained_provider_dispatch = true;
+                    continue;
+                }
                 unreconciled = true;
+            }
+            if retained_provider_dispatch {
+                anyhow::bail!(
+                    "provider-dispatch recovery evidence incomplete for agent {agent_id}"
+                );
             }
             if unreconciled {
                 settle_activation_tx(

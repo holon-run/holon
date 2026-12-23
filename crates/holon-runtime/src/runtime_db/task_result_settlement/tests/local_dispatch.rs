@@ -1471,6 +1471,51 @@ fn paused_provider_dispatch_rejected_row_is_reconciled_only_by_strict_reconcilia
 }
 
 #[test]
+fn cleanup_predicate_rejects_missing_or_mismatched_admission_attempt() {
+    for mismatch in [false, true] {
+        let (_dir, db, original, command, execution) = fixture();
+        db.transitions()
+            .commit_queue_terminal(&command, &execution, None, &[], None)
+            .unwrap();
+        let parked = latest(&db, &original);
+
+        db.transaction(|tx| {
+            let payload: String = tx.query_row(
+                "SELECT payload_json FROM execution_protocol_attempts
+                 WHERE agent_id = ?1 AND attempt_id = ?2",
+                [&parked.agent_id, parked.activation_id.as_deref().unwrap()],
+                |row| row.get(0),
+            )?;
+            let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
+            payload["source_message_id"] = if mismatch {
+                serde_json::json!("different-message")
+            } else {
+                serde_json::Value::Null
+            };
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET payload_json = ?3
+                 WHERE agent_id = ?1 AND attempt_id = ?2",
+                rusqlite::params![
+                    parked.agent_id,
+                    parked.activation_id.as_deref().unwrap(),
+                    serde_json::to_string(&payload)?,
+                ],
+            )?;
+            assert!(
+                !super::super::super::task_result_settlement::final_cleanup_reconcilable_tx(
+                    tx,
+                    &parked.agent_id,
+                    &parked.result_identity
+                )?
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn bounded_repair_settles_matching_rows_and_retains_mismatched_ones() {
     let (_dir, db, original, command, execution) = fixture();
     db.transitions()

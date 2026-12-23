@@ -347,6 +347,49 @@ pub(crate) fn is_paused_provider_dispatch_rejected_tx(
     Ok(source_was_locally_rejected_tx(tx, record)?)
 }
 
+pub(crate) fn is_paused_provider_dispatch_rejected_by_identity_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    result_identity: &str,
+) -> Result<bool> {
+    let Some(record) = super::recovery_budget::by_identity_tx(tx, result_identity)?
+        .filter(|record| record.agent_id == agent_id)
+    else {
+        return Ok(false);
+    };
+    is_paused_provider_dispatch_rejected_tx(tx, &record)
+}
+
+fn strict_provider_dispatch_rejected_record_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    result_identity: &str,
+) -> Result<Option<TaskResultSettlementRecord>> {
+    let Some(record) = super::recovery_budget::by_identity_tx(tx, result_identity)?
+        .filter(|record| record.agent_id == agent_id)
+    else {
+        return Ok(None);
+    };
+    if !is_paused_provider_dispatch_rejected_tx(tx, &record)?
+        || !record_matches_durable_task_tx(tx, &record)?
+        || latest_for_message_tx(tx, &record.message_id)?.as_ref() != Some(&record)
+    {
+        return Ok(None);
+    }
+    let Some(activation_id) = record.activation_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(attempt) = reply_admission_attempt_tx(tx, &record.agent_id, activation_id)? else {
+        return Ok(None);
+    };
+    if attempt.agent_id != record.agent_id
+        || attempt.source_message_id.as_deref() != Some(record.message_id.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
 /// Finalize one strictly matched, unrecoverable paused row in the caller's
 /// transaction. The row is re-read and fenced by identity, state, pause marker
 /// and the unchanged local-rejection witness before the single conditional
@@ -359,38 +402,11 @@ pub(crate) fn reconcile_provider_dispatch_rejected_tx(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let expected = super::recovery_budget::by_identity_tx(tx, result_identity)?
-        .filter(|record| record.agent_id == agent_id)
-        .filter(|record| {
-            record.state == TaskResultSettlementState::CallerAdmitted
-                && record.recovery_paused_at.is_some()
-                && record.deferred_reason.as_deref() == Some("provider_dispatch_rejected")
-                && record.next_recheck_at.is_none()
-        });
-    let Some(mut record) = expected else {
+    let Some(mut record) =
+        strict_provider_dispatch_rejected_record_tx(tx, agent_id, result_identity)?
+    else {
         return Ok(false);
     };
-    if !is_paused_provider_dispatch_rejected_tx(tx, &record)?
-        || !record_matches_durable_task_tx(tx, &record)?
-    {
-        return Ok(false);
-    }
-    if latest_for_message_tx(tx, &record.message_id)?.as_ref() != Some(&record) {
-        return Ok(false);
-    }
-    // Verify the queue/turn/attempt/result identity before the conditional
-    // update; partially missing evidence is retained rather than settled.
-    let Some(activation_id) = record.activation_id.as_deref() else {
-        return Ok(false);
-    };
-    let Some(attempt) = reply_admission_attempt_tx(tx, &record.agent_id, activation_id)? else {
-        return Ok(false);
-    };
-    if attempt.source_message_id.as_deref() != Some(record.message_id.as_str())
-        || attempt.agent_id != record.agent_id
-    {
-        return Ok(false);
-    }
     let prior_state = record.state;
     let prior_disposition = record.disposition;
     record.state = TaskResultSettlementState::Settled;
@@ -454,17 +470,7 @@ pub(crate) fn final_cleanup_reconcilable_tx(
     agent_id: &str,
     result_identity: &str,
 ) -> Result<bool> {
-    let Some(record) = super::recovery_budget::by_identity_tx(tx, result_identity)?
-        .filter(|record| record.agent_id == agent_id)
-    else {
-        return Ok(false);
-    };
-    if !is_paused_provider_dispatch_rejected_tx(tx, &record)?
-        || !record_matches_durable_task_tx(tx, &record)?
-    {
-        return Ok(false);
-    }
-    Ok(latest_for_message_tx(tx, &record.message_id)?.as_ref() == Some(&record))
+    Ok(strict_provider_dispatch_rejected_record_tx(tx, agent_id, result_identity)?.is_some())
 }
 
 /// Idempotent re-check of one row right before deletion commits.
