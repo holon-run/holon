@@ -24687,6 +24687,19 @@
                       },
                       "type": "array"
                     },
+                    "availability": {
+                      "description": "Live availability observed during state inspection (`available`,\n `removed`, or `unavailable`). Persisted registrations leave this `None`.",
+                      "enum": [
+                        "available",
+                        "removed",
+                        "unavailable",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "branch": {
                       "type": [
                         "string",
@@ -44574,6 +44587,19 @@
                         "type": "string"
                       },
                       "type": "array"
+                    },
+                    "availability": {
+                      "description": "Live availability observed during state inspection (`available`,\n `removed`, or `unavailable`). Persisted registrations leave this `None`.",
+                      "enum": [
+                        "available",
+                        "removed",
+                        "unavailable",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "branch": {
                       "type": [

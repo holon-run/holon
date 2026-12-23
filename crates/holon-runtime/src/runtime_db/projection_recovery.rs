@@ -30,6 +30,7 @@ pub(crate) struct ProjectionRecoveryCommand {
     pub old_execution_root_id: String,
     pub expected_occupancies: Vec<(String, String)>,
     pub data_dir: std::path::PathBuf,
+    pub unavailable_reason: Option<String>,
     pub audit_event: AuditEvent,
 }
 
@@ -203,6 +204,13 @@ impl super::RuntimeDb {
                 occupancies == command.expected_occupancies,
                 "worktree occupancy changed before projection recovery commit"
             );
+            let last_known_branch = crate::runtime::workspace_recovery::last_known_branch_for(
+                &stored,
+                old,
+                Some(&root),
+            );
+            let last_known_head_commit =
+                crate::runtime::workspace_recovery::last_known_head_commit_for(Some(&root));
             let next = crate::runtime::workspace_recovery::build_agent_home_recovery_state(
                 &stored,
                 &command.data_dir,
@@ -211,6 +219,13 @@ impl super::RuntimeDb {
                     execution_root_id: old.execution_root_id.clone(),
                     execution_root: old.execution_root.clone(),
                     occupancies,
+                    last_known_repo: Some(old.workspace_anchor.clone()),
+                    last_known_branch,
+                    last_known_head_commit,
+                    unavailable_reason: command
+                        .unavailable_reason
+                        .clone()
+                        .unwrap_or_else(|| "directory_missing".into()),
                 },
             )?;
             anyhow::ensure!(

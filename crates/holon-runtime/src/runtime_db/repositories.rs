@@ -1023,6 +1023,63 @@ impl ExecutionRootEntryRepository<'_> {
             .with_read(|connection| Self::require_retirable_on(&connection, expected, None))
     }
 
+    /// Pre-switch retirement check for explicit `RemoveWorktree`. Blocks on
+    /// active tasks, other agents' projections/sessions, and any occupancy
+    /// outside the caller's own active projection before switching `return_to`.
+    pub(crate) fn check_worktree_retirable_before_switch(
+        &self,
+        expected: &ExecutionRootEntry,
+        active_holder: Option<(&str, Option<&str>)>,
+    ) -> Result<()> {
+        self.db.with_read(|connection| {
+            let current = Self::get_on(&connection, &expected.execution_root_id)?;
+            anyhow::ensure!(
+                current.as_ref() == Some(expected) && expected.removed_at.is_none(),
+                "execution root registration changed during cleanup"
+            );
+            let Some((caller_agent_id, active_occupancy_id)) = active_holder else {
+                return Self::require_retirable_on(&connection, expected, None);
+            };
+            let path = expected
+                .filesystem_path
+                .to_str()
+                .context("non-UTF-8 worktree path")?;
+            let blocked: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
+                     WHERE execution_root_id = ?1 AND released_at IS NULL
+                       AND (?3 IS NULL OR occupancy_id != ?3))
+                  OR EXISTS(SELECT 1 FROM agent_states
+                     WHERE agent_id != ?4
+                       AND (json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
+                        OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2
+                        OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
+                        OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1))
+                  OR EXISTS(SELECT 1 FROM tasks
+                     WHERE status NOT IN ('completed','failed','cancelled')
+                       AND (
+                         json_extract(payload_json, '$.detail.execution_root_id') = ?1
+                         OR json_extract(payload_json, '$.detail.workdir') = ?2
+                         OR instr(json_extract(payload_json, '$.detail.workdir'), ?2 || '/') = 1
+                         OR json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
+                         OR json_extract(payload_json, '$.detail.worktree.worktree_path') = ?2
+                         OR instr(json_extract(payload_json, '$.detail.worktree.worktree_path'), ?2 || '/') = 1
+                       ))",
+                params![
+                    expected.execution_root_id,
+                    path,
+                    active_occupancy_id,
+                    caller_agent_id,
+                ],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !blocked,
+                "execution root still has a live projection, task or occupancy"
+            );
+            Ok(())
+        })
+    }
+
     pub(crate) fn handoff_original_stop_with_occupancy(
         &self,
         root: &ExecutionRootEntry,

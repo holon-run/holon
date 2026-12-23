@@ -109,6 +109,7 @@ pub(crate) fn register_git_worktree_cleanup_fixture(
             generation: Some(generation),
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }),
         created_at: chrono::Utc::now(),
         removed_at: None,

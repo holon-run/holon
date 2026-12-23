@@ -77,6 +77,7 @@ fn recovery_command(
         old_execution_root_id,
         expected_occupancies,
         data_dir: data_dir.to_path_buf(),
+        unavailable_reason: Some("directory_missing".into()),
         audit_event: AuditEvent::legacy(
             "projection_recovered_to_agent_home",
             serde_json::json!({}),

@@ -14,7 +14,7 @@ use crate::tool::error::LifecycleRejection;
 use crate::types::{
     AttachWorkspaceResult, CreateWorktreeResult, DetachWorkspaceResult, ExecutionRootEntry,
     RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceStateResult, WorktreeArtifactMetadata,
-    WorktreeCleanupEvidence, WorktreeProvenance,
+    WorktreeAvailability, WorktreeCleanupEvidence, WorktreeProvenance,
 };
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -131,6 +131,327 @@ impl RuntimeHandle {
         .await
     }
 
+    pub(crate) async fn ensure_project_execution_root_available(
+        &self,
+        requested_workdir: Option<&str>,
+        resolved_workdir: Option<&Path>,
+        always_targets_active_root: bool,
+    ) -> Result<()> {
+        let state = self.agent_state().await?;
+
+        // 1. After missing-root fallback to AgentHome, refuse implicit default-cwd
+        //    or old-root project commands instead of silently executing in AgentHome.
+        if let Some(notice) = state.projection_recovery_notice.as_ref().filter(|_| {
+            state.active_workspace_entry.as_ref().is_some_and(|entry| {
+                entry.workspace_id == crate::types::agent_home_workspace_id(&state.id)
+            })
+        }) {
+            let targets_unavailable = always_targets_active_root
+                || requested_workdir.is_none()
+                || requested_workdir.is_some_and(|value| !Path::new(value).is_absolute())
+                || resolved_workdir
+                    .is_some_and(|dir| path_targets_root(dir, &notice.old_execution_root));
+            if targets_unavailable {
+                let root = self
+                    .inner
+                    .runtime_db
+                    .execution_root_entries()
+                    .get(&notice.old_execution_root_id)?;
+                let workspace_id = notice
+                    .old_workspace_id
+                    .as_deref()
+                    .or_else(|| root.as_ref().map(|entry| entry.workspace_id.as_str()));
+                let workspace = match workspace_id {
+                    Some(id) => self.workspace_entry_for_use(id).await?,
+                    None => None,
+                };
+                let status = if root
+                    .as_ref()
+                    .is_some_and(|entry| entry.removed_at.is_some())
+                {
+                    "removed"
+                } else {
+                    "unavailable"
+                };
+                let reason = notice
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("directory_missing");
+                let worktree = root.as_ref().and_then(|entry| entry.worktree.as_ref());
+                let repo_path = workspace
+                    .as_ref()
+                    .map(|ws| ws.workspace_anchor.clone())
+                    .or_else(|| notice.last_known_repo.clone());
+                let branch = notice.last_known_branch.clone().or_else(|| {
+                    worktree.and_then(|tree| {
+                        tree.branch.clone().or_else(|| {
+                            tree.branch_ref
+                                .as_deref()
+                                .and_then(short_branch_name)
+                                .map(str::to_owned)
+                        })
+                    })
+                });
+                let branch_ref = worktree
+                    .and_then(|tree| tree.branch_ref.clone())
+                    .or_else(|| branch.as_ref().map(|b| format!("refs/heads/{b}")));
+                let head_commit = notice.last_known_head_commit.clone().or_else(|| {
+                    worktree.and_then(|tree| {
+                        tree.head_commit
+                            .clone()
+                            .or_else(|| tree.resolved_base_commit.clone())
+                    })
+                });
+                return Err(build_unavailable_execution_root_error(
+                    UnavailableRootContext {
+                        status,
+                        reason,
+                        detail: None,
+                        execution_root_id: &notice.old_execution_root_id,
+                        execution_root: &notice.old_execution_root,
+                        workspace_id,
+                        repo_path: repo_path.as_deref(),
+                        repo_name: workspace.as_ref().and_then(|ws| ws.repo_name.as_deref()),
+                        branch: branch.as_deref(),
+                        branch_ref: branch_ref.as_deref(),
+                        head_commit: head_commit.as_deref(),
+                        detached: worktree.is_some_and(|tree| tree.detached),
+                    },
+                ));
+            }
+        }
+
+        // 2. Active GitWorktreeRoot must be live and identity-verified before
+        //    executing commands or patches targeting it.
+        let active_worktree_id = if let Some(active) = state
+            .active_workspace_entry
+            .as_ref()
+            .filter(|entry| entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot)
+        {
+            let targets_active = always_targets_active_root
+                || requested_workdir.is_none()
+                || requested_workdir.is_some_and(|value| !Path::new(value).is_absolute())
+                || resolved_workdir
+                    .is_some_and(|dir| path_targets_root(dir, &active.execution_root));
+            if targets_active {
+                let root = self
+                    .inner
+                    .runtime_db
+                    .execution_root_entries()
+                    .get(&active.execution_root_id)?;
+                let workspace = self.workspace_entry_for_use(&active.workspace_id).await?;
+                self.verify_worktree_target_for_execution(
+                    workspace.as_ref(),
+                    root.as_ref(),
+                    Some(active),
+                    &state,
+                    resolved_workdir.or(Some(active.cwd.as_path())),
+                )
+                .await?;
+            }
+            Some(active.execution_root_id.as_str())
+        } else {
+            None
+        };
+
+        // 3. Explicit workdir targeting another registered linked worktree that
+        //    is removed or unavailable must also fail explicitly with last-known info.
+        if let Some(dir) = resolved_workdir {
+            let all_roots = self
+                .inner
+                .runtime_db
+                .execution_root_entries()
+                .latest_all()?;
+            let mut matching = all_roots
+                .into_iter()
+                .filter(|entry| {
+                    entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot
+                        && (state
+                            .attached_workspaces
+                            .iter()
+                            .any(|id| id == &entry.workspace_id)
+                            || entry.worktree.as_ref().is_some_and(|tree| {
+                                tree.registered_by_agent_id.as_ref() == Some(&state.id)
+                                    && tree.registered_by_incarnation
+                                        == Some(self.instance_incarnation())
+                            }))
+                        && path_targets_root(dir, &entry.filesystem_path)
+                })
+                .collect::<Vec<_>>();
+            matching.sort_by(|left, right| {
+                let left_len = normalize_absolute_path(&left.filesystem_path)
+                    .components()
+                    .count();
+                let right_len = normalize_absolute_path(&right.filesystem_path)
+                    .components()
+                    .count();
+                right_len
+                    .cmp(&left_len)
+                    .then_with(|| left.removed_at.is_some().cmp(&right.removed_at.is_some()))
+                    .then_with(|| right.created_at.cmp(&left.created_at))
+            });
+            if let Some(entry) = matching.into_iter().next() {
+                if active_worktree_id != Some(entry.execution_root_id.as_str()) {
+                    let workspace = self.workspace_entry_for_use(&entry.workspace_id).await?;
+                    self.verify_worktree_target_for_execution(
+                        workspace.as_ref(),
+                        Some(&entry),
+                        None,
+                        &state,
+                        Some(dir),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn verify_worktree_target_for_execution(
+        &self,
+        workspace: Option<&WorkspaceEntry>,
+        root: Option<&ExecutionRootEntry>,
+        active: Option<&ActiveWorkspaceEntry>,
+        state: &AgentState,
+        target_cwd: Option<&Path>,
+    ) -> Result<()> {
+        let execution_root_id = root
+            .map(|entry| entry.execution_root_id.as_str())
+            .or_else(|| active.map(|entry| entry.execution_root_id.as_str()))
+            .unwrap_or("unknown");
+        let execution_root = root
+            .map(|entry| entry.filesystem_path.as_path())
+            .or_else(|| active.map(|entry| entry.execution_root.as_path()))
+            .ok_or_else(|| anyhow!("missing worktree path"))?;
+        let workspace_id = root
+            .map(|entry| entry.workspace_id.as_str())
+            .or_else(|| active.map(|entry| entry.workspace_id.as_str()));
+        let worktree = root.and_then(|entry| entry.worktree.as_ref());
+        let repo_path = workspace
+            .map(|ws| ws.workspace_anchor.as_path())
+            .or_else(|| active.map(|entry| entry.workspace_anchor.as_path()));
+        let repo_name = workspace.and_then(|ws| ws.repo_name.as_deref());
+        let branch = active
+            .and_then(|entry| super::workspace_recovery::last_known_branch_for(state, entry, root))
+            .or_else(|| {
+                worktree.and_then(|tree| {
+                    tree.branch.clone().or_else(|| {
+                        tree.branch_ref
+                            .as_deref()
+                            .and_then(short_branch_name)
+                            .map(str::to_owned)
+                    })
+                })
+            });
+        let branch_ref = worktree
+            .and_then(|tree| tree.branch_ref.clone())
+            .or_else(|| branch.as_ref().map(|b| format!("refs/heads/{b}")));
+        let head_commit = super::workspace_recovery::last_known_head_commit_for(root);
+        let detached = worktree.is_some_and(|tree| tree.detached);
+
+        let fail = |status: &'static str, reason: &'static str, detail: Option<String>| {
+            Err(build_unavailable_execution_root_error(
+                UnavailableRootContext {
+                    status,
+                    reason,
+                    detail,
+                    execution_root_id,
+                    execution_root,
+                    workspace_id,
+                    repo_path,
+                    repo_name,
+                    branch: branch.as_deref(),
+                    branch_ref: branch_ref.as_deref(),
+                    head_commit: head_commit.as_deref(),
+                    detached,
+                },
+            ))
+        };
+
+        if root.is_some_and(|entry| entry.removed_at.is_some()) {
+            let dir_present = matches!(
+                super::worktree_evidence::ordinary_directory(execution_root),
+                Ok(Some(_))
+            );
+            if dir_present {
+                return fail("unavailable", "root_present_but_registered_removed", None);
+            }
+            return fail("removed", "root_removed", None);
+        }
+
+        match super::worktree_evidence::ordinary_directory(execution_root) {
+            Err(error) => {
+                return fail("unavailable", "path_not_directory", Some(error.to_string()));
+            }
+            Ok(None) => {
+                let lingering = match (workspace.cloned(), root.cloned()) {
+                    (Some(ws), Some(entry)) => tokio::task::spawn_blocking(move || {
+                        super::worktree_evidence::inventory_lists_registered_root(&ws, &entry)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .unwrap_or(false),
+                    _ => false,
+                };
+                let reason = if lingering {
+                    "directory_missing_lingering_git_record"
+                } else {
+                    "directory_missing"
+                };
+                return fail("unavailable", reason, None);
+            }
+            Ok(Some(_)) => {}
+        }
+
+        if let (Some(ws), Some(entry)) = (workspace, root) {
+            if entry
+                .worktree
+                .as_ref()
+                .and_then(|tree| tree.generation.as_ref())
+                .is_some()
+            {
+                let ws_clone = ws.clone();
+                let entry_clone = entry.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    super::worktree_evidence::verify_live_generation(&ws_clone, &entry_clone)
+                })
+                .await
+                .map_err(|error| anyhow!("worktree verification worker failed: {error}"))?;
+                if let Err(error) = verified {
+                    return fail("unavailable", "identity_mismatch", Some(error.to_string()));
+                }
+            } else if entry
+                .worktree
+                .as_ref()
+                .and_then(|tree| tree.git_common_dir.as_ref())
+                .is_some()
+                && !std::fs::symlink_metadata(execution_root.join(".git"))
+                    .map(|metadata| metadata.is_file())
+                    .unwrap_or(false)
+            {
+                return fail(
+                    "unavailable",
+                    "identity_mismatch",
+                    Some("linked worktree .git metadata link is missing or replaced".into()),
+                );
+            }
+        }
+
+        if let Some(dir) = target_cwd {
+            if path_targets_root(dir, execution_root) && std::fs::read_dir(dir).is_err() {
+                return fail(
+                    "unavailable",
+                    "cwd_unavailable",
+                    Some(format!("directory is not readable: {}", dir.display())),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     pub(crate) async fn workspace_state_result(&self) -> Result<WorkspaceStateResult> {
         let _total = attribution::WORKSPACE_STATE_TOTAL.start();
         let state = {
@@ -196,10 +517,16 @@ impl RuntimeHandle {
             })
             .collect::<Vec<_>>();
         let mut inventory = WorkspaceGitInventory::default();
-        for entry in execution_roots.iter_mut().filter(|entry| {
-            entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot
-                && entry.removed_at.is_none()
-        }) {
+        for entry in execution_roots
+            .iter_mut()
+            .filter(|entry| entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot)
+        {
+            if entry.removed_at.is_some() {
+                if let Some(worktree) = entry.worktree.as_mut() {
+                    worktree.availability = Some(WorktreeAvailability::Removed);
+                }
+                continue;
+            }
             let repository_identity_proven =
                 super::worktree_evidence::has_registered_repository_identity(entry);
             let worktree = entry
@@ -220,8 +547,10 @@ impl RuntimeHandle {
                     generation: None,
                     removal_intent: None,
                     last_cleanup: None,
+                    availability: None,
                 });
             if !repository_identity_proven {
+                worktree.availability = Some(WorktreeAvailability::Unavailable);
                 worktree.last_cleanup = Some(WorktreeCleanupEvidence {
                     status: "repository_identity_unproven".into(),
                     changed_files: Vec::new(),
@@ -234,8 +563,11 @@ impl RuntimeHandle {
                 .iter()
                 .find(|workspace| workspace.workspace_id == entry.workspace_id)
             else {
+                worktree.availability = Some(WorktreeAvailability::Unavailable);
                 continue;
             };
+            let entry_snapshot = entry.clone();
+            let workspace_snapshot = workspace.clone();
             let inspection = async {
                 let records = inventory
                     .records(&workspace.workspace_id, async {
@@ -247,10 +579,38 @@ impl RuntimeHandle {
                     .await
                     .as_ref()
                     .map_err(|error| anyhow!("{error}"))?;
-                let record = records
-                    .get(&entry.filesystem_path)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("worktree is missing from live git state"))?;
+                let dir_present =
+                    super::worktree_evidence::ordinary_directory(&entry_snapshot.filesystem_path)?
+                        .is_some();
+                let listed_record = records.get(&entry_snapshot.filesystem_path).cloned();
+                if !dir_present {
+                    if listed_record.is_some() {
+                        anyhow::bail!(
+                            "worktree directory is missing while Git worktree record still exists"
+                        );
+                    }
+                    anyhow::bail!("worktree is missing from live git state");
+                }
+                let record = listed_record.ok_or_else(|| {
+                    anyhow!(
+                        "worktree is missing from live git state; path is occupied by an unregistered directory"
+                    )
+                })?;
+                if matches!(
+                    std::fs::symlink_metadata(entry_snapshot.filesystem_path.join(".git")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    anyhow::bail!("worktree path is not a git repository (missing .git metadata)");
+                }
+                tokio::task::spawn_blocking(move || {
+                    super::worktree_evidence::verify_live_generation_without_inventory(
+                        &workspace_snapshot,
+                        &entry_snapshot,
+                    )
+                })
+                .await
+                .map_err(|error| anyhow!("worktree identity check failed: {error}"))?
+                .map_err(|error| anyhow!("worktree identity mismatch: {error}"))?;
                 let changed_files = {
                     let mut timer = attribution::WORKSPACE_STATE_GIT_STATUS.start();
                     let files = self.changed_files(workspace, &record.path).await?;
@@ -260,8 +620,13 @@ impl RuntimeHandle {
                 Ok::<_, anyhow::Error>((record, changed_files))
             }
             .await;
+            let worktree = entry
+                .worktree
+                .as_mut()
+                .expect("worktree metadata inserted above");
             match inspection {
                 Ok((record, changed_files)) => {
+                    worktree.availability = Some(WorktreeAvailability::Available);
                     worktree.branch = record
                         .branch_ref
                         .as_deref()
@@ -285,6 +650,7 @@ impl RuntimeHandle {
                     });
                 }
                 Err(error) => {
+                    worktree.availability = Some(WorktreeAvailability::Unavailable);
                     worktree.last_cleanup = Some(WorktreeCleanupEvidence {
                         status: "inspection_failed".into(),
                         changed_files: Vec::new(),
@@ -628,7 +994,41 @@ impl RuntimeHandle {
             entry.execution_root_id == execution_root_id
                 && cwd.as_ref().is_none_or(|requested| requested == &entry.cwd)
         }) {
-            return self.switch_workspace_result("no_op").await;
+            let can_no_op = match projection_kind {
+                WorkspaceProjectionKind::CanonicalRoot => true,
+                WorkspaceProjectionKind::GitWorktreeRoot => {
+                    let existing = self
+                        .inner
+                        .runtime_db
+                        .execution_root_entries()
+                        .get(&execution_root_id)?;
+                    match existing {
+                        Some(entry) if entry.removed_at.is_none() => {
+                            let ws = workspace.clone();
+                            let root = entry.clone();
+                            if root
+                                .worktree
+                                .as_ref()
+                                .and_then(|tree| tree.generation.as_ref())
+                                .is_some()
+                            {
+                                tokio::task::spawn_blocking(move || {
+                                    super::worktree_evidence::verify_live_generation(&ws, &root)
+                                })
+                                .await
+                                .is_ok_and(|result| result.is_ok())
+                            } else {
+                                super::worktree_evidence::ordinary_directory(&root.filesystem_path)
+                                    .is_ok_and(|metadata| metadata.is_some())
+                            }
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if can_no_op {
+                return self.switch_workspace_result("no_op").await;
+            }
         }
 
         match projection_kind {
@@ -1170,11 +1570,14 @@ impl RuntimeHandle {
         let _ = BEFORE_REMOVAL_RECHECK.try_with(|hook| hook(entry));
         if self.explicit_removal_record(workspace, entry).await?.head != record.head
             || !self
-                .changed_files(workspace, &record.path)
+                .removal_dirty_files(workspace, &record.path)
                 .await?
                 .is_empty()
         {
             return Err(LifecycleRejection::CheckoutIdentityMismatch.into_error());
+        }
+        if self.has_git_stash(workspace, &record.path).await? {
+            return Err(LifecycleRejection::WorktreeHasStash.into_error());
         }
         let live = CurrentCheckout::inspect(workspace, entry)
             .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?;
@@ -1407,9 +1810,17 @@ impl RuntimeHandle {
         if !blocking_holders.is_empty() {
             return Err(LifecycleRejection::WorktreeOccupied.into_error());
         }
+        self.inner
+            .runtime_db
+            .execution_root_entries()
+            .check_worktree_retirable_before_switch(
+                &entry,
+                active_target.then_some((state.id.as_str(), active_occupancy_id)),
+            )
+            .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())?;
 
         let record = self.explicit_removal_record(&workspace, &entry).await?;
-        let changed_files = self.changed_files(&workspace, &record.path).await?;
+        let changed_files = self.removal_dirty_files(&workspace, &record.path).await?;
         if !changed_files.is_empty() {
             update_cleanup_evidence(&mut entry, "retained_dirty", changed_files.clone(), None);
             self.inner
@@ -1440,6 +1851,9 @@ impl RuntimeHandle {
                 branch_retained_reason: None,
                 summary_text: Some("dirty worktree retained".into()),
             });
+        }
+        if self.has_git_stash(&workspace, &record.path).await? {
+            return Err(LifecycleRejection::WorktreeHasStash.into_error());
         }
 
         let branch = record.branch_ref.as_deref().and_then(short_branch_name);
@@ -1841,6 +2255,7 @@ impl RuntimeHandle {
                 last_cleanup: existing
                     .and_then(|entry| entry.worktree)
                     .and_then(|worktree| worktree.last_cleanup),
+                availability: None,
             }),
             created_at,
             removed_at: None,
@@ -1861,14 +2276,39 @@ impl RuntimeHandle {
                 &["status", "--porcelain=v1", "--untracked-files=all"],
             )
             .await?;
-        let mut files = status
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| line.get(3..).unwrap_or(line).trim().to_string())
-            .collect::<Vec<_>>();
-        files.sort();
-        files.dedup();
-        Ok(files)
+        Ok(parse_porcelain_status_paths(&status))
+    }
+
+    async fn removal_dirty_files(
+        &self,
+        workspace: &WorkspaceEntry,
+        worktree_path: &Path,
+    ) -> Result<Vec<String>> {
+        let status = self
+            .git_stdout_at(
+                workspace,
+                worktree_path,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .await?;
+        Ok(parse_porcelain_status_paths(&status))
+    }
+
+    async fn has_git_stash(
+        &self,
+        workspace: &WorkspaceEntry,
+        worktree_path: &Path,
+    ) -> Result<bool> {
+        let stashes = self
+            .git_stdout_at(workspace, worktree_path, &["stash", "list"])
+            .await?;
+        Ok(stashes.lines().any(|line| !line.trim().is_empty()))
     }
 
     async fn git_worktree_records(
@@ -2009,8 +2449,107 @@ pub(crate) fn parse_git_worktree_records(text: &str) -> Result<Vec<GitWorktreeRe
     Ok(records)
 }
 
+fn parse_porcelain_status_paths(status: &str) -> Vec<String> {
+    let mut files = status
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.get(3..).unwrap_or(line).trim().to_string())
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    files
+}
+
 fn short_branch_name(branch_ref: &str) -> Option<&str> {
     branch_ref.strip_prefix("refs/heads/")
+}
+
+struct UnavailableRootContext<'a> {
+    status: &'static str,
+    reason: &'a str,
+    detail: Option<String>,
+    execution_root_id: &'a str,
+    execution_root: &'a Path,
+    workspace_id: Option<&'a str>,
+    repo_path: Option<&'a Path>,
+    repo_name: Option<&'a str>,
+    branch: Option<&'a str>,
+    branch_ref: Option<&'a str>,
+    head_commit: Option<&'a str>,
+    detached: bool,
+}
+
+fn build_unavailable_execution_root_error(context: UnavailableRootContext<'_>) -> anyhow::Error {
+    let reason_text = match context.reason {
+        "root_removed" => "worktree root was removed",
+        "root_present_but_registered_removed" => {
+            "worktree root was previously removed and a different directory now exists at its path"
+        }
+        "directory_missing_lingering_git_record" => {
+            "worktree directory is missing while its Git worktree record still exists"
+        }
+        "directory_missing" => "worktree directory is missing",
+        "identity_mismatch" => {
+            "worktree path was replaced or no longer matches the registered Git worktree identity"
+        }
+        "path_not_directory" => "worktree path is not a directory",
+        "cwd_unavailable" => "working directory within the worktree is missing or unreadable",
+        other => other,
+    };
+    let mut last_known = Vec::new();
+    if let Some(repo) = context.repo_path {
+        last_known.push(format!("repository={}", repo.display()));
+    }
+    if let Some(branch) = context.branch {
+        last_known.push(format!("branch={branch}"));
+    } else if context.detached {
+        last_known.push("branch=(detached)".into());
+    }
+    if let Some(commit) = context.head_commit {
+        last_known.push(format!("commit={commit}"));
+    }
+    let last_known_suffix = if last_known.is_empty() {
+        String::new()
+    } else {
+        format!("; last known {}", last_known.join(", "))
+    };
+    let detail_suffix = context
+        .detail
+        .as_deref()
+        .map(|detail| format!(" ({detail})"))
+        .unwrap_or_default();
+    let message = format!(
+        "linked worktree root `{}` is {} ({reason_text}{detail_suffix}); project command refused without redirecting to a default directory or agent_home{last_known_suffix}",
+        context.execution_root.display(),
+        context.status,
+    );
+    crate::tool::error::ToolError::new("execution_root_unavailable", message)
+        .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
+        .with_details(serde_json::json!({
+            "status": context.status,
+            "reason": context.reason,
+            "detail": context.detail,
+            "execution_root_id": context.execution_root_id,
+            "execution_root": context.execution_root.display().to_string(),
+            "workspace_id": context.workspace_id,
+            "last_known_repository": context.repo_path.map(|path| path.display().to_string()),
+            "last_known_repo_name": context.repo_name,
+            "last_known_branch": context.branch,
+            "last_known_branch_ref": context.branch_ref,
+            "last_known_head_commit": context.head_commit,
+            "detached": context.detached,
+        }))
+        .with_recovery_hint(
+            "Inspect workspace state with GetWorkspaceState (or `holon workspace status`) and explicitly select or create a verified worktree with SwitchWorkspace or CreateWorktree; ask the operator if the original branch conflicts or was removed.",
+        )
+        .with_retryable(false)
+        .into()
+}
+
+fn path_targets_root(candidate: &Path, root: &Path) -> bool {
+    let candidate = normalize_absolute_path(candidate);
+    let root = normalize_absolute_path(root);
+    candidate.starts_with(&root)
 }
 
 fn normalize_absolute_path(path: &std::path::Path) -> PathBuf {

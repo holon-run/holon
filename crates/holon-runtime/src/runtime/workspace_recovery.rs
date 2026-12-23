@@ -30,6 +30,10 @@ pub(crate) struct RecoveredProjection {
     pub execution_root_id: String,
     pub execution_root: PathBuf,
     pub occupancies: Vec<(String, String)>,
+    pub last_known_repo: Option<PathBuf>,
+    pub last_known_branch: Option<String>,
+    pub last_known_head_commit: Option<String>,
+    pub unavailable_reason: String,
 }
 
 #[derive(Debug)]
@@ -253,34 +257,25 @@ pub(crate) async fn claim_projection_gate(
         }
     }
     match std::fs::symlink_metadata(&entry.execution_root) {
-        Ok(metadata) if metadata.is_dir() => {
-            if root.as_ref().is_some_and(|root| root.removed_at.is_some()) {
-                return Ok(blocked("root_present_but_registered_removed", None));
+        Ok(_) => {
+            if root.is_none() {
+                return Ok(blocked("root_registry_missing", None));
             }
-            if !entry.cwd.starts_with(&entry.execution_root)
-                || std::fs::read_dir(&entry.cwd).is_err()
-            {
-                return Ok(blocked("projection_cwd_unreadable", None));
-            }
-            // Legacy live projections did not record generation evidence.
-            if root
-                .as_ref()
-                .and_then(|root| root.worktree.as_ref())
-                .and_then(|worktree| worktree.generation.as_ref())
-                .is_none()
-            {
-                return Ok(ProjectionGateDecision::Proceed);
-            }
-            check_live_git_evidence(runtime, state, entry, root).await
+            // Agent lifecycle is decoupled from linked worktree availability:
+            // replaced directories, non-directory paths, removed-but-occupied
+            // paths, unreadable subdirectories, and generation mismatches do
+            // not block wake/conversation or trigger automatic workspace
+            // mutations. Project commands targeting the unavailable root are
+            // rejected explicitly at execution time with last-known metadata.
+            Ok(ProjectionGateDecision::Proceed)
         }
-        Ok(_) => Ok(blocked("projection_path_not_directory", None)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if has_execution_in_flight(state) {
                 return Ok(blocked("in_flight_business", None));
             }
-            if root.is_none() {
+            let Some(root) = root else {
                 return Ok(blocked("root_registry_missing", None));
-            }
+            };
             use crate::runtime_db::projection_recovery::{
                 active_root_occupancies, persisted_business_blocker,
             };
@@ -299,11 +294,48 @@ pub(crate) async fn claim_projection_gate(
                     Some(error.to_string()),
                 ));
             }
+            let workspace = runtime
+                .inner
+                .runtime_db
+                .agent_workspace_registry_entries(state)?
+                .into_iter()
+                .find(|workspace| workspace.workspace_id == entry.workspace_id);
+            let lingering_git_record = match workspace.clone() {
+                Some(workspace) => {
+                    let root_snapshot = root.clone();
+                    tokio::task::spawn_blocking(move || {
+                        super::worktree_evidence::inventory_lists_registered_root(
+                            &workspace,
+                            &root_snapshot,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .unwrap_or(false)
+                }
+                None => false,
+            };
+            let unavailable_reason = if lingering_git_record {
+                "directory_missing_lingering_git_record".to_string()
+            } else {
+                "directory_missing".to_string()
+            };
+            let last_known_repo = workspace
+                .as_ref()
+                .map(|ws| ws.workspace_anchor.clone())
+                .or_else(|| Some(entry.workspace_anchor.clone()));
+            let last_known_branch = last_known_branch_for(state, entry, Some(&root));
+            let last_known_head_commit = last_known_head_commit_for(Some(&root));
             Ok(ProjectionGateDecision::Recover(RecoveredProjection {
                 workspace_id: entry.workspace_id.clone(),
                 execution_root_id: entry.execution_root_id.clone(),
                 execution_root: entry.execution_root.clone(),
                 occupancies,
+                last_known_repo,
+                last_known_branch,
+                last_known_head_commit,
+                unavailable_reason,
             }))
         }
         Err(error) => Ok(blocked(
@@ -313,53 +345,41 @@ pub(crate) async fn claim_projection_gate(
     }
 }
 
-async fn check_live_git_evidence(
-    runtime: &RuntimeHandle,
+pub(crate) fn last_known_branch_for(
     state: &AgentState,
     entry: &crate::types::ActiveWorkspaceEntry,
-    root: Option<ExecutionRootEntry>,
-) -> Result<ProjectionGateDecision> {
-    let runtime_db = &runtime.inner.runtime_db;
-    let workspace: Option<WorkspaceEntry> = runtime_db
-        .agent_workspace_registry_entries(state)?
-        .into_iter()
-        .find(|workspace| workspace.workspace_id == entry.workspace_id);
-    let Some(workspace) = workspace else {
-        return Ok(ProjectionGateDecision::Blocked {
-            reason: "workspace_registry_missing",
-            detail: json!({
-                "agent_id": state.id,
-                "workspace_id": entry.workspace_id,
-            }),
-        });
-    };
-    let Some(root) = root else {
-        return Ok(ProjectionGateDecision::Blocked {
-            reason: "root_registry_missing",
-            detail: json!({
-                "agent_id": state.id,
-                "execution_root_id": entry.execution_root_id,
-            }),
-        });
-    };
-    // Fresh filesystem and Git evidence runs off the async reactor.
-    let evidence = tokio::task::spawn_blocking(move || {
-        super::worktree_evidence::verify_live_generation(&workspace, &root)
-    })
-    .await
-    .context("projection evidence worker failed")
-    .and_then(|result| result);
-    match evidence {
-        Ok(()) => Ok(ProjectionGateDecision::Proceed),
-        Err(error) => Ok(ProjectionGateDecision::Blocked {
-            reason: "live_generation_unconfirmed",
-            detail: json!({
-                "agent_id": state.id,
-                "execution_root_id": entry.execution_root_id,
-                "error": error.to_string(),
-            }),
-        }),
-    }
+    root: Option<&ExecutionRootEntry>,
+) -> Option<String> {
+    root.and_then(|root| root.worktree.as_ref())
+        .and_then(|tree| {
+            tree.branch.clone().or_else(|| {
+                tree.branch_ref
+                    .as_deref()
+                    .and_then(|branch_ref| branch_ref.strip_prefix("refs/heads/"))
+                    .map(str::to_owned)
+            })
+        })
+        .or_else(|| match entry.projection_metadata.as_ref() {
+            Some(crate::types::WorkspaceProjectionMetadata::ManagedWorktree(meta)) => {
+                Some(meta.worktree_branch.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            state
+                .worktree_session
+                .as_ref()
+                .map(|session| session.worktree_branch.clone())
+        })
+}
+
+pub(crate) fn last_known_head_commit_for(root: Option<&ExecutionRootEntry>) -> Option<String> {
+    root.and_then(|root| root.worktree.as_ref())
+        .and_then(|tree| {
+            tree.head_commit
+                .clone()
+                .or_else(|| tree.resolved_base_commit.clone())
+        })
 }
 
 pub(crate) fn checked_agent_home(
@@ -388,6 +408,11 @@ pub(crate) fn build_agent_home_recovery_state(
     next.projection_recovery_notice = Some(Box::new(ProjectionRecoveryNotice {
         old_execution_root_id: evidence.execution_root_id.clone(),
         old_execution_root: evidence.execution_root.clone(),
+        old_workspace_id: Some(evidence.workspace_id.clone()),
+        last_known_repo: evidence.last_known_repo.clone(),
+        last_known_branch: evidence.last_known_branch.clone(),
+        last_known_head_commit: evidence.last_known_head_commit.clone(),
+        unavailable_reason: Some(evidence.unavailable_reason.clone()),
     }));
     Ok(next)
 }
@@ -413,6 +438,7 @@ pub(super) async fn recover_to_agent_home(
         old_execution_root_id: evidence.execution_root_id.clone(),
         expected_occupancies: evidence.occupancies.clone(),
         data_dir,
+        unavailable_reason: Some(evidence.unavailable_reason.clone()),
         audit_event: crate::types::AuditEvent::legacy(
             "projection_recovered_to_agent_home",
             json!({
@@ -420,6 +446,10 @@ pub(super) async fn recover_to_agent_home(
                 "old_workspace_id": evidence.workspace_id,
                 "old_execution_root_id": evidence.execution_root_id,
                 "old_execution_root": evidence.execution_root.display().to_string(),
+                "last_known_repo": evidence.last_known_repo.as_ref().map(|p| p.display().to_string()),
+                "last_known_branch": evidence.last_known_branch,
+                "last_known_head_commit": evidence.last_known_head_commit,
+                "unavailable_reason": evidence.unavailable_reason,
                 "reason": PROJECTION_RECOVERY_PAUSE_REASON,
             }),
         ),

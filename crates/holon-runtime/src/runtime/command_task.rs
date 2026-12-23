@@ -978,6 +978,13 @@ impl RuntimeHandle {
             .transpose()?
             .unwrap_or_else(|| view.cwd().to_path_buf());
 
+        self.ensure_project_execution_root_available(
+            spec.workdir.as_deref(),
+            Some(&workdir),
+            false,
+        )
+        .await?;
+
         // Fail early with a clear error if the workdir does not exist.
         // Without this check, the error surfaces later as a generic
         // "command_spawn_failed" with a misleading shell-related recovery hint.

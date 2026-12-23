@@ -15,6 +15,7 @@ pub(crate) enum LifecycleRejection {
     ReturnToRequired,
     WorktreeOccupied,
     WorktreeLocked,
+    WorktreeHasStash,
     WorktreeGenerationMismatch,
     AgentDeleted,
 }
@@ -65,6 +66,12 @@ impl LifecycleRejection {
                 "worktree_removal_blocked",
                 "worktree_locked",
                 "worktree is locked",
+            ),
+            Self::WorktreeHasStash => (
+                Conflict,
+                "worktree_removal_blocked",
+                "worktree_has_stash",
+                "worktree repository has git stash entries; clear or apply stashes before removing the worktree",
             ),
             Self::WorktreeGenerationMismatch => (
                 Conflict,

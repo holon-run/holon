@@ -751,6 +751,7 @@ impl RuntimeHandle {
             generation: Some(generation),
             removal_intent: None,
             last_cleanup: None,
+            availability: None,
         }))
     }
 

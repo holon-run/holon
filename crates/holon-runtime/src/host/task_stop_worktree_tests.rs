@@ -196,6 +196,7 @@ impl Fixture {
                     generation: Some(generation),
                     removal_intent: None,
                     last_cleanup: None,
+                    availability: None,
                 }),
                 created_at: at,
                 removed_at: None,

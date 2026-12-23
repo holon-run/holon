@@ -104,6 +104,7 @@ async fn preview_is_read_only_and_apply_rechecks_occupancy_then_resumes() -> Res
         git_dir: Some(admin),
         removal_intent: None,
         last_cleanup: None,
+        availability: None,
     });
     let db = host.runtime_db();
     db.execution_root_entries().upsert(&root)?;

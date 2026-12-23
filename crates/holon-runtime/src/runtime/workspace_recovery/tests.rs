@@ -746,6 +746,10 @@ fn recovery_state_swaps_projection_without_pause() {
             .clone(),
         execution_root: PathBuf::from("/tmp/holon-root"),
         occupancies: Vec::new(),
+        last_known_repo: Some(PathBuf::from("/tmp/holon-ws-anchor")),
+        last_known_branch: Some("issue-5080".into()),
+        last_known_head_commit: Some("deadbeef".into()),
+        unavailable_reason: "directory_missing".into(),
     };
     let data = tempfile::tempdir().unwrap();
     let next = build_agent_home_recovery_state(&state, data.path(), &evidence).unwrap();
