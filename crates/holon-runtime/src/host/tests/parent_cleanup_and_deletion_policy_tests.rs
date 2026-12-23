@@ -1723,16 +1723,16 @@ async fn default_runtime_settled(host: &RuntimeHost) -> RuntimeHandle {
 #[tokio::test]
 async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
     #[derive(Default)]
-    struct FirstTurnGate {
+    struct ProducerGate {
         started: Notify,
         release: Notify,
-        entered: AtomicBool,
+        armed: AtomicBool,
     }
 
     #[async_trait]
-    impl AgentProvider for FirstTurnGate {
+    impl AgentProvider for ProducerGate {
         async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-            if !self.entered.swap(true, Ordering::SeqCst) {
+            if self.armed.swap(false, Ordering::SeqCst) {
                 self.started.notify_one();
                 self.release.notified().await;
             }
@@ -1740,7 +1740,7 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         }
     }
 
-    let gate = Arc::new(FirstTurnGate::default());
+    let gate = Arc::new(ProducerGate::default());
     let (_home, host) = test_host_with_provider(gate.clone());
     let parent = default_runtime_settled(&host).await;
     let parent_id = agent_summary_settled(&parent)
@@ -1762,13 +1762,31 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         })
         .await
         .unwrap();
-    // Register the command while the producer still owns its Turn. Only
-    // release its result after delivery; a settled Turn cannot own new tasks.
-    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
-        .await
-        .unwrap();
+    let task = wait_for_terminal_task(&parent, &created.task_handle.task_id).await;
+    let before = parent.task_output(&task.id, false, 0).await.unwrap();
     let old = host
         .try_get_loaded_runtime(&created.agent_id)
+        .await
+        .unwrap();
+    // Keep the invocation result independent of the command. A settled
+    // Turn cannot own new tasks, so start a separate producer Turn.
+    gate.armed.store(true, Ordering::SeqCst);
+    old.enqueue(MessageEnvelope::new(
+        &created.agent_id,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "produce retained command output".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
         .await
         .unwrap();
     let command = old
@@ -1790,7 +1808,13 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         .await
         .unwrap();
     gate.release.notify_one();
-    let task = wait_for_terminal_task(&parent, &created.task_handle.task_id).await;
+    // Release the command only after its producer delivered a brief.
+    wait_for_agent_inputs_settled(&old).await;
+    let delivered_briefs = old.storage().read_recent_briefs(10).unwrap();
+    assert!(delivered_briefs.iter().any(|brief| {
+        command.detail.as_ref().unwrap()["parent_turn_id"] == json!(brief.turn_id)
+    }));
+    assert!(old.task_input(&command.id, "release\n").await.unwrap().accepted_input);
     let detail = task.detail.as_ref().unwrap();
     let admitted_source = host
         .runtime_db()
@@ -1850,19 +1874,12 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
             None
         );
     };
-    let before = parent.task_output(&task.id, false, 0).await.unwrap();
-    let delivered_briefs = old.storage().read_recent_briefs(10).unwrap();
-    assert_eq!(
-        command.detail.as_ref().unwrap()["parent_turn_id"],
-        json!(delivered_briefs[0].turn_id)
-    );
     // Use the runtime writers, not just an output_path database reference.
     let artifact = old
         .persist_tool_text_artifact("cleanup-result", "tool output")
         .await
         .unwrap();
     assert!(std::path::Path::new(&artifact).is_file());
-    old.task_input(&command.id, "release\n").await.unwrap();
     let command = wait_for_terminal_task(&old, &command.id).await;
     assert_eq!(command.status, TaskStatus::Completed);
     assert!(host

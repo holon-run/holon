@@ -23850,6 +23850,7 @@ async fn unbound_task_result_reduces_without_model_reentry() {
     let scheduler_executor::RunLoopPoll::Message(scheduled) = poll else {
         panic!("unbound terminal task result should be reducer-only");
     };
+    let claimed_run_id = scheduled.running_state.current_run_id.unwrap();
     assert_eq!(scheduled.message.id, message.id);
     assert_eq!(
         scheduled.scheduler_decision.kind,
@@ -23886,7 +23887,7 @@ async fn unbound_task_result_reduces_without_model_reentry() {
         })
     );
     assert_eq!(reduced.attribution, Some(Default::default()));
-    assert!(reduced.run_id.is_none());
+    assert_eq!(reduced.run_id, Some(claimed_run_id));
     let active_tasks = runtime.active_tasks(10).await.unwrap();
     assert!(!active_tasks.iter().any(|task| task.id == "task-1"));
     let events = runtime.storage().read_recent_events(100).unwrap();
