@@ -694,7 +694,19 @@ async fn force_delete_default_archive_failure_recovery_and_dirty_worktree_preser
 #[tokio::test]
 async fn force_delete_quarantine_retry_and_abandon_recover_the_same_job() {
     let (_home, host) = test_host();
+    let parent_id = host.config().default_agent_id.clone();
     let child = retained_cleanup_fixture(&host, "quarantine-retry-abandon");
+    let now = Utc::now().to_rfc3339();
+    host.runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO agents (agent_id, status, visibility, ownership, profile_preset, created_at, updated_at, payload_json)
+                 VALUES (?1, 'active', 'private', 'parent_supervised', 'private_child', ?2, ?2, '{}')",
+                rusqlite::params![&child.agent_id, &now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let deliverable = host.agent_data_dir(&child.agent_id).join("work/report.md");
     fs::create_dir_all(deliverable.parent().unwrap()).unwrap();
     fs::write(&deliverable, "important user deliverable\n").unwrap();
@@ -813,7 +825,7 @@ async fn force_delete_quarantine_retry_and_abandon_recover_the_same_job() {
         .1
         .unwrap();
     assert_eq!(requarantined.status, AgentDeletionStatus::Quarantined);
-    let (identity, abandoned, _) = host
+    let (identity, abandoned, cleanup) = host
         .resolve_agent_deletion(
             &child.agent_id,
             AgentDeletionResolution::Abandon,
@@ -821,8 +833,242 @@ async fn force_delete_quarantine_retry_and_abandon_recover_the_same_job() {
         )
         .await
         .unwrap();
+    // AC1: safe-prefix abandon keeps job, identity, supervision, runtime
+    // registration, and `agents` projection consistent.
     assert_eq!(identity.status, AgentRegistryStatus::Active);
     assert_eq!(abandoned.status, AgentDeletionStatus::Abandoned);
+    assert_eq!(abandoned.deletion_id, job.deletion_id);
+    assert!(abandoned.completed_at.is_some());
+    assert!(abandoned.required_input.is_none());
+    assert!(abandoned.abandon_cleanup.is_some());
+    assert!(cleanup.residual_artifacts);
+
+    let (persisted_id, persisted_job) = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap();
+    assert_eq!(persisted_id.status, AgentRegistryStatus::Active);
+    assert_eq!(persisted_id.revision, identity.revision);
+    let persisted_job = persisted_job.expect("abandoned deletion job remains recorded");
+    assert_eq!(persisted_job.status, AgentDeletionStatus::Abandoned);
+    assert_eq!(persisted_job.deletion_id, job.deletion_id);
+
+    let cached_id = host
+        .agent_identity_record(&child.agent_id)
+        .unwrap()
+        .expect("abandoned identity stays registered");
+    assert_eq!(cached_id.status, AgentRegistryStatus::Active);
+    assert_eq!(cached_id.revision, identity.revision);
+
+    let (supervision_state, agents_projection_count): (String, i64) = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT
+                (SELECT state FROM agent_supervisions WHERE child_agent_id = ?1 ORDER BY updated_at DESC LIMIT 1),
+                (SELECT COUNT(*) FROM agents WHERE agent_id = ?1)",
+            [&child.agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        supervision_state, "active",
+        "safe-prefix abandon must restore supervision state to Active"
+    );
+    assert_eq!(
+        agents_projection_count, 1,
+        "safe-prefix abandon before Index must preserve the agents projection row"
+    );
+    assert!(
+        host.runtime_db()
+            .agent_states()
+            .latest(&child.agent_id)
+            .unwrap()
+            .is_some(),
+        "safe-prefix abandon must preserve agent_states projection"
+    );
+
+    let detail = host.operator_agent_detail(&child.agent_id).unwrap();
+    assert_eq!(detail.identity.status, AgentRegistryStatus::Active);
+    assert!(
+        detail.history_limbo.is_none(),
+        "safe-prefix abandoned agent must not report history_limbo"
+    );
+    let subagents = host
+        .runtime_db()
+        .list_subagents(&parent_id, 16, None, true)
+        .unwrap();
+    let subagent_entry = subagents
+        .subagents
+        .iter()
+        .find(|entry| entry.agent_id == child.agent_id)
+        .expect("safe-prefix abandoned child must remain visible in parent subagent projection");
+    assert_eq!(
+        subagent_entry.identity_status,
+        crate::types::AgentIdentityLifecycle::Active
+    );
+    assert_eq!(
+        subagent_entry.supervision_state,
+        crate::types::AgentSupervisionState::Active
+    );
+
+    // Runtime registration & admission reservation are consistent after safe-prefix abandon:
+    // reservation stays active (not retired), identity is active for operator access,
+    // and the agent can be opened without Deleting/Deleted fencing.
+    let reservation_state: String = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT reservation_state FROM agent_identity_reservations WHERE agent_id = ?1",
+            [&child.agent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reservation_state, "active");
+    let loaded = host.get_operator_agent(&child.agent_id).await.unwrap();
+    assert_eq!(loaded.instance_incarnation(), child.incarnation);
+    assert!(
+        host.runtime_db()
+            .transaction(|tx| {
+                crate::runtime_db::reclamation::ensure_work_admission_tx(tx, &child.agent_id)
+            })
+            .is_ok(),
+        "safe-prefix abandoned agent must pass runtime DB work admission again"
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_abandon_rejected_after_irreversible_home_phase() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "abandon-after-home");
+    let now = Utc::now().to_rfc3339();
+    host.runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO agents (agent_id, status, visibility, ownership, profile_preset, created_at, updated_at, payload_json)
+                 VALUES (?1, 'active', 'private', 'parent_supervised', 'private_child', ?2, ?2, '{}')",
+                rusqlite::params![&child.agent_id, &now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut opts = force_opts(
+        child.incarnation,
+        "irreversible Home phase abandon rejection coverage",
+        false,
+        None,
+    );
+    opts.archive = false;
+    let (_, job, _) = host
+        .begin_force_delete_agent(&child.agent_id, opts)
+        .await
+        .unwrap();
+
+    // Place a non-directory file at AgentHome so Index purge completes cleanly
+    // and Home fails deterministically on all platforms, exhausting the retry
+    // budget and quarantining at phase Home (> Index).
+    let home_dir = host.agent_data_dir(&child.agent_id);
+    if home_dir.exists() {
+        fs::remove_dir_all(&home_dir).unwrap();
+    }
+    fs::create_dir_all(home_dir.parent().unwrap()).unwrap();
+    fs::write(&home_dir, b"not-a-directory").unwrap();
+
+    let mut budgeted = job.clone();
+    budgeted.attempts = DELETION_MAX_ATTEMPTS - 1;
+    host.runtime_db()
+        .agent_deletions()
+        .update(&budgeted)
+        .unwrap();
+    assert!(host.execute_deletion_job(budgeted).await.is_err());
+
+    let (deleting_id, quarantined_job) = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap();
+    assert_eq!(deleting_id.status, AgentRegistryStatus::Deleting);
+    let quarantined_job = quarantined_job.expect("quarantined Home-phase job");
+    assert_eq!(quarantined_job.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(quarantined_job.phase, AgentDeletionPhase::Home);
+    let evidence = quarantined_job
+        .quarantine
+        .as_ref()
+        .expect("Home quarantine evidence recorded");
+    assert_eq!(evidence.phase, AgentDeletionPhase::Home);
+    assert_ne!(
+        evidence.required_input,
+        Some(AgentDeletionRequiredInput::AbandonDecision),
+        "Home quarantine past the irreversible boundary must not offer AbandonDecision"
+    );
+    assert!(
+        !evidence.next_action.contains("--resolve abandon"),
+        "Home quarantine next_action must not suggest abandon: {}",
+        evidence.next_action
+    );
+
+    let agents_projection_count: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agents WHERE agent_id = ?1",
+            [&child.agent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        agents_projection_count, 0,
+        "Index purge must have cleared the agents projection before Home"
+    );
+
+    // AC2: abandon past the irreversible boundary is explicitly rejected with
+    // IrreversibleCleanupStarted and never restores the identity to Active.
+    let err = host
+        .resolve_agent_deletion(
+            &child.agent_id,
+            AgentDeletionResolution::Abandon,
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("abandon after Index/Home cleanup must be rejected");
+    match err {
+        crate::host::PublicAgentError::IrreversibleCleanupStarted {
+            agent_id,
+            deletion_id,
+            phase,
+        } => {
+            assert_eq!(agent_id, child.agent_id);
+            assert_eq!(deletion_id, job.deletion_id);
+            assert_eq!(phase, AgentDeletionPhase::Home);
+        }
+        other => panic!("expected IrreversibleCleanupStarted, got {other:?}"),
+    }
+
+    let (after_id, after_job) = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap();
+    assert_eq!(
+        after_id.status,
+        AgentRegistryStatus::Deleting,
+        "rejected abandon must never restore identity to Active"
+    );
+    let after_job = after_job.expect("quarantined job preserved after rejected abandon");
+    assert_eq!(after_job.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(after_job.phase, AgentDeletionPhase::Home);
+
+    let agents_projection_after: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agents WHERE agent_id = ?1",
+            [&child.agent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(agents_projection_after, 0);
     host.shutdown().await.unwrap();
 }
 

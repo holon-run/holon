@@ -938,26 +938,71 @@ impl RuntimeHost {
             .map_err(PublicAgentError::Runtime)?;
         let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
         let _bootstrap_guard = bootstrap_lock.lock().await;
-        let _reservations = self
+        let mut reservations = self
             .reserve_agent_mutations(&[agent_id.to_string()])
             .await
             .map_err(PublicAgentError::Runtime)?;
         let runtime_present = !self.deletion_runtime_absent(agent_id).await;
-        let result = self.runtime_db().agent_deletions().apply_deletion_repair(
-            agent_id,
-            operator,
-            runtime_present,
-            request,
-        );
-        match result {
-            Ok(response) => {
-                if response.applied && !response.idempotent {
-                    self.notify_deletion_coordinator();
-                }
-                Ok(response)
-            }
-            Err(error) => Err(self.map_deletion_repair_error(agent_id, error)),
+        if !request.apply {
+            return self
+                .runtime_db()
+                .agent_deletions()
+                .apply_deletion_repair(agent_id, operator, runtime_present, request)
+                .map_err(|error| self.map_deletion_repair_error(agent_id, error));
         }
+        let mut facts = self
+            .external_identity_facts(&reservations)
+            .map_err(PublicAgentError::Runtime)?;
+        let mut acknowledged = None;
+        let committed = self
+            .commit_external_metadata(&mut reservations, ids::audit_event_id(), || {
+                let response = self
+                    .runtime_db()
+                    .agent_deletions()
+                    .apply_deletion_repair(agent_id, operator, runtime_present, request)
+                    .map_err(|error| {
+                        if crate::runtime_db::agent_deletion_repair::deletion_repair_error(&error)
+                            .is_some()
+                        {
+                            holon_storage::persistence::mark_persistence_failure(
+                                error,
+                                crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
+                                crate::runtime_db::persistence::PersistenceFailurePhase::Callback,
+                                None,
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
+                if response.applied && !response.idempotent {
+                    if let Some(updated_identity) =
+                        self.runtime_db().agent_identities().latest(agent_id)?
+                    {
+                        for fact in &mut facts {
+                            fact.identity = Some(Arc::new(updated_identity.clone()));
+                        }
+                    }
+                }
+                acknowledged = Some(response.clone());
+                Ok((response, facts))
+            })
+            .await;
+        let response = match committed {
+            Ok(response) => response,
+            Err(error) => {
+                let Some(response) = acknowledged else {
+                    return Err(self.map_deletion_repair_error(agent_id, error));
+                };
+                self.reconcile_external_mutations(&mut reservations)
+                    .await
+                    .map_err(PublicAgentError::Runtime)?;
+                response
+            }
+        };
+        if response.applied && !response.idempotent {
+            self.notify_deletion_coordinator();
+        }
+        Ok(response)
     }
 
     fn map_deletion_repair_error(&self, agent_id: &str, error: anyhow::Error) -> PublicAgentError {
