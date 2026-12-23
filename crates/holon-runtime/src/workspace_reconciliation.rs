@@ -12,7 +12,8 @@ use crate::{
     host::RuntimeHost,
     runtime::worktree_evidence::{
         archive_absent, checkout_mismatch, has_registered_repository_identity, path_is_absent,
-        require_double_absent, require_legacy_absence, REPOSITORY_IDENTITY_UNPROVEN,
+        require_double_absent, require_legacy_absence, PreviewWorktreeEvidence,
+        REPOSITORY_IDENTITY_UNPROVEN,
     },
     runtime_db::workspace_reconciliation::ReconciliationReferences,
     system::WorkspaceProjectionKind,
@@ -75,6 +76,8 @@ impl RuntimeHost {
             summary: WorkspaceReconcileSummary::default(),
             roots: Vec::with_capacity(root_ids.len()),
         };
+        let mut preview_evidence = (!apply).then(PreviewWorktreeEvidence::new);
+        let mut preview_workspaces: Option<Vec<WorkspaceEntry>> = None;
         for id in root_ids {
             let mut item = WorkspaceReconcileRoot {
                 execution_root_id: id,
@@ -83,8 +86,14 @@ impl RuntimeHost {
                 next_step: RETRY.to_string(),
                 released_occupancy_ids: Vec::new(),
             };
-            if let Err(error) = self.reconcile_root(&workspace, &report.batch_id, apply, &mut item)
-            {
+            if let Err(error) = self.reconcile_root(
+                &workspace,
+                &report.batch_id,
+                apply,
+                preview_evidence.as_mut(),
+                (!apply).then_some(&mut preview_workspaces),
+                &mut item,
+            ) {
                 item.evidence = format!("{error:#}");
             }
             *match item.outcome {
@@ -128,6 +137,8 @@ impl RuntimeHost {
         workspace: &WorkspaceEntry,
         batch_id: &str,
         apply: bool,
+        mut preview_evidence: Option<&mut PreviewWorktreeEvidence>,
+        mut preview_workspaces: Option<&mut Option<Vec<WorkspaceEntry>>>,
         item: &mut WorkspaceReconcileRoot,
     ) -> Result<()> {
         let db = self.runtime_db();
@@ -182,7 +193,12 @@ impl RuntimeHost {
         match path_is_absent(&root) {
             Ok(true) => {}
             Ok(false) => {
-                if let Some(mismatch) = checkout_mismatch(workspace, &root)? {
+                let mismatch = if let Some(cache) = preview_evidence.as_deref_mut() {
+                    cache.checkout_mismatch(workspace, &root)?
+                } else {
+                    checkout_mismatch(workspace, &root)?
+                };
+                if let Some(mismatch) = mismatch {
                     report(item, Outcome::Uncertain, format!("checkout_identity_mismatch: {mismatch}"),
                         "Preserve the checkout. For a deleted holder ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.");
                     return Ok(());
@@ -205,14 +221,27 @@ impl RuntimeHost {
                 return Ok(());
             }
         }
-        let absence = || {
+        let absence_result = if let Some(cache) = preview_evidence.as_deref_mut() {
             if legacy {
-                require_legacy_absence(&db.workspace_entries().latest_all()?, &root)
+                let workspaces = match preview_workspaces.as_deref_mut() {
+                    Some(slot) => {
+                        if slot.is_none() {
+                            *slot = Some(db.workspace_entries().latest_all()?);
+                        }
+                        slot.as_deref().unwrap()
+                    }
+                    None => unreachable!("preview workspaces cache is required in preview mode"),
+                };
+                cache.require_legacy_absence(workspaces, &root)
             } else {
-                require_double_absent(workspace, &root)
+                cache.require_double_absent(workspace, &root)
             }
+        } else if legacy {
+            require_legacy_absence(&db.workspace_entries().latest_all()?, &root)
+        } else {
+            require_double_absent(workspace, &root)
         };
-        if let Err(error) = absence() {
+        if let Err(error) = absence_result {
             report(
                 item,
                 Outcome::Uncertain,
@@ -261,7 +290,7 @@ impl RuntimeHost {
                 // Archive has its own double-absence recheck and atomic
                 // stale-registration/live-reference guards.
                 if legacy {
-                    absence()?;
+                    require_legacy_absence(&db.workspace_entries().latest_all()?, &root)?;
                     db.execution_root_entries()
                         .archive_worktree_if_current_with_task(&root, None)?;
                 } else {
