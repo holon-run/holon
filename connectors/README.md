@@ -171,7 +171,7 @@ branches alongside OpenAPI 3 and MCP stdio:
 | --- | --- | --- | --- |
 | Remote MCP | `protocol: mcp`, `transport: streamable_http`, `baseUrl`, `permissions: [tools]` | `mcp`, `mcp-streamable-http` | Runtime MCP handshake, `tools/list`, and `tools/call` over the locked endpoint; forbids `command`/`args`/`env`/`config`/`credentials`, local launch, and `allow_launch` |
 | GraphQL | `protocol: graphql`, `baseUrl` | `http`, `graphql` | Runtime introspection against the locked endpoint with structured variable restrictions; forbids `apiSchema` or a second discovery URL |
-| JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema: openrpc.json` | `http`, `jsonrpc` | Verified version-local self-contained OpenRPC JSON document with at least one valid method; rejects external `$ref`, path traversal, and cross-origin `servers`; never fetched online or fallen back |
+| JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema: openrpc.json` | `http`, `jsonrpc` | Verified version-local self-contained OpenRPC JSON document with at least one valid method; rejects external `$ref`, path traversal, and `servers` entries whose resolved endpoint (origin and path) differs from `baseUrl`; never fetched online or fallen back |
 
 - `baseUrl` is the complete HTTPS service endpoint preserving its path.
 - First-version auth for all three branches is `none` or `bearer` only.

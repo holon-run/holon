@@ -326,7 +326,8 @@ while keeping custom import OpenAPI-only:
 - **JSON-RPC (`jsonrpc`).** Targets the locked `baseUrl` through the shared
   JSON-RPC/OpenRPC adapter using only the verified version-local OpenRPC JSON
   document (`apiSchema`, pinned by digest in `package-lock.json`). Rejects
-  external `$ref`, path traversal, and cross-origin `servers`. Discovery and
+  external `$ref`, path traversal, and `servers` entries whose resolved endpoint
+  (origin and path) differs from `baseUrl`. Discovery and
   invocation always reuse the verified local document and never fetch a remote
   schema or fall back to online discovery.
 - **Upgrade, rollback, dynamic-toolset confirmation, and cache/session

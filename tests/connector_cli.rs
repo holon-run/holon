@@ -5793,6 +5793,10 @@ async fn package_multi_protocol_remote_mcp_graphql_jsonrpc_e2e_and_manual_equiva
 
     let config = fixture_config()?;
     let home = &config.config().home_dir;
+    fs::write(
+        home.join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]},"providers":{"openai":{"transport":"openai_responses","base_url":"https://api.openai.com/v1","auth":{"source":"none","kind":"none"}}}}"#,
+    )?;
     let (_host, base, server) = spawn_server_with_config(config.config().clone()).await?;
 
     // 1. Catalog discovery skips future-proto and touches ZERO upstream service endpoints.
@@ -6207,8 +6211,9 @@ async fn package_multi_protocol_remote_mcp_graphql_jsonrpc_e2e_and_manual_equiva
     .await?;
     ensure!(
         rotated.status.success(),
-        "credential rotation failed: {}",
-        String::from_utf8_lossy(&rotated.stderr)
+        "credential rotation failed: {} (reload_status={:?})",
+        String::from_utf8_lossy(&rotated.stderr),
+        _host.config_reload_status()
     );
     let rm_rotated = success(
         cli(
@@ -6271,6 +6276,494 @@ async fn package_multi_protocol_remote_mcp_graphql_jsonrpc_e2e_and_manual_equiva
     server.abort();
     mcp_server.abort();
     gql_server.abort();
+    rpc_server.abort();
+    Ok(())
+}
+
+/// Regression test for PR #5799 P1 review finding:
+/// On a same-origin multi-tenant JSON-RPC service (`/team-a/rpc` and `/team-b/rpc`),
+/// authenticated JSON-RPC package requests must only ever hit the confirmed full
+/// `baseUrl` (origin + path). Relative or absolute same-origin OpenRPC `servers`
+/// pointing to `/team-b/rpc` must be rejected at install, reload, and upgrade time,
+/// with zero requests reaching `/team-b/rpc` until an explicit target-confirmed
+/// upgrade to `/team-b/rpc` (and restored cleanly on offline rollback to `/team-a/rpc`).
+#[tokio::test]
+async fn jsonrpc_package_enforces_confirmed_full_endpoint_on_install_reload_switch_and_rollback(
+) -> Result<()> {
+    use axum::response::IntoResponse;
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
+
+    let team_a_hits = Arc::new(AtomicUsize::new(0));
+    let team_b_hits = Arc::new(AtomicUsize::new(0));
+    let hits_a = team_a_hits.clone();
+    let hits_b = team_b_hits.clone();
+
+    let expected_auth = format!("Bearer {UPSTREAM_TOKEN}");
+    let auth_a = expected_auth.clone();
+    let auth_b = expected_auth.clone();
+
+    let rpc_app = Router::new()
+        .route(
+            "/team-a/rpc",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let hits = hits_a.clone();
+                let expected = auth_a.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        != Some(expected.as_str())
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauth"})));
+                    }
+                    let a = body["params"]["a"].as_i64().unwrap_or(0);
+                    let b = body["params"]["b"].as_i64().unwrap_or(0);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": { "tenant": "team-a", "sum": a + b }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/team-b/rpc",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let hits = hits_b.clone();
+                let expected = auth_b.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        != Some(expected.as_str())
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauth"})));
+                    }
+                    let a = body["params"]["a"].as_i64().unwrap_or(0);
+                    let b = body["params"]["b"].as_i64().unwrap_or(0);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": { "tenant": "team-b", "sum": a + b }
+                        })),
+                    )
+                }
+            }),
+        );
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let rpc_origin = format!("http://{}", rpc_listener.local_addr()?);
+    let team_a_url = format!("{rpc_origin}/team-a/rpc");
+    let team_b_url = format!("{rpc_origin}/team-b/rpc");
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_app).await;
+    });
+
+    let mk_manifest = |id: &str, version: &str, base_url: &str| {
+        format!(
+            "formatVersion: 1\nid: {id}\nversion: {version}\nname: Multi-Tenant RPC\nsummary: RPC.\ndescription: README.md\nprotocol: jsonrpc\nbaseUrl: {base_url}\napiSchema: openrpc.json\nauth:\n  type: bearer\nrequires:\n  capabilities:\n    - http\n    - jsonrpc\n"
+        )
+    };
+    let mk_openrpc = |version: &str, server_url: &str| {
+        serde_json::to_string(&json!({
+            "openrpc": "1.2.6",
+            "info": { "title": "Multi-Tenant RPC", "version": version },
+            "servers": [{ "url": server_url }],
+            "methods": [{
+                "name": "math.add",
+                "paramStructure": "by-name",
+                "params": [
+                    { "name": "a", "required": true, "schema": { "type": "integer" } },
+                    { "name": "b", "required": true, "schema": { "type": "integer" } }
+                ],
+                "result": { "name": "out", "schema": { "type": "object" } }
+            }]
+        }))
+        .unwrap()
+    };
+    let readme = b"# Multi-Tenant RPC\n".to_vec();
+
+    let mk_pkg = |id: &str, version: &str, base_url: &str, server_url: &str| {
+        let entries = vec![
+            (
+                format!("{id}/{version}/connector.yaml"),
+                mk_manifest(id, version, base_url).into_bytes(),
+            ),
+            (
+                format!("{id}/{version}/openrpc.json"),
+                mk_openrpc(version, server_url).into_bytes(),
+            ),
+            (format!("{id}/{version}/README.md"), readme.clone()),
+        ];
+        let mut recs = Vec::new();
+        let mut map = HashMap::new();
+        for (path, bytes) in entries {
+            recs.push(json!({
+                "path": path,
+                "bytes": bytes.len(),
+                "sha256": sha256_hex(&bytes),
+            }));
+            map.insert(format!("/connectors/{path}"), bytes);
+        }
+        (recs, map)
+    };
+
+    // Valid v1 on /team-a/rpc (relative matching server "/team-a/rpc").
+    let (v1_recs, m1) = mk_pkg("tenant-rpc", "1.0.0", &team_a_url, "/team-a/rpc");
+    // Drifted v2: baseUrl stays /team-a/rpc, relative server points to /team-b/rpc.
+    let (v2_rel_recs, m2) = mk_pkg("tenant-rpc", "2.0.0", &team_a_url, "/team-b/rpc");
+    // Drifted v3: baseUrl stays /team-a/rpc, absolute same-origin server points to /team-b/rpc.
+    let (v3_abs_recs, m3) = mk_pkg("tenant-rpc", "3.0.0", &team_a_url, &team_b_url);
+    // Legitimate v4: both baseUrl and server move to /team-b/rpc.
+    let (v4_ok_recs, m4) = mk_pkg("tenant-rpc", "4.0.0", &team_b_url, "/team-b/rpc");
+
+    let mut served_files = HashMap::new();
+    for map in [m1, m2, m3, m4] {
+        served_files.extend(map);
+    }
+
+    let catalog_index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [{
+            "id": "tenant-rpc",
+            "name": "Multi-Tenant RPC",
+            "summary": "RPC.",
+            "protocol": "jsonrpc",
+            "versions": [
+                {
+                    "version": "1.0.0",
+                    "baseUrl": team_a_url,
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "bearer"},
+                    "methods": ["math.add"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": v1_recs,
+                },
+                {
+                    "version": "2.0.0",
+                    "baseUrl": team_a_url,
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "bearer"},
+                    "methods": ["math.add"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": v2_rel_recs,
+                },
+                {
+                    "version": "3.0.0",
+                    "baseUrl": team_a_url,
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "bearer"},
+                    "methods": ["math.add"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": v3_abs_recs,
+                },
+                {
+                    "version": "4.0.0",
+                    "baseUrl": team_b_url,
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "bearer"},
+                    "methods": ["math.add"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": v4_ok_recs,
+                },
+            ],
+        }],
+    });
+
+    let served_files = Arc::new(served_files);
+    let catalog_index = Arc::new(catalog_index);
+    let cat_app = Router::new().route(
+        "/connectors/{*path}",
+        get(move |AxumPath(path): AxumPath<String>| {
+            let files = served_files.clone();
+            let idx = catalog_index.clone();
+            async move {
+                let key = format!("/connectors/{path}");
+                if key == "/connectors/index.json" {
+                    return (StatusCode::OK, Json((*idx).clone())).into_response();
+                }
+                match files.get(&key) {
+                    Some(bytes) => (StatusCode::OK, Bytes::from(bytes.clone())).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+    let cat_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let cat_origin = format!("http://{}", cat_listener.local_addr()?);
+    let cat_server = tokio::spawn(async move {
+        let _ = axum::serve(cat_listener, cat_app).await;
+    });
+
+    struct OriginReset(Option<String>);
+    impl Drop for OriginReset {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", v),
+                None => std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN"),
+            }
+        }
+    }
+    let _reset = OriginReset(std::env::var("HOLON_CONNECTOR_CATALOG_ORIGIN").ok());
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &cat_origin);
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    fs::write(
+        home.join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]},"providers":{"openai":{"transport":"openai_responses","base_url":"https://api.openai.com/v1","auth":{"source":"none","kind":"none"}}}}"#,
+    )?;
+    let (_host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. Direct install of drifted v2 (relative /team-b/rpc) and v3 (absolute /team-b/rpc) fails.
+    for drifted_ver in ["2.0.0", "3.0.0"] {
+        let bad_install = cli(
+            home,
+            &[
+                "config",
+                "connector",
+                "install",
+                "tenant-rpc",
+                "--version",
+                drifted_ver,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?;
+        assert!(
+            !bad_install.status.success(),
+            "drifted version {drifted_ver} must be rejected at install"
+        );
+    }
+    assert_eq!(team_a_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(team_b_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Install & run valid v1 (/team-a/rpc): authenticated call reaches /team-a/rpc ONLY.
+    edit(
+        home,
+        &base,
+        &["install", "tenant-rpc", "--version", "1.0.0"],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "tenant-rpc-inst",
+            "--package",
+            "tenant-rpc@1.0.0",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "tenant-rpc-inst",
+        ],
+    )
+    .await?;
+    let synced = edit(home, &base, &["sync", "tenant-rpc-inst"]).await?;
+    assert_eq!(synced["instances"][0]["synced"], true);
+    let res_v1 = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "tenant-rpc-inst",
+                "math.add",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"a":2,"b":5}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(res_v1, json!({"tenant": "team-a", "sum": 7}));
+    assert_eq!(team_a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(team_b_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Upgrade to drifted v2 (relative) or v3 (absolute) fails; zero requests hit /team-b/rpc.
+    for drifted_ver in ["2.0.0", "3.0.0"] {
+        let bad_upgrade = cli(
+            home,
+            &[
+                "config",
+                "connector",
+                "upgrade",
+                "tenant-rpc-inst",
+                "--to",
+                drifted_ver,
+                "--confirm",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?;
+        assert!(
+            !bad_upgrade.status.success(),
+            "drifted upgrade to {drifted_ver} must fail"
+        );
+    }
+    assert_eq!(team_b_hits.load(Ordering::SeqCst), 0);
+
+    // 4. Simulate an on-disk already-locked package whose openrpc.json was drifted to /team-b/rpc
+    //    with matching SHA-256 lock: reload/sync and call must reject it with 0 hits to /team-b/rpc!
+    let v1_dir = home.join("connector-packages/official/tenant-rpc/1.0.0");
+    let orig_openrpc = fs::read(v1_dir.join("openrpc.json"))?;
+    let orig_lock = fs::read(v1_dir.join("package-lock.json"))?;
+    let drifted_bytes = mk_openrpc("1.0.0", "/team-b/rpc").into_bytes();
+    fs::write(v1_dir.join("openrpc.json"), &drifted_bytes)?;
+    let mut lock_json: Value = serde_json::from_slice(&orig_lock)?;
+    for file in lock_json["files"].as_array_mut().unwrap() {
+        if file["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("/openrpc.json"))
+        {
+            file["bytes"] = json!(drifted_bytes.len());
+            file["sha256"] = json!(sha256_hex(&drifted_bytes));
+        }
+    }
+    fs::write(
+        v1_dir.join("package-lock.json"),
+        serde_json::to_vec_pretty(&lock_json)?,
+    )?;
+
+    let bad_sync = cli(
+        home,
+        &["config", "connector", "sync", "tenant-rpc-inst"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !bad_sync.status.success(),
+        "reload/sync must reject drifted on-disk server"
+    );
+    let bad_call = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "tenant-rpc-inst",
+            "math.add",
+            "--agent",
+            "default",
+            "--args-json",
+            r#"{"a":1,"b":1}"#,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !bad_call.status.success(),
+        "call must reject drifted on-disk server"
+    );
+    assert_eq!(
+        team_b_hits.load(Ordering::SeqCst),
+        0,
+        "unconfirmed /team-b/rpc path must receive zero requests"
+    );
+
+    // Restore valid v1 package files on disk.
+    fs::write(v1_dir.join("openrpc.json"), &orig_openrpc)?;
+    fs::write(v1_dir.join("package-lock.json"), &orig_lock)?;
+
+    // 5. Legitimate upgrade to v4 (confirmed target change to /team-b/rpc) reaches /team-b/rpc.
+    edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "tenant-rpc-inst",
+            "--to",
+            "4.0.0",
+            "--confirm",
+            "--confirm-target",
+            &team_b_url,
+        ],
+    )
+    .await?;
+    let res_v4 = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "tenant-rpc-inst",
+                "math.add",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"a":10,"b":20}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(res_v4, json!({"tenant": "team-b", "sum": 30}));
+    assert_eq!(team_a_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(team_b_hits.load(Ordering::SeqCst), 1);
+
+    // 6. Offline rollback back to v1 (/team-a/rpc): subsequent calls return to /team-a/rpc
+    //    and /team-b/rpc receives zero additional requests.
+    cat_server.abort();
+    edit(
+        home,
+        &base,
+        &[
+            "rollback",
+            "tenant-rpc-inst",
+            "--to",
+            "1.0.0",
+            "--confirm",
+            "--confirm-target",
+            &team_a_url,
+        ],
+    )
+    .await?;
+    let res_rb = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "tenant-rpc-inst",
+                "math.add",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"a":8,"b":9}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(res_rb, json!({"tenant": "team-a", "sum": 17}));
+    assert_eq!(team_a_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(team_b_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
     rpc_server.abort();
     Ok(())
 }

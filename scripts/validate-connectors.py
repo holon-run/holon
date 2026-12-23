@@ -703,6 +703,8 @@ def validate_openrpc_schema(raw_bytes: bytes, base_url: str, location: str) -> d
         fail(location, "OpenRPC schema must declare openrpc version 1.x")
     _check_in_document_refs(document, document, location)
     base_origin = _url_origin(base_url, location, "baseUrl")
+    base_parsed = urlsplit(base_url)
+    base_path = base_parsed.path or "/"
     if "servers" in document:
         servers = document["servers"]
         if not isinstance(servers, list):
@@ -716,12 +718,18 @@ def validate_openrpc_schema(raw_bytes: bytes, base_url: str, location: str) -> d
             if "{" in declared or "}" in declared:
                 fail(location, f"OpenRPC servers[{index}].url must not use URL templates")
             resolved = urljoin(base_url, declared)
+            resolved_parsed = urlsplit(resolved)
+            if resolved_parsed.username is not None or resolved_parsed.password is not None:
+                fail(location, f"OpenRPC servers[{index}].url must not embed credentials")
+            if resolved_parsed.query or resolved_parsed.fragment:
+                fail(location, f"OpenRPC servers[{index}].url must not include query or fragment")
             server_origin = _url_origin(resolved, location, f"OpenRPC servers[{index}].url")
-            if server_origin != base_origin:
+            server_path = resolved_parsed.path or "/"
+            if server_origin != base_origin or server_path != base_path:
                 fail(
                     location,
-                    f"OpenRPC servers[{index}].url ({declared!r}) must share the same origin "
-                    f"as baseUrl ({base_url!r})",
+                    f"OpenRPC servers[{index}].url ({declared!r}) resolves to {resolved!r}, "
+                    f"which does not match baseUrl endpoint ({base_url!r})",
                 )
     methods = document.get("methods")
     if not isinstance(methods, list) or not methods:

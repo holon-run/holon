@@ -945,7 +945,17 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
         self.assert_rejected(catalog, "external or invalid \\$ref")
 
         write(schema_path, OPENRPC_DOC.replace('"/v1/rpc"', '"https://other.example.invalid/v1/rpc"'))
-        self.assert_rejected(catalog, "must share the same origin")
+        self.assert_rejected(catalog, "does not match baseUrl endpoint")
+
+        # Same-origin relative and absolute different paths, plus query/fragment, must be rejected.
+        write(schema_path, OPENRPC_DOC.replace('"/v1/rpc"', '"/team-b/rpc"'))
+        self.assert_rejected(catalog, "does not match baseUrl endpoint")
+
+        write(schema_path, OPENRPC_DOC.replace('"/v1/rpc"', '"https://rpc.example.invalid/team-b/rpc"'))
+        self.assert_rejected(catalog, "does not match baseUrl endpoint")
+
+        write(schema_path, OPENRPC_DOC.replace('"/v1/rpc"', '"/v1/rpc?tenant=b"'))
+        self.assert_rejected(catalog, "must not include query or fragment")
 
         write(schema_path, '{"openrpc": "1.2.6", "info": {"title": "Empty", "version": "1.0.0"}, "methods": []}\n')
         self.assert_rejected(catalog, "at least one valid method")

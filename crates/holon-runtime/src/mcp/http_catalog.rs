@@ -365,10 +365,12 @@ async fn package_openapi_document(
 
 /// Load the verified local OpenRPC JSON document of an installed `jsonrpc`
 /// package. Offline by construction: never fetches remotely or falls back.
+/// Also pins `servers` in the in-memory snapshot to the confirmed `base_url`
+/// so UXC always posts to the exact confirmed full endpoint (origin + path).
 async fn package_openrpc_document(
     package: &super::packages::VerifiedPackage,
 ) -> Result<Value, McpHostError> {
-    let schema = super::packages::load_package_openrpc_document(package)
+    let mut schema = super::packages::load_package_openrpc_document(package)
         .await
         .map_err(|error| {
             McpHostError::SourceUnavailable(format!(
@@ -376,7 +378,12 @@ async fn package_openrpc_document(
                 package.lock.id, package.lock.version
             ))
         })?;
-    validate_openrpc_snapshot_origin(package.lock.base_url.as_str(), &schema)?;
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "servers".to_owned(),
+            serde_json::json!([{ "url": package.lock.base_url }]),
+        );
+    }
     Ok(schema)
 }
 

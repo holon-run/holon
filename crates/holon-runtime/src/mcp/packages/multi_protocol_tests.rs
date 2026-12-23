@@ -768,7 +768,56 @@ fn strict_branch_validation_rejects_cross_fields_openrpc_and_auth_violations() {
     )
     .unwrap_err()
     .to_string()
-    .contains("origin"));
+    .contains("does not match the confirmed package baseUrl endpoint"));
+
+    // Relative and absolute same-origin different paths (and query params) must also be rejected.
+    for bad_server_url in [
+        "/team-b/rpc",
+        "../team-b/rpc",
+        "https://rpc.example.com/team-b/rpc",
+        "/v1/rpc/",
+        "/v1/rpc?tenant=b",
+    ] {
+        let doc = json!({
+            "openrpc": "1.2.6",
+            "info": { "title": "Bad Path", "version": "1.0.0" },
+            "servers": [{ "url": bad_server_url }],
+            "methods": [{
+                "name": "math.add",
+                "params": [],
+                "result": { "name": "r", "schema": { "type": "integer" } }
+            }]
+        });
+        assert!(
+            parse_openrpc_schema(
+                &serde_json::to_vec(&doc).unwrap(),
+                "openrpc.json",
+                "https://rpc.example.com/v1/rpc",
+            )
+            .is_err(),
+            "expected rejection for server url '{bad_server_url}'"
+        );
+    }
+
+    // Matching relative and absolute endpoints are accepted.
+    for good_server_url in ["/v1/rpc", "rpc", "https://rpc.example.com/v1/rpc"] {
+        let doc = json!({
+            "openrpc": "1.2.6",
+            "info": { "title": "Good Path", "version": "1.0.0" },
+            "servers": [{ "url": good_server_url }],
+            "methods": [{
+                "name": "math.add",
+                "params": [],
+                "result": { "name": "r", "schema": { "type": "integer" } }
+            }]
+        });
+        parse_openrpc_schema(
+            &serde_json::to_vec(&doc).unwrap(),
+            "openrpc.json",
+            "https://rpc.example.com/v1/rpc",
+        )
+        .unwrap_or_else(|err| panic!("expected '{good_server_url}' to pass: {err}"));
+    }
 
     let empty_methods = json!({
         "openrpc": "1.2.6",
@@ -1019,4 +1068,144 @@ async fn switch_diff_covers_dynamic_tools_unknown_and_jsonrpc_openrpc_diffs() {
     assert_eq!(r_diff.operations_changed[0].operation_id, "math.add");
     assert_eq!(r_diff.newly_covered_operations, vec!["math.mul".to_owned()]);
     assert_eq!(r_diff.grants_becoming_inert, vec!["math.sub".to_owned()]);
+}
+
+#[tokio::test]
+async fn jsonrpc_install_and_reload_reject_same_origin_different_path_servers() {
+    for (case_name, bad_server) in [
+        ("relative-different-path", "/team-b/rpc"),
+        (
+            "absolute-different-path",
+            "https://rpc.example.com/team-b/rpc",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bad_openrpc = json!({
+            "openrpc": "1.2.6",
+            "info": { "title": "Drifted RPC", "version": "1.0.0" },
+            "servers": [{ "url": bad_server }],
+            "methods": [{
+                "name": "math.add",
+                "params": [],
+                "result": { "name": "sum", "schema": { "type": "integer" } }
+            }]
+        })
+        .to_string();
+        let files = vec![
+            (
+                "demo-jsonrpc/1.0.0/connector.yaml",
+                JSONRPC_V1_MANIFEST.as_bytes().to_vec(),
+            ),
+            (
+                "demo-jsonrpc/1.0.0/openrpc.json",
+                bad_openrpc.as_bytes().to_vec(),
+            ),
+            (
+                "demo-jsonrpc/1.0.0/README.md",
+                FIXTURE_README_V1.as_bytes().to_vec(),
+            ),
+        ];
+        let index = catalog_index_with(vec![json!({
+            "id": "demo-jsonrpc",
+            "name": "Demo JSON-RPC",
+            "summary": "Isolated JSON-RPC fixture.",
+            "protocol": "jsonrpc",
+            "versions": [{
+                "version": "1.0.0",
+                "baseUrl": "https://rpc.example.com/v1/rpc",
+                "apiSchema": "openrpc.json",
+                "auth": {"type": "none"},
+                "methods": ["math.add"],
+                "requires": {"capabilities": ["http", "jsonrpc"]},
+                "description": "README.md",
+                "files": file_records(&files),
+            }],
+        })]);
+        let (origin, _) = serve_catalog(index, files).await;
+        let http = catalog_http_client().unwrap();
+        let parsed = fetch_catalog_index(&http, &origin).await.unwrap();
+        let (connector, version, _) = parsed.version("demo-jsonrpc", Some("1.0.0")).unwrap();
+
+        // 1. Install must reject mismatched OpenRPC server before committing to store.
+        let err = install_version(
+            &http,
+            home.path(),
+            &origin,
+            ConnectorPackageSource::Official,
+            connector,
+            version,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match the confirmed package baseUrl endpoint"),
+            "{case_name}: unexpected install error: {err}"
+        );
+        assert!(
+            !package_dir(
+                home.path(),
+                ConnectorPackageSource::Official,
+                "demo-jsonrpc",
+                "1.0.0"
+            )
+            .exists(),
+            "{case_name}: rejected package must not be committed to store"
+        );
+    }
+
+    // 2. Reload/load_package must also reject an already-locked on-disk JSON-RPC package
+    //    whose openrpc.json declares a mismatched same-origin path (even with valid lock digests).
+    let home = tempfile::tempdir().unwrap();
+    let index_json = catalog_index_with(five_protocol_connector_entries());
+    let (origin, _) = serve_catalog(index_json, five_protocol_files()).await;
+    let http = catalog_http_client().unwrap();
+    let index = fetch_catalog_index(&http, &origin).await.unwrap();
+    let (c, v, _) = index.version("demo-jsonrpc", Some("1.0.0")).unwrap();
+    install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        c,
+        v,
+    )
+    .await
+    .unwrap();
+
+    let pkg_dir = package_dir(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "demo-jsonrpc",
+        "1.0.0",
+    );
+    let drifted_openrpc = OPENRPC_V1.replace("https://rpc.example.com/v1/rpc", "/team-b/rpc");
+    std::fs::write(pkg_dir.join("openrpc.json"), drifted_openrpc.as_bytes()).unwrap();
+    let mut lock: PackageLock =
+        serde_json::from_slice(&std::fs::read(pkg_dir.join(PACKAGE_LOCK_FILE)).unwrap()).unwrap();
+    for entry in &mut lock.files {
+        if entry.path.ends_with("/openrpc.json") {
+            entry.bytes = drifted_openrpc.len() as u64;
+            entry.sha256 = sha256_hex(drifted_openrpc.as_bytes());
+        }
+    }
+    std::fs::write(
+        pkg_dir.join(PACKAGE_LOCK_FILE),
+        serde_json::to_vec_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let reload_err = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "demo-jsonrpc",
+        "1.0.0",
+    )
+    .unwrap_err();
+    assert!(
+        reload_err
+            .to_string()
+            .contains("does not match the confirmed package baseUrl endpoint"),
+        "expected load_package to reject mismatched OpenRPC server, got: {reload_err}"
+    );
 }

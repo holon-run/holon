@@ -2628,12 +2628,24 @@ pub fn load_package(
             }
             validate_remote_mcp_spec_shape(&spec).map_err(mcp_error)?;
         }
-        CheckedManifest::Graphql | CheckedManifest::Jsonrpc { .. } => {
+        CheckedManifest::Graphql => {
             if lock.source != ConnectorPackageSource::Official {
                 return Err(mcp_error(
                     "custom packages support OpenAPI 3 definitions only",
                 ));
             }
+        }
+        CheckedManifest::Jsonrpc { .. } => {
+            if lock.source != ConnectorPackageSource::Official {
+                return Err(mcp_error(
+                    "custom packages support OpenAPI 3 definitions only",
+                ));
+            }
+            let verified = VerifiedPackage {
+                dir: dir.clone(),
+                lock: lock.clone(),
+            };
+            read_package_openrpc_document(&verified).map_err(mcp_error)?;
         }
     }
     Ok(VerifiedPackage { dir, lock })
@@ -3333,12 +3345,14 @@ fn validate_openrpc_package_servers(document: &Value, target: &str) -> Result<()
             matches!(resolved.scheme(), "http" | "https")
                 && resolved.username().is_empty()
                 && resolved.password().is_none()
+                && resolved.query().is_none()
                 && resolved.fragment().is_none(),
             "invalid OpenRPC server URL declaration"
         );
         ensure!(
-            resolved.origin() == endpoint.origin(),
-            "OpenRPC server must have the same origin as the confirmed package target"
+            resolved.origin() == endpoint.origin() && resolved.path() == endpoint.path(),
+            "OpenRPC servers[{index}].url ({declared}) resolves to '{resolved}', which does not \
+             match the confirmed package baseUrl endpoint '{endpoint}'"
         );
     }
     Ok(())

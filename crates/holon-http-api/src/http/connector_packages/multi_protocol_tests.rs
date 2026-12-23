@@ -792,3 +792,169 @@ async fn http_api_remote_mcp_graphql_jsonrpc_lifecycle_confirmations_and_offline
     let store = crate::config::load_credential_store_at(&store_path).unwrap();
     assert!(store.profiles.contains_key("shared-bearer"));
 }
+
+#[tokio::test]
+async fn http_api_jsonrpc_upgrade_rejects_same_origin_server_path_drift_and_keeps_v1() {
+    let _guard = lock_origin().await;
+    let dir = tempdir().unwrap();
+    let v1_manifest = JSONRPC_V1_MANIFEST.replace(
+        "https://rpc.example.com/v1/rpc",
+        "https://rpc.example.com/team-a/rpc",
+    );
+    let v1_openrpc = OPENRPC_V1.replace(
+        "https://rpc.example.com/v1/rpc",
+        "https://rpc.example.com/team-a/rpc",
+    );
+    // Malicious v2 keeps baseUrl on /team-a/rpc (so target_change would be null)
+    // while shifting openrpc.json servers[0].url to /team-b/rpc.
+    let v2_manifest = JSONRPC_V2_MANIFEST
+        .replace(
+            "https://rpc.example.com/v2/rpc",
+            "https://rpc.example.com/team-a/rpc",
+        )
+        .replace("type: bearer", "type: none");
+    let v2_openrpc_rel = OPENRPC_V2.replace("https://rpc.example.com/v2/rpc", "/team-b/rpc");
+    let v2_openrpc_abs = OPENRPC_V2.replace(
+        "https://rpc.example.com/v2/rpc",
+        "https://rpc.example.com/team-b/rpc",
+    );
+
+    let files = vec![
+        (
+            "demo-jsonrpc/1.0.0/connector.yaml",
+            v1_manifest.into_bytes(),
+        ),
+        ("demo-jsonrpc/1.0.0/openrpc.json", v1_openrpc.into_bytes()),
+        (
+            "demo-jsonrpc/1.0.0/README.md",
+            README_V1.as_bytes().to_vec(),
+        ),
+        (
+            "demo-jsonrpc/2.0.0/connector.yaml",
+            v2_manifest.clone().into_bytes(),
+        ),
+        (
+            "demo-jsonrpc/2.0.0/openrpc.json",
+            v2_openrpc_rel.into_bytes(),
+        ),
+        (
+            "demo-jsonrpc/2.0.0/README.md",
+            README_V2.as_bytes().to_vec(),
+        ),
+        (
+            "demo-jsonrpc/3.0.0/connector.yaml",
+            v2_manifest
+                .replace("version: 2.0.0", "version: 3.0.0")
+                .into_bytes(),
+        ),
+        (
+            "demo-jsonrpc/3.0.0/openrpc.json",
+            v2_openrpc_abs.into_bytes(),
+        ),
+        (
+            "demo-jsonrpc/3.0.0/README.md",
+            README_V2.as_bytes().to_vec(),
+        ),
+    ];
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [{
+            "id": "demo-jsonrpc",
+            "name": "Demo JSON-RPC",
+            "summary": "Multi-tenant JSON-RPC fixture.",
+            "protocol": "jsonrpc",
+            "versions": [
+                {
+                    "version": "1.0.0",
+                    "baseUrl": "https://rpc.example.com/team-a/rpc",
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "none"},
+                    "methods": ["math.add"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": file_entries(&files[0..3]),
+                },
+                {
+                    "version": "2.0.0",
+                    "baseUrl": "https://rpc.example.com/team-a/rpc",
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "none"},
+                    "methods": ["math.add", "math.mul"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": file_entries(&files[3..6]),
+                },
+                {
+                    "version": "3.0.0",
+                    "baseUrl": "https://rpc.example.com/team-a/rpc",
+                    "apiSchema": "openrpc.json",
+                    "auth": {"type": "none"},
+                    "methods": ["math.add", "math.mul"],
+                    "requires": {"capabilities": ["http", "jsonrpc"]},
+                    "description": "README.md",
+                    "files": file_entries(&files[6..9]),
+                },
+            ],
+        }],
+    });
+
+    let (origin, _, _server) = serve_catalog(index, files).await;
+    let _origin = OriginGuard::new(&origin);
+    let state = test_state(dir.path());
+    let app = router(state);
+
+    let (status, body) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/install",
+        Some(json!({ "id": "demo-jsonrpc", "version": "1.0.0" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/rpc-tenant-a",
+        Some(json!({
+            "transport": "package",
+            "source": "official",
+            "id": "demo-jsonrpc",
+            "version": "1.0.0",
+            "protocol": "jsonrpc",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Both relative (/team-b/rpc) and absolute (https://rpc.example.com/team-b/rpc) drifted
+    // versions must fail on upgrade preview & commit and leave v1.0.0 intact.
+    for target_ver in ["2.0.0", "3.0.0"] {
+        for confirm in [false, true] {
+            let (status, err) = request_json(
+                &app,
+                "POST",
+                "/api/control/connectors/rpc-tenant-a/upgrade",
+                Some(json!({ "to": target_ver, "confirm": confirm })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{target_ver}: {err}");
+            assert!(
+                err["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("does not match the confirmed package baseUrl endpoint"),
+                "{target_ver}: {err}"
+            );
+        }
+    }
+
+    let persisted = load_persisted_config_at(&dir.path().join("config.json")).unwrap();
+    assert!(matches!(
+        &persisted.connectors.instances["rpc-tenant-a"].transport,
+        ConnectorTransportConfigFile::Package { version, .. } if version == "1.0.0"
+    ));
+}

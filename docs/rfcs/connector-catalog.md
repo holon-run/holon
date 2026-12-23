@@ -131,7 +131,7 @@ keeping the existing index URL and structure (no dual index):
 | --- | --- | --- | --- |
 | Remote MCP | `protocol: mcp`, `transport: streamable_http`, `baseUrl`, `permissions: [tools]` | `mcp`, `mcp-streamable-http` | Runtime handshake, `tools/list`, and `tools/call` over the locked endpoint; forbids `command`/`args`/`env`/`config`/`credentials`, local launch, and `allow_launch` |
 | GraphQL | `protocol: graphql`, `baseUrl` | `http`, `graphql` | Runtime introspection against the locked endpoint with structured variable restrictions; forbids `apiSchema` or a second discovery URL |
-| JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema` (self-contained OpenRPC JSON, e.g. `openrpc.json`) | `http`, `jsonrpc` | Verified version-local OpenRPC JSON document (at least one valid method), pinned by file digest and local lock; forbids external `$ref`, path traversal, and cross-origin `servers`; never fetched online or fallen back |
+| JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema` (self-contained OpenRPC JSON, e.g. `openrpc.json`) | `http`, `jsonrpc` | Verified version-local OpenRPC JSON document (at least one valid method), pinned by file digest and local lock; forbids external `$ref`, path traversal, and `servers` entries whose resolved endpoint (origin and path) differs from `baseUrl`; never fetched online or fallen back |
 
 - **Closed fields, auth, and identity**: all three new branches support only
   `auth.type: none | bearer` in v1 (`none` forbids a credential profile;
