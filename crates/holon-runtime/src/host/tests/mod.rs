@@ -118,6 +118,10 @@ include!("startup_owner_discovery_tests.rs");
 #[cfg(holon_lib_test_shard = "d")]
 #[path = "task_stop_phase_tests.rs"]
 mod task_stop_phase_tests;
+
+#[cfg(holon_lib_test_shard = "d")]
+#[path = "message_wait_deletion_tests.rs"]
+mod message_wait_deletion_tests;
 #[cfg(holon_lib_test_shard = "d")]
 #[path = "task_stop_supervisor_tests.rs"]
 mod task_stop_supervisor_tests;
