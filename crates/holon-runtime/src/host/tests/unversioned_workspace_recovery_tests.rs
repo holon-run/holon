@@ -555,7 +555,6 @@ async fn unversioned_workspace_order_reconcile_then_reverify_completes_original_
 
     fx.host.shutdown().await.unwrap();
 }
-
 #[tokio::test]
 async fn unversioned_workspace_order_reverify_with_registration_present_archives_and_completes_or_surfaces_other_blockers(
 ) {
@@ -1069,4 +1068,243 @@ async fn unversioned_workspace_rejects_unsafe_conditions_ambiguity_wrong_scope_d
     assert!(done_job.workspace_reverify.unwrap().consumed_at.is_some());
 
     fx.host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unversioned_workspace_two_roots_b_drift_restart_and_retry_stays_pinned_to_b_and_leaves_a_untouched(
+) {
+    let mut fx = UnversionedMissingFixture::new("unver-two-roots", true).await;
+    let agent = fx.identity.agent_id.clone();
+    let root_b = fx.root.clone();
+    let root_b_id = root_b.execution_root_id.clone();
+
+    // Register an earlier root A (created_at < B.created_at) that is still in use on disk.
+    let checkout_a = fx.git_dir.path().join("checkout-a");
+    git(
+        &fx.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature-a-present",
+            checkout_a.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(checkout_a.join("in-use.txt"), "keep-root-a").unwrap();
+    let mut root_a =
+        register_deletion_worktree_fixture(&fx.host, &fx.identity, &fx.repo, &checkout_a);
+    root_a.execution_root_id = format!("root-a-earlier-{agent}");
+    root_a.workspace_id = root_b.workspace_id.clone();
+    root_a.created_at = root_b.created_at - chrono::Duration::milliseconds(10);
+    assert!(
+        root_a.created_at >= fx.identity.created_at && root_a.created_at < root_b.created_at,
+        "A must sort strictly before B by created_at"
+    );
+    fx.host
+        .runtime_db()
+        .execution_root_entries()
+        .upsert(&root_a)
+        .unwrap();
+
+    // Issue reverify_workspace for B (the missing worktree).
+    let decision = fx.reverify_decision();
+    let (_, pending, _) = fx
+        .host
+        .resolve_agent_deletion(&agent, decision.clone(), "fixture-operator")
+        .await
+        .unwrap();
+    assert_eq!(pending.status, AgentDeletionStatus::Pending);
+    assert_eq!(pending.attempts, 1);
+
+    // Drift B's passive projection in `agent_states` before worker execution!
+    let original_state = fx
+        .host
+        .runtime_db()
+        .agent_states()
+        .latest(&agent)
+        .unwrap()
+        .unwrap();
+    let mut drifted_state = original_state.clone();
+    drifted_state.active_workspace_entry = None;
+    fx.host
+        .runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&drifted_state)
+        .unwrap();
+
+    // Simulate restart before worker consumes the receipt.
+    let config = (*fx.host.config()).clone();
+    fx.host.shutdown().await.unwrap();
+    drop(fx.host);
+    fx.host = RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("done")))
+        .unwrap();
+
+    // Worker detects digest mismatch on B -> must stay pinned to B, NEVER pick earlier root A!
+    assert!(fx.host.execute_deletion_job(pending).await.is_err());
+    let (_, reparked) = fx.host.operator_agent_deletion_status(&agent).unwrap();
+    let reparked = reparked.unwrap();
+    assert_eq!(reparked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(reparked.phase, AgentDeletionPhase::Workspace);
+    let drift_conflict = reparked
+        .workspace_conflict
+        .as_ref()
+        .expect("drift diagnostic");
+    assert_eq!(
+        drift_conflict.conflict_type,
+        "workspace_reverify_evidence_changed"
+    );
+    assert_eq!(
+        drift_conflict.execution_root_id.as_deref(),
+        Some(root_b_id.as_str()),
+        "drift re-park must remain pinned to original target B, never earlier root A"
+    );
+    assert!(reparked
+        .workspace_reverify
+        .as_ref()
+        .unwrap()
+        .invalidated_at
+        .is_some());
+    // Neither A nor B was archived during drift.
+    assert!(fx
+        .host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&root_a.execution_root_id)
+        .unwrap()
+        .unwrap()
+        .removed_at
+        .is_none());
+    assert!(fx
+        .host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&root_b_id)
+        .unwrap()
+        .unwrap()
+        .removed_at
+        .is_none());
+
+    // Simulate another restart while parked on drift.
+    fx.host.shutdown().await.unwrap();
+    drop(fx.host);
+    fx.host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+
+    // Restore B's projection and retry reverify_workspace -> MUST re-verify B (not A)!
+    fx.host
+        .runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&original_state)
+        .unwrap();
+    let (_, retried, _) = fx
+        .host
+        .resolve_agent_deletion(&agent, decision.clone(), "fixture-operator")
+        .await
+        .unwrap();
+    assert_eq!(retried.status, AgentDeletionStatus::Pending);
+    assert_eq!(retried.attempts, reparked.attempts);
+
+    // Worker consumes B's receipt (archiving ONLY B), then surfaces A's dirty worktree blocker!
+    let err = fx.host.execute_deletion_job(retried).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("dirty_or_unknown_worktree"),
+        "expected dirty worktree blocker for A after B is archived, got: {err:#}"
+    );
+    let (_, after_b) = fx.host.operator_agent_deletion_status(&agent).unwrap();
+    let after_b = after_b.unwrap();
+    assert!(after_b.workspace_reverify.unwrap().consumed_at.is_some());
+    assert!(
+        fx.host
+            .runtime_db()
+            .execution_root_entries()
+            .get(&root_b_id)
+            .unwrap()
+            .unwrap()
+            .removed_at
+            .is_some(),
+        "B must be archived"
+    );
+    let root_a_after = fx
+        .host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&root_a.execution_root_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        root_a_after, root_a,
+        "A registration must remain completely unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout_a.join("in-use.txt")).unwrap(),
+        "keep-root-a"
+    );
+
+    fx.host.shutdown().await.unwrap();
+
+    // Legacy/missing target receipt test: if a receipt has no persisted execution_root_id target
+    // in `runtime_metadata`, both worker consumption and drift retry MUST refuse to guess!
+    let fx_legacy = UnversionedMissingFixture::new("unver-legacy-receipt", false).await;
+    let legacy_agent = fx_legacy.identity.agent_id.clone();
+    let legacy_root_id = fx_legacy.root.execution_root_id.clone();
+    let (_, pending_legacy, _) = fx_legacy
+        .host
+        .resolve_agent_deletion(
+            &legacy_agent,
+            fx_legacy.reverify_decision(),
+            "fixture-operator",
+        )
+        .await
+        .unwrap();
+    let target_key = format!(
+        "agent_deletion_unversioned_reverify_target:{}",
+        fx_legacy.job.deletion_id
+    );
+    fx_legacy
+        .host
+        .runtime_db()
+        .transaction(|tx| {
+            tx.execute("DELETE FROM runtime_metadata WHERE key = ?1", [&target_key])?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(fx_legacy
+        .host
+        .execute_deletion_job(pending_legacy)
+        .await
+        .is_err());
+    let (_, parked_legacy) = fx_legacy
+        .host
+        .operator_agent_deletion_status(&legacy_agent)
+        .unwrap();
+    let parked_legacy = parked_legacy.unwrap();
+    assert_eq!(parked_legacy.status, AgentDeletionStatus::NeedsAttention);
+    let conflict = parked_legacy
+        .workspace_conflict
+        .as_ref()
+        .expect("legacy drift conflict");
+    assert_eq!(
+        conflict.conflict_type,
+        "workspace_reverify_evidence_changed"
+    );
+    assert!(
+        conflict.execution_root_id.is_none(),
+        "legacy receipt without persisted target must not guess execution_root_id"
+    );
+    assert!(fx_legacy
+        .host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&legacy_root_id)
+        .unwrap()
+        .unwrap()
+        .removed_at
+        .is_none());
+
+    // Subsequent drift retry must also refuse to guess!
+    fx_legacy
+        .assert_reverify_rejected(fx_legacy.reverify_decision(), "refusing to guess")
+        .await;
+    fx_legacy.host.shutdown().await.unwrap();
 }

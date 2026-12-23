@@ -472,10 +472,14 @@ That registration is neither a `#5450` unowned root (`resume_workspace`) nor a
         `Workspace` checks.
    - Preserves `attempts` (never resets retry budget), never skips `Workspace`
      or later phases (`Archive -> Index -> Home -> Finalize`), surfaces any
-     other blockers accurately, preserves idempotent replay and restart safety,
-     and invalidates the receipt to re-park cleanly on concurrent evidence
-     drift. Existing `cleanup_repair`, versioned handoff policies, `#5450`
-     `resume_workspace`, and `quarantine_worktree` behavior remain unchanged.
+     other blockers accurately, persists the original target
+     `execution_root_id` atomically with the receipt so worker consumption and
+     drift retries re-verify only that target (and refuse to guess if a legacy
+     receipt lacks its persisted target), preserves idempotent replay and
+     restart safety, and invalidates the receipt to re-park cleanly on
+     concurrent evidence drift. Existing `cleanup_repair`, versioned handoff
+     policies, `#5450` `resume_workspace`, and `quarantine_worktree` behavior
+     remain unchanged.
 
 ## Explicit Control-Plane Force Delete for Supervised Children (#5575)
 

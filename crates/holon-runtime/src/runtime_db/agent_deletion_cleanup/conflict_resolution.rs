@@ -2144,6 +2144,69 @@ pub(crate) fn detach_deleting_projection_for_reconciliation_tx(
     Ok(())
 }
 
+const UNVERSIONED_REVERIFY_TARGET_PREFIX: &str = "agent_deletion_unversioned_reverify_target:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct UnversionedReverifyTarget {
+    agent_id: String,
+    incarnation: u64,
+    deletion_id: String,
+    execution_root_id: String,
+    stopped_at: DateTime<Utc>,
+    decided_at: DateTime<Utc>,
+    evidence_sha256: String,
+}
+
+fn unversioned_reverify_target_key(deletion_id: &str) -> String {
+    format!("{UNVERSIONED_REVERIFY_TARGET_PREFIX}{deletion_id}")
+}
+
+fn write_unversioned_reverify_target_tx(
+    tx: &Transaction<'_>,
+    target: &UnversionedReverifyTarget,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let ts = timestamp(now);
+    tx.execute(
+        "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            unversioned_reverify_target_key(&target.deletion_id),
+            serde_json::to_string(target)?,
+            ts
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_unversioned_reverify_target_on(
+    connection: &Connection,
+    job: &AgentDeletionJob,
+    receipt: &WorkspaceReverifyDecision,
+) -> Result<Option<String>> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [unversioned_reverify_target_key(&job.deletion_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let target: UnversionedReverifyTarget = serde_json::from_str(&raw)
+        .context("decoding persisted unversioned workspace reverify target")?;
+    let matches = target.agent_id == job.agent_id
+        && target.deletion_id == job.deletion_id
+        && target.incarnation == receipt.incarnation
+        && target.stopped_at == receipt.stopped_at
+        && target.decided_at == receipt.decided_at
+        && target.evidence_sha256 == receipt.evidence_sha256
+        && !target.execution_root_id.is_empty();
+    Ok(matches.then_some(target.execution_root_id))
+}
+
 impl RuntimeHost {
     fn reverify_unversioned_missing_worktree(
         &self,
@@ -2197,10 +2260,42 @@ impl RuntimeHost {
                  use the matching recovery action for #5450 legacy/unowned roots, cleanup_repair, or versioned stops",
                 current_job.deletion_id
             );
-            let expected_root_id = current_job
+            let is_drift_repark = current_job
                 .workspace_conflict
                 .as_ref()
-                .and_then(|c| c.execution_root_id.as_deref());
+                .is_some_and(|c| c.conflict_type == "workspace_reverify_evidence_changed");
+            let pinned_drift_root_id = if is_drift_repark {
+                let previous = current_job
+                    .workspace_reverify
+                    .as_ref()
+                    .context("missing invalidated workspace_reverify receipt")?;
+                let Some(persisted) = load_unversioned_reverify_target_on(tx, &current_job, previous)? else {
+                    bail!(
+                        "cannot determine original execution_root_id for invalidated workspace_reverify receipt on job {}; refusing to guess",
+                        current_job.deletion_id
+                    );
+                };
+                if let Some(conflict_root_id) = current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .and_then(|c| c.execution_root_id.as_deref())
+                {
+                    ensure!(
+                        conflict_root_id == persisted,
+                        "drift conflict execution_root_id ({conflict_root_id}) does not match persisted receipt target ({persisted}) for job {}; refusing to guess",
+                        current_job.deletion_id
+                    );
+                }
+                Some(persisted)
+            } else {
+                None
+            };
+            let expected_root_id = pinned_drift_root_id.as_deref().or_else(|| {
+                current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .and_then(|c| c.execution_root_id.as_deref())
+            });
             let stop = current_job.updated_at;
             let evidence = collect_unversioned_workspace_evidence_tx(
                 tx,
@@ -2280,6 +2375,19 @@ impl RuntimeHost {
             next.next_attempt_at = None;
             next.updated_at = now;
             checkpoint_job_tx(tx, &next)?;
+            write_unversioned_reverify_target_tx(
+                tx,
+                &UnversionedReverifyTarget {
+                    agent_id: agent.clone(),
+                    incarnation,
+                    deletion_id: deletion_id.to_owned(),
+                    execution_root_id: evidence.root.execution_root_id.clone(),
+                    stopped_at: stop,
+                    decided_at: now,
+                    evidence_sha256: evidence.digest.clone(),
+                },
+                now,
+            )?;
 
             append_audit_event_tx(
                 tx,
@@ -2342,7 +2450,12 @@ impl RuntimeHost {
             )
         };
         if !self.deletion_runtime_absent(&agent).await {
-            return Err(drift_error(None, "runtime is still loaded".into()));
+            let persisted = self
+                .runtime_db()
+                .with_read(|conn| load_unversioned_reverify_target_on(conn, job, &receipt))
+                .ok()
+                .flatten();
+            return Err(drift_error(persisted, "runtime is still loaded".into()));
         }
 
         let host = self.clone();
@@ -2374,51 +2487,40 @@ impl RuntimeHost {
             let (identity, matched) = db.transaction(|tx| -> Result<_> {
                 let current_job = exact_job(tx, agent, deletion_id)
                     .map_err(|e| make_drift(None, format!("{e:#}")))?;
+                let target_root_id = load_unversioned_reverify_target_on(tx, &current_job, &receipt)
+                    .map_err(|e| make_drift(None, format!("{e:#}")))?;
+                let Some(target_root_id) = target_root_id else {
+                    return Err(make_drift(
+                        None,
+                        "missing persisted target execution_root_id for workspace re-verification receipt; refusing to guess".into(),
+                    ));
+                };
                 if current_job != job
                     || current_job.status != AgentDeletionStatus::Running
                     || current_job.phase != AgentDeletionPhase::Workspace
                     || policy_tx(tx, &current_job)?.is_some()
                 {
                     return Err(make_drift(
-                        None,
+                        Some(target_root_id),
                         "deletion checkpoint or policy changed before worker execution".into(),
                     ));
                 }
                 let identity = fenced_identity_tx(tx, agent, incarnation)
-                    .map_err(|e| make_drift(None, format!("{e:#}")))?;
-                let mut stmt = tx.prepare(
-                    "SELECT execution_root_id FROM execution_root_entries
-                     WHERE root_kind = 'git_worktree_root'
-                     ORDER BY created_at ASC, execution_root_id ASC",
-                )?;
-                let root_ids = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut matched = None;
-                let mut fallback_root_id = None;
-                for root_id in root_ids {
-                    if let Ok(ev) = collect_unversioned_workspace_evidence_tx(
-                        tx,
-                        &identity,
-                        &current_job,
-                        receipt.stopped_at,
-                        Some(&root_id),
-                    ) {
-                        if fallback_root_id.is_none() {
-                            fallback_root_id = Some(root_id.clone());
-                        }
-                        if ev.digest == receipt.evidence_sha256 {
-                            matched = Some(ev);
-                            break;
-                        }
-                    }
-                }
-                let Some(ev) = matched else {
+                    .map_err(|e| make_drift(Some(target_root_id.clone()), format!("{e:#}")))?;
+                let ev = collect_unversioned_workspace_evidence_tx(
+                    tx,
+                    &identity,
+                    &current_job,
+                    receipt.stopped_at,
+                    Some(&target_root_id),
+                )
+                .map_err(|e| make_drift(Some(target_root_id.clone()), format!("{e:#}")))?;
+                if ev.digest != receipt.evidence_sha256 {
                     return Err(make_drift(
-                        fallback_root_id,
+                        Some(target_root_id),
                         "workspace re-verification evidence changed before worker execution".into(),
                     ));
-                };
+                }
                 Ok((identity, ev))
             })?;
 
@@ -2433,10 +2535,12 @@ impl RuntimeHost {
             db.write_workspace_context(|tx, ready| {
                 let current_job = exact_job(tx, agent, deletion_id)
                     .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
-                if current_job != job {
+                let persisted_target = load_unversioned_reverify_target_on(tx, &current_job, &receipt)
+                    .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+                if current_job != job || persisted_target.as_deref() != Some(root_id.as_str()) {
                     return Err(make_drift(
                         Some(root_id.clone()),
-                        "deletion checkpoint changed during worker re-verification".into(),
+                        "deletion checkpoint or persisted target changed during worker re-verification".into(),
                     ));
                 }
                 let current = collect_unversioned_workspace_evidence_tx(
