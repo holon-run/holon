@@ -93,6 +93,7 @@ impl RuntimeHost {
         };
         self.stop_task_stop_supervisor_discovery();
         self.shutdown_runtime_recovery_coordinator().await;
+        self.shutdown_task_result_wake_coordinator().await;
         self.inner
             .mutation_owners
             .shutdown_agent_list_repairs()

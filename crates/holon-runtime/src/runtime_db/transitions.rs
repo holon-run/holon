@@ -262,6 +262,8 @@ pub struct PostCommitEffects {
     pub(crate) external_triggers: Vec<crate::types::ExternalTriggerRecord>,
     pub(crate) work_items: Vec<WorkItemRecord>,
     pub(crate) tasks: Vec<TaskRecord>,
+    /// A pending result committed by a retiring runtime still needs host re-entry.
+    pub(crate) task_result_wake: Option<crate::runtime_db::TaskResultSettlementRecord>,
     pub(crate) audit_events: Vec<AuditEventAck>,
     pub(crate) notify_memory_index: bool,
     pub(crate) notify_scheduler: bool,

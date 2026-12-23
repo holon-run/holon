@@ -4785,13 +4785,17 @@ impl RuntimeHandle {
         >,
     > {
         Box::pin(async move {
-            self.inner.control_cancellations.cancel_local_producers();
+            self.inner
+                .control_cancellations
+                .cancel_local_producers_for_retirement();
             let joined = self.drain_original_owned_mutation_tasks().await;
             let reconciled = self.reconcile_retiring_original_scope().await;
             joined.and(reconciled)?;
             // Accepted registration workers may have reached their original lease
             // after the first snapshot; local closing also fences later attachment.
-            self.inner.control_cancellations.cancel_local_producers();
+            self.inner
+                .control_cancellations
+                .cancel_local_producers_for_retirement();
             let original_producers = if observe_exit {
                 Some(
                     self.inner

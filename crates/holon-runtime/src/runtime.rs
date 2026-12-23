@@ -3906,6 +3906,31 @@ impl RuntimeHandle {
             warnings.extend(self.inner.storage.publish_transition_events(effects));
         }
         warnings.extend(self.inner.storage.notify_transition_memory_index(effects));
+        if let Some(record) = effects.task_result_wake.as_ref() {
+            if let Some(bridge) = self.inner.host_bridge.as_ref() {
+                let target = crate::host::TaskResultWakeTarget {
+                    agent_id: record.agent_id.clone(),
+                    record: record.clone(),
+                };
+                if bridge.notify_task_result_settlement(&target)
+                    != crate::host::task_result_wake::TaskResultWakeNotification::Queued
+                {
+                    warnings.push(PostCommitWarning {
+                        effect: "task_result_wake",
+                        message:
+                            "task result wake could not be queued; durable result remains unsettled"
+                                .into(),
+                    });
+                }
+            } else {
+                warnings.push(PostCommitWarning {
+                    effect: "task_result_wake",
+                    message:
+                        "task result wake has no host bridge; durable result remains unsettled"
+                            .into(),
+                });
+            }
+        }
         if effects.notify_scheduler {
             if effects.fault == Some(TransitionFaultPoint::BeforeSchedulerNotification) {
                 warnings.push(PostCommitWarning {
