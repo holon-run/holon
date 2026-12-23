@@ -152,8 +152,8 @@ sequenceDiagram
     participant C as VersionedEvidenceCache
     participant W as Deletion / Retention Writer
 
-    R->>C: 1. Capture read_gen = C.generation()
-    R->>R: 2. Miss on (agent, inc, family, id, ver); read SQLite WAL snapshot
+    R->>C: 1. Capture read_gen = C.generation() (while autocommit=true, BEFORE BEGIN)
+    R->>R: 2. BEGIN DEFERRED & pin SQLite WAL snapshot; miss on (agent, inc, family, id, ver)
     W->>W: 3. COMMIT delete_turn_content / retention / agent_delete in SQLite
     W->>C: 4. evict_records / evict_scope -> bump generation & record tombstone_gen
     R->>C: 5. put_if_uninvalidated(key, value, read_gen)
@@ -162,12 +162,18 @@ sequenceDiagram
 
 1. **Anti-resurrection generation fencing**:
    - `VersionedEvidenceCache` maintains a global monotonic
-     `generation: AtomicU64` plus bounded per-scope (`(agent_id, identity_incarnation)`)
-     and per-record (`(agent_id, identity_incarnation, family, record_id)`)
-     invalidation watermarks (`invalidated_at_gen`) inside each shard.
-   - A reader captures `read_gen = cache.current_generation()` **before**
-     querying SQLite on a cache miss. When inserting the decoded record, the
+     `generation: AtomicU64` plus bounded per-agent, per-scope
+     (`(agent_id, identity_incarnation)`), and per-record
+     (`(agent_id, family, record_id)`) invalidation watermarks
+     (`invalidated_at_gen`) inside each shard.
+   - A reader captures `read_gen = cache.current_generation()` **strictly before
+     opening its SQLite transaction** (`connection.is_autocommit() == true`,
+     prior to `BEGIN DEFERRED` and before SQLite can pin any WAL read-mark on
+     that connection), enforcing `R_gen < R_snapshot < W_commit < W_evict`.
+     Capturing `read_gen` inside a batch loader after the transaction snapshot is
+     already open is forbidden. When inserting a decoded record on miss, the
      shard rejects the insertion if `global_clear_gen > read_gen`,
+     `floor_gen > read_gen`, `agent_invalidated_gen > read_gen`,
      `scope_invalidated_gen > read_gen`, or `record_invalidated_gen > read_gen`.
    - Thus an in-flight reader holding an older WAL snapshot across a concurrent
      `delete_turn_content`, retention pass, or agent deletion **cannot**

@@ -1018,3 +1018,393 @@ fn phase1_focused_benchmark_owner_change_cpu_and_decode_reduction() -> Result<()
     );
     Ok(())
 }
+
+/// Regression test for review finding B1:
+/// A reader thread checks out a preparation reader, opens its SQLite `Deferred`
+/// transaction, and executes its first `SELECT` (`ContextDurableRead::scope_read`),
+/// pinning the connection's WAL read-mark to the pre-deletion snapshot `S_old`.
+/// While that reader holds `S_old` before reaching `prefetch_family_batch_cached_tx`,
+/// a concurrent writer commits `delete_turn_content` (or `agent_deletions().begin`)
+/// and runs post-commit cache eviction. When the reader resumes on `S_old`, its
+/// MVCC read succeeds cleanly, and its cache backfill MUST be rejected by the
+/// pre-transaction `read_gen` fence (`R_gen < R_snapshot < W_commit < W_evict`).
+#[test]
+fn phase1_pre_snapshot_read_gen_prevents_stale_backfill_across_interleaved_turn_and_agent_deletion(
+) -> Result<()> {
+    let (_dir, db) = open_seeded_db()?;
+    let sc = scope("agent-a");
+    let old_time = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).single().unwrap();
+
+    db.transaction(|tx| {
+        for (idx, ts) in [(1u64, old_time), (2u64, fixture_time())] {
+            let msg_id = format!("msg-b1-{idx}");
+            let tr_id = format!("tr-b1-{idx}");
+            let tool_id = format!("tool-b1-{idx}");
+            let brief_id = format!("brief-b1-{idx}");
+            let turn_id = format!("turn-b1-{idx}");
+
+            let mut msg = make_message("agent-a", &msg_id, &format!("sensitive msg {idx}"));
+            msg.created_at = ts;
+            let (m, _) = append_message_tx(tx, &msg)?;
+
+            let mut tr = make_transcript(
+                "agent-a",
+                &tr_id,
+                Some(&turn_id),
+                idx,
+                &format!("sensitive transcript {idx}"),
+            );
+            tr.created_at = ts;
+            let (tr, _) = append_transcript_entry_tx(tx, &tr)?;
+
+            let mut tool = make_tool("agent-a", &tool_id, Some(&turn_id), idx, 512);
+            tool.created_at = ts;
+            tool.completed_at = Some(ts);
+            insert_tool_evidence_tx(tx, &tool)?;
+
+            let mut brief = make_brief("agent-a", &brief_id, &turn_id, &format!("brief {idx}"));
+            brief.created_at = ts;
+            insert_brief_evidence_tx(tx, &brief)?;
+
+            let mut turn = TurnRecord::new("agent-a", &turn_id, idx);
+            turn.created_at = ts;
+            turn.owner = Some(TurnOwner::AgentLifecycle {
+                agent_id: "agent-a".into(),
+            });
+            turn.input_message_ids = vec![msg_id];
+            turn.tool_execution_ids = vec![tool_id];
+            turn.produced_brief_ids = vec![brief_id];
+            turn.terminal = Some(TurnTerminalSummary {
+                kind: TurnTerminalKind::Completed,
+                completed_at: ts,
+                reason: None,
+                no_brief_reason: None,
+                duration_ms: 0,
+            });
+            upsert_turn_record_tx(tx, &turn)?;
+            let stored_turn = ContextDurableRead::new(tx, "agent-a")
+                .turn_by_id(&turn_id)?
+                .context("stored turn")?;
+
+            register_committed_input_evidence_tx(
+                tx,
+                &sc,
+                &[
+                    CanonicalInputEvidence::Message(m),
+                    CanonicalInputEvidence::Transcript(tr),
+                    CanonicalInputEvidence::ToolExecution(tool),
+                    CanonicalInputEvidence::Brief(brief),
+                    CanonicalInputEvidence::Turn(stored_turn),
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let request = InputEvidenceLoadRequest {
+        query: None,
+        selected_completion_brief_ids: Default::default(),
+        interrupted_sources: Default::default(),
+        windows: vec![
+            InputWindowRequest {
+                selector: InputWindowSelector::GlobalTurns,
+                limit: 8,
+            },
+            InputWindowRequest {
+                selector: InputWindowSelector::RecentTranscript,
+                limit: 16,
+            },
+            InputWindowRequest {
+                selector: InputWindowSelector::RecentTools,
+                limit: 16,
+            },
+            InputWindowRequest {
+                selector: InputWindowSelector::RecentBriefs,
+                limit: 16,
+            },
+        ],
+        mandatory_roots: Default::default(),
+        record_limit: 128,
+        byte_limit: 1024 * 1024,
+    };
+
+    // 1. Interleave cold reader's pre-deletion WAL snapshot with `delete_turn_content("turn-b1-2")`.
+    assert!(!db.evidence_cache().contains_any_for_agent("agent-a"));
+    let stale_before = db.evidence_cache().stats().stale_drops;
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+    let (deleted_tx, deleted_rx) = std::sync::mpsc::channel();
+    let reader_db = db.clone();
+    let reader_sc = sc.clone();
+    let reader_req = request.clone();
+    let reader_handle = std::thread::spawn(move || -> Result<CapturedInputEvidence> {
+        let snapshot = reader_db.read_for_preparation_labelled("test.b1_turn_delete", |tx| {
+            // First SELECT inside `Deferred` tx pins the pre-deletion WAL snapshot `S_old`.
+            let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
+            pinned_tx.send(()).expect("notify pinned");
+            deleted_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("wait for concurrent deletion commit");
+            load_input_evidence_with_scope_read_for_source_tx(
+                tx,
+                &reader_sc,
+                reader_req.borrowed(),
+                ScopeLiveness::ActiveOnly,
+                read,
+                Some(InputPreparationSource::OwnerChange),
+            )
+        })?;
+        let InputEvidenceBootstrapSnapshot::Current(current) = snapshot else {
+            anyhow::bail!("expected current snapshot on pre-deletion WAL view");
+        };
+        current.resident.capture()
+    });
+
+    pinned_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("reader must pin pre-deletion WAL snapshot");
+    let deletion = delete_turn_content(&db, "agent-a", "turn-b1-2", None, fixture_time())?
+        .expect("turn deletion must commit");
+    assert!(!deletion.already_deleted);
+    deleted_tx.send(()).expect("resume pre-deletion reader");
+
+    let old_view = reader_handle
+        .join()
+        .expect("reader thread should not panic")?;
+    assert_eq!(
+        old_view.records.len(),
+        10,
+        "in-flight MVCC reader still sees all 10 records from its pinned S_old snapshot"
+    );
+    assert!(
+        !db.evidence_cache().contains_any_for_agent("agent-a"),
+        "pre-deletion WAL snapshot must NOT backfill deleted/pre-redaction records into VersionedEvidenceCache"
+    );
+    assert!(
+        db.evidence_cache().stats().stale_drops >= stale_before + 10,
+        "all 10 stale miss-backfill attempts from S_old must be dropped by pre-snapshot read_gen fence"
+    );
+
+    // A fresh post-deletion reader now caches surviving `turn-b1-1` (5 records) and never caches deleted `turn-b1-2` children.
+    let post_del = prepare_via_reader(&db, "agent-a", &request)?;
+    assert_eq!(post_del.records.len(), 5);
+    assert!(db
+        .evidence_cache()
+        .contains_any_for_record("agent-a", Family::Message, "msg-b1-1"));
+    assert!(!db
+        .evidence_cache()
+        .contains_any_for_record("agent-a", Family::Message, "msg-b1-2"));
+    assert!(!db
+        .evidence_cache()
+        .contains_any_for_record("agent-a", Family::Turn, "turn-b1-2"));
+
+    // 2. Clear cache, then interleave a cold reader's WAL snapshot with `agent_deletions().begin`.
+    db.evidence_cache().clear_all();
+    assert!(!db.evidence_cache().contains_any_for_agent("agent-a"));
+    let stale_before_agent_del = db.evidence_cache().stats().stale_drops;
+    let (pinned2_tx, pinned2_rx) = std::sync::mpsc::channel();
+    let (deleted2_tx, deleted2_rx) = std::sync::mpsc::channel();
+    let reader2_db = db.clone();
+    let reader2_sc = sc.clone();
+    let reader2_req = request.clone();
+    let reader2_handle = std::thread::spawn(move || -> Result<CapturedInputEvidence> {
+        let snapshot = reader2_db.read_for_preparation_labelled("test.b1_agent_delete", |tx| {
+            let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
+            pinned2_tx.send(()).expect("notify pinned");
+            deleted2_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("wait for agent deletion begin");
+            load_input_evidence_with_scope_read_for_source_tx(
+                tx,
+                &reader2_sc,
+                reader2_req.borrowed(),
+                ScopeLiveness::ActiveOnly,
+                read,
+                Some(InputPreparationSource::OwnerChange),
+            )
+        })?;
+        let InputEvidenceBootstrapSnapshot::Current(current) = snapshot else {
+            anyhow::bail!("expected current snapshot on pre-deletion WAL view");
+        };
+        current.resident.capture()
+    });
+
+    pinned2_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("reader2 must pin pre-deletion WAL snapshot");
+    let current_rev = db
+        .agent_identities()
+        .latest("agent-a")?
+        .context("agent-a identity")?
+        .revision;
+    let _ = db
+        .agent_deletions()
+        .begin("agent-a", current_rev, "operator", false)?;
+    deleted2_tx.send(()).expect("resume reader2");
+
+    let old_view2 = reader2_handle
+        .join()
+        .expect("reader2 thread should not panic")?;
+    assert_eq!(old_view2.records.len(), 5);
+    assert!(
+        !db.evidence_cache().contains_any_for_agent("agent-a"),
+        "pre-deletion WAL snapshot must NOT backfill agent-a records after agent deletion begins"
+    );
+    assert!(db.evidence_cache().stats().stale_drops >= stale_before_agent_del + 5);
+    Ok(())
+}
+
+/// Regression test for review finding B1 (retention interleaving + autocommit guard):
+/// 1. Interleaves an already-pinned pre-prune WAL reader snapshot with online scoped
+///    retention pruning (`commit_retention_pass_in_scopes`) and verifies pruned
+///    `Transcript`/`ToolExecution` rows are rejected from cache backfill while
+///    unpruned rows in the same snapshot can still populate normally.
+/// 2. Verifies `enter_active_cache_before_tx` structurally refuses to activate
+///    caching if called on a connection that already has an open transaction
+///    (`!connection.is_autocommit()`).
+#[test]
+fn phase1_pre_snapshot_read_gen_prevents_stale_backfill_across_interleaved_retention_and_non_autocommit_guard(
+) -> Result<()> {
+    let (dir, db) = open_seeded_db()?;
+    let sc = scope("agent-a");
+    let old_time = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).single().unwrap();
+
+    db.transaction(|tx| {
+        let mut tr_expired =
+            make_transcript("agent-a", "tr-b1-expired", None, 1, "expired transcript");
+        tr_expired.created_at = old_time;
+        let (tr_expired, _) = append_transcript_entry_tx(tx, &tr_expired)?;
+
+        let mut tr_live = make_transcript("agent-a", "tr-b1-live", None, 2, "surviving transcript");
+        tr_live.created_at = fixture_time();
+        let (tr_live, _) = append_transcript_entry_tx(tx, &tr_live)?;
+
+        let mut tool_expired = make_tool("agent-a", "tool-b1-expired", None, 1, 512);
+        tool_expired.created_at = old_time;
+        tool_expired.completed_at = Some(old_time);
+        insert_tool_evidence_tx(tx, &tool_expired)?;
+
+        let mut tool_live = make_tool("agent-a", "tool-b1-live", None, 2, 512);
+        tool_live.created_at = fixture_time();
+        tool_live.completed_at = Some(fixture_time());
+        insert_tool_evidence_tx(tx, &tool_live)?;
+
+        register_committed_input_evidence_tx(
+            tx,
+            &sc,
+            &[
+                CanonicalInputEvidence::Transcript(tr_expired),
+                CanonicalInputEvidence::Transcript(tr_live),
+                CanonicalInputEvidence::ToolExecution(tool_expired),
+                CanonicalInputEvidence::ToolExecution(tool_live),
+            ],
+        )?;
+        Ok(())
+    })?;
+
+    let request = InputEvidenceLoadRequest {
+        query: None,
+        selected_completion_brief_ids: Default::default(),
+        interrupted_sources: Default::default(),
+        windows: vec![
+            InputWindowRequest {
+                selector: InputWindowSelector::RecentTranscript,
+                limit: 16,
+            },
+            InputWindowRequest {
+                selector: InputWindowSelector::RecentTools,
+                limit: 16,
+            },
+        ],
+        mandatory_roots: Default::default(),
+        record_limit: 128,
+        byte_limit: 1024 * 1024,
+    };
+
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+    let (pruned_tx, pruned_rx) = std::sync::mpsc::channel();
+    let reader_db = db.clone();
+    let reader_sc = sc.clone();
+    let reader_req = request.clone();
+    let reader_handle = std::thread::spawn(move || -> Result<CapturedInputEvidence> {
+        let snapshot = reader_db.read_for_preparation_labelled("test.b1_retention", |tx| {
+            let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
+            pinned_tx.send(()).expect("notify pinned");
+            pruned_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("wait for retention commit");
+            load_input_evidence_with_scope_read_for_source_tx(
+                tx,
+                &reader_sc,
+                reader_req.borrowed(),
+                ScopeLiveness::ActiveOnly,
+                read,
+                Some(InputPreparationSource::OwnerChange),
+            )
+        })?;
+        let InputEvidenceBootstrapSnapshot::Current(current) = snapshot else {
+            anyhow::bail!("expected current snapshot");
+        };
+        current.resident.capture()
+    });
+
+    pinned_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("reader must pin pre-prune WAL snapshot");
+    let mut policy = RuntimeDbRetentionPolicy::default();
+    policy.enabled = true;
+    policy.transcript_entries_days = 7;
+    policy.tool_executions_days = 7;
+    policy.transcript_entries_min_rows = 1;
+    policy.tool_executions_min_rows = 1;
+    let retention = db.commit_retention_pass_in_scopes(policy, fixture_time(), &[sc.clone()])?;
+    assert_eq!(
+        retention.committed.report.transcript_entries.deleted_rows,
+        1
+    );
+    assert_eq!(retention.committed.report.tool_executions.deleted_rows, 1);
+    pruned_tx.send(()).expect("resume pre-prune reader");
+
+    let old_view = reader_handle
+        .join()
+        .expect("reader thread should not panic")?;
+    assert_eq!(old_view.records.len(), 4);
+    assert!(
+        !db.evidence_cache().contains_any_for_record(
+            "agent-a",
+            Family::Transcript,
+            "tr-b1-expired"
+        ),
+        "pruned transcript from S_old must be rejected by per-record tombstone_gen > read_gen"
+    );
+    assert!(
+        !db.evidence_cache().contains_any_for_record(
+            "agent-a",
+            Family::ToolExecution,
+            "tool-b1-expired"
+        ),
+        "pruned tool from S_old must be rejected by per-record tombstone_gen > read_gen"
+    );
+    assert!(
+        db.evidence_cache()
+            .contains_any_for_record("agent-a", Family::Transcript, "tr-b1-live")
+            && db.evidence_cache().contains_any_for_record(
+                "agent-a",
+                Family::ToolExecution,
+                "tool-b1-live"
+            ),
+        "unpruned live records in the same snapshot remain eligible for caching"
+    );
+
+    // 2. Structural autocommit guard: entering cache AFTER `BEGIN` (`!is_autocommit()`)
+    // refuses activation so post-snapshot `read_gen` capture is impossible.
+    let mut raw_conn = rusqlite::Connection::open(dir.path().join("runtime.sqlite"))?;
+    raw_conn.pragma_update(None, "query_only", true)?;
+    let tx = raw_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    assert!(!tx.is_autocommit());
+    let _guard = super::enter_active_cache_before_tx(db.evidence_cache(), &tx);
+    assert!(
+        super::active_cache_for_query_only_tx(&tx).is_none(),
+        "enter_active_cache_before_tx must reject connections that already opened a transaction"
+    );
+    Ok(())
+}

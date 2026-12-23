@@ -151,7 +151,15 @@ impl EvidenceCacheShard {
         self.lru_head = None;
         self.lru_tail = None;
         self.used_bytes = 0;
-        self.floor_gen = self.floor_gen.max(floor_gen);
+        let max_existing = self
+            .agent_tombstones
+            .values()
+            .chain(self.scope_tombstones.values())
+            .chain(self.record_tombstones.values())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        self.floor_gen = self.floor_gen.max(floor_gen).max(max_existing);
         self.agent_tombstones.clear();
         self.scope_tombstones.clear();
         self.record_tombstones.clear();
@@ -308,7 +316,8 @@ impl EvidenceCacheShard {
         if self.agent_tombstones.len() >= MAX_TOMBSTONES_PER_SHARD
             && !self.agent_tombstones.contains_key(agent_id)
         {
-            self.floor_gen = self.floor_gen.max(gen);
+            let max_existing = self.agent_tombstones.values().copied().max().unwrap_or(0);
+            self.floor_gen = self.floor_gen.max(gen).max(max_existing);
             self.agent_tombstones.clear();
         }
         self.agent_tombstones
@@ -322,7 +331,8 @@ impl EvidenceCacheShard {
         if self.scope_tombstones.len() >= MAX_TOMBSTONES_PER_SHARD
             && !self.scope_tombstones.contains_key(&key)
         {
-            self.floor_gen = self.floor_gen.max(gen);
+            let max_existing = self.scope_tombstones.values().copied().max().unwrap_or(0);
+            self.floor_gen = self.floor_gen.max(gen).max(max_existing);
             self.scope_tombstones.clear();
         }
         self.scope_tombstones
@@ -342,7 +352,8 @@ impl EvidenceCacheShard {
         if self.record_tombstones.len() >= MAX_TOMBSTONES_PER_SHARD
             && !self.record_tombstones.contains_key(&key)
         {
-            self.floor_gen = self.floor_gen.max(gen);
+            let max_existing = self.record_tombstones.values().copied().max().unwrap_or(0);
+            self.floor_gen = self.floor_gen.max(gen).max(max_existing);
             self.record_tombstones.clear();
         }
         self.record_tombstones
@@ -603,7 +614,7 @@ impl VersionedEvidenceCache {
     /// deleted content can never linger in process memory.
     pub(crate) fn clear_all(&self) {
         let gen = self.next_generation();
-        self.global_clear_gen.store(gen, Ordering::Release);
+        self.global_clear_gen.fetch_max(gen, Ordering::AcqRel);
         self.clear_fallbacks.fetch_add(1, Ordering::Relaxed);
         let mut removed_total = 0u64;
         for shard_mutex in self.shards.iter() {
@@ -680,13 +691,29 @@ impl VersionedEvidenceCache {
     }
 }
 
+/// Snapshot-bound cache context captured strictly BEFORE a reader connection
+/// begins its SQLite transaction (`connection.is_autocommit() == true`).
+///
+/// Capturing `read_gen` prior to `BEGIN DEFERRED` (before SQLite can establish
+/// any WAL read-mark / snapshot on `connection`) enforces the causal ordering
+/// `R_gen < R_snapshot < W_commit < W_evict`: if a reader's WAL snapshot
+/// predates a committed deletion, redaction, or retention pass, its `read_gen`
+/// is strictly less than the writer's post-commit `tombstone_gen`, preventing
+/// stale snapshot bodies from ever re-entering `VersionedEvidenceCache`.
+#[derive(Clone)]
+pub(crate) struct ActiveEvidenceCacheContext {
+    pub(crate) cache: Arc<VersionedEvidenceCache>,
+    pub(crate) read_gen: u64,
+    conn_addr: usize,
+}
+
 thread_local! {
-    static ACTIVE_EVIDENCE_CACHE: RefCell<Option<Arc<VersionedEvidenceCache>>> =
+    static ACTIVE_EVIDENCE_CACHE: RefCell<Option<ActiveEvidenceCacheContext>> =
         const { RefCell::new(None) };
 }
 
 pub(crate) struct ActiveEvidenceCacheGuard {
-    previous: Option<Arc<VersionedEvidenceCache>>,
+    previous: Option<ActiveEvidenceCacheContext>,
 }
 
 impl Drop for ActiveEvidenceCacheGuard {
@@ -698,8 +725,22 @@ impl Drop for ActiveEvidenceCacheGuard {
     }
 }
 
-pub(crate) fn enter_active_cache(cache: &Arc<VersionedEvidenceCache>) -> ActiveEvidenceCacheGuard {
-    let previous = ACTIVE_EVIDENCE_CACHE.with(|slot| slot.borrow_mut().replace(Arc::clone(cache)));
+pub(crate) fn enter_active_cache_before_tx(
+    cache: &Arc<VersionedEvidenceCache>,
+    connection: &rusqlite::Connection,
+) -> ActiveEvidenceCacheGuard {
+    let next = if cache.is_enabled() && connection.is_autocommit() {
+        let read_gen = cache.current_generation();
+        Some(ActiveEvidenceCacheContext {
+            cache: Arc::clone(cache),
+            read_gen,
+            conn_addr: (connection as *const rusqlite::Connection) as usize,
+        })
+    } else {
+        None
+    };
+    let previous =
+        ACTIVE_EVIDENCE_CACHE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next));
     ActiveEvidenceCacheGuard { previous }
 }
 
@@ -711,20 +752,25 @@ pub(crate) fn suspend_active_cache() -> ActiveEvidenceCacheGuard {
     ActiveEvidenceCacheGuard { previous }
 }
 
-/// Returns the active `RuntimeDb` cache ONLY when `tx` is executing on a
-/// `PRAGMA query_only = ON` connection so uncommitted writer state or
-/// `SAVEPOINT` mutations can never consult or populate the cache.
+/// Returns the active snapshot-bound `RuntimeDb` cache context ONLY when `tx`
+/// is an open transaction on the exact `PRAGMA query_only = ON` connection for
+/// which `read_gen` was captured before `BEGIN`.
 pub(crate) fn active_cache_for_query_only_tx(
     tx: &rusqlite::Transaction<'_>,
-) -> Option<Arc<VersionedEvidenceCache>> {
-    let cache = ACTIVE_EVIDENCE_CACHE.with(|slot| slot.borrow().clone())?;
-    if !cache.is_enabled() {
+) -> Option<ActiveEvidenceCacheContext> {
+    let ctx = ACTIVE_EVIDENCE_CACHE.with(|slot| slot.borrow().clone())?;
+    if !ctx.cache.is_enabled() {
+        return None;
+    }
+    let tx_conn: &rusqlite::Connection = tx;
+    if (tx_conn as *const rusqlite::Connection) as usize != ctx.conn_addr || tx_conn.is_autocommit()
+    {
         return None;
     }
     let is_query_only = tx
         .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))
         .unwrap_or(false);
-    is_query_only.then_some(cache)
+    is_query_only.then_some(ctx)
 }
 
 #[cfg(all(test, holon_lib_test_shard = "b"))]

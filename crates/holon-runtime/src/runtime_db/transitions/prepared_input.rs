@@ -4881,7 +4881,7 @@ impl RuntimeTransitionRepository<'_> {
                 queue,
             )
         };
-        if prepared.original_child_terminal().is_some()
+        let execution = if prepared.original_child_terminal().is_some()
             || prepared.original_child_running().is_some()
         {
             // The original producer owns the bounded OCC retry policy. Do not
@@ -4902,7 +4902,17 @@ impl RuntimeTransitionRepository<'_> {
                 .transaction_deferred_first_with_callback_phases(write_context, phases, |tx| {
                     commit(tx)
                 })
+        }?;
+        if let InputMutationResult::Task {
+            deletion: Some(deletion),
+            ..
+        } = match &execution {
+            InputMutationExecution::Committed { receipt, .. }
+            | InputMutationExecution::Replayed { receipt } => &receipt.outcome.result,
+        } {
+            self.db.evidence_cache().evict_agent(&deletion.job.agent_id);
         }
+        Ok(execution)
     }
 }
 

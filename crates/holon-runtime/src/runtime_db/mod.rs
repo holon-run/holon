@@ -985,7 +985,7 @@ impl RuntimeDb {
         let cache = std::sync::Arc::clone(&self.evidence_cache);
         blocking::at_blocking_boundary(|| {
             self.preparation_readers.with_read_at(origin, |connection| {
-                let _cache_guard = evidence_cache::enter_active_cache(&cache);
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
                 let tx = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
                 let value = f(&tx)?;
@@ -1008,7 +1008,7 @@ impl RuntimeDb {
         let cache = std::sync::Arc::clone(&self.evidence_cache);
         blocking::at_blocking_boundary(|| {
             self.preparation_readers.with_read_at(origin, |connection| {
-                let _cache_guard = evidence_cache::enter_active_cache(&cache);
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
                 let tx = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
                 let value = f(&tx)?;

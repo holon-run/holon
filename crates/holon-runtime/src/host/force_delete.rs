@@ -627,7 +627,17 @@ impl RuntimeHost {
         .await;
 
         let (target_identity, target_job, created, fenced_identities) = match commit_result {
-            Ok(committed) => committed,
+            Ok(committed) => {
+                self.runtime_db()
+                    .evidence_cache()
+                    .evict_agent(&committed.0.agent_id);
+                for identity in &committed.3 {
+                    self.runtime_db()
+                        .evidence_cache()
+                        .evict_agent(&identity.agent_id);
+                }
+                committed
+            }
             Err(error) => {
                 if let Some(rejection) = error
                     .chain()

@@ -1924,7 +1924,7 @@ fn prepare_input_records_tx(
                 scope,
                 key.family,
                 &batch_ids,
-                active_cache.as_deref(),
+                active_cache.as_ref(),
                 &mut prefetched,
             )?;
         }
@@ -2035,10 +2035,9 @@ fn prepare_input_records_tx(
                     record,
                     observed.attempt_turn_proof,
                 )?);
-                if let (Some(cache), Some((cache_key, read_gen))) =
-                    (active_cache.as_deref(), cache_put)
+                if let (Some(ctx), Some((cache_key, read_gen))) = (active_cache.as_ref(), cache_put)
                 {
-                    cache.put_if_uninvalidated(
+                    ctx.cache.put_if_uninvalidated(
                         cache_key,
                         super::evidence_cache::CachedEvidenceEntry {
                             qualified: Arc::clone(&qualified),
@@ -3945,7 +3944,7 @@ fn prefetch_family_batch_tx(
     scope: &InputEvidenceScope,
     family: Family,
     ids: &[String],
-    cache: Option<&super::evidence_cache::VersionedEvidenceCache>,
+    active_cache: Option<&super::evidence_cache::ActiveEvidenceCacheContext>,
     prefetched: &mut BTreeMap<Key, PrefetchedRecord>,
 ) -> Result<()> {
     if ids.is_empty() {
@@ -3993,9 +3992,11 @@ fn prefetch_family_batch_tx(
     // WorkExecution rows are tiny (~0-5 per agent) and legacy `in_flight`
     // projection inspects open Attempts dynamically, so Phase 1 keeps them on
     // the direct uncached path.
-    if let Some(cache) = cache.filter(|c| c.is_enabled() && family != Family::WorkExecution) {
+    if let Some(ctx) =
+        active_cache.filter(|ctx| ctx.cache.is_enabled() && family != Family::WorkExecution)
+    {
         if let Ok(fetched_rows) =
-            prefetch_family_batch_cached_tx(tx, scope, family, &live_ids, cache, prefetched)
+            prefetch_family_batch_cached_tx(tx, scope, family, &live_ids, ctx, prefetched)
         {
             if fetched_rows > 0 {
                 timer.rows(fetched_rows);
@@ -4025,12 +4026,13 @@ fn prefetch_family_batch_cached_tx(
     scope: &InputEvidenceScope,
     family: Family,
     live_ids: &[&str],
-    cache: &super::evidence_cache::VersionedEvidenceCache,
+    active_cache: &super::evidence_cache::ActiveEvidenceCacheContext,
     prefetched: &mut BTreeMap<Key, PrefetchedRecord>,
 ) -> Result<usize> {
     use super::evidence_cache::{EvidenceBodyVersion, VersionedEvidenceKey};
 
-    let read_gen = cache.current_generation();
+    let cache = active_cache.cache.as_ref();
+    let read_gen = active_cache.read_gen;
     let row_placeholders = build_placeholders(3, live_ids.len());
     let mut row_values = Vec::with_capacity(live_ids.len() + 2);
     row_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
