@@ -6654,6 +6654,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "volcengine/coze-2.2-turbo",
+      "display_name": "Coze 2.2 Turbo",
+      "description": "volcengine coding subscription Coze 2.2 Turbo; exact token limits unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "volcengine/deepseek-latest",
       "display_name": "DeepSeek Latest",
       "description": "volcengine coding subscription DeepSeek Latest; exact token limits unconfirmed.",
@@ -7101,6 +7122,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "volcengine/doubao-seed-2.2-turbo",
+      "display_name": "Doubao Seed 2.2 Turbo",
+      "description": "volcengine coding subscription Doubao Seed 2.2 Turbo; exact token limits unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "volcengine/doubao-seed-evolving",
       "display_name": "Doubao Seed Evolving",
       "description": "volcengine coding subscription Doubao Seed Evolving; exact token limits unconfirmed.",
@@ -7311,6 +7353,27 @@
         "image_input": true,
         "image_generation": false,
         "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "volcengine/kimi-k3.2-flash",
+      "display_name": "Kimi K3.2 Flash",
+      "description": "volcengine coding subscription Kimi K3.2 Flash; exact token limits unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": false,
         "interactive_exec": false
       },
       "source": "conservative_builtin"
@@ -13554,6 +13617,16 @@
       }
     },
     {
+      "route_ref": "volcengine@coding/coze-2.2-turbo",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@coding/deepseek-latest",
       "policy": {
         "display_name": null,
@@ -13664,6 +13737,16 @@
       }
     },
     {
+      "route_ref": "volcengine@coding/doubao-seed-2.2-turbo",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@coding/doubao-seed-evolving",
       "policy": {
         "display_name": null,
@@ -13741,6 +13824,16 @@
     },
     {
       "route_ref": "volcengine@coding/kimi-k3.1-pro",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@coding/kimi-k3.2-flash",
       "policy": {
         "display_name": null,
         "description": null,
@@ -13910,6 +14003,16 @@
       }
     },
     {
+      "route_ref": "volcengine@plan/coze-2.2-turbo",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@plan/deepseek-latest",
       "policy": {
         "display_name": null,
@@ -14010,6 +14113,16 @@
       }
     },
     {
+      "route_ref": "volcengine@plan/doubao-seed-2.2-turbo",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@plan/doubao-seed-evolving",
       "policy": {
         "display_name": null,
@@ -14084,6 +14197,16 @@
     },
     {
       "route_ref": "volcengine@plan/kimi-k3.1-pro",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@plan/kimi-k3.2-flash",
       "policy": {
         "display_name": null,
         "description": null,
@@ -14931,6 +15054,10 @@
       "target": "volcengine/ark-code-latest"
     },
     {
+      "alias": "volcengine-agent/coze-2.2-turbo",
+      "target": "volcengine/coze-2.2-turbo"
+    },
+    {
       "alias": "volcengine-agent/deepseek-latest",
       "target": "volcengine/deepseek-latest"
     },
@@ -14971,6 +15098,10 @@
       "target": "volcengine/doubao-seed-2.1-pro"
     },
     {
+      "alias": "volcengine-agent/doubao-seed-2.2-turbo",
+      "target": "volcengine/doubao-seed-2.2-turbo"
+    },
+    {
       "alias": "volcengine-agent/doubao-seed-evolving",
       "target": "volcengine/doubao-seed-evolving"
     },
@@ -15001,6 +15132,10 @@
     {
       "alias": "volcengine-agent/kimi-k3.1-pro",
       "target": "volcengine/kimi-k3.1-pro"
+    },
+    {
+      "alias": "volcengine-agent/kimi-k3.2-flash",
+      "target": "volcengine/kimi-k3.2-flash"
     },
     {
       "alias": "volcengine-agent/kimi-latest",
@@ -16637,6 +16772,10 @@
       "route_ref": "volcengine@default/coze-2-2-turbo-261215"
     },
     {
+      "model_ref": "volcengine/coze-2.2-turbo",
+      "route_ref": "volcengine@coding/coze-2.2-turbo"
+    },
+    {
       "model_ref": "volcengine/deepseek-latest",
       "route_ref": "volcengine@coding/deepseek-latest"
     },
@@ -16713,6 +16852,10 @@
       "route_ref": "volcengine@coding/doubao-seed-2.1-pro"
     },
     {
+      "model_ref": "volcengine/doubao-seed-2.2-turbo",
+      "route_ref": "volcengine@coding/doubao-seed-2.2-turbo"
+    },
+    {
       "model_ref": "volcengine/doubao-seed-evolving",
       "route_ref": "volcengine@coding/doubao-seed-evolving"
     },
@@ -16751,6 +16894,10 @@
     {
       "model_ref": "volcengine/kimi-k3.1-pro",
       "route_ref": "volcengine@coding/kimi-k3.1-pro"
+    },
+    {
+      "model_ref": "volcengine/kimi-k3.2-flash",
+      "route_ref": "volcengine@coding/kimi-k3.2-flash"
     },
     {
       "model_ref": "volcengine/kimi-latest",

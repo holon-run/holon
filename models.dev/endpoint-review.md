@@ -9,6 +9,128 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-24: endpoint review
+
+The December 24 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`25aefd299a466afa470f257c15972f46ad45d9faa26d4aeb9066028944455419`,
+7,441,580 bytes, sampled **December 23, 2026 20:38 UTC**) against main
+`c94c98c556d8`. The pinned refresh (with `--supplement-path`) reported 15
+drafted, 64 retained, 1 removed, 137 deferred. Fourteen of the fifteen drafted
+entries repeat previously declined candidates (three macaron international
+variants, seven OpenAI healthcare variants, `gemini-4-argon`,
+`stepaudio-3-chat`, Volcengine `glm-5-4-261123` and `kimi-k3-1-pro-261024`);
+the sole new drafted candidate is `stepfun/deepseek-v4.1-flash`, adopted below.
+The `openai/gpt-realtime-2.1` MissingUpstream removal is rejected a fourteenth
+time because OpenAI's official
+[model index](https://developers.openai.com/api/docs/models/all.md) and
+[model page](https://developers.openai.com/api/docs/models/gpt-realtime-2.1.md)
+still list it as Active and as the recommended replacement for deprecated
+realtime models.
+
+**Adopted this cycle.**
+
+- `stepfun@default/deepseek-v4.1-flash` and
+  `stepfun@plan/deepseek-v4.1-flash`: StepFun's official
+  [model list](https://platform.stepfun.com/docs/zh/guides/models/list.md),
+  [model page](https://platform.stepfun.com/docs/zh/guides/models/deepseek-v4-1-flash.md),
+  [pricing details](https://platform.stepfun.com/docs/zh/guides/pricing/details.md),
+  [Step Plan overview](https://platform.stepfun.com/docs/zh/step-plan/overview.md),
+  and [Step Plan reasoning API guide](https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api.md)
+  independently confirm `deepseek-v4.1-flash` on both the general API and Step
+  Plan (monthly cap 10% of Step Plan monthly Credit). The model page documents
+  Chat Completions, Messages, and Responses support (Step Plan docs list Chat
+  Completions and Messages), 1M context, 384K maximum output, image and video
+  input (video via Responses `input_video`), automatic prefix caching
+  (≥256 tokens, no explicit `cache_control` breakpoints), and four reasoning
+  efforts (`none`/`low`/`high`/`max`, default `high`). Add the canonical model
+  entry and explicit `stepfun@plan/deepseek-v4.1-flash` route to
+  `supplemental_catalog.json`, recording 1,000,000 context (95% effective
+  950,000 compaction trigger), 384,000 output ceiling, `default_max_output_tokens: null`
+  (no vendor output default is published), vision, reasoning, and the four
+  effort levels without changing preferred routes.
+- `volcengine@coding/{doubao-seed-2.2-turbo,coze-2.2-turbo,kimi-k3.2-flash}`
+  and `volcengine@plan/{doubao-seed-2.2-turbo,coze-2.2-turbo,kimi-k3.2-flash}`:
+  Volcengine's official
+  [Coding Plan model release log](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-model-release.md)
+  records all three launching on **December 23, 2026**, and both the
+  [Coding Plan overview](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md)
+  and [Agent Plan overview](https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-plan-overview.md)
+  list all three with image input (text/image/video/audio for Seed 2.2 Turbo
+  and Coze 2.2 Turbo; text/image/video for Kimi K3.2 Flash). Both plan tables
+  publish abbreviated limits (`1024K`/`256K` and `1049K`/`1024K`) while the
+  OpenCode client configuration gives `output: 65536`, so context and output
+  capacities stay unknown in `metadata-review.json` and reasoning controls stay
+  conservatively omitted (matching `volcengine@plan/glm-5.4` and `minimax-m4`).
+  Do not add `kimi-k3-2-flash` to `volcengine@default` (its general API page
+  returns HTTP 404 and `model-list.md` omits it); the dated general API routes
+  `doubao-seed-2-2-turbo-261215` and `coze-2-2-turbo-261215` are already
+  registered. Route count 619 → 627.
+
+**Declined, deferred, or newly dated retirements.**
+
+- Volcengine Coding Plan's official
+  [model deprecation notice](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-model-deprecation.md)
+  now gives firm shutdown dates: `glm-5.3` (previously undated "retiring soon")
+  retires **2027-01-05 14:00 (UTC+8)** (closed to new users 2026-12-22 10:00),
+  and `kimi-k2.8-preview` and `deepseek-v4-flash` retire **2027-01-06 14:00
+  (UTC+8)** (closed to new users 2026-12-23 10:00). Keep all three until their
+  announced EOS dates and recheck then. General API `doubao-seed-2-0-pro-260215`
+  stays until EOS **2027-01-22 14:00 (UTC+8)**; `doubao-seed-evolving` audio
+  input remains unconfirmed due to conflicting Ark docs (model card vs. audio
+  and plan tables).
+- BytePlus Coding Plan (`byteplus@coding`) still lists `ark-code-latest` plus
+  its eight explicit models with no December 23 additions or new retirements.
+- Moonshot / Kimi: official
+  [pricing](https://platform.kimi.ai/docs/pricing/chat.md) and
+  [models](https://platform.kimi.ai/docs/models.md) pages explicitly state that
+  `kimi-k3.2-flash` is not yet available on the Kimi API Platform (domestic or
+  international). It is live only on Kimi Code Plan (`api.kimi.com/coding` and
+  `api.kimi.ai/coding`, model ID `k3.2-flash`), which has no registered Holon
+  endpoint and stays deferred. `kimi-k2.6`, `kimi-k2.7-code`, and
+  `kimi-k2.7-code-highspeed` still say "late December 2026" without a firm
+  shutdown date.
+- DashScope: `glm-5.4` and `glm-5.2-fast-preview` remain absent from the
+  [Anthropic-compatible Messages list](https://help.aliyun.com/zh/model-studio/anthropic-api-messages);
+  Token Plan (`qwen4-35b-a3b` added December 23) and Coding Plan CN/Intl
+  (six models each) have no new additions; `mindlab/macaron-v1.1-*` have zero
+  matches in official DashScope docs.
+- Qianfan: no new models; the six **2026-12-31** retirements are unchanged;
+  `qianfan@default/ernie-5.5-flash-preview` remains deferred because official
+  thinking docs (`Wm95lyynv`) show tension between its listed `low`/`medium`/`high`
+  options and the general mapping rule (`low`/`medium` → `high`).
+- Tencent TokenHub: no new models; `hy3` stays until **2026-12-30 00:00
+  Beijing**, and official
+  [Notice 101636](https://www.tencentcloud.com/announce/detail/101636) confirms
+  `kimi-k2.6`, `kimi-k2.7-code`, and `kimi-k2.7-code-highspeed` retire at
+  **2027-01-07 00:00 Beijing** (auto-switched). `hy4` / `hy4-flash` retain
+  abbreviated `1M`/`960k`/`64k` limits (with Chat/Responses video input
+  documented in `132252`).
+- MiniMax (CN/Intl), Xiaomi (default/token-plan), DeepSeek (default/responses),
+  and Zhipu (`bigmodel@default`, `zai@default`): no new admissions or
+  affirmative shutdowns; BigModel `glm-4.5` remains undated "retiring soon" and
+  `glm-4.5-flash` remains a callable auto-routing alias listed in the overview.
+- OpenAI Codex (12 routes after December 23 removal of `gpt-5.6-sol`/`-terra`),
+  OpenAI (`gpt-image-2` 2027-02-10; `gpt-live-1.2` Live WebRTC; `gpt-6.2-cyber`
+  restricted), Anthropic (`claude-opus-5-6`/`sonnet-5-6` Active; `claude-opus-4-5`
+  2027-01-22), Gemini (`gemini-helium` Active; `gemini-4-argon` declined on
+  direct endpoint; `gemini-3.1-flash-lite` 2027-05-07; `gemini-3.5-flash`
+  auto-routed), xAI (`grok-imagine-image-quality` callable alias), and Cohere:
+  no route changes.
+- OpenCode Go: live [`/v1/models`](https://opencode.ai/inference/go/v1/models)
+  lists 41 IDs (33 `chat`, 5 `decision`, 3 `embedding`) with no new chat models
+  since December 23's `kimi-k3.2-flash`; the six older unshelled chat IDs stay
+  runtime-discovered per `090-opencode-go-model-catalog.md`, and the four
+  registered IDs absent from the live listing (`beam-free`, `hy3`,
+  `muse-spark-1.2-contributor`, `muse-spark-1.3-contributor`) have no official
+  deprecation notice and are not auto-retired.
+- Mistral and Venice (direct TLS reset, HTTP 000) and Together (Cloudflare
+  HTTP 403) remain unreachable and are recorded as unconfirmed rather than
+  retired. OpenRouter (`openrouter@default/auto`), GitHub Copilot (0 routes;
+  audit only), Vercel AI Gateway (4/4 live), HuggingFace (1/1 live), Arcee
+  (2/2 documented), Chutes, NVIDIA, Synthetic, NearAI, and Fireworks have no
+  new route changes this cycle. Retained-entry metadata drift without
+  independent endpoint evidence is declined.
+
 ## 2026-12-23: OpenAI Codex GPT-5.6 Sol/Terra retirement recheck
 
 Follow-up recheck of the December 23 boundary scheduled by earlier cycles

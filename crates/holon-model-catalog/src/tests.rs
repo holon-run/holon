@@ -1535,6 +1535,8 @@ fn stepfun_plan_shares_canonical_models_with_exact_routes() {
     );
 
     for route_ref in [
+        "stepfun@default/deepseek-v4.1-flash",
+        "stepfun@plan/deepseek-v4.1-flash",
         "stepfun@default/step-5",
         "stepfun@plan/step-5",
         "stepfun@default/step-5-preview",
@@ -3946,5 +3948,77 @@ fn dashscope_qwen4_35b_a3b_token_plan_route_uses_reviewed_metadata() {
         assert!(policy.capabilities.agent_turn);
         assert!(policy.capabilities.image_input);
         assert!(policy.capabilities.supports_reasoning);
+    }
+}
+
+#[test]
+fn stepfun_deepseek_v41_flash_and_volcengine_dec23_plan_admissions_keep_reviewed_boundaries() {
+    let catalog = BuiltInModelCatalog::new();
+
+    // StepFun DeepSeek V4.1 Flash is admitted on default and Step Plan with
+    // reviewed 1M context, 384k output ceiling, unknown output default, vision,
+    // and four effort options without displacing the preferred route.
+    for endpoint in ["default", "plan"] {
+        let route =
+            ModelRouteRef::parse(&format!("stepfun@{endpoint}/deepseek-v4.1-flash")).unwrap();
+        assert_eq!(
+            catalog.get_route(&route),
+            Some(&BuiltInModelRoutePolicy::default()),
+            "{route:?}"
+        );
+        let policy = catalog.resolve_route_policy(
+            &route,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &ContextConfig::default(),
+            8_192,
+        );
+        assert_eq!(policy.context_window_tokens, Some(1_000_000));
+        assert_eq!(policy.max_output_tokens_upper_limit, Some(384_000));
+        assert_eq!(policy.runtime_max_output_tokens, 8_192);
+        assert!(policy.capabilities.agent_turn);
+        assert!(policy.capabilities.image_input);
+        assert!(policy.capabilities.supports_reasoning);
+        assert_eq!(
+            policy.reasoning_effort_options,
+            ["none", "low", "high", "max"]
+        );
+    }
+
+    // Volcengine Coding Plan and Agent Plan admissions launched 2026-12-23
+    // keep unknown capacities (abbreviated plan limits) and conservative
+    // reasoning omission while exposing reviewed image input, and do not
+    // register dotted IDs on the general API endpoint.
+    for model in ["doubao-seed-2.2-turbo", "coze-2.2-turbo", "kimi-k3.2-flash"] {
+        assert!(
+            catalog
+                .get_route(&ModelRouteRef::parse(&format!("volcengine@default/{model}")).unwrap())
+                .is_none(),
+            "subscription ID {model} must not be registered on volcengine@default"
+        );
+        for endpoint in ["coding", "plan"] {
+            let route = ModelRouteRef::parse(&format!("volcengine@{endpoint}/{model}")).unwrap();
+            assert!(
+                catalog.get_route(&route).is_some(),
+                "{} should be registered",
+                route.as_string()
+            );
+            let policy = catalog.resolve_route_policy(
+                &route,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                &ContextConfig::default(),
+                8_192,
+            );
+            assert_eq!(policy.context_window_tokens, None);
+            assert_eq!(policy.max_output_tokens_upper_limit, None);
+            assert_eq!(policy.runtime_max_output_tokens, 8_192);
+            assert!(policy.capabilities.agent_turn);
+            assert!(policy.capabilities.image_input);
+            assert!(!policy.capabilities.supports_reasoning);
+            assert!(policy.reasoning_effort_options.is_empty());
+        }
     }
 }
