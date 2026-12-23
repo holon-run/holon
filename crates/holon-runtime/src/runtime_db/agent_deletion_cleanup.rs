@@ -1217,10 +1217,18 @@ fn assert_safe_ownership_inner(
     Ok(())
 }
 
-// Reusing a supervised child admits its request and parent wait Task in one
-// original Queue group. The immutable delivery receipt binds the Task by its
-// correlation ID; target history alone is never deletion ownership.
-fn assert_child_message_wait_receipt_owner_tx(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageWaitAdmissionMode {
+    SupervisedFollowUp,
+    PeerInvocation,
+}
+
+// A target message wait admits the target's request delivery and binds the
+// caller's wait Task in one original Queue group. Classify caller vs supervisor
+// from the immutable checksum-validated delivery admission evidence and
+// consistent typed canonical relations; never infer ownership from display
+// identity or a single route field alone.
+fn assert_message_wait_receipt_owner_tx(
     tx: &Transaction<'_>,
     purge_agent_id: &str,
     prepared: &super::input_mutation_receipts::PreparedInputMutation,
@@ -1228,9 +1236,11 @@ fn assert_child_message_wait_receipt_owner_tx(
 ) -> Result<()> {
     use super::input_mutation_receipts::InputMutationFamily;
     use crate::types::{
-        AgentKind, AgentMessageDeliveryOutcome, AgentMessageDeliveryRecord,
-        AgentMessageDeliveryState, AgentMessagePrincipalKind, AgentOwnership, AgentVisibility,
-        MessageOrigin, TaskKind, TaskRecoverySpec, TaskTargetKind,
+        AgentCanonicalDurability, AgentCanonicalResolution, AgentIdentityLifecycle, AgentKind,
+        AgentLifecycleAttachment, AgentMessageDeliveryOutcome, AgentMessageDeliveryRecord,
+        AgentMessageDeliveryState, AgentMessageDerivedGrant, AgentMessagePrincipalKind,
+        AgentOwnership, AgentSupervisionState, MessageOrigin, TaskKind, TaskRecoverySpec,
+        TaskTargetKind,
     };
     let original = receipt
         .outcome
@@ -1240,115 +1250,267 @@ fn assert_child_message_wait_receipt_owner_tx(
     ensure!(
         prepared.family() == InputMutationFamily::Queue
             && receipt.outcome.applied
-            && original.target_agent_id == purge_agent_id
             && original.outcome == AgentMessageDeliveryOutcome::Accepted
             && original.state == AgentMessageDeliveryState::Queued
             && original.message_id.is_some()
             && original.accepted_at.is_some()
             && !original.idempotent_replay
-            && prepared.scopes().len() == 2,
-        "message wait receipt is not the exact original child admission"
+            && prepared.scopes().len() == 2
+            && receipt.outcome.scopes.len() == 2,
+        "message wait receipt is not an exact original accepted Queue admission"
     );
-    let child_scope = prepared
+    ensure!(
+        original.target_agent_id == purge_agent_id,
+        "message wait receipt targets agent {}, not purge agent {} (caller-first purge blocked)",
+        original.target_agent_id,
+        purge_agent_id
+    );
+    let target_scope = prepared
         .scopes()
         .iter()
         .find(|s| s.agent_id == purge_agent_id)
-        .context("message wait ACK omitted child scope")?;
-    let parent_scope = prepared
+        .context("message wait ACK omitted target scope")?;
+    let caller_scope = prepared
         .scopes()
         .iter()
         .find(|s| s.agent_id != purge_agent_id)
-        .context("message wait ACK omitted parent scope")?;
-    let parent = identity_tx(tx, &parent_scope.agent_id)?;
-    let child = fenced_identity_tx(tx, purge_agent_id, child_scope.identity_incarnation)?;
+        .context("message wait ACK omitted caller scope")?;
+    let caller = identity_tx(tx, &caller_scope.agent_id)
+        .context("message wait caller identity is missing")?;
+    ensure!(
+        caller.incarnation == caller_scope.identity_incarnation,
+        "message wait caller incarnation differs from original scope group"
+    );
+    let target = fenced_identity_tx(tx, purge_agent_id, target_scope.identity_incarnation)
+        .context("message wait target incarnation differs from original scope group")?;
+
+    // Classify from immutable admission evidence captured in the checksum-validated
+    // receipt rather than current display identity or a single route field.
+    let admission = &original.lifecycle_snapshot;
+    ensure!(
+        admission.identity_status == Some(AgentIdentityLifecycle::Active),
+        "message wait immutable admission did not observe an active target identity"
+    );
+    ensure!(
+        admission.principal_id.as_deref() == Some(caller.agent_id.as_str()),
+        "message wait immutable admission principal does not match caller scope"
+    );
+    let mode = match (admission.principal_kind, admission.route.as_str()) {
+        (AgentMessagePrincipalKind::SupervisingParent, "supervision_follow_up") => {
+            ensure!(
+                admission.derived_grant.is_none() && admission.message_policy_revision.is_some(),
+                "supervised message wait immutable admission evidence is invalid"
+            );
+            MessageWaitAdmissionMode::SupervisedFollowUp
+        }
+        (AgentMessagePrincipalKind::PeerAgent, "agent_invocation") => {
+            let valid_grant = match admission.derived_grant {
+                Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation) => {
+                    admission.matched_rule_index.is_none()
+                }
+                Some(_) => false,
+                None => admission.message_policy_revision.is_some(),
+            };
+            ensure!(
+                valid_grant,
+                "peer message wait immutable admission lacks valid grant or policy evidence"
+            );
+            MessageWaitAdmissionMode::PeerInvocation
+        }
+        _ => bail!(
+            "message wait immutable admission principal/route ({:?}/{}) is unsupported",
+            admission.principal_kind,
+            admission.route
+        ),
+    };
+
     let relations =
         super::agent_relations::canonical_relations_from_connection(tx, purge_agent_id)?
-            .context("message wait child has no canonical supervision")?;
+            .context("message wait target has no canonical relations")?;
     ensure!(
-        parent.incarnation == parent_scope.identity_incarnation
-            && child.kind == AgentKind::Child
-            && child.ownership() == AgentOwnership::ParentSupervised
-            && child.parent_agent_id.as_deref() == Some(parent.agent_id.as_str())
-            && child.delegated_from_task_id.is_some()
-            && relations
-                .lineage
-                .as_ref()
-                .is_some_and(|l| l.parent_agent_id == parent.agent_id)
-            && relations
-                .supervision
-                .as_ref()
-                .is_some_and(|s| s.supervisor_agent_id == parent.agent_id
-                    && s.delegated_from_task_id == child.delegated_from_task_id),
-        "message wait child lineage differs from the original scope group"
+        relations.resolution == AgentCanonicalResolution::Resolved,
+        "message wait target canonical relations are unresolved ({:?})",
+        relations.resolution
     );
+    match mode {
+        MessageWaitAdmissionMode::SupervisedFollowUp => {
+            ensure!(
+                target.kind == AgentKind::Child
+                    && target.ownership() == AgentOwnership::ParentSupervised
+                    && target.parent_agent_id.as_deref() == Some(caller.agent_id.as_str())
+                    && target.delegated_from_task_id.is_some()
+                    && relations.lifecycle_attachment.as_ref().is_some_and(|a| {
+                        a.attachment == AgentLifecycleAttachment::SupervisionAttached
+                    })
+                    && relations.lineage.as_ref().is_some_and(|l| {
+                        l.child_agent_id == target.agent_id && l.parent_agent_id == caller.agent_id
+                    })
+                    && relations.supervision.as_ref().is_some_and(|s| {
+                        s.child_agent_id == target.agent_id
+                            && s.supervisor_agent_id == caller.agent_id
+                            && s.delegated_from_task_id == target.delegated_from_task_id
+                    }),
+                "message wait child lineage differs from the original scope group"
+            );
+        }
+        MessageWaitAdmissionMode::PeerInvocation => {
+            let active_supervision_by_caller = relations.supervision.as_ref().is_some_and(|s| {
+                s.supervisor_agent_id == caller.agent_id
+                    && matches!(
+                        s.state,
+                        AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
+                    )
+            });
+            ensure!(
+                !active_supervision_by_caller,
+                "peer message wait admission conflicts with active supervision by caller"
+            );
+            let attachment = relations
+                .lifecycle_attachment
+                .as_ref()
+                .context("peer message wait target has no canonical lifecycle attachment")?
+                .attachment;
+            match attachment {
+                AgentLifecycleAttachment::Independent => {
+                    ensure!(
+                        target.ownership() == AgentOwnership::SelfOwned
+                            && target.parent_agent_id.is_none()
+                            && target.delegated_from_task_id.is_none()
+                            && relations
+                                .supervision
+                                .as_ref()
+                                .is_none_or(|s| s.state == AgentSupervisionState::Closed),
+                        "independent peer message wait target ownership or supervision is inconsistent"
+                    );
+                    if admission.derived_grant
+                        == Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation)
+                    {
+                        ensure!(
+                            relations.durability.as_ref().is_some_and(|d| {
+                                d.durability == AgentCanonicalDurability::Persistent
+                            }),
+                            "persistent peer message wait derived grant conflicts with target durability"
+                        );
+                    }
+                }
+                AgentLifecycleAttachment::SupervisionAttached => {
+                    ensure!(
+                        admission.derived_grant.is_none(),
+                        "peer message wait derived grant is invalid for supervision-attached target"
+                    );
+                    ensure!(
+                        target.kind == AgentKind::Child
+                            && target.ownership() == AgentOwnership::ParentSupervised
+                            && target.parent_agent_id.is_some()
+                            && target.parent_agent_id.as_deref() != Some(caller.agent_id.as_str())
+                            && target.delegated_from_task_id.is_some()
+                            && relations.lineage.as_ref().is_some_and(|l| {
+                                l.child_agent_id == target.agent_id
+                                    && Some(l.parent_agent_id.as_str())
+                                        == target.parent_agent_id.as_deref()
+                            })
+                            && relations.supervision.as_ref().is_some_and(|s| {
+                                s.child_agent_id == target.agent_id
+                                    && Some(s.supervisor_agent_id.as_str())
+                                        == target.parent_agent_id.as_deref()
+                                    && s.supervisor_agent_id != caller.agent_id
+                                    && s.delegated_from_task_id == target.delegated_from_task_id
+                            }),
+                        "supervision-attached peer message wait target lineage or supervision is inconsistent"
+                    );
+                }
+            }
+        }
+    }
+
     let task_id = original
         .correlation_id
         .as_deref()
         .filter(|id| !id.is_empty())
         .context("original message wait receipt omitted Task correlation")?;
-    // The original other-scope ACK changed this exact parent wait Task only.
-    let parent_ack = receipt
+    ensure!(
+        receipt
+            .outcome
+            .scopes
+            .iter()
+            .any(|s| &s.scope == target_scope),
+        "message wait receipt omitted target ACK"
+    );
+    // The original other-scope ACK changed this exact caller wait Task only.
+    let caller_ack = receipt
         .outcome
         .scopes
         .iter()
-        .find(|s| &s.scope == parent_scope)
-        .context("message wait receipt omitted parent ACK")?;
+        .find(|s| &s.scope == caller_scope)
+        .context("message wait receipt omitted caller ACK")?;
     let mut expected_keys = super::input_recovery_install::InputMutationInstallKeys::default();
     expected_keys.tasks.insert(task_id.to_owned());
     ensure!(
-        parent_ack.install_keys == expected_keys
-            && parent_ack.audit_events.is_empty()
-            && !parent_ack.notify_memory_index
-            && !parent_ack.notify_scheduler,
-        "message wait parent ACK includes unrelated history"
+        caller_ack.install_keys == expected_keys
+            && caller_ack.audit_events.is_empty()
+            && !caller_ack.notify_memory_index
+            && !caller_ack.notify_scheduler,
+        "message wait caller ACK includes unrelated history"
     );
-    // The frozen scope group and original parent Task ACK bind incarnation.
+
+    // The frozen scope group and original caller Task ACK bind incarnation.
     // Older delivery rows can omit their compatibility field; an explicit
     // value must agree and the typed Task target below may never be unknown.
-    let payload: String = tx.query_row(
-        "SELECT payload_json FROM agent_message_deliveries WHERE delivery_id=?1",
-        [&original.delivery_id],
-        |r| r.get(0),
-    )?;
+    let payload: String = tx
+        .query_row(
+            "SELECT payload_json FROM agent_message_deliveries WHERE delivery_id=?1",
+            [&original.delivery_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("message wait delivery record is missing")?;
     let delivery: AgentMessageDeliveryRecord = serde_json::from_str(&payload)?;
     let mut frozen_fields = delivery.receipt(false);
     // State and terminal timestamp can advance after the original admission;
     // every immutable receipt field must retain the exact original value.
     frozen_fields.state = original.state;
     frozen_fields.terminal_at = original.terminal_at;
+    let immutable_ok = frozen_fields == *original;
+    let incarnation_ok = delivery
+        .expected_incarnation
+        .is_none_or(|inc| inc == target_scope.identity_incarnation);
+    let terminal_ok = delivery.state.is_terminal();
+    let caller_ok = delivery.caller.caller_agent_id.as_deref() == Some(caller.agent_id.as_str())
+        && delivery.caller.caller_principal == format!("agent:{}", caller.agent_id)
+        && delivery.caller.principal_kind == admission.principal_kind
+        && delivery.caller.route == admission.route
+        && delivery.routing_context.as_ref().is_none_or(|rc| {
+            rc.recipient_agent_id == target.agent_id
+                && rc.sender_agent_id.as_deref() == Some(caller.agent_id.as_str())
+        });
+    let task_ok = delivery.caller.current_task_id.as_deref() == Some(task_id)
+        && matches!(&delivery.caller.origin, MessageOrigin::Task { task_id: id } if id == task_id);
     ensure!(
-        frozen_fields == *original
-            && delivery.expected_incarnation.is_none_or(|inc| inc == child_scope.identity_incarnation)
-            && delivery.state.is_terminal()
-            && delivery.caller.caller_agent_id.as_deref() == Some(parent.agent_id.as_str())
-            && delivery.caller.caller_principal == format!("agent:{}", parent.agent_id)
-            && delivery.caller.principal_kind == original.lifecycle_snapshot.principal_kind
-            && delivery.caller.route == original.lifecycle_snapshot.route
-            && matches!((delivery.caller.principal_kind, delivery.caller.route.as_str()),
-                (AgentMessagePrincipalKind::SupervisingParent, "supervision_follow_up")
-                | (AgentMessagePrincipalKind::PeerAgent, "agent_invocation"))
-            && delivery.caller.current_task_id.as_deref() == Some(task_id)
-            && matches!(&delivery.caller.origin, MessageOrigin::Task { task_id: id } if id == task_id),
-        "message wait delivery differs from its original child ACK: immutable={}, incarnation={}, terminal={}, caller={}, task={}",
-        frozen_fields == *original,
-        delivery.expected_incarnation.is_none_or(|inc| inc == child_scope.identity_incarnation),
-        delivery.state.is_terminal(),
-        delivery.caller.caller_agent_id.as_deref() == Some(parent.agent_id.as_str()),
-        delivery.caller.current_task_id.as_deref() == Some(task_id)
+        immutable_ok && incarnation_ok && terminal_ok && caller_ok && task_ok,
+        "message wait delivery differs from its original ACK: immutable={}, incarnation={}, terminal={}, caller={}, task={}",
+        immutable_ok,
+        incarnation_ok,
+        terminal_ok,
+        caller_ok,
+        task_ok
     );
+
     let (owner, linked_child, kind, status, payload): (
         String,
         Option<String>,
         String,
         String,
         String,
-    ) = tx.query_row(
-        "SELECT owner_agent_id,child_agent_id,kind,status,payload_json FROM tasks WHERE task_id=?1",
-        [task_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
+    ) = tx
+        .query_row(
+            "SELECT owner_agent_id,child_agent_id,kind,status,payload_json FROM tasks WHERE task_id=?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+        .context("message wait Task record is missing")?;
     let task = super::repositories::decode_task_payload(&payload)?;
-    let target = task
+    let target_ref = task
         .target()
         .context("message wait Task has no typed target")?;
     let detail = task
@@ -1357,30 +1519,68 @@ fn assert_child_message_wait_receipt_owner_tx(
         .context("message wait Task has no admission binding")?;
     ensure!(
         task.id == task_id
-            && task.agent_id == parent.agent_id
+            && task.agent_id == caller.agent_id
             && owner == task.agent_id
             && task.kind == TaskKind::AgentMessageWait
             && task.kind.as_str() == kind
-            && serde_json::to_value(&task.status)?.as_str() == Some(status.as_str())
-            && super::repositories::is_terminal_task_status(&task.status)
-            && linked_child.as_deref() == Some(child.agent_id.as_str())
+            && serde_json::to_value(&task.status)?.as_str() == Some(status.as_str()),
+        "message wait Task ownership or kind differs from original ACK"
+    );
+    ensure!(
+        super::repositories::is_terminal_task_status(&task.status),
+        "message wait Task is not terminal"
+    );
+    let detail_child_id = detail.get("child_agent_id");
+    match mode {
+        MessageWaitAdmissionMode::SupervisedFollowUp => {
+            ensure!(
+                linked_child.as_deref() == Some(target.agent_id.as_str())
+                    && detail_child_id.and_then(serde_json::Value::as_str)
+                        == Some(target.agent_id.as_str()),
+                "supervised message wait Task child link differs from original target"
+            );
+        }
+        MessageWaitAdmissionMode::PeerInvocation => {
+            if target.kind == AgentKind::Child {
+                let detail_child_str = match detail_child_id {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => bail!("peer message wait Task child_agent_id is malformed"),
+                };
+                ensure!(
+                    linked_child.as_deref() == detail_child_str
+                        && detail_child_str.is_none_or(|id| id == target.agent_id),
+                    "peer message wait Task child link conflicts with target"
+                );
+            } else {
+                ensure!(
+                    linked_child.is_none()
+                        && matches!(detail_child_id, None | Some(serde_json::Value::Null)),
+                    "peer message wait Task for non-child target unexpectedly sets child_agent_id"
+                );
+            }
+        }
+    }
+    ensure!(
+        detail.get("target").is_some()
             && detail
-                .get("child_agent_id")
-                .and_then(serde_json::Value::as_str)
-                == Some(child.agent_id.as_str())
-            && detail.get("target").is_some()
-            && target.kind == TaskTargetKind::AgentMessageWait
-            && target.agent_id == child.agent_id
-            && target.incarnation == Some(child_scope.identity_incarnation)
+                .get("target_agent_id")
+                .is_none_or(|value| value.as_str() == Some(target.agent_id.as_str()))
+            && detail
+                .get("target_identity_incarnation")
+                .is_none_or(|value| value.as_u64() == Some(target_scope.identity_incarnation))
+            && target_ref.kind == TaskTargetKind::AgentMessageWait
+            && target_ref.agent_id == target.agent_id
+            && target_ref.incarnation == Some(target_scope.identity_incarnation)
             && detail
                 .get("request_delivery_id")
                 .and_then(serde_json::Value::as_str)
                 == Some(original.delivery_id.as_str())
             && matches!(&task.recovery, Some(TaskRecoverySpec::AgentMessageWait {
-            target_agent_id, delivery_id: Some(delivery_id), requester_incarnation: Some(inc), ..
-        }) if target_agent_id == &child.agent_id && delivery_id == &original.delivery_id
-            && *inc == parent_scope.identity_incarnation),
-        "canonical parent terminal message wait differs from its original ACK"
+                target_agent_id, delivery_id: Some(delivery_id), requester_incarnation: Some(inc), ..
+            }) if target_agent_id == &target.agent_id && delivery_id == &original.delivery_id
+                && *inc == caller_scope.identity_incarnation),
+        "canonical terminal message wait Task target or recovery binding differs from original ACK"
     );
     if table_exists(tx, "dispatch_memory_auto_commands")? {
         ensure!(
@@ -1394,6 +1594,11 @@ fn assert_child_message_wait_receipt_owner_tx(
     }
     Ok(())
 }
+
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
+#[path = "agent_deletion_cleanup/message_wait_ownership_tests.rs"]
+mod message_wait_ownership_tests;
 
 // No receipt rewrite or per-scope deletion: the accepted child owns the
 // complete, checksum-validated original receipt, including its parent scope.
@@ -1447,7 +1652,7 @@ fn assert_child_receipt_owner_tx(
         return Ok(());
     }
     if matches!(&receipt.outcome.result, InputMutationResult::Transition) {
-        return assert_child_message_wait_receipt_owner_tx(tx, purge_agent_id, &prepared, &receipt);
+        return assert_message_wait_receipt_owner_tx(tx, purge_agent_id, &prepared, &receipt);
     }
     let (parent, child, parent_task_id, admission, terminal) = match &receipt.outcome.result {
         InputMutationResult::ChildTaskTerminal { ack } => {
