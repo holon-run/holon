@@ -5,6 +5,44 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-24
+
+Pinned models.dev SHA-256
+`25aefd299a466afa470f257c15972f46ad45d9faa26d4aeb9066028944455419`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-24-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 619 → 627 routes
+(eight additions, zero removals). The supplement ledger grows 65 → 66 models
+and 16 → 17 explicit routes (`stepfun/deepseek-v4.1-flash` and
+`stepfun@plan/deepseek-v4.1-flash`).
+
+- `stepfun@default/deepseek-v4.1-flash` and
+  `stepfun@plan/deepseek-v4.1-flash`: StepFun's official model list, model
+  page, pricing page, Step Plan overview, and Step Plan reasoning API guide
+  confirm both endpoints (Step Plan monthly usage cap 10% of monthly Credit),
+  1M context, 384K maximum output, image input, reasoning, and four effort
+  options (`none`/`low`/`high`/`max`, default `high`). Record 1,000,000
+  context (95% effective 950,000 compaction trigger) and 384,000 output
+  ceiling, leaving `default_max_output_tokens` unset (`null`) because StepFun
+  publishes no vendor output default; runtime uses its 8,192 fallback budget
+  rather than issuing 384K output requests by default.
+- `volcengine@coding/{doubao-seed-2.2-turbo,coze-2.2-turbo,kimi-k3.2-flash}`
+  and `volcengine@plan/{doubao-seed-2.2-turbo,coze-2.2-turbo,kimi-k3.2-flash}`:
+  Volcengine's December 23 Coding Plan release log and both Coding Plan and
+  Agent Plan overviews confirm plan availability and image input for all three
+  models. Both plan overviews publish abbreviated units (`1024K`/`256K` for
+  Seed 2.2 Turbo and Coze 2.2 Turbo; `1049K`/`1024K` for Kimi K3.2 Flash) while
+  the OpenCode client configuration lists `output: 65536`, so context and
+  output capacities remain `unknown` in `metadata-review.json` (using local
+  128,000 prompt / 8,192 output fallbacks) and reasoning controls stay
+  conservatively omitted without endpoint-specific plan parameter confirmation.
+- No other capacity fact changes: the `openai/gpt-realtime-2.1` MissingUpstream
+  draft is declined a fourteenth time, the other fourteen drafted entries and
+  retained-entry drifts stay declined, and newly dated Volcengine Coding Plan
+  retirements (`glm-5.3` 2027-01-05 14:00 UTC+8; `kimi-k2.8-preview` and
+  `deepseek-v4-flash` 2027-01-06 14:00 UTC+8) and Tencent TokenHub Notice
+  101636 (`kimi-k2.6`/`kimi-k2.7-code*` 2027-01-07 00:00 Beijing) are logged
+  for future recheck without modifying active routes.
+
 ## Capacity review: 2026-12-23 (Sol/Terra retirement recheck)
 
 Targeted recheck of the December 23 Codex GPT-5.6 Sol/Terra retirement boundary

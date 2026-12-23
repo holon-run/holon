@@ -1380,6 +1380,33 @@
       "source": "models_dev_supplement"
     },
     {
+      "model_ref": "stepfun/deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "description": "DeepSeek V4.1 Flash model for reasoning and agentic coding",
+      "context_window_tokens": 1000000,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 950000,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": 384000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
       "model_ref": "stepfun/step-5",
       "display_name": "Step 5",
       "description": "StepFun's flagship model for agentic work, coding and professional tasks, with native text, image and video input and a 1M-token context window",
@@ -1762,6 +1789,7 @@
     "dashscope@token-plan/kimi-k3",
     "dashscope@token-plan/qwen3.7-flash",
     "dashscope@token-plan/qwen3.8-omni-flash",
+    "stepfun@plan/deepseek-v4.1-flash",
     "stepfun@plan/step-5",
     "volcengine@plan/deepseek-v4-flash-ga-260731",
     "volcengine@plan/deepseek-v4-pro-ga-260813",

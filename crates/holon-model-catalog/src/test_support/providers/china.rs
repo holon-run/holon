@@ -312,6 +312,9 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
             "deepseek-v4.1-flash-economy",
             "kimi-k2.8-preview",
             "kimi-k3.1-pro",
+            "doubao-seed-2.2-turbo",
+            "coze-2.2-turbo",
+            "kimi-k3.2-flash",
             "glm-latest",
             "minimax-latest",
             "kimi-latest",
@@ -1298,6 +1301,14 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             ),
             ("kimi-k2.8-preview", "Kimi K2.8 Preview", true, true),
             ("kimi-k3.1-pro", "Kimi K3.1 Pro", true, true),
+            (
+                "doubao-seed-2.2-turbo",
+                "Doubao Seed 2.2 Turbo",
+                false,
+                true,
+            ),
+            ("coze-2.2-turbo", "Coze 2.2 Turbo", false, true),
+            ("kimi-k3.2-flash", "Kimi K3.2 Flash", false, true),
         ]
         .into_iter()
         .map(|(model, name, reasoning, image)| {

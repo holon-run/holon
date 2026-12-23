@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **404 static models**.
+across **54 endpoints** and **408 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -348,6 +348,7 @@ and capabilities.
 | `qianfan` | `qwen3.5-27b` | `qianfan/qwen3.5-27b` | — | — | ✅ | — |
 | `qianfan` | `qwen3.5-35b-a3b` | `qianfan/qwen3.5-35b-a3b` | — | — | ✅ | — |
 | `qianfan` | `qwen3.5-397b-a17b` | `qianfan/qwen3.5-397b-a17b` | — | — | ✅ | — |
+| `stepfun` | `deepseek-v4.1-flash` | `stepfun/deepseek-v4.1-flash` | 1000000 | — | ✅ | ✅ |
 | `stepfun` | `step-3.5-flash` | `stepfun/step-3.5-flash` | 262144 | — | ✅ | — |
 | `stepfun` | `step-3.5-flash-2603` | `stepfun/step-3.5-flash-2603` | 262144 | — | ✅ | — |
 | `stepfun` | `step-3.7-flash` | `stepfun/step-3.7-flash` | 262144 | — | ✅ | ✅ |
@@ -431,6 +432,7 @@ and capabilities.
 | `volcengine` | `MiniMax-M3` | `volcengine/MiniMax-M3` | 1000000 | 8192 | ✅ | — |
 | `volcengine` | `ark-code-latest` | `volcengine/ark-code-latest` | 256000 | 65536 | ✅ | — |
 | `volcengine` | `coze-2-2-turbo-261215` | `volcengine/coze-2-2-turbo-261215` | — | 262144 | ✅ | ✅ |
+| `volcengine` | `coze-2.2-turbo` | `volcengine/coze-2.2-turbo` | — | — | — | ✅ |
 | `volcengine` | `deepseek-latest` | `volcengine/deepseek-latest` | — | — | — | — |
 | `volcengine` | `deepseek-v3-2-251201` | `volcengine/deepseek-v3-2-251201` | 128000 | 4096 | — | — |
 | `volcengine` | `deepseek-v4-1-flash-260910` | `volcengine/deepseek-v4-1-flash-260910` | — | 131072 | ✅ | ✅ |
@@ -454,6 +456,7 @@ and capabilities.
 | `volcengine` | `doubao-seed-2.0-mini` | `volcengine/doubao-seed-2.0-mini` | — | — | — | — |
 | `volcengine` | `doubao-seed-2.1-lite` | `volcengine/doubao-seed-2.1-lite` | — | — | — | — |
 | `volcengine` | `doubao-seed-2.1-pro` | `volcengine/doubao-seed-2.1-pro` | — | — | — | — |
+| `volcengine` | `doubao-seed-2.2-turbo` | `volcengine/doubao-seed-2.2-turbo` | — | — | — | ✅ |
 | `volcengine` | `doubao-seed-character-260628` | `volcengine/doubao-seed-character-260628` | — | — | ✅ | ✅ |
 | `volcengine` | `doubao-seed-evolving` | `volcengine/doubao-seed-evolving` | — | — | — | — |
 | `volcengine` | `doubao-seedream-5.0-lite` | `volcengine/doubao-seedream-5.0-lite` | — | — | — | — |
@@ -467,6 +470,7 @@ and capabilities.
 | `volcengine` | `kimi-k2.8-preview` | `volcengine/kimi-k2.8-preview` | — | — | ✅ | ✅ |
 | `volcengine` | `kimi-k3-1-pro` | `volcengine/kimi-k3-1-pro` | 1048576 | — | ✅ | ✅ |
 | `volcengine` | `kimi-k3.1-pro` | `volcengine/kimi-k3.1-pro` | — | — | ✅ | ✅ |
+| `volcengine` | `kimi-k3.2-flash` | `volcengine/kimi-k3.2-flash` | — | — | — | ✅ |
 | `volcengine` | `kimi-latest` | `volcengine/kimi-latest` | — | — | — | — |
 | `volcengine` | `minimax-latest` | `volcengine/minimax-latest` | — | — | — | — |
 | `volcengine` | `minimax-m4` | `volcengine/minimax-m4` | — | — | — | ✅ |
