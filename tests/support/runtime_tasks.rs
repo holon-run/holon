@@ -42,7 +42,7 @@ use holon::{
 use serde_json::json;
 use tokio::sync::{Mutex, Notify};
 
-use holon_domain::WaitConditionStatus;
+use holon_domain::{WaitConditionStatus, WakeSource};
 use tokio::time::{sleep, timeout, Duration, Instant};
 
 use crate::support::runtime_helpers::{
@@ -1092,6 +1092,24 @@ pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -
     assert!(
         reentry_prompt.contains("fastpath_e2e_done"),
         "re-entry prompt should carry the task result: {reentry_prompt}"
+    );
+    eventually_for(Duration::from_secs(10), || {
+        let waits = runtime
+            .storage()
+            .latest_wait_conditions_for_agent("default")?;
+        Ok(waits.iter().any(|wait| {
+            wait.status == WaitConditionStatus::Resolved
+                && wait.wake_sources.iter().any(|source| {
+                    matches!(source, WakeSource::TaskResult { task_id: source_task_id } if source_task_id == &task_id)
+                })
+        }))
+    })
+    .await
+    .context("task-result wait condition was not resolved after re-entry")?;
+    assert_eq!(
+        provider.captured_requests().await.len(),
+        4,
+        "task-result wake should cause exactly one follow-up model turn"
     );
     let state = runtime.agent_state().await?;
     assert!(state
