@@ -1,0 +1,15 @@
+formatVersion: 1
+id: blockscout
+version: 0.1.0
+name: Blockscout
+summary: Public Ethereum mainnet address, token, transaction and block data from Blockscout, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://eth.blockscout.com/api/v2
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

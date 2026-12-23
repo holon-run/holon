@@ -1,0 +1,21 @@
+formatVersion: 1
+id: helius
+version: 0.1.0
+name: Helius
+summary: Solana wallet identity, balances, history and transfers from Helius with the X-Api-Key header.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.helius.xyz
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: heliusKey
+      sensitive: true
+  headers:
+    - name: X-Api-Key
+      template: "{{heliusKey}}"
+requires:
+  capabilities:
+    - http
+    - openapi3

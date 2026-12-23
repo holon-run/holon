@@ -130,6 +130,14 @@ Official MCP stdio presets live alongside OpenAPI connectors in this catalog
 and `agentinbox-feishu-mcp`), and all manifests are validated by the same CI
 rules.
 
+Third-party entries follow the same rules. MCP stdio packages are pinned to an
+exact version and launched through `npx -y <package>@<version>`
+(`context7-mcp`, `playwright-mcp`, `chrome-devtools-mcp`, and `goldrush-mcp`);
+the two browser servers start with `--headless --isolated` so they never reuse
+an existing browser session or profile. Third-party OpenAPI connectors are
+adapted from the `holon-run/uxc` wrapper skills, and each `README.md` names its
+source schema.
+
 ### Host installation and launch lifecycle (MCP stdio)
 
 1. Discover and install a pinned version (`holon config connector catalog`,

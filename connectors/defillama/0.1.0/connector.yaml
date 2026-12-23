@@ -1,0 +1,15 @@
+formatVersion: 1
+id: defillama
+version: 0.1.0
+name: DefiLlama
+summary: Public DeFi protocol TVL and chain statistics from DefiLlama, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.llama.fi
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

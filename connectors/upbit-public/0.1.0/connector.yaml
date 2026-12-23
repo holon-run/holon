@@ -1,0 +1,15 @@
+formatVersion: 1
+id: upbit-public
+version: 0.1.0
+name: Upbit Public
+summary: Public market data from Upbit, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://sg-api.upbit.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

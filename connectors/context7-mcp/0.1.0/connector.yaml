@@ -1,0 +1,23 @@
+formatVersion: 1
+id: context7-mcp
+version: 0.1.0
+name: Context7 MCP
+summary: Up-to-date library documentation and code examples through the official Context7 MCP server.
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - '@upstash/context7-mcp@4.9.19'
+credentials:
+  - name: context7ApiKey
+    sensitive: true
+    env: CONTEXT7_API_KEY
+    required: false
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

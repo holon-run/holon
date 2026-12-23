@@ -379,6 +379,30 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "agentinbox-github-mcp",
                 "agentinbox-telegram-mcp",
                 "billing",
+                "bitget-public",
+                "blockscout",
+                "bybit-public",
+                "chainbase",
+                "chrome-devtools-mcp",
+                "coinapi",
+                "coingecko",
+                "context7-mcp",
+                "defillama",
+                "defillama-prices",
+                "defillama-yields",
+                "dexscreener",
+                "goldrush-mcp",
+                "helius",
+                "kraken-public",
+                "kucoin-public",
+                "matrix",
+                "mempool-space",
+                "moralis",
+                "nodit",
+                "notion",
+                "playwright-mcp",
+                "slack",
+                "upbit-public",
             ],
         )
         by_id = {e["id"]: e for e in catalog["connectors"]}
@@ -397,6 +421,18 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(
             [s["name"] for s in by_id["agentinbox-email-mcp"]["versions"][0]["credentials"]],
             ["emailUsername", "emailPassword"],
+        )
+        self.assertEqual(
+            by_id["moralis"]["versions"][0]["baseUrl"],
+            "https://deep-index.moralis.io/api/v2.2",
+        )
+        self.assertEqual(
+            by_id["moralis"]["versions"][0]["auth"]["headers"][0]["template"],
+            "{{moralisKey}}",
+        )
+        self.assertEqual(
+            [s["name"] for s in by_id["goldrush-mcp"]["versions"][0]["credentials"]],
+            ["goldrushApiKey"],
         )
         self.assertEqual(
             by_id["agentinbox-feishu-mcp"]["versions"][0]["config"][0]["values"],

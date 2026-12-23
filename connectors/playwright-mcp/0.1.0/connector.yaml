@@ -1,0 +1,20 @@
+formatVersion: 1
+id: playwright-mcp
+version: 0.1.0
+name: Playwright MCP
+summary: Isolated headless browser automation through the official Playwright MCP server.
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - '@playwright/mcp@0.0.88'
+  - '--headless'
+  - '--isolated'
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

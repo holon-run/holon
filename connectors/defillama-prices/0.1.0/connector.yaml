@@ -1,0 +1,15 @@
+formatVersion: 1
+id: defillama-prices
+version: 0.1.0
+name: DefiLlama Prices
+summary: Current coin prices from DefiLlama Coins, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://coins.llama.fi
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

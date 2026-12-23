@@ -1,0 +1,21 @@
+formatVersion: 1
+id: chainbase
+version: 0.1.0
+name: Chainbase
+summary: Account balances, tokens, transactions and token data from Chainbase with the X-API-KEY header.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.chainbase.online
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: chainbaseKey
+      sensitive: true
+  headers:
+    - name: X-API-KEY
+      template: "{{chainbaseKey}}"
+requires:
+  capabilities:
+    - http
+    - openapi3

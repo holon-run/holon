@@ -1,0 +1,21 @@
+formatVersion: 1
+id: chrome-devtools-mcp
+version: 0.1.0
+name: Chrome DevTools MCP
+summary: Isolated headless Chrome inspection, network and performance diagnostics through Chrome DevTools MCP.
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - 'chrome-devtools-mcp@1.17.0'
+  - '--headless'
+  - '--isolated'
+  - '--no-usage-statistics'
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

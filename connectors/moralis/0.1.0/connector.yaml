@@ -1,0 +1,21 @@
+formatVersion: 1
+id: moralis
+version: 0.1.0
+name: Moralis
+summary: EVM address balances, tokens and wallet history from Moralis with the X-API-Key header.
+description: README.md
+protocol: openapi3
+baseUrl: https://deep-index.moralis.io/api/v2.2
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: moralisKey
+      sensitive: true
+  headers:
+    - name: X-API-Key
+      template: "{{moralisKey}}"
+requires:
+  capabilities:
+    - http
+    - openapi3
