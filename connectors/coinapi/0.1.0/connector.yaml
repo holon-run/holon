@@ -1,0 +1,21 @@
+formatVersion: 1
+id: coinapi
+version: 0.1.0
+name: CoinAPI
+summary: Exchange rates, quotes, OHLCV, trades and order books from CoinAPI with the X-CoinAPI-Key header.
+description: README.md
+protocol: openapi3
+baseUrl: https://rest.coinapi.io
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: coinapiKey
+      sensitive: true
+  headers:
+    - name: X-CoinAPI-Key
+      template: "{{coinapiKey}}"
+requires:
+  capabilities:
+    - http
+    - openapi3

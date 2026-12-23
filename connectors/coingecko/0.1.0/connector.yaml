@@ -1,0 +1,21 @@
+formatVersion: 1
+id: coingecko
+version: 0.1.0
+name: CoinGecko
+summary: Coin prices, markets, trending search and onchain pool data from CoinGecko with the demo API key header.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.coingecko.com/api/v3
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: demoApiKey
+      sensitive: true
+  headers:
+    - name: x-cg-demo-api-key
+      template: "{{demoApiKey}}"
+requires:
+  capabilities:
+    - http
+    - openapi3

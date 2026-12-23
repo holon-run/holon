@@ -1,0 +1,15 @@
+formatVersion: 1
+id: bitget-public
+version: 0.1.0
+name: Bitget Public
+summary: Public spot market data from Bitget v2, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.bitget.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

@@ -1,0 +1,23 @@
+formatVersion: 1
+id: goldrush-mcp
+version: 0.1.0
+name: GoldRush MCP
+summary: Multichain wallet balances, transfers and token data through the official GoldRush MCP server.
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - '@covalenthq/goldrush-mcp-server@3.0.9'
+credentials:
+  - name: goldrushApiKey
+    sensitive: true
+    env: GOLDRUSH_API_KEY
+    required: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

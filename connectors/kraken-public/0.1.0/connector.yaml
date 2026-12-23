@@ -1,0 +1,15 @@
+formatVersion: 1
+id: kraken-public
+version: 0.1.0
+name: Kraken Public
+summary: Public spot market data from Kraken, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.kraken.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

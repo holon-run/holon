@@ -1,0 +1,21 @@
+formatVersion: 1
+id: nodit
+version: 0.1.0
+name: Nodit
+summary: Multichain balance, transaction and token lookups from Nodit with the X-API-KEY header.
+description: README.md
+protocol: openapi3
+baseUrl: https://web3.nodit.io
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: noditKey
+      sensitive: true
+  headers:
+    - name: X-API-KEY
+      template: "{{noditKey}}"
+requires:
+  capabilities:
+    - http
+    - openapi3

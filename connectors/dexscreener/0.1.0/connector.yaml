@@ -1,0 +1,15 @@
+formatVersion: 1
+id: dexscreener
+version: 0.1.0
+name: DexScreener
+summary: Public DEX pair, token profile and boost data from DexScreener, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.dexscreener.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

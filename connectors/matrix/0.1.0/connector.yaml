@@ -1,0 +1,15 @@
+formatVersion: 1
+id: matrix
+version: 0.1.0
+name: Matrix
+summary: Matrix client-server reads and room messaging on matrix.org with an access token.
+description: README.md
+protocol: openapi3
+baseUrl: https://matrix.org/_matrix/client/v3
+apiSchema: openapi.yaml
+auth:
+  type: bearer
+requires:
+  capabilities:
+    - http
+    - openapi3

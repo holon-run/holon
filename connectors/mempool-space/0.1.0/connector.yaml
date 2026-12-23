@@ -1,0 +1,15 @@
+formatVersion: 1
+id: mempool-space
+version: 0.1.0
+name: mempool.space
+summary: Public Bitcoin mempool, fee estimate, address, transaction and lightning data from mempool.space, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://mempool.space/api
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

@@ -1,0 +1,15 @@
+formatVersion: 1
+id: slack
+version: 0.1.0
+name: Slack
+summary: Slack conversations, history, chat posting and reactions through the Web API with a bot token.
+description: README.md
+protocol: openapi3
+baseUrl: https://slack.com/api
+apiSchema: openapi.yaml
+auth:
+  type: bearer
+requires:
+  capabilities:
+    - http
+    - openapi3
