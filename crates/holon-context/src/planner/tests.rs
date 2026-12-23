@@ -288,3 +288,188 @@ fn compact_fallback_is_invoked_only_when_full_exceeds_remaining_budget() {
     );
     assert_eq!(compact_plan.sections[0].content, "compact recent turns");
 }
+
+#[test]
+fn budget_fallback_receives_remaining_budget_and_records_truncated_compact_and_omitted() {
+    let candidate = ContextCandidate::new(
+        prompt_section("recent_turns", &"turn history entry ".repeat(120)),
+        None,
+        policy(false, RetentionPriority::High, DropTier::Late, 10),
+    );
+    let full_budget = estimate_section_tokens(&candidate.full);
+
+    // 1. Full fit must not invoke budget_fallback.
+    let mut calls = 0usize;
+    let full_plan =
+        plan_context_with_budget_fallback(vec![candidate.clone()], full_budget, |_, _| {
+            calls += 1;
+            Some(ContextBudgetFallback::Compact(prompt_section(
+                "recent_turns",
+                "compact",
+            )))
+        })
+        .unwrap();
+    assert_eq!(calls, 0);
+    assert_eq!(
+        full_plan.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Full
+    );
+    assert_eq!(
+        full_plan.evidence.decisions[0].reason,
+        ContextPlanReason::SelectedFull
+    );
+
+    // 2. Intermediate budget passes exact remaining_budget and selects Truncated.
+    let truncated_section = prompt_section("recent_turns", &"recent complete turn ".repeat(20));
+    let truncated_tokens = estimate_section_tokens(&truncated_section);
+    let intermediate_budget = truncated_tokens + 15;
+    assert!(intermediate_budget < full_budget);
+    let mut observed_budget = None;
+    let truncated_plan = plan_context_with_budget_fallback(
+        vec![candidate.clone()],
+        intermediate_budget,
+        |candidate_id, remaining_budget| {
+            assert_eq!(candidate_id, "recent_turns");
+            observed_budget = Some(remaining_budget);
+            Some(ContextBudgetFallback::Truncated(truncated_section.clone()))
+        },
+    )
+    .unwrap();
+    assert_eq!(observed_budget, Some(intermediate_budget));
+    assert_eq!(
+        truncated_plan.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Truncated
+    );
+    assert_eq!(
+        truncated_plan.evidence.decisions[0].reason,
+        ContextPlanReason::TruncatedToRemainingBudget
+    );
+    assert_eq!(
+        truncated_plan.evidence.decisions[0].allocated_estimated_tokens,
+        truncated_tokens
+    );
+    assert_eq!(
+        truncated_plan.sections[0].content,
+        truncated_section.content
+    );
+
+    // 3. Compact floor fallback selects Compact / SelectedCompactForBudget.
+    let compact_section = prompt_section("recent_turns", "compact floor");
+    let compact_tokens = estimate_section_tokens(&compact_section);
+    let compact_plan = plan_context_with_budget_fallback(
+        vec![candidate.clone()],
+        compact_tokens,
+        |candidate_id, remaining_budget| {
+            assert_eq!(candidate_id, "recent_turns");
+            assert_eq!(remaining_budget, compact_tokens);
+            Some(ContextBudgetFallback::Compact(compact_section.clone()))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        compact_plan.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Compact
+    );
+    assert_eq!(
+        compact_plan.evidence.decisions[0].reason,
+        ContextPlanReason::SelectedCompactForBudget
+    );
+    assert_eq!(
+        compact_plan.evidence.decisions[0].minimum_estimated_tokens,
+        compact_tokens
+    );
+    assert_eq!(
+        compact_plan.evidence.decisions[0].allocated_estimated_tokens,
+        compact_tokens
+    );
+
+    // 4. Over-budget Compact, over-budget Truncated, and Omit all record Omitted without raw truncation.
+    let too_tight = compact_tokens.saturating_sub(1);
+    for fallback in [
+        ContextBudgetFallback::Compact(compact_section.clone()),
+        ContextBudgetFallback::Truncated(truncated_section.clone()),
+        ContextBudgetFallback::Omit,
+    ] {
+        let omitted_plan =
+            plan_context_with_budget_fallback(vec![candidate.clone()], too_tight, |_, _| {
+                Some(fallback.clone())
+            })
+            .unwrap();
+        assert!(omitted_plan.sections.is_empty());
+        assert_eq!(
+            omitted_plan.evidence.decisions[0].outcome,
+            ContextPlanOutcome::Omitted
+        );
+        assert_eq!(
+            omitted_plan.evidence.decisions[0].reason,
+            ContextPlanReason::OmittedLowerPriority
+        );
+        assert_eq!(
+            omitted_plan.evidence.decisions[0].allocated_estimated_tokens,
+            0
+        );
+    }
+
+    // 5. Static candidate.compact takes priority and never invokes budget_fallback.
+    let static_compact = prompt_section("recent_turns", "static compact");
+    let static_tokens = estimate_section_tokens(&static_compact);
+    let static_candidate = ContextCandidate::new(
+        candidate.full.clone(),
+        Some(static_compact.clone()),
+        candidate.policy,
+    );
+    let mut static_calls = 0usize;
+    let static_plan = plan_context_with_budget_fallback(
+        vec![static_candidate.clone()],
+        static_tokens + 20,
+        |_, _| {
+            static_calls += 1;
+            Some(ContextBudgetFallback::Truncated(truncated_section.clone()))
+        },
+    )
+    .unwrap();
+    assert_eq!(static_calls, 0);
+    assert_eq!(
+        static_plan.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Compact
+    );
+    assert_eq!(
+        static_plan.evidence.decisions[0].reason,
+        ContextPlanReason::SelectedCompactForBudget
+    );
+    assert_eq!(static_plan.sections[0].content, "static compact");
+
+    let static_omitted = plan_context_with_budget_fallback(
+        vec![static_candidate],
+        static_tokens.saturating_sub(1),
+        |_, _| {
+            static_calls += 1;
+            Some(ContextBudgetFallback::Truncated(compact_section.clone()))
+        },
+    )
+    .unwrap();
+    assert_eq!(static_calls, 0);
+    assert_eq!(
+        static_omitted.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Omitted
+    );
+
+    // 6. Replacement ID mismatch fails closed for both Truncated and Compact.
+    for bad_fallback in [
+        ContextBudgetFallback::Truncated(prompt_section("wrong_id", "bad")),
+        ContextBudgetFallback::Compact(prompt_section("wrong_id", "bad")),
+    ] {
+        let err = plan_context_with_budget_fallback(
+            vec![candidate.clone()],
+            intermediate_budget,
+            |_, _| Some(bad_fallback.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ContextPlanningError::CompactCandidateIdMismatch {
+                candidate_id: "recent_turns".to_string(),
+            }
+        );
+    }
+}

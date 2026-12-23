@@ -1442,3 +1442,288 @@ fn skills_catalog_caps_total_length_and_preserves_all_paths_for_60_plus_skills()
         "- [user_global] skill-65 :: /skills/s65/SKILL.md"
     );
 }
+
+#[test]
+fn build_context_reprojects_recent_turns_smoothly_for_intermediate_remaining_budget() {
+    let mut fixture = Fixture::default();
+    for idx in 1..=32u64 {
+        let turn_id = format!("turn-smooth-{idx:02}");
+        let marker = format!("TURN_MARKER_{idx:02}");
+        let mut msg = MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: format!(
+                    "{marker} {}",
+                    "detailed historical operator request payload ".repeat(90)
+                ),
+            },
+        );
+        msg.id = format!("msg-smooth-{idx:02}");
+        msg.turn_id = Some(turn_id.clone());
+        msg.message_seq = Some(idx);
+
+        let mut brief = holon_domain::BriefRecord::new(
+            "default",
+            holon_domain::BriefKind::Result,
+            format!("{marker}_BRIEF {}", "concise outcome summary ".repeat(40)),
+            Some(msg.id.clone()),
+            None,
+        );
+        brief.id = format!("brief-smooth-{idx:02}");
+        brief.turn_id = Some(turn_id.clone());
+
+        let mut turn = holon_domain::TurnRecord::new("default", &turn_id, idx);
+        turn.input_message_ids = vec![msg.id.clone()];
+        turn.produced_brief_ids = vec![brief.id.clone()];
+        turn.trigger = Some(holon_domain::TurnTriggerSummary::from_message(&msg));
+
+        fixture.messages.push(msg);
+        fixture.briefs.push(brief);
+        fixture.turn_records.push(turn);
+    }
+
+    let current_message = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Continue with the latest verified turn context.".to_string(),
+        },
+    );
+    let agent = AgentState::new("default");
+    let execution = execution_snapshot_for(&agent);
+    let skills = holon_domain::SkillsRuntimeView::default();
+    let config_for_budget = |budget| ContextConfig {
+        prompt_budget_estimated_tokens: budget,
+        turn_projection_budget_ratio: 1.0,
+        turn_projection_min_budget: 0,
+        turn_projection_max_budget: 16_000,
+        ..ContextConfig::default()
+    };
+
+    let full = fixture
+        .build_context(
+            &agent,
+            &execution,
+            &skills,
+            &current_message,
+            None,
+            &config_for_budget(20_000),
+        )
+        .unwrap();
+    let full_recent = full
+        .plan
+        .evidence
+        .decisions
+        .iter()
+        .find(|d| d.candidate_id == "recent_turns")
+        .expect("recent_turns decision");
+    assert_eq!(full_recent.outcome, ContextPlanOutcome::Full);
+    assert!(
+        full_recent.requested_estimated_tokens > 6_000,
+        "expected large full recent_turns (>6000 tokens), got {}",
+        full_recent.requested_estimated_tokens
+    );
+
+    let other_tokens: usize = full
+        .plan
+        .evidence
+        .decisions
+        .iter()
+        .filter(|d| d.candidate_id != "recent_turns")
+        .map(|d| d.requested_estimated_tokens)
+        .sum();
+    let intermediate_remaining = 4_000usize;
+    let prompt_budget = other_tokens + intermediate_remaining;
+
+    let built = fixture
+        .build_context(
+            &agent,
+            &execution,
+            &skills,
+            &current_message,
+            None,
+            &config_for_budget(prompt_budget),
+        )
+        .unwrap();
+
+    let decision = built
+        .plan
+        .evidence
+        .decisions
+        .iter()
+        .find(|d| d.candidate_id == "recent_turns")
+        .expect("recent_turns decision");
+    assert_eq!(decision.outcome, ContextPlanOutcome::Truncated);
+    assert_eq!(
+        decision.reason,
+        crate::planner::ContextPlanReason::TruncatedToRemainingBudget
+    );
+    assert!(
+        decision.allocated_estimated_tokens > 1_500
+            && decision.allocated_estimated_tokens <= intermediate_remaining,
+        "expected smooth intermediate allocation in (1500, {intermediate_remaining}], got {}",
+        decision.allocated_estimated_tokens
+    );
+    assert_eq!(
+        built.recent_turns_budget,
+        Some(decision.allocated_estimated_tokens)
+    );
+    assert!(built.plan.evidence.allocated_estimated_tokens <= prompt_budget);
+    assert!(
+        crate::first_stability_monotonicity_violation(&[], &built.plan.sections).is_none(),
+        "stability monotonicity must hold after intermediate reprojection"
+    );
+
+    let recent_section = built
+        .plan
+        .sections
+        .iter()
+        .find(|s| s.id == "recent_turns")
+        .expect("recent_turns section");
+    assert!(recent_section.content.contains("TURN_MARKER_32"));
+    assert!(recent_section.content.contains("TURN_MARKER_31"));
+    assert!(recent_section.content.contains("TURN_MARKER_30"));
+    assert!(
+        !recent_section.content.contains("TURN_MARKER_01"),
+        "oldest turn should be dropped cleanly at turn boundary"
+    );
+    assert!(
+        recent_section.content.find("TURN_MARKER_30").unwrap()
+            < recent_section.content.find("TURN_MARKER_31").unwrap()
+            && recent_section.content.find("TURN_MARKER_31").unwrap()
+                < recent_section.content.find("TURN_MARKER_32").unwrap()
+    );
+}
+
+#[test]
+fn build_context_preserves_compact_floor_at_128_and_omits_below_floor_with_anchor_evidence() {
+    let mut fixture = Fixture::default();
+    let mut op_msg = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Preserve operator anchor across tight budgets ".repeat(160),
+        },
+    );
+    op_msg.id = "msg-op-floor-anchor".into();
+    op_msg.message_seq = Some(1);
+    op_msg.turn_id = Some("turn-op-floor-1".into());
+    let mut turn = holon_domain::TurnRecord::new("default", "turn-op-floor-1", 1);
+    turn.input_message_ids = vec![op_msg.id.clone()];
+    turn.trigger = Some(holon_domain::TurnTriggerSummary::from_message(&op_msg));
+    fixture.messages.push(op_msg.clone());
+    fixture.turn_records.push(turn);
+
+    let mut current_message = MessageEnvelope::new(
+        "default",
+        MessageKind::SystemTick,
+        MessageOrigin::System {
+            subsystem: "scheduler".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "scheduled wake".into(),
+        },
+    );
+    current_message.id = "msg-tick-floor".into();
+
+    let agent = AgentState::new("default");
+    let execution = execution_snapshot_for(&agent);
+    let skills = holon_domain::SkillsRuntimeView::default();
+    let config_for_budget = |budget| ContextConfig {
+        prompt_budget_estimated_tokens: budget,
+        turn_projection_budget_ratio: 1.0,
+        turn_projection_min_budget: 0,
+        turn_projection_max_budget: 16_000,
+        ..ContextConfig::default()
+    };
+
+    let anchor_messages = vec![op_msg];
+    let build_with_anchor = |budget: usize| {
+        let cfg = config_for_budget(budget);
+        let mut input = fixture.input(&agent, &execution, &skills, &current_message, None, &cfg);
+        input.continuation_anchor_messages = &anchor_messages;
+        assemble_context(&input, budget, false).unwrap()
+    };
+
+    let baseline = build_with_anchor(20_000);
+    let other_tokens: usize = baseline
+        .plan
+        .evidence
+        .decisions
+        .iter()
+        .filter(|d| d.candidate_id != "recent_turns")
+        .map(|d| d.requested_estimated_tokens)
+        .sum();
+
+    // 1. remaining_budget == 128 (<= compact floor) selects Compact with budget == 128.
+    let compact_assembly = build_with_anchor(other_tokens + 128);
+    let compact_decision = compact_assembly
+        .plan
+        .evidence
+        .decisions
+        .iter()
+        .find(|d| d.candidate_id == "recent_turns")
+        .expect("recent_turns decision");
+    assert_eq!(compact_decision.outcome, ContextPlanOutcome::Compact);
+    assert_eq!(
+        compact_decision.reason,
+        crate::planner::ContextPlanReason::SelectedCompactForBudget
+    );
+    assert!(compact_decision.allocated_estimated_tokens <= 128);
+    assert_eq!(compact_assembly.recent_turns_budget, Some(128));
+    assert!(
+        crate::first_stability_monotonicity_violation(&[], &compact_assembly.plan.sections)
+            .is_none()
+    );
+
+    // 2. remaining_budget below compact floor omits recent_turns and keeps operator evidence on continuation_anchor.
+    let omitted_assembly = build_with_anchor(other_tokens + 24);
+    let omitted_decision = omitted_assembly
+        .plan
+        .evidence
+        .decisions
+        .iter()
+        .find(|d| d.candidate_id == "recent_turns")
+        .expect("recent_turns decision");
+    assert_eq!(omitted_decision.outcome, ContextPlanOutcome::Omitted);
+    assert_eq!(
+        omitted_decision.reason,
+        crate::planner::ContextPlanReason::OmittedLowerPriority
+    );
+    assert_eq!(omitted_assembly.recent_turns_budget, None);
+    let anchor_refs = omitted_assembly
+        .projection_evidence
+        .get("continuation_anchor")
+        .expect("continuation_anchor evidence when recent_turns is omitted");
+    assert!(
+        anchor_refs
+            .iter()
+            .any(|r| r.reference == "message:msg-op-floor-anchor"),
+        "continuation_anchor must carry operator evidence when recent_turns is omitted: {anchor_refs:?}"
+    );
+    assert!(
+        crate::first_stability_monotonicity_violation(&[], &omitted_assembly.plan.sections)
+            .is_none()
+    );
+}

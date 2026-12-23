@@ -170,6 +170,16 @@ pub enum ContextPlanningError {
 }
 
 #[derive(Debug, Clone)]
+pub enum ContextBudgetFallback {
+    /// Candidate reprojected to fit within the remaining budget above its compact floor.
+    Truncated(PromptSection),
+    /// Candidate fell back to its compact floor representation.
+    Compact(PromptSection),
+    /// Candidate owns its fallback policy and cannot fit in the remaining budget.
+    Omit,
+}
+
+#[derive(Debug, Clone)]
 struct Selection {
     section: Option<PromptSection>,
     decision: ContextPlanDecision,
@@ -180,13 +190,23 @@ pub fn plan_context(
     candidates: Vec<ContextCandidate>,
     total_budget: usize,
 ) -> Result<ContextPlan, ContextPlanningError> {
-    plan_context_with_compact_fallback(candidates, total_budget, |_| None)
+    plan_context_with_budget_fallback(candidates, total_budget, |_, _| None)
 }
 
 pub fn plan_context_with_compact_fallback(
-    mut candidates: Vec<ContextCandidate>,
+    candidates: Vec<ContextCandidate>,
     total_budget: usize,
     mut compact_fallback: impl FnMut(&str) -> Option<PromptSection>,
+) -> Result<ContextPlan, ContextPlanningError> {
+    plan_context_with_budget_fallback(candidates, total_budget, |candidate_id, _| {
+        compact_fallback(candidate_id).map(ContextBudgetFallback::Compact)
+    })
+}
+
+pub fn plan_context_with_budget_fallback(
+    mut candidates: Vec<ContextCandidate>,
+    total_budget: usize,
+    mut budget_fallback: impl FnMut(&str, usize) -> Option<ContextBudgetFallback>,
 ) -> Result<ContextPlan, ContextPlanningError> {
     validate_candidates(&candidates)?;
     candidates.sort_by(selection_order);
@@ -275,52 +295,104 @@ pub fn plan_context_with_compact_fallback(
                 ContextPlanOutcome::Full,
                 ContextPlanReason::SelectedFull,
             )
-        } else {
-            let compact = candidate
-                .compact
-                .clone()
-                .or_else(|| compact_fallback(candidate.id()));
-            if let Some(compact) = compact.as_ref() {
-                if compact.id != candidate.id() {
-                    return Err(ContextPlanningError::CompactCandidateIdMismatch {
-                        candidate_id: candidate.id().to_string(),
-                    });
-                }
-            }
-            let minimum = compact.as_ref().map(estimate_section_tokens).unwrap_or(0);
-            if let Some(compact) = compact
-                .clone()
-                .filter(|compact| estimate_section_tokens(compact) <= remaining_budget)
-            {
-                let allocated = estimate_section_tokens(&compact);
+        } else if let Some(compact) = candidate.compact.clone() {
+            if eager_minimum <= remaining_budget {
                 (
                     Some(compact),
-                    minimum,
-                    allocated,
+                    eager_minimum,
+                    eager_minimum,
                     ContextPlanOutcome::Compact,
                     ContextPlanReason::SelectedCompactForBudget,
                 )
             } else {
-                let truncated = compact
-                    .is_none()
-                    .then(|| fit_section_to_budget(candidate.full.clone(), remaining_budget))
-                    .flatten();
-                if let Some(truncated) = truncated {
-                    let allocated = estimate_section_tokens(&truncated);
-                    (
-                        Some(truncated),
-                        minimum,
-                        allocated,
-                        ContextPlanOutcome::Truncated,
-                        ContextPlanReason::TruncatedToRemainingBudget,
-                    )
-                } else {
-                    let reason = if candidate.policy.drop_tier == DropTier::Early {
-                        ContextPlanReason::OmittedDropTier
+                (
+                    None,
+                    eager_minimum,
+                    0,
+                    ContextPlanOutcome::Omitted,
+                    omit_reason(candidate.policy.drop_tier),
+                )
+            }
+        } else {
+            match budget_fallback(candidate.id(), remaining_budget) {
+                Some(ContextBudgetFallback::Truncated(replacement)) => {
+                    if replacement.id != candidate.id() {
+                        return Err(ContextPlanningError::CompactCandidateIdMismatch {
+                            candidate_id: candidate.id().to_string(),
+                        });
+                    }
+                    let allocated = estimate_section_tokens(&replacement);
+                    if allocated <= remaining_budget {
+                        (
+                            Some(replacement),
+                            eager_minimum,
+                            allocated,
+                            ContextPlanOutcome::Truncated,
+                            ContextPlanReason::TruncatedToRemainingBudget,
+                        )
                     } else {
-                        ContextPlanReason::OmittedLowerPriority
-                    };
-                    (None, minimum, 0, ContextPlanOutcome::Omitted, reason)
+                        (
+                            None,
+                            eager_minimum,
+                            0,
+                            ContextPlanOutcome::Omitted,
+                            omit_reason(candidate.policy.drop_tier),
+                        )
+                    }
+                }
+                Some(ContextBudgetFallback::Compact(compact)) => {
+                    if compact.id != candidate.id() {
+                        return Err(ContextPlanningError::CompactCandidateIdMismatch {
+                            candidate_id: candidate.id().to_string(),
+                        });
+                    }
+                    let minimum = estimate_section_tokens(&compact);
+                    if minimum <= remaining_budget {
+                        (
+                            Some(compact),
+                            minimum,
+                            minimum,
+                            ContextPlanOutcome::Compact,
+                            ContextPlanReason::SelectedCompactForBudget,
+                        )
+                    } else {
+                        (
+                            None,
+                            minimum,
+                            0,
+                            ContextPlanOutcome::Omitted,
+                            omit_reason(candidate.policy.drop_tier),
+                        )
+                    }
+                }
+                Some(ContextBudgetFallback::Omit) => (
+                    None,
+                    eager_minimum,
+                    0,
+                    ContextPlanOutcome::Omitted,
+                    omit_reason(candidate.policy.drop_tier),
+                ),
+                None => {
+                    if let Some(truncated) =
+                        fit_section_to_budget(candidate.full.clone(), remaining_budget)
+                    {
+                        let allocated = estimate_section_tokens(&truncated);
+                        (
+                            Some(truncated),
+                            eager_minimum,
+                            allocated,
+                            ContextPlanOutcome::Truncated,
+                            ContextPlanReason::TruncatedToRemainingBudget,
+                        )
+                    } else {
+                        (
+                            None,
+                            eager_minimum,
+                            0,
+                            ContextPlanOutcome::Omitted,
+                            omit_reason(candidate.policy.drop_tier),
+                        )
+                    }
                 }
             }
         };
@@ -396,6 +468,14 @@ fn validate_candidates(candidates: &[ContextCandidate]) -> Result<(), ContextPla
         }
     }
     Ok(())
+}
+
+fn omit_reason(drop_tier: DropTier) -> ContextPlanReason {
+    if drop_tier == DropTier::Early {
+        ContextPlanReason::OmittedDropTier
+    } else {
+        ContextPlanReason::OmittedLowerPriority
+    }
 }
 
 fn selection_order(left: &ContextCandidate, right: &ContextCandidate) -> std::cmp::Ordering {
