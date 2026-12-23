@@ -5,6 +5,7 @@ use crate::types::{ExecutionRootEntry, WorkspaceEntry};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_domain::{WorktreeArtifactMetadata, WorktreeGeneration};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -53,6 +54,8 @@ pub(crate) fn with_git_budget<T>(budget: std::time::Duration, check: impl FnOnce
 }
 
 pub(crate) fn run_git(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    #[cfg(test)]
+    test_hooks::record(path, args);
     let mut command = Command::new("git");
     command.current_dir(path).args(args);
     // Repository discovery must be relative to the registered workspace,
@@ -267,17 +270,44 @@ impl CurrentCheckout {
     }
 }
 
-fn inventory_contains(workspace: &WorkspaceEntry, path: &Path, admin: &Path) -> Result<bool> {
-    let output = run_git(
-        &workspace.workspace_anchor,
-        &["worktree", "list", "--porcelain", "-z"],
-    )?;
-    if output.status.code() == Some(129)
+fn plain_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.bytes()
+            .all(|byte| !byte.is_ascii_control() && !matches!(byte, b'\\' | b'"'))
+    })
+}
+
+fn verify_legacy_backlink(path: &Path, admin: &Path) -> Result<()> {
+    // A newline in another checkout's path could produce a spurious
+    // matching line. A live match also needs the exact Git backlink.
+    let gitdir = admin.join("gitdir");
+    let expected = path.join(".git");
+    let expected = expected.as_os_str().as_encoded_bytes();
+    ensure!(
+        fs::symlink_metadata(&gitdir)?.is_file(),
+        "invalid Git backlink"
+    );
+    let mut backlink = Vec::new();
+    File::open(gitdir)?
+        .take(expected.len() as u64 + 2)
+        .read_to_end(&mut backlink)?;
+    ensure!(
+        backlink.strip_suffix(b"\n") == Some(expected),
+        "legacy Git worktree backlink did not match"
+    );
+    Ok(())
+}
+
+fn is_unknown_porcelain_z_error(output: &std::process::Output) -> bool {
+    output.status.code() == Some(129)
         && output.stdout.is_empty()
         && output.stderr.starts_with(b"error: unknown switch `z'\n")
-    {
-        return legacy_inventory_contains(workspace, path, admin);
-    }
+}
+
+fn parse_nul_worktree_inventory(
+    workspace: &WorkspaceEntry,
+    output: std::process::Output,
+) -> Result<HashSet<PathBuf>> {
     ensure!(
         output.status.success() && output.stderr.is_empty(),
         "fresh Git worktree inventory could not be verified"
@@ -288,7 +318,7 @@ fn inventory_contains(workspace: &WorkspaceEntry, path: &Path, admin: &Path) -> 
         "incomplete Git worktree inventory"
     );
     let mut saw_workspace = false;
-    let mut found = false;
+    let mut listed_paths = HashSet::new();
     for field in inventory.split(|byte| *byte == 0) {
         let Some(raw) = field.strip_prefix(b"worktree ") else {
             continue;
@@ -296,30 +326,18 @@ fn inventory_contains(workspace: &WorkspaceEntry, path: &Path, admin: &Path) -> 
         let listed = Path::new(std::str::from_utf8(raw)?);
         ensure!(listed.is_absolute(), "unexpected Git worktree path");
         saw_workspace |= listed == workspace.workspace_anchor;
-        found |= listed == path;
+        listed_paths.insert(listed.to_path_buf());
     }
     ensure!(
         saw_workspace,
         "registered workspace absent from Git inventory"
     );
-    Ok(found)
+    Ok(listed_paths)
 }
 
-fn legacy_inventory_contains(
-    workspace: &WorkspaceEntry,
-    path: &Path,
-    admin: &Path,
-) -> Result<bool> {
-    // Older Git prints worktree paths as raw bytes. Only search for
-    // single-line UTF-8 paths that cannot be confused with quoted output.
-    let plain_path = |path: &Path| {
-        path.to_str().is_some_and(|text| {
-            text.bytes()
-                .all(|byte| !byte.is_ascii_control() && !matches!(byte, b'\\' | b'"'))
-        })
-    };
+fn fetch_legacy_worktree_inventory(workspace: &WorkspaceEntry) -> Result<HashSet<Vec<u8>>> {
     ensure!(
-        plain_path(&workspace.workspace_anchor) && plain_path(path),
+        plain_path(&workspace.workspace_anchor),
         "legacy Git cannot unambiguously report the registered path"
     );
     let inventory = git(
@@ -339,33 +357,45 @@ fn legacy_inventory_contains(
             == Some(anchor),
         "registered workspace absent from Git inventory"
     );
-    let target = path.as_os_str().as_encoded_bytes();
-    let mut found = false;
+    let mut listed_paths = HashSet::new();
+    listed_paths.insert(anchor.to_vec());
     for raw in fields.filter_map(|field| field.strip_prefix(b"worktree ")) {
         ensure!(
             !raw.starts_with(b"\""),
             "legacy Git returned an ambiguous quoted worktree path"
         );
-        found |= raw == target;
+        listed_paths.insert(raw.to_vec());
     }
+    Ok(listed_paths)
+}
+
+fn inventory_contains(workspace: &WorkspaceEntry, path: &Path, admin: &Path) -> Result<bool> {
+    let output = run_git(
+        &workspace.workspace_anchor,
+        &["worktree", "list", "--porcelain", "-z"],
+    )?;
+    if is_unknown_porcelain_z_error(&output) {
+        return legacy_inventory_contains(workspace, path, admin);
+    }
+    let listed_paths = parse_nul_worktree_inventory(workspace, output)?;
+    Ok(listed_paths.contains(path))
+}
+
+fn legacy_inventory_contains(
+    workspace: &WorkspaceEntry,
+    path: &Path,
+    admin: &Path,
+) -> Result<bool> {
+    // Older Git prints worktree paths as raw bytes. Only search for
+    // single-line UTF-8 paths that cannot be confused with quoted output.
+    ensure!(
+        plain_path(&workspace.workspace_anchor) && plain_path(path),
+        "legacy Git cannot unambiguously report the registered path"
+    );
+    let listed_paths = fetch_legacy_worktree_inventory(workspace)?;
+    let found = listed_paths.contains(path.as_os_str().as_encoded_bytes());
     if found && ordinary_directory(admin)?.is_some() && ordinary_directory(path)?.is_some() {
-        // A newline in another checkout's path could produce a spurious
-        // matching line. A live match also needs the exact Git backlink.
-        let gitdir = admin.join("gitdir");
-        let expected = path.join(".git");
-        let expected = expected.as_os_str().as_encoded_bytes();
-        ensure!(
-            fs::symlink_metadata(&gitdir)?.is_file(),
-            "invalid Git backlink"
-        );
-        let mut backlink = Vec::new();
-        File::open(gitdir)?
-            .take(expected.len() as u64 + 2)
-            .read_to_end(&mut backlink)?;
-        ensure!(
-            backlink.strip_suffix(b"\n") == Some(expected),
-            "legacy Git worktree backlink did not match"
-        );
+        verify_legacy_backlink(path, admin)?;
     }
     Ok(found)
 }
@@ -394,18 +424,40 @@ pub(crate) fn checkout_mismatch(
         &workspace.workspace_anchor,
         &["worktree", "list", "--porcelain"],
     )?;
-    let mut records =
-        super::workspace_control::parse_git_worktree_records(std::str::from_utf8(&inventory)?)?
-            .into_iter()
-            .filter(|record| record.path == root.filesystem_path);
-    let live = records
+    let records =
+        super::workspace_control::parse_git_worktree_records(std::str::from_utf8(&inventory)?)?;
+    checkout_mismatch_from_records(workspace, root, tree, &records, |workspace, root| {
+        registered_repository(workspace, root)
+    })
+}
+
+fn checkout_mismatch_from_records<'a, F>(
+    workspace: &WorkspaceEntry,
+    root: &'a ExecutionRootEntry,
+    tree: &'a WorktreeArtifactMetadata,
+    records: &[super::workspace_control::GitWorktreeRecord],
+    resolve_repository: F,
+) -> Result<Option<serde_json::Value>>
+where
+    F: FnOnce(
+        &WorkspaceEntry,
+        &'a ExecutionRootEntry,
+    ) -> Result<(&'a WorktreeArtifactMetadata, &'a Path, &'a Path)>,
+{
+    let mut matching = records
+        .iter()
+        .filter(|record| record.path == root.filesystem_path);
+    let live = matching
         .next()
         .context("registered checkout missing from Git inventory")?;
-    ensure!(records.next().is_none(), "ambiguous Git worktree inventory");
+    ensure!(
+        matching.next().is_none(),
+        "ambiguous Git worktree inventory"
+    );
     let difference = if tree.branch_ref != live.branch_ref || tree.detached != live.detached {
         serde_json::json!({"field": "branch_or_detachment"})
     } else if let Some(generation) = &tree.generation {
-        let (_, _, admin) = registered_repository(workspace, root)?;
+        let (_, _, admin) = resolve_repository(workspace, root)?;
         let checkout_birth = birth(&root.filesystem_path)?;
         if checkout_birth != generation.checkout_birth {
             serde_json::json!({"field": "checkout_birth", "registered": generation.checkout_birth, "live": checkout_birth})
@@ -660,6 +712,405 @@ pub(super) fn archive_absent_with_task(
     require_double_absent(workspace, root)?;
     db.execution_root_entries()
         .archive_worktree_if_current_with_task(root, finishing_task)
+}
+
+struct CachedAnchorIdentity {
+    anchor_handle: same_file::Handle,
+    git_common_dir: PathBuf,
+    common_handle: same_file::Handle,
+}
+
+struct CachedWorktreeInventory {
+    anchor_handle: same_file::Handle,
+    kind: CachedWorktreeInventoryKind,
+}
+
+enum CachedWorktreeInventoryKind {
+    NulDelimited(HashSet<PathBuf>),
+    LegacyLineDelimited(HashSet<Vec<u8>>),
+}
+
+struct CachedPorcelainRecords {
+    anchor_handle: same_file::Handle,
+    records: Vec<super::workspace_control::GitWorktreeRecord>,
+}
+
+/// Request-scoped read-only Git inventory cache for `workspace reconcile`
+/// preview only. Never shared across requests and never used on `--apply`.
+pub(crate) struct PreviewWorktreeEvidence {
+    supports_porcelain_z: Option<bool>,
+    anchor_identities: HashMap<PathBuf, std::result::Result<CachedAnchorIdentity, String>>,
+    worktree_inventories: HashMap<PathBuf, std::result::Result<CachedWorktreeInventory, String>>,
+    porcelain_records: HashMap<PathBuf, std::result::Result<CachedPorcelainRecords, String>>,
+}
+
+impl PreviewWorktreeEvidence {
+    pub(crate) fn new() -> Self {
+        Self {
+            supports_porcelain_z: None,
+            anchor_identities: HashMap::new(),
+            worktree_inventories: HashMap::new(),
+            porcelain_records: HashMap::new(),
+        }
+    }
+
+    fn registered_layout<'a>(
+        &mut self,
+        workspace: &WorkspaceEntry,
+        root: &'a ExecutionRootEntry,
+    ) -> Result<(&'a WorktreeArtifactMetadata, &'a Path, &'a Path)> {
+        ensure!(
+            root.workspace_id == workspace.workspace_id
+                && root.root_kind == WorkspaceProjectionKind::GitWorktreeRoot
+                && root.filesystem_path != workspace.workspace_anchor,
+            "not a linked root in the registered workspace"
+        );
+        let worktree = root
+            .worktree
+            .as_ref()
+            .context("missing worktree registration")?;
+        let common = worktree
+            .git_common_dir
+            .as_deref()
+            .context("unknown repository identity")?;
+        let admin = worktree
+            .git_dir
+            .as_deref()
+            .context("unknown linked worktree Git directory")?;
+        validate_layout(common, admin)?;
+        ensure!(
+            ordinary_directory(&workspace.workspace_anchor)?.is_some()
+                && ordinary_directory(common)?.is_some(),
+            "registered repository is unavailable or changed"
+        );
+        let anchor_key = &workspace.workspace_anchor;
+        if !self.anchor_identities.contains_key(anchor_key) {
+            let probed = (|| -> Result<CachedAnchorIdentity> {
+                let anchor_handle = same_file::Handle::from_path(anchor_key)?;
+                ensure!(
+                    git_path(anchor_key, "--show-toplevel")? == *anchor_key,
+                    "registered repository is unavailable or changed"
+                );
+                let git_common_dir = git_path(anchor_key, "--git-common-dir")?;
+                ensure!(
+                    ordinary_directory(&git_common_dir)?.is_some(),
+                    "registered repository is unavailable or changed"
+                );
+                let common_handle = same_file::Handle::from_path(&git_common_dir)?;
+                Ok(CachedAnchorIdentity {
+                    anchor_handle,
+                    git_common_dir,
+                    common_handle,
+                })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            self.anchor_identities.insert(anchor_key.clone(), probed);
+        }
+        let cached = match self.anchor_identities.get(anchor_key) {
+            Some(Ok(cached)) => cached,
+            Some(Err(message)) => bail!("{message}"),
+            None => unreachable!("anchor identity inserted above"),
+        };
+        let live_anchor = same_file::Handle::from_path(anchor_key)?;
+        let live_common = same_file::Handle::from_path(common)?;
+        ensure!(
+            live_anchor == cached.anchor_handle
+                && cached.git_common_dir == common
+                && live_common == cached.common_handle,
+            "registered repository is unavailable or changed"
+        );
+        Ok((worktree, common, admin))
+    }
+
+    fn registered_repository<'a>(
+        &mut self,
+        workspace: &WorkspaceEntry,
+        root: &'a ExecutionRootEntry,
+    ) -> Result<(&'a WorktreeArtifactMetadata, &'a Path, &'a Path)> {
+        let (worktree, common, admin) = self.registered_layout(workspace, root)?;
+        if let Some(generation) = &worktree.generation {
+            ensure!(
+                birth(common)? == generation.repository_birth,
+                "registered repository generation has changed"
+            );
+        }
+        Ok((worktree, common, admin))
+    }
+
+    fn inventory_contains(
+        &mut self,
+        workspace: &WorkspaceEntry,
+        path: &Path,
+        admin: &Path,
+    ) -> Result<bool> {
+        let anchor_key = &workspace.workspace_anchor;
+        if !self.worktree_inventories.contains_key(anchor_key) {
+            let probed = self
+                .probe_worktree_inventory(workspace)
+                .map_err(|error| format!("{error:#}"));
+            self.worktree_inventories.insert(anchor_key.clone(), probed);
+        }
+        let cached = match self.worktree_inventories.get(anchor_key) {
+            Some(Ok(cached)) => cached,
+            Some(Err(message)) => bail!("{message}"),
+            None => unreachable!("worktree inventory inserted above"),
+        };
+        let live_anchor = same_file::Handle::from_path(anchor_key)?;
+        ensure!(
+            live_anchor == cached.anchor_handle,
+            "registered repository is unavailable or changed"
+        );
+        match &cached.kind {
+            CachedWorktreeInventoryKind::NulDelimited(paths) => Ok(paths.contains(path)),
+            CachedWorktreeInventoryKind::LegacyLineDelimited(paths) => {
+                ensure!(
+                    plain_path(path),
+                    "legacy Git cannot unambiguously report the registered path"
+                );
+                let found = paths.contains(path.as_os_str().as_encoded_bytes());
+                if found
+                    && ordinary_directory(admin)?.is_some()
+                    && ordinary_directory(path)?.is_some()
+                {
+                    verify_legacy_backlink(path, admin)?;
+                }
+                Ok(found)
+            }
+        }
+    }
+
+    fn probe_worktree_inventory(
+        &mut self,
+        workspace: &WorkspaceEntry,
+    ) -> Result<CachedWorktreeInventory> {
+        let kind = if self.supports_porcelain_z == Some(false) {
+            CachedWorktreeInventoryKind::LegacyLineDelimited(fetch_legacy_worktree_inventory(
+                workspace,
+            )?)
+        } else {
+            let output = run_git(
+                &workspace.workspace_anchor,
+                &["worktree", "list", "--porcelain", "-z"],
+            )?;
+            if is_unknown_porcelain_z_error(&output) {
+                self.supports_porcelain_z = Some(false);
+                CachedWorktreeInventoryKind::LegacyLineDelimited(fetch_legacy_worktree_inventory(
+                    workspace,
+                )?)
+            } else {
+                let paths = parse_nul_worktree_inventory(workspace, output)?;
+                self.supports_porcelain_z = Some(true);
+                CachedWorktreeInventoryKind::NulDelimited(paths)
+            }
+        };
+        let anchor_handle = same_file::Handle::from_path(&workspace.workspace_anchor)?;
+        Ok(CachedWorktreeInventory {
+            anchor_handle,
+            kind,
+        })
+    }
+
+    pub(crate) fn checkout_mismatch(
+        &mut self,
+        workspace: &WorkspaceEntry,
+        root: &ExecutionRootEntry,
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(tree) = root.worktree.as_ref() else {
+            return Ok(None);
+        };
+        let anchor_key = &workspace.workspace_anchor;
+        if !self.porcelain_records.contains_key(anchor_key) {
+            let probed = (|| -> Result<CachedPorcelainRecords> {
+                let inventory = git(anchor_key, &["worktree", "list", "--porcelain"])?;
+                let records = super::workspace_control::parse_git_worktree_records(
+                    std::str::from_utf8(&inventory)?,
+                )?;
+                let anchor_handle = same_file::Handle::from_path(anchor_key)?;
+                Ok(CachedPorcelainRecords {
+                    anchor_handle,
+                    records,
+                })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            self.porcelain_records.insert(anchor_key.clone(), probed);
+        }
+        let records = match self.porcelain_records.get(anchor_key) {
+            Some(Ok(cached)) => {
+                let live_anchor = same_file::Handle::from_path(anchor_key)?;
+                ensure!(
+                    live_anchor == cached.anchor_handle,
+                    "registered repository is unavailable or changed"
+                );
+                cached.records.clone()
+            }
+            Some(Err(message)) => bail!("{message}"),
+            None => unreachable!("porcelain records inserted above"),
+        };
+        checkout_mismatch_from_records(workspace, root, tree, &records, |workspace, root| {
+            self.registered_repository(workspace, root)
+        })
+    }
+
+    pub(crate) fn require_double_absent(
+        &mut self,
+        workspace: &WorkspaceEntry,
+        root: &ExecutionRootEntry,
+    ) -> Result<()> {
+        ensure!(
+            has_registered_repository_identity(root),
+            "{REPOSITORY_IDENTITY_UNPROVEN}"
+        );
+        ensure!(
+            ordinary_directory(&root.filesystem_path)?.is_none(),
+            "a directory entry still exists at the registered path"
+        );
+        let (worktree, _, admin) = self.registered_repository(workspace, root)?;
+        ensure!(
+            !has_legacy_removal_intent(worktree),
+            "historical removal intent has no generation evidence"
+        );
+        if let Some(intent) = &worktree.removal_intent {
+            ensure!(
+                worktree
+                    .generation
+                    .as_ref()
+                    .is_some_and(|generation| &generation.token == intent),
+                "removal intent generation mismatch"
+            );
+        }
+        ensure!(
+            !self.inventory_contains(workspace, &root.filesystem_path, admin)?
+                && ordinary_directory(admin)?.is_none(),
+            "Git still knows the registered path or administrative directory"
+        );
+        // Recheck the filesystem side after reading the Git inventory.
+        ensure!(
+            ordinary_directory(&root.filesystem_path)?.is_none(),
+            "registered path reappeared during inspection"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn require_legacy_absence(
+        &mut self,
+        workspaces: &[WorkspaceEntry],
+        root: &ExecutionRootEntry,
+    ) -> Result<()> {
+        ensure!(
+            path_is_absent(root)?
+                && workspaces.iter().any(|workspace| {
+                    workspace.workspace_id == root.workspace_id
+                        && workspace.workspace_kind.as_deref() != Some("agent_home")
+                }),
+            "legacy path is not absent"
+        );
+        if let Some(tree) = &root.worktree {
+            ensure!(
+                tree.generation.is_none()
+                    && tree.removal_intent.is_none()
+                    && !has_legacy_removal_intent(tree),
+                "incomplete generation or removal intent"
+            );
+            if let Some(admin) = &tree.git_dir {
+                ensure!(
+                    ordinary_directory(admin)?.is_none(),
+                    "worktree administration still exists"
+                );
+            }
+        }
+        for workspace in workspaces {
+            if workspace.workspace_kind.as_deref() == Some("agent_home") {
+                continue;
+            }
+            ensure!(
+                !self.inventory_contains(
+                    workspace,
+                    &root.filesystem_path,
+                    &root.filesystem_path
+                )?,
+                "a Git inventory still lists this checkout"
+            );
+        }
+        ensure!(
+            path_is_absent(root)?,
+            "registered path reappeared during inspection"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_hooks {
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct RecordedGitCall {
+        pub(crate) path: PathBuf,
+        pub(crate) args: Vec<String>,
+    }
+
+    type ObserverEntry = (usize, PathBuf, Arc<Mutex<Vec<RecordedGitCall>>>);
+
+    fn observers() -> &'static Mutex<Vec<ObserverEntry>> {
+        static OBSERVERS: OnceLock<Mutex<Vec<ObserverEntry>>> = OnceLock::new();
+        OBSERVERS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(crate) struct GitCallRecorder {
+        id: usize,
+        calls: Arc<Mutex<Vec<RecordedGitCall>>>,
+    }
+
+    impl GitCallRecorder {
+        pub(crate) fn under(prefix: impl Into<PathBuf>) -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            observers().lock().unwrap_or_else(|e| e.into_inner()).push((
+                id,
+                prefix.into(),
+                Arc::clone(&calls),
+            ));
+            Self { id, calls }
+        }
+
+        pub(crate) fn snapshot(&self) -> Vec<RecordedGitCall> {
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        pub(crate) fn clear(&self) {
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    impl Drop for GitCallRecorder {
+        fn drop(&mut self) {
+            observers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(id, _, _)| *id != self.id);
+        }
+    }
+
+    pub(super) fn record(path: &Path, args: &[&str]) {
+        let observers = observers().lock().unwrap_or_else(|e| e.into_inner());
+        for (_, prefix, calls) in observers.iter() {
+            if path.starts_with(prefix) {
+                calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(RecordedGitCall {
+                        path: path.to_path_buf(),
+                        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+                    });
+            }
+        }
+    }
 }
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
