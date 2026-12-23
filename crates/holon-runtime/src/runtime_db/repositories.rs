@@ -2519,6 +2519,70 @@ impl AgentDeletionRepository<'_> {
         )
     }
 
+    /// Only explicit recreation can supersede a completed repair. None means
+    /// the proof is current; the identity replacement still runs its full audit.
+    pub(crate) fn check_recreation_cleanup(
+        &self,
+        tombstone: &AgentIdentityRecord,
+    ) -> Result<Option<(AgentDeletionJob, bool)>> {
+        const RECREATION_REPAIR: &str = "agent_create_proof_repair";
+        let agent_id = &tombstone.agent_id;
+        let result = self.db.transaction(|tx| {
+            let (id, status, phase, payload): (String, String, String, String) = tx
+                .query_row(
+                    "SELECT deletion_id, status, phase, payload_json
+                     FROM agent_deletion_jobs WHERE agent_id = ?1",
+                    [agent_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .context("missing or unreadable deletion job")?;
+            let job: AgentDeletionJob =
+                serde_json::from_str(&payload).context("unreadable deletion job")?;
+            anyhow::ensure!(
+                job.agent_id == *agent_id
+                    && job.deletion_id == id
+                    && enum_string(&job.status)? == status
+                    && enum_string(&job.phase)? == phase
+                    && job.created_at >= tombstone.created_at
+                    && (job.mode != AgentDeletionMode::CleanupRepair
+                        || job.expected_identity_revision == tombstone.revision),
+                "deletion job does not match the deleted incarnation"
+            );
+            if job.status != AgentDeletionStatus::Completed {
+                return Ok(Some((job, false)));
+            }
+            if !super::agent_deletion_cleanup::recreation_needs_repair_tx(tx, tombstone)? {
+                return Ok(None);
+            }
+            // The latest job is also the durable one-shot receipt. Do not
+            // spin if a completed explicit repair still cannot prove cleanup.
+            anyhow::ensure!(
+                job.mode != AgentDeletionMode::CleanupRepair
+                    || job.requested_by != RECREATION_REPAIR,
+                "private history proof still missing or incomplete after recreation repair"
+            );
+            tx.execute(
+                "DELETE FROM agent_deletion_jobs WHERE agent_id = ?1 AND deletion_id = ?2",
+                params![agent_id, id],
+            )?;
+            let (_, repair, created) = ensure_agent_deletion_tx(
+                tx,
+                &AgentDeletionRequest {
+                    agent_id: agent_id.clone(),
+                    admission: AgentDeletionAdmission::ExpectedRevision(tombstone.revision),
+                    requested_by: RECREATION_REPAIR.to_owned(),
+                    cascade_supervised_children: false,
+                },
+            )
+            .context("could not admit recreation repair")?;
+            Ok(Some((repair, created)))
+        })?;
+        if matches!(result, Some((_, true))) {
+            self.db.evidence_cache().evict_agent(agent_id);
+        }
+        Ok(result)
+    }
+
     pub fn begin(
         &self,
         agent_id: &str,

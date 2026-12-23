@@ -664,38 +664,35 @@ impl RuntimeHost {
                 && current.status == AgentRegistryStatus::Deleted,
             "agent_reincarnation_rejected: tombstone changed while reserving owners"
         );
-        let job = self
+        match self
             .runtime_db()
             .agent_deletions()
-            .latest_for_agent(&agent_id)?;
-        let completed = matches!(
-            job.as_ref(),
-            Some(job) if job.status == AgentDeletionStatus::Completed
-        );
-        if !completed {
-            return Err(named_agent_deletion_incomplete_error(
-                &agent_id,
-                job.as_ref(),
-            ));
-        }
-        if !crate::runtime_db::agent_deletion_cleanup::private_history_purge_proof_is_current(
-            self.runtime_db(),
-            &agent_id,
-            tombstone.incarnation,
-        ) {
-            let (_, repair_job, created) = self.runtime_db().agent_deletions().begin(
-                &agent_id,
-                tombstone.revision,
-                "agent_create_cleanup_repair",
-                false,
-            )?;
-            if created {
+            .check_recreation_cleanup(&tombstone)
+        {
+            Ok(None) => {}
+            Ok(Some((job, true))) => {
                 self.notify_deletion_coordinator();
+                return Err(named_agent_cleanup_repair_started_error(&agent_id, &job));
             }
-            return Err(named_agent_cleanup_repair_started_error(
-                &agent_id,
-                &repair_job,
-            ));
+            Ok(Some((job, false))) => {
+                return Err(named_agent_deletion_incomplete_error(&agent_id, Some(&job)));
+            }
+            Err(reason) => {
+                return Err(ToolError::new(
+                    "deletion_incomplete",
+                    format!("agent {agent_id} cannot be recreated: {reason}"),
+                )
+                .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
+                .with_details(json!({
+                    "agent_id": agent_id,
+                    "incarnation": tombstone.incarnation,
+                    "repair_admitted": false,
+                }))
+                .with_recovery_hint(
+                    "inspect the agent delete-status and have an operator verify the deletion job, cleanup proof and ownership before retrying create",
+                )
+                .into());
+            }
         }
         let normalized_name = requested_name
             .map(|name| {

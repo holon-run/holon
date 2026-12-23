@@ -121,3 +121,7 @@ mod task_stop_phase_tests;
 #[cfg(holon_lib_test_shard = "d")]
 #[path = "task_stop_supervisor_tests.rs"]
 mod task_stop_supervisor_tests;
+
+#[cfg(holon_lib_test_shard = "d")]
+#[path = "cleanup_repair_tests.rs"]
+mod cleanup_repair_tests;
