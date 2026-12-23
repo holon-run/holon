@@ -84,6 +84,7 @@ fn write_test_package(
         summary: "Official GitHub MCP".to_owned(),
         protocol: "mcp".to_owned(),
         base_url: String::new(),
+        api_schema: None,
         auth_type: String::new(),
         auth: None,
         mcp: Some(McpPackageSpec {
@@ -94,6 +95,7 @@ fn write_test_package(
             credentials: Vec::new(),
             permissions: Vec::new(),
         }),
+        remote_mcp: None,
         capabilities: vec!["mcp".to_owned(), "mcp-stdio".to_owned()],
         description: None,
         files: vec![LockFileEntry {
@@ -277,6 +279,7 @@ fn effective_config_digest_covers_registry_and_stdio_and_ignores_tool_session_sc
             id: "github-mcp".to_owned(),
             version: "1.0.0".to_owned(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
+            mcp_transport: None,
             config: BTreeMap::new(),
             allow_launch: true,
         },
@@ -319,6 +322,7 @@ fn effective_config_digest_covers_registry_and_stdio_and_ignores_tool_session_sc
         id: "github-mcp".to_owned(),
         version: "1.0.0".to_owned(),
         protocol: Some(ConnectorPackageProtocol::Mcp),
+        mcp_transport: None,
         config: BTreeMap::new(),
         allow_launch: true,
     };
@@ -333,6 +337,7 @@ fn effective_config_digest_covers_registry_and_stdio_and_ignores_tool_session_sc
         id: "other-mcp".to_owned(),
         version: "1.0.0".to_owned(),
         protocol: Some(ConnectorPackageProtocol::Mcp),
+        mcp_transport: None,
         config: BTreeMap::new(),
         allow_launch: true,
     };

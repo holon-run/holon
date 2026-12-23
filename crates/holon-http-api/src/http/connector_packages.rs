@@ -16,8 +16,8 @@ use super::{
 use crate::config::{normalize_credential_profile_id, PersistedConfigTransaction};
 use crate::config::{
     ConnectorBindingConfigFile, ConnectorConfigFile, ConnectorInstanceConfigFile,
-    ConnectorPackageProtocol, ConnectorPackageSource, ConnectorTransportConfigFile,
-    HttpConnectorAuth,
+    ConnectorPackageMcpTransport, ConnectorPackageProtocol, ConnectorPackageSource,
+    ConnectorTransportConfigFile, HttpConnectorAuth,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -107,6 +107,10 @@ pub struct CatalogFilter {
 pub struct CatalogListResponse {
     pub origin: String,
     pub connectors: Vec<CatalogConnectorRow>,
+    /// Present when all entries in the catalog use newer protocols or MCP
+    /// transports unknown to this client build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -124,11 +128,15 @@ pub struct CatalogVersionRow {
     pub version: String,
     pub protocol: String,
     pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_schema: Option<String>,
     pub auth_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_auth: Option<PackageHttpAuth>,
     pub capabilities: Vec<String>,
     pub operations: Vec<CatalogOperationRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -349,6 +357,7 @@ fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnec
                     version: entry.version.clone(),
                     protocol: entry.protocol.clone(),
                     base_url: entry.base_url.clone(),
+                    api_schema: entry.api_schema.clone(),
                     auth_type: entry.auth_type().to_owned(),
                     http_auth: entry
                         .auth
@@ -364,7 +373,8 @@ fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnec
                             operation_id: operation.operation_id.clone(),
                         })
                         .collect(),
-                    transport: entry.mcp.as_ref().map(|m| m.transport.clone()),
+                    methods: entry.methods.clone(),
+                    transport: entry.mcp_transport().map(str::to_owned),
                     command: entry.mcp.as_ref().map(|m| m.command.clone()),
                     args: entry.mcp.as_ref().map(|m| m.args.clone()),
                     config: entry
@@ -381,7 +391,14 @@ fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnec
                         .mcp
                         .as_ref()
                         .filter(|m| !m.permissions.is_empty())
-                        .map(|m| m.permissions.clone()),
+                        .map(|m| m.permissions.clone())
+                        .or_else(|| {
+                            entry
+                                .remote_mcp
+                                .as_ref()
+                                .filter(|m| !m.permissions.is_empty())
+                                .map(|m| m.permissions.clone())
+                        }),
                 })
                 .collect(),
         })
@@ -405,9 +422,29 @@ pub(super) async fn catalog_index(
     let index = packages::fetch_catalog_index(&http, &origin)
         .await
         .map_err(catalog_error)?;
+    if let Some(id) = filter.id.as_deref() {
+        if index.skipped_unsupported.contains_key(id) {
+            let err = index
+                .connector(id)
+                .expect_err("skipped unsupported id must error");
+            return Err(bad_request(err.to_string()));
+        }
+    }
+    let connectors = catalog_rows(&index, filter.id.as_deref());
+    let upgrade_notice =
+        if filter.id.is_none() && connectors.is_empty() && !index.skipped_unsupported.is_empty() {
+            Some(
+                "No compatible connector packages are available in this catalog for your current \
+             Holon version; upgrade Holon to use newer protocols or MCP transports."
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
     Ok(Json(CatalogListResponse {
         origin: origin.clone(),
-        connectors: catalog_rows(&index, filter.id.as_deref()),
+        connectors,
+        upgrade_notice,
     }))
 }
 
@@ -487,11 +524,14 @@ fn summary_from_lock(lock: &PackageLock) -> InstalledPackageSummary {
         name: lock.name.clone(),
         summary: lock.summary.clone(),
         protocol: lock.protocol.clone(),
+        transport: lock.mcp_transport_str().map(str::to_owned),
         base_url: lock.base_url.clone(),
+        api_schema: lock.api_schema.clone(),
         auth_type: lock.auth_type.clone(),
         http_auth: lock.http_auth(),
         capabilities: lock.capabilities.clone(),
         mcp: lock.mcp.clone(),
+        remote_mcp: lock.remote_mcp.clone(),
         files: lock.files.len(),
         installed_at: Some(lock.installed_at),
         lock_error: None,
@@ -841,7 +881,7 @@ fn required_confirmations(
     instance: &ConnectorInstanceConfigFile,
     target_lock: &PackageLock,
 ) -> ConfirmationsRequired {
-    if target_lock.is_mcp() {
+    if target_lock.is_mcp_stdio() {
         let needs_binding_reconfirm = (diff.command_change.is_some()
             || diff.permissions_change.is_some()
             || diff.credential_slots_change.is_some())
@@ -874,6 +914,32 @@ fn required_confirmations(
             bindings,
         };
     }
+    if target_lock.is_remote_mcp() || target_lock.is_graphql() {
+        // Dynamic-toolset remote packages cannot diff a static operation list,
+        // so switching versions while bindings exist requires explicit
+        // confirmation of every affected bound agent.
+        let bindings: Vec<String> = diff
+            .bindings
+            .iter()
+            .map(|binding| binding.agent_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        return ConfirmationsRequired {
+            target: false,
+            auth: false,
+            credential: target_lock.auth_type != "none" && instance.credential_profile.is_none(),
+            allow_operations: Vec::new(),
+            command: false,
+            permissions: diff
+                .permissions_change
+                .as_ref()
+                .map(|change| change.to.clone())
+                .unwrap_or_default(),
+            credentials: false,
+            bindings,
+        };
+    }
     ConfirmationsRequired {
         target: false,
         auth: false,
@@ -893,7 +959,7 @@ fn verify_confirmations(
     request: &PackageSwitchRequest,
 ) -> Result<(), String> {
     let required_flags = required_confirmations(diff, instance, target_lock);
-    if target_lock.is_mcp() {
+    if target_lock.is_mcp_stdio() {
         if let Some(change) = &diff.command_change {
             let command_ok = request.confirm_command.as_deref() == Some(change.to_command.as_str());
             let args_ok = request.confirm_args.as_deref() == Some(change.to_args.as_slice());
@@ -969,6 +1035,41 @@ fn verify_confirmations(
     if required_flags.credential && request.credential.is_none() {
         return Err("pass credential with a compatible profile id".to_owned());
     }
+    if target_lock.is_remote_mcp() || target_lock.is_graphql() {
+        if let Some(change) = &diff.permissions_change {
+            let expected: BTreeSet<&str> = change.to.iter().map(String::as_str).collect();
+            let provided: BTreeSet<&str> = request
+                .confirm_permissions
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if expected != provided {
+                return Err(format!(
+                    "permissions change from {:?} to {:?}; re-confirm exact target permissions \
+                     with confirm_permissions",
+                    change.from, change.to
+                ));
+            }
+        }
+        if !required_flags.bindings.is_empty() {
+            let expected: BTreeSet<&str> =
+                required_flags.bindings.iter().map(String::as_str).collect();
+            let provided: BTreeSet<&str> = request
+                .confirm_bindings
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if expected != provided {
+                let missing: Vec<&str> = expected.difference(&provided).copied().collect();
+                let unexpected: Vec<&str> = provided.difference(&expected).copied().collect();
+                return Err(format!(
+                    "confirm_bindings must re-confirm every affected agent binding for dynamic \
+                     toolset switch (required {expected:?}, missing {missing:?}, unexpected {unexpected:?})"
+                ));
+            }
+        }
+        return Ok(());
+    }
     let required: BTreeSet<&str> = diff
         .newly_covered_operations
         .iter()
@@ -1022,7 +1123,7 @@ pub(super) fn lock_and_validate_credential_profile(
         }
     };
     lock.validate_credential(profile.as_ref())?;
-    if lock.is_mcp() {
+    if lock.is_mcp_stdio() {
         let mcp_spec = lock.mcp_spec()?;
         let config = match &instance.transport {
             ConnectorTransportConfigFile::Package { config, .. } => config,
@@ -1204,11 +1305,19 @@ async fn switch_package(
             current.package_id, current_package.lock.protocol, target.0.protocol
         )));
     }
+    if current_package.lock.mcp_transport() != target.0.mcp_transport() {
+        return Err(bad_request(format!(
+            "cannot switch MCP package '{}' across transports ({:?} -> {:?})",
+            current.package_id,
+            current_package.lock.mcp_transport_str(),
+            target.0.mcp_transport_str()
+        )));
+    }
 
     // Preview only a local snapshot. Commit still validates the selected ID
     // under the store lock, even if the snapshot was compatible.
     let mut needs_replacement = false;
-    if !target.0.is_mcp()
+    if !target.0.is_mcp_stdio()
         && target.0.auth_type != "none"
         && (!request.confirm || request.credential.is_none())
     {
@@ -1445,6 +1554,14 @@ fn commit_package_switch(
             current_lock.id, current_lock.protocol, target_lock.protocol
         )));
     }
+    if current_lock.mcp_transport() != target_lock.mcp_transport() {
+        return Err(bad_request(format!(
+            "cannot switch MCP package '{}' across transports ({:?} -> {:?})",
+            current_lock.id,
+            current_lock.mcp_transport_str(),
+            target_lock.mcp_transport_str()
+        )));
+    }
     let existing_config = existing_config.clone();
     let existing_allow_launch = *existing_allow_launch;
     // Recompute the diff under the write lock: a concurrent binding change
@@ -1468,7 +1585,7 @@ fn commit_package_switch(
         .instances
         .get_mut(connector_id)
         .expect("checked above");
-    if target_lock.is_mcp() {
+    if target_lock.is_mcp_stdio() {
         let target_mcp = target_lock.mcp_spec().map_err(package_edit_error)?;
         if target_mcp.credentials.is_empty() && request.credential.is_none() {
             instance.credential_profile = None;
@@ -1498,6 +1615,7 @@ fn commit_package_switch(
             id: current_lock.id.clone(),
             version: target_lock.version.clone(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
+            mcp_transport: None,
             config: next_config,
             allow_launch: next_allow_launch,
         };
@@ -1552,11 +1670,22 @@ fn commit_package_switch(
                 .to_owned(),
         );
     }
+    let next_protocol = if target_lock.is_openapi() {
+        None
+    } else {
+        Some(target_lock.package_protocol().map_err(package_edit_error)?)
+    };
+    let next_mcp_transport = if target_lock.is_remote_mcp() {
+        Some(ConnectorPackageMcpTransport::StreamableHttp)
+    } else {
+        None
+    };
     instance.transport = ConnectorTransportConfigFile::Package {
         source: current_lock.source,
         id: current_lock.id.clone(),
         version: target_lock.version.clone(),
-        protocol: None,
+        protocol: next_protocol,
+        mcp_transport: next_mcp_transport,
         config: BTreeMap::new(),
         allow_launch: false,
     };
@@ -1574,6 +1703,8 @@ fn commit_package_switch(
         "package_id": current_lock.id,
         "from_version": current_lock.version,
         "to_version": target_lock.version,
+        "tools_unknown": diff.tools_unknown,
+        "schema_change": diff.schema_change,
         "newly_covered_operations": diff.newly_covered_operations,
     });
     let final_diff = diff.clone();
@@ -1594,5 +1725,7 @@ fn commit_package_switch(
 
 #[cfg(test)]
 mod mcp_stdio_tests;
+#[cfg(test)]
+mod multi_protocol_tests;
 #[cfg(test)]
 mod tests;

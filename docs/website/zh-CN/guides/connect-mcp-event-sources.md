@@ -52,6 +52,8 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 - **干净的声明式环境：** MCP stdio 包实例以干净环境启动：仅包含最小平台基础变量（`HOME`、`PATH`、`SHELL`、`TERM`、`USER` 等用于解析命令的变量）、连接器受管临时目录，以及声明的 config 与凭据 env 映射。Holon 绝不读取同名的父 shell 环境变量，因此即使父 shell 设置了同名变量，缺少必需的凭据或配置值也会失败关闭。手动 `stdio` 连接器仍保留继承 shell 环境的行为。
 - **升级、回滚与卸载：** `holon config connector upgrade <connector_id> --to <ver>`（或 `--latest`）与 `holon config connector rollback <connector_id> --to <ver>` 会先预览差异（命令/参数、权限、凭据映射与 config）。使用 `--confirm` 以及任何必需的确认参数（`--confirm-command <COMMAND>`、按精确顺序重复的 `--confirm-arg <ARG>`、`--confirm-permission <PERMISSION>`、`--confirm-credentials`、存在绑定时使用的 `--confirm-binding <AGENT_ID>`）加可选 `--config KEY=VALUE` 提交。更改命令、参数、config、凭据映射或 profile、权限的切换会重置启动审批；再次审批启动后才能同步。只要仍有实例引用该版本，`uninstall` 就会被阻止，且永不删除凭据 profile。
 
+- **远程 MCP 包（`transport: streamable_http`）：** 目录契约同时支持远程 MCP 包（`protocol: mcp`、`transport: streamable_http`、`baseUrl`、`auth: none | bearer`、`permissions: [tools]`，精确能力 `mcp`、`mcp-streamable-http`）。与 MCP stdio 包不同，远程 MCP 包不得声明 `command`、`args`、`config` 或 `credentials` 槽位，绝不启动本地子进程，也不走 `allow_launch` / `approve-launch` 流程。`bearer` 认证绑定仅含 token 的 `bearer_token` profile，并保留 MCP 对绑定 HTTP 目标凭据（`http_binding`）的拒绝。首版远程 MCP 包仅声明 `permissions: [tools]`，不包含事件订阅。切换版本时标明 `tools_unknown: true`，存在活跃绑定时要求对每个受影响绑定显式传入 `--confirm-binding <AGENT_ID>`，并驱逐旧会话与发现缓存。
+
 全部包命令与确认参数见 [CLI 参考：连接器包](/zh-CN/reference/cli.md#连接器包)。
 
 ## 前置条件

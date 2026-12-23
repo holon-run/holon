@@ -56,15 +56,50 @@ pub(super) async fn discover(
         }
         ConnectorTransportConfigFile::Package { .. } => {
             let package = package.expect("package verified during credential validation");
-            let document = package_openapi_document(&package).await?;
-            let (client, snapshot) = snapshot_client(
-                id,
-                UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
-                    .with_timeout(timeout),
-                &document,
-            )
-            .await?;
-            (client, Some(snapshot), Some(document))
+            match package.lock.protocol.as_str() {
+                "openapi3" => {
+                    let document = package_openapi_document(&package).await?;
+                    let (client, snapshot) = snapshot_client(
+                        id,
+                        UxcClientOptions::new(
+                            ClientProtocol::OpenApi,
+                            package.lock.base_url.as_str(),
+                        )
+                        .with_timeout(timeout),
+                        &document,
+                    )
+                    .await?;
+                    (client, Some(snapshot), Some(document))
+                }
+                "graphql" => (
+                    checked_client(
+                        id,
+                        UxcClientOptions::new(
+                            ClientProtocol::GraphQl,
+                            package.lock.base_url.as_str(),
+                        )
+                        .with_timeout(timeout)
+                        .with_auth(auth),
+                    )?,
+                    None,
+                    None,
+                ),
+                "jsonrpc" => {
+                    let schema = package_openrpc_document(&package).await?;
+                    let (client, snapshot) = snapshot_client(
+                        id,
+                        UxcClientOptions::new(
+                            ClientProtocol::JsonRpc,
+                            package.lock.base_url.as_str(),
+                        )
+                        .with_timeout(timeout),
+                        &schema,
+                    )
+                    .await?;
+                    (client, Some(snapshot), None)
+                }
+                _ => return Err(McpError::Configuration.into()),
+            }
         }
         ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
             let (client, snapshot) =
@@ -149,21 +184,65 @@ pub(super) async fn invoke(
             (client, Some(snapshot))
         }
         ConnectorTransportConfigFile::Package { .. } => {
-            openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
             let package = package.expect("package verified during credential validation");
-            let document = package_openapi_document(&package).await?;
-            validate_openapi_operation(
-                &document,
-                tool,
-                &credential_header_names(&auth, Some(&package))?,
-            )
-            .map_err(McpHostError::InvalidArguments)?;
-            let options =
-                UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
+            match package.lock.protocol.as_str() {
+                "openapi3" => {
+                    openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
+                    let document = package_openapi_document(&package).await?;
+                    validate_openapi_operation(
+                        &document,
+                        tool,
+                        &credential_header_names(&auth, Some(&package))?,
+                    )
+                    .map_err(McpHostError::InvalidArguments)?;
+                    let options = UxcClientOptions::new(
+                        ClientProtocol::OpenApi,
+                        package.lock.base_url.as_str(),
+                    )
                     .with_timeout(timeout)
                     .with_auth(auth);
-            let (client, snapshot) = snapshot_client(id, options, &document).await?;
-            (client, Some(snapshot))
+                    let (client, snapshot) = snapshot_client(id, options, &document).await?;
+                    (client, Some(snapshot))
+                }
+                "graphql" => {
+                    // Only structured variables, never a raw GraphQL fragment.
+                    if arguments.get("_select").is_some() {
+                        return Err(McpHostError::InvalidArguments(
+                            "raw GraphQL selection overrides are not supported".into(),
+                        ));
+                    }
+                    (
+                        checked_client(
+                            id,
+                            UxcClientOptions::new(
+                                ClientProtocol::GraphQl,
+                                package.lock.base_url.as_str(),
+                            )
+                            .with_timeout(timeout)
+                            .with_auth(auth),
+                        )?,
+                        None,
+                    )
+                }
+                "jsonrpc" => {
+                    let schema = package_openrpc_document(&package).await?;
+                    let methods = super::packages::openrpc_operation_inventory(&schema);
+                    if !methods.contains_key(tool) {
+                        return Err(McpHostError::InvalidArguments(format!(
+                            "method '{tool}' is missing from the checked OpenRPC document"
+                        )));
+                    }
+                    let options = UxcClientOptions::new(
+                        ClientProtocol::JsonRpc,
+                        package.lock.base_url.as_str(),
+                    )
+                    .with_timeout(timeout)
+                    .with_auth(auth);
+                    let (client, snapshot) = snapshot_client(id, options, &schema).await?;
+                    (client, Some(snapshot))
+                }
+                _ => return Err(McpError::Configuration.into()),
+            }
         }
         ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
             let schema = checked_openrpc_document(url, schema_url.as_deref(), timeout).await?;
@@ -282,6 +361,23 @@ async fn package_openapi_document(
                 package.lock.id, package.lock.version
             ))
         })
+}
+
+/// Load the verified local OpenRPC JSON document of an installed `jsonrpc`
+/// package. Offline by construction: never fetches remotely or falls back.
+async fn package_openrpc_document(
+    package: &super::packages::VerifiedPackage,
+) -> Result<Value, McpHostError> {
+    let schema = super::packages::load_package_openrpc_document(package)
+        .await
+        .map_err(|error| {
+            McpHostError::SourceUnavailable(format!(
+                "package {}/{} OpenRPC schema is unreadable: {error}",
+                package.lock.id, package.lock.version
+            ))
+        })?;
+    validate_openrpc_snapshot_origin(package.lock.base_url.as_str(), &schema)?;
+    Ok(schema)
 }
 
 async fn checked_openrpc_document(

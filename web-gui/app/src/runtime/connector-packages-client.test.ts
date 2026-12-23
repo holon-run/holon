@@ -560,4 +560,100 @@ describe("connector package client methods", () => {
       confirm_bindings: ["default"],
     });
   });
+
+  it("maps upgrade_notice, multi-protocol catalog fields, tools_unknown, and schema_change", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/connector-packages/catalog")) {
+        return jsonResponse({
+          origin: "https://holon.run",
+          connectors: [
+            {
+              id: "demo-remote-mcp",
+              name: "Demo Remote MCP",
+              summary: "Remote streamable HTTP MCP",
+              protocol: "mcp",
+              latest_version: "1.0.0",
+              versions: [
+                {
+                  version: "1.0.0",
+                  protocol: "mcp",
+                  transport: "streamable_http",
+                  base_url: "https://mcp.example/v1/mcp",
+                  auth_type: "bearer",
+                  capabilities: ["mcp", "mcp-streamable-http"],
+                  operations: [],
+                  permissions: ["tools"],
+                },
+              ],
+            },
+            {
+              id: "demo-jsonrpc",
+              name: "Demo JSON-RPC",
+              summary: "OpenRPC methods",
+              protocol: "jsonrpc",
+              latest_version: "1.0.0",
+              versions: [
+                {
+                  version: "1.0.0",
+                  protocol: "jsonrpc",
+                  base_url: "https://rpc.example/v1/rpc",
+                  api_schema: "openrpc.json",
+                  auth_type: "none",
+                  capabilities: ["http", "jsonrpc"],
+                  operations: [],
+                  methods: ["math.add", "math.sub"],
+                },
+              ],
+            },
+          ],
+          upgrade_notice: "Upgrade Holon to view newer connector protocols.",
+        });
+      }
+      return jsonResponse({
+        ...planResponse,
+        tools_unknown: true,
+        schema_change: {
+          from_file: "openrpc.json",
+          from_sha256: "aaaa",
+          to_file: "openrpc-v2.json",
+          to_sha256: "bbbb",
+        },
+        confirmations_required: {
+          target: false,
+          auth: false,
+          credential: false,
+          allow_operations: [],
+          bindings: ["agent-1"],
+        },
+      });
+    });
+    const client = createRuntimeClient({ baseUrl: "https://runtime.example", fetchImpl: fetchMock });
+
+    const catalog = await client.getConnectorCatalog();
+    expect(catalog.upgradeNotice).toBe("Upgrade Holon to view newer connector protocols.");
+    expect(catalog.connectors[0].versions[0]).toMatchObject({
+      protocol: "mcp",
+      transport: "streamable_http",
+      permissions: ["tools"],
+    });
+    expect(catalog.connectors[1].versions[0]).toMatchObject({
+      protocol: "jsonrpc",
+      apiSchema: "openrpc.json",
+      methods: ["math.add", "math.sub"],
+    });
+
+    const plan = await client.upgradeConnectorPackage("demo-remote-mcp", {
+      to: "2.0.0",
+      confirm: false,
+    });
+    expect(plan.diff.toolsUnknown).toBe(true);
+    expect(plan.diff.schemaChange).toEqual({
+      fromFile: "openrpc.json",
+      fromSha256: "aaaa",
+      toFile: "openrpc-v2.json",
+      toSha256: "bbbb",
+    });
+    expect(plan.confirmationsRequired?.bindings).toEqual(["agent-1"]);
+  });
 });

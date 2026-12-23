@@ -154,6 +154,7 @@ pub(super) fn effective_github_collection_config_digest(
             id,
             version,
             protocol: Some(ConnectorPackageProtocol::Mcp),
+            mcp_transport: None | Some(holon_config::ConnectorPackageMcpTransport::Stdio),
             config,
             allow_launch: true,
         } => {

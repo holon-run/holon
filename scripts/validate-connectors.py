@@ -33,10 +33,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,12 +52,18 @@ COMMON_MANIFEST_KEYS = {
     "protocol", "icon", "requires",
 }
 OPENAPI_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "apiSchema", "auth"}
-MCP_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {
+MCP_STDIO_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {
     "transport", "command", "args", "config", "credentials", "permissions",
 }
-PROTOCOLS = {"openapi3", "mcp"}
-TRANSPORTS = {"stdio"}
+MCP_STREAMABLE_HTTP_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {
+    "transport", "baseUrl", "auth", "permissions",
+}
+GRAPHQL_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "auth"}
+JSONRPC_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "apiSchema", "auth"}
+PROTOCOLS = {"openapi3", "mcp", "graphql", "jsonrpc"}
+TRANSPORTS = {"stdio", "streamable_http"}
 AUTH_TYPES = {"none", "bearer", "basic", "headers"}
+SIMPLE_AUTH_TYPES = {"none", "bearer"}
 RESERVED_HEADERS = set("""
     host content-length transfer-encoding connection upgrade te trailer proxy-authorization
     accept accept-encoding cookie content-type content-encoding expect keep-alive proxy-connection
@@ -64,7 +72,11 @@ RESERVED_HEADERS = set("""
 RESERVED_FIELDS = {"secret", "material", "token", "username", "password", "access_token", "refresh_token"}
 OPENAPI3_CAPABILITIES = {"http", "openapi3"}
 MCP_CAPABILITIES = {"mcp", "mcp-stdio"}
+MCP_STREAMABLE_HTTP_CAPABILITIES = {"mcp", "mcp-streamable-http"}
+GRAPHQL_CAPABILITIES = {"http", "graphql"}
+JSONRPC_CAPABILITIES = {"http", "jsonrpc"}
 KNOWN_PERMISSIONS = {"tools", "resources", "prompts"}
+REMOTE_MCP_PERMISSIONS = {"tools"}
 CONFIG_TYPES = {"string", "integer", "boolean", "enum"}
 CAPABILITY = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 BASE_URL = re.compile(r"^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$")
@@ -162,9 +174,9 @@ def scan_credentials(node, location: str, allowed_containers=frozenset()) -> Non
             scan_credentials(item, location, allowed_containers)
 
 
-def validate_auth(auth, location: str) -> None:
-    if not isinstance(auth, dict) or not isinstance(auth.get("type"), str) or auth["type"] not in AUTH_TYPES:
-        fail(location, "unsupported auth type")
+def validate_auth(auth, location: str, *, allowed_types=AUTH_TYPES) -> None:
+    if not isinstance(auth, dict) or not isinstance(auth.get("type"), str) or auth["type"] not in allowed_types:
+        fail(location, f"unsupported auth type (allowed: {sorted(allowed_types)})")
     if auth["type"] != "headers":
         if set(auth) != {"type"}:
             fail(location, "unexpected auth field")
@@ -414,44 +426,68 @@ def validate_credential_slots(slots, location: str, seen_env: set[str]) -> None:
             validate_optional_bool(slot["required"], location, f"credential slot '{name}' required", True)
 
 
-def validate_permissions(permissions, location: str) -> None:
+def validate_permissions(permissions, location: str, *, allowed=KNOWN_PERMISSIONS, exact=None) -> None:
     if not isinstance(permissions, list) or not permissions:
         fail(location, "permissions must be a non-empty list")
     seen = set()
     for permission in permissions:
         require_text(permission, location, "permissions item")
-        if permission not in KNOWN_PERMISSIONS:
-            fail(location, f"unknown permission {permission!r} (allowed: {sorted(KNOWN_PERMISSIONS)})")
+        if permission not in allowed:
+            fail(location, f"unknown permission {permission!r} (allowed: {sorted(allowed)})")
         if permission in seen:
             fail(location, f"duplicate permission: {permission}")
         seen.add(permission)
+    if exact is not None and seen != exact:
+        fail(location, f"permissions must equal {sorted(exact)}")
 
 
 def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     location = f"connectors/{connector_id}/{version}/connector.yaml"
     if not isinstance(manifest, dict):
         fail(location, "manifest must be a mapping")
-    if manifest.get("protocol") not in PROTOCOLS:
-        protocol = manifest.get("protocol")
+    protocol = manifest.get("protocol")
+    if protocol not in PROTOCOLS:
         if isinstance(protocol, str) and protocol:
             fail(location, f"unsupported protocol {protocol!r} (allowed: {sorted(PROTOCOLS)})")
         fail(location, f"protocol must be one of {sorted(PROTOCOLS)}")
-    allowed = OPENAPI_MANIFEST_KEYS if manifest["protocol"] == "openapi3" else MCP_MANIFEST_KEYS
-    unknown = sorted(set(manifest) - allowed)
-    if manifest["protocol"] == "mcp" and "plugin" in unknown:
-        fail(
-            location,
-            "legacy MCP package definition using 'plugin' is incompatible with the "
-            "command/args contract; migrate or reinstall an updated package version",
+    transport = manifest.get("transport") if protocol == "mcp" else None
+    if protocol == "mcp":
+        if "plugin" in manifest:
+            fail(
+                location,
+                "legacy MCP package definition using 'plugin' is incompatible with the "
+                "command/args contract; migrate or reinstall an updated package version",
+            )
+        if "transport" not in manifest:
+            fail(location, "missing required field: transport")
+        if transport not in TRANSPORTS:
+            fail(location, f"unsupported transport {transport!r} (allowed: {sorted(TRANSPORTS)})")
+        allowed = (
+            MCP_STDIO_MANIFEST_KEYS
+            if transport == "stdio"
+            else MCP_STREAMABLE_HTTP_MANIFEST_KEYS
         )
+    elif protocol == "openapi3":
+        allowed = OPENAPI_MANIFEST_KEYS
+    elif protocol == "graphql":
+        allowed = GRAPHQL_MANIFEST_KEYS
+    else:
+        allowed = JSONRPC_MANIFEST_KEYS
+    unknown = sorted(set(manifest) - allowed)
     reject_forbidden_keys(unknown, location, "manifest")
     if unknown:
         fail(location, f"unknown manifest fields: {', '.join(unknown)}")
     required = ["formatVersion", "id", "version", "name", "summary", "protocol", "requires"]
-    if manifest["protocol"] == "openapi3":
+    if protocol == "openapi3":
         required += ["baseUrl", "apiSchema", "auth"]
-    else:
+    elif protocol == "mcp" and transport == "stdio":
         required += ["transport", "command", "args"]
+    elif protocol == "mcp" and transport == "streamable_http":
+        required += ["transport", "baseUrl", "auth", "permissions"]
+    elif protocol == "graphql":
+        required += ["baseUrl", "auth"]
+    elif protocol == "jsonrpc":
+        required += ["baseUrl", "apiSchema", "auth"]
     for field in required:
         if field not in manifest:
             fail(location, f"missing required field: {field}")
@@ -467,17 +503,15 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
         fail(location, "version must be a stable three-part number")
     require_text(manifest["name"], location, "name")
     require_text(manifest["summary"], location, "summary")
-    if manifest["protocol"] == "openapi3":
+    if protocol == "openapi3":
         require_text(manifest["baseUrl"], location, "baseUrl")
         if not BASE_URL.match(manifest["baseUrl"]):
             fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
         validate_relative_path(manifest["apiSchema"], location, "apiSchema")
-        if manifest["apiSchema"] == "connector.yaml":
-            fail(location, "apiSchema must not reference the manifest itself")
+        if manifest["apiSchema"] in {"connector.yaml", "package-lock.json"}:
+            fail(location, "apiSchema must not reference the manifest or lock file")
         validate_auth(manifest["auth"], location)
-    else:
-        if manifest["transport"] not in TRANSPORTS:
-            fail(location, f"unsupported transport {manifest['transport']!r} (allowed: {sorted(TRANSPORTS)})")
+    elif protocol == "mcp" and transport == "stdio":
         validate_command_and_args(manifest["command"], manifest["args"], location)
         seen_env: set[str] = set()
         if "config" in manifest:
@@ -486,6 +520,32 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
             validate_credential_slots(manifest["credentials"], location, seen_env)
         if "permissions" in manifest:
             validate_permissions(manifest["permissions"], location)
+    elif protocol == "mcp" and transport == "streamable_http":
+        require_text(manifest["baseUrl"], location, "baseUrl")
+        if not BASE_URL.match(manifest["baseUrl"]):
+            fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
+        validate_auth(manifest["auth"], location, allowed_types=SIMPLE_AUTH_TYPES)
+        validate_permissions(
+            manifest["permissions"],
+            location,
+            allowed=REMOTE_MCP_PERMISSIONS,
+            exact=REMOTE_MCP_PERMISSIONS,
+        )
+    elif protocol == "graphql":
+        require_text(manifest["baseUrl"], location, "baseUrl")
+        if not BASE_URL.match(manifest["baseUrl"]):
+            fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
+        validate_auth(manifest["auth"], location, allowed_types=SIMPLE_AUTH_TYPES)
+    elif protocol == "jsonrpc":
+        require_text(manifest["baseUrl"], location, "baseUrl")
+        if not BASE_URL.match(manifest["baseUrl"]):
+            fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
+        validate_relative_path(manifest["apiSchema"], location, "apiSchema")
+        if manifest["apiSchema"] in {"connector.yaml", "package-lock.json"}:
+            fail(location, "apiSchema must not reference the manifest or lock file")
+        if not manifest["apiSchema"].endswith(".json"):
+            fail(location, "jsonrpc apiSchema must be a self-contained OpenRPC .json file")
+        validate_auth(manifest["auth"], location, allowed_types=SIMPLE_AUTH_TYPES)
     description = manifest.get("description", "README.md")
     validate_relative_path(description, location, "description")
     if description == "connector.yaml":
@@ -501,23 +561,45 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     capabilities = requires.get("capabilities")
     if not isinstance(capabilities, list) or not capabilities:
         fail(location, "requires.capabilities must be a non-empty list")
-    allowed = OPENAPI3_CAPABILITIES if manifest["protocol"] == "openapi3" else MCP_CAPABILITIES
+    if protocol == "openapi3":
+        allowed_caps = OPENAPI3_CAPABILITIES
+        exact_caps = None
+        branch_label = "openapi3"
+    elif protocol == "mcp" and transport == "stdio":
+        allowed_caps = MCP_CAPABILITIES
+        exact_caps = MCP_CAPABILITIES
+        branch_label = "mcp/stdio"
+    elif protocol == "mcp" and transport == "streamable_http":
+        allowed_caps = MCP_STREAMABLE_HTTP_CAPABILITIES
+        exact_caps = MCP_STREAMABLE_HTTP_CAPABILITIES
+        branch_label = "mcp/streamable_http"
+    elif protocol == "graphql":
+        allowed_caps = GRAPHQL_CAPABILITIES
+        exact_caps = GRAPHQL_CAPABILITIES
+        branch_label = "graphql"
+    else:
+        allowed_caps = JSONRPC_CAPABILITIES
+        exact_caps = JSONRPC_CAPABILITIES
+        branch_label = "jsonrpc"
     seen = set()
     for capability in capabilities:
         require_text(capability, location, "requires.capabilities item")
         if not CAPABILITY.match(capability):
             fail(location, f"invalid capability name: {capability}")
-        if capability not in allowed:
+        if capability not in allowed_caps:
             fail(location, f"capability {capability!r} is not allowed for "
-                 f"{manifest['protocol']} definitions (allowed: {sorted(allowed)})")
+                 f"{branch_label} definitions (allowed: {sorted(allowed_caps)})")
         if capability in seen:
             fail(location, f"duplicate capability: {capability}")
         seen.add(capability)
-    if manifest["protocol"] == "mcp" and seen != MCP_CAPABILITIES:
-        fail(location, f"mcp definitions must require exactly the capabilities "
-             f"{sorted(MCP_CAPABILITIES)}")
-    scan_credentials(manifest, location,
-                     {"credentials"} if manifest["protocol"] == "mcp" else frozenset())
+    if exact_caps is not None and seen != exact_caps:
+        fail(location, f"{branch_label} definitions must require exactly the capabilities "
+             f"{sorted(exact_caps)}")
+    scan_credentials(
+        manifest,
+        location,
+        {"credentials"} if (protocol == "mcp" and transport == "stdio") else frozenset(),
+    )
 
 
 def validate_api_schema(document, location: str) -> None:
@@ -554,6 +636,122 @@ def check_no_symlinks(directory: Path) -> None:
             fail(str(path), "symlinks are not allowed in the connector catalog")
 
 
+def _resolve_json_pointer(document, pointer: str) -> bool:
+    current = document
+    for raw_part in pointer[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict):
+            if part not in current:
+                return False
+            current = current[part]
+        elif isinstance(current, list):
+            try:
+                index = int(part)
+            except ValueError:
+                return False
+            if index < 0 or index >= len(current):
+                return False
+            current = current[index]
+        else:
+            return False
+    return True
+
+
+def _check_in_document_refs(node, document, location: str, path: str = "") -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref":
+                if not isinstance(value, str) or not value.startswith("#/"):
+                    fail(
+                        location,
+                        f"external or invalid $ref at '{path}/$ref' ({value!r}): "
+                        f"only self-contained in-document JSON pointers (#/...) are allowed",
+                    )
+                if not _resolve_json_pointer(document, value):
+                    fail(location, f"unresolved local $ref at '{path}/$ref': {value!r}")
+            else:
+                _check_in_document_refs(value, document, location, f"{path}/{key}")
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _check_in_document_refs(item, document, location, f"{path}/{idx}")
+
+
+def _url_origin(raw: str, location: str, label: str) -> tuple[str, str, int]:
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        fail(location, f"{label} must be an http/https URL with a host")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        fail(location, f"{label} must not contain credentials or fragments")
+    try:
+        port = parsed.port
+    except ValueError:
+        fail(location, f"{label} has an invalid port")
+    default_port = 443 if parsed.scheme == "https" else 80
+    return (parsed.scheme, parsed.hostname.lower(), port if port is not None else default_port)
+
+
+def validate_openrpc_schema(raw_bytes: bytes, base_url: str, location: str) -> dict:
+    try:
+        document = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        fail(location, f"OpenRPC schema must be valid UTF-8 JSON: {error}")
+    if not isinstance(document, dict):
+        fail(location, "OpenRPC schema must be a JSON object")
+    scan_credentials(document, location)
+    openrpc = document.get("openrpc")
+    if not isinstance(openrpc, str) or not openrpc.startswith("1."):
+        fail(location, "OpenRPC schema must declare openrpc version 1.x")
+    _check_in_document_refs(document, document, location)
+    base_origin = _url_origin(base_url, location, "baseUrl")
+    if "servers" in document:
+        servers = document["servers"]
+        if not isinstance(servers, list):
+            fail(location, "OpenRPC servers must be an array")
+        for index, server in enumerate(servers):
+            if not isinstance(server, dict):
+                fail(location, f"OpenRPC servers[{index}] must be an object")
+            declared = server.get("url")
+            if not isinstance(declared, str) or not declared.strip():
+                fail(location, f"OpenRPC servers[{index}].url must be a non-empty string")
+            if "{" in declared or "}" in declared:
+                fail(location, f"OpenRPC servers[{index}].url must not use URL templates")
+            resolved = urljoin(base_url, declared)
+            server_origin = _url_origin(resolved, location, f"OpenRPC servers[{index}].url")
+            if server_origin != base_origin:
+                fail(
+                    location,
+                    f"OpenRPC servers[{index}].url ({declared!r}) must share the same origin "
+                    f"as baseUrl ({base_url!r})",
+                )
+    methods = document.get("methods")
+    if not isinstance(methods, list) or not methods:
+        fail(location, "OpenRPC schema must declare at least one valid method")
+    seen_methods: set[str] = set()
+    for index, method in enumerate(methods):
+        if not isinstance(method, dict):
+            fail(location, f"OpenRPC methods[{index}] must be an object")
+        name = require_text(method.get("name"), location, f"OpenRPC methods[{index}].name")
+        if any(ch.isspace() for ch in name):
+            fail(location, f"OpenRPC methods[{index}].name must not contain whitespace")
+        if name in seen_methods:
+            fail(location, f"duplicate OpenRPC method name: {name}")
+        seen_methods.add(name)
+        if "params" in method:
+            params = method["params"]
+            if not isinstance(params, list):
+                fail(location, f"OpenRPC method {name!r} params must be an array")
+            for p_idx, param in enumerate(params):
+                if not isinstance(param, dict):
+                    fail(location, f"OpenRPC method {name!r} params[{p_idx}] must be an object")
+                if "$ref" not in param:
+                    require_text(
+                        param.get("name"),
+                        location,
+                        f"OpenRPC method {name!r} params[{p_idx}].name",
+                    )
+    return document
+
+
 def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> dict:
     location = f"connectors/{connector_id}/{version}"
     if not VERSION.match(version):
@@ -564,7 +762,7 @@ def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> 
     manifest = YAML.parse_file(manifest_path)
     validate_manifest(manifest, connector_id, version)
     description = manifest.get("description", "README.md")
-    api_schema = manifest["apiSchema"] if manifest["protocol"] == "openapi3" else None
+    api_schema = manifest["apiSchema"] if manifest["protocol"] in {"openapi3", "jsonrpc"} else None
     declared = {"connector.yaml", str(description)}
     declared.update({str(api_schema)} if api_schema else set())
     if "icon" in manifest:
@@ -581,9 +779,12 @@ def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> 
         relative = path.relative_to(version_dir).as_posix()
         if relative not in declared:
             fail(f"{location}/{relative}", "file is not declared by connector.yaml")
-    if api_schema:
+    if manifest["protocol"] == "openapi3":
         schema_document = YAML.parse_file(version_dir / str(api_schema))
         validate_api_schema(schema_document, f"{location}/{api_schema}")
+    elif manifest["protocol"] == "jsonrpc":
+        raw_bytes = (version_dir / str(api_schema)).read_bytes()
+        validate_openrpc_schema(raw_bytes, manifest["baseUrl"], f"{location}/{api_schema}")
     return manifest
 
 
@@ -620,6 +821,16 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
                  f"connector id {connector_id!r} switches protocol across versions "
                  f"({switched}); an id keeps one protocol for every version, so "
                  f"publish the new protocol under a new id")
+        if protocols == {"mcp"}:
+            transports = {manifest["transport"] for manifest in versions.values()}
+            if len(transports) > 1:
+                switched = ", ".join(
+                    f"{version}={manifest['transport']}"
+                    for version, manifest in sorted(versions.items()))
+                fail(f"connectors/{connector_id}",
+                     f"MCP connector id {connector_id!r} switches transport across versions "
+                     f"({switched}); an MCP id keeps one transport for every version, so "
+                     f"publish the new transport under a new id")
     return connectors
 
 

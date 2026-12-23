@@ -1098,4 +1098,219 @@ describe("ConnectorCatalogPanel", () => {
     expect(dialog.textContent).toContain("Manage package version");
     expect(dialog.textContent).toContain("Current v1.0.0");
   });
+
+  it("displays, filters, and configures Remote MCP, GraphQL, and JSON-RPC catalog packages", async () => {
+    const multiCatalog = {
+      origin: "https://holon.run",
+      connectors: [
+        {
+          id: "demo-remote-mcp",
+          name: "Demo Remote MCP",
+          summary: "Hosted Streamable HTTP MCP",
+          protocol: "mcp",
+          latest_version: "1.0.0",
+          versions: [
+            {
+              version: "1.0.0",
+              protocol: "mcp",
+              transport: "streamable_http",
+              base_url: "https://mcp.example.com/v1/mcp",
+              auth_type: "bearer",
+              capabilities: ["mcp", "mcp-streamable-http"],
+              operations: [],
+              permissions: ["tools"],
+            },
+          ],
+        },
+        {
+          id: "demo-graphql",
+          name: "Demo GraphQL",
+          summary: "Hosted GraphQL API",
+          protocol: "graphql",
+          latest_version: "1.0.0",
+          versions: [
+            {
+              version: "1.0.0",
+              protocol: "graphql",
+              base_url: "https://api.example.com/graphql",
+              auth_type: "bearer",
+              capabilities: ["http", "graphql"],
+              operations: [],
+            },
+          ],
+        },
+        {
+          id: "demo-jsonrpc",
+          name: "Demo JSON-RPC",
+          summary: "Pinned OpenRPC service",
+          protocol: "jsonrpc",
+          latest_version: "1.0.0",
+          versions: [
+            {
+              version: "1.0.0",
+              protocol: "jsonrpc",
+              base_url: "https://rpc.example.com/v1/rpc",
+              api_schema: "openrpc.json",
+              auth_type: "none",
+              capabilities: ["http", "jsonrpc"],
+              operations: [],
+              methods: ["math.add", "math.sub"],
+            },
+          ],
+        },
+      ],
+    };
+
+    const saved: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const panel = await mountPanel({
+      catalog: multiCatalog,
+      credentialStore: {
+        profiles: [
+          { profile: "remote-tok", kind: "bearer_token", configured: true, hasMaterial: true },
+          {
+            profile: "http-bound-tok",
+            kind: "bearer_token",
+            configured: true,
+            hasMaterial: true,
+            headerKeys: ["Authorization"],
+          },
+        ],
+      },
+      onInstall: ({ id, version }) => {
+        if (id === "demo-remote-mcp") {
+          return {
+            body: {
+              ...packageDto({
+                id,
+                version: version ?? "1.0.0",
+                name: "Demo Remote MCP",
+                protocol: "mcp",
+                transport: "streamable_http",
+                base_url: "https://mcp.example.com/v1/mcp",
+                auth_type: "bearer",
+                capabilities: ["mcp", "mcp-streamable-http"],
+                remote_mcp: { permissions: ["tools"] },
+              }),
+              outcome: "installed",
+            },
+          };
+        }
+        if (id === "demo-graphql") {
+          return {
+            body: {
+              ...packageDto({
+                id,
+                version: version ?? "1.0.0",
+                name: "Demo GraphQL",
+                protocol: "graphql",
+                base_url: "https://api.example.com/graphql",
+                auth_type: "bearer",
+                capabilities: ["http", "graphql"],
+              }),
+              outcome: "installed",
+            },
+          };
+        }
+        return {
+          body: {
+            ...packageDto({
+              id,
+              version: version ?? "1.0.0",
+              name: "Demo JSON-RPC",
+              protocol: "jsonrpc",
+              base_url: "https://rpc.example.com/v1/rpc",
+              api_schema: "openrpc.json",
+              auth_type: "none",
+              capabilities: ["http", "jsonrpc"],
+            }),
+            outcome: "installed",
+          },
+        };
+      },
+      onPutConnector: (connectorId, body) => {
+        saved.push({ id: connectorId, body });
+        return { connector_id: connectorId, enabled: true, transport: "package" };
+      },
+    });
+
+    expect(panel.container.textContent).toContain("Demo Remote MCP");
+    expect(panel.container.textContent).toContain("Remote MCP");
+    expect(panel.container.textContent).toContain("Demo GraphQL");
+    expect(panel.container.textContent).toContain("GraphQL");
+    expect(panel.container.textContent).toContain("Demo JSON-RPC");
+    expect(panel.container.textContent).toContain("JSON-RPC");
+    expect(panel.container.textContent).toContain("2 method(s)");
+    expect(panel.container.textContent).toContain("Dynamic tools");
+
+    // Filter by Remote MCP
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    await panel.select("mcp_remote", catalogCard);
+    expect(catalogCard.textContent).toContain("Demo Remote MCP");
+    expect(catalogCard.textContent).not.toContain("Demo GraphQL");
+    expect(catalogCard.textContent).not.toContain("Demo JSON-RPC");
+
+    // Install and configure Remote MCP: excludes HTTP-bound profile and omits allow_launch
+    await panel.clickInRow("Demo Remote MCP", "Add instance");
+    let dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("without launching any local command");
+    expect(dialog.textContent).toContain("remote-tok");
+    expect(dialog.textContent).not.toContain("http-bound-tok");
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+    await act(async () => {
+      select.value = "remote-tok";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await panel.click("Register instance", dialog);
+    expect(saved[0]).toEqual({
+      id: "demo-remote-mcp",
+      body: {
+        transport: "package",
+        source: "official",
+        id: "demo-remote-mcp",
+        version: "1.0.0",
+        protocol: "mcp",
+        mcp_transport: "streamable_http",
+        enabled: true,
+        credential_profile: "remote-tok",
+      },
+    });
+
+    // Reset protocol filter and verify GraphQL introspection auth warning during configure
+    await panel.select("all", catalogCard);
+    await panel.clickInRow("Demo GraphQL", "Add instance");
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("introspection requests may send your credential");
+    await panel.click("Cancel", dialog);
+
+    // Configure anonymous JSON-RPC package
+    await panel.clickInRow("Demo JSON-RPC", "Add instance");
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    await panel.click("Register instance", dialog);
+    expect(saved[1]).toEqual({
+      id: "demo-jsonrpc",
+      body: {
+        transport: "package",
+        source: "official",
+        id: "demo-jsonrpc",
+        version: "1.0.0",
+        protocol: "jsonrpc",
+        enabled: true,
+      },
+    });
+  });
+
+  it("renders upgrade_notice when all catalog entries use unknown future protocols", async () => {
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://holon.run",
+        connectors: [],
+        upgrade_notice: "All connectors in this catalog require a newer Holon release.",
+      },
+    });
+
+    expect(panel.container.textContent).toContain("Upgrade required for newer connectors");
+    expect(panel.container.textContent).toContain(
+      "All connectors in this catalog require a newer Holon release.",
+    );
+  });
 });

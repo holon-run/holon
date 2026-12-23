@@ -5269,3 +5269,1008 @@ async fn mcp_http_modern_strict_session_add_sync_and_call() -> Result<()> {
     mock_server.abort();
     Ok(())
 }
+
+/// Issue #5790 end-to-end acceptance test:
+/// Remote MCP (`streamable_http`), GraphQL, and JSON-RPC (`openrpc.json`) packages
+/// through catalog discovery (with forward-compat future entries), install, add,
+/// bind, sync, tool listing & invocation, equivalence against manual configs,
+/// zero-probe guarantees, GraphQL `_select` rejection, Remote MCP `approve-launch`
+/// rejection, upgrade + session/discovery cache eviction, credential rotation
+/// invalidation, and offline rollback.
+#[tokio::test]
+async fn package_multi_protocol_remote_mcp_graphql_jsonrpc_e2e_and_manual_equivalence() -> Result<()>
+{
+    use axum::response::IntoResponse;
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
+
+    // Shared mutable expected bearer token so we can test credential rotation.
+    let expected_token = Arc::new(std::sync::RwLock::new(UPSTREAM_TOKEN.to_owned()));
+
+    // 1. Mock Remote MCP Streamable HTTP server (/v1/mcp and /v2/mcp)
+    let mcp_hits = Arc::new(AtomicUsize::new(0));
+    let mcp_session_counter = Arc::new(AtomicUsize::new(0));
+    let mcp_expected = expected_token.clone();
+    let mcp_hits_v1 = mcp_hits.clone();
+    let mcp_sess_v1 = mcp_session_counter.clone();
+    let mcp_expected_v2 = expected_token.clone();
+    let mcp_hits_v2 = mcp_hits.clone();
+    let mcp_sess_v2 = mcp_session_counter.clone();
+
+    let handle_mcp = |version_tag: &'static str,
+                      hits: Arc<AtomicUsize>,
+                      sess_counter: Arc<AtomicUsize>,
+                      expected_tok: Arc<std::sync::RwLock<String>>,
+                      headers: HeaderMap,
+                      rpc: Value| {
+        hits.fetch_add(1, Ordering::SeqCst);
+        let tok = expected_tok.read().unwrap().clone();
+        let expected_auth = format!("Bearer {tok}");
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            != Some(expected_auth.as_str())
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                HeaderMap::new(),
+                Json(json!({"error": "unauthorized"})),
+            );
+        }
+        let method = rpc["method"].as_str().unwrap_or("");
+        let id = rpc.get("id").cloned().unwrap_or(json!(1));
+        if method == "initialize" {
+            let sid = format!(
+                "sess-{version_tag}-{}",
+                sess_counter.fetch_add(1, Ordering::SeqCst)
+            );
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert("mcp-session-id", sid.parse().unwrap());
+            return (
+                StatusCode::OK,
+                resp_headers,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": format!("mock-remote-mcp-{version_tag}"), "version": "1.0.0" }
+                    }
+                })),
+            );
+        }
+        if method == "notifications/initialized" {
+            return (StatusCode::ACCEPTED, HeaderMap::new(), Json(json!({})));
+        }
+        let session_hdr = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        if !session_hdr.starts_with(&format!("sess-{version_tag}-")) {
+            return (
+                StatusCode::NOT_FOUND,
+                HeaderMap::new(),
+                Json(json!({"error": "stale or missing session"})),
+            );
+        }
+        let result = match method {
+            "tools/list" => json!({
+                "tools": [{
+                    "name": "ping",
+                    "description": format!("Ping {version_tag}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "message": { "type": "string" } },
+                        "required": ["message"]
+                    }
+                }]
+            }),
+            "tools/call" => {
+                let message = rpc["params"]["arguments"]["message"].as_str().unwrap_or("");
+                json!({
+                    "content": [{ "type": "text", "text": format!("{version_tag}:{message}") }],
+                    "structuredContent": { "version": version_tag, "message": message }
+                })
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    HeaderMap::new(),
+                    Json(json!({"error": "unexpected method"})),
+                );
+            }
+        };
+        (
+            StatusCode::OK,
+            HeaderMap::new(),
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+        )
+    };
+
+    let mcp_app = Router::new()
+        .route(
+            "/v1/mcp",
+            post(move |headers: HeaderMap, Json(rpc): Json<Value>| {
+                let hits = mcp_hits_v1.clone();
+                let sess = mcp_sess_v1.clone();
+                let tok = mcp_expected.clone();
+                async move { handle_mcp("v1", hits, sess, tok, headers, rpc) }
+            })
+            .delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/v2/mcp",
+            post(move |headers: HeaderMap, Json(rpc): Json<Value>| {
+                let hits = mcp_hits_v2.clone();
+                let sess = mcp_sess_v2.clone();
+                let tok = mcp_expected_v2.clone();
+                async move { handle_mcp("v2", hits, sess, tok, headers, rpc) }
+            })
+            .delete(|| async { StatusCode::NO_CONTENT }),
+        );
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mcp_origin = format!("http://{}", mcp_listener.local_addr()?);
+    let mcp_server = tokio::spawn(async move {
+        let _ = axum::serve(mcp_listener, mcp_app).await;
+    });
+
+    // 2. Mock GraphQL server (/v1/graphql and /v2/graphql)
+    let gql_hits = Arc::new(AtomicUsize::new(0));
+    let gql_hits_v1 = gql_hits.clone();
+    let gql_tok_v1 = expected_token.clone();
+    let gql_hits_v2 = gql_hits.clone();
+    let gql_tok_v2 = expected_token.clone();
+
+    let handle_gql = |version_tag: &'static str,
+                      hits: Arc<AtomicUsize>,
+                      expected_tok: Arc<std::sync::RwLock<String>>,
+                      headers: HeaderMap,
+                      body: Value| {
+        hits.fetch_add(1, Ordering::SeqCst);
+        let tok = expected_tok.read().unwrap().clone();
+        let expected_auth = format!("Bearer {tok}");
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            != Some(expected_auth.as_str())
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let query = body["query"].as_str().unwrap_or("");
+        if query.contains("__schema") {
+            let field = |name: &str| {
+                json!({
+                    "name": name,
+                    "description": format!("{name} ({version_tag})"),
+                    "args": [{
+                        "name": "message",
+                        "description": "Message",
+                        "type": {"kind": "NON_NULL", "ofType": {"kind": "SCALAR", "name": "String"}},
+                    }],
+                    "type": {"kind": "SCALAR", "name": "String"},
+                })
+            };
+            return Ok(Json(json!({"data": {"__schema": {
+                "queryType": {"name": "Query", "fields": [field("echo")]},
+                "mutationType": null,
+                "types": [],
+            }}})));
+        }
+        let msg = body["variables"]["message"].as_str().unwrap_or("");
+        Ok(Json(
+            json!({"data": {"echo": format!("{version_tag}:{msg}")}}),
+        ))
+    };
+
+    let gql_app = Router::new()
+        .route(
+            "/v1/graphql",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let hits = gql_hits_v1.clone();
+                let tok = gql_tok_v1.clone();
+                async move { handle_gql("v1", hits, tok, headers, body) }
+            }),
+        )
+        .route(
+            "/v2/graphql",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let hits = gql_hits_v2.clone();
+                let tok = gql_tok_v2.clone();
+                async move { handle_gql("v2", hits, tok, headers, body) }
+            }),
+        );
+    let gql_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let gql_origin = format!("http://{}", gql_listener.local_addr()?);
+    let gql_server = tokio::spawn(async move {
+        let _ = axum::serve(gql_listener, gql_app).await;
+    });
+
+    // 3. Mock JSON-RPC server (/v1/rpc and /v2/rpc; GET returns 404 so remote OpenRPC fetch would fail)
+    let rpc_hits = Arc::new(AtomicUsize::new(0));
+    let rpc_hits_v1 = rpc_hits.clone();
+    let rpc_hits_v2 = rpc_hits.clone();
+    let rpc_app = Router::new()
+        .route(
+            "/v1/rpc",
+            post(move |Json(body): Json<Value>| {
+                let hits = rpc_hits_v1.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let a = body["params"]["a"].as_i64().unwrap_or(0);
+                    let b = body["params"]["b"].as_i64().unwrap_or(0);
+                    Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": a + b}))
+                }
+            }),
+        )
+        .route(
+            "/v2/rpc",
+            post(move |Json(body): Json<Value>| {
+                let hits = rpc_hits_v2.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let method = body["method"].as_str().unwrap_or("");
+                    let a = body["params"]["a"].as_i64().unwrap_or(0);
+                    let b = body["params"]["b"].as_i64().unwrap_or(0);
+                    let res = if method == "math.mul" { a * b } else { a + b };
+                    Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": res}))
+                }
+            }),
+        );
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let rpc_origin = format!("http://{}", rpc_listener.local_addr()?);
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_app).await;
+    });
+
+    // Build isolated multi-protocol catalog (including future_protocol & mcp/future_transport).
+    let rm_v1_url = format!("{mcp_origin}/v1/mcp");
+    let rm_v2_url = format!("{mcp_origin}/v2/mcp");
+    let gql_v1_url = format!("{gql_origin}/v1/graphql");
+    let gql_v2_url = format!("{gql_origin}/v2/graphql");
+    let rpc_v1_url = format!("{rpc_origin}/v1/rpc");
+    let rpc_v2_url = format!("{rpc_origin}/v2/rpc");
+
+    let rm_v1_yaml = format!(
+        "formatVersion: 1\nid: e2e-remote-mcp\nversion: 1.0.0\nname: E2E Remote MCP\nsummary: Remote MCP.\ndescription: README.md\nprotocol: mcp\ntransport: streamable_http\nbaseUrl: {rm_v1_url}\nauth:\n  type: bearer\npermissions:\n  - tools\nrequires:\n  capabilities:\n    - mcp\n    - mcp-streamable-http\n"
+    );
+    let rm_v2_yaml = format!(
+        "formatVersion: 1\nid: e2e-remote-mcp\nversion: 2.0.0\nname: E2E Remote MCP\nsummary: Remote MCP v2.\ndescription: README.md\nprotocol: mcp\ntransport: streamable_http\nbaseUrl: {rm_v2_url}\nauth:\n  type: bearer\npermissions:\n  - tools\nrequires:\n  capabilities:\n    - mcp\n    - mcp-streamable-http\n"
+    );
+    let gql_v1_yaml = format!(
+        "formatVersion: 1\nid: e2e-graphql\nversion: 1.0.0\nname: E2E GraphQL\nsummary: GraphQL.\ndescription: README.md\nprotocol: graphql\nbaseUrl: {gql_v1_url}\nauth:\n  type: bearer\nrequires:\n  capabilities:\n    - http\n    - graphql\n"
+    );
+    let gql_v2_yaml = format!(
+        "formatVersion: 1\nid: e2e-graphql\nversion: 2.0.0\nname: E2E GraphQL\nsummary: GraphQL v2.\ndescription: README.md\nprotocol: graphql\nbaseUrl: {gql_v2_url}\nauth:\n  type: bearer\nrequires:\n  capabilities:\n    - http\n    - graphql\n"
+    );
+    let rpc_v1_yaml = format!(
+        "formatVersion: 1\nid: e2e-jsonrpc\nversion: 1.0.0\nname: E2E JSON-RPC\nsummary: JSON-RPC.\ndescription: README.md\nprotocol: jsonrpc\nbaseUrl: {rpc_v1_url}\napiSchema: openrpc.json\nauth:\n  type: none\nrequires:\n  capabilities:\n    - http\n    - jsonrpc\n"
+    );
+    let rpc_v2_yaml = format!(
+        "formatVersion: 1\nid: e2e-jsonrpc\nversion: 2.0.0\nname: E2E JSON-RPC\nsummary: JSON-RPC v2.\ndescription: README.md\nprotocol: jsonrpc\nbaseUrl: {rpc_v2_url}\napiSchema: openrpc.json\nauth:\n  type: none\nrequires:\n  capabilities:\n    - http\n    - jsonrpc\n"
+    );
+    let openrpc_v1 = serde_json::to_string(&json!({
+        "openrpc": "1.2.6",
+        "info": { "title": "E2E RPC", "version": "1.0.0" },
+        "servers": [{ "url": rpc_v1_url }],
+        "methods": [{
+            "name": "math.add",
+            "paramStructure": "by-name",
+            "params": [
+                { "name": "a", "required": true, "schema": { "type": "integer" } },
+                { "name": "b", "required": true, "schema": { "type": "integer" } }
+            ],
+            "result": { "name": "sum", "schema": { "type": "integer" } }
+        }]
+    }))?;
+    let openrpc_v2 = serde_json::to_string(&json!({
+        "openrpc": "1.2.6",
+        "info": { "title": "E2E RPC", "version": "2.0.0" },
+        "servers": [{ "url": rpc_v2_url }],
+        "methods": [
+            {
+                "name": "math.add",
+                "paramStructure": "by-name",
+                "params": [
+                    { "name": "a", "required": true, "schema": { "type": "integer" } },
+                    { "name": "b", "required": true, "schema": { "type": "integer" } }
+                ],
+                "result": { "name": "sum", "schema": { "type": "integer" } }
+            },
+            {
+                "name": "math.mul",
+                "paramStructure": "by-name",
+                "params": [
+                    { "name": "a", "required": true, "schema": { "type": "integer" } },
+                    { "name": "b", "required": true, "schema": { "type": "integer" } }
+                ],
+                "result": { "name": "product", "schema": { "type": "integer" } }
+            }
+        ]
+    }))?;
+    let readme = b"# E2E Fixture\n".to_vec();
+
+    let mk_files = |entries: Vec<(String, Vec<u8>)>| -> (Vec<Value>, HashMap<String, Vec<u8>>) {
+        let mut recs = Vec::new();
+        let mut map = HashMap::new();
+        for (path, bytes) in entries {
+            recs.push(json!({
+                "path": path,
+                "bytes": bytes.len(),
+                "sha256": sha256_hex(&bytes),
+            }));
+            map.insert(format!("/connectors/{path}"), bytes);
+        }
+        (recs, map)
+    };
+
+    let (rm1_recs, m1) = mk_files(vec![
+        (
+            "e2e-remote-mcp/1.0.0/connector.yaml".into(),
+            rm_v1_yaml.into_bytes(),
+        ),
+        ("e2e-remote-mcp/1.0.0/README.md".into(), readme.clone()),
+    ]);
+    let (rm2_recs, m2) = mk_files(vec![
+        (
+            "e2e-remote-mcp/2.0.0/connector.yaml".into(),
+            rm_v2_yaml.into_bytes(),
+        ),
+        ("e2e-remote-mcp/2.0.0/README.md".into(), readme.clone()),
+    ]);
+    let (g1_recs, m3) = mk_files(vec![
+        (
+            "e2e-graphql/1.0.0/connector.yaml".into(),
+            gql_v1_yaml.into_bytes(),
+        ),
+        ("e2e-graphql/1.0.0/README.md".into(), readme.clone()),
+    ]);
+    let (g2_recs, m4) = mk_files(vec![
+        (
+            "e2e-graphql/2.0.0/connector.yaml".into(),
+            gql_v2_yaml.into_bytes(),
+        ),
+        ("e2e-graphql/2.0.0/README.md".into(), readme.clone()),
+    ]);
+    let (r1_recs, m5) = mk_files(vec![
+        (
+            "e2e-jsonrpc/1.0.0/connector.yaml".into(),
+            rpc_v1_yaml.into_bytes(),
+        ),
+        (
+            "e2e-jsonrpc/1.0.0/openrpc.json".into(),
+            openrpc_v1.as_bytes().to_vec(),
+        ),
+        ("e2e-jsonrpc/1.0.0/README.md".into(), readme.clone()),
+    ]);
+    let (r2_recs, m6) = mk_files(vec![
+        (
+            "e2e-jsonrpc/2.0.0/connector.yaml".into(),
+            rpc_v2_yaml.into_bytes(),
+        ),
+        (
+            "e2e-jsonrpc/2.0.0/openrpc.json".into(),
+            openrpc_v2.as_bytes().to_vec(),
+        ),
+        ("e2e-jsonrpc/2.0.0/README.md".into(), readme.clone()),
+    ]);
+    let mut served_files = HashMap::new();
+    for map in [m1, m2, m3, m4, m5, m6] {
+        served_files.extend(map);
+    }
+
+    let catalog_index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [
+            {
+                "id": "future-proto",
+                "name": "Future Protocol",
+                "summary": "Unknown future protocol.",
+                "protocol": "future_protocol",
+                "versions": [{"version": "1.0.0", "opaque": true}]
+            },
+            {
+                "id": "e2e-remote-mcp",
+                "name": "E2E Remote MCP",
+                "summary": "Remote MCP.",
+                "protocol": "mcp",
+                "versions": [
+                    {
+                        "version": "1.0.0",
+                        "transport": "streamable_http",
+                        "baseUrl": rm_v1_url,
+                        "auth": {"type": "bearer"},
+                        "permissions": ["tools"],
+                        "requires": {"capabilities": ["mcp", "mcp-streamable-http"]},
+                        "description": "README.md",
+                        "files": rm1_recs
+                    },
+                    {
+                        "version": "2.0.0",
+                        "transport": "streamable_http",
+                        "baseUrl": rm_v2_url,
+                        "auth": {"type": "bearer"},
+                        "permissions": ["tools"],
+                        "requires": {"capabilities": ["mcp", "mcp-streamable-http"]},
+                        "description": "README.md",
+                        "files": rm2_recs
+                    }
+                ]
+            },
+            {
+                "id": "e2e-graphql",
+                "name": "E2E GraphQL",
+                "summary": "GraphQL.",
+                "protocol": "graphql",
+                "versions": [
+                    {
+                        "version": "1.0.0",
+                        "baseUrl": gql_v1_url,
+                        "auth": {"type": "bearer"},
+                        "requires": {"capabilities": ["http", "graphql"]},
+                        "description": "README.md",
+                        "files": g1_recs
+                    },
+                    {
+                        "version": "2.0.0",
+                        "baseUrl": gql_v2_url,
+                        "auth": {"type": "bearer"},
+                        "requires": {"capabilities": ["http", "graphql"]},
+                        "description": "README.md",
+                        "files": g2_recs
+                    }
+                ]
+            },
+            {
+                "id": "e2e-jsonrpc",
+                "name": "E2E JSON-RPC",
+                "summary": "JSON-RPC.",
+                "protocol": "jsonrpc",
+                "versions": [
+                    {
+                        "version": "1.0.0",
+                        "baseUrl": rpc_v1_url,
+                        "apiSchema": "openrpc.json",
+                        "auth": {"type": "none"},
+                        "methods": ["math.add"],
+                        "requires": {"capabilities": ["http", "jsonrpc"]},
+                        "description": "README.md",
+                        "files": r1_recs
+                    },
+                    {
+                        "version": "2.0.0",
+                        "baseUrl": rpc_v2_url,
+                        "apiSchema": "openrpc.json",
+                        "auth": {"type": "none"},
+                        "methods": ["math.add", "math.mul"],
+                        "requires": {"capabilities": ["http", "jsonrpc"]},
+                        "description": "README.md",
+                        "files": r2_recs
+                    }
+                ]
+            }
+        ]
+    });
+
+    let served_files = Arc::new(served_files);
+    let catalog_index = Arc::new(catalog_index);
+    let cat_app = Router::new().route(
+        "/connectors/{*path}",
+        get(move |AxumPath(path): AxumPath<String>| {
+            let files = served_files.clone();
+            let idx = catalog_index.clone();
+            async move {
+                let key = format!("/connectors/{path}");
+                if key == "/connectors/index.json" {
+                    return (StatusCode::OK, Json((*idx).clone())).into_response();
+                }
+                match files.get(&key) {
+                    Some(bytes) => (StatusCode::OK, Bytes::from(bytes.clone())).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+    let cat_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let cat_origin = format!("http://{}", cat_listener.local_addr()?);
+    let cat_server = tokio::spawn(async move {
+        let _ = axum::serve(cat_listener, cat_app).await;
+    });
+
+    struct OriginReset(Option<String>);
+    impl Drop for OriginReset {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", v),
+                None => std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN"),
+            }
+        }
+    }
+    let _reset = OriginReset(std::env::var("HOLON_CONNECTOR_CATALOG_ORIGIN").ok());
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &cat_origin);
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. Catalog discovery skips future-proto and touches ZERO upstream service endpoints.
+    let catalog = edit(home, &base, &["catalog"]).await?;
+    let listed_ids: Vec<&str> = catalog["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed_ids,
+        vec!["e2e-graphql", "e2e-jsonrpc", "e2e-remote-mcp"]
+    );
+
+    // 2. Install, add, and bind all 3 packages: still ZERO requests to the 3 mock services.
+    for id in ["e2e-remote-mcp", "e2e-graphql", "e2e-jsonrpc"] {
+        edit(home, &base, &["install", id, "--version", "1.0.0"]).await?;
+    }
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "pkg-remote-mcp",
+            "--package",
+            "e2e-remote-mcp@1.0.0",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "pkg-graphql",
+            "--package",
+            "e2e-graphql@1.0.0",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &["add", "pkg-jsonrpc", "--package", "e2e-jsonrpc@1.0.0"],
+    )
+    .await?;
+    for cid in ["pkg-remote-mcp", "pkg-graphql", "pkg-jsonrpc"] {
+        edit(
+            home,
+            &base,
+            &["bind", "--agent", "default", "--connector", cid],
+        )
+        .await?;
+    }
+    assert_eq!(
+        mcp_hits.load(Ordering::SeqCst),
+        0,
+        "Remote MCP must not be probed before sync"
+    );
+    assert_eq!(
+        gql_hits.load(Ordering::SeqCst),
+        0,
+        "GraphQL must not be probed before sync"
+    );
+    assert_eq!(
+        rpc_hits.load(Ordering::SeqCst),
+        0,
+        "JSON-RPC must not be probed before sync"
+    );
+
+    // Remote MCP rejects approve-launch explicitly.
+    let bad_approve = cli(
+        home,
+        &["config", "connector", "approve-launch", "pkg-remote-mcp"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!bad_approve.status.success());
+
+    // 3. Register equivalent manual instances and compare sync, tools, and invocations.
+    let local_openrpc_path = home.join("manual-openrpc-v1.json");
+    fs::write(&local_openrpc_path, &openrpc_v1)?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "man-remote-mcp",
+            "--mcp-http",
+            &rm_v1_url,
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "man-graphql",
+            "--graphql",
+            &gql_v1_url,
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "man-jsonrpc",
+            "--jsonrpc",
+            &rpc_v1_url,
+            "--schema-url",
+            local_openrpc_path.to_str().unwrap(),
+        ],
+    )
+    .await?;
+    for cid in ["man-remote-mcp", "man-graphql", "man-jsonrpc"] {
+        edit(
+            home,
+            &base,
+            &["bind", "--agent", "default", "--connector", cid],
+        )
+        .await?;
+    }
+
+    for cid in [
+        "pkg-remote-mcp",
+        "man-remote-mcp",
+        "pkg-graphql",
+        "man-graphql",
+        "pkg-jsonrpc",
+        "man-jsonrpc",
+    ] {
+        let synced = edit(home, &base, &["sync", cid]).await?;
+        assert_eq!(synced["instances"][0]["synced"], true, "{cid}: {synced}");
+    }
+
+    // Compare Remote MCP package vs manual call.
+    let pkg_rm_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-remote-mcp",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"hi"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "pkg-remote-mcp call",
+    )?;
+    let man_rm_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "man-remote-mcp",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"hi"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "man-remote-mcp call",
+    )?;
+    assert_eq!(
+        pkg_rm_call["structured_content"],
+        man_rm_call["structured_content"]
+    );
+    assert_eq!(pkg_rm_call["structured_content"]["version"], "v1");
+
+    // Compare GraphQL package vs manual call, and verify `_select` is rejected.
+    let pkg_gql_call = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-graphql",
+                "query/echo",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"hi"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    let man_gql_call = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "man-graphql",
+                "query/echo",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"hi"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(pkg_gql_call, man_gql_call);
+    assert_eq!(pkg_gql_call, json!({"echo": "v1:hi"}));
+
+    let bad_select = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "pkg-graphql",
+            "query/echo",
+            "--agent",
+            "default",
+            "--args-json",
+            r#"{"message":"hi","_select":"id"}"#,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !bad_select.status.success(),
+        "GraphQL _select must be rejected"
+    );
+
+    // Compare JSON-RPC package vs manual call.
+    let pkg_rpc_call = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-jsonrpc",
+                "math.add",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"a":3,"b":4}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    let man_rpc_call = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "man-jsonrpc",
+                "math.add",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"a":3,"b":4}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(pkg_rpc_call, man_rpc_call);
+    assert_eq!(pkg_rpc_call, json!(7));
+
+    // 4. Upgrade all 3 packages to v2 via CLI and verify pooled sessions & discovery caches are evicted.
+    edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "pkg-remote-mcp",
+            "--to",
+            "2.0.0",
+            "--confirm",
+            "--confirm-target",
+            &rm_v2_url,
+            "--confirm-binding",
+            "default",
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "pkg-graphql",
+            "--to",
+            "2.0.0",
+            "--confirm",
+            "--confirm-target",
+            &gql_v2_url,
+            "--confirm-binding",
+            "default",
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "pkg-jsonrpc",
+            "--to",
+            "2.0.0",
+            "--confirm",
+            "--confirm-target",
+            &rpc_v2_url,
+            "--allow-operation",
+            "math.mul",
+        ],
+    )
+    .await?;
+
+    let rm_v2_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-remote-mcp",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"after-upgrade"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "pkg-remote-mcp v2 call",
+    )?;
+    assert_eq!(rm_v2_call["structured_content"]["version"], "v2");
+
+    let gql_v2_call = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-graphql",
+                "query/echo",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"after-upgrade"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(gql_v2_call, json!({"echo": "v2:after-upgrade"}));
+
+    let rpc_v2_call = call_data(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-jsonrpc",
+                "math.mul",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"a":6,"b":7}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+    )?;
+    assert_eq!(rpc_v2_call, json!(42));
+
+    // 5. Credential rotation invalidates pooled Remote MCP session and uses the new bearer token.
+    const ROTATED_TOKEN: &str = "fixture-rotated-token-5790";
+    *expected_token.write().unwrap() = ROTATED_TOKEN.to_owned();
+    let rotated = cli(
+        home,
+        &[
+            "config",
+            "credentials",
+            "set",
+            PROFILE,
+            "--kind",
+            "bearer_token",
+            "--material",
+            ROTATED_TOKEN,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    ensure!(
+        rotated.status.success(),
+        "credential rotation failed: {}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let rm_rotated = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-remote-mcp",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"after-rotate"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "pkg-remote-mcp after rotation",
+    )?;
+    assert_eq!(rm_rotated["structured_content"]["message"], "after-rotate");
+
+    // 6. Stop catalog server (offline) and verify rollback v2 -> v1 works locally.
+    cat_server.abort();
+    edit(
+        home,
+        &base,
+        &[
+            "rollback",
+            "pkg-remote-mcp",
+            "--to",
+            "1.0.0",
+            "--confirm",
+            "--confirm-target",
+            &rm_v1_url,
+            "--confirm-binding",
+            "default",
+        ],
+    )
+    .await?;
+    let rm_rolled_back = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "pkg-remote-mcp",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                r#"{"message":"rolled-back"}"#,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "pkg-remote-mcp after rollback",
+    )?;
+    assert_eq!(rm_rolled_back["structured_content"]["version"], "v1");
+
+    server.abort();
+    mcp_server.abort();
+    gql_server.abort();
+    rpc_server.abort();
+    Ok(())
+}

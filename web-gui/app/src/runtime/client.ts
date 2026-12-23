@@ -806,11 +806,21 @@ function mapInstalledConnectorPackage(
     name: dto.name,
     summary: dto.summary,
     protocol: dto.protocol,
+    ...(dto.transport ? { transport: dto.transport } : {}),
     baseUrl: dto.base_url,
+    ...(dto.api_schema ? { apiSchema: dto.api_schema } : {}),
     authType: dto.auth_type,
     ...(dto.http_auth ? { httpAuth: mapHttpAuth(dto.http_auth) } : {}),
     capabilities: dto.capabilities ?? [],
     ...(dto.mcp ? { mcp: mapMcpPackageSpec(dto.mcp) } : {}),
+    ...(dto.remote_mcp
+      ? {
+          remoteMcp: {
+            transport: dto.remote_mcp.transport,
+            permissions: dto.remote_mcp.permissions ?? [],
+          },
+        }
+      : {}),
     files: dto.files,
     installedAt: normalizeOptionalRfc3339Timestamp(dto.installed_at) ?? dto.installed_at ?? null,
     lockError: dto.lock_error ?? null,
@@ -820,6 +830,7 @@ function mapInstalledConnectorPackage(
 function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
   return {
     origin: dto.origin,
+    ...(dto.upgrade_notice ? { upgradeNotice: dto.upgrade_notice } : {}),
     connectors: (dto.connectors ?? []).map((connector) => ({
       id: connector.id,
       name: connector.name,
@@ -829,6 +840,7 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
         version: version.version,
         protocol: version.protocol,
         baseUrl: version.base_url,
+        ...(version.api_schema ? { apiSchema: version.api_schema } : {}),
         authType: version.auth_type,
         ...(version.http_auth ? { httpAuth: mapHttpAuth(version.http_auth) } : {}),
         capabilities: version.capabilities ?? [],
@@ -840,6 +852,7 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
           ? { credentials: version.credentials.map(mapMcpCredentialSlot) }
           : {}),
         ...(version.permissions ? { permissions: version.permissions } : {}),
+        ...(version.methods?.length ? { methods: version.methods } : {}),
         operations: (version.operations ?? []).map((operation) => ({
           method: operation.method,
           path: operation.path,
@@ -891,6 +904,17 @@ function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwi
       toVersion: dto.to_version,
       targetChange: dto.target_change ?? null,
       authChange: dto.auth_change ?? null,
+      ...(dto.schema_change
+        ? {
+            schemaChange: {
+              fromFile: dto.schema_change.from_file ?? null,
+              fromSha256: dto.schema_change.from_sha256 ?? null,
+              toFile: dto.schema_change.to_file ?? null,
+              toSha256: dto.schema_change.to_sha256 ?? null,
+            },
+          }
+        : {}),
+      ...(dto.tools_unknown ? { toolsUnknown: true } : {}),
       ...(dto.from_http ? { fromHttp: mapHttpAuth(dto.from_http) } : {}),
       ...(dto.to_http ? { toHttp: mapHttpAuth(dto.to_http) } : {}),
       commandChange: dto.command_change

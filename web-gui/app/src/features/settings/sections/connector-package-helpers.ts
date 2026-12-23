@@ -28,9 +28,58 @@ export function isSupportedPackageAuth(authType: string): boolean {
   return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
 }
 
-/** Returns true when a package declares the MCP stdio protocol. */
+/** Returns true when a package declares the MCP protocol (stdio or streamable_http). */
 export function isMcpPackageProtocol(protocol: string | null | undefined): boolean {
   return protocol === "mcp";
+}
+
+/** Returns true when a package is an MCP stdio package (local command + allow_launch). */
+export function isMcpStdioPackage(pkg: {
+  protocol?: string | null;
+  transport?: string | null;
+  mcp?: unknown;
+  remoteMcp?: unknown;
+}): boolean {
+  if (pkg.protocol !== "mcp") return false;
+  if (pkg.transport === "streamable_http" || pkg.remoteMcp) return false;
+  return pkg.transport === "stdio" || Boolean(pkg.mcp) || !pkg.transport;
+}
+
+/** Returns true when a package is a Remote MCP (Streamable HTTP) package. */
+export function isRemoteMcpPackage(pkg: {
+  protocol?: string | null;
+  transport?: string | null;
+  remoteMcp?: unknown;
+}): boolean {
+  return pkg.protocol === "mcp" && (pkg.transport === "streamable_http" || Boolean(pkg.remoteMcp));
+}
+
+export function isGraphqlPackage(protocol: string | null | undefined): boolean {
+  return protocol === "graphql";
+}
+
+export function isJsonrpcPackage(protocol: string | null | undefined): boolean {
+  return protocol === "jsonrpc";
+}
+
+export type PackageBranchKind =
+  | "openapi3"
+  | "mcp_stdio"
+  | "mcp_streamable_http"
+  | "graphql"
+  | "jsonrpc";
+
+export function packageBranchKind(pkg: {
+  protocol?: string | null;
+  transport?: string | null;
+  mcp?: unknown;
+  remoteMcp?: unknown;
+}): PackageBranchKind {
+  if (isRemoteMcpPackage(pkg)) return "mcp_streamable_http";
+  if (isMcpStdioPackage(pkg)) return "mcp_stdio";
+  if (isGraphqlPackage(pkg.protocol)) return "graphql";
+  if (isJsonrpcPackage(pkg.protocol)) return "jsonrpc";
+  return "openapi3";
 }
 
 /**
@@ -326,11 +375,20 @@ export function compatibleHttpProfiles(
   });
 }
 
-/** Configured bearer_token profiles a package instance may reference. */
+/** Configured token-only bearer_token profiles a package instance may reference. */
 export function compatibleBearerProfiles(
   profiles: readonly CredentialProfileStatus[],
 ): CredentialProfileStatus[] {
-  return profiles.filter((profile) => profile.configured && profile.kind === "bearer_token");
+  return profiles.filter(
+    (profile) =>
+      profile.configured &&
+      profile.kind === "bearer_token" &&
+      !profile.hasOauth &&
+      !profile.hasUsername &&
+      !profile.hasPassword &&
+      !profile.fieldKeys?.length &&
+      !profile.headerKeys?.length,
+  );
 }
 
 export function packageDefinitionOf(
@@ -363,13 +421,18 @@ export interface PackageInstanceBuildResult {
 }
 
 /**
- * Build the instance registration definition for an installed package.
+ * Build the instance registration definition for an installed remote/HTTP package
+ * (OpenAPI 3, Remote MCP Streamable HTTP, GraphQL, or JSON-RPC).
  * Installing or registering never grants tools; credentials stay referenced
  * by profile name only, and anonymous packages must not reference a profile.
  */
 export function buildPackageInstanceDefinition(input: {
   connectorId: string;
-  pkg: Pick<InstalledConnectorPackage, "source" | "id" | "version" | "authType" | "httpAuth">;
+  pkg: Pick<
+    InstalledConnectorPackage,
+    "source" | "id" | "version" | "authType" | "httpAuth"
+  > &
+    Partial<Pick<InstalledConnectorPackage, "protocol" | "transport" | "remoteMcp">>;
   credentialProfile?: string;
   enabled?: boolean;
   description?: string;
@@ -377,9 +440,15 @@ export function buildPackageInstanceDefinition(input: {
   const connectorId = input.connectorId.trim();
   const idError = validateConnectorId(connectorId);
   if (idError) return { connectorId, error: idError };
+  const branch = packageBranchKind(input.pkg);
+  const simpleAuthOnly =
+    branch === "mcp_streamable_http" || branch === "graphql" || branch === "jsonrpc";
   // Unsupported auth must never fall through as an anonymous registration.
-  if (!isSupportedPackageAuth(input.pkg.authType) ||
-      (input.pkg.authType === "headers" && !packageCredentialFields("headers", input.pkg.httpAuth).length)) {
+  if (
+    !isSupportedPackageAuth(input.pkg.authType) ||
+    (simpleAuthOnly && input.pkg.authType !== "none" && input.pkg.authType !== "bearer") ||
+    (input.pkg.authType === "headers" && !packageCredentialFields("headers", input.pkg.httpAuth).length)
+  ) {
     return { connectorId, error: UNSUPPORTED_PACKAGE_AUTH_ERROR };
   }
   const profile = (input.credentialProfile ?? "").trim();
@@ -395,6 +464,14 @@ export function buildPackageInstanceDefinition(input: {
     return { connectorId, error: "An anonymous package cannot reference a credential profile." };
   }
   const description = input.description?.trim();
+  const protocolField =
+    branch === "mcp_streamable_http"
+      ? { protocol: "mcp" as const, mcp_transport: "streamable_http" as const }
+      : branch === "graphql"
+        ? { protocol: "graphql" as const }
+        : branch === "jsonrpc"
+          ? { protocol: "jsonrpc" as const }
+          : {};
   return {
     connectorId,
     definition: {
@@ -402,6 +479,7 @@ export function buildPackageInstanceDefinition(input: {
       source: input.pkg.source,
       id: input.pkg.id,
       version: input.pkg.version,
+      ...protocolField,
       enabled: input.enabled ?? true,
       ...(description ? { description } : {}),
       ...(profile ? { credential_profile: profile } : {}),

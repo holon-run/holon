@@ -15483,6 +15483,12 @@
                 "versions": {
                   "items": {
                     "properties": {
+                      "api_schema": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "args": {
                         "items": {
                           "type": "string"
@@ -15633,6 +15639,12 @@
                           "null"
                         ]
                       },
+                      "methods": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
                       "operations": {
                         "items": {
                           "properties": {
@@ -15710,6 +15722,13 @@
           },
           "origin": {
             "type": "string"
+          },
+          "upgrade_notice": {
+            "description": "Present when all entries in the catalog use newer protocols or MCP\n transports unknown to this client build.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -16129,28 +16148,42 @@
                 "type": "object"
               },
               {
-                "description": "Connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`\n (stage 2 OpenAPI and stage 5 MCP stdio of #5351). The runtime resolves\n it only through the locally locked definition and never falls back to\n the catalog origin.",
+                "description": "Connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`.\n The runtime resolves it only through the locally locked definition and\n never falls back to the catalog origin.",
                 "properties": {
                   "allow_launch": {
-                    "description": "Explicit operator approval to launch the declared local stdio\n command of an MCP package instance. Defaults to false: browsing,\n installing, and configuring never launch the command. Must stay\n false for OpenAPI packages.",
+                    "description": "Explicit operator approval to launch the declared local stdio\n command of an MCP stdio package instance. Defaults to false:\n browsing, installing, and configuring never launch the command.\n Must stay false for all non-stdio packages (including Remote MCP).",
                     "type": "boolean"
                   },
                   "config": {
                     "additionalProperties": {
                       "type": "string"
                     },
-                    "description": "Typed configuration values for MCP stdio packages, validated\n against the package manifest. Must stay empty for OpenAPI packages.",
+                    "description": "Typed configuration values for MCP stdio packages, validated\n against the package manifest. Must stay empty for all other packages.",
                     "type": "object"
                   },
                   "id": {
                     "description": "Connector package id from the catalog.",
                     "type": "string"
                   },
+                  "mcp_transport": {
+                    "description": "Transport of a pinned `mcp` package (`stdio` or `streamable_http`).\n Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).\n Must stay omitted for non-MCP packages.",
+                    "enum": [
+                      "stdio",
+                      "streamable_http",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "protocol": {
-                    "description": "Protocol of the pinned package (`openapi3` or `mcp`). Omitted on\n legacy stage-2 OpenAPI instances (treated as `openapi3`).",
+                    "description": "Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or\n `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as\n `openapi3`).",
                     "enum": [
                       "openapi3",
                       "mcp",
+                      "graphql",
+                      "jsonrpc",
                       null
                     ],
                     "type": [
@@ -16754,28 +16787,42 @@
             "type": "object"
           },
           {
-            "description": "Connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`\n (stage 2 OpenAPI and stage 5 MCP stdio of #5351). The runtime resolves\n it only through the locally locked definition and never falls back to\n the catalog origin.",
+            "description": "Connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`.\n The runtime resolves it only through the locally locked definition and\n never falls back to the catalog origin.",
             "properties": {
               "allow_launch": {
-                "description": "Explicit operator approval to launch the declared local stdio\n command of an MCP package instance. Defaults to false: browsing,\n installing, and configuring never launch the command. Must stay\n false for OpenAPI packages.",
+                "description": "Explicit operator approval to launch the declared local stdio\n command of an MCP stdio package instance. Defaults to false:\n browsing, installing, and configuring never launch the command.\n Must stay false for all non-stdio packages (including Remote MCP).",
                 "type": "boolean"
               },
               "config": {
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "Typed configuration values for MCP stdio packages, validated\n against the package manifest. Must stay empty for OpenAPI packages.",
+                "description": "Typed configuration values for MCP stdio packages, validated\n against the package manifest. Must stay empty for all other packages.",
                 "type": "object"
               },
               "id": {
                 "description": "Connector package id from the catalog.",
                 "type": "string"
               },
+              "mcp_transport": {
+                "description": "Transport of a pinned `mcp` package (`stdio` or `streamable_http`).\n Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).\n Must stay omitted for non-MCP packages.",
+                "enum": [
+                  "stdio",
+                  "streamable_http",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "protocol": {
-                "description": "Protocol of the pinned package (`openapi3` or `mcp`). Omitted on\n legacy stage-2 OpenAPI instances (treated as `openapi3`).",
+                "description": "Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or\n `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as\n `openapi3`).",
                 "enum": [
                   "openapi3",
                   "mcp",
+                  "graphql",
+                  "jsonrpc",
                   null
                 ],
                 "type": [
@@ -17062,6 +17109,12 @@
       "ConnectorPackageImportResponse": {
         "description": "Summary row for `list installed` responses.",
         "properties": {
+          "api_schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "auth_type": {
             "type": "string"
           },
@@ -17264,11 +17317,46 @@
           "protocol": {
             "type": "string"
           },
+          "remote_mcp": {
+            "additionalProperties": false,
+            "description": "Protocol-specific declarative metadata for a Remote MCP (`mcp` +\n `streamable_http`) package. Carries no local command, args, config, or\n credential slots.",
+            "properties": {
+              "permissions": {
+                "items": {
+                  "description": "MCP feature areas an MCP stdio package may request.",
+                  "enum": [
+                    "tools",
+                    "resources",
+                    "prompts"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "transport": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "permissions"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "source": {
             "type": "string"
           },
           "summary": {
             "type": "string"
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "version": {
             "type": "string"
@@ -17312,6 +17400,12 @@
       "ConnectorPackageInstallResponse": {
         "description": "Summary row for `list installed` responses.",
         "properties": {
+          "api_schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "auth_type": {
             "type": "string"
           },
@@ -17514,11 +17608,46 @@
           "protocol": {
             "type": "string"
           },
+          "remote_mcp": {
+            "additionalProperties": false,
+            "description": "Protocol-specific declarative metadata for a Remote MCP (`mcp` +\n `streamable_http`) package. Carries no local command, args, config, or\n credential slots.",
+            "properties": {
+              "permissions": {
+                "items": {
+                  "description": "MCP feature areas an MCP stdio package may request.",
+                  "enum": [
+                    "tools",
+                    "resources",
+                    "prompts"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "transport": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "permissions"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "source": {
             "type": "string"
           },
           "summary": {
             "type": "string"
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "version": {
             "type": "string"
@@ -17546,6 +17675,12 @@
             "items": {
               "description": "Summary row for `list installed` responses.",
               "properties": {
+                "api_schema": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "auth_type": {
                   "type": "string"
                 },
@@ -17744,11 +17879,46 @@
                 "protocol": {
                   "type": "string"
                 },
+                "remote_mcp": {
+                  "additionalProperties": false,
+                  "description": "Protocol-specific declarative metadata for a Remote MCP (`mcp` +\n `streamable_http`) package. Carries no local command, args, config, or\n credential slots.",
+                  "properties": {
+                    "permissions": {
+                      "items": {
+                        "description": "MCP feature areas an MCP stdio package may request.",
+                        "enum": [
+                          "tools",
+                          "resources",
+                          "prompts"
+                        ],
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "transport": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "transport",
+                    "permissions"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "source": {
                   "type": "string"
                 },
                 "summary": {
                   "type": "string"
+                },
+                "transport": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "version": {
                   "type": "string"
@@ -17884,7 +18054,7 @@
         "description": "Difference between the current and target package of one connector\n instance, including the effect on effective bindings.",
         "properties": {
           "auth_change": {
-            "description": "Full declaration change, including same-type changes (OpenAPI).",
+            "description": "Full declaration change, including same-type changes.",
             "properties": {
               "from": {
                 "type": "string"
@@ -18281,7 +18451,7 @@
             "type": "array"
           },
           "permissions_change": {
-            "description": "Requested MCP permissions change, if any (MCP stdio packages).",
+            "description": "Requested MCP permissions change, if any (MCP packages).",
             "properties": {
               "added": {
                 "items": {
@@ -18319,8 +18489,41 @@
               "null"
             ]
           },
+          "schema_change": {
+            "description": "Schema or description file digest change, if any.",
+            "properties": {
+              "from_file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "to_file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "to_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "target_change": {
-            "description": "Target address change, if any (OpenAPI packages).",
+            "description": "Target address change, if any (OpenAPI, GraphQL, JSON-RPC, Remote MCP).",
             "properties": {
               "from": {
                 "type": "string"
@@ -18378,6 +18581,10 @@
           },
           "to_version": {
             "type": "string"
+          },
+          "tools_unknown": {
+            "description": "True when the connector discovers tools dynamically at runtime (GraphQL,\n Remote MCP, MCP stdio), so static operation diffs are unknown rather\n than unchanged.",
+            "type": "boolean"
           }
         },
         "required": [

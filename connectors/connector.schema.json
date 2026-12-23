@@ -2,11 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://holon.run/connectors/connector.schema.json",
   "title": "Holon connector manifest (format v1)",
-  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: an openapi3 definition targets an HTTP service; an mcp definition declares literal stdio command and args plus typed config/credential env mappings and permissions. A connector id keeps one protocol across all of its versions, and required capabilities are closed per protocol: openapi3 may require only 'http' and 'openapi3', while mcp requires exactly 'mcp' and 'mcp-stdio'. Distributes auditable configuration templates only: no executable code, no shell strings, no arbitrary environment maps, no download URLs, no credentials, no floating package versions.",
+  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: openapi3 targets an OpenAPI 3 HTTP service; mcp + stdio declares literal local command/args plus typed config/credential env mappings and permissions; mcp + streamable_http targets a remote MCP Streamable HTTP endpoint; graphql targets a GraphQL endpoint using runtime introspection; jsonrpc targets a JSON-RPC endpoint paired with a self-contained version-local OpenRPC JSON document. A connector id keeps one protocol across all versions, and an mcp id also keeps one transport across all versions. Required capabilities are closed per branch. Distributes auditable configuration templates only: no executable code, no shell strings, no arbitrary environment maps, no download URLs, no credentials, no floating package versions.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/openapi3Manifest" },
-    { "$ref": "#/$defs/mcpManifest" }
+    { "$ref": "#/$defs/mcpStdioManifest" },
+    { "$ref": "#/$defs/mcpStreamableHttpManifest" },
+    { "$ref": "#/$defs/graphqlManifest" },
+    { "$ref": "#/$defs/jsonrpcManifest" }
   ],
   "$defs": {
     "formatVersion": {
@@ -36,6 +39,20 @@
       "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
       "description": "Optional icon file inside the version directory."
     },
+    "baseUrl": {
+      "type": "string",
+      "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
+      "description": "Full target service endpoint URL preserving its path. HTTPS only."
+    },
+    "simpleHttpAuth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["none", "bearer"] }
+      },
+      "description": "First-version authentication for Remote MCP, GraphQL, and JSON-RPC packages: none or bearer only."
+    },
     "sensitiveName": {
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
@@ -50,14 +67,44 @@
         "description": "Client capability required to use this connector; closed to the OpenAPI 3 HTTP protocol."
       }
     },
-    "mcpCapabilities": {
+    "mcpStdioCapabilities": {
       "type": "array",
       "minItems": 2,
       "maxItems": 2,
       "uniqueItems": true,
       "items": {
         "enum": ["mcp", "mcp-stdio"],
-        "description": "An mcp definition requires exactly the mcp and mcp-stdio client capabilities."
+        "description": "An mcp + stdio definition requires exactly the mcp and mcp-stdio client capabilities."
+      }
+    },
+    "mcpStreamableHttpCapabilities": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["mcp", "mcp-streamable-http"],
+        "description": "An mcp + streamable_http definition requires exactly the mcp and mcp-streamable-http client capabilities."
+      }
+    },
+    "graphqlCapabilities": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["http", "graphql"],
+        "description": "A graphql definition requires exactly the http and graphql client capabilities."
+      }
+    },
+    "jsonrpcCapabilities": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["http", "jsonrpc"],
+        "description": "A jsonrpc definition requires exactly the http and jsonrpc client capabilities."
       }
     },
     "openapi3Manifest": {
@@ -76,11 +123,7 @@
           "const": "openapi3",
           "description": "Client protocol the definition targets: a single-document OpenAPI 3 HTTP service."
         },
-        "baseUrl": {
-          "type": "string",
-          "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
-          "description": "Target service address. HTTPS only."
-        },
+        "baseUrl": { "$ref": "#/$defs/baseUrl" },
         "apiSchema": {
           "type": "string",
           "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
@@ -133,7 +176,7 @@
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$",
       "description": "Target child-process environment variable name for a declared config field or credential slot. Must be unique across config and credentials and must not target reserved runtime/OS/proxy variables."
     },
-    "mcpManifest": {
+    "mcpStdioManifest": {
       "type": "object",
       "additionalProperties": false,
       "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "transport", "command", "args", "requires"],
@@ -151,7 +194,7 @@
         },
         "transport": {
           "const": "stdio",
-          "description": "Only stdio transport in format v1. Executed directly without a shell using the declared literal command and args after explicit launch approval."
+          "description": "Local stdio transport executed directly without a shell using the declared literal command and args after explicit launch approval."
         },
         "command": {
           "type": "string",
@@ -218,7 +261,102 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["capabilities"],
-          "properties": { "capabilities": { "$ref": "#/$defs/mcpCapabilities" } }
+          "properties": { "capabilities": { "$ref": "#/$defs/mcpStdioCapabilities" } }
+        }
+      }
+    },
+    "mcpStreamableHttpManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "transport", "baseUrl", "auth", "permissions", "requires"],
+      "properties": {
+        "formatVersion": { "$ref": "#/$defs/formatVersion" },
+        "id": { "$ref": "#/$defs/connectorId" },
+        "version": { "$ref": "#/$defs/packageVersion" },
+        "name": { "$ref": "#/$defs/name" },
+        "summary": { "$ref": "#/$defs/summary" },
+        "description": { "$ref": "#/$defs/descriptionFile" },
+        "icon": { "$ref": "#/$defs/icon" },
+        "protocol": {
+          "const": "mcp",
+          "description": "Client protocol the definition targets: a remote MCP server reached over Streamable HTTP."
+        },
+        "transport": {
+          "const": "streamable_http",
+          "description": "Remote MCP Streamable HTTP transport. Forbids local command/args/env/config/credentials and allow_launch."
+        },
+        "baseUrl": { "$ref": "#/$defs/baseUrl" },
+        "auth": { "$ref": "#/$defs/simpleHttpAuth" },
+        "permissions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "uniqueItems": true,
+          "items": { "const": "tools" },
+          "description": "Remote MCP v1 packages declare exactly [tools]."
+        },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": { "capabilities": { "$ref": "#/$defs/mcpStreamableHttpCapabilities" } }
+        }
+      }
+    },
+    "graphqlManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "baseUrl", "auth", "requires"],
+      "properties": {
+        "formatVersion": { "$ref": "#/$defs/formatVersion" },
+        "id": { "$ref": "#/$defs/connectorId" },
+        "version": { "$ref": "#/$defs/packageVersion" },
+        "name": { "$ref": "#/$defs/name" },
+        "summary": { "$ref": "#/$defs/summary" },
+        "description": { "$ref": "#/$defs/descriptionFile" },
+        "icon": { "$ref": "#/$defs/icon" },
+        "protocol": {
+          "const": "graphql",
+          "description": "Client protocol the definition targets: a GraphQL HTTP service discovered via runtime introspection."
+        },
+        "baseUrl": { "$ref": "#/$defs/baseUrl" },
+        "auth": { "$ref": "#/$defs/simpleHttpAuth" },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": { "capabilities": { "$ref": "#/$defs/graphqlCapabilities" } }
+        }
+      }
+    },
+    "jsonrpcManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "baseUrl", "apiSchema", "auth", "requires"],
+      "properties": {
+        "formatVersion": { "$ref": "#/$defs/formatVersion" },
+        "id": { "$ref": "#/$defs/connectorId" },
+        "version": { "$ref": "#/$defs/packageVersion" },
+        "name": { "$ref": "#/$defs/name" },
+        "summary": { "$ref": "#/$defs/summary" },
+        "description": { "$ref": "#/$defs/descriptionFile" },
+        "icon": { "$ref": "#/$defs/icon" },
+        "protocol": {
+          "const": "jsonrpc",
+          "description": "Client protocol the definition targets: a JSON-RPC HTTP service described by a version-local OpenRPC JSON document."
+        },
+        "baseUrl": { "$ref": "#/$defs/baseUrl" },
+        "apiSchema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\\.json$",
+          "description": "Relative path of the self-contained OpenRPC JSON document inside the version directory (e.g. openrpc.json). External $ref, path escape, and cross-origin servers are not allowed."
+        },
+        "auth": { "$ref": "#/$defs/simpleHttpAuth" },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": { "capabilities": { "$ref": "#/$defs/jsonrpcCapabilities" } }
         }
       }
     }

@@ -274,7 +274,7 @@ impl ConnectorConfigFile {
                 && self
                     .instances
                     .get(&grant.connector_id)
-                    .is_some_and(|cfg| !cfg.transport.supports_mcp())
+                    .is_some_and(|cfg| !cfg.transport.supports_mcp_events())
             {
                 bail!(
                     "connector '{}' does not support event bindings (MCP only)",
@@ -361,10 +361,10 @@ impl ConnectorConfigFile {
             let Some(installation) = self
                 .instances
                 .get(explicit_id)
-                .filter(|cfg| cfg.enabled && cfg.transport.supports_mcp())
+                .filter(|cfg| cfg.enabled && cfg.transport.supports_mcp_events())
             else {
                 return Err(McpBindingError::SourceUnavailable(format!(
-                    "MCP installation '{explicit_id}' is not configured, disabled, or not an MCP connector"
+                    "MCP installation '{explicit_id}' is not configured, disabled, or does not support MCP events"
                 )));
             };
             if !installation.transport.launch_permitted() {
@@ -392,7 +392,9 @@ impl ConnectorConfigFile {
             .filter(|entry| entry.matches_agent(agent_id))
         {
             if !self.instances.get(&access.connector_id).is_some_and(|cfg| {
-                cfg.enabled && cfg.transport.supports_mcp() && cfg.transport.launch_permitted()
+                cfg.enabled
+                    && cfg.transport.supports_mcp_events()
+                    && cfg.transport.launch_permitted()
             }) {
                 continue;
             }
@@ -487,7 +489,7 @@ impl ConnectorConfigFile {
             else {
                 continue;
             };
-            let supports_events = installation.transport.supports_mcp();
+            let supports_events = installation.transport.supports_mcp_events();
             let access_scope = match (has_direct, has_inherited) {
                 (true, true) => ConnectorAccessScope::DirectAndInherited,
                 (true, false) => ConnectorAccessScope::Direct,
@@ -554,12 +556,14 @@ pub enum ConnectorPackageSource {
     Custom,
 }
 
-/// Protocol targeted by an installed connector package (stage 5 of #5351).
+/// Protocol targeted by an installed connector package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectorPackageProtocol {
     Openapi3,
     Mcp,
+    Graphql,
+    Jsonrpc,
 }
 
 impl ConnectorPackageProtocol {
@@ -567,6 +571,8 @@ impl ConnectorPackageProtocol {
         match self {
             Self::Openapi3 => "openapi3",
             Self::Mcp => "mcp",
+            Self::Graphql => "graphql",
+            Self::Jsonrpc => "jsonrpc",
         }
     }
 
@@ -574,6 +580,33 @@ impl ConnectorPackageProtocol {
         match value {
             "openapi3" => Some(Self::Openapi3),
             "mcp" => Some(Self::Mcp),
+            "graphql" => Some(Self::Graphql),
+            "jsonrpc" => Some(Self::Jsonrpc),
+            _ => None,
+        }
+    }
+}
+
+/// Transport targeted by an installed `protocol: mcp` connector package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorPackageMcpTransport {
+    Stdio,
+    StreamableHttp,
+}
+
+impl ConnectorPackageMcpTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::StreamableHttp => "streamable_http",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "stdio" => Some(Self::Stdio),
+            "streamable_http" => Some(Self::StreamableHttp),
             _ => None,
         }
     }
@@ -726,6 +759,7 @@ impl ConnectorInstanceConfigFile {
                 id,
                 version,
                 protocol,
+                mcp_transport,
                 config,
                 allow_launch,
                 ..
@@ -734,12 +768,17 @@ impl ConnectorInstanceConfigFile {
                     .with_context(|| format!("connector '{connector_id}'"))?;
                 ConnectorPackageSource::validate_package_version(version)
                     .with_context(|| format!("connector '{connector_id}'"))?;
-                if *protocol != Some(ConnectorPackageProtocol::Mcp) {
+                if mcp_transport.is_some() && *protocol != Some(ConnectorPackageProtocol::Mcp) {
+                    bail!(
+                        "connector '{connector_id}' cannot declare mcp_transport unless protocol is 'mcp'"
+                    );
+                }
+                if !self.transport.is_mcp_stdio_package() {
                     if !config.is_empty() {
-                        bail!("connector '{connector_id}' does not support package config (MCP package only)");
+                        bail!("connector '{connector_id}' does not support package config (MCP stdio package only)");
                     }
                     if *allow_launch {
-                        bail!("connector '{connector_id}' does not support allow_launch (MCP package only)");
+                        bail!("connector '{connector_id}' does not support allow_launch (MCP stdio package only)");
                     }
                 }
                 for (key, value) in config {
@@ -914,10 +953,9 @@ pub enum ConnectorTransportConfigFile {
         schema_url: Option<String>,
     },
     /// Connector driven by an installed catalog package under
-    /// `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`
-    /// (stage 2 OpenAPI and stage 5 MCP stdio of #5351). The runtime resolves
-    /// it only through the locally locked definition and never falls back to
-    /// the catalog origin.
+    /// `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`.
+    /// The runtime resolves it only through the locally locked definition and
+    /// never falls back to the catalog origin.
     Package {
         source: ConnectorPackageSource,
         /// Connector package id from the catalog.
@@ -925,18 +963,24 @@ pub enum ConnectorTransportConfigFile {
         /// Exact locked package version; upgrades and rollbacks switch this
         /// only through an explicit, confirmed configuration transaction.
         version: String,
-        /// Protocol of the pinned package (`openapi3` or `mcp`). Omitted on
-        /// legacy stage-2 OpenAPI instances (treated as `openapi3`).
+        /// Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or
+        /// `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as
+        /// `openapi3`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<ConnectorPackageProtocol>,
+        /// Transport of a pinned `mcp` package (`stdio` or `streamable_http`).
+        /// Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).
+        /// Must stay omitted for non-MCP packages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_transport: Option<ConnectorPackageMcpTransport>,
         /// Typed configuration values for MCP stdio packages, validated
-        /// against the package manifest. Must stay empty for OpenAPI packages.
+        /// against the package manifest. Must stay empty for all other packages.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         config: BTreeMap<String, String>,
         /// Explicit operator approval to launch the declared local stdio
-        /// command of an MCP package instance. Defaults to false: browsing,
-        /// installing, and configuring never launch the command. Must stay
-        /// false for OpenAPI packages.
+        /// command of an MCP stdio package instance. Defaults to false:
+        /// browsing, installing, and configuring never launch the command.
+        /// Must stay false for all non-stdio packages (including Remote MCP).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_launch: bool,
     },
@@ -948,7 +992,34 @@ impl ConnectorTransportConfigFile {
         matches!(self, Self::Stdio { .. } | Self::StreamableHttp { .. })
     }
 
-    /// True when this transport is a package-backed MCP stdio connector.
+    /// True when this transport is a package-backed MCP stdio connector
+    /// (requiring explicit `allow_launch` approval before spawning).
+    pub fn is_mcp_stdio_package(&self) -> bool {
+        matches!(
+            self,
+            Self::Package {
+                protocol: Some(ConnectorPackageProtocol::Mcp),
+                mcp_transport: None | Some(ConnectorPackageMcpTransport::Stdio),
+                ..
+            }
+        )
+    }
+
+    /// True when this transport is a package-backed Remote MCP
+    /// (`streamable_http`) connector (no local command, no `allow_launch`).
+    pub fn is_remote_mcp_package(&self) -> bool {
+        matches!(
+            self,
+            Self::Package {
+                protocol: Some(ConnectorPackageProtocol::Mcp),
+                mcp_transport: Some(ConnectorPackageMcpTransport::StreamableHttp),
+                ..
+            }
+        )
+    }
+
+    /// True when this transport is any package-backed MCP connector
+    /// (either `stdio` or `streamable_http`).
     pub fn is_mcp_package(&self) -> bool {
         matches!(
             self,
@@ -959,17 +1030,25 @@ impl ConnectorTransportConfigFile {
         )
     }
 
-    /// True for any connector that runs over the MCP protocol (manual MCP or
-    /// an MCP stdio package).
+    /// True for any connector that runs over the MCP protocol (manual MCP,
+    /// MCP stdio package, or Remote MCP `streamable_http` package).
     pub fn supports_mcp(&self) -> bool {
         self.is_mcp() || self.is_mcp_package()
     }
 
+    /// True for MCP connectors that support inbound event subscriptions.
+    /// Remote MCP v1 packages declare `permissions: [tools]` only and do not
+    /// expose event subscriptions.
+    pub fn supports_mcp_events(&self) -> bool {
+        self.is_mcp() || self.is_mcp_stdio_package()
+    }
+
     /// True when this transport is permitted to launch/connect at runtime.
     /// MCP stdio packages require explicit operator `allow_launch = true`;
-    /// all other transports do not carry a separate launch-approval gate.
+    /// all other transports (including Remote MCP) do not carry a separate
+    /// local launch-approval gate.
     pub fn launch_permitted(&self) -> bool {
-        !self.is_mcp_package()
+        !self.is_mcp_stdio_package()
             || matches!(
                 self,
                 Self::Package {

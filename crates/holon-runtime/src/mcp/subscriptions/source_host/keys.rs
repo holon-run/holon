@@ -141,6 +141,7 @@ pub fn derive_trusted_provider_id(installation: &ConnectorInstanceConfigFile) ->
             source: ConnectorPackageSource::Official,
             id,
             protocol: Some(ConnectorPackageProtocol::Mcp) | None,
+            mcp_transport: None | Some(holon_config::ConnectorPackageMcpTransport::Stdio),
             ..
         } => Some(match id.as_str() {
             "agentinbox-telegram-mcp" => "telegram-mcp".to_owned(),
@@ -379,6 +380,7 @@ pub fn installation_compatibility_digest(
             id,
             version,
             protocol,
+            mcp_transport,
             config,
             allow_launch: _,
         } => {
@@ -388,6 +390,7 @@ pub fn installation_compatibility_digest(
                 "id": id,
                 "version": version,
                 "protocol": protocol,
+                "mcp_transport": mcp_transport,
                 "config": config,
             })
         }

@@ -153,12 +153,20 @@ impl RuntimeHost {
                 };
                 match reload_result {
                     Ok(()) => {
-                        self.inner
-                            .mcp_host
-                            .credential_lock
-                            .lock()
-                            .await
-                            .retain(|_, (requested, _)| *requested > generation);
+                        let updated_profiles: Vec<String> = {
+                            let mut pending = self.inner.mcp_host.credential_lock.lock().await;
+                            let completed: Vec<String> = pending
+                                .iter()
+                                .filter(|(_, (requested, _))| *requested <= generation)
+                                .map(|(profile_id, _)| profile_id.clone())
+                                .collect();
+                            pending.retain(|_, (requested, _)| *requested > generation);
+                            completed
+                        };
+                        if !updated_profiles.is_empty() {
+                            self.invalidate_connectors_for_profiles(&updated_profiles)
+                                .await;
+                        }
                         self.inner
                             .config_reload_completed_generation
                             .store(generation, Ordering::Release);
@@ -254,6 +262,36 @@ impl RuntimeHost {
         // provider.
         self.inner.registry.replace_config(new_config);
         Ok(())
+    }
+
+    async fn invalidate_connectors_for_profiles(&self, profiles: &[String]) {
+        let Ok(connectors) = crate::mcp::load_effective_mcp_config(self) else {
+            return;
+        };
+        let home = self.config().home_dir.clone();
+        for (connector_id, installation) in &connectors.instances {
+            let Some(bound_profile) = installation.credential_profile.as_deref() else {
+                continue;
+            };
+            if !profiles.iter().any(|profile| profile == bound_profile) {
+                continue;
+            }
+            let _ = self.mcp_restart_connector_sessions(connector_id).await;
+            if let Err(error) = crate::mcp::schema::remove_installation_cache(&home, connector_id) {
+                tracing::warn!(
+                    connector_id,
+                    %error,
+                    "connector discovery cache eviction after credential update failed"
+                );
+            }
+            if let Err(error) = crate::mcp::invalidate_scoped_indexes(&home, "*", connector_id) {
+                tracing::warn!(
+                    connector_id,
+                    %error,
+                    "scoped index invalidation after credential update failed"
+                );
+            }
+        }
     }
 
     pub fn bootstrap_mode_active(&self) -> bool {

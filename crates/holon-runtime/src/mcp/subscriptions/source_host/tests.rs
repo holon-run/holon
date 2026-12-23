@@ -2980,6 +2980,7 @@ fn registry_package_and_legacy_stdio_derive_identical_canonical_provider_and_exc
             id: id.to_owned(),
             version: "0.1.0".to_owned(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
+            mcp_transport: None,
             config: BTreeMap::new(),
             allow_launch: true,
         },

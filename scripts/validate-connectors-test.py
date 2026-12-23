@@ -765,5 +765,219 @@ class HistoryValidationTests(unittest.TestCase):
         self.assertIn("historical connector file was deleted", rejected.stderr)
 
 
+REMOTE_MCP_MANIFEST = """formatVersion: 1
+id: demo-remote-mcp
+version: 1.0.0
+name: Demo Remote MCP
+summary: Isolated Streamable HTTP MCP fixture.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp.example.invalid/v1/mcp
+auth:
+  type: bearer
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
+"""
+
+GRAPHQL_MANIFEST = """formatVersion: 1
+id: demo-graphql
+version: 1.0.0
+name: Demo GraphQL
+summary: Isolated GraphQL fixture.
+description: README.md
+protocol: graphql
+baseUrl: https://api.example.invalid/graphql
+auth:
+  type: bearer
+requires:
+  capabilities:
+    - http
+    - graphql
+"""
+
+JSONRPC_MANIFEST = """formatVersion: 1
+id: demo-jsonrpc
+version: 1.0.0
+name: Demo JSON-RPC
+summary: Isolated JSON-RPC OpenRPC fixture.
+description: README.md
+protocol: jsonrpc
+baseUrl: https://rpc.example.invalid/v1/rpc
+apiSchema: openrpc.json
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - jsonrpc
+"""
+
+OPENRPC_DOC = """{
+  "openrpc": "1.2.6",
+  "info": {
+    "title": "Demo JSON-RPC",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "name": "default",
+      "url": "/v1/rpc"
+    }
+  ],
+  "methods": [
+    {
+      "name": "ping",
+      "params": [
+        {
+          "name": "message",
+          "schema": { "$ref": "#/components/schemas/Message" }
+        }
+      ]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Message": { "type": "string" }
+    }
+  }
+}
+"""
+
+
+class MultiProtocolCatalogValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="multi-proto-connectors-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def make_five_protocol_catalog(self) -> Path:
+        catalog = self.root / "catalog"
+        write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "billing/1.0.0/connector.yaml", MANIFEST)
+        write(catalog / "billing/1.0.0/README.md", DESCRIPTION)
+        write(catalog / "billing/1.0.0/openapi.yaml", OPENAPI)
+        write(catalog / "demo-mcp/1.0.0/connector.yaml", MCP_MANIFEST)
+        write(catalog / "demo-mcp/1.0.0/README.md", DESCRIPTION)
+        write(catalog / "demo-remote-mcp/1.0.0/connector.yaml", REMOTE_MCP_MANIFEST)
+        write(catalog / "demo-remote-mcp/1.0.0/README.md", DESCRIPTION)
+        write(catalog / "demo-graphql/1.0.0/connector.yaml", GRAPHQL_MANIFEST)
+        write(catalog / "demo-graphql/1.0.0/README.md", DESCRIPTION)
+        write(catalog / "demo-jsonrpc/1.0.0/connector.yaml", JSONRPC_MANIFEST)
+        write(catalog / "demo-jsonrpc/1.0.0/README.md", DESCRIPTION)
+        write(catalog / "demo-jsonrpc/1.0.0/openrpc.json", OPENRPC_DOC)
+        return catalog
+
+    def assert_rejected(self, catalog: Path, fragment: str) -> None:
+        with self.assertRaisesRegex(ValueError, fragment):
+            VALIDATOR["validate_catalog"](catalog)
+
+    def test_accepts_all_five_protocol_branches(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        connectors = VALIDATOR["validate_catalog"](catalog)
+        self.assertEqual(
+            sorted(connectors),
+            ["billing", "demo-graphql", "demo-jsonrpc", "demo-mcp", "demo-remote-mcp"],
+        )
+
+    def test_rejects_remote_mcp_cross_branch_and_capability_errors(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        target = catalog / "demo-remote-mcp/1.0.0/connector.yaml"
+
+        write(target, REMOTE_MCP_MANIFEST + "command: npx\n")
+        self.assert_rejected(catalog, "must not declare command")
+
+        write(target, REMOTE_MCP_MANIFEST + "config:\n  - name: region\n    type: string\n    env: REGION\n")
+        self.assert_rejected(catalog, "unknown manifest fields: config")
+
+        write(target, REMOTE_MCP_MANIFEST + "credentials:\n  - name: apiKey\n    sensitive: true\n    env: API_KEY\n")
+        self.assert_rejected(catalog, "unknown manifest fields: credentials")
+
+        write(target, REMOTE_MCP_MANIFEST.replace("  - tools\n", "  - tools\n  - resources\n"))
+        self.assert_rejected(catalog, "unknown permission 'resources'")
+
+        write(target, REMOTE_MCP_MANIFEST.replace("type: bearer", "type: basic"))
+        self.assert_rejected(catalog, "unsupported auth type")
+
+        write(target, REMOTE_MCP_MANIFEST.replace("mcp-streamable-http", "mcp-stdio"))
+        self.assert_rejected(catalog, "not allowed for mcp/streamable_http")
+
+        write(target, REMOTE_MCP_MANIFEST.replace("  - mcp-streamable-http\n", ""))
+        self.assert_rejected(catalog, "must require exactly the capabilities")
+
+    def test_rejects_same_id_mcp_transport_switch(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        write(
+            catalog / "demo-mcp/2.0.0/connector.yaml",
+            REMOTE_MCP_MANIFEST.replace("id: demo-remote-mcp", "id: demo-mcp").replace(
+                "version: 1.0.0", "version: 2.0.0"
+            ),
+        )
+        write(catalog / "demo-mcp/2.0.0/README.md", DESCRIPTION)
+        self.assert_rejected(catalog, "switches transport across versions")
+
+    def test_rejects_graphql_invalid_fields_auth_and_capabilities(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        target = catalog / "demo-graphql/1.0.0/connector.yaml"
+
+        write(target, GRAPHQL_MANIFEST + "apiSchema: schema.graphql\n")
+        self.assert_rejected(catalog, "unknown manifest fields: apiSchema")
+
+        write(target, GRAPHQL_MANIFEST.replace("type: bearer", "type: headers"))
+        self.assert_rejected(catalog, "unsupported auth type")
+
+        write(target, GRAPHQL_MANIFEST.replace("  - graphql\n", ""))
+        self.assert_rejected(catalog, "must require exactly the capabilities")
+
+        write(target, GRAPHQL_MANIFEST.replace("https://api.example.invalid/graphql", "http://api.example.invalid/graphql"))
+        self.assert_rejected(catalog, "baseUrl must be an https:// URL")
+
+    def test_rejects_jsonrpc_external_refs_cross_origin_and_empty_methods(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        schema_path = catalog / "demo-jsonrpc/1.0.0/openrpc.json"
+        manifest_path = catalog / "demo-jsonrpc/1.0.0/connector.yaml"
+
+        write(schema_path, OPENRPC_DOC.replace("#/components/schemas/Message", "https://evil.invalid/schema.json"))
+        self.assert_rejected(catalog, "external or invalid \\$ref")
+
+        write(schema_path, OPENRPC_DOC.replace('"/v1/rpc"', '"https://other.example.invalid/v1/rpc"'))
+        self.assert_rejected(catalog, "must share the same origin")
+
+        write(schema_path, '{"openrpc": "1.2.6", "info": {"title": "Empty", "version": "1.0.0"}, "methods": []}\n')
+        self.assert_rejected(catalog, "at least one valid method")
+
+        write(schema_path, OPENRPC_DOC)
+        write(manifest_path, JSONRPC_MANIFEST.replace("openrpc.json", "../openrpc.json"))
+        self.assert_rejected(catalog, "must not contain empty, '.', or '..' segments")
+
+        write(manifest_path, JSONRPC_MANIFEST.replace("openrpc.json", "openrpc.yaml"))
+        self.assert_rejected(catalog, "must be a self-contained OpenRPC .json file")
+
+    def test_rejects_future_unknown_protocol_and_transport_in_validator(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        write(
+            catalog / "future-proto/1.0.0/connector.yaml",
+            GRAPHQL_MANIFEST.replace("id: demo-graphql", "id: future-proto").replace(
+                "protocol: graphql", "protocol: future_protocol"
+            ),
+        )
+        write(catalog / "future-proto/1.0.0/README.md", DESCRIPTION)
+        self.assert_rejected(catalog, "unsupported protocol 'future_protocol'")
+
+        shutil.rmtree(catalog / "future-proto")
+        write(
+            catalog / "future-mcp/1.0.0/connector.yaml",
+            REMOTE_MCP_MANIFEST.replace("id: demo-remote-mcp", "id: future-mcp").replace(
+                "transport: streamable_http", "transport: future_transport"
+            ),
+        )
+        write(catalog / "future-mcp/1.0.0/README.md", DESCRIPTION)
+        self.assert_rejected(catalog, "unsupported transport 'future_transport'")
+
+
 if __name__ == "__main__":
     unittest.main()

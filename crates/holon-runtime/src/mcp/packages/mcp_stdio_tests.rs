@@ -1531,6 +1531,7 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
             id: "agentinbox-telegram-mcp".into(),
             version: "0.2.0".into(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
+            mcp_transport: None,
             config: BTreeMap::new(),
             allow_launch: true,
         },
