@@ -690,7 +690,7 @@ impl RuntimeHandle {
                                 },
                             )
                     });
-                    scheduler::apply_idle_projection(&mut guard.state, &self.inner.storage)?;
+                    scheduler::apply_idle_status_projection(&mut guard.state, &self.inner.storage)?;
                     if dispatch_run.is_some() {
                         guard.state.current_run_id = dispatch_run;
                     }

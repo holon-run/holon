@@ -401,9 +401,23 @@ pub(crate) fn projected_status_for_idle(
 }
 
 pub(crate) fn apply_idle_projection(state: &mut AgentState, storage: &AppStorage) -> Result<()> {
-    state.status = projected_status_for_idle(state, storage)?;
+    apply_idle_status_projection(state, storage)?;
     state.current_run_id = None;
     clear_active_execution_projection(state);
+    Ok(())
+}
+
+/// Project the posture to idle without clearing the active turn identity.
+///
+/// Terminal dispatch performs this intermediate projection before the queue
+/// terminal transaction commits the Turn, memory, and final execution state
+/// together. The active binding must remain available until that transaction
+/// derives task-result settlement evidence.
+pub(crate) fn apply_idle_status_projection(
+    state: &mut AgentState,
+    storage: &AppStorage,
+) -> Result<()> {
+    state.status = projected_status_for_idle(state, storage)?;
     Ok(())
 }
 
@@ -442,9 +456,21 @@ pub(crate) fn apply_sleep_projection(
     state: &mut AgentState,
     sleeping_until: Option<DateTime<Utc>>,
 ) {
+    apply_sleep_status_projection(state, sleeping_until);
+    clear_active_execution_projection(state);
+}
+
+/// Project sleeping posture without clearing the active turn identity.
+///
+/// Terminal dispatch keeps its execution binding until the queue terminal
+/// transaction derives task-result settlement evidence and commits the final
+/// state atomically.
+pub(crate) fn apply_sleep_status_projection(
+    state: &mut AgentState,
+    sleeping_until: Option<DateTime<Utc>>,
+) {
     state.status = AgentStatus::Asleep;
     state.current_run_id = None;
-    clear_active_execution_projection(state);
     state.sleeping_until = sleeping_until;
 }
 
