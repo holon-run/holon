@@ -133,6 +133,7 @@ fn completion_cleanup_observation_requires_actual_original_source() -> Result<()
         assert!(validate_completion_read_admission_tx(tx, &scope, &forged, &unrelated).is_err());
         let mut successor = identity.clone();
         successor.incarnation += 1;
+        crate::runtime_db::test_support::clear_private_projection_fixture_tx(tx, &scope.agent_id)?;
         upsert_agent_identity_tx(tx, &successor)?;
         assert!(validate_completion_read_admission_tx(tx, &scope, &state, &target).is_err());
         Ok(())

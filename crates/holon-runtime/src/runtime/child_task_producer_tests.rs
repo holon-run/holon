@@ -2020,7 +2020,11 @@ async fn actual_task_ack_cannot_change_partial_generation_under_an_original_chil
     }));
     drop(registration);
     let mut changed = original.clone();
-    changed.detail.as_mut().unwrap()["rejoin_generation"] = serde_json::json!(2);
+    // A generation other than one is represented by the legacy pair only.
+    let detail = changed.detail.as_mut().unwrap();
+    detail.as_object_mut().unwrap().remove("task_rejoin");
+    detail["rejoin_obligation_id"] = serde_json::json!(original.id);
+    detail["rejoin_generation"] = serde_json::json!(2);
     changed.updated_at = original.updated_at + chrono::Duration::milliseconds(1);
     write_child_task_for_test(runtime, &changed).await?;
     let current = runtime.capture_current_task_record(&original.id)?;

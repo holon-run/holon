@@ -342,6 +342,10 @@ fn task_sidecar_preparation_rejects_successor_before_decoding_state() -> Result<
     identity.incarnation += 1;
     identity.updated_at += chrono::Duration::seconds(1);
     f.db.transaction(|tx| {
+        crate::runtime_db::test_support::clear_private_projection_fixture_tx(
+            tx,
+            &identity.agent_id,
+        )?;
         upsert_agent_identity_tx(tx, &identity)?;
         tx.execute(
             "UPDATE agent_states SET payload_json='poisoned-successor-state' WHERE agent_id=?1",

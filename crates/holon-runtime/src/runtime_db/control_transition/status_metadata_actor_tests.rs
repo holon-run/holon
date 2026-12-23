@@ -285,6 +285,12 @@ fn original_control_source_only_no_state_and_retired_keep_task_none_without_succ
                     .latest(&o.scope.agent_id)?
                     .unwrap();
             identity.incarnation += 1;
+            o.f.db.transaction(|tx| {
+                crate::runtime_db::test_support::clear_private_projection_fixture_tx(
+                    tx,
+                    &identity.agent_id,
+                )
+            })?;
             o.f.db.agent_identities().upsert(&identity)?;
             o.f.db.transaction(|tx|{tx.execute("UPDATE agent_states SET payload_json='poison-successor-state' WHERE agent_id=?1",[&o.scope.agent_id])?;Ok(())})?;
         }

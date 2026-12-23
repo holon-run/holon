@@ -71,14 +71,7 @@ pub(super) fn task(id: &str, status: TaskStatus) -> TaskRecord {
 // Retain the old qualified bodies to test that even a corrupt foreign tail
 // cannot be adopted. Business-key-only metadata cannot survive replacement.
 pub(super) fn clear_task_snapshot_metadata(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
-        "DELETE FROM task_domain_current WHERE agent_id='task-agent';
-         DELETE FROM work_domain_current WHERE agent_id='task-agent';
-         DELETE FROM scheduling_domain_current WHERE agent_id='task-agent';
-         DELETE FROM runtime_sequences WHERE scope_key='task-agent'
-         AND domain IN ('task_birth','input_evidence_birth');",
-    )?;
-    Ok(())
+    crate::runtime_db::test_support::clear_private_projection_fixture_tx(tx, "task-agent")
 }
 
 pub(super) fn fresh() -> Result<(tempfile::TempDir, RuntimeDb)> {

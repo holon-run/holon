@@ -32,6 +32,9 @@ fn replace_identity(host: &RuntimeHost, target: &TaskTargetRef) -> Result<TaskTa
         .context("original identity")?;
     identity.incarnation += 1;
     identity.revision += 1;
+    host.runtime_db().transaction(|tx| {
+        crate::runtime_db::test_support::clear_private_projection_fixture_tx(tx, &target.agent_id)
+    })?;
     host.runtime_db().agent_identities().upsert(&identity)?;
     // Publish the replacement to the host registry as well as SQL.
     host.append_agent_identity(&identity)?;

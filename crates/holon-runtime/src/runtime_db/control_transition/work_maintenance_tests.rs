@@ -333,6 +333,9 @@ fn control_positive_recovery_reads_original_deleting_scope_but_never_a_successor
     ));
     identity.incarnation += 1;
     identity.status = AgentRegistryStatus::Active;
+    fixture.db.transaction(|tx| {
+        crate::runtime_db::test_support::clear_private_projection_fixture_tx(tx, &identity.agent_id)
+    })?;
     fixture.db.agent_identities().upsert(&identity)?;
     let successor = fixture.db.load_control_recovery_with_domains(
         command.key(),
