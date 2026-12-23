@@ -5,6 +5,21 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-23 (Sol/Terra retirement recheck)
+
+Targeted recheck of the December 23 Codex GPT-5.6 Sol/Terra retirement boundary
+([endpoint decisions](endpoint-review.md#2026-12-23-openai-codex-gpt-56-solterra-retirement-recheck)).
+No pinned refresh and no capacity fact changes: coverage 621 → 619 routes
+(two removals, no additions), and the supplement ledger is unchanged.
+
+- `openai-codex@default/gpt-5.6-sol` and
+  `openai-codex@default/gpt-5.6-terra` leave the reviewed route set. OpenAI's
+  model documentation records the December 23 automatic switch to
+  `gpt-6.2-sol` / `gpt-6.1-terra` (Daybreak Blue and UAE residency excepted),
+  which is affirmative retirement evidence for the Codex routes. Their
+  reviewed unknown-capacity ledger entries are removed with them; no capacity
+  numbers are transferred to the replacement routes.
+
 ## Capacity review: 2026-12-23
 
 Pinned models.dev SHA-256

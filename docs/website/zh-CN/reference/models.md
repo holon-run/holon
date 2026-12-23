@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **406 static models**.
+across **54 endpoints** and **404 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -320,8 +320,6 @@ and capabilities.
 | `openai` | `gpt-realtime-2.1` | `openai/gpt-realtime-2.1` | 128000 | 32000 | ✅ | ✅ |
 | `openai-codex` | `gpt-5.6` | `openai-codex/gpt-5.6` | 1050000 | 128000 | ✅ | ✅ |
 | `openai-codex` | `gpt-5.6-luna` | `openai-codex/gpt-5.6-luna` | 272000 | — | ✅ | ✅ |
-| `openai-codex` | `gpt-5.6-sol` | `openai-codex/gpt-5.6-sol` | 272000 | — | ✅ | ✅ |
-| `openai-codex` | `gpt-5.6-terra` | `openai-codex/gpt-5.6-terra` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-6-astra` | `openai-codex/gpt-6-astra` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-6-luna` | `openai-codex/gpt-6-luna` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-6-sol` | `openai-codex/gpt-6-sol` | 272000 | — | ✅ | ✅ |

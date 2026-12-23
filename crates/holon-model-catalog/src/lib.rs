@@ -1627,9 +1627,6 @@ fn borrowed_reasoning_effort_options(
         ("openai-codex", "gpt-6-astra" | "gpt-6-sol") => {
             &["low", "medium", "high", "xhigh", "max"][..]
         }
-        ("openai-codex", "gpt-5.6-sol" | "gpt-5.6-terra") => {
-            &["low", "medium", "high", "xhigh", "max"][..]
-        }
         ("openai-codex", "gpt-5.6-luna") => &["low", "medium", "high", "xhigh", "max"][..],
         ("openai", _) | ("openai-codex", _) => &["low", "medium", "high", "xhigh"][..],
         ("deepseek", _) if endpoint.is_some_and(|endpoint| endpoint.as_str() == "responses") => {
