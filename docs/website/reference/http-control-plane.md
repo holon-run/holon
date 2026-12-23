@@ -657,6 +657,15 @@ values:
 
 - `"abandon"`: gives up on the deletion, marks the job `abandoned`, returns the
   agent identity to `Active`, and returns any remaining manual `cleanup` scope.
+  Only valid **before** the irreversible cleanup boundary is crossed. Once the
+  job has passed `index` (`home` or `finalize`), or once the runtime has
+  observed the private-history purge proof even while the job phase is still
+  `index`, `"abandon"` is rejected with `409 Conflict`
+  (`irreversible_cleanup_started`) and the identity can never return to
+  `Active`. Past that boundary, `job.required_input` reports
+  `retry_quarantined` for `retry_budget_exhausted` stops and
+  `repair_reconcile` for `terminal_invariant` stops (use
+  `decision.retry_quarantined` or `/api/control/agents/:id/deletion/repair`).
 - `{"quarantine_worktree": {"execution_root_id": "..."}}`: preserves the
   checkout, resolves an exact blocked registration without touching files or
   branches, and resumes a Workspace ownership stop or releases post-deletion
@@ -684,6 +693,65 @@ values:
 ```json
 { "decision": "abandon" }
 ```
+
+**`GET /api/control/agents/:id/deletion/repair`** — Inspect deletion repair state
+
+Operator-scoped, read-only inspection (`Cache-Control: no-store`) of an agent
+in historical deletion limbo or with a stopped or in-progress deletion state.
+It never mutates identity, deletion, audit, queue, task, or workspace state.
+
+Returns `AgentDeletionRepairResponse` (`applied: false`, `dry_run: true`,
+`idempotent: false`, `agent_id`, `diagnostic`, `before`, `after`; `audit_id` is
+omitted on `GET`). The `diagnostic` object holds the evidence snapshot needed to
+apply a repair: `expected_incarnation`, `deletion_id`, `observed_phase`,
+`identity_revision`, `job_revision`, `evidence_revision`, and `evidence_hash`.
+It also reports `safe_to_repair`, `irreversible_cleanup_started`, `verdict`
+(`repair_required`, `manual_intervention`, or `blocked_workspace_handoff`),
+`next_action` (`repair_reconcile`, `inspect_only`, `retry_quarantined`, or
+`manual_intervention`), `blockers`, and `confirmation_token` (present when
+`safe_to_repair` is `true`). Returns `409 Conflict`
+(`deletion_repair_blocked` with `blockers: ["not_in_historical_limbo"]`) when
+the agent has no historical limbo, stopped, or in-progress deletion state to
+inspect.
+
+**`POST /api/control/agents/:id/deletion/repair`** — Dry-run or apply deletion repair
+
+Operator-scoped repair/reconcile endpoint accepting `AgentDeletionRepairRequest`.
+`apply` defaults to `false` (dry-run). Both dry-run and applied requests write
+an `agent_deletion_repair` audit record and return `audit_id`. Setting
+`apply: true` requires the exact evidence snapshot from the inspection plus the
+`confirmation_token`:
+
+```json
+{
+  "apply": true,
+  "expected_incarnation": 1,
+  "deletion_id": "del-abc123",
+  "observed_phase": "index",
+  "identity_revision": 4,
+  "job_revision": 1734912000000000000,
+  "evidence_revision": 9876543210,
+  "evidence_hash": "a1b2c3...",
+  "confirmation_token": "repair:agent-a:del-abc123:a1b2c3..."
+}
+```
+
+`observed_phase` accepts `fence`, `quiesce`, `ingress`, `scheduler`,
+`workspace`, `archive`, `index`, `home`, or `finalize`. Applying a repair
+moves the identity to `Deleting` and the job to `pending` at the observed phase
+without moving the phase backward, notifies the deletion coordinator, and never
+restores `Active` or bypasses Workspace handoff. Returns
+`AgentDeletionRepairResponse` with `applied`, `dry_run`, `idempotent`,
+`agent_id`, `diagnostic`, `before`, `after`, and `audit_id`. Replaying an
+applied request with the same evidence and token (while runtime presence is
+unchanged) returns the original response with `idempotent: true`. Fails closed:
+
+- `409 Conflict` (`stale_repair_evidence`): any evidence field,
+  `confirmation_token`, or runtime presence changed; rerun `GET` inspection and
+  apply with current evidence.
+- `409 Conflict` (`deletion_repair_blocked`, with `blockers` when present):
+  active runtime, unsettled Workspace handoff, residual tasks or queue entries,
+  missing deletion job, or a non-repairable state prevents apply.
 
 **`GET /api/control/agents/:id/deletion/migrate-policy-preflight`** — Preflight handoff policy migration
 

@@ -120,7 +120,7 @@ CLI 可通过 `holon inbox` 操作收件箱：
 
 | 操作 | 操作者 CLI | Agent 工具 |
 |---|---|---|
-| 创建 | `holon timer create --after-ms N [--every-ms N] [--title TITLE] [--instruction TEXT] [--agent ID]` 或 `holon timer create --calendar-expression "M H * * *" --timezone AREA/LOCATION` | `CreateTimer(duration_ms?, interval_ms?, calendar_expression?, timezone?, summary?)` |
+| 创建 | `holon timer create --after-ms N [--every-ms N] [--title TITLE] [--instruction TEXT] [--agent ID]`、`holon timer create --at RFC3339 [--title TITLE] [--instruction TEXT] [--agent ID]`，或 `holon timer create --calendar-expression "M H * * *" --timezone AREA/LOCATION` | `CreateTimer(duration_ms?, interval_ms?, calendar_expression?, timezone?, summary?)` |
 | 列表 | `holon timer list [--limit N] [--agent ID]` | `ListTimers(limit?)` |
 | 详情 | `holon timer get TIMER_ID [--agent ID] [--output auto\|json\|text]` | `GetTimer(timer_id)` |
 | 暂停 | `holon timer pause TIMER_ID [--agent ID]` | 见下方 HTTP 控制路由 |
@@ -128,9 +128,25 @@ CLI 可通过 `holon inbox` 操作收件箱：
 | 编辑内容 | `holon timer edit TIMER_ID [--title TITLE \| --clear-title] [--instruction TEXT \| --clear-instruction] [--agent ID]` | `EditTimerContent(timer_id, title?, instruction?)` |
 | 取消 | `holon timer cancel TIMER_ID [--agent ID]` | `CancelTimer(timer_id)` |
 
-系统依然支持旧版的 `holon timer --after-ms N` 创建语法。Agent 工具仅对当前 Agent 生效，不接受指定目标 Agent ID。延迟与周期参数均为正毫秒数。创建定时器不会暂停当前轮次。取消已处于取消状态的定时器是幂等的；已触发完成的单次定时器无法再被取消。
+在 `holon timer create` 上，`--at <RFC3339>` 会在未来的 RFC3339 时间戳（UTC 或显式偏移）
+安排一次性定时器；它与其他调度参数（`--after-ms`、`--every-ms`、
+`--calendar-expression`）以及 `--timezone` 冲突，CLI 会将其转换为正的 `duration_ms`
+延迟。`holon timer create` 还接受可见别名 `--duration-ms`（对应 `--after-ms`）、
+`--interval-ms`（对应 `--every-ms`）和 `--reason`（对应 `--instruction`，与旧版
+`--summary` 别名并存）。旧式 `holon timer --after-ms N` 创建写法仍受支持，但不接受
+`--at`、`--title`、`--instruction` 或 `create` 的别名。定时器 CLI 命令一致使用 peer
+控制平面路由：`--agent` 选择目标（代理模式之外为配置的默认 Agent），代理模式下省略
+`--agent` 会指向声明的调用方，显式目标不会改变调用方来源，`create` 发送由调用方上下文
+派生的 `authority_class` 而非写死的操作者权限，畸形或不完整的 `HOLON_CALLER_*` 上下文
+会在发送任何请求前 fail-closed。Agent 工具仅对当前 Agent 生效，不接受指定目标 Agent
+ID。延迟与周期参数均为正毫秒数。创建定时器不会暂停当前轮次。取消已处于取消状态的
+定时器是幂等的；已触发完成的单次定时器无法再被取消。
 
-日历定时器接收严格的五段式标准 cron 字段（分、时、日、月、周）与 IANA 时区。表达式根据指定时区求值，而 `next_fire_at` 和持久化时间戳依然保留为 UTC。日历定时器在每次触发后以及系统重启后重新计算下一次匹配时间，不采用固定 UTC 间隔，因此能够准确处理夏令时（DST）切换。`calendar_expression` 与 `timezone` 必须成对提供，且不能与 `duration_ms` 或 `interval_ms` 混用。
+日历定时器接收严格的五段式标准 cron 字段（分、时、日、月、周）与 IANA 时区。表达式
+根据指定时区求值，而 `next_fire_at` 和持久化时间戳依然保留为 UTC。日历定时器在每次
+触发后以及系统重启后重新计算下一次匹配时间，不采用固定 UTC 间隔，因此能够准确处理
+夏令时（DST）切换。`calendar_expression` 与 `timezone` 必须成对提供，且不能与
+`duration_ms` 或 `interval_ms` 混用。
 
 | HTTP 路由 | 契约说明 |
 |---|---|

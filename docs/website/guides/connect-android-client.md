@@ -112,6 +112,7 @@ already submitted to the runtime is unaffected.
 - **Live Model Activity:** While a turn runs, turn details show active model requests (route, status, duration, and failure reason) and automatic model switches when fallback routes take over.
 - **Model Selection:** View and override the active model for any agent directly from the mobile interface.
   Unavailable or unconfigured model options are filtered automatically so only callable candidates appear in the picker.
+  - For ACP-backed agents, the picker displays ACP model and thinking-level choices, shows the current effective model and any pending next-turn model when they differ, surfaces model or thinking-level errors, and supports refreshing live choices (when available) or resetting either setting to default. Changes save to the agent without switching a running task and take effect on the next turn.
 - **System Share Sheet Integration:** Share text, links, or documents from other Android apps directly into an agent's input composer.
 - **Offline Outbox:** Prompts written while offline are queued and sent when the
   connection returns, without duplicate submissions.

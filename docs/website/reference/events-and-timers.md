@@ -158,7 +158,7 @@ the caller default. Webhook management requires `ExternalTrigger` on the target.
 
 | Operation | Operator CLI | Agent tool |
 |---|---|---|
-| Create | `holon timer create --after-ms N [--every-ms N] [--title TITLE] [--instruction TEXT] [--agent ID]` or `holon timer create --calendar-expression "M H * * *" --timezone AREA/LOCATION` | `CreateTimer(duration_ms?, interval_ms?, calendar_expression?, timezone?, summary?)` |
+| Create | `holon timer create --after-ms N [--every-ms N] [--title TITLE] [--instruction TEXT] [--agent ID]`, `holon timer create --at RFC3339 [--title TITLE] [--instruction TEXT] [--agent ID]`, or `holon timer create --calendar-expression "M H * * *" --timezone AREA/LOCATION` | `CreateTimer(duration_ms?, interval_ms?, calendar_expression?, timezone?, summary?)` |
 | List | `holon timer list [--limit N] [--agent ID]` | `ListTimers(limit?)` |
 | Read | `holon timer get TIMER_ID [--agent ID] [--output auto\|json\|text]` | `GetTimer(timer_id)` |
 | Pause | `holon timer pause TIMER_ID [--agent ID]` | HTTP control route below |
@@ -166,11 +166,25 @@ the caller default. Webhook management requires `ExternalTrigger` on the target.
 | Edit content | `holon timer edit TIMER_ID [--title TITLE \| --clear-title] [--instruction TEXT \| --clear-instruction] [--agent ID]` | `EditTimerContent(timer_id, title?, instruction?)` |
 | Cancel | `holon timer cancel TIMER_ID [--agent ID]` | `CancelTimer(timer_id)` |
 
-The legacy `holon timer --after-ms N` creation form remains supported. Agent
-tools operate on the current agent; they do not accept a target agent ID.
-Durations and intervals are positive milliseconds. Creating a timer does not
-pause the turn. Cancelling an already-cancelled timer is idempotent; a completed
-timer cannot be cancelled.
+On `holon timer create`, `--at <RFC3339>` schedules a one-shot timer at a
+future RFC3339 timestamp (UTC or explicit offset); it conflicts with
+other schedule flags (`--after-ms`, `--every-ms`, `--calendar-expression`) and
+with `--timezone`, and the CLI converts it into a positive `duration_ms` delay.
+`holon timer create` also accepts visible aliases
+`--duration-ms` (for `--after-ms`), `--interval-ms` (for `--every-ms`), and
+`--reason` (for `--instruction`, alongside the legacy `--summary` alias). The
+legacy `holon timer --after-ms N` creation form remains supported, without
+`--at`, `--title`, `--instruction`, or the `create` aliases. Timer CLI commands
+use peer control-plane routing consistently: `--agent` selects the target (or
+the configured default outside agent mode), omitting `--agent` in agent mode
+targets the declared caller, an explicit target leaves caller provenance
+unchanged, `create` sends `authority_class` derived from the caller context
+rather than hardcoded operator authority, and malformed or incomplete
+`HOLON_CALLER_*` context fails closed before any request. Agent tools operate
+on the current agent; they do not accept a target agent ID. Durations and
+intervals are positive milliseconds. Creating a timer does not pause the turn.
+Cancelling an already-cancelled timer is idempotent; a completed timer cannot
+be cancelled.
 
 Calendar timers accept exactly five standard cron fields (minute, hour, day of
 month, month, day of week) and an IANA timezone. The expression is evaluated in

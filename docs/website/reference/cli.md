@@ -151,6 +151,7 @@ holon (v0.61.0)
 │   ├── create   Create a new agent
 │   ├── rename   Rename a public self-owned agent
 │   ├── repair   Retry incomplete post-create bootstrap steps
+│   ├── deletion-repair Inspect or explicitly repair historical deletion limbo
 │   ├── start    Start an agent
 │   ├── stop     Stop an agent
 │   ├── delete   Permanently delete an agent and its data
@@ -385,7 +386,15 @@ bypass or replace it and is rejected with `force_delete_existing_job_conflict`.
 If a deletion job stops in `needs_attention` or `quarantined`, resolve it
 explicitly with `--resolve <DECISION>`:
 
-- `abandon`: gives up on the stopped deletion and returns the identity to `Active`.
+- `abandon`: gives up on the stopped deletion and returns the identity to
+  `Active`. This works only **before** the irreversible cleanup boundary. Once
+  cleanup has passed `index` (entering `home` or `finalize`), or once the
+  runtime has observed the private-history purge proof while the job is still
+  in `index`, the runtime rejects `abandon` with `409 Conflict`
+  (`irreversible_cleanup_started`), and the identity can never return to
+  `Active`. Past that boundary, check `required_input`: for
+  `retry_quarantined`, run `--resolve retry-quarantined`; for
+  `repair_reconcile`, run `holon agent deletion-repair`.
 - `quarantine-worktree` (requires `--execution-root-id <ID>`): preserves files
   and branches and resolves an exact blocked registration on legacy jobs or
   completed-deletion residue.
@@ -472,8 +481,44 @@ occupancy times, registered path and `git worktree list --porcelain` read-only.
 Replaying the same decision returns its receipt; changed evidence before
 consumption parks the job again. Check deletion status for completion.
 If `workspace_resume.invalidated_at` is set, the decision is no longer valid.
-Replaying it cannot resume this job. Use `--resolve abandon` to return the
-stopped identity to `Active` before considering a new deletion.
+Replaying it cannot resume this job. Before the irreversible cleanup boundary,
+use `--resolve abandon` to return the stopped identity to `Active` before
+considering a new deletion; past that boundary, inspect with
+`holon agent deletion-repair <AGENT_ID>` instead.
+
+`holon agent deletion-repair <AGENT_ID>` inspects or repairs historical
+deletion limbo, such as an identity left `Active` after the irreversible
+cleanup boundary or a stopped deletion job eligible for repair. Without
+`--apply`, the command performs a read-only inspection and prints a diagnostic
+snapshot with the evidence fields and, when repair is safe, a confirmation
+token:
+
+```bash
+# 1. Read-only inspection (prints the current evidence and confirmation token)
+holon agent deletion-repair <AGENT_ID>
+
+# 2. Apply using the exact evidence from the inspection
+holon agent deletion-repair <AGENT_ID> --apply \
+  --expected-incarnation <N> \
+  --deletion-id <JOB> \
+  --observed-phase <PHASE> \
+  --identity-revision <N> \
+  --job-revision <N> \
+  --evidence-revision <N> \
+  --evidence-hash <HASH> \
+  --confirmation-token <TOKEN>
+```
+
+`--observed-phase` accepts `fence`, `quiesce`, `ingress`, `scheduler`,
+`workspace`, `archive`, `index`, `home`, or `finalize`. Applying a repair sets
+the identity to `Deleting` and returns the deletion job to `pending` at its
+current phase without moving the phase backward. Repair never restores
+`Active` or bypasses Workspace handoff. It fails closed when evidence has
+changed (`stale_repair_evidence`) or blockers remain
+(`deletion_repair_blocked`), such as an active runtime, an unsettled Workspace
+handoff, residual tasks, or queued entries. Repeating `--apply` with the same
+evidence and token is idempotent (`idempotent: true`) while runtime presence
+is unchanged.
 
 Pass `--expected-incarnation <N>` to select the shared generation-fenced safe
 cleanup path. It uses the same entry point, durable deletion job, and
@@ -1273,6 +1318,7 @@ control-plane response.
 
 ```bash
 holon timer create --after-ms 60000 --title "Heartbeat" --instruction "Run heartbeat check"
+holon timer create --at 2026-12-23T15:30:00Z --reason "Follow up on deploy"
 holon timer list
 holon timer get <TIMER_ID>
 holon timer pause <TIMER_ID>
@@ -1281,21 +1327,38 @@ holon timer edit <TIMER_ID> --title "Heartbeat (updated)"
 holon timer cancel <TIMER_ID>
 ```
 
-`holon timer` manages delayed or recurring timers for an agent. Commands use
-the configured default agent unless you pass `--agent <AGENT>`.
-In agent mode, omitting `--agent` targets the declared caller; passing
-`--agent <AGENT>` selects that target without changing caller provenance.
+`holon timer` manages delayed, absolute, or recurring timers for an agent.
+Timer commands follow the same peer control-plane routing as other commands:
+outside agent mode they use the configured default agent unless you pass
+`--agent <AGENT>`; in agent mode, omitting `--agent` targets the declared
+caller, and passing `--agent <AGENT>` targets that agent without changing
+caller provenance. Malformed caller context (`HOLON_CALLER_*`) fails closed
+before any request is sent.
+
+On `holon timer create`, supply one schedule: `--after-ms <MS>` (alias
+`--duration-ms`), `--at <RFC3339>`, or `--calendar-expression <CRON>` with
+`--timezone <TZ>`. `--at` schedules a one-shot timer at a future RFC3339
+timestamp in UTC or with an explicit offset. It cannot be combined with another
+schedule (`--after-ms`, `--every-ms`, or `--calendar-expression`) or with
+`--timezone`. For fixed-interval timers, use `--every-ms <MS>` (also accepted
+as `--interval-ms`). `--title` sets an optional display label, and
+`--instruction` (alias `--reason`; `--summary` remains a legacy alias) sets the
+prompt delivered when the timer fires. A timer created in agent mode uses the
+caller's inherited authority instead of assuming operator authority, and fails
+before sending a request if that declaration is missing or malformed. The
+legacy `holon timer --after-ms <MS>` form still works, but does not accept
+`--at`, `--title`, `--instruction`, or the `create` aliases (`--duration-ms`,
+`--interval-ms`, `--reason`).
+
 `holon timer get <TIMER_ID> [--agent <AGENT>] [--output auto|json|text]` reads
 one timer through `/agents/:agent_id/timers/:timer_id` and returns the same
 `TimerRecord` JSON as that HTTP route (`--output auto` chooses compact JSON for
 non-TTY or agent-mode invocations and human text otherwise). A missing timer
 exits `1`: JSON output modes (including `--output auto` when it selects JSON)
 emit a structured `timer_not_found` error on stderr, while `--output text` and
-TTY `auto` print a human-readable error to stderr. Malformed caller context
-fails closed before any request.
-On `create`, `--title` sets an optional display label and `--instruction` sets
-the prompt delivered on future fires (`--summary` remains a legacy alias for
-`--instruction`). `edit` updates `--title` / `--clear-title` and
+TTY `auto` print a human-readable error to stderr (malformed caller context
+emits `invalid_caller_context` in JSON modes before any request).
+`edit` updates `--title` / `--clear-title` and
 `--instruction` / `--clear-instruction` in place without changing the timer's
 schedule or wakes already queued.
 
