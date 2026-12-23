@@ -143,6 +143,13 @@ class UiCopyTest {
         )
         assertEquals("Model updated", UiCopy.translate("模型已更新", "en"))
         assertEquals("Restored the Auto model", UiCopy.translate("已恢复 Auto 模型", "en"))
+        assertEquals("Harness default", UiCopy.translate("Harness 默认", "en"))
+        assertEquals("Next turn: ", UiCopy.translate("下一轮生效：", "en"))
+        assertEquals("Switch failed: ", UiCopy.translate("切换失败：", "en"))
+        assertEquals("Refresh ACP options", UiCopy.translate("刷新 ACP 选项", "en"))
+        assertEquals("Gemini Carbon (next: Gemini Neon)", UiCopy.translate("Gemini Carbon（下一轮：Gemini Neon）", "en"))
+        assertEquals("Gemini Carbon (switch failed: Gemini Neon)", UiCopy.translate("Gemini Carbon（切换失败：Gemini Neon）", "en"))
+        assertEquals("Gemini Neon (pending)", UiCopy.translate("Gemini Neon（待生效）", "en"))
         assertEquals("Pending", UiCopy.translate("待处理", "en"))
     }
 

@@ -272,6 +272,10 @@ internal object UiCopy {
         Auto · 运行时默认|Auto · Runtime default
         Auto · 恢复运行时默认|Auto · Reset to runtime default
         刷新模型|Refresh models
+        Harness 默认|Harness default
+        下一轮生效：|Next turn: 
+        切换失败：|Switch failed: 
+        刷新 ACP 选项|Refresh ACP options
         搜索模型|Search models
         暂无模型目录，请刷新后重试|No model catalog yet. Refresh and try again.
         暂无可用模型，请配置凭证后刷新|No usable models. Configure credentials and refresh.
@@ -716,6 +720,9 @@ internal object UiCopy {
         match("消息和附件编码后不能超过 (.+)")?.let { return "The encoded message and attachments must not exceed ${it[1]}" }
         match("服务端错误（HTTP (\\d+)）")?.let { return "Server error (HTTP ${it[1]})" }
         match("协议不兼容：daemon (.+)，请升级 App 或 daemon")?.let { return "Incompatible protocol: daemon ${it[1]}. Upgrade the app or daemon." }
+        match("(.+)（下一轮：(.+)）")?.let { return "${it[1]} (next: ${it[2]})" }
+        match("(.+)（切换失败：(.+)）")?.let { return "${it[1]} (switch failed: ${it[2]})" }
+        match("(.+)（待生效）")?.let { return "${it[1]} (pending)" }
 
         val prefixes = listOf(
             "‹ 返回" to "‹ Back to ",

@@ -785,6 +785,53 @@ class HolonHttpClientTest {
     }
 
     @Test
+    fun `agent roster maps ACP confirmation fields and switch attempt`() {
+        MockWebServer().use { server ->
+            server.enqueue(jsonResponse("""
+                [{
+                  "identity": {
+                    "agent_id": "holon-carbon",
+                    "is_default_agent": false,
+                    "status": "active",
+                    "name": "Carbon"
+                  },
+                  "model": {
+                    "effective_model": "stale-native-model",
+                    "runtime_default_model": "stale-native-model",
+                    "source": "runtime_default"
+                  },
+                  "status": "awake_idle",
+                  "execution_driver": {"kind": "acp"},
+                  "runtime_model": {
+                    "kind": "acp",
+                    "acp": {
+                      "choices": [{"id": "gemini-4-carbon", "name": "Gemini Carbon"}],
+                      "source": "profile",
+                      "attempt": "pending",
+                      "can_refresh_choices": true,
+                      "current_model": null,
+                      "last_confirmed_model": "gemini-4-carbon",
+                      "last_confirmed_thinking_level": "high",
+                      "requested_model": "gemini-4-carbon",
+                      "requested_thinking_level": "high",
+                      "thinking_choices": [{"name": "High", "value": "high"}]
+                    }
+                  }
+                }]
+            """.trimIndent()))
+
+            val acp = HolonHttpClient(server.url("/").toString()).listAgents().single().acpModel
+
+            assertNotNull(acp)
+            assertNull(acp.currentModel)
+            assertEquals("gemini-4-carbon", acp.lastConfirmedModel)
+            assertEquals("high", acp.lastConfirmedThinkingLevel)
+            assertEquals("pending", acp.modelAttempt)
+            assertEquals("Gemini Carbon", acp.choices.single().name)
+        }
+    }
+
+    @Test
     fun `roster preserves supervision and folded pages use an opaque cursor`() {
         MockWebServer().use { server ->
             val client = HolonHttpClient(server.url("/").toString())

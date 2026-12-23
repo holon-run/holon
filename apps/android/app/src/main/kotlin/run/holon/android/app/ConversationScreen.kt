@@ -1242,10 +1242,7 @@ internal fun Composer(
         onImage = onImage,
         onFile = onFile,
         onCamera = onCamera,
-        modelLabel = state.selectedAgent?.let { agent ->
-            if (agent.modelSource == "agent_override") agent.effectiveModel
-            else ui("Auto · 运行时默认")
-        },
+        modelLabel = state.selectedAgent?.let { agentModelChipLabel(it) },
         onModel = onModel,
     )
 }
