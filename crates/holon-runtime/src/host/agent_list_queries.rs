@@ -54,11 +54,16 @@ fn agent_list_entry_from_snapshot_facts<'a>(
         acp_model.as_ref().or(agent.acp_model.as_deref()),
     );
     let waiting_reason = crate::runtime::lightweight_agent_list_waiting_reason(&agent);
+    let identity_status = identity.status;
     Ok(AgentListEntry {
         roster: Default::default(),
         observation: None,
         identity: AgentIdentityView::from_owned_record(identity, default_agent_id),
-        lifecycle: holon_domain::AgentLifecycleHint::from_status(&agent.id, agent.status.clone()),
+        lifecycle: holon_domain::AgentLifecycleHint::from_identity_and_status(
+            &agent.id,
+            identity_status,
+            agent.status.clone(),
+        ),
         status: agent.status,
         scheduling_posture,
         pending: agent.pending,
@@ -286,7 +291,11 @@ impl RuntimeHost {
             roster: Default::default(),
             observation: None,
             identity: AgentIdentityView::from_record(identity, &self.config().default_agent_id),
-            lifecycle: AgentLifecycleHint::from_status(&agent.id, agent.status.clone()),
+            lifecycle: AgentLifecycleHint::from_identity_and_status(
+                &agent.id,
+                identity.status,
+                agent.status.clone(),
+            ),
             status: agent.status,
             scheduling_posture,
             pending: agent.pending,
@@ -378,8 +387,9 @@ impl RuntimeHost {
             roster: Default::default(),
             observation: None,
             identity: AgentIdentityView::from_record(identity, &self.config().default_agent_id),
-            lifecycle: holon_domain::AgentLifecycleHint::from_status(
+            lifecycle: holon_domain::AgentLifecycleHint::from_identity_and_status(
                 &agent.id,
+                identity.status,
                 agent.status.clone(),
             ),
             status: agent.status,

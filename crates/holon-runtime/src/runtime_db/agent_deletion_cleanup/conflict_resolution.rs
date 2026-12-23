@@ -5,23 +5,42 @@
 //! or disk. Only proven references belonging to the stopped target are released
 //! during handoff, and only when all remaining resources can be safely handed off.
 use super::handoff::{
-    conflict_evidence_digest, plan_handoff_tx, policy_migration_evidence_digest, policy_tx,
-    reverify_evidence_digest, sync_handoff_identity_state_tx,
-    CURRENT_DELETION_HANDOFF_POLICY_VERSION, LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+    classify_occupancy_released_at, conflict_evidence_digest, plan_handoff_tx,
+    policy_migration_evidence_digest, policy_tx, reverify_evidence_digest,
+    sync_handoff_identity_state_tx, CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+    LEGACY_DELETION_HANDOFF_POLICY_VERSION,
 };
 use super::*;
 use crate::host::RuntimeHost;
+use crate::runtime::worktree_evidence;
 use crate::runtime_db::{
-    evidence::append_audit_event_tx,
-    repositories::{count_retained_lineage_children_tx, enum_string, timestamp},
+    evidence::{append_audit_event_tx, upsert_execution_root_entry_tx},
+    repositories::{
+        count_retained_lineage_children_tx, enum_string, timestamp, workspace_entries_on,
+    },
+    workspace_context::WorkspaceContextChange,
+    ExecutionRootEntryRepository,
 };
+use crate::system::WorkspaceProjectionKind;
+use crate::types::deletion_failure::mark_workspace_conflict;
 use holon_domain::{
     AgentDeletionAbandonCleanup, AgentDeletionFailureKind, AgentDeletionMode,
     AgentDeletionRequiredInput, AuditEvent, DeletionPolicyMigrationDecision,
     DeletionPolicyMigrationPreflight, ForceDeleteRecoveryDecisionSummary,
-    RetainedConflictRootDecision, WorkspaceReverifyDecision,
+    RetainedConflictRootDecision, WorkspaceConflictDiagnostic, WorkspaceEntry,
+    WorkspaceOccupancyRecord, WorkspaceReverifyDecision, WorktreeProvenance,
 };
+use rusqlite::Connection;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+
+pub(crate) const UNVERSIONED_MISSING_WORKTREE_CONFLICT_TYPE: &str = "unversioned_missing_worktree";
+pub(crate) const UNVERSIONED_MISSING_WORKTREE_AMBIGUOUS_CONFLICT_TYPE: &str =
+    "unversioned_missing_worktree_ambiguous";
+pub(crate) const UNVERSIONED_MISSING_WORKTREE_UNRESOLVED_CONFLICT_TYPE: &str =
+    "unversioned_missing_worktree_unresolved";
+pub(crate) const UNVERSIONED_MISSING_WORKTREE_ERROR_PREFIX: &str =
+    "missing worktree without a verified removal intent; review its registration by ID";
 
 fn is_operator_stopped_status(status: AgentDeletionStatus) -> bool {
     matches!(
@@ -352,6 +371,20 @@ impl RuntimeHost {
         );
         let db = self.runtime_db();
         let agent = &identity.agent_id;
+
+        let has_versioned_policy = db.with_read(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            let current_job = exact_job(&tx, agent, deletion_id)?;
+            Ok(policy_tx(&tx, &current_job)?.is_some())
+        })?;
+        if !has_versioned_policy {
+            return self.reverify_unversioned_missing_worktree(
+                identity,
+                incarnation,
+                deletion_id,
+                operator,
+            );
+        }
 
         db.transaction(|tx| {
             let current_job = exact_job(tx, agent, deletion_id)?;
@@ -1215,4 +1248,1423 @@ fn is_reverify_5597_recovery_candidate(
             )
         });
     legacy_retry_exhausted || occupancy_conflict
+}
+
+pub(crate) struct ProvenDeletingProjection {
+    pub(crate) agent_id: String,
+    pub(crate) incarnation: u64,
+    pub(crate) deletion_id: String,
+}
+
+struct UnversionedWorkspaceEvidence {
+    workspace: WorkspaceEntry,
+    root: ExecutionRootEntry,
+    digest: String,
+}
+
+impl UnversionedWorkspaceEvidence {
+    fn inspect(&self) -> Result<()> {
+        worktree_evidence::require_double_absent(&self.workspace, &self.root)
+            .context("cannot confirm missing worktree absence on disk and in fresh Git inventory")
+    }
+}
+
+fn is_unversioned_missing_worktree_job(job: &AgentDeletionJob) -> bool {
+    job.mode == AgentDeletionMode::Delete
+        && job.force_delete_audit.is_none()
+        && job.completed_at.is_none()
+        && job.status == AgentDeletionStatus::NeedsAttention
+        && job.phase == AgentDeletionPhase::Workspace
+        && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
+        && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution)
+}
+
+fn is_unversioned_missing_worktree_stop(job: &AgentDeletionJob, incarnation: u64) -> bool {
+    if !is_unversioned_missing_worktree_job(job) {
+        return false;
+    }
+    let original_missing = job
+        .workspace_conflict
+        .as_ref()
+        .is_some_and(|c| c.conflict_type == UNVERSIONED_MISSING_WORKTREE_CONFLICT_TYPE)
+        || (job.workspace_conflict.is_none()
+            && job.last_error.as_deref().is_some_and(|err| {
+                err.contains("missing worktree without a verified removal intent")
+            }));
+    let drift_repark = job
+        .workspace_conflict
+        .as_ref()
+        .is_some_and(|c| c.conflict_type == "workspace_reverify_evidence_changed")
+        && job.workspace_reverify.as_ref().is_some_and(|r| {
+            r.invalidated_at.is_some()
+                && r.incarnation == incarnation
+                && r.legacy_occupancy_ids.is_empty()
+        });
+    original_missing || drift_repark
+}
+
+fn is_root_owned_by_unversioned_job(
+    root: &ExecutionRootEntry,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+) -> bool {
+    if root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
+        || root.created_at < identity.created_at
+        || root.created_at > job.created_at
+        || !root
+            .removed_at
+            .is_none_or(|removed_at| removed_at >= job.created_at)
+    {
+        return false;
+    }
+    let Some(tree) = root.worktree.as_ref() else {
+        return false;
+    };
+    tree.provenance == WorktreeProvenance::RuntimeCreated
+        && tree.registered_by_agent_id.as_deref() == Some(identity.agent_id.as_str())
+        && tree
+            .registered_by_incarnation
+            .is_none_or(|inc| inc == identity.incarnation)
+        && !tree
+            .authorized_agent_ids
+            .iter()
+            .any(|id| id != &identity.agent_id)
+        && tree.removal_intent.is_none()
+        && !worktree_evidence::has_legacy_removal_intent(tree)
+        && worktree_evidence::has_registered_repository_identity(root)
+}
+
+fn path_matches_or_nested(candidate: &std::path::Path, root_path: &std::path::Path) -> bool {
+    candidate == root_path || candidate.starts_with(root_path)
+}
+
+fn state_references_root(state: &AgentState, root: &ExecutionRootEntry) -> bool {
+    state.active_workspace_entry.as_ref().is_some_and(|entry| {
+        entry.execution_root_id == root.execution_root_id
+            || entry.execution_root == root.filesystem_path
+    }) || state.worktree_session.as_ref().is_some_and(|session| {
+        path_matches_or_nested(&session.worktree_path, &root.filesystem_path)
+    })
+}
+
+fn validate_passive_state_projection_match(
+    state: &AgentState,
+    agent_id: &str,
+    root: &ExecutionRootEntry,
+) -> Result<()> {
+    ensure!(
+        state.id == agent_id
+            && state.current_run_id.is_none()
+            && state.current_turn_id.is_none()
+            && state.current_execution_binding.is_none(),
+        "deleting holder agent state is not inactive"
+    );
+    if let Some(projection) = &state.active_workspace_entry {
+        if projection.execution_root_id == root.execution_root_id
+            || projection.execution_root == root.filesystem_path
+        {
+            ensure!(
+                projection.execution_root_id == root.execution_root_id
+                    && projection.workspace_id == root.workspace_id
+                    && projection.execution_root == root.filesystem_path
+                    && projection.projection_kind == root.root_kind,
+                "deleting holder projection does not match registered execution root"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn assert_unversioned_execution_quiescent_tx(
+    tx: &Transaction<'_>,
+    agent: &str,
+    incarnation: u64,
+) -> Result<()> {
+    ensure!(
+        proof_tx(tx, agent)?
+            .is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged),
+        "missing current execution settlement proof for incarnation {incarnation}"
+    );
+    assert_execution_settled_tx(tx, agent)?;
+    ensure!(
+        !exists(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE agent_id = ?1 AND status = 'interjected')",
+            agent
+        )?,
+        "unsettled deletion execution in queue_entries (interjected)"
+    );
+    if let Some(state) = payloads::<AgentState>(tx, "agent_states", agent)?.pop() {
+        ensure!(
+            state.id == agent
+                && state.current_run_id.is_none()
+                && state.current_turn_id.is_none()
+                && state.current_execution_binding.is_none(),
+            "deleting agent state still has active execution binding"
+        );
+    }
+    Ok(())
+}
+
+fn nonterminal_tasks_reference_root_on(
+    connection: &Connection,
+    root: &ExecutionRootEntry,
+) -> Result<bool> {
+    let path = root
+        .filesystem_path
+        .to_str()
+        .context("non-UTF-8 worktree path")?;
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks
+         WHERE status NOT IN ('completed','failed','cancelled')
+           AND (
+             json_extract(payload_json, '$.detail.execution_root_id') = ?1
+             OR json_extract(payload_json, '$.detail.workdir') = ?2
+             OR instr(json_extract(payload_json, '$.detail.workdir'), ?2 || '/') = 1
+             OR json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
+             OR json_extract(payload_json, '$.detail.worktree.worktree_path') = ?2
+             OR instr(json_extract(payload_json, '$.detail.worktree.worktree_path'), ?2 || '/') = 1
+           ))",
+        params![root.execution_root_id, path],
+        |row| row.get(0),
+    )?)
+}
+
+fn agent_states_referencing_root_on(
+    connection: &Connection,
+    root: &ExecutionRootEntry,
+) -> Result<Vec<String>> {
+    let path = root
+        .filesystem_path
+        .to_str()
+        .context("non-UTF-8 worktree path")?;
+    let mut stmt = connection.prepare(
+        "SELECT agent_id FROM agent_states
+         WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
+            OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2
+            OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
+            OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1
+         ORDER BY agent_id",
+    )?;
+    let rows = stmt
+        .query_map(params![root.execution_root_id, path], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
+fn decode_checked_root_row(
+    col_id: &str,
+    col_workspace_id: &str,
+    col_path: &str,
+    col_root_kind: &str,
+    col_removed_at: Option<&str>,
+    payload_json: &str,
+) -> Result<ExecutionRootEntry> {
+    let root = decode_execution_root_entry_payload(payload_json)?;
+    let expected_kind = enum_string(&root.root_kind)?;
+    let expected_path = root
+        .filesystem_path
+        .to_str()
+        .context("non-UTF-8 worktree path")?;
+    ensure!(
+        root.execution_root_id == col_id
+            && root.workspace_id == col_workspace_id
+            && expected_path == col_path
+            && expected_kind == col_root_kind
+            && root.removed_at.is_some() == col_removed_at.is_some(),
+        "inconsistent execution_root_entries row for {col_id}"
+    );
+    Ok(root)
+}
+
+pub(crate) fn build_unversioned_missing_worktree_diagnostic(
+    agent_id: &str,
+    incarnation: u64,
+    deletion_id: &str,
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+    path_present_on_disk: bool,
+) -> WorkspaceConflictDiagnostic {
+    let ws = &workspace.workspace_id;
+    let root_id = &root.execution_root_id;
+    let path = root.filesystem_path.display();
+    let next_step = if root.removed_at.is_some() {
+        format!(
+            "workspace {ws} root {root_id} ({path}) is already archived; verify read-only (`holon workspace reconcile {ws}`) \
+             and recover the original job with: holon agent delete {agent_id} --resolve reverify-workspace \
+             --expected-incarnation {incarnation} --deletion-id {deletion_id}"
+        )
+    } else if path_present_on_disk {
+        format!(
+            "workspace {ws} root {root_id} ({path}) reappeared on disk; inspect the path and \
+             `git -C {} worktree list --porcelain` read-only — do not archive or remove while present",
+            workspace.workspace_anchor.display()
+        )
+    } else {
+        format!(
+            "workspace {ws} root {root_id} ({path}) is missing without a verified removal intent; \
+             verify read-only with `holon workspace reconcile {ws}` (optionally archive with `holon workspace reconcile {ws} --apply`), \
+             then recover the original job with: holon agent delete {agent_id} --resolve reverify-workspace \
+             --expected-incarnation {incarnation} --deletion-id {deletion_id}"
+        )
+    };
+    WorkspaceConflictDiagnostic {
+        conflict_type: UNVERSIONED_MISSING_WORKTREE_CONFLICT_TYPE.into(),
+        execution_root_id: Some(root_id.clone()),
+        payload_execution_root_id: None,
+        next_step,
+    }
+}
+
+/// Pure read-only diagnostic enrichment for historical unversioned Workspace
+/// missing-worktree stops whose persisted job predates structured
+/// `workspace_conflict` recording. Never writes, wakes, or runs Git.
+pub(crate) fn enrich_unversioned_workspace_diagnostic_on(
+    connection: &Connection,
+    job: &mut AgentDeletionJob,
+) {
+    if job.workspace_conflict.is_some()
+        || !is_unversioned_missing_worktree_job(job)
+        || !job
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("missing worktree without a verified removal intent"))
+    {
+        return;
+    }
+    let has_handoff: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id = ?1)",
+            [&job.deletion_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    if has_handoff {
+        return;
+    }
+    let Ok(Some(identity_json)) = connection
+        .query_row(
+            "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+            [&job.agent_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    else {
+        return;
+    };
+    let Ok(identity) = serde_json::from_str::<AgentIdentityRecord>(&identity_json) else {
+        return;
+    };
+    if identity.status != AgentRegistryStatus::Deleting || identity.created_at > job.created_at {
+        return;
+    }
+    let Ok(workspaces) = workspace_entries_on(connection) else {
+        return;
+    };
+    let Ok(mut stmt) = connection.prepare(
+        "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
+         FROM execution_root_entries
+         ORDER BY created_at ASC, execution_root_id ASC",
+    ) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    }) else {
+        return;
+    };
+    let mut all_owned = Vec::new();
+    for row in rows.flatten() {
+        let (col_id, col_ws, col_path, col_kind, col_removed, payload) = row;
+        let Ok(root) = decode_checked_root_row(
+            &col_id,
+            &col_ws,
+            &col_path,
+            &col_kind,
+            col_removed.as_deref(),
+            &payload,
+        ) else {
+            continue;
+        };
+        if !is_root_owned_by_unversioned_job(&root, &identity, job) {
+            continue;
+        }
+        let Some(ws) = workspaces.iter().find(|ws| {
+            ws.workspace_id == root.workspace_id
+                && ws.workspace_kind.as_deref() != Some("agent_home")
+        }) else {
+            continue;
+        };
+        all_owned.push((ws.clone(), root));
+    }
+
+    let missing_or_archived: Vec<&(WorkspaceEntry, ExecutionRootEntry)> = all_owned
+        .iter()
+        .filter(|(_, root)| {
+            root.removed_at.is_some() || matches!(worktree_evidence::path_is_absent(root), Ok(true))
+        })
+        .collect();
+
+    job.workspace_conflict = Some(if missing_or_archived.len() == 1 {
+        let (ws, root) = missing_or_archived[0];
+        let present = root.removed_at.is_none()
+            && matches!(worktree_evidence::path_is_absent(root), Ok(false));
+        build_unversioned_missing_worktree_diagnostic(
+            &job.agent_id,
+            identity.incarnation,
+            &job.deletion_id,
+            ws,
+            root,
+            present,
+        )
+    } else if missing_or_archived.len() > 1 {
+        WorkspaceConflictDiagnostic {
+            conflict_type: UNVERSIONED_MISSING_WORKTREE_AMBIGUOUS_CONFLICT_TYPE.into(),
+            execution_root_id: None,
+            payload_execution_root_id: None,
+            next_step: format!(
+                "multiple candidate missing/archived worktree registrations ({}) exist for agent {} (incarnation {}, job {}); \
+                 inspect registrations read-only with `holon workspace reconcile <workspace_id>` — candidate root ID is not guessed",
+                missing_or_archived.len(),
+                job.agent_id,
+                identity.incarnation,
+                job.deletion_id
+            ),
+        }
+    } else if all_owned.len() == 1 {
+        let (ws, root) = &all_owned[0];
+        build_unversioned_missing_worktree_diagnostic(
+            &job.agent_id,
+            identity.incarnation,
+            &job.deletion_id,
+            ws,
+            root,
+            true,
+        )
+    } else if all_owned.len() > 1 {
+        WorkspaceConflictDiagnostic {
+            conflict_type: UNVERSIONED_MISSING_WORKTREE_AMBIGUOUS_CONFLICT_TYPE.into(),
+            execution_root_id: None,
+            payload_execution_root_id: None,
+            next_step: format!(
+                "multiple candidate worktree registrations ({}) exist for agent {} (incarnation {}, job {}); \
+                 inspect registrations read-only with `holon workspace reconcile <workspace_id>` — candidate root ID is not guessed",
+                all_owned.len(),
+                job.agent_id,
+                identity.incarnation,
+                job.deletion_id
+            ),
+        }
+    } else {
+        WorkspaceConflictDiagnostic {
+            conflict_type: UNVERSIONED_MISSING_WORKTREE_UNRESOLVED_CONFLICT_TYPE.into(),
+            execution_root_id: None,
+            payload_execution_root_id: None,
+            next_step: format!(
+                "could not uniquely reconstruct the missing worktree registration for agent {} (incarnation {}, job {}); \
+                 inspect workspace registrations and `git worktree list --porcelain` read-only",
+                job.agent_id, identity.incarnation, job.deletion_id
+            ),
+        }
+    });
+}
+
+pub(crate) fn enrich_unversioned_workspace_diagnostic(
+    db: &crate::runtime_db::RuntimeDb,
+    job: &mut AgentDeletionJob,
+) {
+    if job.workspace_conflict.is_some() || !is_unversioned_missing_worktree_job(job) {
+        return;
+    }
+    let _ = db.with_read(|connection| {
+        enrich_unversioned_workspace_diagnostic_on(connection, job);
+        Ok(())
+    });
+}
+
+fn collect_unversioned_workspace_evidence_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+    stop: DateTime<Utc>,
+    expected_root_id: Option<&str>,
+) -> Result<UnversionedWorkspaceEvidence> {
+    let agent = &identity.agent_id;
+    let incarnation = identity.incarnation;
+    let current_identity = fenced_identity_tx(tx, agent, incarnation)?;
+    ensure!(
+        current_identity == *identity
+            && current_identity.status == AgentRegistryStatus::Deleting
+            && current_identity.created_at <= job.created_at
+            && job.created_at <= stop
+            && stop <= Utc::now(),
+        "requires original Deleting incarnation for unversioned Workspace recovery"
+    );
+    ensure!(
+        job.mode == AgentDeletionMode::Delete
+            && job.force_delete_audit.is_none()
+            && job.completed_at.is_none()
+            && job.phase == AgentDeletionPhase::Workspace,
+        "requires an incomplete normal deletion job at phase Workspace"
+    );
+    ensure!(
+        policy_tx(tx, job)?.is_none(),
+        "expected an unversioned deletion job without deletion_handoffs policy"
+    );
+    assert_unversioned_execution_quiescent_tx(tx, agent, incarnation)?;
+
+    let workspaces = workspace_entries_on(tx)?;
+    let mut stmt = tx.prepare(
+        "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
+         FROM execution_root_entries
+         ORDER BY created_at ASC, execution_root_id ASC",
+    )?;
+    let raw_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut all_decoded = Vec::with_capacity(raw_rows.len());
+    let mut owned_candidates = Vec::new();
+    for (col_id, col_ws, col_path, col_kind, col_removed, payload) in raw_rows {
+        let decoded = decode_checked_root_row(
+            &col_id,
+            &col_ws,
+            &col_path,
+            &col_kind,
+            col_removed.as_deref(),
+            &payload,
+        );
+        let root = match decoded {
+            Ok(root) => root,
+            Err(error) => {
+                if expected_root_id == Some(col_id.as_str()) {
+                    return Err(error);
+                }
+                if let Ok(partial) = decode_execution_root_entry_payload(&payload) {
+                    let related = partial.worktree.as_ref().is_some_and(|w| {
+                        w.registered_by_agent_id.as_deref() == Some(agent.as_str())
+                            || w.authorized_agent_ids.iter().any(|id| id == agent)
+                    });
+                    ensure!(!related, "{error:#}");
+                }
+                continue;
+            }
+        };
+        if is_root_owned_by_unversioned_job(&root, &current_identity, job) {
+            owned_candidates.push(root.clone());
+        }
+        all_decoded.push(root);
+    }
+
+    let root = if let Some(target_id) = expected_root_id {
+        owned_candidates
+            .into_iter()
+            .find(|r| r.execution_root_id == target_id)
+            .with_context(|| {
+                format!(
+                    "registration {target_id} is not an eligible unversioned missing-worktree root for job {} (agent {agent}, incarnation {incarnation})",
+                    job.deletion_id
+                )
+            })?
+    } else {
+        let mut missing_or_archived = Vec::new();
+        for candidate in owned_candidates {
+            if candidate.removed_at.is_some() || worktree_evidence::path_is_absent(&candidate)? {
+                missing_or_archived.push(candidate);
+            }
+        }
+        ensure!(
+            !missing_or_archived.is_empty(),
+            "cannot reconstruct an absent or safely archived managed worktree registration for job {} (agent {agent}, incarnation {incarnation})",
+            job.deletion_id
+        );
+        ensure!(
+            missing_or_archived.len() == 1,
+            "ambiguous unversioned missing-worktree recovery for job {}: {} candidate registrations found; refusing to guess",
+            job.deletion_id,
+            missing_or_archived.len()
+        );
+        missing_or_archived.pop().expect("single candidate")
+    };
+
+    let workspace = workspaces
+        .into_iter()
+        .find(|ws| {
+            ws.workspace_id == root.workspace_id
+                && ws.workspace_kind.as_deref() != Some("agent_home")
+        })
+        .context("registered repository workspace is unavailable")?;
+
+    for other in &all_decoded {
+        ensure!(
+            other.execution_root_id == root.execution_root_id
+                || other.removed_at.is_some()
+                || other.filesystem_path != root.filesystem_path,
+            "worktree path is reused by another active registration ({})",
+            other.execution_root_id
+        );
+    }
+
+    // Validate occupancies for this root and agent: no inconsistent rows, no
+    // active occupancy by any holder, and no occupancy held by another agent.
+    let mut occ_stmt = tx.prepare(
+        "SELECT payload_json, occupancy_id, holder_agent_id, execution_root_id,
+                workspace_id, acquired_at, released_at
+         FROM workspace_occupancies
+         WHERE execution_root_id = ?1 OR holder_agent_id = ?2
+         ORDER BY occupancy_id",
+    )?;
+    let mut occ_rows = occ_stmt.query(params![root.execution_root_id, agent])?;
+    let mut relevant_occupancies = Vec::new();
+    while let Some(row) = occ_rows.next()? {
+        let payload_json: String = row.get(0)?;
+        let occ: WorkspaceOccupancyRecord = serde_json::from_str(&payload_json)?;
+        let col_occ_id: String = row.get(1)?;
+        let col_holder: String = row.get(2)?;
+        let col_root_id: String = row.get(3)?;
+        let col_ws_id: String = row.get(4)?;
+        let col_acquired: String = row.get(5)?;
+        let col_released: Option<String> = row.get(6)?;
+        ensure!(
+            occ.occupancy_id == col_occ_id
+                && occ.holder_agent_id == col_holder
+                && occ.execution_root_id == col_root_id
+                && occ.workspace_id == col_ws_id
+                && timestamp(occ.acquired_at) == col_acquired
+                && classify_occupancy_released_at(occ.released_at, col_released.as_deref())
+                    .is_consistent(),
+            "inconsistent workspace occupancy record {col_occ_id}"
+        );
+        if occ.execution_root_id == root.execution_root_id {
+            ensure!(
+                occ.holder_agent_id == *agent,
+                "execution root {} has occupancy held by another agent ({})",
+                root.execution_root_id,
+                occ.holder_agent_id
+            );
+            ensure!(
+                occ.released_at.is_some(),
+                "execution root {} still has active occupancy {}",
+                root.execution_root_id,
+                occ.occupancy_id
+            );
+        }
+        relevant_occupancies.push((occ, col_released));
+    }
+
+    ensure!(
+        !nonterminal_tasks_reference_root_on(tx, &root)?,
+        "execution root {} is referenced by a nonterminal task",
+        root.execution_root_id
+    );
+
+    let state = payloads::<AgentState>(tx, "agent_states", agent)?.pop();
+    let referencing_agents = agent_states_referencing_root_on(tx, &root)?;
+    if root.removed_at.is_some() {
+        ensure!(
+            referencing_agents.is_empty()
+                && !ExecutionRootEntryRepository::has_live_worktree_references_on(
+                    tx, &root, None, true, None
+                )?,
+            "archived execution root {} still has a live projection, task, or occupancy",
+            root.execution_root_id
+        );
+    } else {
+        for holder in &referencing_agents {
+            ensure!(
+                holder == agent,
+                "execution root {} is referenced by another agent ({holder})",
+                root.execution_root_id
+            );
+        }
+        if let Some(agent_state) = &state {
+            if state_references_root(agent_state, &root) {
+                validate_passive_state_projection_match(agent_state, agent, &root)?;
+            }
+        }
+    }
+
+    let state_workspace_snapshot = state.as_ref().map(|s| {
+        (
+            &s.id,
+            &s.attached_workspaces,
+            &s.active_workspace_entry,
+            &s.worktree_session,
+            &s.current_run_id,
+            &s.current_turn_id,
+            &s.current_execution_binding,
+        )
+    });
+    let snapshot = serde_json::to_vec(&(
+        "unversioned_missing_worktree_reverify",
+        &current_identity,
+        &job.deletion_id,
+        job.mode,
+        job.created_at,
+        stop,
+        &workspace,
+        &root,
+        &relevant_occupancies,
+        state_workspace_snapshot,
+    ))?;
+    Ok(UnversionedWorkspaceEvidence {
+        workspace,
+        root,
+        digest: format!("{:x}", Sha256::digest(snapshot)),
+    })
+}
+
+fn detach_deleting_agent_projection_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    root: &ExecutionRootEntry,
+) -> Result<bool> {
+    let Some(mut state) = payloads::<AgentState>(tx, "agent_states", agent_id)?.pop() else {
+        return Ok(false);
+    };
+    if !state_references_root(&state, root) {
+        return Ok(false);
+    }
+    validate_passive_state_projection_match(&state, agent_id, root)?;
+    if state.active_workspace_entry.as_ref().is_some_and(|entry| {
+        entry.execution_root_id == root.execution_root_id
+            || entry.execution_root == root.filesystem_path
+    }) {
+        state.active_workspace_entry = None;
+    }
+    if state.worktree_session.as_ref().is_some_and(|session| {
+        path_matches_or_nested(&session.worktree_path, &root.filesystem_path)
+    }) {
+        state.worktree_session = None;
+    }
+    upsert_agent_state_tx(tx, &state)?;
+    Ok(true)
+}
+
+fn assert_unversioned_execution_quiescent_on(
+    connection: &Connection,
+    agent: &str,
+    incarnation: u64,
+) -> Result<()> {
+    let proof: Option<CleanupProof> = connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [super::proof_key(agent)],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    ensure!(
+        proof.is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged),
+        "missing current execution settlement proof for incarnation {incarnation}"
+    );
+    for (table, predicate) in [
+        ("turn_records", "terminal_kind IS NULL"),
+        (
+            "queue_entries",
+            "status IN ('queued','dequeued','interrupted','interjected')",
+        ),
+        ("execution_protocol_attempts", "lifecycle_state = 'open'"),
+        (
+            "execution_protocol_work_items",
+            "lifecycle_state = 'in_flight'",
+        ),
+        ("task_result_settlements", "state = 'caller_admitted'"),
+        ("wait_conditions", "status IN ('active','triggered')"),
+        (
+            "scheduler_activations",
+            "lifecycle_state IN ('admitted','running','settlement_missing')",
+        ),
+    ] {
+        let has_unsettled: bool = connection.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE agent_id = ?1 AND {predicate})"),
+            [agent],
+            |row| row.get(0),
+        )?;
+        ensure!(!has_unsettled, "unsettled deletion execution in {table}");
+    }
+    let state_json: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+            [agent],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = state_json {
+        let state: AgentState = serde_json::from_str(&raw)?;
+        ensure!(
+            state.id == agent
+                && state.current_run_id.is_none()
+                && state.current_turn_id.is_none()
+                && state.current_execution_binding.is_none(),
+            "deleting agent state still has active execution binding"
+        );
+    }
+    Ok(())
+}
+
+/// Check whether one agent's passive `agent_states` reference to `root` belongs
+/// to an unloaded, settled, unversioned `Deleting` holder parked at the
+/// matching `Workspace` stop and may be safely detached during explicit
+/// workspace reconciliation (`#5080` + `#5785`).
+pub(crate) fn verify_deleting_projection_detachable_on(
+    connection: &Connection,
+    root: &ExecutionRootEntry,
+    agent_id: &str,
+    runtime_absent: bool,
+) -> Result<Option<ProvenDeletingProjection>> {
+    if !runtime_absent || root.removed_at.is_some() {
+        return Ok(None);
+    }
+    let Some(identity_json) = connection
+        .query_row(
+            "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+            [agent_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let identity: AgentIdentityRecord = serde_json::from_str(&identity_json)?;
+    if identity.agent_id != agent_id || identity.status != AgentRegistryStatus::Deleting {
+        return Ok(None);
+    }
+    let job_json: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM agent_deletion_jobs
+             WHERE agent_id = ?1
+             ORDER BY created_at DESC, deletion_id DESC LIMIT 1",
+            [agent_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(job_json) = job_json else {
+        return Ok(None);
+    };
+    let job: AgentDeletionJob = serde_json::from_str(&job_json)?;
+    if job.agent_id != agent_id
+        || identity.created_at > job.created_at
+        || !is_unversioned_missing_worktree_stop(&job, identity.incarnation)
+    {
+        return Ok(None);
+    }
+    let has_handoff: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id = ?1)",
+        [&job.deletion_id],
+        |r| r.get(0),
+    )?;
+    if has_handoff {
+        return Ok(None);
+    }
+    if !is_root_owned_by_unversioned_job(root, &identity, &job) {
+        return Ok(None);
+    }
+    if assert_unversioned_execution_quiescent_on(connection, agent_id, identity.incarnation)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Some(state_json) = connection
+        .query_row(
+            "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+            [agent_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let state: AgentState = serde_json::from_str(&state_json)?;
+    if !state_references_root(&state, root)
+        || validate_passive_state_projection_match(&state, agent_id, root).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(ProvenDeletingProjection {
+        agent_id: agent_id.to_owned(),
+        incarnation: identity.incarnation,
+        deletion_id: job.deletion_id,
+    }))
+}
+
+pub(crate) fn detach_deleting_projection_for_reconciliation_tx(
+    tx: &Transaction<'_>,
+    root: &ExecutionRootEntry,
+    proof: &ProvenDeletingProjection,
+    batch_id: &str,
+) -> Result<()> {
+    let rechecked = verify_deleting_projection_detachable_on(tx, root, &proof.agent_id, true)?;
+    ensure!(
+        rechecked.as_ref().is_some_and(|p| {
+            p.agent_id == proof.agent_id
+                && p.incarnation == proof.incarnation
+                && p.deletion_id == proof.deletion_id
+        }),
+        "deleting holder projection evidence changed before reconciliation detach"
+    );
+    let detached = detach_deleting_agent_projection_tx(tx, &proof.agent_id, root)?;
+    if detached {
+        append_audit_event_tx(
+            tx,
+            None,
+            &AuditEvent::legacy(
+                "workspace_reconciliation_deleting_projection_detached",
+                json!({
+                    "batch_id": batch_id,
+                    "workspace_id": root.workspace_id,
+                    "execution_root_id": root.execution_root_id,
+                    "agent_id": proof.agent_id,
+                    "incarnation": proof.incarnation,
+                    "deletion_id": proof.deletion_id,
+                    "git_mutated": false,
+                    "disk_mutated": false,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+const UNVERSIONED_REVERIFY_TARGET_PREFIX: &str = "agent_deletion_unversioned_reverify_target:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct UnversionedReverifyTarget {
+    agent_id: String,
+    incarnation: u64,
+    deletion_id: String,
+    execution_root_id: String,
+    stopped_at: DateTime<Utc>,
+    decided_at: DateTime<Utc>,
+    evidence_sha256: String,
+}
+
+fn unversioned_reverify_target_key(deletion_id: &str) -> String {
+    format!("{UNVERSIONED_REVERIFY_TARGET_PREFIX}{deletion_id}")
+}
+
+fn write_unversioned_reverify_target_tx(
+    tx: &Transaction<'_>,
+    target: &UnversionedReverifyTarget,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let ts = timestamp(now);
+    tx.execute(
+        "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            unversioned_reverify_target_key(&target.deletion_id),
+            serde_json::to_string(target)?,
+            ts
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_unversioned_reverify_target_on(
+    connection: &Connection,
+    job: &AgentDeletionJob,
+    receipt: &WorkspaceReverifyDecision,
+) -> Result<Option<String>> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [unversioned_reverify_target_key(&job.deletion_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let target: UnversionedReverifyTarget = serde_json::from_str(&raw)
+        .context("decoding persisted unversioned workspace reverify target")?;
+    let matches = target.agent_id == job.agent_id
+        && target.deletion_id == job.deletion_id
+        && target.incarnation == receipt.incarnation
+        && target.stopped_at == receipt.stopped_at
+        && target.decided_at == receipt.decided_at
+        && target.evidence_sha256 == receipt.evidence_sha256
+        && !target.execution_root_id.is_empty();
+    Ok(matches.then_some(target.execution_root_id))
+}
+
+impl RuntimeHost {
+    fn reverify_unversioned_missing_worktree(
+        &self,
+        identity: &AgentIdentityRecord,
+        incarnation: u64,
+        deletion_id: &str,
+        operator: &str,
+    ) -> Result<(AgentDeletionJob, AgentDeletionAbandonCleanup)> {
+        let db = self.runtime_db();
+        let agent = &identity.agent_id;
+
+        enum PreflightAction {
+            Replay(AgentDeletionJob, AgentDeletionAbandonCleanup),
+            Proceed {
+                job: AgentDeletionJob,
+                root_id: String,
+            },
+        }
+
+        let action = db.transaction(|tx| {
+            let current_job = exact_job(tx, agent, deletion_id)?;
+            if let Some(previous) = &current_job.workspace_reverify {
+                let receipt_active = previous.invalidated_at.is_none()
+                    && !is_operator_stopped_status(current_job.status);
+                if receipt_active {
+                    if previous.incarnation == incarnation {
+                        return Ok(PreflightAction::Replay(
+                            current_job.clone(),
+                            cleanup_summary(tx, &current_job)?,
+                        ));
+                    }
+                    bail!(
+                        "conflicting previous workspace re-verification decision recorded for incarnation {}; inspect job {} before retrying",
+                        previous.incarnation,
+                        current_job.deletion_id
+                    );
+                }
+            }
+            let current_identity = fenced_identity_tx(tx, agent, incarnation)?;
+            ensure!(
+                current_identity == *identity,
+                "identity changed during workspace re-verification"
+            );
+            ensure!(
+                policy_tx(tx, &current_job)?.is_none(),
+                "deletion handoff policy appeared during workspace re-verification"
+            );
+            ensure!(
+                is_unversioned_missing_worktree_stop(&current_job, incarnation),
+                "job {} has no versioned deletion_handoffs policy and is not an eligible unversioned missing-worktree Workspace stop; \
+                 use the matching recovery action for #5450 legacy/unowned roots, cleanup_repair, or versioned stops",
+                current_job.deletion_id
+            );
+            let is_drift_repark = current_job
+                .workspace_conflict
+                .as_ref()
+                .is_some_and(|c| c.conflict_type == "workspace_reverify_evidence_changed");
+            let pinned_drift_root_id = if is_drift_repark {
+                let previous = current_job
+                    .workspace_reverify
+                    .as_ref()
+                    .context("missing invalidated workspace_reverify receipt")?;
+                let Some(persisted) = load_unversioned_reverify_target_on(tx, &current_job, previous)? else {
+                    bail!(
+                        "cannot determine original execution_root_id for invalidated workspace_reverify receipt on job {}; refusing to guess",
+                        current_job.deletion_id
+                    );
+                };
+                if let Some(conflict_root_id) = current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .and_then(|c| c.execution_root_id.as_deref())
+                {
+                    ensure!(
+                        conflict_root_id == persisted,
+                        "drift conflict execution_root_id ({conflict_root_id}) does not match persisted receipt target ({persisted}) for job {}; refusing to guess",
+                        current_job.deletion_id
+                    );
+                }
+                Some(persisted)
+            } else {
+                None
+            };
+            let expected_root_id = pinned_drift_root_id.as_deref().or_else(|| {
+                current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .and_then(|c| c.execution_root_id.as_deref())
+            });
+            let stop = current_job.updated_at;
+            let evidence = collect_unversioned_workspace_evidence_tx(
+                tx,
+                &current_identity,
+                &current_job,
+                stop,
+                expected_root_id,
+            )?;
+            Ok(PreflightAction::Proceed {
+                job: current_job,
+                root_id: evidence.root.execution_root_id,
+            })
+        })?;
+
+        let (job, root_id) = match action {
+            PreflightAction::Replay(job, summary) => return Ok((job, summary)),
+            PreflightAction::Proceed { job, root_id } => (job, root_id),
+        };
+
+        let _lease = self.acquire_workspace_cleanup_lease(&root_id)?;
+        let stop = job.updated_at;
+        let evidence = db.transaction(|tx| {
+            ensure!(
+                exact_job(tx, agent, deletion_id)? == job,
+                "deletion checkpoint changed before workspace re-verification"
+            );
+            collect_unversioned_workspace_evidence_tx(tx, identity, &job, stop, Some(&root_id))
+        })?;
+        evidence.inspect()?;
+
+        db.transaction(|tx| {
+            let current_job = exact_job(tx, agent, deletion_id)?;
+            if let Some(previous) = &current_job.workspace_reverify {
+                if previous.invalidated_at.is_none()
+                    && !is_operator_stopped_status(current_job.status)
+                    && previous.incarnation == incarnation
+                {
+                    return Ok((current_job.clone(), cleanup_summary(tx, &current_job)?));
+                }
+            }
+            ensure!(
+                current_job == job,
+                "deletion checkpoint changed during workspace re-verification"
+            );
+            let rechecked = collect_unversioned_workspace_evidence_tx(
+                tx,
+                identity,
+                &current_job,
+                stop,
+                Some(&root_id),
+            )?;
+            ensure!(
+                rechecked.digest == evidence.digest
+                    && worktree_evidence::path_is_absent(&evidence.root)?,
+                "unversioned workspace evidence changed during inspection"
+            );
+
+            let now = Utc::now();
+            let decision = WorkspaceReverifyDecision {
+                incarnation,
+                stopped_at: stop,
+                decided_at: now,
+                evidence_sha256: evidence.digest.clone(),
+                legacy_occupancy_ids: Vec::new(),
+                consumed_at: None,
+                invalidated_at: None,
+            };
+            let mut next = current_job.clone();
+            next.workspace_reverify = Some(decision.clone());
+            next.workspace_conflict = None;
+            next.status = AgentDeletionStatus::Pending;
+            // Re-run from Workspace without skipping phases or resetting attempts.
+            next.phase = AgentDeletionPhase::Workspace;
+            next.failure_kind = None;
+            next.required_input = None;
+            next.last_error = None;
+            next.next_attempt_at = None;
+            next.updated_at = now;
+            checkpoint_job_tx(tx, &next)?;
+            write_unversioned_reverify_target_tx(
+                tx,
+                &UnversionedReverifyTarget {
+                    agent_id: agent.clone(),
+                    incarnation,
+                    deletion_id: deletion_id.to_owned(),
+                    execution_root_id: evidence.root.execution_root_id.clone(),
+                    stopped_at: stop,
+                    decided_at: now,
+                    evidence_sha256: evidence.digest.clone(),
+                },
+                now,
+            )?;
+
+            append_audit_event_tx(
+                tx,
+                None,
+                &AuditEvent::legacy(
+                    "agent_deletion_workspace_reverified",
+                    json!({
+                        "mode": "unversioned_missing_worktree",
+                        "operator": operator,
+                        "agent_id": agent,
+                        "incarnation": incarnation,
+                        "deletion_id": deletion_id,
+                        "workspace_id": evidence.workspace.workspace_id,
+                        "execution_root_id": evidence.root.execution_root_id,
+                        "already_archived": evidence.root.removed_at.is_some(),
+                        "attempts_preserved": next.attempts,
+                        "decision": decision,
+                        "git_mutated": false,
+                        "disk_mutated": false,
+                    }),
+                ),
+            )?;
+            Ok((next, cleanup_summary(tx, &current_job)?))
+        })
+    }
+
+    /// Worker-side re-verification and consumption of an explicit unversioned
+    /// missing-worktree `workspace_reverify` decision. Re-checks runtime
+    /// absence, settlement/quiescence, registration consistency, evidence
+    /// digest, and double-absence under the per-root cleanup lease before
+    /// detaching passive projection / archiving (when unarchived) or confirming
+    /// already-archived status.
+    pub(crate) async fn consume_unversioned_workspace_reverify(
+        &self,
+        job: &AgentDeletionJob,
+    ) -> Result<DateTime<Utc>> {
+        let agent = job.agent_id.clone();
+        let deletion_id = job.deletion_id.clone();
+        let receipt = job
+            .workspace_reverify
+            .clone()
+            .context("missing workspace re-verification receipt")?;
+        let drift_error = |root_id: Option<String>, detail: String| {
+            mark_workspace_conflict(
+                format!(
+                    "unversioned workspace re-verification blocked for job {deletion_id} (phase workspace): {detail}"
+                ),
+                WorkspaceConflictDiagnostic {
+                    conflict_type: "workspace_reverify_evidence_changed".into(),
+                    execution_root_id: root_id,
+                    payload_execution_root_id: None,
+                    next_step: format!(
+                        "inspect drifted workspace evidence for job {deletion_id} (agent {agent}, incarnation {}) read-only \
+                         (`holon agent deletions --deletion-id {deletion_id}`, `holon agent status {agent}`, `holon workspace reconcile`); \
+                         once verified, re-submit: holon agent delete {agent} --resolve reverify-workspace \
+                         --expected-incarnation {} --deletion-id {deletion_id}",
+                        receipt.incarnation, receipt.incarnation
+                    ),
+                },
+            )
+        };
+        if !self.deletion_runtime_absent(&agent).await {
+            let persisted = self
+                .runtime_db()
+                .with_read(|conn| load_unversioned_reverify_target_on(conn, job, &receipt))
+                .ok()
+                .flatten();
+            return Err(drift_error(persisted, "runtime is still loaded".into()));
+        }
+
+        let host = self.clone();
+        let job = job.clone();
+        tokio::task::spawn_blocking(move || -> Result<DateTime<Utc>> {
+            let db = host.runtime_db();
+            let agent = &job.agent_id;
+            let deletion_id = &job.deletion_id;
+            let incarnation = receipt.incarnation;
+            let make_drift = |root_id: Option<String>, detail: String| {
+                mark_workspace_conflict(
+                    format!(
+                        "unversioned workspace re-verification blocked for job {deletion_id} (phase workspace): {detail}"
+                    ),
+                    WorkspaceConflictDiagnostic {
+                        conflict_type: "workspace_reverify_evidence_changed".into(),
+                        execution_root_id: root_id,
+                        payload_execution_root_id: None,
+                        next_step: format!(
+                            "inspect drifted workspace evidence for job {deletion_id} (agent {agent}, incarnation {incarnation}) read-only \
+                             (`holon agent deletions --deletion-id {deletion_id}`, `holon agent status {agent}`, `holon workspace reconcile`); \
+                             once verified, re-submit: holon agent delete {agent} --resolve reverify-workspace \
+                             --expected-incarnation {incarnation} --deletion-id {deletion_id}"
+                        ),
+                    },
+                )
+            };
+
+            let (identity, matched) = db.transaction(|tx| -> Result<_> {
+                let current_job = exact_job(tx, agent, deletion_id)
+                    .map_err(|e| make_drift(None, format!("{e:#}")))?;
+                let target_root_id = load_unversioned_reverify_target_on(tx, &current_job, &receipt)
+                    .map_err(|e| make_drift(None, format!("{e:#}")))?;
+                let Some(target_root_id) = target_root_id else {
+                    return Err(make_drift(
+                        None,
+                        "missing persisted target execution_root_id for workspace re-verification receipt; refusing to guess".into(),
+                    ));
+                };
+                if current_job != job
+                    || current_job.status != AgentDeletionStatus::Running
+                    || current_job.phase != AgentDeletionPhase::Workspace
+                    || policy_tx(tx, &current_job)?.is_some()
+                {
+                    return Err(make_drift(
+                        Some(target_root_id),
+                        "deletion checkpoint or policy changed before worker execution".into(),
+                    ));
+                }
+                let identity = fenced_identity_tx(tx, agent, incarnation)
+                    .map_err(|e| make_drift(Some(target_root_id.clone()), format!("{e:#}")))?;
+                let ev = collect_unversioned_workspace_evidence_tx(
+                    tx,
+                    &identity,
+                    &current_job,
+                    receipt.stopped_at,
+                    Some(&target_root_id),
+                )
+                .map_err(|e| make_drift(Some(target_root_id.clone()), format!("{e:#}")))?;
+                if ev.digest != receipt.evidence_sha256 {
+                    return Err(make_drift(
+                        Some(target_root_id),
+                        "workspace re-verification evidence changed before worker execution".into(),
+                    ));
+                }
+                Ok((identity, ev))
+            })?;
+
+            let root_id = matched.root.execution_root_id.clone();
+            let _lease = host
+                .acquire_workspace_cleanup_lease(&root_id)
+                .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+            matched
+                .inspect()
+                .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+
+            db.write_workspace_context(|tx, ready| {
+                let current_job = exact_job(tx, agent, deletion_id)
+                    .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+                let persisted_target = load_unversioned_reverify_target_on(tx, &current_job, &receipt)
+                    .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+                if current_job != job || persisted_target.as_deref() != Some(root_id.as_str()) {
+                    return Err(make_drift(
+                        Some(root_id.clone()),
+                        "deletion checkpoint or persisted target changed during worker re-verification".into(),
+                    ));
+                }
+                let current = collect_unversioned_workspace_evidence_tx(
+                    tx,
+                    &identity,
+                    &current_job,
+                    receipt.stopped_at,
+                    Some(&root_id),
+                )
+                .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+                if current.digest != receipt.evidence_sha256
+                    || !worktree_evidence::path_is_absent(&current.root)
+                        .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?
+                {
+                    return Err(make_drift(
+                        Some(root_id.clone()),
+                        "workspace evidence changed during worker inspection".into(),
+                    ));
+                }
+
+                let now = Utc::now();
+                let mut change = None;
+                if current.root.removed_at.is_none() {
+                    let detached = detach_deleting_agent_projection_tx(tx, agent, &current.root)
+                        .map_err(|e| make_drift(Some(root_id.clone()), format!("{e:#}")))?;
+                    if ExecutionRootEntryRepository::has_live_worktree_references_on(
+                        tx,
+                        &current.root,
+                        None,
+                        true,
+                        None,
+                    )? {
+                        return Err(make_drift(
+                            Some(root_id.clone()),
+                            "execution root acquired a live projection, task, or occupancy".into(),
+                        ));
+                    }
+                    let mut archived = current.root.clone();
+                    archived.removed_at = Some(now);
+                    let previous = upsert_execution_root_entry_tx(tx, &archived)?;
+                    change = ready
+                        .then(|| {
+                            WorkspaceContextChange::roots(
+                                tx,
+                                &archived.workspace_id,
+                                previous.as_deref(),
+                            )
+                        })
+                        .transpose()?;
+                    append_audit_event_tx(
+                        tx,
+                        None,
+                        &AuditEvent::legacy(
+                            "agent_deletion_unversioned_worktree_archived",
+                            json!({
+                                "agent_id": agent,
+                                "incarnation": incarnation,
+                                "deletion_id": deletion_id,
+                                "workspace_id": current.workspace.workspace_id,
+                                "execution_root_id": root_id,
+                                "projection_detached": detached,
+                                "archived_at": now,
+                                "disposition": "archived_missing_registration",
+                                "git_mutated": false,
+                                "disk_mutated": false,
+                            }),
+                        ),
+                    )?;
+                } else {
+                    if ExecutionRootEntryRepository::has_live_worktree_references_on(
+                        tx,
+                        &current.root,
+                        None,
+                        true,
+                        None,
+                    )? {
+                        return Err(make_drift(
+                            Some(root_id.clone()),
+                            "archived execution root acquired a live reference".into(),
+                        ));
+                    }
+                    append_audit_event_tx(
+                        tx,
+                        None,
+                        &AuditEvent::legacy(
+                            "agent_deletion_unversioned_worktree_verified",
+                            json!({
+                                "agent_id": agent,
+                                "incarnation": incarnation,
+                                "deletion_id": deletion_id,
+                                "workspace_id": current.workspace.workspace_id,
+                                "execution_root_id": root_id,
+                                "already_archived": true,
+                                "verified_at": now,
+                                "git_mutated": false,
+                                "disk_mutated": false,
+                            }),
+                        ),
+                    )?;
+                }
+
+                let mut updated = current_job;
+                updated
+                    .workspace_reverify
+                    .as_mut()
+                    .context("missing workspace reverify receipt")?
+                    .consumed_at = Some(now);
+                updated.updated_at = now;
+                ensure!(
+                    tx.execute(
+                        "UPDATE agent_deletion_jobs SET updated_at=?1, payload_json=?2
+                         WHERE agent_id=?3 AND deletion_id=?4",
+                        params![
+                            timestamp(now),
+                            serde_json::to_string(&updated)?,
+                            agent,
+                            deletion_id
+                        ]
+                    )? == 1,
+                    "lost deletion checkpoint while recording unversioned workspace reverify consumption"
+                );
+                Ok((now, change))
+            })
+        })
+        .await?
+    }
 }

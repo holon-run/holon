@@ -1984,6 +1984,8 @@ impl Default for AgentLifecycleHint {
 impl AgentLifecycleHint {
     pub const STOPPED_OPERATOR_HINT: &str =
         "agent is administratively stopped; start before new prompts or wakes";
+    pub const DELETING_OPERATOR_HINT: &str =
+        "agent deletion is in progress; inspect deletion status to resolve blockers";
 
     #[allow(unused_variables)]
     pub fn from_status(agent_id: &str, status: AgentStatus) -> Self {
@@ -1994,6 +1996,24 @@ impl AgentLifecycleHint {
             };
         }
         Self::default()
+    }
+
+    pub fn from_identity_and_status(
+        agent_id: &str,
+        identity_status: AgentRegistryStatus,
+        status: AgentStatus,
+    ) -> Self {
+        match identity_status {
+            AgentRegistryStatus::Deleting => Self {
+                accepts_external_messages: false,
+                operator_hint: Some(Self::DELETING_OPERATOR_HINT.into()),
+            },
+            AgentRegistryStatus::Deleted => Self {
+                accepts_external_messages: false,
+                operator_hint: None,
+            },
+            AgentRegistryStatus::Active => Self::from_status(agent_id, status),
+        }
     }
 }
 

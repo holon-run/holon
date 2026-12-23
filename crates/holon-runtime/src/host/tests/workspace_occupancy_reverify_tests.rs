@@ -315,8 +315,10 @@ async fn projection_recovery_and_workspace_reconciliation_write_canonical_releas
         .unwrap();
     assert!(matches!(
         rec_outcome,
-        crate::runtime_db::workspace_reconciliation::ReconciliationReferences::Quiet(ref proven)
-            if proven.len() == 1
+        crate::runtime_db::workspace_reconciliation::ReconciliationReferences::Quiet {
+            occupancies: ref proven,
+            ..
+        } if proven.len() == 1
     ));
     let raw_col =
         raw_occupancy_released_col(db, "occ-reconcile-writer").expect("released_at written");

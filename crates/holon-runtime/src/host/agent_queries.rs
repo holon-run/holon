@@ -642,6 +642,7 @@ impl RuntimeHost {
             observation.check().map_err(PublicAgentError::Runtime)?;
         }
         drop(reservations);
+        let identity_status = identity.status;
         Ok(LightweightAgentStateProjection {
             identity: AgentIdentityView::from_owned_record(
                 identity,
@@ -649,7 +650,11 @@ impl RuntimeHost {
             ),
             scheduling_posture,
             active_task_count,
-            lifecycle: AgentLifecycleHint::from_status(agent_id, agent.status.clone()),
+            lifecycle: AgentLifecycleHint::from_identity_and_status(
+                agent_id,
+                identity_status,
+                agent.status.clone(),
+            ),
             agent,
             model,
             closure,
@@ -1179,10 +1184,16 @@ impl RuntimeHost {
         &self,
         identity: AgentIdentityRecord,
     ) -> Result<AgentDetail> {
-        let deletion = self
+        let mut deletion = self
             .runtime_db()
             .agent_deletions()
             .latest_for_agent(&identity.agent_id)?;
+        if let Some(job) = deletion.as_mut() {
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+                self.runtime_db(),
+                job,
+            );
+        }
         let bootstrap = self
             .runtime_db()
             .agent_bootstraps()
@@ -1411,13 +1422,18 @@ impl RuntimeHost {
             observation.check().map_err(PublicAgentError::Runtime)?;
         }
         drop(reservations);
+        let identity_status = identity.status;
         let agent = LightweightAgentStateProjection {
             identity: AgentIdentityView::from_owned_record(
                 identity,
                 &self.config().default_agent_id,
             ),
             active_task_count,
-            lifecycle: AgentLifecycleHint::from_status(agent_id, agent_state.status.clone()),
+            lifecycle: AgentLifecycleHint::from_identity_and_status(
+                agent_id,
+                identity_status,
+                agent_state.status.clone(),
+            ),
             model: crate::runtime::agent_model_state_for_catalog(
                 &RuntimeModelCatalog::from_config(&self.config()),
                 &self.runtime_context_config(),

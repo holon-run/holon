@@ -105,10 +105,21 @@ impl RuntimeHost {
         } else if let Some(reason) = registry_reason {
             reason
         } else {
-            ensure!(
-                completed,
-                "use normal verified worktree cleanup or workspace reconcile"
-            );
+            if !completed {
+                if absent {
+                    bail!(
+                        "use normal verified worktree cleanup or workspace reconcile: \
+                         owned managed worktree {id} in workspace {} is missing without a verified removal intent \
+                         and is not a quarantine-worktree mismatch; verify read-only with `holon workspace reconcile {}` \
+                         and recover the original job with `holon agent delete {agent} --resolve reverify-workspace --expected-incarnation {} --deletion-id {}`",
+                        workspace.workspace_id,
+                        workspace.workspace_id,
+                        identity.incarnation,
+                        job.deletion_id
+                    );
+                }
+                bail!("use normal verified worktree cleanup or workspace reconcile");
+            }
             "orphan_occupancy"
         };
         db.write_workspace_context(|tx, ready| {

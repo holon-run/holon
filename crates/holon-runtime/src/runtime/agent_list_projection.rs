@@ -331,8 +331,9 @@ impl AgentListProjection {
             },
             observation: None,
             identity: AgentIdentityView::from_record(identity, default_agent_id),
-            lifecycle: holon_domain::AgentLifecycleHint::from_status(
+            lifecycle: holon_domain::AgentLifecycleHint::from_identity_and_status(
                 &identity.agent_id,
+                identity.status,
                 self.status.clone(),
             ),
             status: self.status.clone(),

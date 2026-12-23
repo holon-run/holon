@@ -8,7 +8,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::{
-    evidence::append_audit_event_tx, repositories::timestamp, ExecutionRootEntryRepository,
+    agent_deletion_cleanup::conflict_resolution::{
+        detach_deleting_projection_for_reconciliation_tx, verify_deleting_projection_detachable_on,
+        ProvenDeletingProjection,
+    },
+    evidence::append_audit_event_tx,
+    repositories::timestamp,
     RuntimeDb,
 };
 
@@ -17,7 +22,10 @@ mod tests;
 
 pub(crate) enum ReconciliationReferences {
     Blocked(String),
-    Quiet(Vec<ProvenOccupancy>),
+    Quiet {
+        occupancies: Vec<ProvenOccupancy>,
+        deleting_projections: Vec<ProvenDeletingProjection>,
+    },
 }
 
 pub(crate) struct ProvenOccupancy {
@@ -45,28 +53,61 @@ impl RuntimeDb {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn preview_reconciliation_references(
         &self,
         workspace: &WorkspaceEntry,
         root: &ExecutionRootEntry,
     ) -> Result<ReconciliationReferences> {
-        self.with_read(|connection| references_on(connection, workspace, root))
+        self.preview_reconciliation_references_with_runtime_check(workspace, root, |_| false)
+    }
+
+    pub(crate) fn preview_reconciliation_references_with_runtime_check(
+        &self,
+        workspace: &WorkspaceEntry,
+        root: &ExecutionRootEntry,
+        runtime_absent: impl Fn(&str) -> bool,
+    ) -> Result<ReconciliationReferences> {
+        self.with_read(|connection| references_on(connection, workspace, root, &runtime_absent))
     }
 
     /// Validate terminal identity, row identity, and absence of live
     /// references in the same writer transaction as the release and its audit.
     /// Must be called under the root cleanup lease after double-absence proof.
+    #[cfg(test)]
     pub(crate) fn release_reconciliation_occupancies(
         &self,
         workspace: &WorkspaceEntry,
         root: &ExecutionRootEntry,
         batch_id: &str,
     ) -> Result<ReconciliationReferences> {
+        self.release_reconciliation_occupancies_with_runtime_check(
+            workspace,
+            root,
+            batch_id,
+            |_| false,
+        )
+    }
+
+    pub(crate) fn release_reconciliation_occupancies_with_runtime_check(
+        &self,
+        workspace: &WorkspaceEntry,
+        root: &ExecutionRootEntry,
+        batch_id: &str,
+        runtime_absent: impl Fn(&str) -> bool,
+    ) -> Result<ReconciliationReferences> {
         self.transaction(|tx| {
-            let references = references_on(tx, workspace, root)?;
-            let ReconciliationReferences::Quiet(proven) = &references else {
+            let references = references_on(tx, workspace, root, &runtime_absent)?;
+            let ReconciliationReferences::Quiet {
+                occupancies: proven,
+                deleting_projections,
+            } = &references
+            else {
                 return Ok(references);
             };
+            for projection in deleting_projections {
+                detach_deleting_projection_for_reconciliation_tx(tx, root, projection, batch_id)?;
+            }
             if proven.is_empty() {
                 return Ok(references);
             }
@@ -139,6 +180,7 @@ fn references_on(
     connection: &Connection,
     workspace: &WorkspaceEntry,
     root: &ExecutionRootEntry,
+    runtime_absent: &dyn Fn(&str) -> bool,
 ) -> Result<ReconciliationReferences> {
     let root_id = &root.execution_root_id;
     ensure!(
@@ -162,12 +204,55 @@ fn references_on(
         "root registration changed during reconciliation"
     );
 
-    if ExecutionRootEntryRepository::has_live_worktree_references_on(
-        connection, root, None, false, None,
-    )? {
+    let path = root
+        .filesystem_path
+        .to_str()
+        .context("non-UTF-8 worktree path")?;
+    let has_nonterminal_task: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks
+         WHERE status NOT IN ('completed','failed','cancelled')
+           AND (
+             json_extract(payload_json, '$.detail.execution_root_id') = ?1
+             OR json_extract(payload_json, '$.detail.workdir') = ?2
+             OR instr(json_extract(payload_json, '$.detail.workdir'), ?2 || '/') = 1
+             OR json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
+             OR json_extract(payload_json, '$.detail.worktree.worktree_path') = ?2
+             OR instr(json_extract(payload_json, '$.detail.worktree.worktree_path'), ?2 || '/') = 1
+           ))",
+        params![root_id, path],
+        |row| row.get(0),
+    )?;
+    if has_nonterminal_task {
         return Ok(ReconciliationReferences::Blocked(
             "a projection, legacy session, or nonterminal task references the root".to_string(),
         ));
+    }
+
+    let mut state_stmt = connection.prepare(
+        "SELECT agent_id FROM agent_states
+         WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
+            OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2
+            OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
+            OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1
+         ORDER BY agent_id",
+    )?;
+    let referencing_agents = state_stmt
+        .query_map(params![root_id, path], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut deleting_projections = Vec::new();
+    for holder in referencing_agents {
+        let Some(proof) = verify_deleting_projection_detachable_on(
+            connection,
+            root,
+            &holder,
+            runtime_absent(&holder),
+        )?
+        else {
+            return Ok(ReconciliationReferences::Blocked(
+                "a projection, legacy session, or nonterminal task references the root".to_string(),
+            ));
+        };
+        deleting_projections.push(proof);
     }
 
     let mut statement = connection.prepare(
@@ -203,7 +288,10 @@ fn references_on(
             job,
         });
     }
-    Ok(ReconciliationReferences::Quiet(proven))
+    Ok(ReconciliationReferences::Quiet {
+        occupancies: proven,
+        deleting_projections,
+    })
 }
 
 fn terminal_holder_on(

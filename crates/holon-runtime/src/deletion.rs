@@ -1129,7 +1129,11 @@ impl RuntimeHost {
             && job.workspace_resume.as_ref().is_some_and(|receipt| {
                 receipt.consumed_at.is_none() && receipt.invalidated_at.is_none()
             });
-        if job.phase > AgentDeletionPhase::Quiesce && !resume {
+        let active_reverify = job.phase == AgentDeletionPhase::Workspace
+            && job.workspace_reverify.as_ref().is_some_and(|receipt| {
+                receipt.consumed_at.is_none() && receipt.invalidated_at.is_none()
+            });
+        if job.phase > AgentDeletionPhase::Quiesce && !resume && !active_reverify {
             let ready = if job.phase > AgentDeletionPhase::Index {
                 crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
                     self.runtime_db(),
@@ -1214,10 +1218,8 @@ impl RuntimeHost {
                     }
                 }
             } else if *phase == AgentDeletionPhase::Workspace {
-                match self
-                    .deletion_phase_workspace(&job, AgentDeletionPolicy::from(job.mode))
-                    .await
-                {
+                let policy = AgentDeletionPolicy::from(job.mode);
+                match self.deletion_phase_workspace(&mut job, policy).await {
                     Ok((
                         conflict_consumed_at,
                         reverify_consumed_at,
@@ -1895,8 +1897,33 @@ impl RuntimeHost {
             // Agent deletion may resume its pending intent, but is not a
             // general-purpose registry cleanup entry point.
             if worktree.removal_intent.is_none() {
+                if let Some(job) = job {
+                    let incarnation = self
+                        .agent_identity_record(agent_id)
+                        .ok()
+                        .flatten()
+                        .map(|identity| identity.incarnation)
+                        .unwrap_or(job.expected_identity_revision);
+                    let diagnostic = crate::runtime_db::agent_deletion_cleanup::conflict_resolution::build_unversioned_missing_worktree_diagnostic(
+                        agent_id,
+                        incarnation,
+                        &job.deletion_id,
+                        &workspace,
+                        &root,
+                        false,
+                    );
+                    return Err(crate::types::deletion_failure::mark_workspace_conflict(
+                        format!(
+                            "missing worktree without a verified removal intent; review its registration by ID (workspace {}, root {})",
+                            workspace.workspace_id, root.execution_root_id
+                        ),
+                        diagnostic,
+                    ));
+                }
                 return Err(mark_ownership_unresolved(anyhow!(
-                    "missing worktree without a verified removal intent; review its registration by ID"
+                    "missing worktree without a verified removal intent; review its registration by ID (workspace {}, root {})",
+                    workspace.workspace_id,
+                    root.execution_root_id
                 )));
             }
             if let Some(job) = job {
@@ -2049,17 +2076,17 @@ impl RuntimeHost {
 
     async fn deletion_phase_workspace(
         &self,
-        job: &AgentDeletionJob,
+        job: &mut AgentDeletionJob,
         policy: AgentDeletionPolicy,
     ) -> Result<(
         Option<chrono::DateTime<Utc>>,
         Option<chrono::DateTime<Utc>>,
         Option<chrono::DateTime<Utc>>,
     )> {
-        let agent_id = job.agent_id.as_str();
+        let agent_id = job.agent_id.clone();
         if self.has_resource_policy(job)? {
             anyhow::ensure!(
-                self.deletion_runtime_absent(agent_id).await,
+                self.deletion_runtime_absent(&agent_id).await,
                 "agent exit not confirmed"
             );
             match crate::runtime_db::agent_deletion_cleanup::handoff::transfer(
@@ -2082,10 +2109,22 @@ impl RuntimeHost {
                 }
             }
         }
+        let mut unversioned_reverify_consumed_at = None;
+        if job.workspace_reverify.as_ref().is_some_and(|receipt| {
+            receipt.consumed_at.is_none()
+                && receipt.invalidated_at.is_none()
+                && receipt.legacy_occupancy_ids.is_empty()
+        }) {
+            let consumed_at = self.consume_unversioned_workspace_reverify(job).await?;
+            if let Some(receipt) = &mut job.workspace_reverify {
+                receipt.consumed_at = Some(consumed_at);
+            }
+            unversioned_reverify_consumed_at = Some(consumed_at);
+        }
         // Capture the relatable roots before releasing occupancies: the
         // occupancy association disappears once this job settles it (#4770
         // rule 5).
-        let relatable = self.agent_relatable_worktree_roots(agent_id, Some(job))?;
+        let relatable = self.agent_relatable_worktree_roots(&agent_id, Some(job))?;
         let relatable_ids: std::collections::HashSet<String> = relatable
             .iter()
             .map(|root| root.execution_root_id.clone())
@@ -2118,10 +2157,10 @@ impl RuntimeHost {
         }
 
         for root in relatable {
-            self.process_relatable_worktree(agent_id, root, Some(job))
+            self.process_relatable_worktree(&agent_id, root, Some(job))
                 .await?;
         }
-        Ok((None, None, None))
+        Ok((None, unversioned_reverify_consumed_at, None))
     }
 
     async fn deletion_phase_archive(&self, agent_id: &str, job: &AgentDeletionJob) -> Result<()> {
