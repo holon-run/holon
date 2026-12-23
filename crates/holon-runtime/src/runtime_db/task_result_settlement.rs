@@ -55,8 +55,7 @@ pub(crate) use local_dispatch::pause_local_dispatch_rejected_tx;
 pub(crate) use local_dispatch::{
     final_cleanup_reconcilable_tx, final_cleanup_reconcile_row_tx,
     is_paused_provider_dispatch_rejected_by_identity_tx, is_paused_provider_dispatch_rejected_tx,
-    reconcile_provider_dispatch_rejected_tx, repair_provider_dispatch_rejected_tx,
-    ProviderDispatchRepairReport,
+    reconcile_provider_dispatch_rejected_tx,
 };
 pub(crate) mod live_turn;
 mod obligation;

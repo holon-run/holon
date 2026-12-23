@@ -12,6 +12,7 @@ use crate::{
         WaitConditionRecord, WaitConditionStatus,
     },
 };
+use rusqlite::OptionalExtension;
 
 fn is_local_dispatch_rejection(turn: &TurnRecord) -> bool {
     turn.terminal
@@ -390,6 +391,22 @@ fn strict_provider_dispatch_rejected_record_tx(
     Ok(Some(record))
 }
 
+fn agent_incarnation_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<u64>> {
+    let incarnation: Option<i64> = tx
+        .query_row(
+            "SELECT json_extract(payload_json, '$.incarnation')
+             FROM agent_identities WHERE agent_id = ?1",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    incarnation
+        .map(|value| {
+            u64::try_from(value).context("agent identity incarnation must be non-negative")
+        })
+        .transpose()
+}
+
 /// Finalize one strictly matched, unrecoverable paused row in the caller's
 /// transaction. The row is re-read and fenced by identity, state, pause marker
 /// and the unchanged local-rejection witness before the single conditional
@@ -439,10 +456,12 @@ pub(crate) fn reconcile_provider_dispatch_rejected_tx(
     if changed == 0 {
         return Ok(false);
     }
+    let agent_incarnation = agent_incarnation_tx(tx, agent_id)?;
     let mut event = crate::types::AuditEvent::legacy(
         "task_result_provider_dispatch_recovery_reconciled",
         serde_json::json!({
             "agent_id": agent_id,
+            "agent_incarnation": agent_incarnation,
             "reason": reason,
             "result_identity": record.result_identity,
             "task_id": record.task_id,
@@ -490,45 +509,4 @@ pub(crate) fn final_cleanup_reconcile_row_tx(
         "delete_agent_cleanup",
         now,
     )
-}
-
-/// Bounded, idempotent repair of legacy paused rows for one target agent.
-/// Never touches active/recoverable rows; returns settled identities and
-/// blockers retained because they do not satisfy the strict predicate.
-pub(crate) struct ProviderDispatchRepairReport {
-    pub settled: Vec<String>,
-    pub retained: Vec<String>,
-}
-
-pub(crate) fn repair_provider_dispatch_rejected_tx(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    limit: usize,
-    now: DateTime<Utc>,
-) -> Result<ProviderDispatchRepairReport> {
-    let mut statement = tx.prepare(
-        "SELECT result_identity FROM task_result_settlements
-         WHERE agent_id = ?1 AND state = 'caller_admitted'
-           AND recovery_paused_at IS NOT NULL
-           AND deferred_reason = 'provider_dispatch_rejected'
-           AND next_recheck_at IS NULL
-         ORDER BY created_at ASC, result_identity ASC LIMIT ?2",
-    )?;
-    let rows: Vec<String> = statement
-        .query_map(params![agent_id, limit as i64], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    drop(statement);
-    let mut report = ProviderDispatchRepairReport {
-        settled: Vec::new(),
-        retained: Vec::new(),
-    };
-    for identity in rows {
-        if reconcile_provider_dispatch_rejected_tx(tx, agent_id, &identity, "bounded_repair", now)?
-        {
-            report.settled.push(identity);
-        } else {
-            report.retained.push(identity);
-        }
-    }
-    Ok(report)
 }
