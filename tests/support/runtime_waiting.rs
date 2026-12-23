@@ -960,11 +960,10 @@ pub async fn message_processing_creates_briefs_and_sleeps() -> Result<()> {
     Ok(())
 }
 
-/// A settled turn keeps its terminal turn identity in the agent state.
+/// A settled turn keeps its terminal identity in the terminal record.
 ///
-/// Callers that wait for a turn to finish must not require `current_turn_id`
-/// to be cleared: the runtime points it at the terminal turn on purpose, so a
-/// wait that requires `current_turn_id == None` can never be satisfied.
+/// Callers that wait for a turn to finish must use `last_turn_terminal` rather
+/// than requiring an active `current_turn_id`.
 pub async fn settled_turn_retains_terminal_turn_identity() -> Result<()> {
     let host =
         RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("stub result")))?;
@@ -990,8 +989,8 @@ pub async fn settled_turn_retains_terminal_turn_identity() -> Result<()> {
     assert_eq!(terminal.kind, TurnTerminalKind::Completed);
     assert_eq!(
         state.current_turn_id.as_deref(),
-        Some(terminal.turn_id.as_str()),
-        "a settled turn keeps the terminal turn as the current turn"
+        None,
+        "a settled turn clears the active current turn"
     );
     assert_eq!(state.pending, 0, "a settled turn drains the queue");
     assert!(

@@ -331,14 +331,27 @@ async fn pre_fix_dangling_binding_after_two_deleted_turns_recovers_and_consumes_
     let turn2 = wait_for_turn_completion(&host, agent_id, &msg2).await;
 
     let storage = host.agent_storage(agent_id).unwrap();
-    let pre_delete_binding = storage
-        .read_agent()
-        .unwrap()
-        .unwrap()
-        .current_execution_binding
-        .expect("completed turn 2 leaves current_execution_binding before deletion");
-    assert_eq!(pre_delete_binding.turn_id, turn2);
-    assert_eq!(pre_delete_binding.source_message_id, msg2);
+    let pre_delete_state = storage.read_agent().unwrap().unwrap();
+    assert!(
+        pre_delete_state.current_execution_binding.is_none(),
+        "terminal settlement must clear the active execution binding"
+    );
+    assert_eq!(
+        pre_delete_state
+            .last_turn_terminal
+            .as_ref()
+            .map(|terminal| terminal.turn_id.as_str()),
+        Some(turn2.as_str())
+    );
+    let pre_delete_binding = crate::types::WorkItemExecutionBinding {
+        activation_id: None,
+        admission_provenance: None,
+        source_message_id: msg2,
+        turn_id: turn2.clone(),
+        owner: None,
+        work_item_id: None,
+        claimed_work_revision: None,
+    };
 
     host.unload_runtime(agent_id).await;
 

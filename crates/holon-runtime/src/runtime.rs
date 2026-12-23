@@ -6290,8 +6290,8 @@ impl RuntimeHandle {
             let agent_state = {
                 let guard = &mutation;
                 let mut state = guard.state.clone();
-                state.current_turn_id = Some(terminal_transition.terminal.turn_id.clone());
                 state.last_turn_terminal = Some(terminal_transition.terminal.clone());
+                scheduler::clear_active_execution_projection(&mut state);
                 crate::runtime_db::transitions::AgentStateMutation {
                     expected: Some(Box::new(guard.committed_state().clone())),
                     record: Box::new(state),
@@ -6785,8 +6785,8 @@ impl RuntimeHandle {
                             state.current_run_id = None;
                         }
                     }
-                    state.current_turn_id = Some(transition.terminal.turn_id.clone());
                     state.last_turn_terminal = Some(transition.terminal.clone());
+                    scheduler::clear_active_execution_projection(&mut state);
                     Some(crate::runtime_db::transitions::AgentStateMutation {
                         expected: Some(Box::new(guard.committed_state().clone())),
                         record: Box::new(state.clone()),

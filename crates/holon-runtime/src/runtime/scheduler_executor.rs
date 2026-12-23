@@ -1342,7 +1342,11 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             );
             guard.append_original_audit_event(event).await?;
         }
-        scheduler::apply_sleep_projection(&mut guard.state, sleeping_until);
+        if dispatch_run.is_some() {
+            scheduler::apply_sleep_status_projection(&mut guard.state, sleeping_until);
+        } else {
+            scheduler::apply_sleep_projection(&mut guard.state, sleeping_until);
+        }
         if dispatch_run.is_some() {
             guard.state.current_run_id = dispatch_run;
         }

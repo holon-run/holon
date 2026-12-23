@@ -359,6 +359,15 @@ impl RuntimeHandle {
         error: &anyhow::Error,
     ) -> Result<()> {
         let mut terminal = self.ensure_runtime_failure_terminal(None, 0).await?;
+        let mut work_request = crate::runtime::resident_work::WorkCaptureRequest::current();
+        work_request.include_live = false;
+        work_request.nonopen_limit = 0;
+        work_request
+            .required_turn_ids
+            .insert(terminal.turn_id.clone());
+        let mut mutation = self.begin_mutation().await?;
+        mutation.prepare_owner_work_request(&work_request).await?;
+        drop(mutation);
         let artifacts = self
             .build_runtime_failure_artifacts(message, error, &terminal)
             .await?;
