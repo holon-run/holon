@@ -714,14 +714,261 @@ pub(super) fn archive_absent_with_task(
         .archive_worktree_if_current_with_task(root, finishing_task)
 }
 
+#[derive(PartialEq, Eq)]
+struct DirIdentity {
+    path: PathBuf,
+    handle: same_file::Handle,
+    birth: Option<DateTime<Utc>>,
+}
+
+impl DirIdentity {
+    fn capture(path: &Path) -> Result<Self> {
+        let meta =
+            ordinary_directory(path)?.context("registered repository is unavailable or changed")?;
+        let handle = same_file::Handle::from_path(path)?;
+        let birth = meta.created().ok().map(DateTime::<Utc>::from);
+        Ok(Self {
+            path: path.to_path_buf(),
+            handle,
+            birth,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CommonDirRef {
+    Absent,
+    File {
+        handle: same_file::Handle,
+        contents: Vec<u8>,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum DotGitIdentity {
+    Absent,
+    Directory {
+        dir: DirIdentity,
+        commondir_ref: CommonDirRef,
+    },
+    GitFile {
+        file_handle: same_file::Handle,
+        file_contents: Vec<u8>,
+        git_dir: DirIdentity,
+        commondir_ref: CommonDirRef,
+    },
+}
+
+/// Pinned live repository identity (anchor, `.git` dir or gitfile, linked
+/// gitdir, `commondir` pointer, and resolved Git common dir). Captured before
+/// Git queries, confirmed against `git --git-common-dir`, re-checked after
+/// queries, and re-verified on every preview cache reuse without extra Git
+/// subprocesses.
+#[derive(PartialEq, Eq)]
+struct RepositoryIdentitySnapshot {
+    anchor: DirIdentity,
+    dot_git: DotGitIdentity,
+    common_dir: DirIdentity,
+}
+
+fn read_bounded_ordinary_file(path: &Path) -> Result<(same_file::Handle, Vec<u8>)> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file(),
+        "registered repository metadata is not an ordinary file"
+    );
+    let file = File::open(path)?;
+    let mut contents = Vec::new();
+    (&file).take(65537).read_to_end(&mut contents)?;
+    ensure!(
+        contents.len() <= 65536,
+        "registered repository metadata file is too large"
+    );
+    let handle = same_file::Handle::from_file(file)?;
+    ensure!(
+        same_file::Handle::from_path(path)? == handle,
+        "registered repository metadata changed during inspection"
+    );
+    Ok((handle, contents))
+}
+
+fn resolve_ordinary_dir(base: &Path, target: &Path) -> Result<PathBuf> {
+    let mut resolved = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                ensure!(
+                    resolved.pop(),
+                    "registered Git metadata path escapes filesystem root"
+                );
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                resolved.push(component);
+            }
+        }
+    }
+    ensure!(
+        ordinary_directory(&resolved)?.is_some(),
+        "registered repository is unavailable or changed"
+    );
+    Ok(resolved)
+}
+
+fn parse_gitfile_target(anchor: &Path, contents: &[u8]) -> Result<PathBuf> {
+    let text = std::str::from_utf8(contents).context("non-UTF-8 gitfile")?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    let raw_target = trimmed
+        .strip_prefix("gitdir: ")
+        .context("invalid gitfile format")?;
+    ensure!(!raw_target.is_empty(), "empty gitdir in gitfile");
+    resolve_ordinary_dir(anchor, Path::new(raw_target))
+}
+
+fn capture_commondir(git_dir: &Path) -> Result<(CommonDirRef, DirIdentity)> {
+    let commondir_path = git_dir.join("commondir");
+    match fs::symlink_metadata(&commondir_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok((CommonDirRef::Absent, DirIdentity::capture(git_dir)?))
+        }
+        Ok(meta) if meta.is_file() => {
+            let (handle, contents) = read_bounded_ordinary_file(&commondir_path)?;
+            let text = std::str::from_utf8(&contents).context("non-UTF-8 commondir file")?;
+            let raw_target = text.trim_end_matches(['\r', '\n']);
+            ensure!(!raw_target.is_empty(), "empty commondir file");
+            let common_path = resolve_ordinary_dir(git_dir, Path::new(raw_target))?;
+            Ok((
+                CommonDirRef::File { handle, contents },
+                DirIdentity::capture(&common_path)?,
+            ))
+        }
+        Ok(_) => bail!("registered repository commondir is not an ordinary file"),
+        Err(error) => Err(error).context("cannot inspect registered repository commondir"),
+    }
+}
+
+impl RepositoryIdentitySnapshot {
+    fn capture_before_git(anchor: &Path) -> Result<Self> {
+        let anchor_dir = DirIdentity::capture(anchor)?;
+        let dot_git_path = anchor.join(".git");
+        match fs::symlink_metadata(&dot_git_path) {
+            Ok(meta) if meta.is_dir() => {
+                let dir = DirIdentity::capture(&dot_git_path)?;
+                let (commondir_ref, common_dir) = capture_commondir(&dot_git_path)?;
+                Ok(Self {
+                    anchor: anchor_dir,
+                    dot_git: DotGitIdentity::Directory { dir, commondir_ref },
+                    common_dir,
+                })
+            }
+            Ok(meta) if meta.is_file() => {
+                let (file_handle, file_contents) = read_bounded_ordinary_file(&dot_git_path)?;
+                let git_dir_path = parse_gitfile_target(anchor, &file_contents)?;
+                let git_dir = DirIdentity::capture(&git_dir_path)?;
+                let (commondir_ref, common_dir) = capture_commondir(&git_dir_path)?;
+                Ok(Self {
+                    anchor: anchor_dir,
+                    dot_git: DotGitIdentity::GitFile {
+                        file_handle,
+                        file_contents,
+                        git_dir,
+                        commondir_ref,
+                    },
+                    common_dir,
+                })
+            }
+            Ok(_) => bail!("registered repository .git entry is not a directory or gitfile"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let git_common_dir = git_path(anchor, "--git-common-dir")?;
+                let common_dir = DirIdentity::capture(&git_common_dir)?;
+                ensure!(
+                    matches!(fs::symlink_metadata(&dot_git_path), Err(ref err) if err.kind() == io::ErrorKind::NotFound),
+                    "registered repository is unavailable or changed"
+                );
+                ensure!(
+                    DirIdentity::capture(anchor)? == anchor_dir,
+                    "registered repository is unavailable or changed"
+                );
+                Ok(Self {
+                    anchor: anchor_dir,
+                    dot_git: DotGitIdentity::Absent,
+                    common_dir,
+                })
+            }
+            Err(error) => Err(error).context("cannot inspect registered repository .git entry"),
+        }
+    }
+
+    fn verify_live(&self, anchor: &Path) -> Result<()> {
+        let live_anchor = DirIdentity::capture(anchor)?;
+        ensure!(
+            live_anchor == self.anchor,
+            "registered repository is unavailable or changed"
+        );
+        let dot_git_path = anchor.join(".git");
+        let (live_dot_git, live_common_dir) = match &self.dot_git {
+            DotGitIdentity::Absent => {
+                match fs::symlink_metadata(&dot_git_path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    _ => bail!("registered repository is unavailable or changed"),
+                }
+                (
+                    DotGitIdentity::Absent,
+                    DirIdentity::capture(&self.common_dir.path)?,
+                )
+            }
+            DotGitIdentity::Directory { .. } => {
+                let meta = fs::symlink_metadata(&dot_git_path)
+                    .context("cannot inspect registered repository .git entry")?;
+                ensure!(
+                    meta.is_dir(),
+                    "registered repository is unavailable or changed"
+                );
+                let dir = DirIdentity::capture(&dot_git_path)?;
+                let (commondir_ref, common_dir) = capture_commondir(&dot_git_path)?;
+                (DotGitIdentity::Directory { dir, commondir_ref }, common_dir)
+            }
+            DotGitIdentity::GitFile { .. } => {
+                let meta = fs::symlink_metadata(&dot_git_path)
+                    .context("cannot inspect registered repository .git entry")?;
+                ensure!(
+                    meta.is_file(),
+                    "registered repository is unavailable or changed"
+                );
+                let (file_handle, file_contents) = read_bounded_ordinary_file(&dot_git_path)?;
+                let git_dir_path = parse_gitfile_target(anchor, &file_contents)?;
+                let git_dir = DirIdentity::capture(&git_dir_path)?;
+                let (commondir_ref, common_dir) = capture_commondir(&git_dir_path)?;
+                (
+                    DotGitIdentity::GitFile {
+                        file_handle,
+                        file_contents,
+                        git_dir,
+                        commondir_ref,
+                    },
+                    common_dir,
+                )
+            }
+        };
+        ensure!(
+            live_dot_git == self.dot_git && live_common_dir == self.common_dir,
+            "registered repository is unavailable or changed"
+        );
+        Ok(())
+    }
+}
+
 struct CachedAnchorIdentity {
-    anchor_handle: same_file::Handle,
+    identity: RepositoryIdentitySnapshot,
     git_common_dir: PathBuf,
-    common_handle: same_file::Handle,
 }
 
 struct CachedWorktreeInventory {
-    anchor_handle: same_file::Handle,
+    identity: RepositoryIdentitySnapshot,
     kind: CachedWorktreeInventoryKind,
 }
 
@@ -731,7 +978,7 @@ enum CachedWorktreeInventoryKind {
 }
 
 struct CachedPorcelainRecords {
-    anchor_handle: same_file::Handle,
+    identity: RepositoryIdentitySnapshot,
     records: Vec<super::workspace_control::GitWorktreeRecord>,
 }
 
@@ -752,6 +999,27 @@ impl PreviewWorktreeEvidence {
             worktree_inventories: HashMap::new(),
             porcelain_records: HashMap::new(),
         }
+    }
+
+    fn confirm_git_common_dir(
+        &self,
+        anchor: &Path,
+        before: &RepositoryIdentitySnapshot,
+    ) -> Result<()> {
+        if matches!(before.dot_git, DotGitIdentity::Absent) {
+            return Ok(());
+        }
+        if let Some(Ok(cached)) = self.anchor_identities.get(anchor) {
+            if cached.identity == *before {
+                return Ok(());
+            }
+        }
+        let git_common_dir = git_path(anchor, "--git-common-dir")?;
+        ensure!(
+            DirIdentity::capture(&git_common_dir)? == before.common_dir,
+            "registered repository is unavailable or changed"
+        );
+        Ok(())
     }
 
     fn registered_layout<'a>(
@@ -786,37 +1054,43 @@ impl PreviewWorktreeEvidence {
         let anchor_key = &workspace.workspace_anchor;
         if !self.anchor_identities.contains_key(anchor_key) {
             let probed = (|| -> Result<CachedAnchorIdentity> {
-                let anchor_handle = same_file::Handle::from_path(anchor_key)?;
+                let before = RepositoryIdentitySnapshot::capture_before_git(anchor_key)?;
                 ensure!(
                     git_path(anchor_key, "--show-toplevel")? == *anchor_key,
                     "registered repository is unavailable or changed"
                 );
                 let git_common_dir = git_path(anchor_key, "--git-common-dir")?;
                 ensure!(
-                    ordinary_directory(&git_common_dir)?.is_some(),
+                    DirIdentity::capture(&git_common_dir)? == before.common_dir,
                     "registered repository is unavailable or changed"
                 );
-                let common_handle = same_file::Handle::from_path(&git_common_dir)?;
+                before.verify_live(anchor_key)?;
                 Ok(CachedAnchorIdentity {
-                    anchor_handle,
+                    identity: before,
                     git_common_dir,
-                    common_handle,
                 })
             })()
             .map_err(|error| format!("{error:#}"));
             self.anchor_identities.insert(anchor_key.clone(), probed);
+        }
+        let verify_error = match self.anchor_identities.get(anchor_key) {
+            Some(Ok(cached)) => cached.identity.verify_live(anchor_key).err(),
+            Some(Err(message)) => bail!("{message}"),
+            None => unreachable!("anchor identity inserted above"),
+        };
+        if let Some(error) = verify_error {
+            self.anchor_identities
+                .insert(anchor_key.clone(), Err(format!("{error:#}")));
+            return Err(error);
         }
         let cached = match self.anchor_identities.get(anchor_key) {
             Some(Ok(cached)) => cached,
             Some(Err(message)) => bail!("{message}"),
             None => unreachable!("anchor identity inserted above"),
         };
-        let live_anchor = same_file::Handle::from_path(anchor_key)?;
-        let live_common = same_file::Handle::from_path(common)?;
         ensure!(
-            live_anchor == cached.anchor_handle
-                && cached.git_common_dir == common
-                && live_common == cached.common_handle,
+            cached.git_common_dir == common
+                && DirIdentity::capture(common)? == cached.identity.common_dir,
             "registered repository is unavailable or changed"
         );
         Ok((worktree, common, admin))
@@ -850,16 +1124,21 @@ impl PreviewWorktreeEvidence {
                 .map_err(|error| format!("{error:#}"));
             self.worktree_inventories.insert(anchor_key.clone(), probed);
         }
+        let verify_error = match self.worktree_inventories.get(anchor_key) {
+            Some(Ok(cached)) => cached.identity.verify_live(anchor_key).err(),
+            Some(Err(message)) => bail!("{message}"),
+            None => unreachable!("worktree inventory inserted above"),
+        };
+        if let Some(error) = verify_error {
+            self.worktree_inventories
+                .insert(anchor_key.clone(), Err(format!("{error:#}")));
+            return Err(error);
+        }
         let cached = match self.worktree_inventories.get(anchor_key) {
             Some(Ok(cached)) => cached,
             Some(Err(message)) => bail!("{message}"),
             None => unreachable!("worktree inventory inserted above"),
         };
-        let live_anchor = same_file::Handle::from_path(anchor_key)?;
-        ensure!(
-            live_anchor == cached.anchor_handle,
-            "registered repository is unavailable or changed"
-        );
         match &cached.kind {
             CachedWorktreeInventoryKind::NulDelimited(paths) => Ok(paths.contains(path)),
             CachedWorktreeInventoryKind::LegacyLineDelimited(paths) => {
@@ -883,15 +1162,14 @@ impl PreviewWorktreeEvidence {
         &mut self,
         workspace: &WorkspaceEntry,
     ) -> Result<CachedWorktreeInventory> {
+        let anchor = &workspace.workspace_anchor;
+        let before = RepositoryIdentitySnapshot::capture_before_git(anchor)?;
         let kind = if self.supports_porcelain_z == Some(false) {
             CachedWorktreeInventoryKind::LegacyLineDelimited(fetch_legacy_worktree_inventory(
                 workspace,
             )?)
         } else {
-            let output = run_git(
-                &workspace.workspace_anchor,
-                &["worktree", "list", "--porcelain", "-z"],
-            )?;
+            let output = run_git(anchor, &["worktree", "list", "--porcelain", "-z"])?;
             if is_unknown_porcelain_z_error(&output) {
                 self.supports_porcelain_z = Some(false);
                 CachedWorktreeInventoryKind::LegacyLineDelimited(fetch_legacy_worktree_inventory(
@@ -903,9 +1181,10 @@ impl PreviewWorktreeEvidence {
                 CachedWorktreeInventoryKind::NulDelimited(paths)
             }
         };
-        let anchor_handle = same_file::Handle::from_path(&workspace.workspace_anchor)?;
+        self.confirm_git_common_dir(anchor, &before)?;
+        before.verify_live(anchor)?;
         Ok(CachedWorktreeInventory {
-            anchor_handle,
+            identity: before,
             kind,
         })
     }
@@ -921,13 +1200,15 @@ impl PreviewWorktreeEvidence {
         let anchor_key = &workspace.workspace_anchor;
         if !self.porcelain_records.contains_key(anchor_key) {
             let probed = (|| -> Result<CachedPorcelainRecords> {
+                let before = RepositoryIdentitySnapshot::capture_before_git(anchor_key)?;
                 let inventory = git(anchor_key, &["worktree", "list", "--porcelain"])?;
                 let records = super::workspace_control::parse_git_worktree_records(
                     std::str::from_utf8(&inventory)?,
                 )?;
-                let anchor_handle = same_file::Handle::from_path(anchor_key)?;
+                self.confirm_git_common_dir(anchor_key, &before)?;
+                before.verify_live(anchor_key)?;
                 Ok(CachedPorcelainRecords {
-                    anchor_handle,
+                    identity: before,
                     records,
                 })
             })()
@@ -935,14 +1216,14 @@ impl PreviewWorktreeEvidence {
             self.porcelain_records.insert(anchor_key.clone(), probed);
         }
         let records = match self.porcelain_records.get(anchor_key) {
-            Some(Ok(cached)) => {
-                let live_anchor = same_file::Handle::from_path(anchor_key)?;
-                ensure!(
-                    live_anchor == cached.anchor_handle,
-                    "registered repository is unavailable or changed"
-                );
-                cached.records.clone()
-            }
+            Some(Ok(cached)) => match cached.identity.verify_live(anchor_key) {
+                Ok(()) => cached.records.clone(),
+                Err(error) => {
+                    self.porcelain_records
+                        .insert(anchor_key.clone(), Err(format!("{error:#}")));
+                    return Err(error);
+                }
+            },
             Some(Err(message)) => bail!("{message}"),
             None => unreachable!("porcelain records inserted above"),
         };

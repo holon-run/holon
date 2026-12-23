@@ -761,7 +761,8 @@ async fn preview_reuses_inventory_across_large_mixed_batch_without_per_root_scan
     assert_eq!(db.workspace_occupancies().latest_all()?, occupancies_before);
 
     // Deterministic Git call count assertions:
-    // - Anchor identity (`--show-toplevel`, `--git-common-dir`): 1 each (not per-root).
+    // - Anchor identity (`--show-toplevel`): 1 for the target workspace.
+    // - `--git-common-dir`: at most 1 per registered project repo (4 total, not per-root).
     // - Inventory (`worktree list`): at most 1 per repo (plus 1 `-z` fallback probe on old Git
     //   and 1 `--porcelain` call for `checkout_mismatch` on present roots).
     // - Per-live-checkout `--resolve-git-dir`: 4 (for the 4 matching present roots).
@@ -772,7 +773,7 @@ async fn preview_reuses_inventory_across_large_mixed_batch_without_per_root_scan
             .count()
     };
     assert_eq!(count_matching("--show-toplevel"), 1);
-    assert_eq!(count_matching("--git-common-dir"), 1);
+    assert_eq!(count_matching("--git-common-dir"), 4);
     assert_eq!(count_matching("--resolve-git-dir"), 4);
     let worktree_list_calls = mixed_calls
         .iter()
