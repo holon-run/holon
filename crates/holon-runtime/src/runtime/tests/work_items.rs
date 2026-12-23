@@ -5305,10 +5305,8 @@ async fn followup_final_report_completes_child_and_resumes_caller() {
         state.current_work_item_id.as_deref(),
         Some(caller.id.as_str())
     );
-    assert_eq!(
-        state.current_turn_work_item_id.as_deref(),
-        Some(caller.id.as_str())
-    );
+    assert!(state.current_turn_work_item_id.is_none());
+    assert!(state.current_execution_binding.is_none());
     let continuations = runtime.storage().latest_work_item_continuations().unwrap();
     assert!(
         continuations.iter().any(|frame| {

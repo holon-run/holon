@@ -926,7 +926,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     }
 
     pub(super) fn unsettled_turn_id(state: &AgentState) -> Option<&str> {
-        // Idle projections retain the last Turn ID after terminal settlement.
+        // Older idle projections can retain the last settled Turn ID.
         state.current_turn_id.as_deref().filter(|id| {
             !state
                 .last_turn_terminal
@@ -1183,10 +1183,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             aborted_run_id = Some(handle.run_id.clone());
             guard.defer_abort_current_run(reason.as_str());
             if matches!(guard.state.status, AgentStatus::AwakeRunning) {
-                scheduler::apply_idle_projection(&mut guard.state, &self.runtime.inner.storage)?;
-            } else {
-                guard.state.current_run_id = None;
+                scheduler::apply_idle_status_projection(
+                    &mut guard.state,
+                    &self.runtime.inner.storage,
+                )?;
             }
+            guard.state.current_run_id = None;
             should_write = true;
         } else if guard.state.current_run_id.is_some() {
             guard.state.current_run_id = None;

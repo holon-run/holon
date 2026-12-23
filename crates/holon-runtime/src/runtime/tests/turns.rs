@@ -1835,8 +1835,14 @@ async fn terminal_pick_ends_turn_before_later_tools_or_provider_rounds() {
         state.current_work_item_id.as_deref(),
         Some(target.id.as_str())
     );
+    assert!(state.current_turn_work_item_id.is_none());
+    let finished = runtime
+        .storage()
+        .read_turn_by_id(&state.last_turn_terminal.unwrap().turn_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        state.current_turn_work_item_id.as_deref(),
+        finished.current_work_item_id.as_deref(),
         Some(caller.id.as_str())
     );
 }
@@ -6479,10 +6485,10 @@ async fn runtime_records_turn_latency_phase_events_for_provider_and_tool() {
     assert!(terminal.data["duration_ms"].as_u64().is_some());
 }
 
-async fn run_failure_artifact_provider_fixture(
+async fn start_failure_artifact_dispatch(
     runtime: &RuntimeHandle,
     message: &MessageEnvelope,
-) -> Result<turn::AgentLoopOutcome> {
+) -> Result<scheduler_executor::ScheduledMessage> {
     let scheduler_executor::RunLoopPoll::Message(scheduled) =
         scheduler_executor::SchedulerDecisionExecutor::new(runtime)
             .poll()
@@ -6506,6 +6512,14 @@ async fn run_failure_artifact_provider_fixture(
             &scheduled.dispatch_plan.prior_closure,
         )
         .await?;
+    Ok(scheduled)
+}
+
+async fn run_failure_artifact_provider_fixture(
+    runtime: &RuntimeHandle,
+    message: &MessageEnvelope,
+) -> Result<turn::AgentLoopOutcome> {
+    let scheduled = start_failure_artifact_dispatch(runtime, message).await?;
     runtime
         .run_agent_loop_with_fixture_dispatch(
             "default",
@@ -6677,17 +6691,14 @@ async fn runtime_failure_artifacts_create_terminal_turn_record_when_missing() {
     );
     // Failure briefs reference an ingress-accepted message, never a raw value.
     let message = runtime.enqueue(message).await.unwrap();
-    let error = match run_failure_artifact_provider_fixture(&runtime, &message).await {
-        Ok(_) => panic!("provider failure should abort the turn"),
-        Err(error) => error,
-    };
-    {
-        // Simulate the missing terminal summary as an acknowledged State
-        // mutation, so the next assembler sees the same published owner view.
-        let mut guard = runtime.begin_mutation().await.unwrap();
-        guard.state.last_turn_terminal = None;
-        guard.persist_state(&runtime.inner.storage).await.unwrap();
-    }
+    // Fail before terminal publication. Deleting the summary after the
+    // provider fixture settles would also have lost the active binding.
+    start_failure_artifact_dispatch(&runtime, &message)
+        .await
+        .unwrap();
+    let started = runtime.agent_state().await.unwrap();
+    assert!(started.last_turn_terminal.is_none());
+    let error = anyhow::anyhow!("runtime failed before terminal publication");
 
     runtime
         .persist_runtime_failure_artifacts(&message, &error)
@@ -6699,6 +6710,7 @@ async fn runtime_failure_artifacts_create_terminal_turn_record_when_missing() {
         .last_turn_terminal
         .as_ref()
         .expect("runtime failure should synthesize an aborted terminal");
+    assert_eq!(Some(&terminal.turn_id), started.current_turn_id.as_ref());
     assert_eq!(terminal.kind, TurnTerminalKind::Aborted);
     assert_eq!(terminal.reason.as_deref(), Some("runtime_error"));
 

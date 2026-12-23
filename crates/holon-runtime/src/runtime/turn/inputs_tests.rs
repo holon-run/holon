@@ -338,6 +338,16 @@ async fn retired_destructive_fence_rewrite_reads_canonical_turn() -> Result<()> 
         )
         .await?;
 
+    // A settled Turn is no longer prepared by the active binding. Request
+    // its Wait relation explicitly before exercising the canonical read.
+    {
+        let mut request = WorkCaptureRequest::current();
+        request.include_live = false;
+        request.nonopen_limit = 0;
+        request.required_turn_ids.insert(turn_id.clone());
+        let mut mutation = runtime.begin_mutation().await?;
+        mutation.prepare_owner_work_request(&request).await?;
+    }
     // Sanity: the completed Turn reads cleanly before any drift.
     runtime.prepare_turn_record_read(&turn_id).await?;
 
