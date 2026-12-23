@@ -520,14 +520,37 @@ fn source_metadata_budget_precedes_corrupt_coverage_decode_and_original_transact
         .clone();
         Ok(before)
     })?;
-    let error=db.transaction(|tx| {
-        message(tx,"rolled-back-source",MessageKind::TaskResult,MessageOrigin::Task{task_id:"original".into()},Some("output-task"),None)?;
-        let input=actual_message_delta(tx,"rolled-back-source")?;
-        tx.execute("UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2 AND identity_incarnation=?3",params!["x".repeat(16384),scope().agent_id,scope().identity_incarnation])?;
-        let mut limited=request();limited.byte_limit=1024;
-        super::super::register_task_source_metadata_tx(tx,&scope(),&input,&limited,&ledger,None)?;
-        Ok(())
-    }).err().context("corrupt oversized metadata accepted")?;
+    let error = db
+        .transaction(|tx| {
+            message(
+                tx,
+                "rolled-back-source",
+                MessageKind::TaskResult,
+                MessageOrigin::Task {
+                    task_id: "original".into(),
+                },
+                Some("output-task"),
+                None,
+            )?;
+            let input = actual_message_delta(tx, "rolled-back-source")?;
+            tx.execute(
+                "UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2",
+                params!["x".repeat(16384), scope().agent_id],
+            )?;
+            let mut limited = request();
+            limited.byte_limit = 1024;
+            super::super::register_task_source_metadata_tx(
+                tx,
+                &scope(),
+                &input,
+                &limited,
+                &ledger,
+                None,
+            )?;
+            Ok(())
+        })
+        .err()
+        .context("corrupt oversized metadata accepted")?;
     assert!(!matches!(
         error.downcast_ref::<TaskSnapshotError>(),
         Some(TaskSnapshotError::ResourceExhausted(_))
@@ -834,8 +857,8 @@ fn standalone_source_ack_without_current_task_domain_does_not_bootstrap_task_del
     db.transaction(|tx| {
         task_locator(tx)?;
         tx.execute(
-            "DELETE FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope().agent_id, scope().identity_incarnation],
+            "DELETE FROM task_domain_current WHERE agent_id=?1",
+            params![scope().agent_id],
         )?;
         Ok(())
     })?;

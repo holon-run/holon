@@ -41,17 +41,20 @@ pub(super) fn register_wait_edges_tx(
     ensure!(wait.agent_id == scope.agent_id, "Wait edge scope mismatch");
     let edges = typed_edges(wait)?;
     if !pruned {
-        let was_pruned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM work_domain_wait_edges WHERE agent_id=?1 AND identity_incarnation=?2 AND wait_id=?3 AND availability='pruned')",params![scope.agent_id,scope.identity_incarnation,wait.id],|row|row.get(0))?;
+        let was_pruned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM work_domain_wait_edges WHERE agent_id=?1 AND wait_id=?2 AND availability='pruned')",params![scope.agent_id,wait.id],|row|row.get(0))?;
         ensure!(
             !was_pruned,
             "qualified Wait edge cannot resurrect a pruned ID"
         );
-        tx.execute("DELETE FROM work_domain_wait_edges WHERE agent_id=?1 AND identity_incarnation=?2 AND wait_id=?3",params![scope.agent_id,scope.identity_incarnation,wait.id])?;
+        tx.execute(
+            "DELETE FROM work_domain_wait_edges WHERE agent_id=?1 AND wait_id=?2",
+            params![scope.agent_id, wait.id],
+        )?;
     } else {
-        tx.execute("UPDATE work_domain_wait_edges SET availability='pruned',revision=?4 WHERE agent_id=?1 AND identity_incarnation=?2 AND wait_id=?3",params![scope.agent_id,scope.identity_incarnation,wait.id,revision])?;
+        tx.execute("UPDATE work_domain_wait_edges SET availability='pruned',revision=?3 WHERE agent_id=?1 AND wait_id=?2",params![scope.agent_id,wait.id,revision])?;
     }
     for (kind, source) in edges {
-        tx.execute("INSERT INTO work_domain_wait_edges(agent_id,identity_incarnation,edge_kind,source_id,wait_id,availability,revision) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(agent_id,identity_incarnation,edge_kind,source_id,wait_id) DO UPDATE SET availability=excluded.availability,revision=excluded.revision",params![scope.agent_id,scope.identity_incarnation,kind,source,wait.id,if pruned {"pruned"} else {"present"},revision])?;
+        tx.execute("INSERT INTO work_domain_wait_edges(agent_id,edge_kind,source_id,wait_id,availability,revision) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(agent_id,edge_kind,source_id,wait_id) DO UPDATE SET availability=excluded.availability,revision=excluded.revision",params![scope.agent_id,kind,source,wait.id,if pruned {"pruned"} else {"present"},revision])?;
     }
     Ok(())
 }
@@ -120,17 +123,14 @@ pub(super) fn load_wait_relations_tx(
                 required.insert(WorkKey::new(WorkFamily::Wait, &id));
                 ids.insert(id);
             }
-            let mut edges=tx.prepare("SELECT wait_id,availability,revision FROM work_domain_wait_edges WHERE agent_id=?1 AND identity_incarnation=?2 AND edge_kind=?3 AND source_id=?4 ORDER BY wait_id")?;
-            for row in edges.query_map(
-                params![scope.agent_id, scope.identity_incarnation, kind, key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, u64>(2)?,
-                    ))
-                },
-            )? {
+            let mut edges=tx.prepare("SELECT wait_id,availability,revision FROM work_domain_wait_edges WHERE agent_id=?1 AND edge_kind=?2 AND source_id=?3 ORDER BY wait_id")?;
+            for row in edges.query_map(params![scope.agent_id, kind, key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
+            })? {
                 let (id, availability, revision) = row?;
                 relation_count = relation_count.saturating_add(1);
                 relation_bytes = relation_bytes.saturating_add(id.len());

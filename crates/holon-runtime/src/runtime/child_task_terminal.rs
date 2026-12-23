@@ -1026,14 +1026,8 @@ fn normalize_original_partial_result_contract(
         return Ok(false);
     };
     if before.contains_key("parent_turn_id")
-        || before
-            .get("rejoin_obligation_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(original.id.as_str())
-        || before
-            .get("rejoin_generation")
-            .and_then(serde_json::Value::as_u64)
-            .is_none_or(|generation| generation == 0)
+        || before.contains_key("command_creation_id")
+        || TaskRecord::creator_generation(&original.id, original.detail.as_ref().unwrap()).is_none()
     {
         return Ok(false);
     }
@@ -1043,7 +1037,7 @@ fn normalize_original_partial_result_contract(
         .and_then(serde_json::Value::as_object_mut)
         .context("original partial child Task detail missing")?;
     ensure!(
-        ["rejoin_obligation_id", "rejoin_generation"]
+        ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"]
             .iter()
             .all(|key| detail.get(*key) == before.get(*key)),
         "original partial child rejoin obligation/generation changed"
@@ -1066,7 +1060,7 @@ fn normalize_original_partial_result_contract(
             .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
             .context("original partial child Result detail is not an object")?;
-        for key in ["rejoin_obligation_id", "rejoin_generation"] {
+        for key in ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"] {
             ensure!(
                 detail.get(key).is_none() || detail.get(key) == before.get(key),
                 "original partial child Result generation changed"
@@ -1080,9 +1074,9 @@ fn normalize_original_partial_result_contract(
                     .is_some_and(|parent| message.turn_id.as_deref() == Some(parent)),
             "original partial child Result acquired an unrelated parent turn"
         );
-        for key in ["rejoin_obligation_id", "rejoin_generation"] {
-            if !detail.contains_key(key) {
-                detail.insert(key.into(), before[key].clone());
+        for key in ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"] {
+            if let Some(value) = before.get(key) {
+                detail.insert(key.into(), value.clone());
             }
         }
         detail.remove("parent_turn_id");

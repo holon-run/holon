@@ -113,10 +113,13 @@ fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_cha
             None,
         )
     })?;
-    let before: (u64, String) = db.read_for_preparation(|tx| Ok(tx.query_row(
-        "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=1",
-        [&scope().agent_id], |row| Ok((row.get(0)?, row.get(1)?)),
-    )?))?;
+    let before: (u64, String) = db.read_for_preparation(|tx| {
+        Ok(tx.query_row(
+            "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1",
+            [&scope().agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
     db.transaction(|tx| {
         let mut message = result_message("receipt-head", "receipt-new-output");
         message.metadata =
@@ -132,7 +135,7 @@ fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_cha
     })?;
     let after: u64 = db.read_for_preparation(|tx| {
         Ok(tx.query_row(
-            "SELECT revision FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=1",
+            "SELECT revision FROM task_domain_current WHERE agent_id=?1",
             [&scope().agent_id],
             |row| row.get(0),
         )?)
@@ -159,10 +162,13 @@ fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_cha
         error.is::<task_snapshot::TaskPreparationCandidateStale>(),
         "{error:#}"
     );
-    let current: String = db.read_for_preparation(|tx| Ok(tx.query_row(
-        "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=1",
-        [&scope().agent_id], |row| row.get(0),
-    )?))?;
+    let current: String = db.read_for_preparation(|tx| {
+        Ok(tx.query_row(
+            "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1",
+            [&scope().agent_id],
+            |row| row.get(0),
+        )?)
+    })?;
     assert_eq!(current, before.1, "stale qualification must roll back");
     let candidate = db.read_for_preparation(|tx| {
         prepare_task_recovery_candidate_tx(

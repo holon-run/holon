@@ -2390,7 +2390,7 @@ fn validate_task_results(
                 && task.parent_message_id.as_deref() == Some(message.id.as_str()),
             "Stop terminal task identity/result mismatch"
         );
-        for field in ["rejoin_obligation_id", "rejoin_generation"] {
+        for field in ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"] {
             ensure!(
                 task.detail.as_ref().and_then(|detail| detail.get(field))
                     == before.detail.as_ref().and_then(|detail| detail.get(field)),

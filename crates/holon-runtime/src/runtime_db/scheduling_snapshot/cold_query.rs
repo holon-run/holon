@@ -101,9 +101,11 @@ fn cold_query_tx(
             LEFT JOIN timers t ON t.timer_id=w.timer_id
             LEFT JOIN messages m ON m.message_id=w.message_id
             WHERE t.agent_id=?1 OR m.agent_id=?1)
-          AND NOT EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2)
+          AND NOT EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1)
           AND NOT EXISTS(SELECT 1 FROM scheduling_prune_tombstones WHERE agent_id=?1)",
-        params![scope.agent_id, scope.identity_incarnation], |row|row.get(0))?;
+        params![scope.agent_id],
+        |row| row.get(0),
+    )?;
     ensure!(empty, SchedulingReadError::IncompleteLive);
     Ok(ColdSchedulingQuery::ProvenEmptyNoState { identity })
 }

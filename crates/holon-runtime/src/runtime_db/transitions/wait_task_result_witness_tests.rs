@@ -339,16 +339,15 @@ fn resolved_exact_result_claim_survives_history_window_without_body_decode() -> 
         assert!(wait_task_result::has_resolved_claim_tx(tx, &guard)?);
         tx.execute(
             "INSERT INTO work_prune_tombstones
-               (agent_id,identity_incarnation,family,record_id,prune_revision)
-             VALUES(?1,?2,'wait',?3,1)",
-            params![f.scope.agent_id, f.scope.identity_incarnation, resolved.id],
+               (agent_id,family,record_id,prune_revision)
+             VALUES(?1,'wait',?2,1)",
+            params![f.scope.agent_id, resolved.id],
         )?;
         assert!(!wait_task_result::has_resolved_claim_tx(tx, &guard)?);
         tx.execute(
             "DELETE FROM work_prune_tombstones
-             WHERE agent_id=?1 AND identity_incarnation=?2
-               AND family='wait' AND record_id=?3",
-            params![f.scope.agent_id, f.scope.identity_incarnation, resolved.id],
+             WHERE agent_id=?1 AND family='wait' AND record_id=?2",
+            params![f.scope.agent_id, resolved.id],
         )?;
         guard.waiter_work_item_id = None;
         assert!(!wait_task_result::has_resolved_claim_tx(tx, &guard)?);

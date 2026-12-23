@@ -54,7 +54,7 @@ impl WaitTaskResultWitness {
             .query_row(
                 "SELECT w.revision FROM work_domain_current w
                  JOIN agent_identities i ON i.agent_id=w.agent_id
-                 WHERE w.agent_id=?1 AND w.identity_incarnation=?2
+                 WHERE w.agent_id=?1
                    AND i.status='active'
                    AND json_extract(i.payload_json,'$.agent_id')=w.agent_id
                    AND json_extract(i.payload_json,'$.status')='active'

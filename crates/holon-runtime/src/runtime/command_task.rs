@@ -1185,7 +1185,7 @@ impl RuntimeHandle {
             None,
             false,
         );
-        let detail = self.task_creation_detail(&task_id, detail).await?;
+        let detail = self.task_creation_detail(detail).await?;
         let diagnostics = self.command_cost_diagnostics_for(&resolved.spec);
         let work_item_id = self.task_work_item_binding().await;
         let task = TaskRecord {

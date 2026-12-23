@@ -415,8 +415,8 @@ pub(in crate::runtime_db) fn observe_task_stop_phase_mode_tx(
         return Ok(unavailable);
     }
     let coverage:Option<(u64,Option<u64>,bool,bool)>=tx.query_row(
-        "SELECT revision,json_extract(coverage_json,'$.revision'),COALESCE(json_type(coverage_json,'$.active_complete') IN ('true','false') AND json_type(coverage_json,'$.unsettled_complete') IN ('true','false') AND (json_type(coverage_json,'$.stop') IS NULL OR (json_type(coverage_json,'$.stop')='object' AND json_type(coverage_json,'$.stop.pending_complete') IN ('true','false'))),0),COALESCE(json_extract(coverage_json,'$.active_complete')=1 AND json_extract(coverage_json,'$.unsettled_complete')=1 AND json_extract(coverage_json,'$.stop.pending_complete')=1,0) FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        "SELECT revision,json_extract(coverage_json,'$.revision'),COALESCE(json_type(coverage_json,'$.active_complete') IN ('true','false') AND json_type(coverage_json,'$.unsettled_complete') IN ('true','false') AND (json_type(coverage_json,'$.stop') IS NULL OR (json_type(coverage_json,'$.stop')='object' AND json_type(coverage_json,'$.stop.pending_complete') IN ('true','false'))),0),COALESCE(json_extract(coverage_json,'$.active_complete')=1 AND json_extract(coverage_json,'$.unsettled_complete')=1 AND json_extract(coverage_json,'$.stop.pending_complete')=1,0) FROM task_domain_current WHERE agent_id=?1",
+        params![scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     ).optional()?;
     match coverage {
         Some((revision, payload_revision, valid, complete)) => {

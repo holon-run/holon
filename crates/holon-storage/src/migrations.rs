@@ -5367,6 +5367,11 @@ ALTER TABLE provider_quota_incidents
         name: ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_NAME,
         sql: "",
     },
+    Migration {
+        version: PRIVATE_IDENTITY_PARTITION_COLLAPSE_VERSION,
+        name: PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5379,6 +5384,283 @@ pub const PROVIDER_QUOTA_INCIDENT_REKEY_DIAGNOSTICS_VERSION: i64 = 149;
 pub const PROVIDER_QUOTA_INCIDENT_COLLATERAL_DENIALS_VERSION: i64 = 150;
 pub const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_VERSION: i64 = 151;
 pub const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_NAME: &str = "active_episode_alias_builder_repair";
+pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_VERSION: i64 = 152;
+pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME: &str = "private_identity_partition_collapse";
+
+/// Private projections are addressed by agent and business key after v152.
+/// The incarnation remains a lifecycle fence, but it must not be used to
+/// partition ordinary private data. This preflight reuses the canonical
+/// `PRIVATE_TABLES` inventory but only examines addresses actually changed
+/// here. In particular an unbound historical seed is not a private projection.
+fn migrate_private_identity_partition_collapse(
+    connection: &mut Connection,
+    migration: &Migration,
+) -> Result<()> {
+    let transaction = begin_migration_transaction(connection)?;
+    let mut violations = Vec::new();
+
+    for &(table, keys) in crate::private_tables::PRIVATE_BUSINESS_KEYS {
+        let (_, owner_column) = crate::private_tables::PRIVATE_TABLES
+            .iter()
+            .find(|(name, _)| *name == table)
+            .with_context(|| format!("unknown private table {table}"))?;
+        if !table_exists_tx(&transaction, table)? {
+            continue;
+        }
+
+        let mixed: Vec<String> = transaction
+            .prepare(&format!(
+                "SELECT {owner_column}, GROUP_CONCAT(DISTINCT identity_incarnation)
+                 FROM {table}
+                 WHERE identity_incarnation IS NOT NULL
+                 GROUP BY {owner_column}
+                 HAVING COUNT(DISTINCT identity_incarnation) > 1
+                 ORDER BY {owner_column}
+                 LIMIT 8"
+            ))?
+            .query_map([], |row| {
+                Ok(format!(
+                    "{}(incarnations={})",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for owner in mixed {
+            violations.push(format!("{table}: mixed generations for {owner}"));
+        }
+
+        let wrong_generation: Vec<String> = transaction
+            .prepare(&format!(
+                "SELECT {owner_column}, identity_incarnation
+                 FROM {table} AS private_row
+                 WHERE NOT EXISTS (
+                     SELECT 1
+                     FROM agent_identities AS identity
+                     WHERE identity.agent_id = private_row.{owner_column}
+                       AND CASE WHEN json_type(identity.payload_json,'$.incarnation') IS NULL THEN 1
+                                WHEN json_type(identity.payload_json,'$.incarnation')='integer'
+                                THEN json_extract(identity.payload_json,'$.incarnation') END
+                           = private_row.identity_incarnation
+                       AND private_row.identity_incarnation > 0
+                   )
+                 ORDER BY {owner_column}, identity_incarnation
+                 LIMIT 8"
+            ))?
+            .query_map([], |row| {
+                Ok(format!(
+                    "{}(incarnation={})",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?
+                        .map_or_else(|| "NULL".into(), |value| value.to_string())
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for owner in wrong_generation {
+            violations.push(format!(
+                "{table}: orphaned or wrong-generation row for {owner}"
+            ));
+        }
+        if transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table}
+                          GROUP BY {keys} HAVING COUNT(*) > 1)"
+            ),
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            violations.push(format!("{table}: conflicting ({keys}) keys"));
+        }
+    }
+
+    let has_sequences = table_exists_tx(&transaction, "runtime_sequences")?;
+    if has_sequences {
+        // Strip only the first separator: agent IDs can themselves contain
+        // colons. Stage both domains to avoid transient primary key collisions
+        // when an old scope key happens to be another owner's new key.
+        transaction.execute_batch(
+            "CREATE TEMP TABLE private_birth_v152 AS
+               SELECT domain,scope_key,last_value,
+                      substr(scope_key,instr(scope_key,':')+1) AS agent_id
+               FROM runtime_sequences WHERE domain IN ('task_birth','input_evidence_birth');",
+        )?;
+        let invalid: Option<String> = transaction
+            .query_row(
+                "SELECT s.scope_key FROM private_birth_v152 s
+             WHERE NOT EXISTS (
+               SELECT 1 FROM agent_identities i WHERE i.agent_id=s.agent_id
+                 AND s.scope_key=(CASE
+                   WHEN json_type(i.payload_json,'$.incarnation') IS NULL THEN 1
+                   WHEN json_type(i.payload_json,'$.incarnation')='integer'
+                     AND json_extract(i.payload_json,'$.incarnation')>0
+                   THEN json_extract(i.payload_json,'$.incarnation') END)||':'||i.agent_id)
+             LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(key) = invalid {
+            violations.push(format!(
+                "runtime_sequences: orphaned or wrong-generation birth key {key}"
+            ));
+        }
+        if transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_birth_v152 GROUP BY domain,agent_id HAVING COUNT(*)>1)",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            violations.push("runtime_sequences: conflicting birth keys".into());
+        }
+    }
+
+    if !violations.is_empty() {
+        bail!(
+            "cannot collapse private identity partitions at migration v{}: {}; \
+             no schema changes were applied; repair or purge the affected private rows \
+             and retry",
+            migration.version,
+            violations.join("; ")
+        );
+    }
+
+    if has_sequences {
+        transaction.execute_batch(
+            "DELETE FROM runtime_sequences WHERE domain IN ('task_birth','input_evidence_birth');
+             INSERT INTO runtime_sequences(domain,scope_key,last_value)
+               SELECT domain,agent_id,last_value FROM private_birth_v152;
+             DROP TABLE private_birth_v152;",
+        )?;
+    }
+    for table in [
+        "task_domain_current",
+        "work_domain_current",
+        "scheduling_domain_current",
+    ] {
+        if table_exists_tx(&transaction, table)? {
+            transaction.execute_batch(&format!(
+                "CREATE TABLE {table}_v152 (
+                   agent_id TEXT NOT NULL PRIMARY KEY,
+                   revision INTEGER NOT NULL CHECK(revision>0),
+                   coverage_json TEXT NOT NULL
+                 );
+                 INSERT INTO {table}_v152 SELECT agent_id,revision,coverage_json FROM {table};
+                 DROP TABLE {table};
+                 ALTER TABLE {table}_v152 RENAME TO {table};"
+            ))?;
+        }
+    }
+    if table_exists_tx(&transaction, "work_domain_wait_edges")? {
+        transaction.execute_batch(
+            "CREATE TABLE work_domain_wait_edges_v152 (
+                agent_id TEXT NOT NULL,
+                edge_kind TEXT NOT NULL CHECK(edge_kind IN ('turn','task','trigger')),
+                source_id TEXT NOT NULL,
+                wait_id TEXT NOT NULL,
+                availability TEXT NOT NULL CHECK(availability IN ('present','pruned')),
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                PRIMARY KEY(agent_id,edge_kind,source_id,wait_id)
+             );
+             INSERT INTO work_domain_wait_edges_v152
+               SELECT agent_id,edge_kind,source_id,wait_id,availability,revision
+               FROM work_domain_wait_edges;
+             DROP TABLE work_domain_wait_edges;
+             ALTER TABLE work_domain_wait_edges_v152 RENAME TO work_domain_wait_edges;
+             CREATE INDEX idx_work_domain_wait_edges_wait ON work_domain_wait_edges(agent_id,wait_id);"
+        )?;
+    }
+    if table_exists_tx(&transaction, "work_domain_result_heads")? {
+        transaction.execute_batch(
+            "CREATE TABLE work_domain_result_heads_v152 (
+                agent_id TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                head_json TEXT NOT NULL,
+                PRIMARY KEY(agent_id,work_item_id)
+             );
+             INSERT INTO work_domain_result_heads_v152
+               SELECT agent_id,work_item_id,revision,head_json FROM work_domain_result_heads;
+             DROP TABLE work_domain_result_heads;
+             ALTER TABLE work_domain_result_heads_v152 RENAME TO work_domain_result_heads;",
+        )?;
+    }
+    for (table, families, storage) in [
+        ("work_prune_tombstones", "'work','wait','frame'", ""),
+        (
+            "scheduling_prune_tombstones",
+            "'timer','timer_wake','external_trigger'",
+            "",
+        ),
+        (
+            "current_read_prune_tombstones",
+            "'queue','event'",
+            " WITHOUT ROWID",
+        ),
+    ] {
+        if table_exists_tx(&transaction, table)? {
+            collapse_prune_tombstones(&transaction, table, families, storage)?;
+        }
+    }
+    if table_exists_tx(&transaction, "current_read_prune_tombstones")? {
+        transaction.execute_batch(
+            "CREATE INDEX idx_current_read_prune_tombstones_scope_revision
+             ON current_read_prune_tombstones(agent_id,prune_revision);",
+        )?;
+    }
+    if table_exists_tx(&transaction, "task_prune_tombstones")? {
+        transaction.execute_batch(
+            "CREATE TABLE task_prune_tombstones_v152 (
+               agent_id TEXT NOT NULL,
+               family TEXT NOT NULL CHECK (family IN ('task','result_settlement')),
+               record_id TEXT NOT NULL,
+               prune_revision INTEGER NOT NULL
+                 CHECK (typeof(prune_revision) = 'integer' AND prune_revision > 0),
+               reply_message_id TEXT,
+               parent_turn_id TEXT,
+               CHECK (family = 'task' OR (reply_message_id IS NULL AND parent_turn_id IS NULL)),
+               PRIMARY KEY (agent_id, family, record_id)
+             );
+             INSERT INTO task_prune_tombstones_v152
+             SELECT agent_id,family,record_id,prune_revision,reply_message_id,parent_turn_id
+             FROM task_prune_tombstones;
+             DROP TABLE task_prune_tombstones;
+             ALTER TABLE task_prune_tombstones_v152 RENAME TO task_prune_tombstones;
+             CREATE INDEX idx_task_prune_tombstones_family_record
+               ON task_prune_tombstones(family, record_id);
+             CREATE INDEX idx_task_prune_tombstones_reply
+               ON task_prune_tombstones(agent_id, reply_message_id)
+               WHERE family = 'task' AND reply_message_id IS NOT NULL;
+             CREATE INDEX idx_task_prune_tombstones_parent_turn
+               ON task_prune_tombstones(agent_id, parent_turn_id)
+               WHERE family = 'task' AND parent_turn_id IS NOT NULL;",
+        )?;
+    }
+    record_migration(&transaction, migration)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn collapse_prune_tombstones(
+    transaction: &Transaction<'_>,
+    table: &str,
+    families: &str,
+    storage: &str,
+) -> Result<()> {
+    transaction.execute_batch(&format!(
+        "CREATE TABLE {table}_v152 (
+           agent_id TEXT NOT NULL,
+           family TEXT NOT NULL CHECK (family IN ({families})),
+           record_id TEXT NOT NULL,
+           prune_revision INTEGER NOT NULL
+             CHECK (typeof(prune_revision) = 'integer' AND prune_revision > 0),
+           PRIMARY KEY (agent_id,family,record_id)
+         ){storage};
+         INSERT INTO {table}_v152(agent_id,family,record_id,prune_revision)
+         SELECT agent_id,family,record_id,prune_revision FROM {table};
+         DROP TABLE {table};
+         ALTER TABLE {table}_v152 RENAME TO {table};
+         CREATE INDEX idx_{table}_typed_id ON {table}(family,record_id);"
+    ))?;
+    Ok(())
+}
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",
@@ -6053,6 +6335,9 @@ fn apply_migration_observed(
         }
         if migration.name == "provider_quota_incident_collateral_denials" {
             return migrate_provider_quota_incident_collateral_denials(connection, migration);
+        }
+        if migration.name == PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME {
+            return migrate_private_identity_partition_collapse(connection, migration);
         }
 
         let transaction = begin_migration_transaction(connection)?;
@@ -10685,6 +10970,8 @@ fn table_exists_tx_on_connection(connection: &Connection, table: &str) -> Result
 #[cfg(test)]
 mod runtime_backfill_tests;
 
+#[cfg(test)]
+mod private_identity_partition_tests;
 #[cfg(test)]
 mod retired_destructive_operation_tests;
 #[cfg(test)]

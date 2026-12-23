@@ -87,8 +87,8 @@ pub(crate) fn task_preparation_initialization_required_tx(
     scope: &InputEvidenceScope,
 ) -> Result<bool> {
     let initialized: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2)",
-        params![scope.agent_id, scope.identity_incarnation],
+        "SELECT EXISTS(SELECT 1 FROM task_domain_current WHERE agent_id=?1)",
+        params![scope.agent_id],
         |row| row.get(0),
     )?;
     Ok(!initialized)
@@ -121,10 +121,9 @@ pub(crate) fn prepare_task_candidate_tx(
         "Task preparation incarnation differs"
     );
     let base_coverage_json = {
-        let mut statement = tx.prepare_cached(
-            "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        )?;
-        let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation])?;
+        let mut statement =
+            tx.prepare_cached("SELECT coverage_json FROM task_domain_current WHERE agent_id=?1")?;
+        let mut rows = statement.query(params![scope.agent_id])?;
         let row = rows
             .next()?
             .context("Task preparation current coverage missing")?;
@@ -232,8 +231,8 @@ fn commit_task_candidate_snapshot_tx(
         TaskPreparationCandidateStale("base revision")
     );
     let same_coverage: bool = tx.query_row(
-        "SELECT coverage_json=?3 FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation, candidate.base_coverage_json],
+        "SELECT coverage_json=?2 FROM task_domain_current WHERE agent_id=?1",
+        params![scope.agent_id, candidate.base_coverage_json],
         |row| row.get(0),
     )?;
     ensure!(
@@ -288,8 +287,8 @@ fn commit_task_candidate_snapshot_tx(
     sync_child_observers_tx(tx, scope, &candidate.qualification.records)?;
     let coverage = candidate.snapshot.resident.coverage();
     tx.execute(
-        "INSERT INTO task_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
-        params![scope.agent_id, scope.identity_incarnation, coverage.revision, candidate.coverage_json],
+        "INSERT INTO task_domain_current(agent_id,revision,coverage_json) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+        params![scope.agent_id, coverage.revision, candidate.coverage_json],
     )?;
     Ok(candidate.snapshot)
 }

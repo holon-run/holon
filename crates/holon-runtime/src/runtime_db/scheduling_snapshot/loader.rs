@@ -300,8 +300,8 @@ pub(super) fn current(
 ) -> Result<Option<SchedulingCoverage>> {
     let row: Option<(u64, String)> = tx
         .query_row(
-            "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation],
+            "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -659,10 +659,9 @@ pub(super) fn load_with_revision(
         // the rebuilt coverage becomes the scope's acknowledged membership
         // record, so loads can trust it afterwards (#4708).
         tx.execute(
-            "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+            "INSERT INTO scheduling_domain_current(agent_id,revision,coverage_json) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
             params![
                 scope.agent_id,
-                scope.identity_incarnation,
                 revision,
                 serde_json::to_string(resident.coverage())?
             ],

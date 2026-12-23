@@ -12,7 +12,9 @@ pub(super) const TASK_PREDICATE_SQL: &str = "json_array(task_id,owner_agent_id,s
  json_type(payload_json,'$.work_item_id'),json_extract(payload_json,'$.work_item_id'),
  json_type(payload_json,'$.parent_message_id'),json_extract(payload_json,'$.parent_message_id'),
  json_type(payload_json,'$.detail'),
- json_type(payload_json,'$.detail.rejoin_obligation_id'),json_extract(payload_json,'$.detail.rejoin_obligation_id'),
+ CASE WHEN json_type(payload_json,'$.detail.task_rejoin') IS NULL THEN json_type(payload_json,'$.detail.rejoin_obligation_id')
+      WHEN json_type(payload_json,'$.detail.task_rejoin')='true' AND json_type(payload_json,'$.detail.rejoin_obligation_id') IS NULL THEN 'creator'
+      ELSE 'invalid' END,json_extract(payload_json,'$.detail.rejoin_obligation_id'),
  json_type(payload_json,'$.detail.rejoin_generation'),substr(payload_json -> '$.detail.rejoin_generation',1),
  json_type(payload_json,'$.detail.parent_turn_id'),json_extract(payload_json,'$.detail.parent_turn_id'),
  json_type(payload_json,'$.detail.command_creation_id'),json_extract(payload_json,'$.detail.command_creation_id'))";
@@ -244,7 +246,12 @@ fn evaluate_predicate(
             "Task predicate optional string has invalid type"
         );
     }
-    let generation = if text(19) == Some("integer") {
+    let generation = if text(17) == Some("creator") && text(19).is_none() {
+        Some(1)
+    } else if text(17) == Some("text")
+        && text(18) == Some(result.task_id.as_str())
+        && text(19) == Some("integer")
+    {
         text(20)
             .and_then(|raw| serde_json::from_str::<u64>(raw).ok())
             .filter(|n| *n > 0)
@@ -262,8 +269,6 @@ fn evaluate_predicate(
                 | crate::types::TaskStatus::Interrupted
         )
         && text(16) == Some("object")
-        && text(17) == Some("text")
-        && text(18) == Some(result.task_id.as_str())
         && !result.task_id.is_empty()
         && generation == Some(result.rejoin_generation)
         && match &result.source {

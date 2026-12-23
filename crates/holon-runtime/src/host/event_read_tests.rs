@@ -80,7 +80,7 @@ async fn finite_history_cold_read_matches_original_page_without_activation_or_li
     // An otherwise visible history body cannot override the address tombstone.
     host.runtime_db().connection()?.execute(
         "INSERT INTO current_read_prune_tombstones
-         SELECT agent_id,identity_incarnation,'event',audit_event_id,1
+         SELECT agent_id,'event',audit_event_id,1
          FROM audit_events WHERE audit_event_id=?1",
         [&event.id],
     )?;

@@ -277,8 +277,8 @@ fn publication(
 ) -> Result<Option<Publication>> {
     let incarnation = i64::try_from(scope.identity_incarnation)?;
     let pruned: Option<u64> = tx.query_row(
-        "SELECT prune_revision FROM work_prune_tombstones WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-        params![scope.agent_id, incarnation, family_name(key.family), key.id],
+        "SELECT prune_revision FROM work_prune_tombstones WHERE agent_id=?1 AND family=?2 AND record_id=?3",
+        params![scope.agent_id, family_name(key.family), key.id],
         |r| r.get(0),
     ).optional()?;
     if let Some(revision) = pruned {
@@ -339,8 +339,8 @@ fn publish_pruned(
 ) -> Result<()> {
     ensure!(!is_pruned_anywhere(tx, key)?, "Work ID was already pruned");
     tx.execute(
-        "INSERT INTO work_prune_tombstones(agent_id,identity_incarnation,family,record_id,prune_revision) VALUES(?1,?2,?3,?4,?5)",
-        params![scope.agent_id, i64::try_from(scope.identity_incarnation)?, family_name(key.family), key.id, i64::try_from(revision)?],
+        "INSERT INTO work_prune_tombstones(agent_id,family,record_id,prune_revision) VALUES(?1,?2,?3,?4)",
+        params![scope.agent_id, family_name(key.family), key.id, i64::try_from(revision)?],
     )?;
     Ok(())
 }

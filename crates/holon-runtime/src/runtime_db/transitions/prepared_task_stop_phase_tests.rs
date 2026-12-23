@@ -236,7 +236,7 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
                 // State exists but is intentionally unreadable: only complete
                 // scalar coverage may permit the full current-domain path.
                 tx.execute("UPDATE agent_states SET payload_json='poison-unprepared-State' WHERE agent_id=?1",[&f.scope.agent_id])?;
-                tx.execute("UPDATE task_domain_current SET coverage_json=json_set(coverage_json,'$.active_complete',json('false'),'$.unsettled_complete',json('false'),'$.stop.pending_complete',json('false')) WHERE agent_id=?1 AND identity_incarnation=1",[&f.scope.agent_id])?;
+                tx.execute("UPDATE task_domain_current SET coverage_json=json_set(coverage_json,'$.active_complete',json('false'),'$.unsettled_complete',json('false'),'$.stop.pending_complete',json('false')) WHERE agent_id=?1",[&f.scope.agent_id])?;
             } else {tx.execute("DELETE FROM agent_states WHERE agent_id=?1",[&f.scope.agent_id])?;}
             Ok(())
         })?;
@@ -274,9 +274,18 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
             );
         }
         f.db.transaction(|tx| {
-            let coverage:String=tx.query_row("SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=1",[&f.scope.agent_id],|r|r.get(0))?;
-            let coverage:crate::runtime::resident_task::TaskCoverage=serde_json::from_str(&coverage)?;
-            assert!(!coverage.active_complete && !coverage.unsettled_complete && !coverage.stop.pending_complete);
+            let coverage: String = tx.query_row(
+                "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1",
+                [&f.scope.agent_id],
+                |r| r.get(0),
+            )?;
+            let coverage: crate::runtime::resident_task::TaskCoverage =
+                serde_json::from_str(&coverage)?;
+            assert!(
+                !coverage.active_complete
+                    && !coverage.unsettled_complete
+                    && !coverage.stop.pending_complete
+            );
             Ok(())
         })?;
         let InputMutationExecution::Replayed {
@@ -487,7 +496,7 @@ fn ready_runtime_stop_tag_cannot_install_sparse_first_ack_or_sparse_replay_as_re
         f.db.transaction(|tx| {
             match mode {
                 "no_state" => { tx.execute("DELETE FROM agent_states WHERE agent_id=?1", [&f.scope.agent_id])?; },
-                "incomplete" => { tx.execute("UPDATE task_domain_current SET coverage_json=json_set(coverage_json,'$.active_complete',json('false'),'$.unsettled_complete',json('false'),'$.stop.pending_complete',json('false')) WHERE agent_id=?1 AND identity_incarnation=1", [&f.scope.agent_id])?; },
+                "incomplete" => { tx.execute("UPDATE task_domain_current SET coverage_json=json_set(coverage_json,'$.active_complete',json('false'),'$.unsettled_complete',json('false'),'$.stop.pending_complete',json('false')) WHERE agent_id=?1", [&f.scope.agent_id])?; },
                 _ => {
                     tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',2) WHERE agent_id=?1", [&f.scope.agent_id])?;
                     tx.execute("UPDATE agent_states SET payload_json='poison-successor-State' WHERE agent_id=?1", [&f.scope.agent_id])?;

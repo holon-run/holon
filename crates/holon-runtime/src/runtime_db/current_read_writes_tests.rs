@@ -684,8 +684,8 @@ fn current_original_delete_keeps_absence_fence_and_cannot_rebirth() -> Result<()
     assert_eq!(absent.facts(), removed.facts());
     let prune_revision: u64 = f.db.connection()?.query_row(
         "SELECT prune_revision FROM current_read_prune_tombstones
-         WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3",
-        params![f.scope.agent_id, f.scope.identity_incarnation, event.id],
+         WHERE agent_id=?1 AND family='event' AND record_id=?2",
+        params![f.scope.agent_id, event.id],
         |row| row.get(0),
     )?;
     assert_eq!(prune_revision, removed.revision);
@@ -771,10 +771,22 @@ fn current_old_incarnation_tombstone_does_not_advance_the_new_scope() -> Result<
     assert!(absent.is_complete());
     assert_eq!(absent.revision, 2);
     f.scope.identity_incarnation += 1;
-    f.db.connection()?.execute(
-        "UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',?2) WHERE agent_id=?1",
-        params![f.scope.agent_id, f.scope.identity_incarnation],
-    )?;
+    let mut successor = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
+    successor.incarnation = f.scope.identity_incarnation;
+    let blocked =
+        f.db.transaction(|tx| upsert_agent_identity_tx(tx, &successor))
+            .expect_err("the previous tombstone must block adoption");
+    assert!(format!("{blocked:#}").contains("current_read_prune_tombstones"));
+    f.db.transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM current_read_prune_tombstones WHERE agent_id=?1",
+                [&f.scope.agent_id],
+            )?,
+            1
+        );
+        upsert_agent_identity_tx(tx, &successor)
+    })?;
     let replacement = AuditEvent::legacy("new-scope", serde_json::json!({}));
     let new_keys = [(CurrentFamily::Event, replacement.id.as_str())];
     let born = attempt(&f, &ledger, &new_keys, &new_keys, |tx| {

@@ -68,6 +68,19 @@ pub(super) fn task(id: &str, status: TaskStatus) -> TaskRecord {
         recovery: None,
     }
 }
+// Retain the old qualified bodies to test that even a corrupt foreign tail
+// cannot be adopted. Business-key-only metadata cannot survive replacement.
+pub(super) fn clear_task_snapshot_metadata(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DELETE FROM task_domain_current WHERE agent_id='task-agent';
+         DELETE FROM work_domain_current WHERE agent_id='task-agent';
+         DELETE FROM scheduling_domain_current WHERE agent_id='task-agent';
+         DELETE FROM runtime_sequences WHERE scope_key='task-agent'
+         AND domain IN ('task_birth','input_evidence_birth');",
+    )?;
+    Ok(())
+}
+
 pub(super) fn fresh() -> Result<(tempfile::TempDir, RuntimeDb)> {
     let dir = tempfile::tempdir()?;
     let db = RuntimeDb::open_and_migrate(
@@ -248,7 +261,12 @@ async fn upgraded_task_domain_reopens_and_prunes_without_retired_tables() -> Res
             identity_incarnation: scope.identity_incarnation + 1,
             ..scope.clone()
         };
-        assert!(publication(tx, &successor, &key)?.is_none());
+        // The private point lookup runs after admission; a different
+        // incarnation must not receive the current snapshot or a write proof.
+        assert!(prepare_task_domain_snapshot_tx(tx, &successor, &request())?
+            .require_current()
+            .is_err());
+        assert!(prepare_task_write_tx(tx, &successor, &keys).is_err());
         assert!(is_pruned_anywhere(tx, &key)?);
         Ok(())
     })?;
@@ -617,6 +635,8 @@ fn original_v81_cutover_freezes_terminal128_and_never_adopts_later_or_new_incarn
         preflight_task_write_snapshot_tx(tx, &proof, &request())?.require_current()?;
         let mut successor = identity();
         successor.incarnation = 2;
+        assert!(upsert_agent_identity_tx(tx, &successor).is_err());
+        clear_task_snapshot_metadata(tx)?;
         upsert_agent_identity_tx(tx, &successor)?;
         let next = InputEvidenceScope {
             agent_id: scope().agent_id,
@@ -641,7 +661,7 @@ fn final_publication_failure_rolls_back_original_task_and_metadata() -> Result<(
     let birth_floor = |tx: &Transaction<'_>| -> Result<Option<i64>> {
         Ok(tx.query_row(
             "SELECT last_value FROM runtime_sequences WHERE domain='task_birth' AND scope_key=?1",
-            [format!("{}:{}", scope().identity_incarnation, scope().agent_id)],
+            [scope().agent_id],
             |r| r.get(0),
         ).optional()?)
     };

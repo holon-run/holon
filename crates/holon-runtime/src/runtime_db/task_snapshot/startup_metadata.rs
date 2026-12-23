@@ -44,8 +44,8 @@ fn validate_identity(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result
     Ok(())
 }
 fn revision(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
-    let row:Option<(u64,u64)>=tx.query_row("SELECT revision,json_extract(coverage_json,'$.revision') FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id,scope.identity_incarnation],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+    let row:Option<(u64,u64)>=tx.query_row("SELECT revision,json_extract(coverage_json,'$.revision') FROM task_domain_current WHERE agent_id=?1",
+        params![scope.agent_id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
     row.map(|(normalized, payload)| {
         ensure!(
             normalized > 0 && normalized == payload,

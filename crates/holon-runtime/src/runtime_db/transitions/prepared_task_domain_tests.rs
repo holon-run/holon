@@ -564,8 +564,8 @@ fn task_finalizer_fault_rolls_back_business_qualification_and_whole_receipt() ->
     let qualification = || -> Result<(u64, String)> {
         Ok(f.db.connection()?.query_row(
             "SELECT revision, coverage_json FROM task_domain_current
-             WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![f.scope.agent_id, f.scope.identity_incarnation],
+             WHERE agent_id=?1",
+            params![f.scope.agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     };

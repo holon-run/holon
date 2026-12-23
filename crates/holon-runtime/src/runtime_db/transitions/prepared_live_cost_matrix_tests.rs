@@ -593,8 +593,8 @@ fn paired_matrix(dependency: Dependency, shape: Shape, sample: usize, report: bo
     if dependency == Dependency::Stale {
         advance_task_writer(&f)?;
         let revision: u64 = f.f.db.connection()?.query_row(
-            "SELECT revision FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![f.f.scope.agent_id, f.f.scope.identity_incarnation],
+            "SELECT revision FROM task_domain_current WHERE agent_id=?1",
+            params![f.f.scope.agent_id],
             |row| row.get(0),
         )?;
         assert!(revision > resident.coverage().revision);

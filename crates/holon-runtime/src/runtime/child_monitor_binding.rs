@@ -99,7 +99,8 @@ impl OriginalChildTaskProducer {
         for (key, value) in actual {
             if !matches!(
                 key.as_str(),
-                "rejoin_obligation_id"
+                "task_rejoin"
+                    | "rejoin_obligation_id"
                     | "rejoin_generation"
                     | "parent_turn_id"
                     | "work_item_id"
@@ -134,6 +135,7 @@ impl OriginalChildTaskProducer {
             .as_ref()
             .and_then(serde_json::Value::as_object);
         for name in [
+            "task_rejoin",
             "rejoin_obligation_id",
             "rejoin_generation",
             "parent_turn_id",

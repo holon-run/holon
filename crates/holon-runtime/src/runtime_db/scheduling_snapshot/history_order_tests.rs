@@ -174,8 +174,13 @@ fn saved_loaded_history_collections_reject_invalid_revision() -> Result<()> {
             .collect::<Vec<_>>(),
     )?;
     coverage["revision"] = serde_json::json!(0);
-    db.transaction(|tx| {tx.execute("UPDATE scheduling_domain_current SET coverage_json=?1 WHERE agent_id=?2 AND identity_incarnation=?3",
-        params![serde_json::to_string(&coverage)?,scope().agent_id,scope().identity_incarnation])?;Ok(())})?;
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE scheduling_domain_current SET coverage_json=?1 WHERE agent_id=?2",
+            params![serde_json::to_string(&coverage)?, scope().agent_id],
+        )?;
+        Ok(())
+    })?;
     let error = db
         .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger))
         .unwrap_err();

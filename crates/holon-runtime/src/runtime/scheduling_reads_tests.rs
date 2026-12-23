@@ -127,9 +127,11 @@ async fn scheduling_known_fault_reconciles_actual_cancelled_body_without_repeati
         runtime.inner.mutation_owner.capture(),
         Err(MutationOwnerError::NeedsReconcile(_))
     ));
-    let revision:u64=runtime.inner.runtime_db.connection()?.query_row(
-        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        rusqlite::params![old.scheduling.scope.agent_id,old.scheduling.scope.identity_incarnation],|row|row.get(0))?;
+    let revision: u64 = runtime.inner.runtime_db.connection()?.query_row(
+        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
+        rusqlite::params![old.scheduling.scope.agent_id],
+        |row| row.get(0),
+    )?;
     let fresh = runtime
         .capture_scheduling_read(&SchedulingCaptureRequest::current())
         .await?;
@@ -143,9 +145,11 @@ async fn scheduling_known_fault_reconciles_actual_cancelled_body_without_repeati
         old.scheduling.timer(&timer.id)?.unwrap().status,
         crate::types::TimerStatus::Active
     );
-    let after:u64=runtime.inner.runtime_db.connection()?.query_row(
-        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        rusqlite::params![fresh.scheduling.scope.agent_id,fresh.scheduling.scope.identity_incarnation],|row|row.get(0))?;
+    let after: u64 = runtime.inner.runtime_db.connection()?.query_row(
+        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
+        rusqlite::params![fresh.scheduling.scope.agent_id],
+        |row| row.get(0),
+    )?;
     assert_eq!(revision, after);
     assert!(fresh.token.generation > old.token.generation);
     Ok(())

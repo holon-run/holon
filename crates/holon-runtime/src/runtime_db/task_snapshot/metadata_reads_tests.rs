@@ -66,8 +66,8 @@ fn revision_only_task_proof_does_not_read_coverage_payload() -> Result<()> {
     let (_dir, db) = fresh()?;
     let mut connection = db.connection()?;
     connection.execute(
-        "INSERT INTO task_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,2,9,'not-json')",
-        [&scope().agent_id],
+        "INSERT INTO task_domain_current(agent_id,revision,coverage_json) VALUES('corrupt-agent',9,'not-json')",
+        [],
     )?;
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
@@ -83,7 +83,7 @@ fn revision_only_task_proof_does_not_read_coverage_payload() -> Result<()> {
         loader::current_revision(
             &tx,
             &InputEvidenceScope {
-                identity_incarnation: 2,
+                agent_id: "corrupt-agent".into(),
                 ..scope()
             }
         )?,
@@ -193,10 +193,15 @@ fn metadata_count_keeps_duplicate_and_corruption_checks() -> Result<()> {
         (mismatch, Some("revision projection mismatch")),
         ("{".into(), None),
     ] {
-        let error = db.transaction(|tx| {
-            tx.execute("UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2 AND identity_incarnation=1", params![raw, scope().agent_id])?;
-            current_coverage(tx, &scope())
-        }).unwrap_err();
+        let error = db
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2",
+                    params![raw, scope().agent_id],
+                )?;
+                current_coverage(tx, &scope())
+            })
+            .unwrap_err();
         if let Some(message) = message {
             assert!(error.to_string().contains(message), "{error:#}");
         }

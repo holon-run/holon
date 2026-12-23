@@ -1821,22 +1821,10 @@ async fn actual_creator_without_current_turn_keeps_child_terminal_partial_contra
             ChildAgentWorkspaceMode::Inherit,
         )
         .await?;
-    assert_eq!(
-        task.detail
-            .as_ref()
-            .unwrap()
-            .get("rejoin_obligation_id")
-            .and_then(serde_json::Value::as_str),
-        Some(task.id.as_str())
-    );
-    assert_eq!(
-        task.detail
-            .as_ref()
-            .unwrap()
-            .get("rejoin_generation")
-            .and_then(serde_json::Value::as_u64),
-        Some(1)
-    );
+    let detail = task.detail.as_ref().unwrap();
+    assert!(detail.get("rejoin_obligation_id").is_none());
+    assert!(detail.get("rejoin_generation").is_none());
+    assert_eq!(TaskRecord::creator_generation(&task.id, detail), Some(1));
     assert!(task
         .detail
         .as_ref()

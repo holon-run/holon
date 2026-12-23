@@ -63,8 +63,8 @@ fn work_request() -> crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
 
 fn coverage_json(f: &RecoveryFixture) -> Result<String> {
     Ok(f.f.db.connection()?.query_row(
-        "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![f.f.scope.agent_id, f.f.scope.identity_incarnation],
+        "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1",
+        params![f.f.scope.agent_id],
         |row| row.get(0),
     )?)
 }

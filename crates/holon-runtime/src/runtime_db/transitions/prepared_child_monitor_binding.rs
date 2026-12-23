@@ -283,6 +283,7 @@ pub(super) fn existing_write_proof_tx<'a, 'tx, 'conn>(
         "child binding changed a non-metadata Task field"
     );
     for name in [
+        "task_rejoin",
         "rejoin_obligation_id",
         "rejoin_generation",
         "parent_turn_id",

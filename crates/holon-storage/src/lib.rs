@@ -63,6 +63,7 @@ pub mod migrations;
 pub mod notifications;
 pub mod observer_sync;
 pub mod persistence;
+pub mod private_tables;
 pub mod provider_admission;
 pub mod read_block;
 mod read_scope;

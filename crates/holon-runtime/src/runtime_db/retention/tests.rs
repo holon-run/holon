@@ -270,6 +270,19 @@ fn audit_retention_deletes_only_the_prefix_outside_floor() -> Result<()> {
     let now = Utc::now();
     let old = timestamp(now - Duration::days(60));
     db.transaction(|tx| {
+        use crate::types::{
+            AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
+        };
+        let owner = AgentIdentityRecord::new(
+            "agent-a",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &owner)?;
         tx.execute_batch(
             "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
         )?;
@@ -287,6 +300,16 @@ fn audit_retention_deletes_only_the_prefix_outside_floor() -> Result<()> {
              VALUES ('audit_event', 'agent:agent-a', 515)",
             [],
         )?;
+        tx.execute("UPDATE audit_events SET identity_incarnation=2 WHERE event_seq=1", [])?;
+        assert!(delete_audit_prefix(tx, Some("agent-a"), 4, 3).is_err());
+        assert!(crate::runtime_db::current_read_writes::record_queue_entry_pruning(
+            tx, "agent-a", 2, "foreign",
+        ).is_err());
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM current_read_prune_tombstones", [], |row| row.get::<_, i64>(0))?,
+            0
+        );
+        tx.execute("UPDATE audit_events SET identity_incarnation=1 WHERE event_seq=1", [])?;
         Ok(())
     })?;
 
@@ -329,7 +352,7 @@ fn audit_retention_deletes_only_the_prefix_outside_floor() -> Result<()> {
         assert_eq!(
             tx.query_row(
                 "SELECT COUNT(*) FROM current_read_prune_tombstones
-                 WHERE agent_id='agent-a' AND identity_incarnation=1
+                 WHERE agent_id='agent-a'
                    AND family='event' AND prune_revision=516",
                 [],
                 |row| row.get::<_, usize>(0),

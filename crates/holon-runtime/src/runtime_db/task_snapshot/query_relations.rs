@@ -17,11 +17,8 @@ pub(super) fn record_birth_tx(
     scope: &InputEvidenceScope,
     task_id: &str,
 ) -> Result<()> {
-    let seq = holon_storage::sequences::allocate_runtime_sequence_tx(
-        tx,
-        "task_birth",
-        &birth_scope_key(scope),
-    )?;
+    let seq =
+        holon_storage::sequences::allocate_runtime_sequence_tx(tx, "task_birth", &scope.agent_id)?;
     let affected = tx.execute(
         "UPDATE tasks SET task_birth_seq=?4
          WHERE task_id=?3 AND owner_agent_id=?1 AND identity_incarnation=?2
@@ -32,10 +29,6 @@ pub(super) fn record_birth_tx(
     Ok(())
 }
 
-fn birth_scope_key(scope: &InputEvidenceScope) -> String {
-    format!("{}:{}", scope.identity_incarnation, scope.agent_id)
-}
-
 pub(super) fn observe_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -44,7 +37,7 @@ pub(super) fn observe_tx(
     let cursor: u64 = tx
         .query_row(
             "SELECT last_value FROM runtime_sequences WHERE domain='task_birth' AND scope_key=?1",
-            [birth_scope_key(scope)],
+            [&scope.agent_id],
             |row| row.get(0),
         )
         .optional()?
@@ -84,7 +77,7 @@ pub(super) fn observe_tx(
             "SELECT t.task_id {OWNED_TASKS} {REPLY_TASKS}
              UNION ALL
              SELECT record_id FROM task_prune_tombstones
-             WHERE agent_id=?1 AND identity_incarnation=?2
+             WHERE agent_id=?1
                AND family='task' AND reply_message_id=?3"
         );
         let mut statement = tx.prepare(&members)?;

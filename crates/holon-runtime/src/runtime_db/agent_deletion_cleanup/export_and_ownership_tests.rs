@@ -234,8 +234,8 @@ fn batched_purge_prepares_every_table_and_drains_without_rowid_fts_and_resumed_b
         for idx in 0..5 {
             tx.execute(
                 "INSERT INTO current_read_prune_tombstones
-                    (agent_id, identity_incarnation, family, record_id, prune_revision)
-                 VALUES ('a', 1, 'event', ?1, ?2)",
+                    (agent_id, family, record_id, prune_revision)
+                 VALUES ('a', 'event', ?1, ?2)",
                 rusqlite::params![format!("rec-{idx}"), idx + 1],
             )?;
         }

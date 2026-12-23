@@ -74,8 +74,8 @@ fn task_result_reverse_index_upgrades_existing_database_and_bounds_both_queries(
          UPDATE task_result_settlements SET identity_incarnation=2,task_publication_revision=1
            WHERE result_identity='r-g';
          INSERT INTO task_prune_tombstones
-           (agent_id,identity_incarnation,family,record_id,prune_revision)
-         VALUES ('hot',1,'result_settlement','r-c',2);",
+           (agent_id,family,record_id,prune_revision)
+         VALUES ('hot','result_settlement','r-c',2);",
     )?;
     assert_eq!(read_reverse_ids(&connection, &sql)?, ["r-a", "r-b"]);
     let count_sql = format!(

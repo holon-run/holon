@@ -558,12 +558,16 @@ pub(super) fn current_coverage(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
 ) -> Result<Option<WorkCoverage>> {
-    let row:Option<(u64,usize)>=tx.query_row("SELECT revision,length(CAST(coverage_json AS BLOB)) FROM work_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+    let row:Option<(u64,usize)>=tx.query_row("SELECT revision,length(CAST(coverage_json AS BLOB)) FROM work_domain_current WHERE agent_id=?1",params![scope.agent_id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
     let Some((revision, bytes)) = row else {
         return Ok(None);
     };
     observe_metadata(0, bytes)?;
-    let json:String=tx.query_row("SELECT coverage_json FROM work_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|row|row.get(0))?;
+    let json: String = tx.query_row(
+        "SELECT coverage_json FROM work_domain_current WHERE agent_id=?1",
+        params![scope.agent_id],
+        |row| row.get(0),
+    )?;
     let coverage: WorkCoverage = serde_json::from_str(&json)?;
     ensure!(
         coverage.revision == revision,
@@ -578,7 +582,7 @@ pub(super) fn persist_coverage(
 ) -> Result<()> {
     let json = serde_json::to_string(coverage)?;
     observe_metadata(coverage.observations.len(), json.len())?;
-    tx.execute("INSERT INTO work_domain_current(agent_id,identity_incarnation,revision,coverage_json)VALUES(?1,?2,?3,?4)ON CONFLICT(agent_id,identity_incarnation)DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![scope.agent_id,scope.identity_incarnation,coverage.revision,json])?;
+    tx.execute("INSERT INTO work_domain_current(agent_id,revision,coverage_json)VALUES(?1,?2,?3)ON CONFLICT(agent_id)DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![scope.agent_id,coverage.revision,json])?;
     Ok(())
 }
 pub(crate) fn validate_work_domain_observation_tx(
@@ -667,10 +671,14 @@ pub(super) fn result_head_on(
     scope: &InputEvidenceScope,
     work: &str,
 ) -> Result<Option<Option<WorkCompletionRef>>> {
-    let bytes:Option<usize>=tx.query_row("SELECT length(CAST(head_json AS BLOB)) FROM work_domain_result_heads WHERE agent_id=?1 AND identity_incarnation=?2 AND work_item_id=?3",params![scope.agent_id,scope.identity_incarnation,work],|row|row.get(0)).optional()?;
+    let bytes:Option<usize>=tx.query_row("SELECT length(CAST(head_json AS BLOB)) FROM work_domain_result_heads WHERE agent_id=?1 AND work_item_id=?2",params![scope.agent_id,work],|row|row.get(0)).optional()?;
     let Some(bytes) = bytes else { return Ok(None) };
     observe_metadata(1, bytes)?;
-    let json:String=tx.query_row("SELECT head_json FROM work_domain_result_heads WHERE agent_id=?1 AND identity_incarnation=?2 AND work_item_id=?3",params![scope.agent_id,scope.identity_incarnation,work],|row|row.get(0))?;
+    let json: String = tx.query_row(
+        "SELECT head_json FROM work_domain_result_heads WHERE agent_id=?1 AND work_item_id=?2",
+        params![scope.agent_id, work],
+        |row| row.get(0),
+    )?;
     Ok(Some(serde_json::from_str(&json)?))
 }
 pub(super) fn persist_result_head(
@@ -685,6 +693,6 @@ pub(super) fn persist_result_head(
     }
     let json = serde_json::to_string(head)?;
     observe_metadata(1, json.len().saturating_add(work.len()))?;
-    tx.execute("INSERT INTO work_domain_result_heads(agent_id,identity_incarnation,work_item_id,revision,head_json) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(agent_id,identity_incarnation,work_item_id) DO UPDATE SET revision=excluded.revision,head_json=excluded.head_json",params![scope.agent_id,scope.identity_incarnation,work,revision,json])?;
+    tx.execute("INSERT INTO work_domain_result_heads(agent_id,work_item_id,revision,head_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,work_item_id) DO UPDATE SET revision=excluded.revision,head_json=excluded.head_json",params![scope.agent_id,work,revision,json])?;
     Ok(())
 }

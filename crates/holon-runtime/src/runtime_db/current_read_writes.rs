@@ -45,13 +45,8 @@ pub(super) fn prepare_event_append(tx: &Transaction<'_>, id: &str) -> Result<boo
     Ok(installed)
 }
 
-/// Attribute a new agent Event to exact cold history without granting live authority.
-pub(super) fn own_appended_event_history(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    id: &str,
-) -> Result<()> {
-    let incarnation: Option<i64> = tx
+fn active_owner(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<u64>> {
+    let incarnation: Option<u64> = tx
         .query_row(
             "SELECT CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1
                          WHEN json_type(payload_json,'$.incarnation')='integer'
@@ -65,7 +60,16 @@ pub(super) fn own_appended_event_history(
         )
         .optional()?
         .flatten();
-    if let Some(incarnation) = incarnation.filter(|&generation| generation > 0) {
+    Ok(incarnation.filter(|&generation| generation > 0))
+}
+
+/// Attribute a new agent Event to exact cold history without granting live authority.
+pub(super) fn own_appended_event_history(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    id: &str,
+) -> Result<()> {
+    if let Some(incarnation) = active_owner(tx, agent_id)? {
         ensure!(
             tx.execute(
                 "UPDATE audit_events SET identity_incarnation=?2
@@ -79,31 +83,36 @@ pub(super) fn own_appended_event_history(
     Ok(())
 }
 
-/// Retention runs without a Current publication proof. Preserve each affected
-/// generation's high water and address fences before deleting its prefix.
+/// Retention runs without a Current publication proof. Never turn a retired
+/// owner's history into a successor's address fence.
 pub(super) fn record_event_prefix_pruning(
     tx: &Transaction<'_>,
     agent_id: &str,
     through: i64,
 ) -> Result<()> {
-    let mut statement = tx.prepare(
-        "SELECT DISTINCT identity_incarnation FROM audit_events
+    let (first, last): (Option<u64>, Option<u64>) = tx.query_row(
+        "SELECT MIN(identity_incarnation), MAX(identity_incarnation) FROM audit_events
          WHERE agent_id=?1 AND event_seq<=?2 AND identity_incarnation IS NOT NULL",
+        params![agent_id, through],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut rows = statement.query(params![agent_id, through])?;
-    while let Some(row) = rows.next()? {
+    if let Some(identity_incarnation) = first {
+        ensure!(
+            first == last && first == active_owner(tx, agent_id)?,
+            "Current event prune owner changed"
+        );
         let scope = InputEvidenceScope {
             agent_id: agent_id.to_owned(),
-            identity_incarnation: row.get(0)?,
+            identity_incarnation,
         };
         let revision = current_revision(tx, &scope)?
             .checked_add(1)
             .context("Current prune revision overflow")?;
         tx.execute(
             "INSERT INTO current_read_prune_tombstones
-             SELECT agent_id,identity_incarnation,'event',audit_event_id,?4 FROM audit_events
+             SELECT agent_id,'event',audit_event_id,?4 FROM audit_events
              WHERE agent_id=?1 AND identity_incarnation=?2 AND event_seq<=?3
-             ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+             ON CONFLICT(agent_id,family,record_id)
              DO UPDATE SET prune_revision=MAX(prune_revision,excluded.prune_revision)",
             params![agent_id, scope.identity_incarnation, through, revision],
         )?;
@@ -119,6 +128,10 @@ pub(super) fn record_queue_entry_pruning(
     identity_incarnation: u64,
     message_id: &str,
 ) -> Result<()> {
+    ensure!(
+        active_owner(tx, agent_id)? == Some(identity_incarnation),
+        "Current queue prune owner changed"
+    );
     let scope = InputEvidenceScope {
         agent_id: agent_id.to_owned(),
         identity_incarnation,
@@ -128,11 +141,11 @@ pub(super) fn record_queue_entry_pruning(
         .context("Current prune revision overflow")?;
     tx.execute(
         "INSERT INTO current_read_prune_tombstones
-            (agent_id,identity_incarnation,family,record_id,prune_revision)
-         VALUES (?1,?2,'queue',?3,?4)
-         ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+            (agent_id,family,record_id,prune_revision)
+         VALUES (?1,'queue',?2,?3)
+         ON CONFLICT(agent_id,family,record_id)
          DO UPDATE SET prune_revision=MAX(prune_revision,excluded.prune_revision)",
-        params![agent_id, identity_incarnation, message_id, revision],
+        params![agent_id, message_id, revision],
     )?;
     Ok(())
 }
@@ -267,7 +280,7 @@ pub(super) fn current_revision(tx: &Transaction<'_>, scope: &InputEvidenceScope)
            COALESCE((SELECT MAX(current_read_revision) FROM audit_events
                      WHERE agent_id=?1 AND identity_incarnation=?2 AND current_read_revision IS NOT NULL),0),
            COALESCE((SELECT MAX(prune_revision) FROM current_read_prune_tombstones
-                     WHERE agent_id=?1 AND identity_incarnation=?2),0)
+                     WHERE agent_id=?1),0)
          )",
         params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),
@@ -675,16 +688,10 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                     if matches!(slot.original, OriginalAddress::MayWrite) =>
                 {
                     self.tx.execute(
-                        "INSERT INTO current_read_prune_tombstones VALUES(?1,?2,?3,?4,?5)
-                         ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+                        "INSERT INTO current_read_prune_tombstones VALUES(?1,?2,?3,?4)
+                         ON CONFLICT(agent_id,family,record_id)
                          DO UPDATE SET prune_revision=MAX(prune_revision,excluded.prune_revision)",
-                        params![
-                            self.scope.agent_id,
-                            self.scope.identity_incarnation,
-                            family.name(),
-                            id,
-                            revision
-                        ],
+                        params![self.scope.agent_id, family.name(), id, revision],
                     )?;
                     advanced = true;
                 }

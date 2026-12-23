@@ -744,8 +744,8 @@ pub(super) fn current_revision(
 ) -> Result<Option<u64>> {
     Ok(tx
         .query_row(
-            "SELECT revision FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation],
+            "SELECT revision FROM task_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
             |row| row.get(0),
         )
         .optional()?)
@@ -757,8 +757,8 @@ pub(super) fn current_coverage(
 ) -> Result<Option<TaskCoverage>> {
     let row: Option<(u64, String)> = tx
         .query_row(
-            "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation],
+            "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -778,7 +778,7 @@ pub(super) fn persist_coverage(
     coverage: &TaskCoverage,
 ) -> Result<()> {
     let raw = serde_json::to_string(coverage)?;
-    tx.execute("INSERT INTO task_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![scope.agent_id,scope.identity_incarnation,coverage.revision,raw])?;
+    tx.execute("INSERT INTO task_domain_current(agent_id,revision,coverage_json) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![scope.agent_id,coverage.revision,raw])?;
     Ok(())
 }
 #[cfg(test)]

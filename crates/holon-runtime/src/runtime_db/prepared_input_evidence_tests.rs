@@ -566,17 +566,13 @@ impl Fixture {
 
     fn birth_cursor(&self) -> Result<Option<u64>> {
         use rusqlite::OptionalExtension as _;
-        let scope_key = format!(
-            "{}:{}",
-            self.scope.identity_incarnation, self.scope.agent_id
-        );
         Ok(self
             .db
             .connection()?
             .query_row(
                 "SELECT last_value FROM runtime_sequences
                  WHERE domain='input_evidence_birth' AND scope_key=?1",
-                [scope_key],
+                [&self.scope.agent_id],
                 |row| row.get(0),
             )
             .optional()?)

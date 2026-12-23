@@ -412,6 +412,7 @@ fn copy_task_rejoin_contract(task: &TaskRecord, detail: &mut serde_json::Value) 
     };
     let source = task.detail.as_ref().and_then(serde_json::Value::as_object);
     for key in [
+        "task_rejoin",
         REJOIN_OBLIGATION_ID_DETAIL,
         REJOIN_GENERATION_DETAIL,
         PARENT_TURN_ID_DETAIL,
@@ -433,17 +434,13 @@ pub(super) fn task_rejoin_fence(
 /// The real creator may allocate obligation/generation before any parent Turn.
 /// This shape carries no rejoin permission and borrows without allocation.
 pub(super) fn unbound_task_rejoin_generation(task: &TaskRecord) -> Option<u64> {
-    let detail = task.detail.as_ref()?.as_object()?;
-    if detail.contains_key(PARENT_TURN_ID_DETAIL)
-        || detail.contains_key(COMMAND_CREATION_ID_DETAIL)
-        || detail.get(REJOIN_OBLIGATION_ID_DETAIL)?.as_str()? != task.id
+    let detail = task.detail.as_ref()?;
+    if detail.get(PARENT_TURN_ID_DETAIL).is_some()
+        || detail.get(COMMAND_CREATION_ID_DETAIL).is_some()
     {
         return None;
     }
-    detail
-        .get(REJOIN_GENERATION_DETAIL)?
-        .as_u64()
-        .filter(|generation| *generation > 0)
+    TaskRecord::creator_generation(&task.id, detail)
 }
 
 pub(super) fn spawn_agent_task_label(initial_message: &str) -> String {
@@ -667,18 +664,15 @@ pub(super) fn prepare_lifecycle_stop_task_result(
 impl RuntimeHandle {
     pub(super) async fn task_creation_detail(
         &self,
-        task_id: &str,
         mut detail: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let parent_turn_id = self.agent_state().await?.current_turn_id;
         let detail = detail
             .as_object_mut()
             .ok_or_else(|| anyhow!("task detail must be a JSON object"))?;
-        detail.insert(
-            REJOIN_OBLIGATION_ID_DETAIL.into(),
-            serde_json::json!(task_id),
-        );
-        detail.insert(REJOIN_GENERATION_DETAIL.into(), serde_json::json!(1));
+        detail.remove(REJOIN_OBLIGATION_ID_DETAIL);
+        detail.remove(REJOIN_GENERATION_DETAIL);
+        detail.insert("task_rejoin".into(), serde_json::json!(true));
         if let Some(parent_turn_id) = parent_turn_id {
             detail.insert(
                 PARENT_TURN_ID_DETAIL.into(),
@@ -730,14 +724,11 @@ impl RuntimeHandle {
         };
         let task_id = crate::ids::task_id();
         let detail = self
-            .task_creation_detail(
-                &task_id,
-                serde_json::json!({
-                    "wait_policy": crate::types::TaskWaitPolicy::Background,
-                    "workspace_mode": workspace_mode,
-                    "created_new_subagent": created_new_subagent,
-                }),
-            )
+            .task_creation_detail(serde_json::json!({
+                "wait_policy": crate::types::TaskWaitPolicy::Background,
+                "workspace_mode": workspace_mode,
+                "created_new_subagent": created_new_subagent,
+            }))
             .await?;
         let task = TaskRecord {
             id: task_id,
@@ -799,14 +790,11 @@ impl RuntimeHandle {
         };
         let task_id = crate::ids::task_id();
         let detail = self
-            .task_creation_detail(
-                &task_id,
-                serde_json::json!({
-                    "wait_policy": crate::types::TaskWaitPolicy::Background,
-                    "target_agent_id": target_agent_id,
-                    "business_completion": false,
-                }),
-            )
+            .task_creation_detail(serde_json::json!({
+                "wait_policy": crate::types::TaskWaitPolicy::Background,
+                "target_agent_id": target_agent_id,
+                "business_completion": false,
+            }))
             .await?;
         let task = TaskRecord {
             id: task_id,
@@ -1276,7 +1264,7 @@ impl RuntimeHandle {
         };
         let task_id = crate::ids::task_id();
         let detail = self
-            .task_creation_detail(&task_id, child_agent_task_detail(workspace_mode))
+            .task_creation_detail(child_agent_task_detail(workspace_mode))
             .await?;
         let task = TaskRecord {
             id: task_id,
@@ -1624,7 +1612,7 @@ impl RuntimeHandle {
         };
         let task_id = crate::ids::task_id();
         let detail = self
-            .task_creation_detail(&task_id, child_agent_task_detail(workspace_mode))
+            .task_creation_detail(child_agent_task_detail(workspace_mode))
             .await?;
         let task = TaskRecord {
             id: task_id,
@@ -2203,8 +2191,14 @@ impl RuntimeHandle {
                 .as_mut()
                 .and_then(serde_json::Value::as_object_mut)
                 .expect("message Wait terminal detail object");
-            for key in [REJOIN_OBLIGATION_ID_DETAIL, REJOIN_GENERATION_DETAIL] {
-                detail.insert(key.into(), original[key].clone());
+            for key in [
+                "task_rejoin",
+                REJOIN_OBLIGATION_ID_DETAIL,
+                REJOIN_GENERATION_DETAIL,
+            ] {
+                if let Some(value) = original.get(key) {
+                    detail.insert(key.into(), value.clone());
+                }
             }
             detail.remove(PARENT_TURN_ID_DETAIL);
         }

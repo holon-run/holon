@@ -84,6 +84,7 @@ fn original_query_inventory_qualifies_only_fixed_old_task_without_expanding_resi
     db.transaction(|tx| {
         let mut successor = identity();
         successor.incarnation = 2;
+        super::tests::clear_task_snapshot_metadata(tx)?;
         super::super::evidence::upsert_agent_identity_tx(tx, &successor)?;
         let scope = InputEvidenceScope {
             identity_incarnation: 2,

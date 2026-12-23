@@ -184,8 +184,8 @@ fn parent_turn_scalar_budget_precedes_header_decode_and_native_coverage_gate() -
         )?;
         tx.execute(
             "INSERT INTO task_prune_tombstones
-                (agent_id,identity_incarnation,family,record_id,prune_revision,parent_turn_id)
-             VALUES(?1,1,'task',?2,1,'pruned-parent')",
+                (agent_id,family,record_id,prune_revision,parent_turn_id)
+             VALUES(?1,'task',?2,1,'pruned-parent')",
             params![scope.agent_id, "y".repeat(65536)],
         )?;
         let requested = load(&["observed-parent"]);

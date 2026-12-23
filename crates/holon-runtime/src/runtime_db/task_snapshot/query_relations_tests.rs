@@ -213,8 +213,8 @@ fn reply_prune_ids_are_observed_in_task_query_coverage() -> Result<()> {
         let scope = scope();
         tx.execute(
             "INSERT INTO task_prune_tombstones
-                (agent_id,identity_incarnation,family,record_id,prune_revision,reply_message_id)
-             VALUES(?1,1,'task',?2,1,'budget-reply')",
+                (agent_id,family,record_id,prune_revision,reply_message_id)
+             VALUES(?1,'task',?2,1,'budget-reply')",
             params![scope.agent_id, big],
         )?;
         let load = query(None, &["budget-reply"]);
@@ -418,8 +418,8 @@ fn canonical_reply_query_does_not_rescan_fixed_members_or_lose_pruned_replies() 
         register_task_writes_tx(tx,&proof,&keys,&state,&load)?;
         let retained: (Option<String>, Option<String>) = tx.query_row(
             "SELECT reply_message_id,parent_turn_id FROM task_prune_tombstones
-             WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
-            params![scope().agent_id,scope().identity_incarnation,current.id],
+             WHERE agent_id=?1 AND family='task' AND record_id=?2",
+            params![scope().agent_id,current.id],
             |row| Ok((row.get(0)?,row.get(1)?)),
         )?;
         assert_eq!(retained.0.as_deref(),Some("actual-new-reply"));
@@ -454,6 +454,14 @@ fn canonical_reply_query_does_not_rescan_fixed_members_or_lose_pruned_replies() 
 
         let mut successor = identity();
         successor.incarnation = 2;
+        clear_task_snapshot_metadata(tx)?;
+        let error =
+            crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &successor).unwrap_err();
+        assert!(error.to_string().contains("task_prune_tombstones"));
+        tx.execute(
+            "DELETE FROM task_prune_tombstones WHERE agent_id=?1",
+            [&scope.agent_id],
+        )?;
         crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &successor)?;
         let next = InputEvidenceScope {
             identity_incarnation: 2,

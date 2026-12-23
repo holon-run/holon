@@ -453,8 +453,8 @@ async fn binding_lost_ack_recovery_prepares_only_current_live_roles() -> Result<
     let original_descriptor = f.source.binding_descriptor_for_test().await.unwrap();
     let coverage = || -> Result<crate::runtime::resident_task::TaskCoverage> {
         let raw: String = f.runtime.runtime_db().connection()?.query_row(
-            "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            rusqlite::params![f.task.agent_id, f.source.address().scope.identity_incarnation],
+            "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1",
+            rusqlite::params![f.task.agent_id],
             |row| row.get(0),
         )?;
         Ok(serde_json::from_str(&raw)?)

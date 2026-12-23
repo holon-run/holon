@@ -477,19 +477,16 @@ fn prepared_claim_rechecks_link_tombstone_in_its_own_scope() -> Result<()> {
         else {
             panic!("expected verified source with a missing Work link");
         };
-        let prune = |incarnation| {
+        let prune = || {
             tx.execute(
-                "INSERT INTO work_prune_tombstones
-                     (agent_id,identity_incarnation,family,record_id,prune_revision)
-                 VALUES (?1,?2,'work',?3,1)",
-                params![scope.agent_id, incarnation, work_id],
+                "INSERT OR REPLACE INTO work_prune_tombstones
+                     (agent_id,family,record_id,prune_revision)
+                 VALUES (?1,'work',?2,1)",
+                params![scope.agent_id, work_id],
             )
         };
 
-        prune(scope.identity_incarnation + 1)?;
-        claim_source.validate_tx(tx, &scope, &queue)?;
-
-        prune(scope.identity_incarnation)?;
+        prune()?;
         let error = claim_source.validate_tx(tx, &scope, &queue).unwrap_err();
         let conflict = crate::runtime_db::retryable_state_transition_conflict(&error).unwrap();
         assert_eq!(conflict.domain(), "scheduler_claim_source");

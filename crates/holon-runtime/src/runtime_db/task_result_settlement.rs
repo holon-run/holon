@@ -2546,8 +2546,11 @@ impl NonReplyTaskIdentity {
                 TaskStatus::Interrupted => record.task_status == "interrupted",
                 _ => false,
             }
-            && !fence.rejoin_obligation_id.is_empty()
-            && fence.rejoin_obligation_id == self.id
+            && !self.id.is_empty()
+            && fence
+                .rejoin_obligation_id
+                .as_ref()
+                .is_none_or(|id| id == &self.id)
             && fence.rejoin_generation > 0
             && fence.rejoin_generation == record.rejoin_generation
             && source_matches
@@ -2555,7 +2558,7 @@ impl NonReplyTaskIdentity {
 }
 
 struct NonReplyTaskFence {
-    rejoin_obligation_id: String,
+    rejoin_obligation_id: Option<String>,
     rejoin_generation: u64,
     parent_turn_id: Option<String>,
     command_creation_id: Option<String>,
@@ -2569,6 +2572,7 @@ impl<'de> Deserialize<'de> for NonReplyTaskFence {
         #[derive(Deserialize)]
         #[serde(field_identifier, rename_all = "snake_case")]
         enum Field {
+            TaskRejoin,
             RejoinObligationId,
             RejoinGeneration,
             ParentTurnId,
@@ -2586,12 +2590,19 @@ impl<'de> Deserialize<'de> for NonReplyTaskFence {
                 self,
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
+                let mut compact = false;
                 let mut obligation = None;
                 let mut generation = None;
                 let mut parent = None;
                 let mut creation = None;
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
+                        Field::TaskRejoin => {
+                            if compact || !map.next_value::<bool>()? {
+                                return Err(A::Error::custom("invalid task_rejoin"));
+                            }
+                            compact = true;
+                        }
                         Field::RejoinObligationId => {
                             if obligation.is_some() {
                                 return Err(A::Error::duplicate_field("rejoin_obligation_id"));
@@ -2623,11 +2634,14 @@ impl<'de> Deserialize<'de> for NonReplyTaskFence {
                         }
                     }
                 }
+                let rejoin_generation = match (compact, obligation.is_some(), generation) {
+                    (true, false, None) => 1,
+                    (false, true, Some(n)) => n,
+                    _ => return Err(A::Error::custom("ambiguous or missing creator")),
+                };
                 Ok(NonReplyTaskFence {
-                    rejoin_obligation_id: obligation
-                        .ok_or_else(|| A::Error::missing_field("rejoin_obligation_id"))?,
-                    rejoin_generation: generation
-                        .ok_or_else(|| A::Error::missing_field("rejoin_generation"))?,
+                    rejoin_obligation_id: obligation,
+                    rejoin_generation,
                     parent_turn_id: parent,
                     command_creation_id: creation,
                 })

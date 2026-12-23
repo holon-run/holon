@@ -93,8 +93,8 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
         "partial recovery must retain the same-view complete Scheduling domain"
     );
     let (revision, stored_coverage): (u64, String) = f.db.connection()?.query_row(
-        "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![f.scope.agent_id, f.scope.identity_incarnation],
+        "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
+        params![f.scope.agent_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     assert_eq!(coverage.revision, revision);

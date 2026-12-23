@@ -98,6 +98,33 @@ pub fn upsert_agent_identity_tx(
             None
         }
     };
+    if previous_incarnation != Some(record.incarnation) {
+        for &(table, _) in crate::private_tables::PRIVATE_BUSINESS_KEYS {
+            if crate::conversation::table_exists_tx(tx, table)? {
+                anyhow::ensure!(
+                    !tx.query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE agent_id=?1)"),
+                        [&record.agent_id],
+                        |row| row.get::<_, bool>(0),
+                    )?,
+                    "private history remains in {table}"
+                );
+            }
+        }
+        if crate::conversation::table_exists_tx(tx, "runtime_sequences")? {
+            anyhow::ensure!(
+                !tx.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_sequences WHERE {})",
+                        crate::private_tables::PRIVATE_BIRTH_SCOPE
+                    ),
+                    [&record.agent_id],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "private history remains in runtime_sequences"
+            );
+        }
+    }
     // The reservation guard runs before the registry write so a retired id
     // can never regain availability, not even through a stale replay.
     reserve_agent_identity_tx(tx, record)?;

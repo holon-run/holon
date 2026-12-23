@@ -119,7 +119,13 @@ fn original_with_artifact(artifact: Option<serde_json::Value>) -> Result<Origina
     })?;
     // Freeze the explicit already-observed Status head. This setup does not
     // create a Task alias or alter the actual initial Control/Task receipts.
-    f.db.transaction(|tx|{tx.execute("UPDATE task_domain_current SET coverage_json=?3 WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation,serde_json::to_string(&coverage)?])?;Ok(())})?;
+    f.db.transaction(|tx| {
+        tx.execute(
+            "UPDATE task_domain_current SET coverage_json=?2 WHERE agent_id=?1",
+            params![scope.agent_id, serde_json::to_string(&coverage)?],
+        )?;
+        Ok(())
+    })?;
     let frozen = Arc::new(FrozenControlWorktreeCompletion::freeze(
         &f.key,
         &target,

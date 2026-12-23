@@ -224,9 +224,9 @@ async fn cold_summary_no_state_pruned_timer_is_typed_and_never_becomes_empty_rea
     host.runtime_db().transaction(|tx| {
         tx.execute(
             "INSERT INTO scheduling_prune_tombstones
-             (agent_id,identity_incarnation,family,record_id,prune_revision)
-             VALUES(?1,?2,'timer','summary-pruned',1)",
-            rusqlite::params![identity.agent_id, identity.incarnation],
+             (agent_id,family,record_id,prune_revision)
+             VALUES(?1,'timer','summary-pruned',1)",
+            rusqlite::params![identity.agent_id],
         )?;
         Ok(())
     })?;

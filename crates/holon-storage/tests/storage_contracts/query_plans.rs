@@ -18,11 +18,51 @@ fn migrated_connection() -> Result<Connection> {
 }
 
 #[test]
+fn private_snapshot_lookups_use_business_keys_without_scans_or_sorting() -> Result<()> {
+    let connection = migrated_connection()?;
+    for (query, keys) in [
+        (
+            "SELECT prune_revision FROM work_prune_tombstones
+             WHERE agent_id=?1 AND family=?2 AND record_id=?3",
+            "(agent_id=? AND family=? AND record_id=?)",
+        ),
+        (
+            "SELECT wait_id,availability,revision FROM work_domain_wait_edges
+             WHERE agent_id=?1 AND edge_kind=?2 AND source_id=?3 ORDER BY wait_id",
+            "(agent_id=? AND edge_kind=? AND source_id=?)",
+        ),
+        (
+            "SELECT 1 FROM work_domain_wait_edges
+             WHERE agent_id=?1 AND wait_id=?2 AND availability='pruned'",
+            "(agent_id=? AND wait_id=?)",
+        ),
+        (
+            "SELECT head_json FROM work_domain_result_heads
+             WHERE agent_id=?1 AND work_item_id=?2",
+            "(agent_id=? AND work_item_id=?)",
+        ),
+    ] {
+        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+        let count = statement.parameter_count();
+        let details = statement
+            .query_map(rusqlite::params_from_iter(vec![AGENT_ID; count]), |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            matches!(&details[..], [search] if search.starts_with("SEARCH ") && search.contains(keys)),
+            "{query}: {details:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn current_read_queries_use_scoped_indexes() -> Result<()> {
     let connection = migrated_connection()?;
     let bounds = "agent_id=?1 AND identity_incarnation=?2 AND event_seq>?3 AND event_seq<=?4
         AND NOT EXISTS(SELECT 1 FROM current_read_prune_tombstones t
-          WHERE t.agent_id=audit_events.agent_id AND t.identity_incarnation=audit_events.identity_incarnation
+          WHERE t.agent_id=audit_events.agent_id
             AND t.family='event' AND t.record_id=audit_events.audit_event_id)";
     let columns = "audit_event_id,event_seq,data_json,kind,created_at,current_read_revision";
     let key = holon_storage::schema::EVENT_PAGE_KIND_KEY;
@@ -92,7 +132,7 @@ fn current_read_scope_watermark_uses_revision_order() -> Result<()> {
            COALESCE((SELECT MAX(current_read_revision) FROM audit_events
                      WHERE agent_id=?1 AND identity_incarnation=?2 AND current_read_revision IS NOT NULL),0),
            COALESCE((SELECT MAX(prune_revision) FROM current_read_prune_tombstones
-                     WHERE agent_id=?1 AND identity_incarnation=?2),0)
+                     WHERE agent_id=?1),0)
          )",
     )?;
     let details = statement
@@ -101,7 +141,6 @@ fn current_read_scope_watermark_uses_revision_order() -> Result<()> {
     for index in [
         "idx_queue_entries_current_scope_revision",
         "idx_audit_events_current_scope_revision",
-        "idx_current_read_prune_tombstones_scope_revision",
     ] {
         assert!(
             details.iter().any(|detail| detail.contains(&format!(
@@ -110,6 +149,12 @@ fn current_read_scope_watermark_uses_revision_order() -> Result<()> {
             "{details:?}"
         );
     }
+    assert!(
+        details.iter().any(|detail| detail.contains(
+            "USING COVERING INDEX idx_current_read_prune_tombstones_scope_revision (agent_id=?)"
+        )),
+        "{details:?}"
+    );
     Ok(())
 }
 
