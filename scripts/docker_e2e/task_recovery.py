@@ -15,7 +15,7 @@ from .task_result_oracle import (
     IDENTITY_FIELDS, payload, recovery_ledger, recovery_root,
     require_coexisting_fairness, require_first_admission,
     require_live_task_owner, require_recovery_exhausted, require_restart_preserved,
-    require_sixth_rejected, require_task_reentry,
+    require_sixth_rejected, require_task_reentry, task_rejoin_generation,
 )
 
 MANIFEST = Path(__file__).resolve().parents[2] / "tests/e2e/docker/task-result-recovery.json"
@@ -50,7 +50,7 @@ def scanner_setup_identity(snapshot):
         "agent_id": "qa", "task_id": task["id"],
         "work_item_id": task["work_item_id"],
         "parent_turn_id": task["detail"]["parent_turn_id"],
-        "rejoin_generation": task["detail"]["rejoin_generation"],
+        "rejoin_generation": task_rejoin_generation(task),
     }
 
 
@@ -455,7 +455,7 @@ class RecoveryRun(FaultRun):
                 "agent_id": "qa", "task_id": tasks[0]["id"],
                 "work_item_id": waits[0]["work_item_id"],
                 "parent_turn_id": waits[0]["last_turn_id"],
-                "rejoin_generation": tasks[0]["detail"]["rejoin_generation"],
+                "rejoin_generation": task_rejoin_generation(tasks[0]),
             }
             write_json(self.evidence / "fairness-pre-terminal.json", self.fairness_setup)
             self.docker("exec", self.daemon, "bash", "-c", f"touch {FAIRNESS_GATE}")
@@ -590,7 +590,7 @@ class RecoveryRun(FaultRun):
                     "agent_id": "qa", "task_id": tasks[0]["id"],
                     "work_item_id": waits[0]["work_item_id"],
                     "parent_turn_id": waits[0]["last_turn_id"],
-                    "rejoin_generation": tasks[0]["detail"]["rejoin_generation"],
+                    "rejoin_generation": task_rejoin_generation(tasks[0]),
                 }
                 write_json(self.evidence / "pre-terminal-identity.json", self.setup_identity)
                 break

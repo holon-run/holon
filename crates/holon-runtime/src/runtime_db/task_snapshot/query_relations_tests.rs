@@ -454,14 +454,15 @@ fn canonical_reply_query_does_not_rescan_fixed_members_or_lose_pruned_replies() 
 
         let mut successor = identity();
         successor.incarnation = 2;
-        clear_task_snapshot_metadata(tx)?;
+        // Leave the actual prune tombstone in place until the replacement fence fires.
+        tx.execute(
+            "DELETE FROM task_domain_current WHERE agent_id=?1",
+            [&scope.agent_id],
+        )?;
         let error =
             crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &successor).unwrap_err();
         assert!(error.to_string().contains("task_prune_tombstones"));
-        tx.execute(
-            "DELETE FROM task_prune_tombstones WHERE agent_id=?1",
-            [&scope.agent_id],
-        )?;
+        clear_task_snapshot_metadata(tx)?;
         crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &successor)?;
         let next = InputEvidenceScope {
             identity_incarnation: 2,
