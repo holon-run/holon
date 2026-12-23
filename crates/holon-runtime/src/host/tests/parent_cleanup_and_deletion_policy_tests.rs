@@ -1722,7 +1722,26 @@ async fn default_runtime_settled(host: &RuntimeHost) -> RuntimeHandle {
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
-    let (_home, host) = test_host();
+    #[derive(Default)]
+    struct FirstTurnGate {
+        started: Notify,
+        release: Notify,
+        entered: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AgentProvider for FirstTurnGate {
+        async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+            if !self.entered.swap(true, Ordering::SeqCst) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            StubProvider::new("done").complete_turn(request).await
+        }
+    }
+
+    let gate = Arc::new(FirstTurnGate::default());
+    let (_home, host) = test_host_with_provider(gate.clone());
     let parent = default_runtime_settled(&host).await;
     let parent_id = agent_summary_settled(&parent)
         .await
@@ -1743,6 +1762,34 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         })
         .await
         .unwrap();
+    // Register the command while the producer still owns its Turn. Only
+    // release its result after delivery; a settled Turn cannot own new tasks.
+    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+        .await
+        .unwrap();
+    let old = host
+        .try_get_loaded_runtime(&created.agent_id)
+        .await
+        .unwrap();
+    let command = old
+        .schedule_command_task(
+            "produce retained command output".into(),
+            crate::types::CommandTaskSpec {
+                cmd: "read -r line && printf 'retained command output'".into(),
+                workdir: None,
+                shell: None,
+                login: false,
+                tty: false,
+                yield_time_ms: 100,
+                max_output_tokens: None,
+                accepts_input: true,
+                terminal_reentry: true,
+            },
+            AuthorityClass::RuntimeInstruction,
+        )
+        .await
+        .unwrap();
+    gate.release.notify_one();
     let task = wait_for_terminal_task(&parent, &created.task_handle.task_id).await;
     let detail = task.detail.as_ref().unwrap();
     let admitted_source = host
@@ -1804,35 +1851,18 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         );
     };
     let before = parent.task_output(&task.id, false, 0).await.unwrap();
-    let old = host
-        .try_get_loaded_runtime(&created.agent_id)
-        .await
-        .unwrap();
     let delivered_briefs = old.storage().read_recent_briefs(10).unwrap();
+    assert_eq!(
+        command.detail.as_ref().unwrap()["parent_turn_id"],
+        json!(delivered_briefs[0].turn_id)
+    );
     // Use the runtime writers, not just an output_path database reference.
     let artifact = old
         .persist_tool_text_artifact("cleanup-result", "tool output")
         .await
         .unwrap();
     assert!(std::path::Path::new(&artifact).is_file());
-    let command = old
-        .schedule_command_task(
-            "produce retained command output".into(),
-            crate::types::CommandTaskSpec {
-                cmd: "printf 'retained command output'".into(),
-                workdir: None,
-                shell: None,
-                login: false,
-                tty: false,
-                yield_time_ms: 100,
-                max_output_tokens: None,
-                accepts_input: false,
-                terminal_reentry: true,
-            },
-            AuthorityClass::RuntimeInstruction,
-        )
-        .await
-        .unwrap();
+    old.task_input(&command.id, "release\n").await.unwrap();
     let command = wait_for_terminal_task(&old, &command.id).await;
     assert_eq!(command.status, TaskStatus::Completed);
     assert!(host
@@ -1916,13 +1946,8 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         state.last_turn_terminal.unwrap().reason.as_deref(),
         Some("reducer_only/parent_turn_already_delivered")
     );
-    assert!(matches!(
-        state
-            .current_execution_binding
-            .unwrap()
-            .admission_provenance,
-        Some(crate::types::ExecutionAdmissionProvenance::Canonical { .. })
-    ));
+    assert!(state.current_turn_id.is_none());
+    assert!(state.current_execution_binding.is_none());
     assert_ne!(created.agent_id, parent_id);
     let settlement = host
         .runtime_db()
