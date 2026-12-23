@@ -9,6 +9,31 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-23: OpenAI Codex GPT-5.6 Sol/Terra retirement recheck
+
+Follow-up recheck of the December 23 boundary scheduled by earlier cycles
+(the December 22 Beijing cycle deferred this decision until after December 23
+16:00 Beijing). No new `models.dev` snapshot was pinned for this targeted
+recheck; the upstream general API catalog is unchanged and the generic
+`openai` routes are untouched.
+
+**Adopted and removed this recheck.**
+
+- `openai-codex@default/gpt-5.6-sol` and `openai-codex@default/gpt-5.6-terra`
+  are removed. OpenAI's model documentation
+  ([models](https://learn.chatgpt.com/docs/models), section "GPT-5.6 Sol and
+  Terra retirement", rechecked December 23, 2026 08:36 UTC) records that Codex
+  removed GPT-5.6 Sol and GPT-5.6 Terra from the model picker for most users
+  on December 2, 2026, and starting December 23, 2026 automatically switches
+  GPT-5.6 Sol → **GPT-6.2 Sol** and GPT-5.6 Terra → **GPT-6.1 Terra**, with
+  exceptions only for Daybreak Blue and UAE inference residency workspaces.
+  This affirmative retirement notice, not a listing omission, supports the
+  removal. Both replacement routes (`openai-codex@default/gpt-6.2-sol` and
+  `openai-codex@default/gpt-6.1-terra`) are already reviewed and unchanged.
+  Route count 621 → 619.
+
+No other endpoint decisions change in this recheck.
+
 ## 2026-12-23: endpoint review
 
 The December 23 Beijing cycle pinned the live `models.dev` payload (SHA-256

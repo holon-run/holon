@@ -164,8 +164,6 @@ fn codex_context_defaults_do_not_inherit_general_api_limits() {
             "gpt-6-luna",
             "gpt-6-astra",
             "gpt-6-sol",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
             "gpt-5.6-luna",
         ] {
             let model_ref = ModelRef::new(ProviderId::openai_codex(), model);
@@ -537,18 +535,14 @@ fn resolves_compatible_provider_model_policy() {
     assert!(catalog
         .get(&ModelRef::parse("openai/gpt-5.6-luna").unwrap())
         .is_some());
-    let codex_sol = catalog
+    // GPT-5.6 Sol/Terra retired from Codex on 2026-12-23 (auto-switched to
+    // GPT-6.2 Sol / GPT-6.1 Terra); the general OpenAI API keeps them.
+    assert!(catalog
         .get(&ModelRef::parse("openai-codex/gpt-5.6-sol").unwrap())
-        .unwrap();
-    assert_eq!(codex_sol.context_window_tokens, Some(272_000));
-    assert_eq!(
-        reasoning_effort_options(
-            &codex_sol.model_ref,
-            codex_sol.endpoint.as_ref(),
-            &codex_sol.capabilities,
-        ),
-        ["low", "medium", "high", "xhigh", "max"]
-    );
+        .is_none());
+    assert!(catalog
+        .get(&ModelRef::parse("openai-codex/gpt-5.6-terra").unwrap())
+        .is_none());
     let codex_luna = catalog.resolve_policy(
         &ModelRef::parse("openai-codex/gpt-5.6-luna").unwrap(),
         &HashMap::new(),
