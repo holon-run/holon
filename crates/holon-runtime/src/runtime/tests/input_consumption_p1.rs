@@ -5165,13 +5165,17 @@ fn legacy_recovery_home_with_current_upgrade(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        // The schema-89 copy has no qualification tables. Post-cutover
-        // sentinels would suppress the original migration's one-time capture.
-        let historical_rows = if table == "runtime_metadata" {
-            " WHERE key NOT IN ('episode_continuity/v1/upgrade_boundary', \
-              'input_evidence/v1/fixed_upgrade')"
-        } else {
-            ""
+        // The schema-89 copy has no qualification tables or post-v89 native
+        // birth sequences. Post-cutover sentinels would suppress the original
+        // migration's one-time capture, and post-v152 collapsed birth keys
+        // (`<agent_id>`) are invalid pre-v152 input.
+        let historical_rows = match table.as_str() {
+            "runtime_metadata" => {
+                " WHERE key NOT IN ('episode_continuity/v1/upgrade_boundary', \
+                  'input_evidence/v1/fixed_upgrade')"
+            }
+            "runtime_sequences" => " WHERE domain NOT IN ('input_evidence_birth', 'task_birth')",
+            _ => "",
         };
         tx.execute_batch(&format!(
             "INSERT OR REPLACE INTO main.\"{table}\" ({columns})
