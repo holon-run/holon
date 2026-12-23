@@ -548,6 +548,8 @@ impl RuntimeHost {
                 runtime_recovery_token: CancellationToken::new(),
                 runtime_recovery_handle: Mutex::new(None),
                 task_result_wakes: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                task_result_wake_notify: Notify::new(),
+                task_result_wake_token: CancellationToken::new(),
                 task_result_wake_coordinator: Mutex::new(None),
                 config_reload_requested_generation: AtomicU64::new(0),
                 config_reload_completed_generation: AtomicU64::new(0),

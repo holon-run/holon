@@ -586,6 +586,8 @@ pub(crate) struct HostInner {
     runtime_recovery_token: CancellationToken,
     runtime_recovery_handle: Mutex<Option<JoinHandle<()>>>,
     task_result_wakes: std::sync::Mutex<std::collections::VecDeque<TaskResultWakeTarget>>,
+    task_result_wake_notify: Notify,
+    task_result_wake_token: CancellationToken,
     task_result_wake_coordinator: Mutex<Option<JoinHandle<()>>>,
     config_reload_requested_generation: AtomicU64,
     config_reload_completed_generation: AtomicU64,

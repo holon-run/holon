@@ -3910,10 +3910,11 @@ impl RuntimeHandle {
             if let Some(bridge) = self.inner.host_bridge.as_ref() {
                 let target = crate::host::TaskResultWakeTarget {
                     agent_id: record.agent_id.clone(),
-                    owner_key: crate::runtime::task_result_recovery::recovery_owner_key(record),
                     record: record.clone(),
                 };
-                if bridge.notify_task_result_settlement(&target) == Some(false) {
+                if bridge.notify_task_result_settlement(&target)
+                    != crate::host::task_result_wake::TaskResultWakeNotification::Queued
+                {
                     warnings.push(PostCommitWarning {
                         effect: "task_result_wake",
                         message:
@@ -3921,6 +3922,13 @@ impl RuntimeHandle {
                                 .into(),
                     });
                 }
+            } else {
+                warnings.push(PostCommitWarning {
+                    effect: "task_result_wake",
+                    message:
+                        "task result wake has no host bridge; durable result remains unsettled"
+                            .into(),
+                });
             }
         }
         if effects.notify_scheduler {

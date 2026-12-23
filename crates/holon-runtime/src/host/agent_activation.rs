@@ -479,7 +479,7 @@ impl RuntimeHost {
             if let Some(entry) = stale_entry {
                 let _ = entry.task.await;
             }
-            self.ensure_task_result_wake_coordinator();
+            self.ensure_task_result_wake_coordinator(&tokio::runtime::Handle::current());
             return Ok(runtime);
         }
     }
