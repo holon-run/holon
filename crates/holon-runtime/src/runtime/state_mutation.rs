@@ -2999,109 +2999,113 @@ impl RuntimeMutation {
             let mut extra_reason_codes: Vec<&'static str> = Vec::new();
             let mut rebuilt_in_place = false;
 
-            if self.runtime.is_in_startup_bootstrap() {
-                if unsafe_reason.is_some() {
+            let startup_bootstrap = self.runtime.is_in_startup_bootstrap();
+            if unsafe_reason.is_some() {
+                if startup_bootstrap {
                     rebuild_outcome =
                         committed_publication::CommittedPublicationRebuildOutcome::SkippedUnsafe;
-                } else if !self
-                    .runtime
-                    .try_consume_startup_rebuild_budget(&operation_id)
-                {
+                }
+            } else if !self
+                .runtime
+                .try_consume_startup_rebuild_budget(&operation_id)
+            {
+                if startup_bootstrap {
                     rebuild_outcome =
                         committed_publication::CommittedPublicationRebuildOutcome::SkippedBudgetExhausted;
-                } else {
-                    rebuild_attempts = 1;
-                    failure_phase =
-                        committed_publication::CommittedPublicationPhase::DerivedDomainRebuild;
-                    let failed_set: std::collections::BTreeSet<_> = domain_failures
-                        .iter()
-                        .map(|failure| failure.domain)
-                        .collect();
-                    match self.rebuild_committed_derived_domains_in_place(
-                        &primary_scope,
-                        &operation_id,
-                        &failed_set,
-                        changes_queue,
-                        acknowledged_queue.is_some(),
-                        &mut committed.effects.audit_events,
-                    ) {
-                        Ok(synced_queue_pending) => {
-                            let rebuilt_facts =
-                                Arc::new(self.facts(committed.effects.as_ref().clone()));
-                            let rebuilt_known = KnownCommit::State {
-                                state: rebuilt_facts.state.clone(),
-                                episodes: rebuilt_facts.episodes.clone(),
-                                input_evidence: rebuilt_facts.input_evidence.clone(),
-                                work: rebuilt_facts.work.clone(),
-                                tasks: rebuilt_facts.tasks.clone(),
-                                scheduling: rebuilt_facts.scheduling.clone(),
-                                runtime: Some(rebuilt_facts),
-                            };
-                            match self.reservations[self.primary_index]
-                                .update_rebuilt_known_state(rebuilt_known, synced_queue_pending)
-                            {
-                                Ok(()) => {
-                                    rebuild_outcome = committed_publication::CommittedPublicationRebuildOutcome::Succeeded;
-                                    rebuild_attempts_used = rebuild_attempts;
-                                    final_rebuild_outcome = rebuild_outcome;
-                                    let domains_csv = failed_set
-                                        .iter()
-                                        .map(|d| d.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(",");
-                                    let reason_chain = committed_publication::build_reason_chain(
-                                        failure_phase,
-                                        &domain_failures,
-                                        rebuild_outcome,
-                                        None,
-                                        &[],
-                                    );
-                                    tracing::warn!(
-                                        agent_id = %primary_scope.agent_id,
-                                        incarnation = primary_scope.identity_incarnation,
-                                        operation_id = %operation_id,
-                                        phase = failure_phase.as_str(),
-                                        domains = %domains_csv,
-                                        commit_certainty = commit_certainty.as_str(),
-                                        rebuild_attempts,
-                                        rebuild_outcome = rebuild_outcome.as_str(),
-                                        disposition = "rebuilt_in_place",
-                                        reason_chain = ?reason_chain,
-                                        "rebuilt committed derived domains in place during startup recovery"
-                                    );
-                                    rebuilt_in_place = true;
-                                }
-                                Err(owner_error) => {
-                                    let err = anyhow::Error::new(owner_error);
-                                    unsafe_reason = committed_publication::classify_error_unsafe_reason(
+                }
+            } else {
+                rebuild_attempts = 1;
+                failure_phase =
+                    committed_publication::CommittedPublicationPhase::DerivedDomainRebuild;
+                let failed_set: std::collections::BTreeSet<_> = domain_failures
+                    .iter()
+                    .map(|failure| failure.domain)
+                    .collect();
+                match self.rebuild_committed_derived_domains_in_place(
+                    &primary_scope,
+                    &operation_id,
+                    &failed_set,
+                    changes_queue,
+                    acknowledged_queue.is_some(),
+                    &mut committed.effects.audit_events,
+                ) {
+                    Ok(synced_queue_pending) => {
+                        let rebuilt_facts =
+                            Arc::new(self.facts(committed.effects.as_ref().clone()));
+                        let rebuilt_known = KnownCommit::State {
+                            state: rebuilt_facts.state.clone(),
+                            episodes: rebuilt_facts.episodes.clone(),
+                            input_evidence: rebuilt_facts.input_evidence.clone(),
+                            work: rebuilt_facts.work.clone(),
+                            tasks: rebuilt_facts.tasks.clone(),
+                            scheduling: rebuilt_facts.scheduling.clone(),
+                            runtime: Some(rebuilt_facts),
+                        };
+                        match self.reservations[self.primary_index]
+                            .update_rebuilt_known_state(rebuilt_known, synced_queue_pending)
+                        {
+                            Ok(()) => {
+                                rebuild_outcome = committed_publication::CommittedPublicationRebuildOutcome::Succeeded;
+                                rebuild_attempts_used = rebuild_attempts;
+                                final_rebuild_outcome = rebuild_outcome;
+                                let domains_csv = failed_set
+                                    .iter()
+                                    .map(|d| d.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let reason_chain = committed_publication::build_reason_chain(
+                                    failure_phase,
+                                    &domain_failures,
+                                    rebuild_outcome,
+                                    None,
+                                    &[],
+                                );
+                                tracing::warn!(
+                                    agent_id = %primary_scope.agent_id,
+                                    incarnation = primary_scope.identity_incarnation,
+                                    operation_id = %operation_id,
+                                    phase = failure_phase.as_str(),
+                                    domains = %domains_csv,
+                                    commit_certainty = commit_certainty.as_str(),
+                                    rebuild_attempts,
+                                    rebuild_outcome = rebuild_outcome.as_str(),
+                                    disposition = "rebuilt_in_place",
+                                    reason_chain = ?reason_chain,
+                                    startup_bootstrap,
+                                    "rebuilt committed derived domains in place after post-commit publication failure"
+                                );
+                                rebuilt_in_place = true;
+                            }
+                            Err(owner_error) => {
+                                let err = anyhow::Error::new(owner_error);
+                                unsafe_reason = committed_publication::classify_error_unsafe_reason(
                                         &err,
                                     )
                                     .or(Some(
                                         committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
                                     ));
-                                    rebuild_outcome = committed_publication::CommittedPublicationRebuildOutcome::Failed;
-                                    extra_reason_codes.push("known_commit_update_failed");
-                                }
+                                rebuild_outcome = committed_publication::CommittedPublicationRebuildOutcome::Failed;
+                                extra_reason_codes.push("known_commit_update_failed");
                             }
                         }
-                        Err(rebuild_error) => {
-                            rebuild_outcome =
-                                committed_publication::CommittedPublicationRebuildOutcome::Failed;
-                            if let Some(reason) =
-                                committed_publication::classify_error_unsafe_reason(&rebuild_error)
-                            {
-                                unsafe_reason = Some(reason);
-                                extra_reason_codes.push(reason.as_str());
-                            } else {
-                                extra_reason_codes.push("derived_domain_rebuild_local_failed");
-                            }
+                    }
+                    Err(rebuild_error) => {
+                        rebuild_outcome =
+                            committed_publication::CommittedPublicationRebuildOutcome::Failed;
+                        if let Some(reason) =
+                            committed_publication::classify_error_unsafe_reason(&rebuild_error)
+                        {
+                            unsafe_reason = Some(reason);
+                            extra_reason_codes.push(reason.as_str());
+                        } else {
+                            extra_reason_codes.push("derived_domain_rebuild_local_failed");
                         }
                     }
                 }
             }
 
             if !rebuilt_in_place {
-                if self.runtime.is_in_startup_bootstrap() {
+                if startup_bootstrap {
                     let reason_chain = committed_publication::build_reason_chain(
                         failure_phase,
                         &domain_failures,
