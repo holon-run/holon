@@ -947,3 +947,320 @@ async fn openai_responses_compact_404_and_501_negative_cache_falls_back_to_local
         );
     }
 }
+
+#[tokio::test]
+async fn openai_responses_remote_compaction_continues_across_pending_wait_report() {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let base_config = super::support::continuation_ready_context_config(&workspace, 24_000);
+    let prompt_budget_estimated_tokens = base_config.prompt_budget_estimated_tokens;
+    let remote_trigger = holon_domain::default_openai_remote_compaction_trigger_estimated_tokens(
+        prompt_budget_estimated_tokens,
+    ) as u64;
+
+    let response_bodies = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let response_bodies_srv = response_bodies.clone();
+    let compact_hits = Arc::new(AtomicUsize::new(0));
+    let compact_hits_srv = compact_hits.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = attempts.clone();
+
+    let base_url = spawn_mock_server(
+        Router::new()
+            .route(
+                "/responses",
+                post(move |Json(body): Json<Value>| {
+                    let captured = response_bodies_srv.clone();
+                    let attempts = attempts_srv.clone();
+                    async move {
+                        captured.lock().unwrap().push(body);
+                        let step = attempts.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            // Round 1: establishes OpenAiProviderWindow.
+                            0 => Json(json!({
+                                "id": "resp_wait_1",
+                                "status": "completed",
+                                "usage": { "input_tokens": remote_trigger / 2, "output_tokens": 50 },
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{ "type": "output_text", "text": "step 1" }]
+                                    },
+                                    {
+                                        "type": "function_call",
+                                        "call_id": "call_wait_r1",
+                                        "name": "ExecCommand",
+                                        "arguments": serde_json::to_string(&json!({
+                                            "cmd": "echo round1-ok",
+                                            "yield_time_ms": 30000
+                                        })).unwrap()
+                                    }
+                                ]
+                            })),
+                            // Round 2: triggers post-response /responses/compact.
+                            1 => Json(json!({
+                                "id": "resp_wait_2",
+                                "status": "completed",
+                                "usage": { "input_tokens": remote_trigger + 500, "output_tokens": 50 },
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{ "type": "output_text", "text": "step 2" }]
+                                    },
+                                    {
+                                        "type": "function_call",
+                                        "call_id": "call_wait_r2",
+                                        "name": "ExecCommand",
+                                        "arguments": serde_json::to_string(&json!({
+                                            "cmd": "head -c 24000 /dev/zero | tr '\\0' 'b'",
+                                            "yield_time_ms": 30000
+                                        })).unwrap()
+                                    }
+                                ]
+                            })),
+                            // Round 3: replays remote compaction window and adds big tool output.
+                            2 => Json(json!({
+                                "id": "resp_wait_3",
+                                "status": "completed",
+                                "usage": { "input_tokens": remote_trigger / 3, "output_tokens": 50 },
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{ "type": "output_text", "text": "step 3" }]
+                                    },
+                                    {
+                                        "type": "function_call",
+                                        "call_id": "call_wait_r3",
+                                        "name": "ExecCommand",
+                                        "arguments": serde_json::to_string(&json!({
+                                            "cmd": "head -c 24000 /dev/zero | tr '\\0' 'c'",
+                                            "yield_time_ms": 30000
+                                        })).unwrap()
+                                    }
+                                ]
+                            })),
+                            // Round 4: pushes uncompacted local completed_rounds past the 85%
+                            // trigger while remote window remains well below 92%.
+                            3 => Json(json!({
+                                "id": "resp_wait_4",
+                                "status": "completed",
+                                "usage": { "input_tokens": remote_trigger / 3, "output_tokens": 50 },
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{ "type": "output_text", "text": "step 4" }]
+                                    },
+                                    {
+                                        "type": "function_call",
+                                        "call_id": "call_wait_r4",
+                                        "name": "ExecCommand",
+                                        "arguments": serde_json::to_string(&json!({
+                                            "cmd": "head -c 24000 /dev/zero | tr '\\0' 'd'",
+                                            "yield_time_ms": 30000
+                                        })).unwrap()
+                                    }
+                                ]
+                            })),
+                            // Round 5: enters awaiting_final_report via WaitFor(delivery=final).
+                            4 => Json(json!({
+                                "id": "resp_wait_5",
+                                "status": "completed",
+                                "usage": { "input_tokens": remote_trigger / 3, "output_tokens": 50 },
+                                "output": [
+                                    {
+                                        "type": "function_call",
+                                        "call_id": "call_wait_final",
+                                        "name": "WaitFor",
+                                        "arguments": serde_json::to_string(&json!({
+                                            "wake": "external",
+                                            "delivery": "final",
+                                            "reason": "waiting for checks",
+                                            "resource": "github:holon-run/holon#5773"
+                                        })).unwrap()
+                                    }
+                                ]
+                            })),
+                            // Round 6 (pending-report continuation): must keep identical wire tools
+                            // and continue the active remote compaction window without local rewrite.
+                            _ => Json(json!({
+                                "id": "resp_wait_6",
+                                "status": "completed",
+                                "usage": { "input_tokens": remote_trigger / 2, "output_tokens": 50 },
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{ "type": "output_text", "text": "Waiting for checks; I will resume once they settle." }]
+                                    }
+                                ]
+                            })),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/responses/compact",
+                post(move || {
+                    let compact_hits = compact_hits_srv.clone();
+                    async move {
+                        compact_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "output": [
+                                { "type": "compaction", "encrypted_content": "opaque_compacted_state" }
+                            ]
+                        }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let provider_cfg = openai_runtime_config(base_url);
+    let provider: Arc<dyn AgentProvider> = Arc::new(
+        OpenAiProvider::from_runtime_config_with_compaction_policy_and_context_window(
+            &provider_cfg,
+            "gpt-5.4",
+            4_096,
+            Some(prompt_budget_estimated_tokens + 32_000),
+            dir.path(),
+            holon_provider::provider::transports::OpenAiCompactionPolicy {
+                trigger_input_tokens: remote_trigger,
+            },
+        )
+        .unwrap(),
+    );
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider,
+        "default".into(),
+        ContextConfig {
+            compaction_trigger_estimated_tokens: prompt_budget_estimated_tokens * 85 / 100,
+            compaction_keep_recent_estimated_tokens: 2_000,
+            ..base_config
+        },
+    )
+    .unwrap();
+    super::support::isolate_test_user_home(&runtime);
+    runtime
+        .update_agent_state(|state| {
+            state.active_workspace_entry = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let before_seq = runtime.storage().latest_event_seq().unwrap().unwrap_or(0);
+    let message = crate::types::MessageEnvelope::new(
+        "default",
+        crate::types::MessageKind::OperatorPrompt,
+        crate::types::MessageOrigin::Operator {
+            actor_id: Some("control".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        crate::types::Priority::Normal,
+        crate::types::MessageBody::Text {
+            text: "wait for https://github.com/holon-run/holon/issues/5773".into(),
+        },
+    )
+    .with_admission(
+        crate::types::MessageDeliverySurface::HttpControlPrompt,
+        crate::types::AdmissionContext::ControlAuthenticated,
+    );
+
+    let mut runtime_task = tokio::spawn(runtime.clone().run());
+    runtime.enqueue(message).await.unwrap();
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if !runtime
+                .storage()
+                .active_wait_conditions_for_agent("default")
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            if runtime_task.is_finished() {
+                panic!(
+                    "runtime exited before final WaitFor settlement: {:#}",
+                    (&mut runtime_task)
+                        .await
+                        .expect("runtime task join")
+                        .expect_err("runtime unexpectedly completed")
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if settled.is_err() {
+        panic!(
+            "timed out waiting for final WaitFor settlement; attempts={}; events={:#?}",
+            attempts.load(Ordering::SeqCst),
+            runtime.storage().read_recent_events(50).unwrap()
+        );
+    }
+    runtime_task.abort();
+    assert_eq!(compact_hits.load(Ordering::SeqCst), 1);
+
+    let waits = runtime
+        .storage()
+        .active_wait_conditions_for_agent("default")
+        .unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        waits[0].subject_ref.as_deref(),
+        Some("github:holon-run/holon#5773")
+    );
+
+    let captured = response_bodies.lock().unwrap();
+    assert_eq!(captured.len(), 6);
+    assert_eq!(
+        captured[5]["tools"], captured[0]["tools"],
+        "pending-report continuation wire tools must match round 1 verbatim"
+    );
+
+    let events = runtime
+        .storage()
+        .read_event_page_matching(
+            None,
+            Some(before_seq),
+            usize::MAX,
+            crate::storage::EventLogPageOrder::Asc,
+            |_| true,
+        )
+        .unwrap()
+        .events;
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == "turn_local_compaction_applied"),
+        "pending-report continuation must keep active remote compaction window instead of triggering local compaction"
+    );
+
+    let round6 = events
+        .iter()
+        .find(|e| e.kind == "provider_round_completed" && e.data["round"] == 6)
+        .expect("round 6 event");
+    assert_eq!(
+        round6.data["provider_request_diagnostics"]["request_lowering_mode"].as_str(),
+        Some("incremental_continuation"),
+        "round 6 diagnostics: {:?}",
+        round6.data["provider_request_diagnostics"]
+    );
+    assert_eq!(
+        round6.data["provider_request_diagnostics"]["incremental_continuation"]["fallback_reason"]
+            .as_str(),
+        None,
+        "round 6 must not fall back on pending-report continuation: {:?}",
+        round6.data["provider_request_diagnostics"]
+    );
+}
