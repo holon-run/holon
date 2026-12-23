@@ -3350,9 +3350,9 @@ impl RuntimeHandle {
 
     pub async fn latest_task_records(&self) -> Result<Vec<TaskRecord>> {
         let db = self.inner.runtime_db.clone();
-        let mut tasks = tokio::task::spawn_blocking(move || db.tasks().latest_all()).await??;
-        tasks.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        Ok(tasks)
+        let agent_id = self.inner.mutation_owner.agent_id().to_owned();
+        tokio::task::spawn_blocking(move || db.tasks().latest_for_agent(&agent_id, usize::MAX))
+            .await?
     }
 
     pub async fn latest_task_list_entries(&self) -> Result<Vec<TaskListEntry>> {

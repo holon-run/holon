@@ -328,32 +328,21 @@ fn registered_file_roots(
         .host
         .runtime_db()
         .execution_root_entries()
-        .latest_all()
+        .latest_all_file_roots()
         .map_err(error_response)?;
-    for entry in registered {
+    for root in registered {
         if roots
             .iter()
-            .any(|root| root.execution_root_id == entry.execution_root_id)
+            .any(|existing| existing.execution_root_id == root.execution_root_id)
         {
             continue;
         }
-        let priority = if entry.removed_at.is_some() {
+        let priority = if root.removed {
             ANCHOR_PRIORITY_REMOVED_ROOT
         } else {
             ANCHOR_PRIORITY_REGISTERED_ROOT
         };
-        insert_deduplicated_root(
-            &mut roots,
-            &mut anchors,
-            crate::system::FileRoot {
-                workspace_id: entry.workspace_id,
-                execution_root_id: entry.execution_root_id,
-                filesystem_path: entry.filesystem_path,
-                kind: entry.root_kind,
-                removed: entry.removed_at.is_some(),
-            },
-            priority,
-        );
+        insert_deduplicated_root(&mut roots, &mut anchors, root, priority);
     }
     Ok(roots)
 }

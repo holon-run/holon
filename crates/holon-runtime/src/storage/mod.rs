@@ -1005,6 +1005,12 @@ impl AppStorage {
     /// this includes completed, failed, and cancelled tasks.
     pub fn latest_all_task_records(&self, limit: usize) -> Result<Vec<TaskRecord>> {
         let runtime_db = self.runtime_db.clone();
+        if let Some(agent_id) = self.current_agent_id()? {
+            return Ok(take_recent(
+                runtime_db.tasks().latest_for_agent(&agent_id, limit)?,
+                limit,
+            ));
+        }
         let mut tasks = runtime_db.tasks().latest_all()?;
         tasks.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
         Ok(take_recent(tasks, limit))

@@ -9,6 +9,16 @@ use crate::{
     runtime_db::transitions::AgentStateMutation,
 };
 
+pub(super) const CURRENT_ABORT_INTENT_SQL: &str = "
+SELECT EXISTS(
+    SELECT 1 FROM current_run_abort_intents i
+    WHERE i.agent_id=?1 AND i.identity_incarnation=?2
+      AND (i.source_message_id=?3 OR EXISTS(
+        SELECT 1 FROM execution_protocol_attempts a
+        WHERE a.agent_id=i.agent_id
+          AND json_extract(a.payload_json,'$.source_message_id')=?3
+          AND json_extract(a.payload_json,'$.run_id')=i.run_id)))";
+
 pub(super) const HISTORICAL_ABORTED_TURN_SQL: &str = "
 SELECT EXISTS(
     SELECT 1 FROM turn_records t
@@ -20,6 +30,23 @@ SELECT EXISTS(
       AND (json_extract(t.payload_json,'$.trigger.message_id')=?2
            OR EXISTS(SELECT 1 FROM json_each(t.payload_json,'$.input_message_ids')
                      WHERE value=?2)))";
+
+/// Drives from `idx_turn_records_operator_abort_candidates` via `CROSS JOIN` so
+/// agents with zero operator-aborted/corrupt turns perform one empty B-tree
+/// probe instead of scanning all `turn_records` and `execution_protocol_attempts`.
+pub(super) const HISTORICAL_ABORTED_ATTEMPT_TURN_SQL: &str = "
+SELECT EXISTS(
+    SELECT 1 FROM turn_records t
+    CROSS JOIN execution_protocol_attempts a
+      ON a.agent_id=t.agent_id
+    WHERE t.agent_id=?1
+      AND CASE WHEN json_valid(t.payload_json)
+          THEN json_extract(t.payload_json,'$.terminal.reason')='operator_aborted'
+            AND json_extract(t.payload_json,'$.terminal.kind') IN ('interrupted','aborted')
+          ELSE 1 END
+      AND json_extract(t.payload_json,'$.terminal.reason')='operator_aborted'
+      AND json_extract(a.payload_json,'$.turn_id')=t.turn_id
+      AND json_extract(a.payload_json,'$.source_message_id')=?2)";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CurrentRunAbortIntent {
@@ -68,6 +95,13 @@ pub(crate) fn validate_terminal_tx(
     tx: &Transaction<'_>,
     turn: &crate::types::TurnRecord,
 ) -> Result<()> {
+    validate_terminal_with_trigger_fence_tx(tx, turn).map(|_| ())
+}
+
+pub(crate) fn validate_terminal_with_trigger_fence_tx<'a>(
+    tx: &Transaction<'_>,
+    turn: &'a crate::types::TurnRecord,
+) -> Result<(Option<&'a str>, bool)> {
     let trigger = turn
         .trigger
         .as_ref()
@@ -105,7 +139,7 @@ pub(crate) fn validate_terminal_tx(
             }
         }
     }
-    Ok(())
+    Ok((trigger, fenced))
 }
 
 pub(super) fn persist_intent_tx(
@@ -227,13 +261,7 @@ pub(crate) fn input_aborted_tx(
         return Ok(false);
     };
     let fenced = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM current_run_abort_intents i
-         WHERE i.agent_id=?1 AND i.identity_incarnation=?2 AND
-           (i.source_message_id=?3 OR EXISTS(
-             SELECT 1 FROM execution_protocol_attempts a
-             WHERE a.agent_id=i.agent_id
-               AND json_extract(a.payload_json,'$.source_message_id')=?3
-               AND json_extract(a.payload_json,'$.run_id')=i.run_id)))",
+        CURRENT_ABORT_INTENT_SQL,
         params![agent_id, incarnation, message_id],
         |row| row.get(0),
     )?;
@@ -245,18 +273,11 @@ pub(crate) fn input_aborted_tx(
     // The direct Turn match also covers records persisted before this fence
     // existed, where an operator abort settled as plain Interrupted.
     Ok(tx.query_row(
-        "SELECT EXISTS(
-           SELECT 1 FROM execution_protocol_attempts a JOIN turn_records t
-             ON t.agent_id=a.agent_id
-               AND t.turn_id=json_extract(a.payload_json,'$.turn_id')
-           WHERE a.agent_id=?1
-             AND json_extract(a.payload_json,'$.source_message_id')=?2
-             AND json_extract(t.payload_json,'$.terminal.reason')='operator_aborted'
-             AND json_extract(t.payload_json,'$.terminal.kind') IN ('interrupted','aborted'))",
+        HISTORICAL_ABORTED_TURN_SQL,
         params![agent_id, message_id],
         |row| row.get(0),
     )? || tx.query_row(
-        HISTORICAL_ABORTED_TURN_SQL,
+        HISTORICAL_ABORTED_ATTEMPT_TURN_SQL,
         params![agent_id, message_id],
         |row| row.get(0),
     )?)

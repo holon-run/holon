@@ -379,21 +379,59 @@ fn abort_schema_replay_preserves_existing_intents_and_indexes() -> Result<()> {
 fn historical_abort_lookup_seeks_only_indexed_candidates() -> Result<()> {
     let f = Fixture::new()?;
     let connection = f.db().connection()?;
-    let plan = connection
+    for (label, sql) in [
+        (
+            "historical_turn",
+            super::current_run_abort::HISTORICAL_ABORTED_TURN_SQL,
+        ),
+        (
+            "historical_attempt_turn",
+            super::current_run_abort::HISTORICAL_ABORTED_ATTEMPT_TURN_SQL,
+        ),
+    ] {
+        let plan = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(params![f.scope.agent_id, f.source.message_id], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let t_pos = plan
+            .iter()
+            .position(|detail| {
+                detail.contains("SEARCH t USING INDEX idx_turn_records_operator_abort_candidates")
+                    && detail.contains("agent_id=?")
+            })
+            .with_context(|| {
+                format!("{label} must seek idx_turn_records_operator_abort_candidates: {plan:?}")
+            })?;
+        if let Some(a_pos) = plan
+            .iter()
+            .position(|detail| detail.contains("execution_protocol_attempts"))
+        {
+            assert!(
+                t_pos < a_pos,
+                "{label} must probe the sparse operator-abort turn index before execution_protocol_attempts: {plan:?}"
+            );
+        }
+    }
+
+    let intent_plan = connection
         .prepare(&format!(
             "EXPLAIN QUERY PLAN {}",
-            super::current_run_abort::HISTORICAL_ABORTED_TURN_SQL
+            super::current_run_abort::CURRENT_ABORT_INTENT_SQL
         ))?
-        .query_map(params![f.scope.agent_id, f.source.message_id], |row| {
-            row.get::<_, String>(3)
-        })?
+        .query_map(
+            params![f.scope.agent_id, 1i64, f.source.message_id],
+            |row| row.get::<_, String>(3),
+        )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     assert!(
-        plan.iter().any(|detail| {
-            detail.contains("SEARCH t USING INDEX idx_turn_records_operator_abort_candidates")
+        intent_plan.iter().any(|detail| {
+            detail.contains("SEARCH i USING INDEX")
                 && detail.contains("agent_id=?")
+                && detail.contains("identity_incarnation=?")
         }),
-        "historical abort lookup must seek only abort/corrupt candidates: {plan:?}"
+        "active abort intent lookup must seek current_run_abort_intents by (agent_id, identity_incarnation): {intent_plan:?}"
     );
     Ok(())
 }
@@ -928,5 +966,142 @@ fn abort_ack_fences_a_prepared_late_completion_from_restoring_running_state() ->
     assert!(f
         .db()
         .operator_aborted_input(&f.scope.agent_id, &f.source.message_id)?);
+    Ok(())
+}
+
+#[test]
+fn historical_attempt_turn_abort_fence_and_scoped_projections_avoid_full_payload_scans(
+) -> Result<()> {
+    let f = Fixture::new()?;
+
+    // 1. Historical operator-aborted Turn linked to a live-input message solely
+    //    via `execution_protocol_attempts` (with `current_run_abort_intents` empty)
+    //    must still fence that exact message while leaving unrelated inputs unfenced.
+    f.db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO turn_records (
+                turn_id, agent_id, turn_index, terminal_kind, created_at, completed_at, payload_json
+             ) VALUES (?1, ?2, 99, 'aborted', ?3, ?3, ?4)",
+            params![
+                "turn-hist-attempt-only",
+                f.scope.agent_id,
+                "2026-12-23T00:00:00Z",
+                serde_json::json!({
+                    "turn_id": "turn-hist-attempt-only",
+                    "agent_id": f.scope.agent_id,
+                    "turn_index": 99,
+                    "terminal": {
+                        "kind": "aborted",
+                        "reason": "operator_aborted",
+                        "completed_at": "2026-12-23T00:00:00Z",
+                        "duration_ms": 0
+                    },
+                    "input_message_ids": [],
+                    "tool_execution_ids": [],
+                    "produced_brief_ids": [],
+                    "created_at": "2026-12-23T00:00:00Z"
+                })
+                .to_string(),
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO execution_protocol_attempts (
+                agent_id, attempt_id, lifecycle_state, source_identity_json,
+                source_generation, payload_json
+             ) VALUES (?1, 'attempt-hist-live-msg', 'interrupted', '{}', 1, ?2)",
+            params![
+                f.scope.agent_id,
+                serde_json::json!({
+                    "turn_id": "turn-hist-attempt-only",
+                    "source_message_id": "msg-attached-via-attempt"
+                })
+                .to_string(),
+            ],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(f.count("current_run_abort_intents")?, 0);
+    assert!(f
+        .db()
+        .operator_aborted_input(&f.scope.agent_id, "msg-attached-via-attempt")?);
+    assert!(!f
+        .db()
+        .operator_aborted_input(&f.scope.agent_id, "msg-never-aborted")?);
+
+    // 2. Scoped `AppStorage::latest_all_task_records` must query only the
+    //    target agent (`owner_agent_id = ?1`) rather than scanning/decoding
+    //    every agent's `tasks.payload_json`.
+    let t1 = crate::types::TaskRecord {
+        id: "task-owned-1".into(),
+        agent_id: f.scope.agent_id.clone(),
+        kind: crate::types::TaskKind::CommandTask,
+        status: crate::types::TaskStatus::Completed,
+        created_at: f.at,
+        updated_at: f.at,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("owned 1".into()),
+        detail: None,
+        recovery: None,
+    };
+    f.db().transaction(|tx| {
+        super::repositories::upsert_task_tx(tx, &t1)?;
+        tx.execute(
+            "INSERT INTO tasks (
+                task_id, owner_agent_id, kind, status, revision, created_at, updated_at, payload_json
+             ) VALUES ('task-foreign-corrupt', 'other-agent', 'command_task', 'completed', 1,
+                       '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z', '{corrupt-foreign-json')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let storage_dir = tempfile::tempdir()?;
+    let scoped_storage = crate::storage::AppStorage::new_for_agent(
+        storage_dir.path(),
+        f.scope.agent_id.clone(),
+        f.db().clone(),
+    )?;
+    let owned_tasks = scoped_storage.latest_all_task_records(usize::MAX)?;
+    assert_eq!(
+        owned_tasks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["task-owned-1"]
+    );
+
+    // 3. `ExecutionRootRepository::latest_all_file_roots` projects scalar
+    //    columns without touching or decoding `execution_root_entries.payload_json`.
+    f.db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO execution_root_entries (
+                execution_root_id, workspace_id, filesystem_path, root_kind,
+                created_at, removed_at, payload_json
+             ) VALUES
+                ('root-live', 'ws-1', '/tmp/ws-1', 'canonical_root', '2026-12-23T00:00:01Z', NULL, '{unread-payload'),
+                ('root-removed', 'ws-1', '/tmp/ws-1-wt', 'git_worktree_root', '2026-12-23T00:00:02Z', '2026-12-23T01:00:00Z', '{unread-payload')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let file_roots = f.db().execution_root_entries().latest_all_file_roots()?;
+    let live_root = file_roots
+        .iter()
+        .find(|r| r.execution_root_id == "root-live")
+        .context("live root")?;
+    assert!(!live_root.removed);
+    assert_eq!(
+        live_root.kind,
+        crate::system::WorkspaceProjectionKind::CanonicalRoot
+    );
+    let removed_root = file_roots
+        .iter()
+        .find(|r| r.execution_root_id == "root-removed")
+        .context("removed root")?;
+    assert!(removed_root.removed);
+    assert_eq!(
+        removed_root.kind,
+        crate::system::WorkspaceProjectionKind::GitWorktreeRoot
+    );
     Ok(())
 }
