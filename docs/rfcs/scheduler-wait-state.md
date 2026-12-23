@@ -300,7 +300,9 @@ Rules:
   responses, preserve the pending intent and resume execution; only an
   operator-facing `AgentResponse` can supply the final report.
   `WaitFor`, `CompleteWorkItem`, `PickWorkItem` and legacy `Sleep` remain
-  unavailable while that terminal intent is pending. Empty final text or a
+  listed in the provider request for tool-prefix byte stability, but are
+  intercepted and not accepted while that terminal intent is pending. Empty
+  final text or a
   conflicting terminal tool call receives at most one corrective retry.
   General loop budgets, cancellation and normal capability checks still apply.
   `silent` performs no follow-up model round and publishes no new Brief. It
