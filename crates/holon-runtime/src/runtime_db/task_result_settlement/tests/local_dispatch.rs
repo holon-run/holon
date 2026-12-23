@@ -1487,8 +1487,8 @@ fn paused_provider_dispatch_rejected_row_is_reconciled_only_by_strict_reconcilia
 }
 
 #[test]
-fn cleanup_predicate_rejects_missing_or_mismatched_admission_attempt() {
-    for corruption in ["missing_source", "mismatched_source"] {
+fn cleanup_predicate_rejects_record_to_attempt_identity_corruption() {
+    for corruption in ["missing_activation", "missing_attempt", "mismatched_source"] {
         let (_dir, db, original, command, execution) = fixture();
         db.transitions()
             .commit_queue_terminal(&command, &execution, None, &[], None)
@@ -1496,28 +1496,37 @@ fn cleanup_predicate_rejects_missing_or_mismatched_admission_attempt() {
         let parked = latest(&db, &original);
 
         db.transaction(|tx| {
-            let payload: String = tx.query_row(
-                "SELECT payload_json FROM execution_protocol_attempts
-                 WHERE agent_id = ?1 AND attempt_id = ?2",
-                [&parked.agent_id, parked.activation_id.as_deref().unwrap()],
-                |row| row.get(0),
-            )?;
-            let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
-            payload["source_message_id"] = if corruption == "missing_source" {
-                serde_json::Value::Null
+            if corruption == "missing_activation" {
+                let mut missing = parked.clone();
+                missing.activation_id = None;
+                update_tx(tx, &missing)?;
+            } else if corruption == "missing_attempt" {
+                let mut missing = parked.clone();
+                missing.activation_id = Some("missing-attempt".into());
+                update_tx(tx, &missing)?;
             } else {
-                serde_json::json!("different-message")
-            };
-            tx.execute(
-                "UPDATE execution_protocol_attempts
-                 SET payload_json = ?3
-                 WHERE agent_id = ?1 AND attempt_id = ?2",
-                rusqlite::params![
-                    parked.agent_id,
-                    parked.activation_id.as_deref().unwrap(),
-                    serde_json::to_string(&payload)?,
-                ],
-            )?;
+                // Keep the rejected attempt's witness untouched. Point the
+                // record at a separate, settled attempt with another source.
+                let payload: String = tx.query_row(
+                    "SELECT payload_json FROM execution_protocol_attempts
+                     WHERE agent_id = ?1 AND attempt_id = ?2",
+                    [&parked.agent_id, parked.activation_id.as_deref().unwrap()],
+                    |row| row.get(0),
+                )?;
+                let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
+                payload["attempt_id"] = serde_json::json!("other-attempt");
+                payload["source_message_id"] = serde_json::json!("different-message");
+                tx.execute(
+                    "INSERT INTO execution_protocol_attempts (
+                       agent_id, attempt_id, lifecycle_state, source_identity_json,
+                       source_generation, recovery_of_attempt_id, terminal_outcome_id, payload_json
+                     ) VALUES (?1, 'other-attempt', 'settled', '{}', 1, NULL, NULL, ?2)",
+                    rusqlite::params![parked.agent_id, serde_json::to_string(&payload)?],
+                )?;
+                let mut mismatched = parked.clone();
+                mismatched.activation_id = Some("other-attempt".into());
+                update_tx(tx, &mismatched)?;
+            }
             assert!(
                 !super::super::super::task_result_settlement::final_cleanup_reconcilable_tx(
                     tx,
@@ -1528,6 +1537,112 @@ fn cleanup_predicate_rejects_missing_or_mismatched_admission_attempt() {
             Ok(())
         })
         .unwrap();
+    }
+}
+
+#[test]
+fn bounded_repair_settles_matching_rows_and_retains_mismatched_ones() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    let parked = latest(&db, &original);
+    let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+
+    let report = db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::repair_provider_dispatch_rejected_tx(
+                tx, "agent-a", 32, now,
+            )
+        })
+        .unwrap();
+    assert_eq!(report.settled, vec![parked.result_identity.clone()]);
+    assert!(report.retained.is_empty());
+    assert_eq!(
+        latest(&db, &original).state,
+        TaskResultSettlementState::Settled
+    );
+
+    // Each malformed candidate is selected by the bounded scan but retained
+    // by the strict predicate: agent, durable task, latest row, and attempt
+    // identity mismatches must never be converted to a terminal settlement.
+    for corruption in ["agent", "task", "latest", "attempt", "cas"] {
+        let (_dir, db, original, command, execution) = fixture();
+        db.transitions()
+            .commit_queue_terminal(&command, &execution, None, &[], None)
+            .unwrap();
+        let parked = latest(&db, &original);
+        let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+        db.transaction(|tx| {
+            match corruption {
+                "agent" => {
+                    let payload: String = tx.query_row(
+                        "SELECT payload_json FROM execution_protocol_attempts
+                         WHERE agent_id = ?1 AND attempt_id = ?2",
+                        [&parked.agent_id, parked.activation_id.as_deref().unwrap()],
+                        |row| row.get(0),
+                    )?;
+                    let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
+                    payload["agent_id"] = serde_json::json!("agent-b");
+                    tx.execute(
+                        "UPDATE execution_protocol_attempts SET payload_json = ?3
+                         WHERE agent_id = ?1 AND attempt_id = ?2",
+                        rusqlite::params![
+                            parked.agent_id,
+                            parked.activation_id.as_deref().unwrap(),
+                            serde_json::to_string(&payload)?,
+                        ],
+                    )?;
+                }
+                "task" => {
+                    let mut mismatched = parked.clone();
+                    mismatched.task_id = "different-task".into();
+                    update_tx(tx, &mismatched)?;
+                }
+                "latest" => {
+                    // The settlement table has one row per message. Move this
+                    // row to another message identity so the original
+                    // message no longer resolves to the latest settlement.
+                    let mut mismatched = parked.clone();
+                    mismatched.message_id = "different-message".into();
+                    update_tx(tx, &mismatched)?;
+                }
+                "attempt" => {
+                    let mut mismatched = parked.clone();
+                    mismatched.activation_id = Some("missing-attempt".into());
+                    update_tx(tx, &mismatched)?;
+                }
+                "cas" => {
+                    // The scan has selected this row, but the conditional
+                    // settlement update loses its compare-and-set race.
+                    tx.execute_batch(
+                        "CREATE TEMP TRIGGER suppress_repair_update
+                         BEFORE UPDATE OF state ON main.task_result_settlements
+                         WHEN OLD.state = 'caller_admitted'
+                           AND OLD.deferred_reason = 'provider_dispatch_rejected'
+                         BEGIN
+                           SELECT RAISE(IGNORE);
+                         END;",
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let report = db
+            .transaction(|tx| {
+                super::super::super::task_result_settlement::repair_provider_dispatch_rejected_tx(
+                    tx, "agent-a", 32, now,
+                )
+            })
+            .unwrap();
+        assert!(report.settled.is_empty(), "{corruption}");
+        assert!(!report.retained.is_empty(), "{corruption}");
+        assert_eq!(
+            latest(&db, &original).state,
+            TaskResultSettlementState::CallerAdmitted
+        );
     }
 }
 

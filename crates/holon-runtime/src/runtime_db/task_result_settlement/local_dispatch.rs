@@ -510,3 +510,44 @@ pub(crate) fn final_cleanup_reconcile_row_tx(
         now,
     )
 }
+
+/// Bounded, idempotent repair of legacy paused rows for one target agent.
+/// Never touches active/recoverable rows; returns settled identities and
+/// blockers retained because they do not satisfy the strict predicate.
+pub(crate) struct ProviderDispatchRepairReport {
+    pub settled: Vec<String>,
+    pub retained: Vec<String>,
+}
+
+pub(crate) fn repair_provider_dispatch_rejected_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> Result<ProviderDispatchRepairReport> {
+    let mut statement = tx.prepare(
+        "SELECT result_identity FROM task_result_settlements
+         WHERE agent_id = ?1 AND state = 'caller_admitted'
+           AND recovery_paused_at IS NOT NULL
+           AND deferred_reason = 'provider_dispatch_rejected'
+           AND next_recheck_at IS NULL
+         ORDER BY created_at ASC, result_identity ASC LIMIT ?2",
+    )?;
+    let rows: Vec<String> = statement
+        .query_map(params![agent_id, limit as i64], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(statement);
+    let mut report = ProviderDispatchRepairReport {
+        settled: Vec::new(),
+        retained: Vec::new(),
+    };
+    for identity in rows {
+        if reconcile_provider_dispatch_rejected_tx(tx, agent_id, &identity, "bounded_repair", now)?
+        {
+            report.settled.push(identity);
+        } else {
+            report.retained.push(identity);
+        }
+    }
+    Ok(report)
+}
