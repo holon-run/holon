@@ -23,8 +23,8 @@ use crate::{
         CapturedHistory,
     },
     planner::{
-        plan_context_with_compact_fallback, ContextCandidate, ContextCandidatePolicy, ContextPlan,
-        ContextPlanOutcome, DropTier, RetentionPriority,
+        plan_context_with_budget_fallback, ContextBudgetFallback, ContextCandidate,
+        ContextCandidatePolicy, ContextPlan, ContextPlanOutcome, DropTier, RetentionPriority,
     },
     projection_eval::{
         ProjectionEvidenceIndex, ProjectionEvidenceRef, ProjectionEvidenceRole, ProjectionOwner,
@@ -444,8 +444,8 @@ pub fn assemble_context(
         current_work_item,
         recent_turns_budget,
     ) {
-        // Render the compact (128-token) candidate lazily inside the planner
-        // only when the full recent_turns section does not fit remaining budget.
+        // Reproject recent_turns lazily inside the planner against the actual
+        // remaining budget when the full section does not fit.
         candidates.push(context_candidate(
             turn_section("recent_turns", content),
             None,
@@ -556,25 +556,60 @@ pub fn assemble_context(
     let admission_tokens = config
         .prompt_budget_estimated_tokens
         .saturating_sub(pinned_tokens);
-    let plan = plan_context_with_compact_fallback(
+    let recent_turns_section_overhead =
+        estimate_section_tokens(&turn_section("recent_turns", String::new()));
+    let render_recent_turns_for_budget = |target_section_budget: usize| -> Option<PromptSection> {
+        let content_budget = target_section_budget.saturating_sub(recent_turns_section_overhead);
+        let section = render_captured_turns(
+            observations,
+            turn_records,
+            messages,
+            briefs,
+            tools,
+            transcript,
+            current_message,
+            current_work_item,
+            content_budget,
+        )
+        .map(|content| turn_section("recent_turns", content))?;
+        let allocated = estimate_section_tokens(&section);
+        if allocated <= target_section_budget {
+            return Some(section);
+        }
+        // Account for any slight overshoot from inter-turn newline joining so
+        // intermediate reprojection fits within the target section budget.
+        let retry_budget = content_budget.saturating_sub(allocated - target_section_budget);
+        render_captured_turns(
+            observations,
+            turn_records,
+            messages,
+            briefs,
+            tools,
+            transcript,
+            current_message,
+            current_work_item,
+            retry_budget,
+        )
+        .map(|content| turn_section("recent_turns", content))
+        .filter(|retried| estimate_section_tokens(retried) <= target_section_budget)
+    };
+    let plan = plan_context_with_budget_fallback(
         candidates,
         config.prompt_budget_estimated_tokens,
-        |candidate_id| {
+        |candidate_id, remaining_budget| {
             if candidate_id != "recent_turns" {
                 return None;
             }
-            render_captured_turns(
-                observations,
-                turn_records,
-                messages,
-                briefs,
-                tools,
-                transcript,
-                current_message,
-                current_work_item,
-                recent_turns_compact_budget,
+            if remaining_budget > recent_turns_compact_budget {
+                if let Some(section) = render_recent_turns_for_budget(remaining_budget) {
+                    return Some(ContextBudgetFallback::Truncated(section));
+                }
+            }
+            Some(
+                render_recent_turns_for_budget(recent_turns_compact_budget)
+                    .map(ContextBudgetFallback::Compact)
+                    .unwrap_or(ContextBudgetFallback::Omit),
             )
-            .map(|content| turn_section("recent_turns", content))
         },
     )?;
     if let Some((turn_section, later_non_turn)) =
