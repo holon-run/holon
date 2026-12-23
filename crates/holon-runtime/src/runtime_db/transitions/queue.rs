@@ -462,12 +462,25 @@ impl RuntimeTransitionRepository<'_> {
         let _evidence_validation_stage =
             crate::diagnostics::attribution::QUEUE_BUSINESS_EVIDENCE_VALIDATION.start();
         self.validate_input_scope_tx(tx, &command.agent_id)?;
-        if let Some(turn) = &command.turn_record {
-            db::current_run_abort::validate_terminal_tx(tx, turn)?;
-        }
+        let validated_turn_trigger = if let Some(turn) = &command.turn_record {
+            Some(db::current_run_abort::validate_terminal_with_trigger_fence_tx(tx, turn)?)
+        } else {
+            None
+        };
         if command.operation == QueueOperation::Settle {
             let record = queue_mutation_record(&command.mutation);
-            if db::current_run_abort::input_aborted_tx(tx, &command.agent_id, &record.message_id)? {
+            // If `validate_terminal_with_trigger_fence_tx` already proved `fenced == false`
+            // for this exact trigger message on the same transaction, `input_aborted_tx`
+            // was already evaluated as `false`; skip repeating the lookup.
+            let aborted = match validated_turn_trigger {
+                Some((Some(trigger_msg_id), false)) if trigger_msg_id == record.message_id => false,
+                _ => db::current_run_abort::input_aborted_tx(
+                    tx,
+                    &command.agent_id,
+                    &record.message_id,
+                )?,
+            };
+            if aborted {
                 anyhow::ensure!(
                     matches!(
                         &command.mutation,

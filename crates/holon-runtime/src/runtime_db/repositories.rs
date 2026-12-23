@@ -1242,6 +1242,49 @@ impl ExecutionRootEntryRepository<'_> {
                 .collect()
         })
     }
+
+    /// Project lightweight `FileRoot` metadata from normalized scalar columns
+    /// without reading or JSON-decoding `payload_json`.
+    pub fn latest_all_file_roots(&self) -> Result<Vec<crate::system::FileRoot>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT execution_root_id, workspace_id, filesystem_path, root_kind,
+                        removed_at IS NOT NULL
+                 FROM execution_root_entries
+                 ORDER BY created_at ASC, execution_root_id ASC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })?;
+            let mut roots = Vec::new();
+            for row in rows {
+                let (execution_root_id, workspace_id, filesystem_path, root_kind_raw, removed) =
+                    row?;
+                let kind = match root_kind_raw.as_str() {
+                    "canonical_root" => crate::system::WorkspaceProjectionKind::CanonicalRoot,
+                    "git_worktree_root" => crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
+                    other => serde_json::from_value(serde_json::Value::String(other.to_owned()))
+                        .with_context(|| {
+                            format!("decoding execution_root_entries.root_kind: {other}")
+                        })?,
+                };
+                roots.push(crate::system::FileRoot {
+                    workspace_id,
+                    execution_root_id,
+                    filesystem_path: std::path::PathBuf::from(filesystem_path),
+                    kind,
+                    removed,
+                });
+            }
+            Ok(roots)
+        })
+    }
 }
 
 pub(crate) struct IdentityRenameFacts {
