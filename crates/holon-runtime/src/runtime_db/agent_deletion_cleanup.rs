@@ -863,6 +863,35 @@ mod workspace_resume;
 #[path = "agent_deletion_cleanup/worktree_resolution.rs"]
 mod worktree_resolution;
 
+/// Unlike the coordinator's boolean probe, recreation cannot treat a read
+/// failure or an ambiguous owner as permission to start cleanup.
+pub(super) fn recreation_needs_repair_tx(
+    tx: &Transaction<'_>,
+    tombstone: &AgentIdentityRecord,
+) -> Result<bool> {
+    let agent_id = &tombstone.agent_id;
+    let current = fenced_identity_tx(tx, agent_id, tombstone.incarnation)
+        .context("cannot verify deleted incarnation")?;
+    ensure!(
+        current.status == AgentRegistryStatus::Deleted && current.revision == tombstone.revision,
+        "deleted identity changed before cleanup admission"
+    );
+    if let Some(proof) = proof_tx(tx, agent_id).context("cannot read private history proof")? {
+        ensure!(
+            proof.incarnation == current.incarnation,
+            "private history proof belongs to a different incarnation"
+        );
+        if proof.purged {
+            ensure!(proof.settled, "inconsistent private history proof");
+            return Ok(false);
+        }
+    }
+    assert_safe_ownership_tx(tx, agent_id)
+        .and_then(|()| assert_payload_ownership_tx(tx, agent_id))
+        .context("cannot verify private history ownership")?;
+    Ok(true)
+}
+
 /// True when this incarnation's cleanup proof already settled execution and
 /// purged private history. A cleanup repair in this state must not replay
 /// settlement writers; re-purging residue is the only remaining work.
