@@ -4085,14 +4085,17 @@ impl RuntimeHandle {
             stop_after_abort: request.mode == CurrentRunAbortMode::StopAfterAbort,
             requested_at: self.now(),
         };
+        // The abort intent ends the run, not the Turn. Its producer still
+        // needs the original execution binding to settle the queue terminal.
         match request.mode {
             CurrentRunAbortMode::StopAfterAbort => {
-                scheduler::apply_stop_projection(&mut guard.state);
+                scheduler::apply_stop_status_projection(&mut guard.state);
             }
             // Turn-scoped interrupt: the agent stays awake so the operator can
             // immediately submit the next prompt without a lifecycle start.
             CurrentRunAbortMode::IdleAfterAbort => {
-                scheduler::apply_idle_projection(&mut guard.state, &self.inner.storage)?;
+                scheduler::apply_idle_status_projection(&mut guard.state, &self.inner.storage)?;
+                guard.state.current_run_id = None;
             }
         }
         guard.defer_abort_current_run("operator_aborted");

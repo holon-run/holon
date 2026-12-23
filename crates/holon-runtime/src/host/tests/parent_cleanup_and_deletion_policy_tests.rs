@@ -1722,7 +1722,26 @@ async fn default_runtime_settled(host: &RuntimeHost) -> RuntimeHandle {
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
-    let (_home, host) = test_host();
+    #[derive(Default)]
+    struct ProducerGate {
+        started: Notify,
+        release: Notify,
+        armed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AgentProvider for ProducerGate {
+        async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            StubProvider::new("done").complete_turn(request).await
+        }
+    }
+
+    let gate = Arc::new(ProducerGate::default());
+    let (_home, host) = test_host_with_provider(gate.clone());
     let parent = default_runtime_settled(&host).await;
     let parent_id = agent_summary_settled(&parent)
         .await
@@ -1744,6 +1763,58 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         .await
         .unwrap();
     let task = wait_for_terminal_task(&parent, &created.task_handle.task_id).await;
+    let before = parent.task_output(&task.id, false, 0).await.unwrap();
+    let old = host
+        .try_get_loaded_runtime(&created.agent_id)
+        .await
+        .unwrap();
+    // Keep the invocation result independent of the command. A settled
+    // Turn cannot own new tasks, so start a separate producer Turn.
+    gate.armed.store(true, Ordering::SeqCst);
+    old.enqueue(MessageEnvelope::new(
+        &created.agent_id,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "produce retained command output".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+        .await
+        .unwrap();
+    let command = old
+        .schedule_command_task(
+            "produce retained command output".into(),
+            crate::types::CommandTaskSpec {
+                cmd: "read -r line && printf 'retained command output'".into(),
+                workdir: None,
+                shell: None,
+                login: false,
+                tty: false,
+                yield_time_ms: 100,
+                max_output_tokens: None,
+                accepts_input: true,
+                terminal_reentry: true,
+            },
+            AuthorityClass::RuntimeInstruction,
+        )
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    // Release the command only after its producer delivered a brief.
+    wait_for_agent_inputs_settled(&old).await;
+    let delivered_briefs = old.storage().read_recent_briefs(10).unwrap();
+    assert!(delivered_briefs.iter().any(|brief| {
+        command.detail.as_ref().unwrap()["parent_turn_id"] == json!(brief.turn_id)
+    }));
+    assert!(old.task_input(&command.id, "release\n").await.unwrap().accepted_input);
     let detail = task.detail.as_ref().unwrap();
     let admitted_source = host
         .runtime_db()
@@ -1803,36 +1874,12 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
             None
         );
     };
-    let before = parent.task_output(&task.id, false, 0).await.unwrap();
-    let old = host
-        .try_get_loaded_runtime(&created.agent_id)
-        .await
-        .unwrap();
-    let delivered_briefs = old.storage().read_recent_briefs(10).unwrap();
     // Use the runtime writers, not just an output_path database reference.
     let artifact = old
         .persist_tool_text_artifact("cleanup-result", "tool output")
         .await
         .unwrap();
     assert!(std::path::Path::new(&artifact).is_file());
-    let command = old
-        .schedule_command_task(
-            "produce retained command output".into(),
-            crate::types::CommandTaskSpec {
-                cmd: "printf 'retained command output'".into(),
-                workdir: None,
-                shell: None,
-                login: false,
-                tty: false,
-                yield_time_ms: 100,
-                max_output_tokens: None,
-                accepts_input: false,
-                terminal_reentry: true,
-            },
-            AuthorityClass::RuntimeInstruction,
-        )
-        .await
-        .unwrap();
     let command = wait_for_terminal_task(&old, &command.id).await;
     assert_eq!(command.status, TaskStatus::Completed);
     assert!(host
@@ -1916,13 +1963,8 @@ async fn parent_cleanup_exits_runtime_and_preserves_parent_result() {
         state.last_turn_terminal.unwrap().reason.as_deref(),
         Some("reducer_only/parent_turn_already_delivered")
     );
-    assert!(matches!(
-        state
-            .current_execution_binding
-            .unwrap()
-            .admission_provenance,
-        Some(crate::types::ExecutionAdmissionProvenance::Canonical { .. })
-    ));
+    assert!(state.current_turn_id.is_none());
+    assert!(state.current_execution_binding.is_none());
     assert_ne!(created.agent_id, parent_id);
     let settlement = host
         .runtime_db()

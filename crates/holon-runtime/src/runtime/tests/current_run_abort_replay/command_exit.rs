@@ -123,6 +123,19 @@ async fn foreground_exit(spawned: bool, race: Race) {
     let at_commit = matches!(race, Race::AbortAtCommit | Race::StopAtCommit);
     if race == Race::AbortBeforeCapture {
         abort_run(&runtime, CurrentRunAbortMode::IdleAfterAbort).await;
+        // The producer is still paused: abort ended the run but must not
+        // discard the identity needed to capture the settlement fence.
+        let pending = runtime.agent_state().await.unwrap();
+        assert!(pending.current_run_id.is_none());
+        assert_eq!(pending.current_turn_id.as_deref(), Some(turn_id.as_str()));
+        assert_eq!(
+            pending.current_turn_work_item_id,
+            active.current_turn_work_item_id
+        );
+        assert_eq!(
+            pending.current_execution_binding,
+            active.current_execution_binding
+        );
     } else if at_commit {
         *runtime
             .inner
@@ -210,10 +223,16 @@ async fn foreground_exit(spawned: bool, race: Race) {
         .is_err());
     assert_eq!(counter(), expected);
     let mut idle = runtime.agent_state().await.unwrap();
+    assert!(idle.current_turn_id.is_none());
+    assert!(idle.current_turn_work_item_id.is_none());
+    assert!(idle.current_execution_binding.is_none());
+    let settled_id = input_turn_id(&runtime, &next);
     assert_eq!(
-        idle.current_turn_id.as_deref(),
-        Some(input_turn_id(&runtime, &next).as_str())
+        idle.last_turn_terminal.as_ref().unwrap().turn_id,
+        settled_id
     );
+    // Older idle snapshots may still project their last settled Turn.
+    idle.current_turn_id = Some(settled_id);
     assert_eq!(
         scheduler_executor::SchedulerDecisionExecutor::unsettled_turn_id(&idle),
         None

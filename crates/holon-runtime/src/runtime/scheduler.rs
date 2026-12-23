@@ -441,10 +441,16 @@ pub(crate) fn apply_start_projection(state: &mut AgentState) {
     state.current_run_id = None;
 }
 
+#[cfg(test)]
 pub(crate) fn apply_stop_projection(state: &mut AgentState) {
+    apply_stop_status_projection(state);
+    clear_active_execution_projection(state);
+}
+
+/// Stop accepting work without forgetting the Turn still owed an abort terminal.
+pub(crate) fn apply_stop_status_projection(state: &mut AgentState) {
     state.status = AgentStatus::Stopped;
     state.current_run_id = None;
-    clear_active_execution_projection(state);
     state.sleeping_until = None;
     state.pending_wake_hint = None;
     if let Some(batch) = state.inbox_wake.as_mut() {

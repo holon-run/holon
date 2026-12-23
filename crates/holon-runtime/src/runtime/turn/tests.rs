@@ -107,11 +107,18 @@ async fn provider_and_reducer_terminals_keep_the_runtime_clock_and_durable_termi
         };
         // Provider failures settle with their Brief in the queue transaction.
         let persist = kind != TurnTerminalKind::DeferredToFallback;
+        // Build both alternatives while the dispatch is still active.
+        // Persisting the provider terminal releases the execution binding.
+        let reducer = runtime
+            .build_reducer_only_terminal_transition("reducer_only/clock_test", false)
+            .await
+            .unwrap();
         let terminal = runtime
             .persist_turn_terminal_record(kind, None, no_brief_reason, 0, None, persist)
             .await
             .unwrap();
         assert_eq!(terminal.completed_at, at);
+        assert_eq!(reducer.terminal.turn_id, terminal.turn_id);
         if persist {
             let stored = runtime
                 .storage()
@@ -124,10 +131,6 @@ async fn provider_and_reducer_terminals_keep_the_runtime_clock_and_durable_termi
                 "terminal persistence must not silently retain a nonterminal Turn"
             );
         }
-        let reducer = runtime
-            .build_reducer_only_terminal_transition("reducer_only/clock_test", false)
-            .await
-            .unwrap();
         assert_eq!(reducer.terminal.completed_at, at);
         assert_eq!(
             reducer.turn_record.terminal.as_ref(),

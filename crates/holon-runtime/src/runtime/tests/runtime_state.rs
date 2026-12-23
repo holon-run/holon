@@ -2696,7 +2696,14 @@ async fn provider_recovery_work_item_scoped_request_pins_source_outside_owner_wi
         )
         .await
         .unwrap();
-    runtime.pick_work_item(other.id.clone()).await.unwrap();
+    // Model unrelated focus, not a yield: once the failed Turn has settled,
+    // picking another runnable WorkItem would suspend the recovery source.
+    {
+        let mut guard = runtime.begin_mutation().await.unwrap();
+        assert!(guard.state.current_execution_binding.is_none());
+        guard.state.current_work_item_id = Some(other.id.clone());
+        guard.persist_state(&runtime.inner.storage).await.unwrap();
+    }
     let other_before = runtime.latest_work_item(&other.id).await.unwrap().unwrap();
     // Fill more than the scoped window as well as the agent history window.
     for index in 100..135 {
@@ -15252,10 +15259,8 @@ async fn authoritative_completion_cancels_active_child_wait_and_resumes_parent()
         agent.current_work_item_id.as_deref(),
         Some(parent.id.as_str())
     );
-    assert_eq!(
-        agent.current_turn_work_item_id.as_deref(),
-        Some(parent.id.as_str())
-    );
+    assert!(agent.current_turn_work_item_id.is_none());
+    assert!(agent.current_execution_binding.is_none());
 }
 
 #[cfg(holon_lib_test_shard = "a")]
@@ -23845,6 +23850,7 @@ async fn unbound_task_result_reduces_without_model_reentry() {
     let scheduler_executor::RunLoopPoll::Message(scheduled) = poll else {
         panic!("unbound terminal task result should be reducer-only");
     };
+    let claimed_run_id = scheduled.running_state.current_run_id.unwrap();
     assert_eq!(scheduled.message.id, message.id);
     assert_eq!(
         scheduled.scheduler_decision.kind,
@@ -23865,14 +23871,23 @@ async fn unbound_task_result_reduces_without_model_reentry() {
         .unwrap();
 
     assert_eq!(provider.call_count().await, 0);
-    let binding = runtime
-        .agent_state()
-        .await
+    let state = runtime.agent_state().await.unwrap();
+    assert!(state.current_execution_binding.is_none());
+    assert!(state.current_turn_id.is_none());
+    let reduced = runtime
+        .storage()
+        .read_turn_by_id(&state.last_turn_terminal.unwrap().turn_id)
         .unwrap()
-        .current_execution_binding
-        .expect("reducer-only turn should retain its turn binding");
-    assert!(binding.activation_id.is_none());
-    assert!(binding.admission_provenance.is_none());
+        .unwrap();
+    assert!(reduced.input_message_ids.contains(&message.id));
+    assert_eq!(
+        reduced.owner,
+        Some(crate::types::TurnOwner::AgentLifecycle {
+            agent_id: "default".into(),
+        })
+    );
+    assert_eq!(reduced.attribution, Some(Default::default()));
+    assert_eq!(reduced.run_id, Some(claimed_run_id));
     let active_tasks = runtime.active_tasks(10).await.unwrap();
     assert!(!active_tasks.iter().any(|task| task.id == "task-1"));
     let events = runtime.storage().read_recent_events(100).unwrap();

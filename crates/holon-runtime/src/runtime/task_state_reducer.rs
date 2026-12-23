@@ -457,7 +457,9 @@ impl RuntimeHandle {
             (state, expected_state)
         };
         if !matches!(state.status, AgentStatus::Stopped) && state.current_run_id.is_none() {
-            scheduler::apply_idle_projection(&mut state, &self.inner.storage)?;
+            // A reducer-only dispatch has a Turn but no provider run. Task
+            // publication refreshes posture; it does not settle that Turn.
+            scheduler::apply_idle_status_projection(&mut state, &self.inner.storage)?;
         }
         let expected_wait_conditions = Vec::new();
         let wait_conditions = Vec::new();
