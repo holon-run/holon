@@ -177,7 +177,6 @@ class CatalogValidationTests(unittest.TestCase):
                 "mempool-space",
                 "moralis",
                 "nodit",
-                "notion",
                 "playwright-mcp",
                 "slack",
                 "upbit-public",
