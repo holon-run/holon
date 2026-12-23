@@ -245,30 +245,32 @@ fn workspace_handoff_unsettled_tx(
         return Ok(false);
     };
     if job.phase > AgentDeletionPhase::Workspace {
-        // Handoff is behind the job; only a contradictory unsettled row blocks.
+        // Handoff is behind the job; only a contradictory unsettled row
+        // (missing `handed_off_at`) blocks. `completed_at` is set only at
+        // `Finalize`, not when Workspace handoff completes.
         if !table_exists_tx(tx, "deletion_handoffs")? {
             return Ok(false);
         }
-        let completed: Option<Option<String>> = tx
+        let handed_off: Option<Option<String>> = tx
             .query_row(
-                "SELECT completed_at FROM deletion_handoffs WHERE deletion_id = ?1",
+                "SELECT handed_off_at FROM deletion_handoffs WHERE deletion_id = ?1",
                 [job.deletion_id.as_str()],
                 |row| row.get(0),
             )
             .optional()?;
-        return Ok(matches!(completed, Some(None)));
+        return Ok(matches!(handed_off, Some(None)));
     }
     if !table_exists_tx(tx, "deletion_handoffs")? {
         return Ok(true);
     }
-    let completed: Option<Option<String>> = tx
+    let handed_off: Option<Option<String>> = tx
         .query_row(
-            "SELECT completed_at FROM deletion_handoffs WHERE deletion_id = ?1",
+            "SELECT handed_off_at FROM deletion_handoffs WHERE deletion_id = ?1",
             [job.deletion_id.as_str()],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(!matches!(completed, Some(Some(_))))
+    Ok(!matches!(handed_off, Some(Some(_))))
 }
 
 fn active_task_count_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<i64> {

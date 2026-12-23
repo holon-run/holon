@@ -469,3 +469,101 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_deletion_record_human_output_renders_quarantine_evidence() -> Result<()> {
+    let f = CliFixture::new(false).await?;
+    let db = f.host.runtime_db();
+
+    // 1. Safe-prefix Archive quarantine: concrete residue_retained=false and
+    //    AbandonDecision + retry/abandon next_action.
+    let safe_agent = "cli-quarantine-safe";
+    let _safe_id = f.host.create_named_agent(safe_agent, None).await?;
+    let (_, mut safe_job, _) = f
+        .host
+        .begin_public_agent_deletion(safe_agent, false, "operator")
+        .await?;
+    safe_job.phase = AgentDeletionPhase::Archive;
+    safe_job.attempts = 50;
+    safe_job.quarantine_force_delete(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "archive seal checksum mismatch".into(),
+        Utc::now(),
+        Some(false),
+    );
+    db.agent_deletions().update(&safe_job)?;
+    let safe_expected = safe_job
+        .quarantine
+        .as_ref()
+        .expect("safe quarantine evidence populated");
+
+    let safe_out = f
+        .cli(&["agent", "deletions", "--deletion-id", &safe_job.deletion_id])
+        .output()
+        .await?;
+    assert!(
+        safe_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&safe_out.stderr)
+    );
+    let safe_stderr = String::from_utf8_lossy(&safe_out.stderr);
+    assert!(
+        safe_stderr.contains(&format!(
+            "  quarantine: phase=Archive, failure_kind=RetryBudgetExhausted, required_input=AbandonDecision, residue_retained=false, attempts=50, next_action={}, reason=archive seal checksum mismatch",
+            safe_expected.next_action
+        )),
+        "human CLI output must render all safe-prefix quarantine evidence fields:\n{safe_stderr}"
+    );
+
+    // 2. Irreversible Home-phase quarantine: residue_retained=unknown,
+    //    RetryQuarantined required_input, and repair/retry next_action without abandon.
+    let irrev_agent = "cli-quarantine-home";
+    let _irrev_id = f.host.create_named_agent(irrev_agent, None).await?;
+    let (_, mut irrev_job, _) = f
+        .host
+        .begin_public_agent_deletion(irrev_agent, false, "operator")
+        .await?;
+    irrev_job.phase = AgentDeletionPhase::Home;
+    irrev_job.attempts = 50;
+    irrev_job.quarantine_force_delete(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "agent home is not a directory".into(),
+        Utc::now(),
+        None,
+    );
+    db.agent_deletions().update(&irrev_job)?;
+    let irrev_expected = irrev_job
+        .quarantine
+        .as_ref()
+        .expect("irreversible quarantine evidence populated");
+
+    let irrev_out = f
+        .cli(&[
+            "agent",
+            "deletions",
+            "--deletion-id",
+            &irrev_job.deletion_id,
+        ])
+        .output()
+        .await?;
+    assert!(
+        irrev_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&irrev_out.stderr)
+    );
+    let irrev_stderr = String::from_utf8_lossy(&irrev_out.stderr);
+    assert!(
+        irrev_stderr.contains(&format!(
+            "  quarantine: phase=Home, failure_kind=RetryBudgetExhausted, required_input=RetryQuarantined, residue_retained=unknown, attempts=50, next_action={}, reason=agent home is not a directory",
+            irrev_expected.next_action
+        )),
+        "human CLI output must render all irreversible quarantine evidence fields:\n{irrev_stderr}"
+    );
+    assert!(
+        !irrev_expected.next_action.contains("--resolve abandon"),
+        "irreversible Home quarantine next_action must not suggest abandon: {}",
+        irrev_expected.next_action
+    );
+
+    Ok(())
+}

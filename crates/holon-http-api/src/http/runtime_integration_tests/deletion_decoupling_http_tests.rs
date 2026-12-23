@@ -471,3 +471,288 @@ async fn policy_migration_http_preflight_and_resolve_respects_peer_control_plane
 
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn irreversible_abandon_and_deletion_repair_http_contracts() {
+    let (_home, host, tcp_app, _) = auth_host_and_apps();
+    let db = host.runtime_db();
+    let parent_a = host.config().default_agent_id.clone();
+
+    // 1. AC2 HTTP mapping: abandon past the irreversible boundary (phase == Home > Index)
+    //    returns 409 `irreversible_cleanup_started` and keeps identity in Deleting.
+    let irrev_agent = "irrev-abandon-http";
+    let _child = fixture::seed_supervised_ephemeral_child(&host, &parent_a, irrev_agent).unwrap();
+    let (_, mut irrev_job, _) = host
+        .begin_public_agent_deletion(irrev_agent, false, "operator")
+        .await
+        .unwrap();
+    irrev_job.phase = AgentDeletionPhase::Home;
+    irrev_job.status = AgentDeletionStatus::Quarantined;
+    irrev_job.last_error = Some("home cleanup failed".into());
+    db.agent_deletions().update(&irrev_job).unwrap();
+
+    for caller in [None, Some(parent_a.as_str()), Some(irrev_agent)] {
+        let (status, body) = send_json(
+            &tcp_app,
+            "POST",
+            &format!("/api/control/agents/{irrev_agent}/deletion/resolve"),
+            Some("op-secret-5602"),
+            caller,
+            Some(json!({ "decision": "abandon" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "irreversible_cleanup_started", "{body}");
+        assert_eq!(body["agent_id"], irrev_agent, "{body}");
+        assert_eq!(body["deletion_id"], irrev_job.deletion_id, "{body}");
+        assert_eq!(body["phase"], "home", "{body}");
+    }
+    let (after_id, after_job) = host.operator_agent_deletion_status(irrev_agent).unwrap();
+    assert_eq!(after_id.status, AgentRegistryStatus::Deleting);
+    assert_eq!(after_job.unwrap().status, AgentDeletionStatus::Quarantined);
+
+    // 2. AC4/AC5 HTTP repair contract across peer control-plane matrix
+    //    (no declaration, caller A, caller B): auth gate, dry-run inspection,
+    //    wrong confirmation token -> 409 stale_repair_evidence, blocked -> 409
+    //    deletion_repair_blocked, and valid apply -> 200 OK.
+    for (idx, caller) in [None, Some(parent_a.as_str()), Some("repair-http-2")]
+        .into_iter()
+        .enumerate()
+    {
+        let agent_id = format!("repair-http-{idx}");
+        let mut identity = crate::types::AgentIdentityRecord::new(
+            &agent_id,
+            crate::types::AgentKind::Child,
+            crate::types::AgentVisibility::Private,
+            crate::types::AgentOwnership::ParentSupervised,
+            crate::types::AgentProfilePreset::PrivateChild,
+            Some(parent_a.clone()),
+            Some(format!("task:spawn:{agent_id}")),
+        );
+        identity.durability = Some(crate::types::AgentDurability::Ephemeral);
+        identity.incarnation = 2;
+        identity.status = AgentRegistryStatus::Active;
+        host.append_agent_identity(&identity).unwrap();
+
+        let del_id = format!("del-repair-http-{idx}");
+        let job = crate::types::AgentDeletionJob {
+            deletion_id: del_id.clone(),
+            agent_id: agent_id.clone(),
+            mode: crate::types::AgentDeletionMode::Delete,
+            status: AgentDeletionStatus::Quarantined,
+            phase: AgentDeletionPhase::Archive,
+            requested_by: "operator".into(),
+            expected_identity_revision: identity.revision,
+            cascade_supervised_children: false,
+            archive_path: None,
+            attempts: 1,
+            last_error: Some("stopped".into()),
+            failure_kind: None,
+            required_input: None,
+            abandon_cleanup: None,
+            next_attempt_at: None,
+            created_at: Utc::now() - chrono::Duration::seconds(10),
+            updated_at: Utc::now() - chrono::Duration::seconds(1),
+            completed_at: None,
+            residue_verified_at: None,
+            workspace_resume: None,
+            workspace_conflict: None,
+            workspace_conflict_resolution: None,
+            workspace_reverify: None,
+            policy_migration: None,
+            force_delete_audit: None,
+            quarantine: None,
+        };
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO agent_deletion_jobs (deletion_id, agent_id, status, phase, created_at, updated_at, payload_json)
+                 VALUES (?1, ?2, 'quarantined', 'archive', ?3, ?4, ?5)",
+                rusqlite::params![
+                    &del_id,
+                    &agent_id,
+                    job.created_at.to_rfc3339(),
+                    job.updated_at.to_rfc3339(),
+                    serde_json::to_string(&job)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let repair_uri = format!("/api/control/agents/{agent_id}/deletion/repair");
+        // Missing auth -> 401
+        let (status, _) = send_json(&tcp_app, "GET", &repair_uri, None, caller, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Authorized GET dry-run -> 200 OK
+        let (status, inspect) = send_json(
+            &tcp_app,
+            "GET",
+            &repair_uri,
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{inspect}");
+        assert_eq!(inspect["dry_run"], true);
+        assert_eq!(inspect["applied"], false);
+        assert_eq!(inspect["diagnostic"]["safe_to_repair"], true);
+        let token = inspect["diagnostic"]["confirmation_token"]
+            .as_str()
+            .expect("confirmation token")
+            .to_owned();
+
+        // Wrong confirmation token -> 409 stale_repair_evidence
+        let (status, bad_tok) = send_json(
+            &tcp_app,
+            "POST",
+            &repair_uri,
+            Some("op-secret-5602"),
+            caller,
+            Some(json!({
+                "expected_incarnation": inspect["diagnostic"]["expected_incarnation"],
+                "deletion_id": inspect["diagnostic"]["deletion_id"],
+                "observed_phase": inspect["diagnostic"]["observed_phase"],
+                "identity_revision": inspect["diagnostic"]["identity_revision"],
+                "job_revision": inspect["diagnostic"]["job_revision"],
+                "evidence_revision": inspect["diagnostic"]["evidence_revision"],
+                "evidence_hash": inspect["diagnostic"]["evidence_hash"],
+                "confirmation_token": "repair:wrong-token",
+                "apply": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{bad_tok}");
+        assert_eq!(bad_tok["code"], "stale_repair_evidence", "{bad_tok}");
+
+        // Valid evidence + token -> 200 OK applied
+        let (status, applied) = send_json(
+            &tcp_app,
+            "POST",
+            &repair_uri,
+            Some("op-secret-5602"),
+            caller,
+            Some(json!({
+                "expected_incarnation": inspect["diagnostic"]["expected_incarnation"],
+                "deletion_id": inspect["diagnostic"]["deletion_id"],
+                "observed_phase": inspect["diagnostic"]["observed_phase"],
+                "identity_revision": inspect["diagnostic"]["identity_revision"],
+                "job_revision": inspect["diagnostic"]["job_revision"],
+                "evidence_revision": inspect["diagnostic"]["evidence_revision"],
+                "evidence_hash": inspect["diagnostic"]["evidence_hash"],
+                "confirmation_token": token,
+                "apply": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["before"]["identity_status"], "active");
+        assert_eq!(applied["after"]["identity_status"], "deleting");
+    }
+
+    // Blocked target (unsettled workspace handoff) -> 409 deletion_repair_blocked
+    let blocked_agent = "repair-http-blocked";
+    let mut blocked_id = crate::types::AgentIdentityRecord::new(
+        blocked_agent,
+        crate::types::AgentKind::Child,
+        crate::types::AgentVisibility::Private,
+        crate::types::AgentOwnership::ParentSupervised,
+        crate::types::AgentProfilePreset::PrivateChild,
+        Some(parent_a.clone()),
+        Some("task:spawn:repair-http-blocked".into()),
+    );
+    blocked_id.durability = Some(crate::types::AgentDurability::Ephemeral);
+    blocked_id.incarnation = 2;
+    blocked_id.status = AgentRegistryStatus::Active;
+    host.append_agent_identity(&blocked_id).unwrap();
+    let blocked_job = crate::types::AgentDeletionJob {
+        deletion_id: "del-repair-http-blocked".into(),
+        agent_id: blocked_agent.into(),
+        mode: crate::types::AgentDeletionMode::Delete,
+        status: AgentDeletionStatus::Quarantined,
+        phase: AgentDeletionPhase::Workspace,
+        requested_by: "operator".into(),
+        expected_identity_revision: blocked_id.revision,
+        cascade_supervised_children: false,
+        archive_path: None,
+        attempts: 1,
+        last_error: Some("workspace blocked".into()),
+        failure_kind: None,
+        required_input: None,
+        abandon_cleanup: None,
+        next_attempt_at: None,
+        created_at: Utc::now() - chrono::Duration::seconds(10),
+        updated_at: Utc::now() - chrono::Duration::seconds(1),
+        completed_at: None,
+        residue_verified_at: None,
+        workspace_resume: None,
+        workspace_conflict: None,
+        workspace_conflict_resolution: None,
+        workspace_reverify: None,
+        policy_migration: None,
+        force_delete_audit: None,
+        quarantine: None,
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs (deletion_id, agent_id, status, phase, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, 'quarantined', 'workspace', ?3, ?4, ?5)",
+            rusqlite::params![
+                &blocked_job.deletion_id,
+                blocked_agent,
+                blocked_job.created_at.to_rfc3339(),
+                blocked_job.updated_at.to_rfc3339(),
+                serde_json::to_string(&blocked_job)?,
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let blocked_uri = format!("/api/control/agents/{blocked_agent}/deletion/repair");
+    let (status, blocked_inspect) = send_json(
+        &tcp_app,
+        "GET",
+        &blocked_uri,
+        Some("op-secret-5602"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked_inspect}");
+    let (status, blocked_apply) = send_json(
+        &tcp_app,
+        "POST",
+        &blocked_uri,
+        Some("op-secret-5602"),
+        None,
+        Some(json!({
+            "expected_incarnation": blocked_inspect["diagnostic"]["expected_incarnation"],
+            "deletion_id": blocked_inspect["diagnostic"]["deletion_id"],
+            "observed_phase": blocked_inspect["diagnostic"]["observed_phase"],
+            "identity_revision": blocked_inspect["diagnostic"]["identity_revision"],
+            "job_revision": blocked_inspect["diagnostic"]["job_revision"],
+            "evidence_revision": blocked_inspect["diagnostic"]["evidence_revision"],
+            "evidence_hash": blocked_inspect["diagnostic"]["evidence_hash"],
+            "confirmation_token": null,
+            "apply": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked_apply}");
+    assert_eq!(
+        blocked_apply["code"], "deletion_repair_blocked",
+        "{blocked_apply}"
+    );
+    assert!(
+        blocked_apply["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "workspace_handoff_unsettled"),
+        "{blocked_apply}"
+    );
+
+    host.shutdown().await.unwrap();
+}
