@@ -904,8 +904,10 @@ fn update_agent_working_memory(
     if builder_touches {
         tx.execute(
             "UPDATE agent_states
-                SET payload_json = json_remove(payload_json,
-                      '$.working_memory.active_episode_builder')
+                SET payload_json = json_remove(
+                      payload_json,
+                      '$.working_memory.active_episode_builder',
+                      '$.working_memory.active_episode_id')
               WHERE agent_id = ?1",
             params![agent_id],
         )?;
