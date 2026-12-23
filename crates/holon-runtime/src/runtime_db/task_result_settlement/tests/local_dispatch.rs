@@ -1488,7 +1488,11 @@ fn paused_provider_dispatch_rejected_row_is_reconciled_only_by_strict_reconcilia
 
 #[test]
 fn cleanup_predicate_rejects_record_to_attempt_identity_corruption() {
-    for corruption in ["missing_activation", "missing_attempt", "mismatched_source"] {
+    // `caller_admitted` requires a non-null `activation_id` (table CHECK), so
+    // a null activation cannot exist in the table; the representable identity
+    // corruptions are a dangling attempt id, another source message, and a
+    // non-matching deferred reason.
+    for corruption in ["missing_attempt", "mismatched_source", "deferred_reason"] {
         let (_dir, db, original, command, execution) = fixture();
         db.transitions()
             .commit_queue_terminal(&command, &execution, None, &[], None)
@@ -1496,9 +1500,9 @@ fn cleanup_predicate_rejects_record_to_attempt_identity_corruption() {
         let parked = latest(&db, &original);
 
         db.transaction(|tx| {
-            if corruption == "missing_activation" {
+            if corruption == "deferred_reason" {
                 let mut missing = parked.clone();
-                missing.activation_id = None;
+                missing.deferred_reason = Some("provider_shutdown".into());
                 update_tx(tx, &missing)?;
             } else if corruption == "missing_attempt" {
                 let mut missing = parked.clone();
