@@ -1236,3 +1236,250 @@ async fn settlement_work_read_boundary_republishes_after_committed_delta_drop() 
     assert_eq!(work.scope, mutation.input_evidence_scope());
     assert_eq!(work.revision, sql_revision);
 }
+
+/// #5770: after a confirmed commit, a rebuildable `input_evidence` publication
+/// failure must rebuild the failed derived domain in place under the same
+/// reservation so the same mutation can still capture input evidence and keep
+/// its committed state instead of surfacing a misleading turn failure.
+#[tokio::test]
+async fn rebuildable_input_evidence_fault_rebuilds_in_place_for_later_capture() {
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    assert!(mutation.input_evidence.is_some());
+    runtime.inject_next_post_commit_projection_fault(
+        PostCommitProjectionFault::RecoverableInputEvidence,
+    );
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 3;
+    let event = AuditEvent::legacy("rebuildable_input_fault_fixture", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            Ok(committed)
+        })
+        .await
+        .expect("a rebuildable input-evidence failure must rebuild instead of failing");
+    assert!(
+        mutation.input_evidence.is_some(),
+        "the failed input-evidence domain was rebuilt in place"
+    );
+    mutation
+        .capture_input_evidence()
+        .expect("the same mutation can still capture rebuilt input evidence");
+    assert!(mutation.reservations[mutation.primary_index]
+        .recovery()
+        .unwrap()
+        .is_none());
+    drop(mutation);
+    let published = runtime.inner.mutation_owner.capture().unwrap().unwrap();
+    assert_eq!(published.state.as_ref(), &next);
+    assert!(
+        published.input_evidence.is_some(),
+        "the published resident keeps rebuilt input evidence"
+    );
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .agent_states()
+            .latest("default")
+            .unwrap(),
+        Some(next)
+    );
+}
+
+/// #5770: an unsafe post-commit classification must never be auto-rebuilt.
+#[tokio::test]
+async fn unsafe_cross_scope_input_evidence_fault_is_not_rebuilt() {
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    runtime
+        .inject_next_post_commit_projection_fault(PostCommitProjectionFault::CrossScopeInvariant);
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 5;
+    let event = AuditEvent::legacy("unsafe_input_fault_fixture", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    let error = mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            Ok(committed)
+        })
+        .await
+        .expect_err("an unsafe cross-scope failure must stay a hard post-commit error");
+    assert!(
+        error
+            .to_string()
+            .contains("committed; input publication requires preparation"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        mutation.input_evidence.is_none(),
+        "unsafe failure must not be rebuilt"
+    );
+}
+
+/// #5770: the ordinary domain install fault for `input_evidence` is also
+/// rebuilt in place, and the post-commit fault is consumed at most once.
+#[tokio::test]
+async fn ordinary_input_evidence_install_fault_rebuilds_once() {
+    use crate::runtime::state_mutation::committed_publication::{
+        CommittedPublicationDomainTag, PostCommitFaultHooks, PostCommitInjectedDomainFault,
+    };
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let install_calls = Arc::new(std::sync::Mutex::new(0usize));
+    let rebuild_calls = Arc::new(std::sync::Mutex::new(0usize));
+    let counters = (Arc::clone(&install_calls), Arc::clone(&rebuild_calls));
+    runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks {
+        on_install: Some(Arc::new(move |_, _| {
+            *counters.0.lock().unwrap() += 1;
+            vec![PostCommitInjectedDomainFault::LocalDomain {
+                domain: CommittedPublicationDomainTag::InputEvidence,
+                raw_error_message: "injected local input evidence fault".into(),
+            }]
+        })),
+        on_rebuild: Some(Arc::new(move |_, _, _| {
+            *counters.1.lock().unwrap() += 1;
+            crate::runtime::state_mutation::committed_publication::PostCommitInjectedRebuildFault::AllowRebuild
+        })),
+    });
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 7;
+    let event = AuditEvent::legacy("ordinary_input_fault_fixture", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            Ok(committed)
+        })
+        .await
+        .expect("the ordinary rebuildable input-evidence fault must rebuild in place");
+    assert_eq!(*install_calls.lock().unwrap(), 1);
+    assert_eq!(
+        *rebuild_calls.lock().unwrap(),
+        1,
+        "exactly one in-place rebuild attempt"
+    );
+    mutation
+        .capture_input_evidence()
+        .expect("rebuilt input evidence is capturable");
+    drop(mutation);
+    runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks::default());
+    let published = runtime.inner.mutation_owner.capture().unwrap().unwrap();
+    assert_eq!(published.state.as_ref(), &next);
+    assert!(published.input_evidence.is_some());
+}
+
+/// #5770: when the single in-place rebuild attempt fails, the boundary keeps a
+/// typed post-commit error and does not retry or silently succeed.
+#[tokio::test]
+async fn failed_input_evidence_rebuild_keeps_typed_error_and_does_not_retry() {
+    use crate::runtime::state_mutation::committed_publication::{
+        CommittedPublicationDomainTag, PostCommitFaultHooks, PostCommitInjectedDomainFault,
+        PostCommitInjectedRebuildFault,
+    };
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let rebuild_calls = Arc::new(std::sync::Mutex::new(0usize));
+    let counter = Arc::clone(&rebuild_calls);
+    runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks {
+        on_install: Some(Arc::new(|_, _| {
+            vec![PostCommitInjectedDomainFault::LocalDomain {
+                domain: CommittedPublicationDomainTag::InputEvidence,
+                raw_error_message: "injected local input evidence fault".into(),
+            }]
+        })),
+        on_rebuild: Some(Arc::new(move |_, _, _| {
+            *counter.lock().unwrap() += 1;
+            PostCommitInjectedRebuildFault::LocalRebuildFailure {
+                raw_error_message: "injected rebuild failure".into(),
+            }
+        })),
+    });
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 9;
+    let event = AuditEvent::legacy("failed_rebuild_fixture", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    let error = mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            Ok(committed)
+        })
+        .await
+        .expect_err("a failed rebuild must surface a typed post-commit error");
+    assert_eq!(
+        *rebuild_calls.lock().unwrap(),
+        1,
+        "at most one in-place rebuild attempt"
+    );
+    assert!(
+        error.is::<StateMutationPostCommitError>(),
+        "typed post-commit error expected, got: {error:#}"
+    );
+    assert!(mutation.input_evidence.is_none());
+    let capture_error = mutation
+        .capture_input_evidence()
+        .expect_err("unrebuilt input evidence stays explicitly unprepared");
+    assert!(
+        capture_error
+            .is::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
+        "unexpected capture error: {capture_error:#}"
+    );
+    runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks::default());
+}
