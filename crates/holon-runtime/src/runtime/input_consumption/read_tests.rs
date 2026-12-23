@@ -1608,12 +1608,8 @@ async fn idle_queue_read_preserves_proven_absence_and_rejects_incarnation_drift(
     runtime.enqueue(message()).await?;
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
-            "INSERT INTO current_read_prune_tombstones VALUES(?1,?2,'queue',?3,1)",
-            params![
-                "default",
-                runtime.inner.identity_incarnation,
-                "proven-absent"
-            ],
+            "INSERT INTO current_read_prune_tombstones VALUES(?1,'queue',?2,1)",
+            params!["default", "proven-absent"],
         )?;
         Ok(())
     })?;

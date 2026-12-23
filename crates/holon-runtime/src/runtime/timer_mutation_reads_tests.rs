@@ -36,12 +36,27 @@ async fn stop_original_loop(runtime: &RuntimeHandle, timer_id: &str) -> Result<(
 }
 fn sql_state(runtime: &RuntimeHandle, timer_id: &str) -> Result<(usize, usize, usize, u64, u64)> {
     let connection = runtime.runtime_db().connection()?;
-    Ok((connection.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?,
-        connection.query_row("SELECT COUNT(*) FROM queue_entries WHERE status='queued'", [], |r| r.get(0))?,
-        connection.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |r| r.get(0))?,
-        connection.query_row("SELECT json_extract(payload_json,'$.fire_count') FROM timers WHERE timer_id=?1", [timer_id], |r| r.get(0))?,
-        connection.query_row("SELECT revision FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            rusqlite::params![runtime.instance_agent_id(), runtime.inner.identity_incarnation], |r| r.get(0))?))
+    Ok((
+        connection.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?,
+        connection.query_row(
+            "SELECT COUNT(*) FROM queue_entries WHERE status='queued'",
+            [],
+            |r| r.get(0),
+        )?,
+        connection.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |r| {
+            r.get(0)
+        })?,
+        connection.query_row(
+            "SELECT json_extract(payload_json,'$.fire_count') FROM timers WHERE timer_id=?1",
+            [timer_id],
+            |r| r.get(0),
+        )?,
+        connection.query_row(
+            "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
+            rusqlite::params![runtime.instance_agent_id()],
+            |r| r.get(0),
+        )?,
+    ))
 }
 #[tokio::test]
 async fn timer_route_uses_one_root_without_body_sql_and_preserves_fresh_merge_cancel_ack(

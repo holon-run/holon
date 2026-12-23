@@ -173,7 +173,7 @@ fn side_effects(db: &crate::runtime_db::RuntimeDb) -> Result<(usize, usize, usiz
 }
 fn saved(db: &crate::runtime_db::RuntimeDb) -> Result<(String, String, String, usize)> {
     db.transaction(|tx|Ok((
-        tx.query_row("SELECT COALESCE((SELECT coverage_json FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2),'<unpublished>')",params![scope().agent_id,scope().identity_incarnation],|r|r.get(0))?,
+        tx.query_row("SELECT COALESCE((SELECT coverage_json FROM scheduling_domain_current WHERE agent_id=?1),'<unpublished>')",params![scope().agent_id],|r|r.get(0))?,
         tx.query_row("SELECT COALESCE(json_group_array(payload_json),'[]') FROM (SELECT payload_json FROM external_triggers ORDER BY external_trigger_id)",[],|r|r.get(0))?,
         tx.query_row("SELECT COALESCE(json_group_array(json_array(external_trigger_id,identity_incarnation,scheduling_publication_revision)),'[]') FROM (SELECT external_trigger_id,identity_incarnation,scheduling_publication_revision FROM external_triggers ORDER BY external_trigger_id)",[],|r|r.get(0))?,
         tx.query_row("SELECT COUNT(*) FROM input_mutation_receipts WHERE family='external_trigger'",[],|r|r.get(0))?)))

@@ -185,6 +185,8 @@ mod brief_latest_tests;
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 mod current_run_abort_tests;
+#[cfg(any(test, feature = "http-test-support"))]
+pub(crate) mod projection_fixture;
 #[cfg(all(test, any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a")))]
 pub(crate) mod test_support;
 #[cfg(test)]

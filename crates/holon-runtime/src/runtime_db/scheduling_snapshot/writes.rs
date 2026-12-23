@@ -271,10 +271,9 @@ fn register_scheduling_writes_inner(
     // integer domain revision plus its rebuilt coverage snapshot; the
     // per-record shadow ledger is no longer maintained.
     tx.execute(
-        "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+        "INSERT INTO scheduling_domain_current(agent_id,revision,coverage_json) VALUES(?1,?2,?3) ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
         params![
             proof.scope.agent_id,
-            proof.scope.identity_incarnation,
             revision,
             serde_json::to_string(&snapshot.resident.coverage())?
         ],

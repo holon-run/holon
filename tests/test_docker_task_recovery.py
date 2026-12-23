@@ -719,7 +719,8 @@ class ScannerSetupTests(unittest.TestCase):
             "tasks": [{"owner_agent_id": "qa", "payload_json": json.dumps({
                 "id": "real-task", "agent_id": "qa",
                 "status": "running", "work_item_id": "owner",
-                "detail": {"parent_turn_id": "parent", "rejoin_generation": 7},
+                "detail": {"parent_turn_id": "parent", "rejoin_obligation_id": "real-task",
+                           "rejoin_generation": 7},
             })}],
             "work_items": [{"work_item_id": "owner",
                 "state": "open", "plan_status": "ready", "blocked_by": None,
@@ -732,6 +733,18 @@ class ScannerSetupTests(unittest.TestCase):
             "agent_id": "qa", "task_id": "real-task", "work_item_id": "owner",
             "parent_turn_id": "parent", "rejoin_generation": 7,
         })
+
+    def test_scanner_setup_freezes_marker_generation_and_rejects_mixed_detail(self):
+        snapshot = self.setup_snapshot()
+        row = snapshot["tasks"][0]
+        task = oracle.payload(row)
+        task["detail"] = {"parent_turn_id": "parent", "task_rejoin": True}
+        row["payload_json"] = json.dumps(task)
+        self.assertEqual(recovery.scanner_setup_identity(snapshot)["rejoin_generation"], 1)
+        task["detail"]["rejoin_generation"] = 1
+        row["payload_json"] = json.dumps(task)
+        with self.assertRaisesRegex(AssertionError, "invalid task rejoin marker"):
+            recovery.scanner_setup_identity(snapshot)
 
     def test_scanner_setup_waits_for_setup_execution_to_close(self):
         snapshot = self.setup_snapshot()

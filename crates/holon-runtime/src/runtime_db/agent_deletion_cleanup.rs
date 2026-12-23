@@ -48,101 +48,7 @@ const REASON: &str = "agent_deleted";
 // trigger reappears on `scheduling_*` or `task_*`.
 const FIXED_DELETE_GUARDS: &[(&str, &str, &str)] = &[];
 
-// Child/derived rows precede source rows. Optional memory tables share this DB.
-// Jointly owned records (reports, delegations, workspaces) are not in this list.
-const PRIVATE_TABLES: &[(&str, &str)] = &[
-    // Domain projections are private content, not retained identity fences.
-    ("current_read_prune_tombstones", "agent_id"),
-    ("input_evidence_prune_tombstones", "agent_id"),
-    ("work_prune_tombstones", "agent_id"),
-    ("work_domain_result_heads", "agent_id"),
-    ("work_domain_wait_edges", "agent_id"),
-    ("work_domain_current", "agent_id"),
-    ("task_prune_tombstones", "agent_id"),
-    ("task_domain_current", "agent_id"),
-    ("task_status_child_observers", "agent_id"),
-    ("scheduling_domain_current", "agent_id"),
-    ("scheduling_prune_tombstones", "agent_id"),
-    ("dispatch_memory_checkpoints", "agent_id"),
-    ("dispatch_memory_legacy_dispatches", "agent_id"),
-    ("dispatch_memory_retired_handoffs", "agent_id"),
-    ("episode_memory_results", "agent_id"),
-    ("control_cancellation_obligations", "agent_id"),
-    ("control_command_receipts", "agent_id"),
-    ("current_run_abort_intents", "agent_id"),
-    ("task_stop_effects", "agent_id"),
-    ("command_task_creation_sources", "agent_id"),
-    ("provider_queue_parking", "agent_id"),
-    ("agent_episode_continuity", "agent_id"),
-    // All seed children, including unbound legacy cuts, precede these sources.
-    ("episode_continuity_seeds", "agent_id"),
-    ("memory_index_rebuild_seen", "agent_id"),
-    ("memory_index_rebuild_jobs", "agent_id"),
-    ("memory_index_cursors", "agent_id"),
-    ("memory_index_checkpoints", "agent_id"),
-    ("memory_index_meta", "agent_id"),
-    ("memory_index_pending_sources", "agent_id"),
-    ("memory_index_source_state", "agent_id"),
-    ("memory_documents", "agent_id"),
-    ("conversation_input_assignments", "agent_id"),
-    ("conversation_source_revisions", "agent_id"),
-    ("conversation_turn_revisions", "agent_id"),
-    ("runtime_index_outbox", "agent_id"),
-    ("runtime_index_outbox_watermarks", "agent_id"),
-    ("queue_head_no_progress", "agent_id"),
-    ("source_revision_repair_blocks", "agent_id"),
-    ("agent_brief_read_cursors", "agent_id"),
-    ("operator_notifications", "agent_id"),
-    // The notification's deduplication keys cascade with its recent row.
-    ("operator_inbox_recent", "agent_id"),
-    ("operator_delivery_records", "agent_id"),
-    ("operator_transport_bindings", "target_agent_id"),
-    ("agent_message_deliveries", "target_agent_id"),
-    ("agent_message_wait_outcomes", "owner_agent_id"),
-    ("task_result_settlements", "agent_id"),
-    ("scheduler_continuation_admissions", "agent_id"),
-    ("scheduler_activation_settlements", "agent_id"),
-    ("scheduler_activation_sources", "agent_id"),
-    ("scheduler_activation_inputs", "agent_id"),
-    ("scheduler_activations", "agent_id"),
-    ("scheduler_protocol_command_results", "agent_id"),
-    ("execution_protocol_command_results", "agent_id"),
-    ("execution_protocol_outcomes", "agent_id"),
-    ("execution_protocol_attempts", "agent_id"),
-    ("execution_protocol_work_items", "agent_id"),
-    ("execution_protocol_partitions", "agent_id"),
-    ("work_item_continuations", "agent_id"),
-    ("context_episode_anchors", "agent_id"),
-    ("wait_conditions", "agent_id"),
-    ("queue_entries", "agent_id"),
-    ("timers", "agent_id"),
-    ("tasks", "owner_agent_id"),
-    ("work_items", "agent_id"),
-    ("transcript_entries", "agent_id"),
-    ("tool_executions", "agent_id"),
-    ("model_requests", "agent_id"),
-    ("model_responses", "agent_id"),
-    ("acp_model_requests", "agent_id"),
-    ("delivery_summaries", "agent_id"),
-    ("artifact_metadata", "agent_id"),
-    ("briefs", "agent_id"),
-    ("messages", "agent_id"),
-    ("turn_activation_attachments", "agent_id"),
-    ("turn_records", "agent_id"),
-    ("audit_events", "agent_id"),
-    // Callback messages/audits use agent_id; capabilities use target_agent_id.
-    ("external_triggers", "target_agent_id"),
-    ("agent_states", "agent_id"),
-    ("agent_bootstraps", "agent_id"),
-    ("agent_capability_policy_rules", "agent_id"),
-    ("agent_capability_policy_records", "agent_id"),
-    ("agent_message_policy_rules", "agent_id"),
-    ("agent_message_policy_records", "agent_id"),
-    ("agent_durability_records", "agent_id"),
-    ("agent_lifecycle_attachment_records", "agent_id"),
-    ("agent_relation_backfill_outcomes", "agent_id"),
-    ("agents", "agent_id"),
-];
+use holon_storage::private_tables::PRIVATE_TABLES;
 
 // Resolve ownerless projections through source rows, never their payload.
 // Export and purge must use exactly the same selectors.
@@ -210,11 +116,7 @@ const RECEIPT_OWNER: &str = concat!(
 // Private dependent projections, child-before-source for both archive/purge.
 // Original seed ownership, not today's binding, owns legacy/unbound captures.
 const DOMAIN_DEPENDENT_TABLES: &[(&str, &str)] = &[
-    (
-        "runtime_sequences",
-        "domain IN ('input_evidence_birth', 'task_birth')
-         AND substr(scope_key, instr(scope_key, ':') + 1) = ?1",
-    ),
+    ("runtime_sequences", holon_storage::private_tables::PRIVATE_BIRTH_SCOPE),
     ("episode_continuity_members", SEED_OWNER),
     ("episode_continuity_imports", SEED_OWNER),
     (
@@ -587,7 +489,8 @@ pub(crate) fn purge_private_history_with_batch_rows(
 
 fn without_rowid_primary_key(table: &str) -> Option<&'static [&'static str]> {
     match table {
-        "current_read_prune_tombstones" | "input_evidence_prune_tombstones" => {
+        "current_read_prune_tombstones" => Some(&["agent_id", "family", "record_id"]),
+        "input_evidence_prune_tombstones" => {
             Some(&["agent_id", "identity_incarnation", "family", "record_id"])
         }
         "acp_model_requests" => Some(&["agent_id"]),
@@ -2243,11 +2146,16 @@ mod tests {
                     [agent],
                 )?;
             }
+            // The unbound seed was captured above. Its positive work shadow
+            // must have a proven owner before the private-key migration.
+            if !bound {
+                upsert_agent_identity_tx(&tx, &a)?;
+            }
             tx.commit()?;
         }
         drop(connection);
         let db = RuntimeDb::open_and_migrate(path, dir.path().join("runtime.lock"))?;
-        if !bound {
+        if !bound && !work_shadow {
             db.transaction(|tx| upsert_agent_identity_tx(tx, &a))?;
         }
         Ok((dir, db))
@@ -2626,18 +2534,18 @@ mod tests {
             for (table, family) in domains {
                 let insert = format!(
                     "INSERT INTO {table}
-                     (agent_id, identity_incarnation, family, record_id, prune_revision)
-                     VALUES (?1, 1, ?2, 'shared-id', ?3)"
+                     (agent_id, family, record_id, prune_revision)
+                     VALUES (?1, ?2, 'shared-id', ?3)"
                 );
                 tx.execute(&insert, params!["a", family, 7])?;
                 tx.execute(&insert, params!["b", family, 9])?;
             }
             tx.execute_batch(
                 "INSERT INTO task_prune_tombstones
-                    (agent_id,identity_incarnation,family,record_id,prune_revision,
+                    (agent_id,family,record_id,prune_revision,
                      reply_message_id,parent_turn_id)
-                 VALUES('a',1,'task','relation-a',7,'private-reply','private-parent'),
-                       ('b',1,'task','relation-b',9,'unrelated-reply','unrelated-parent');",
+                 VALUES('a','task','relation-a',7,'private-reply','private-parent'),
+                       ('b','task','relation-b',9,'unrelated-reply','unrelated-parent');",
             )?;
             Ok(())
         })?;
@@ -2651,12 +2559,12 @@ mod tests {
                 let rows = archive["tables"][table].as_array().unwrap();
                 assert_eq!(rows.len(), 2);
                 assert!(rows.contains(&serde_json::json!({
-                    "agent_id": "a", "identity_incarnation": 1, "family": family,
+                    "agent_id": "a", "family": family,
                     "record_id": "shared-id", "prune_revision": 7,
                     "reply_message_id": null, "parent_turn_id": null,
                 })));
                 assert!(rows.contains(&serde_json::json!({
-                    "agent_id": "a", "identity_incarnation": 1, "family": "task",
+                    "agent_id": "a", "family": "task",
                     "record_id": "relation-a", "prune_revision": 7,
                     "reply_message_id": "private-reply", "parent_turn_id": "private-parent",
                 })));
@@ -2666,7 +2574,6 @@ mod tests {
                 archive["tables"][table],
                 serde_json::json!([{
                     "agent_id": "a",
-                    "identity_incarnation": 1,
                     "family": family,
                     "record_id": "shared-id",
                     "prune_revision": 7,
@@ -2701,8 +2608,8 @@ mod tests {
             );
             tx.execute(
                 "INSERT INTO task_prune_tombstones
-                 (agent_id,identity_incarnation,family,record_id,prune_revision)
-                 VALUES('a',1,'task','leftover',7)",
+                 (agent_id,family,record_id,prune_revision)
+                 VALUES('a','task','leftover',7)",
                 [],
             )?;
             Ok(())
@@ -2714,51 +2621,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn task_birth_sequences_are_private_history_across_incarnations() -> Result<()> {
-        let (_dir, db) = fixture()?;
-        db.transaction(|tx| {
-            tx.execute_batch(
-                "INSERT INTO runtime_sequences (domain,scope_key,last_value) VALUES
-                   ('task_birth','1:a',3),('task_birth','2:a',7),('task_birth','1:b',5),
-                   ('task_birth','1:tenant:a',11),('other','1:a',13);",
-            )?;
-            Ok(())
-        })?;
-        fence(&db)?;
-        settle_execution(&db, "a", 1, Utc::now())?;
-        let archive = export_private_history(&db, "a", 1)?;
-        let rows = archive["tables"]["runtime_sequences"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        for (scope, value) in [("1:a", 3), ("2:a", 7)] {
-            assert!(rows.iter().any(|row| row
-                == &serde_json::json!({
-                    "domain": "task_birth", "scope_key": scope, "last_value": value
-                })));
-        }
-        purge_private_history(&db, "a", 1, Utc::now())?;
-        assert_private_history_cleared(&db, "a")?;
-        db.transaction(|tx| {
-            let remaining: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM runtime_sequences
-                 WHERE (domain='task_birth' AND scope_key IN ('1:b','1:tenant:a'))
-                    OR (domain='other' AND scope_key='1:a')",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(remaining, 3);
-            tx.execute(
-                "INSERT INTO runtime_sequences VALUES('task_birth','2:a',7)",
-                [],
-            )?;
-            Ok(())
-        })?;
-        let error = assert_private_history_cleared(&db, "a").unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("private history remains in runtime_sequences"));
-        Ok(())
-    }
+    mod birth_sequence_tests;
 
     #[test]
     fn legacy_seed_archive_and_purge_clear_bound_and_unbound_domains_without_unsealing(
@@ -2838,8 +2701,8 @@ mod tests {
                 // or let the reincarnation guard admit a replacement.
                 tx.execute(
                     "INSERT INTO work_prune_tombstones
-                     (agent_id,identity_incarnation,family,record_id,prune_revision)
-                     VALUES('a',1,'wait','residual-tombstone',1)",
+                     (agent_id,family,record_id,prune_revision)
+                     VALUES('a','wait','residual-tombstone',1)",
                     [],
                 )?;
                 assert!(assert_private_history_cleared_tx(tx, "a").is_err());
@@ -3052,8 +2915,8 @@ mod tests {
                 )?;
                 tx.execute(
                     "INSERT INTO current_read_prune_tombstones
-                     (agent_id,identity_incarnation,family,record_id,prune_revision)
-                     VALUES (?1,1,'event',?2,8)",
+                     (agent_id,family,record_id,prune_revision)
+                     VALUES (?1,'event',?2,8)",
                     params![agent, format!("pruned-event-{agent}")],
                 )?;
                 tx.execute(
@@ -3065,7 +2928,7 @@ mod tests {
                 tx.execute(
                     "INSERT INTO runtime_sequences (domain,scope_key,last_value)
                      VALUES ('input_evidence_birth',?1,5)",
-                    [format!("1:{agent}")],
+                    [agent],
                 )?;
                 Ok(())
             })?;
@@ -3103,7 +2966,7 @@ mod tests {
         assert_eq!(
             exported["current_read_prune_tombstones"],
             serde_json::json!([{
-                "agent_id": "a", "identity_incarnation": 1, "family": "event",
+                "agent_id": "a", "family": "event",
                 "record_id": "pruned-event-a", "prune_revision": 8
             }])
         );
@@ -3114,7 +2977,7 @@ mod tests {
                 "record_id": "pruned-transcript-a", "prune_revision": 3, "related_turn_id": "turn-a"
             }])
         );
-        assert_eq!(exported["runtime_sequences"][0]["scope_key"], "1:a");
+        assert_eq!(exported["runtime_sequences"][0]["scope_key"], "a");
         assert!(!exported.contains_key("input_evidence_ownership_audit"));
         for &table in RETAINED_TABLES {
             assert!(!exported.contains_key(table), "{table}");

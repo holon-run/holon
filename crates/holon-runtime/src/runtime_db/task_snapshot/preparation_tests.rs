@@ -93,8 +93,8 @@ fn cross_parent_delegation(id: &str, child: &str) -> crate::types::WorkItemDeleg
 
 fn task_lane_metadata(db: &RuntimeDb) -> Result<(u64, String)> {
     Ok(db.connection()?.query_row(
-        "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope().agent_id, scope().identity_incarnation],
+        "SELECT revision,coverage_json FROM task_domain_current WHERE agent_id=?1",
+        params![scope().agent_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
 }
@@ -515,7 +515,7 @@ fn preparation_reader_never_holds_the_original_writer_barrier() -> Result<()> {
             concurrent_write = Some(
                 db.transaction(|writer| {
                     writer.execute(
-                        "INSERT INTO task_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES('neighbor-agent',1,1,'{}')",
+                        "INSERT INTO task_domain_current(agent_id,revision,coverage_json) VALUES('neighbor-agent',1,'{}')",
                         [],
                     )?;
                     Ok(())
@@ -558,8 +558,8 @@ fn lane_revision_drift_invalidates_the_candidate() -> Result<()> {
     // retain their original canonical revisions.
     db.transaction(|tx| {
         tx.execute(
-            "UPDATE task_domain_current SET revision=revision+1 WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope().agent_id, scope().identity_incarnation],
+            "UPDATE task_domain_current SET revision=revision+1 WHERE agent_id=?1",
+            params![scope().agent_id],
         )?;
         Ok(())
     })?;
@@ -587,8 +587,8 @@ fn same_revision_coverage_drift_invalidates_the_candidate() -> Result<()> {
     )?;
     db.transaction(|tx| {
         tx.execute(
-            "UPDATE task_domain_current SET coverage_json=coverage_json||' ' WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope().agent_id, scope().identity_incarnation],
+            "UPDATE task_domain_current SET coverage_json=coverage_json||' ' WHERE agent_id=?1",
+            params![scope().agent_id],
         )?;
         Ok(())
     })?;
@@ -723,7 +723,7 @@ fn unrelated_agent_writes_do_not_invalidate_a_candidate() -> Result<()> {
             ),
         )?;
         tx.execute(
-            "INSERT INTO task_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES('neighbor-agent',3,7,'{\"revision\":7}')",
+            "INSERT INTO task_domain_current(agent_id,revision,coverage_json) VALUES('neighbor-agent',7,'{\"revision\":7}')",
             [],
         )?;
         Ok(())
@@ -768,8 +768,8 @@ fn cold_initialization_gate_requires_coverage_not_retired_source_inventory() -> 
         tx.execute("DROP TABLE IF EXISTS task_message_source_inventory", [])?;
         assert!(!task_preparation_initialization_required_tx(tx, &scope())?);
         tx.execute(
-            "DELETE FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope().agent_id, scope().identity_incarnation],
+            "DELETE FROM task_domain_current WHERE agent_id=?1",
+            params![scope().agent_id],
         )?;
         assert!(task_preparation_initialization_required_tx(tx, &scope())?);
         Ok(())

@@ -205,8 +205,11 @@ async fn loaded_host_state_query_observes_last_cut_without_recovering_original_t
             [&timer.id],
             |row| row.get(0),
         )?;
-        let revision = connection.query_row("SELECT revision FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            rusqlite::params![runtime.instance_agent_id(), runtime.inner.identity_incarnation], |row| row.get(0))?;
+        let revision = connection.query_row(
+            "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
+            rusqlite::params![runtime.instance_agent_id()],
+            |row| row.get(0),
+        )?;
         let receipts =
             connection.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |row| {
                 row.get(0)

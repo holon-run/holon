@@ -25,6 +25,7 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
 
 #[cfg(test)]
 pub(crate) fn recreate_retired_pre_v133_tables_for_test(connection: &Connection) -> Result<()> {
+    rewind_private_projection_columns_for_test(connection)?;
     connection.execute_batch(
         r#"
 CREATE TABLE IF NOT EXISTS storage_domains (
@@ -58,6 +59,50 @@ CREATE INDEX IF NOT EXISTS idx_storage_domains_import_status
             .replace("CREATE VIEW IF NOT EXISTS ", "CREATE VIEW ")
             .replace("CREATE VIEW ", "CREATE VIEW IF NOT EXISTS ");
         connection.execute_batch(&idempotent)?;
+    }
+    Ok(())
+}
+
+// Older backfills read the owner tag even for empty tables. Restore it on
+// fixtures rewound from v152, without changing already historical schemas.
+#[cfg(test)]
+fn rewind_private_projection_columns_for_test(connection: &Connection) -> Result<()> {
+    let mut rewound = false;
+    for table in [
+        "task_domain_current",
+        "work_domain_current",
+        "scheduling_domain_current",
+        "work_domain_wait_edges",
+        "work_domain_result_heads",
+        "task_prune_tombstones",
+        "work_prune_tombstones",
+        "scheduling_prune_tombstones",
+        "current_read_prune_tombstones",
+    ] {
+        let collapsed: bool = connection.query_row(
+            "SELECT count(*) > 0 AND count(*) FILTER (WHERE name='identity_incarnation')=0
+             FROM pragma_table_info(?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if collapsed {
+            connection.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN identity_incarnation INTEGER NOT NULL DEFAULT 1;
+                 UPDATE {table} SET identity_incarnation=(
+                    SELECT coalesce(json_extract(payload_json,'$.incarnation'),1)
+                    FROM agent_identities WHERE agent_id={table}.agent_id
+                 );"
+            ))?;
+            rewound = true;
+        }
+    }
+    if rewound {
+        connection.execute_batch(
+            "UPDATE runtime_sequences SET scope_key=(
+               SELECT coalesce(json_extract(payload_json,'$.incarnation'),1)||':'||agent_id
+               FROM agent_identities WHERE agent_id=runtime_sequences.scope_key
+             ) WHERE domain IN ('task_birth','input_evidence_birth');",
+        )?;
     }
     Ok(())
 }
@@ -125,6 +170,7 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
 /// Keep this in sync with later migrations that add schema objects.
 #[cfg(test)]
 pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) -> Result<()> {
+    rewind_private_projection_columns_for_test(connection)?;
     connection.execute_batch(
         "DROP TABLE deletion_resources;
          DROP TABLE deletion_handoffs;
@@ -251,7 +297,21 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
     migrate_observed(connection).map(|_| ())
 }
 
-#[cfg(test)]
+/// Build the actual predecessor schema, including the runtime backfills.
+#[cfg(feature = "migration-test-support")]
+#[doc(hidden)]
+pub fn create_previous_schema_fixture(connection: &mut Connection) -> Result<()> {
+    holon_storage::connection::configure_persistent_database(connection)?;
+    migrations::ensure_migration_table(connection)?;
+    let previous = MIGRATIONS
+        .iter()
+        .rev()
+        .nth(1)
+        .context("no prior migration")?;
+    migrate_to_version(connection, previous.version)
+}
+
+#[cfg(any(test, feature = "migration-test-support"))]
 pub(super) fn migrate_to_version(connection: &mut Connection, target: i64) -> Result<()> {
     let current = migrations::current_schema_version(connection)?;
     let mut pass = EvidencePass {

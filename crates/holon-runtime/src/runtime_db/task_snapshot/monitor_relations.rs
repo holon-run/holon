@@ -77,13 +77,10 @@ pub(super) fn observe_parent_turn_tx(
     }
     result.parent_turn_tasks.insert(turn.to_owned(), headers);
     const PRUNED: &str = "FROM task_prune_tombstones
-        WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND parent_turn_id=?3";
+        WHERE agent_id=?1 AND family='task' AND parent_turn_id=?2";
     let mut stmt = tx.prepare(&format!("SELECT record_id {PRUNED}"))?;
     let ids = stmt
-        .query_map(
-            params![scope.agent_id, scope.identity_incarnation, turn],
-            |row| row.get::<_, String>(0),
-        )?
+        .query_map(params![scope.agent_id, turn], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     if !ids.is_empty() {
         result.pruned_parent_turn_tasks.insert(turn.to_owned(), ids);

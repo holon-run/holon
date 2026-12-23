@@ -162,6 +162,10 @@ fn idle_recovery_rejects_scope_prior_and_current_turn_drift_without_receipts() -
                     |row| row.get::<_, String>(0),
                 )?)?;
                 identity.incarnation += 1;
+                crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                    tx,
+                    &identity.agent_id,
+                )?;
                 upsert_agent_identity_tx(tx, &identity)
             })?,
             "prior" => {

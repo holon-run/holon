@@ -114,11 +114,8 @@ async fn actual_child_terminal_task_baseline_has_zero_writer_load_and_full_ack_o
         .required_keys
         .extend(oracle_queries.selection.required_keys.iter().cloned());
     let durable_revision: u64 = host.runtime_db().connection()?.query_row(
-        "SELECT revision FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        rusqlite::params![
-            task.agent_id,
-            run.source.address().scope.identity_incarnation
-        ],
+        "SELECT revision FROM task_domain_current WHERE agent_id=?1",
+        rusqlite::params![task.agent_id],
         |row| row.get(0),
     )?;
     assert_eq!(

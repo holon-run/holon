@@ -250,6 +250,9 @@ async fn original_command_retired_disposition_does_not_read_successor_state_or_w
         .latest(&task.agent_id)?
         .unwrap();
     identity.incarnation += 1;
+    runtime.inner.runtime_db.transaction(|tx| {
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(tx, &task.agent_id)
+    })?;
     runtime
         .inner
         .runtime_db

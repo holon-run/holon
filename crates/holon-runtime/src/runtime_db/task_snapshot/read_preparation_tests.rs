@@ -48,6 +48,14 @@ fn recovery_observation_selectors_intersect_qualification_and_keep_pruned_strict
         let mut successor: AgentIdentityRecord = serde_json::from_str(&raw_identity)?;
         successor.incarnation += 1;
         successor.updated_at += Duration::days(1);
+        // Leave the prune marker in place to exercise the replacement fence.
+        tx.execute(
+            "DELETE FROM task_domain_current WHERE agent_id=?1",
+            [&successor.agent_id],
+        )?;
+        let error = upsert_agent_identity_tx(tx, &successor).unwrap_err();
+        assert!(error.to_string().contains("task_prune_tombstones"));
+        clear_task_snapshot_metadata(tx)?;
         upsert_agent_identity_tx(tx, &successor)?;
         let next = InputEvidenceScope {
             agent_id: scope().agent_id,

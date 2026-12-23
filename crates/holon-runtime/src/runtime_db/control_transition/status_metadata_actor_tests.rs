@@ -119,7 +119,13 @@ fn original_with_artifact(artifact: Option<serde_json::Value>) -> Result<Origina
     })?;
     // Freeze the explicit already-observed Status head. This setup does not
     // create a Task alias or alter the actual initial Control/Task receipts.
-    f.db.transaction(|tx|{tx.execute("UPDATE task_domain_current SET coverage_json=?3 WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation,serde_json::to_string(&coverage)?])?;Ok(())})?;
+    f.db.transaction(|tx| {
+        tx.execute(
+            "UPDATE task_domain_current SET coverage_json=?2 WHERE agent_id=?1",
+            params![scope.agent_id, serde_json::to_string(&coverage)?],
+        )?;
+        Ok(())
+    })?;
     let frozen = Arc::new(FrozenControlWorktreeCompletion::freeze(
         &f.key,
         &target,
@@ -279,6 +285,12 @@ fn original_control_source_only_no_state_and_retired_keep_task_none_without_succ
                     .latest(&o.scope.agent_id)?
                     .unwrap();
             identity.incarnation += 1;
+            o.f.db.transaction(|tx| {
+                crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                    tx,
+                    &identity.agent_id,
+                )
+            })?;
             o.f.db.agent_identities().upsert(&identity)?;
             o.f.db.transaction(|tx|{tx.execute("UPDATE agent_states SET payload_json='poison-successor-state' WHERE agent_id=?1",[&o.scope.agent_id])?;Ok(())})?;
         }

@@ -687,6 +687,7 @@ async fn actual_message_wait_rejoin_contract_rejects_missing_and_changed_generat
         let detail = candidate.detail.as_mut().unwrap().as_object_mut().unwrap();
         match case {
             "missing_markers" => {
+                detail.remove("task_rejoin");
                 detail.remove("rejoin_obligation_id");
                 detail.remove("rejoin_generation");
             }
@@ -694,6 +695,11 @@ async fn actual_message_wait_rejoin_contract_rejects_missing_and_changed_generat
                 detail.insert("parent_turn_id".into(), serde_json::json!("foreign-parent"));
             }
             "different_generation" => {
+                detail.remove("task_rejoin");
+                detail.insert(
+                    "rejoin_obligation_id".into(),
+                    serde_json::json!(accepted.id),
+                );
                 detail.insert("rejoin_generation".into(), serde_json::json!(2));
             }
             "invalid_generation" => {

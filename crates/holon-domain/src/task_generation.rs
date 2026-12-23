@@ -31,18 +31,18 @@ enum RejoinShape<'a> {
 }
 fn observe(task: &TaskRecord) -> Option<RejoinShape<'_>> {
     let field = |key: &str| task.detail.as_ref().and_then(|detail| detail.get(key));
-    if field("rejoin_obligation_id").is_none() && field("rejoin_generation").is_none() {
+    if field("task_rejoin").is_none()
+        && field("rejoin_obligation_id").is_none()
+        && field("rejoin_generation").is_none()
+    {
         if field("command_creation_id").is_some() {
             return None;
         }
         // Parent-only provenance is not a rejoin generation or Result grant.
         return Some(RejoinShape::Unbound);
     }
-    let obligation_id = field("rejoin_obligation_id")?.as_str()?;
-    let generation = field("rejoin_generation")?.as_u64()?;
-    if obligation_id.is_empty() || obligation_id != task.id || generation == 0 {
-        return None;
-    }
+    let obligation_id = task.id.as_str();
+    let generation = TaskRecord::creator_generation(obligation_id, task.detail.as_ref()?)?;
     match (field("parent_turn_id"), field("command_creation_id")) {
         (None, None) => Some(RejoinShape::CreatorPartial {
             obligation_id,

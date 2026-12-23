@@ -398,9 +398,9 @@ async fn no_state_cold_empty_display_checks_canonical_material() -> Result<()> {
                 "tombstone" => {
                     tx.execute(
                         "INSERT INTO scheduling_prune_tombstones
-                         (agent_id,identity_incarnation,family,record_id,prune_revision)
-                         VALUES(?1,?2,'timer','pruned',1)",
-                        rusqlite::params![scope.agent_id, scope.identity_incarnation],
+                         (agent_id,family,record_id,prune_revision)
+                         VALUES(?1,'timer','pruned',1)",
+                        rusqlite::params![scope.agent_id],
                     )?;
                 }
                 "wake"=>{

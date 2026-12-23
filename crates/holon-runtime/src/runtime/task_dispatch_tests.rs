@@ -118,11 +118,7 @@ fn actual_result_with_kind(
             parent_message_id: Some(scheduled.message.id.clone()),
             work_item_id: Some(work.id.clone()),
             summary: Some("original Task".into()),
-            detail: Some(
-                runtime
-                    .task_creation_detail("actual-dispatch-task", serde_json::json!({}))
-                    .await?,
-            ),
+            detail: Some(runtime.task_creation_detail(serde_json::json!({})).await?),
             recovery: None,
         };
         runtime

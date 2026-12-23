@@ -85,6 +85,27 @@ def require_terminal_task_receipt(
     return result
 
 
+def task_rejoin_generation(task: dict[str, Any]) -> int:
+    detail = task.get("detail", {})
+    # New creators derive obligation and generation from the task ID and marker.
+    # Upgraded databases can also contain a complete legacy pair, never a mix.
+    if "task_rejoin" in detail:
+        require(
+            detail["task_rejoin"] is True
+            and "rejoin_obligation_id" not in detail
+            and "rejoin_generation" not in detail,
+            f"invalid task rejoin marker: {detail}",
+        )
+        return 1
+    generation = detail.get("rejoin_generation")
+    require(
+        detail.get("rejoin_obligation_id") == task["id"]
+        and type(generation) is int and generation > 0,
+        f"invalid legacy task rejoin pair: {detail}",
+    )
+    return generation
+
+
 def task_identity(
     snapshot: dict[str, Any], *, agent_id: str, task_id: str,
     parent_turn_id: str, captured: dict[str, Any] | None = None,
@@ -108,11 +129,11 @@ def task_identity(
     require(len(tasks) == 1, f"missing or duplicate real task: {tasks}")
     task = tasks[0]
     detail = task.get("detail", {})
+    generation = task_rejoin_generation(task)
     require(
         task["id"] == task_id
         and task.get("status") in {"completed", "failed", "cancelled", "interrupted"}
-        and detail.get("rejoin_obligation_id") == task_id
-        and detail.get("rejoin_generation") == record["rejoin_generation"]
+        and generation == record["rejoin_generation"]
         and detail.get("parent_turn_id") == parent_turn_id
         and task.get("work_item_id") == record["work_item_id"],
         f"task/result owner or generation migrated: {task}",

@@ -3901,8 +3901,8 @@ async fn timer_fire_with_persisted_working_memory_keeps_exact_wait_and_acks() {
     let (revision, coverage_json): (u64, String) = connection
         .query_row(
             "SELECT revision,coverage_json FROM scheduling_domain_current
-             WHERE agent_id='default' AND identity_incarnation=?1",
-            [&runtime.inner.identity_incarnation],
+             WHERE agent_id='default'",
+            [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();

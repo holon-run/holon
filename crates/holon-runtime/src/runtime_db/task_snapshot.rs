@@ -273,13 +273,8 @@ pub(in crate::runtime_db) fn publication(
     let pruned = connection
         .query_row(
             "SELECT prune_revision FROM task_prune_tombstones
-             WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-            params![
-                scope.agent_id,
-                scope.identity_incarnation,
-                family_name(key.family),
-                key.id
-            ],
+             WHERE agent_id=?1 AND family=?2 AND record_id=?3",
+            params![scope.agent_id, family_name(key.family), key.id],
             |r| r.get(0),
         )
         .optional()?;
@@ -408,12 +403,11 @@ fn publish_pruned(
     };
     tx.execute(
         "INSERT INTO task_prune_tombstones
-             (agent_id,identity_incarnation,family,record_id,prune_revision,
+             (agent_id,family,record_id,prune_revision,
               reply_message_id,parent_turn_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+         VALUES (?1,?2,?3,?4,?5,?6)",
         params![
             scope.agent_id,
-            scope.identity_incarnation,
             family_name(key.family),
             key.id,
             revision,

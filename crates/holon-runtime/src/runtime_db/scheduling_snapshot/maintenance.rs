@@ -282,15 +282,10 @@ fn invalidate_coverage_tx(
         }
     }
     tx.execute(
-        "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json)
-         VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation)
+        "INSERT INTO scheduling_domain_current(agent_id,revision,coverage_json)
+         VALUES(?1,?2,?3) ON CONFLICT(agent_id)
          DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
-        params![
-            scope.agent_id,
-            scope.identity_incarnation,
-            revision,
-            serde_json::to_string(&coverage)?
-        ],
+        params![scope.agent_id, revision, serde_json::to_string(&coverage)?],
     )?;
     Ok(())
 }

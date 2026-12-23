@@ -218,7 +218,10 @@ async fn actual_partial_task_ack_cannot_make_public_stop_or_control_signal_the_o
         );
         drop(registration);
         let mut next = original.clone();
-        next.detail.as_mut().unwrap()["rejoin_generation"] = serde_json::json!(2);
+        let detail = next.detail.as_mut().unwrap();
+        detail.as_object_mut().unwrap().remove("task_rejoin");
+        detail["rejoin_obligation_id"] = serde_json::json!(original.id);
+        detail["rejoin_generation"] = serde_json::json!(2);
         next.updated_at = original.updated_at + chrono::Duration::milliseconds(1);
         write_child_task_for_test(runtime, &next).await?;
         let current = runtime.capture_current_task_record(&original.id)?;

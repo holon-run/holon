@@ -318,9 +318,9 @@ fn readonly_task_absence_rejects_unqualified_canonical_and_pruned_addresses() ->
         repositories::upsert_task_tx(tx, &target())?;
         tx.execute(
             "INSERT INTO task_prune_tombstones
-             (agent_id,identity_incarnation,family,record_id,prune_revision)
-             VALUES (?1,?2,'task','pruned-task',1)",
-            params![scope.agent_id, scope.identity_incarnation],
+             (agent_id,family,record_id,prune_revision)
+             VALUES (?1,'task','pruned-task',1)",
+            [&scope.agent_id],
         )?;
         for (id, known) in [(TASK, true), ("pruned-task", true), ("absent-task", false)] {
             let key = TaskKey::new(TaskFamily::Task, id);

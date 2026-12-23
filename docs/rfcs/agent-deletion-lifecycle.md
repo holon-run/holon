@@ -738,6 +738,35 @@ content-free cleanup evidence. Database cleanup is transactional; filesystem
 cleanup remains a separate retryable job phase. A failed phase cannot mark the
 job complete or allow a replacement.
 
+### Private addresses and lifecycle checks (#5259)
+
+An agent ID has **one** private store. Incarnation identifies the caller or
+owner of an operation, not a way to select a second copy of that store.
+`PRIVATE_TABLES` in `holon-storage` drives both purge and the empty-store
+check before reuse. Both include owned projections, not just canonical bodies.
+The two private birth counters are selected separately by exact domain and
+agent ID in `runtime_sequences`; an ID containing `:` is not a prefix match.
+
+| Domain | Address after admission | What still needs an instance |
+| --- | --- | --- |
+| Task and result settlement | Snapshot head by agent, tombstone by agent/family/record, task birth counter by agent | A command completion, child callback or retry has to prove its original owner. A raw task without publication evidence is not a qualified task. |
+| WorkItem, continuation and WaitCondition | Head by agent, result head by agent/work, wait edge by agent/kind/source/wait, prune by agent/family/record | Original cleanup can finish already admitted work for a deleting owner, not admit new work. |
+| Timer, wake and trigger | Scheduling head by agent, prune by agent/family/record | A delayed fire or external delivery cannot target a replacement. Scheduling revisions still order updates. |
+| Messages and queue | Input birth counter by agent; current-read queue and event tombstones by agent/family/record | Input repair and current-read publication distinguish unqualified history from a published row. Evidence and audit provenance are not interchangeable with a current address. |
+| Memory | Documents, rebuild jobs, checkpoints and cursors already use the agent owner; search rows follow owned documents | An index job cannot authorize adoption of another owner's source or an unattributed search row. |
+
+Pass the **originating** instance into the read snapshot or write transaction.
+Retry admission on a new snapshot, not with a newly discovered owner. Even
+equal business keys and equal coverage revisions do not make a predecessor's
+proof valid. The receiver of an asynchronous operation must check its binding
+again; a successful producer-side check is insufficient.
+
+Migration v152 checks the addresses it changes before replacing keys. It stops
+on missing or mismatched owners, mixed instances or collisions, rather than
+picking a winner. The preflight, table/index replacements, counter rewrite and
+migration record commit together. Preserve the original database on failure;
+resolve the reported ownership or cleanup problem before retrying.
+
 ### Task owner publication fence (2026-10-24)
 
 Task transitions carry the owner incarnation captured when their Runtime was
@@ -752,6 +781,14 @@ Deletion's control-plane task cancellation does not require Runtime admission.
 Result-admission CAS retries may refresh their baseline only from a single
 identity/state read snapshot matching the Runtime's owner incarnation. This
 refresh guard is not a substitute for the transactional publication fence.
+
+New task creation records `task_rejoin: true` instead of repeating the task ID
+and the initial numeric generation. This marker alone grants no permission.
+The v1 binding digest still distinguishes unbound, creator-only, parent-turn
+and command-creation states. Recovery accepts a complete legacy pair only
+when the obligation equals the task ID and the generation is positive; it
+preserves that generation rather than resetting it to one. Mixed encodings or
+incomplete pairs cannot authorize a result.
 
 ### Historical references and consumer cancellation (2026-10-24)
 

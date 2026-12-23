@@ -39,11 +39,12 @@ pub(crate) fn task_running_generation_digest(task: &TaskRecord) -> Result<String
         }
     }
     let detail = task.detail.as_ref();
-    let has_markers = ["rejoin_obligation_id", "rejoin_generation"]
+    let has_markers = ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"]
         .into_iter()
         .any(|key| detail.and_then(|value| value.get(key)).is_some());
     let rejoin = has_markers.then(|| {
         [
+            "task_rejoin",
             "rejoin_obligation_id",
             "rejoin_generation",
             "parent_turn_id",
@@ -71,13 +72,16 @@ pub(crate) fn task_running_generation_digest(task: &TaskRecord) -> Result<String
 
 fn valid_running_rejoin(task: &TaskRecord) -> bool {
     let field = |key: &str| task.detail.as_ref().and_then(|value| value.get(key));
-    if field("rejoin_obligation_id").is_none() && field("rejoin_generation").is_none() {
+    if ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"]
+        .iter()
+        .all(|key| field(key).is_none())
+    {
         return true;
     }
-    field("rejoin_obligation_id").and_then(serde_json::Value::as_str) == Some(task.id.as_str())
-        && field("rejoin_generation")
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|value| value > 0)
+    task.detail
+        .as_ref()
+        .and_then(|detail| TaskRecord::creator_generation(&task.id, detail))
+        .is_some()
         && match field("parent_turn_id") {
             None => true,
             Some(serde_json::Value::String(value)) => !value.is_empty(),
@@ -135,7 +139,7 @@ pub(crate) fn fixed_running_matches_task(
         Err(_) => return Ok(false),
     };
     let original = metadata.get("task_detail");
-    let has_markers = ["rejoin_obligation_id", "rejoin_generation"]
+    let has_markers = ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"]
         .into_iter()
         .any(|key| {
             original.and_then(|value| value.get(key)).is_some()
@@ -147,6 +151,7 @@ pub(crate) fn fixed_running_matches_task(
         });
     let exact_rejoin = !has_markers
         || [
+            "task_rejoin",
             "rejoin_obligation_id",
             "rejoin_generation",
             "parent_turn_id",

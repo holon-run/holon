@@ -395,8 +395,8 @@ pub(crate) fn adopt_task_write_baseline_tx(
     }
     let same_coverage = tx
         .query_row(
-            "SELECT coverage_json=?3 FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![proof.scope.agent_id, proof.scope.identity_incarnation, coverage_json],
+            "SELECT coverage_json=?2 FROM task_domain_current WHERE agent_id=?1",
+            params![proof.scope.agent_id, coverage_json],
             |row| row.get::<_, bool>(0),
         )
         .optional()?

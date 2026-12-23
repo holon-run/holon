@@ -146,6 +146,7 @@ async fn control_acp_model_records_requests_without_activating_agent() -> Result
     );
     let mut recreated = named_identity(acp);
     recreated.incarnation += 1;
+    crate::runtime::http_test_support::clear_private_projection_fixture(&host, acp)?;
     host.append_agent_identity(&recreated)?;
     let mut state = override_fixture_state(acp);
     state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;

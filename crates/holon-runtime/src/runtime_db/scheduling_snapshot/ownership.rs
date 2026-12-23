@@ -102,14 +102,8 @@ pub(super) fn publish_pruned(
     );
     tx.execute(
         "INSERT INTO scheduling_prune_tombstones
-         (agent_id,identity_incarnation,family,record_id,prune_revision) VALUES(?1,?2,?3,?4,?5)",
-        params![
-            scope.agent_id,
-            scope.identity_incarnation,
-            family_name(key.family),
-            key.id,
-            revision
-        ],
+         (agent_id,family,record_id,prune_revision) VALUES(?1,?2,?3,?4)",
+        params![scope.agent_id, family_name(key.family), key.id, revision],
     )?;
     Ok(())
 }

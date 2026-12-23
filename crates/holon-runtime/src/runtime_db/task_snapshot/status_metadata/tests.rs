@@ -121,10 +121,26 @@ fn metadata_finalizer_rejects_old_revision_and_never_bootstraps_task_none() -> R
         Some(TaskSnapshotError::RevisionMismatch { .. })
     ));
     db.transaction(|tx| {
-            tx.execute("DELETE FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation])?;
-            assert!(refresh_task_status_metadata_tx(tx,&scope,before.revision,std::slice::from_ref(&record),&request,&ledger,None)?.is_none());
-            assert!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2)",params![scope.agent_id,scope.identity_incarnation],|row|row.get::<_,bool>(0))?);
-            Ok(())
-        })?;
+        tx.execute(
+            "DELETE FROM task_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
+        )?;
+        assert!(refresh_task_status_metadata_tx(
+            tx,
+            &scope,
+            before.revision,
+            std::slice::from_ref(&record),
+            &request,
+            &ledger,
+            None
+        )?
+        .is_none());
+        assert!(!tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_domain_current WHERE agent_id=?1)",
+            params![scope.agent_id],
+            |row| row.get::<_, bool>(0)
+        )?);
+        Ok(())
+    })?;
     Ok(())
 }

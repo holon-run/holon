@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     runtime_db::{
+        agent_deletion_cleanup::{purge_private_history, settle_execution},
         evidence::{
             append_transcript_entry_tx, insert_brief_evidence_tx, upsert_agent_identity_tx,
             upsert_agent_state_tx,
@@ -396,12 +397,20 @@ fn fresh_reincarnation_does_not_inherit_old_work_and_pruned_ids_never_resurrect(
             WorkAvailability::Pruned
         );
         assert!(prepare_work_write_tx(tx, &scope(), &keys).is_err());
+        let mut next = identity();
+        next.incarnation = 2;
+        assert!(upsert_agent_identity_tx(tx, &next).is_err());
         Ok(())
     })?;
+    db.agent_deletions()
+        .begin("agent-a", identity().revision, "test", false)?;
+    settle_execution(&db, "agent-a", 1, time())?;
+    purge_private_history(&db, "agent-a", 1, time())?;
     db.transaction(|tx| {
         let mut next = identity();
         next.incarnation = 2;
         upsert_agent_identity_tx(tx, &next)?;
+        upsert_agent_state_tx(tx, &AgentState::new("agent-a"))?;
         let next_scope = InputEvidenceScope {
             identity_incarnation: 2,
             ..scope()
@@ -423,6 +432,56 @@ fn fresh_reincarnation_does_not_inherit_old_work_and_pruned_ids_never_resurrect(
         Ok(())
     })?;
     Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn work_write_cannot_upgrade_old_snapshot_or_retry_into_same_revision_successor() -> Result<()> {
+    let (_dir, db) = fresh()?;
+    let old = scope();
+    let keys = BTreeSet::from([WorkKey::new(WorkFamily::Work, "late")]);
+    let connection = db.connection()?;
+    let pending = connection.unchecked_transaction()?;
+    let proof = prepare_work_write_tx(&pending, &old, &keys)?;
+    let revision = loader::current_coverage(&pending, &old)?.unwrap().revision;
+    proof.validate_domain_observation_tx(&pending, revision)?;
+
+    // Hold the original WAL read snapshot while another connection retires
+    // the owner and publishes a new snapshot at the same business address.
+    db.agent_deletions()
+        .begin("agent-a", identity().revision, "test", false)?;
+    settle_execution(&db, "agent-a", 1, time())?;
+    purge_private_history(&db, "agent-a", 1, time())?;
+    let next = InputEvidenceScope {
+        identity_incarnation: 2,
+        ..old.clone()
+    };
+    db.transaction(|tx| {
+        let mut successor = identity();
+        successor.incarnation = 2;
+        upsert_agent_identity_tx(tx, &successor)?;
+        upsert_agent_state_tx(tx, &AgentState::new("agent-a"))?;
+        prepare_work_domain_snapshot_tx(tx, &next, &request())?.require_current()?;
+        Ok(())
+    })?;
+    let err = pending
+        .execute(
+            "DELETE FROM work_domain_current WHERE agent_id=?1",
+            [&old.agent_id],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.sqlite_error().map(|error| error.extended_code),
+        Some(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT)
+    );
+    pending.rollback()?;
+    db.transaction(|tx| {
+        validate_work_domain_observation_tx(tx, &next, revision)?;
+        assert!(proof.validate_domain_observation_tx(tx, revision).is_err());
+        assert!(prepare_work_write_tx(tx, &old, &keys).is_err());
+        prepare_work_write_tx(tx, &next, &keys)?;
+        Ok(())
+    })
 }
 
 #[cfg(holon_lib_test_shard = "b")]
@@ -656,11 +715,10 @@ fn deleting_cleanup_requires_original_qualified_work_and_keeps_scope_revision_st
     let value = work("deleting-work", WorkItemState::Open);
     db.transaction(|tx| {
         insert_qualified_work(tx, &value)?;
-        let mut deleting = identity();
-        deleting.status = AgentRegistryStatus::Deleting;
-        upsert_agent_identity_tx(tx, &deleting)?;
         Ok(())
     })?;
+    db.agent_deletions()
+        .begin("agent-a", identity().revision, "test", false)?;
     db.transaction(|tx| {
         let keys = BTreeSet::from([WorkKey::new(WorkFamily::Work, &value.id)]);
         assert!(prepare_work_write_tx(tx, &scope(), &keys).is_err());
@@ -679,6 +737,7 @@ fn deleting_cleanup_requires_original_qualified_work_and_keeps_scope_revision_st
         );
         let mut changed = value.clone();
         changed.objective = "cleanup update".into();
+        changed.state = WorkItemState::Completed;
         changed.revision += 1;
         changed.updated_at += chrono::Duration::seconds(1);
         repositories::update_expected_work_item_tx(tx, &changed, value.revision)?;
@@ -709,12 +768,16 @@ fn deleting_cleanup_requires_original_qualified_work_and_keeps_scope_revision_st
     assert!(db
         .transaction(|tx| validate_work_domain_observation_tx(tx, &scope(), revision))
         .is_err());
-    db.transaction(|tx| {
-        let proof = prepare_original_work_write_tx(
+    let proof = db.transaction(|tx| {
+        prepare_original_work_write_tx(
             tx,
             &scope(),
             &BTreeSet::from([WorkKey::new(WorkFamily::Work, &value.id)]),
-        )?;
+        )
+    })?;
+    settle_execution(&db, "agent-a", 1, time())?;
+    purge_private_history(&db, "agent-a", 1, time())?;
+    db.transaction(|tx| {
         let mut successor = identity();
         successor.incarnation += 1;
         upsert_agent_identity_tx(tx, &successor)?;
@@ -1094,7 +1157,7 @@ fn fixed_accepted_task_result_keeps_all_status_waits_and_owner_outside_optional_
         assert_eq!(captured.waits_triggered_by("accepted-result")?.iter().map(|wait|wait.id.as_str()).collect::<Vec<_>>(),vec!["a-resolved"]);
         assert!(captured.records.iter().any(|record|record.key==WorkKey::new(WorkFamily::Work,"old-wait-owner")));
         assert!(resident.coverage().nonopen.keys.is_empty());
-        let edges:i64=tx.query_row("SELECT COUNT(*) FROM work_domain_wait_edges WHERE agent_id='agent-a' AND identity_incarnation=1 AND availability='present'",[],|row|row.get(0))?;
+        let edges:i64=tx.query_row("SELECT COUNT(*) FROM work_domain_wait_edges WHERE agent_id='agent-a' AND availability='present'",[],|row|row.get(0))?;
         assert_eq!(edges,4);
         Ok(())
     })?;
@@ -1191,8 +1254,11 @@ fn qualified_wait_relations_replace_superseded_edges_and_survive_trim_then_prune
         );
     }
     db.transaction(|tx| {
-        let mut another=scope();another.identity_incarnation=2;
-        let edges:i64=tx.query_row("SELECT COUNT(*) FROM work_domain_wait_edges WHERE agent_id=?1 AND identity_incarnation=?2",params![another.agent_id,another.identity_incarnation],|row|row.get(0))?;assert_eq!(edges,0);
+        let mut another = scope();
+        another.identity_incarnation = 2;
+        assert!(prepare_work_domain_snapshot_tx(tx, &another, &request())?
+            .require_current()
+            .is_err());
         Ok(())
     })?;
     Ok(())

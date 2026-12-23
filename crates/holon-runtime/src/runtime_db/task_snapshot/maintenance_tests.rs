@@ -406,8 +406,8 @@ fn pruned_result_does_not_revive_and_missing_legacy_target_stays_invalid() -> Re
         assert_eq!(
             tx.query_row(
                 "SELECT prune_revision FROM task_prune_tombstones
-                 WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
-                params![scope().agent_id, scope().identity_incarnation, value.id],
+                 WHERE agent_id=?1 AND family='task' AND record_id=?2",
+                params![scope().agent_id, value.id],
                 |row| row.get::<_, u64>(0),
             )?,
             prune_revision

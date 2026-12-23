@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 151;
+const HEAD_SCHEMA_VERSION: i64 = 152;
 
 struct SnapshotCase {
     file: &'static str,
@@ -364,7 +364,9 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                         "SELECT COUNT(*) FROM scheduling_prune_tombstones t
                          WHERE t.agent_id='golden-agent-v123' AND t.family='timer'
                            AND t.record_id='golden-pruned-timer-v125'
-                           AND t.identity_incarnation=?1 AND t.prune_revision=?2",
+                           AND EXISTS(SELECT 1 FROM agent_identities i WHERE i.agent_id=t.agent_id
+                                      AND json_extract(i.payload_json,'$.incarnation')=?1)
+                           AND t.prune_revision=?2",
                         params![incarnation, revision],
                         |row| row.get::<_, i64>(0),
                     )?,

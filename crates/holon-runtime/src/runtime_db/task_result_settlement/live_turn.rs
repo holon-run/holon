@@ -812,13 +812,7 @@ fn result_typed_source_matches_tx(
         || metadata.get("task_id").and_then(serde_json::Value::as_str) != Some(task.id.as_str())
         || metadata.get("task_kind") != Some(&serde_json::to_value(&task.kind)?)
         || metadata.get("task_status") != Some(&serde_json::to_value(&task.status)?)
-        || detail
-            .get("rejoin_obligation_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(task.id.as_str())
-        || detail
-            .get("rejoin_generation")
-            .and_then(serde_json::Value::as_u64)
+        || crate::types::TaskRecord::creator_generation(&task.id, detail)
             != Some(record.rejoin_generation)
         || serde_json::from_value::<TaskRejoinSource>(detail.clone())
             .ok()

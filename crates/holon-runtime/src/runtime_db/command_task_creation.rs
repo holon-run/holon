@@ -100,15 +100,7 @@ fn generation(task: &TaskRecord) -> Result<u64> {
         .detail
         .as_ref()
         .context("Command creator detail missing")?;
-    ensure!(
-        detail.get("rejoin_obligation_id").and_then(|v| v.as_str()) == Some(task.id.as_str()),
-        "Command creator obligation differs from Task"
-    );
-    detail
-        .get("rejoin_generation")
-        .and_then(|v| v.as_u64())
-        .filter(|n| *n > 0)
-        .context("Command creator generation missing")
+    TaskRecord::creator_generation(&task.id, detail).context("Command creator generation invalid")
 }
 
 fn validate_original(task: &TaskRecord) -> Result<()> {
@@ -215,8 +207,13 @@ pub(in crate::runtime_db) fn current_source_exists_tx(
            AND json_extract(c.original_task_json,'$.kind')='command_task'
            AND json_extract(c.original_task_json,'$.status')='queued'
            AND json_extract(c.original_task_json,'$.work_item_id') IS ?5
-           AND json_extract(c.original_task_json,'$.detail.rejoin_obligation_id')=c.task_id
-           AND json_extract(c.original_task_json,'$.detail.rejoin_generation')=c.rejoin_generation
+           AND ((json_type(c.original_task_json,'$.detail.task_rejoin')='true'
+                 AND json_type(c.original_task_json,'$.detail.rejoin_obligation_id') IS NULL
+                 AND json_type(c.original_task_json,'$.detail.rejoin_generation') IS NULL
+                 AND c.rejoin_generation=1)
+             OR (json_type(c.original_task_json,'$.detail.task_rejoin') IS NULL
+                 AND json_extract(c.original_task_json,'$.detail.rejoin_obligation_id')=c.task_id
+                 AND json_extract(c.original_task_json,'$.detail.rejoin_generation')=c.rejoin_generation))
            AND json_type(c.original_task_json,'$.detail.parent_turn_id') IS NULL
            AND json_type(c.original_task_json,'$.detail.command_creation_id') IS NULL)",
         params![id, task_id, agent_id, generation, work_item_id],

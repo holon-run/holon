@@ -48,6 +48,7 @@ futures-util = "0.3"
 holon-domain = { version = "0.1.0", path = "crates/holon-domain" }
 holon-inbox = { version = "0.1.0", path = "crates/holon-inbox" }
 holon-memory-index = { version = "0.1.0", path = "crates/holon-memory-index" }
+holon-runtime = { version = "0.1.0", path = "crates/holon-runtime", features = ["migration-test-support"] }
 holon-tools = { version = "0.1.0", path = "crates/holon-tools" }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }
 rusqlite = { version = "0.31", features = ["bundled", "hooks", "trace"] }

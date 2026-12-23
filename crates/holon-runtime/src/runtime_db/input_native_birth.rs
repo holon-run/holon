@@ -5,10 +5,6 @@ use crate::runtime::resident_input_evidence::{InputQueryCoverage, OriginalInputQ
 
 const BIRTH_SEQUENCE: &str = "input_evidence_birth";
 
-fn sequence_scope(scope: &InputEvidenceScope) -> String {
-    format!("{}:{}", scope.identity_incarnation, scope.agent_id)
-}
-
 pub(super) fn installed(tx: &Transaction<'_>) -> Result<bool> {
     let (ownership, migrations): (bool, bool) = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_evidence_prune_tombstones'),
@@ -179,7 +175,7 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             let seq = holon_storage::sequences::allocate_runtime_sequence_tx(
                 tx,
                 BIRTH_SEQUENCE,
-                &sequence_scope(&self.scope),
+                &self.scope.agent_id,
             )?;
             let (table, id) = super::table(locator.key.family);
             let updated = tx.execute(
@@ -344,7 +340,7 @@ pub(super) fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Res
     Ok(tx
         .query_row(
             "SELECT last_value FROM runtime_sequences WHERE domain=?1 AND scope_key=?2",
-            params![BIRTH_SEQUENCE, sequence_scope(scope)],
+            params![BIRTH_SEQUENCE, scope.agent_id],
             |row| row.get(0),
         )
         .optional()?)

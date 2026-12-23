@@ -326,6 +326,8 @@ async fn task_targets_are_pinned_and_shared_by_state_list_and_detail() {
     .await
     .unwrap();
     // Simulate a later identity with the same id; historical tasks must not re-resolve it.
+    crate::runtime::http_test_support::clear_private_projection_fixture(&host, &spawned.agent_id)
+        .unwrap();
     identity.incarnation += 1;
     identity.revision += 1;
     host.runtime_db()

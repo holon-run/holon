@@ -666,8 +666,8 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
         fixture.db.transaction(|tx| {
             tx.execute_batch("DROP TRIGGER reject_scheduling_rewrite;")?;
             tx.execute(
-                "DELETE FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-                rusqlite::params![fixture.scope.agent_id, fixture.scope.identity_incarnation],
+                "DELETE FROM scheduling_domain_current WHERE agent_id=?1",
+                rusqlite::params![fixture.scope.agent_id],
             )?;
             Ok(())
         })?;
@@ -680,8 +680,8 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
             );
             fixture.db.transaction(|tx| {
                 tx.execute(
-                    "DELETE FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-                    rusqlite::params![fixture.scope.agent_id, fixture.scope.identity_incarnation],
+                    "DELETE FROM scheduling_domain_current WHERE agent_id=?1",
+                    rusqlite::params![fixture.scope.agent_id],
                 )?;
                 Ok(())
             })?;

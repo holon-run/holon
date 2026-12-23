@@ -156,7 +156,7 @@ pub(super) fn qualify<'a>(
         .metadata
         .as_ref()
         .and_then(|value| value.get("task_detail"));
-    let has_rejoin = ["rejoin_obligation_id", "rejoin_generation"]
+    let has_rejoin = ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"]
         .into_iter()
         .any(|name| {
             field(original_detail, name).is_some() || field(task.detail.as_ref(), name).is_some()
@@ -166,6 +166,7 @@ pub(super) fn qualify<'a>(
     // this exact qualified source can identify the parser's added provenance.
     let same_rejoin = !has_rejoin
         || ([
+            "task_rejoin",
             "rejoin_obligation_id",
             "rejoin_generation",
             "parent_turn_id",
@@ -173,12 +174,7 @@ pub(super) fn qualify<'a>(
         .into_iter()
         .all(|name| field(original_detail, name) == field(task.detail.as_ref(), name))
             && if let Some(generation) = unbound {
-                field(parsed.detail.as_ref(), "rejoin_obligation_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(task.id.as_str())
-                    && field(parsed.detail.as_ref(), "rejoin_generation")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(generation)
+                crate::runtime::tasks::unbound_task_rejoin_generation(&parsed) == Some(generation)
                     && field(parsed.detail.as_ref(), "parent_turn_id").is_none()
                     && field(parsed.detail.as_ref(), "result_execution_turn_id")
                         .and_then(serde_json::Value::as_str)

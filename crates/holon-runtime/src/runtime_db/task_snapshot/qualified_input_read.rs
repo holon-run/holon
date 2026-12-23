@@ -38,8 +38,8 @@ pub(super) fn prepare_task_input_read_base_tx<'a, 'tx, 'conn>(
     );
     let actual: Option<u64> = tx
         .query_row(
-            "SELECT revision FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation],
+            "SELECT revision FROM task_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
             |row| row.get(0),
         )
         .optional()?;

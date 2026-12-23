@@ -342,6 +342,10 @@ fn task_sidecar_preparation_rejects_successor_before_decoding_state() -> Result<
     identity.incarnation += 1;
     identity.updated_at += chrono::Duration::seconds(1);
     f.db.transaction(|tx| {
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+            tx,
+            &identity.agent_id,
+        )?;
         upsert_agent_identity_tx(tx, &identity)?;
         tx.execute(
             "UPDATE agent_states SET payload_json='poisoned-successor-state' WHERE agent_id=?1",
@@ -564,8 +568,8 @@ fn task_finalizer_fault_rolls_back_business_qualification_and_whole_receipt() ->
     let qualification = || -> Result<(u64, String)> {
         Ok(f.db.connection()?.query_row(
             "SELECT revision, coverage_json FROM task_domain_current
-             WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![f.scope.agent_id, f.scope.identity_incarnation],
+             WHERE agent_id=?1",
+            params![f.scope.agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     };

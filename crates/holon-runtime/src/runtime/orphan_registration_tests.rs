@@ -57,7 +57,7 @@ const ORIGINAL_ROWS: &[&str] = &[
 const WRITES_TO_FORBID: &[&str] = &[
     "SELECT * FROM agent_identities ORDER BY agent_id",
     "SELECT * FROM agent_identity_reservations ORDER BY agent_id",
-    "SELECT * FROM current_read_prune_tombstones ORDER BY agent_id, identity_incarnation, family, record_id",
+    "SELECT * FROM current_read_prune_tombstones ORDER BY agent_id, family, record_id",
     "SELECT * FROM dispatch_memory_checkpoints ORDER BY agent_id, identity_incarnation, turn_id",
     "SELECT * FROM input_mutation_receipts ORDER BY 1",
 ];
@@ -156,11 +156,6 @@ fn upgraded_orphan_history_and_unproven_incarnations_cannot_be_registered() -> R
             "INSERT INTO agent_episode_continuity
                 (agent_id,identity_incarnation,policy_version,mode,seed_id,bound_at)
              VALUES ('only-binding',7,1,'fresh_empty',NULL,'2026-01-01T00:00:00Z');
-             INSERT INTO current_read_revisions (agent_id,identity_incarnation,revision)
-             VALUES ('only-qualification',7,1);
-             INSERT INTO current_read_qualification
-                (agent_id,identity_incarnation,family,record_id,revision,qualification_state,content_digest)
-             VALUES ('only-qualification',7,'queue','old-entry',1,'absent',NULL);
              INSERT INTO episode_continuity_seeds
                 (seed_id,agent_id,policy_version,boundary_id,identity_incarnation,source_kind,
                  roots_json,candidate_payloads_json,import_required,captured_at)
@@ -247,6 +242,26 @@ fn upgraded_orphan_history_and_unproven_incarnations_cannot_be_registered() -> R
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+#[test]
+fn upgraded_orphan_qualification_blocks_partition_collapse() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("runtime.sqlite");
+    create_v123(&path)?.execute_batch(
+        "INSERT INTO current_read_revisions (agent_id,identity_incarnation,revision)
+         VALUES ('only-qualification',7,1);
+         INSERT INTO current_read_qualification
+            (agent_id,identity_incarnation,family,record_id,revision,qualification_state,content_digest)
+         VALUES ('only-qualification',7,'queue','old-entry',1,'absent',NULL);",
+    )?;
+    let error = RuntimeDb::open_and_migrate(&path, home.path().join("runtime.lock"))
+        .err()
+        .expect("orphaned qualification must prevent adoption");
+    let reason = format!("{error:#}");
+    assert!(reason.contains("current_read_prune_tombstones"), "{reason}");
+    assert!(reason.contains("only-qualification"), "{reason}");
     Ok(())
 }
 
@@ -438,8 +453,8 @@ fn orphan_audit_and_continuation_block_registration_and_reincarnation() -> Resul
                 return_policy,state,created_at,updated_at,payload_json)
              VALUES ('orphan-cont','only-continuation','missing-a','missing-b','resume','active','now','now','{}');
              INSERT INTO current_read_prune_tombstones
-               (agent_id,identity_incarnation,family,record_id,prune_revision)
-             VALUES ('only-prune',3,'event','pruned-event',7);",
+               (agent_id,family,record_id,prune_revision)
+             VALUES ('only-prune','event','pruned-event',7);",
         )?;
         insert_legacy_queue_entry(tx, "owned-queue")?;
         tx.execute(

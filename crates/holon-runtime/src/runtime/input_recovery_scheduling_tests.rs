@@ -66,9 +66,11 @@ fn positive_original_receipt_installs_fresh_scheduling_and_never_replays_old_tim
     )?;
     f.db.transitions_in_scope(&f.scope)
         .commit_prepared_transition(&cancel)?;
-    let revision:u64=f.db.connection()?.query_row(
-        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        rusqlite::params![f.scope.agent_id,f.scope.identity_incarnation],|row|row.get(0))?;
+    let revision: u64 = f.db.connection()?.query_row(
+        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
+        rusqlite::params![f.scope.agent_id],
+        |row| row.get(0),
+    )?;
     let mut reservation = f.owner.try_reserve()?;
     assert!(f.resolve(&mut reservation)?);
     let known = MutationReservation::validate_group_known(std::slice::from_ref(&reservation))?;
@@ -92,9 +94,11 @@ fn positive_original_receipt_installs_fresh_scheduling_and_never_replays_old_tim
         root.scheduling.as_ref().unwrap().coverage().revision,
         revision
     );
-    let after:u64=f.db.connection()?.query_row(
-        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-        rusqlite::params![f.scope.agent_id,f.scope.identity_incarnation],|row|row.get(0))?;
+    let after: u64 = f.db.connection()?.query_row(
+        "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
+        rusqlite::params![f.scope.agent_id],
+        |row| row.get(0),
+    )?;
     assert_eq!(revision, after);
     Ok(())
 }

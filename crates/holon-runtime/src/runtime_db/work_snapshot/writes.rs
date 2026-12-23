@@ -23,8 +23,8 @@ fn validate_coverage_revision_tx(tx: &Transaction<'_>, proof: &WorkWriteProof) -
     // transaction. Still reject a changed revision or row presence.
     let revision: Option<u64> = tx
         .query_row(
-            "SELECT revision FROM work_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![proof.scope.agent_id, proof.scope.identity_incarnation],
+            "SELECT revision FROM work_domain_current WHERE agent_id=?1",
+            params![proof.scope.agent_id],
             |row| row.get(0),
         )
         .optional()?;
@@ -756,8 +756,8 @@ fn original_work_proof_checks_coverage_presence_and_revision() -> Result<()> {
     };
     db.transaction(|tx| {
         tx.execute(
-            "DELETE FROM work_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation],
+            "DELETE FROM work_domain_current WHERE agent_id=?1",
+            params![scope.agent_id],
         )?;
         let before = prepare_work_write_tx(tx, &scope, &BTreeSet::new())?;
         validate_coverage_revision_tx(tx, &before)?;

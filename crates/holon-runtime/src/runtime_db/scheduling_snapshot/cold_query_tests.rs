@@ -78,22 +78,22 @@ fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() 
 }
 
 #[test]
-fn no_state_summary_rejects_pruned_or_foreign_incarnation_members_as_metadata() -> Result<()> {
+fn no_state_summary_rejects_pruned_members_as_metadata() -> Result<()> {
     let (_home, db) = legacy(true, |_| Ok(()))?;
     db.connection()?.execute(
         "DELETE FROM agent_states WHERE agent_id=?1",
         [&scope().agent_id],
     )?;
     // A leftover domain member is not absence, even when its body has been
-    // pruned or it belongs to a different incarnation of this Agent ID.
+    // pruned and there is no canonical row remaining.
     db.connection()?.execute(
-        "INSERT INTO task_prune_tombstones(agent_id,identity_incarnation,family,record_id,prune_revision)
-         VALUES(?1,?2,'task','old-pruned-task',1)",
-        params![scope().agent_id, scope().identity_incarnation + 1],
+        "INSERT INTO task_prune_tombstones(agent_id,family,record_id,prune_revision)
+         VALUES(?1,'task','old-pruned-task',1)",
+        [&scope().agent_id],
     )?;
     let error = read_summary(&db)
         .err()
-        .context("foreign pruned membership must refuse NoState")?;
+        .context("pruned membership must refuse NoState")?;
     assert!(
         format!("{error:#}").contains("unproved task_prune_tombstones members"),
         "{error:#}"

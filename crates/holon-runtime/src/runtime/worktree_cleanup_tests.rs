@@ -238,13 +238,10 @@ async fn bootstrap_worktree_task(
         recovery: None,
         detail: Some(
             runtime
-                .task_creation_detail(
-                    &id,
-                    serde_json::json!({
-                        "workspace_mode":"worktree", "custom":"preserved",
-                        "worktree":{"worktree_path":repo.path,"worktree_branch":"original-stop"}
-                    }),
-                )
+                .task_creation_detail(serde_json::json!({
+                    "workspace_mode":"worktree", "custom":"preserved",
+                    "worktree":{"worktree_path":repo.path,"worktree_branch":"original-stop"}
+                }))
                 .await?,
         ),
     };

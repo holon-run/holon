@@ -221,9 +221,9 @@ mod tests {
                 "tombstone" => db.transaction(|tx| {
                     tx.execute(
                         "INSERT INTO scheduling_prune_tombstones
-                         (agent_id,identity_incarnation,family,record_id,prune_revision)
-                         VALUES(?1,?2,'timer','old',1)",
-                        params![state.id, identity.incarnation],
+                         (agent_id,family,record_id,prune_revision)
+                         VALUES(?1,'timer','old',1)",
+                        params![state.id],
                     )?;
                     Ok(())
                 })?,

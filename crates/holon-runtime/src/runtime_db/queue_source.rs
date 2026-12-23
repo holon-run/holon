@@ -200,7 +200,8 @@ impl SelectedSourceLinks {
                         "SELECT task_publication_revision FROM tasks
                          WHERE task_id=?1 AND owner_agent_id=?2 AND identity_incarnation=?3",
                         "SELECT prune_revision FROM task_prune_tombstones
-                         WHERE record_id=?1 AND agent_id=?2 AND identity_incarnation=?3 AND family='task'",
+                         WHERE record_id=?1 AND agent_id=?2 AND family='task'",
+                        params![id, scope.agent_id],
                         "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?1)",
                     )
                 })
@@ -212,7 +213,8 @@ impl SelectedSourceLinks {
                         "SELECT work_publication_revision FROM work_items
                          WHERE work_item_id=?1 AND agent_id=?2 AND identity_incarnation=?3",
                         "SELECT prune_revision FROM work_prune_tombstones
-                         WHERE record_id=?1 AND agent_id=?2 AND identity_incarnation=?3 AND family='work'",
+                         WHERE record_id=?1 AND agent_id=?2 AND family='work'",
+                        params![id, scope.agent_id],
                         "SELECT EXISTS(SELECT 1 FROM work_items WHERE work_item_id=?1)",
                     )
                 })
@@ -225,6 +227,7 @@ impl SelectedSourceLinks {
                          WHERE turn_id=?1 AND agent_id=?2 AND identity_incarnation=?3",
                         "SELECT prune_revision FROM input_evidence_prune_tombstones
                          WHERE record_id=?1 AND agent_id=?2 AND identity_incarnation=?3 AND family='turn'",
+                        params![id, scope.agent_id, scope.identity_incarnation],
                         "SELECT EXISTS(SELECT 1 FROM turn_records WHERE turn_id=?1)",
                     )
                 })
@@ -352,12 +355,16 @@ fn linked_target_tx(
     id: &str,
     current: &str,
     tombstone: &str,
+    tombstone_args: impl rusqlite::Params,
     unqualified_row_exists: &str,
 ) -> Result<LinkedTarget> {
-    let args = params![id, scope.agent_id, scope.identity_incarnation];
-    if let Some(revision) = tx.query_row(tombstone, args, |row| row.get(0)).optional()? {
+    if let Some(revision) = tx
+        .query_row(tombstone, tombstone_args, |row| row.get(0))
+        .optional()?
+    {
         return Ok(LinkedTarget::Pruned(revision));
     }
+    let args = params![id, scope.agent_id, scope.identity_incarnation];
     if let Some(revision) = tx.query_row(current, args, |row| row.get(0)).optional()? {
         return Ok(LinkedTarget::Present(revision));
     }

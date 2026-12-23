@@ -9,6 +9,63 @@ use holon_domain::{
 };
 
 #[test]
+fn compact_rejoin_preserves_the_persisted_v1_target_and_rejects_rebinding() {
+    let at = chrono::Utc::now();
+    let mut task = TaskRecord {
+        id: "task".into(),
+        agent_id: "owner".into(),
+        kind: TaskKind::CommandTask,
+        status: TaskStatus::Running,
+        created_at: at,
+        updated_at: at,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: None,
+        detail: Some(serde_json::json!({
+            "rejoin_obligation_id": "task",
+            "rejoin_generation": 2,
+            "parent_turn_id": "turn",
+        })),
+        recovery: None,
+    };
+    let saved =
+        serde_json::json!("799974c45c781f33754db6987003f8759f20e2fea1611e10595b119ab0205dc8");
+    assert!(TaskRejoinGeneration::of(&task)
+        .unwrap()
+        .matches_value(&saved));
+    task.detail.as_mut().unwrap()["rejoin_generation"] = serde_json::json!(1);
+    let old = task.clone();
+    task.detail = Some(serde_json::json!({"task_rejoin":true,"parent_turn_id":"turn"}));
+    assert_eq!(task.rejoin_fence().unwrap(), old.rejoin_fence().unwrap());
+    assert!(same_task_rejoin_generation(&old, &task));
+    assert!(!TaskRejoinGeneration::of(&task)
+        .unwrap()
+        .matches_value(&saved));
+    for changed in [
+        serde_json::json!({"rejoin_generation":1,"parent_turn_id":"turn"}),
+        serde_json::json!({"task_rejoin":true,"parent_turn_id":"another"}),
+        serde_json::json!({"task_rejoin":true,"rejoin_generation":1,"parent_turn_id":"turn"}),
+        serde_json::json!({"parent_turn_id":"turn"}),
+        serde_json::json!({"rejoin_generation":2}),
+    ] {
+        task.detail = Some(changed);
+        assert!(!same_task_rejoin_generation(&old, &task));
+    }
+    assert!(task.rejoin_fence().is_err());
+    for invalid in [
+        serde_json::Value::Null,
+        serde_json::json!("other"),
+        serde_json::json!(""),
+    ] {
+        task.detail = Some(
+            serde_json::json!({"rejoin_generation":2,"parent_turn_id":"turn","rejoin_obligation_id":invalid}),
+        );
+        assert!(TaskRejoinGeneration::of(&task).is_none());
+        assert!(task.rejoin_fence().is_err());
+    }
+}
+
+#[test]
 fn turnless_command_preserves_only_its_original_creation_source() {
     let at = chrono::Utc::now();
     let before = TaskRecord {

@@ -1821,22 +1821,10 @@ async fn actual_creator_without_current_turn_keeps_child_terminal_partial_contra
             ChildAgentWorkspaceMode::Inherit,
         )
         .await?;
-    assert_eq!(
-        task.detail
-            .as_ref()
-            .unwrap()
-            .get("rejoin_obligation_id")
-            .and_then(serde_json::Value::as_str),
-        Some(task.id.as_str())
-    );
-    assert_eq!(
-        task.detail
-            .as_ref()
-            .unwrap()
-            .get("rejoin_generation")
-            .and_then(serde_json::Value::as_u64),
-        Some(1)
-    );
+    let detail = task.detail.as_ref().unwrap();
+    assert!(detail.get("rejoin_obligation_id").is_none());
+    assert!(detail.get("rejoin_generation").is_none());
+    assert_eq!(TaskRecord::creator_generation(&task.id, detail), Some(1));
     assert!(task
         .detail
         .as_ref()
@@ -2032,7 +2020,11 @@ async fn actual_task_ack_cannot_change_partial_generation_under_an_original_chil
     }));
     drop(registration);
     let mut changed = original.clone();
-    changed.detail.as_mut().unwrap()["rejoin_generation"] = serde_json::json!(2);
+    // A generation other than one is represented by the legacy pair only.
+    let detail = changed.detail.as_mut().unwrap();
+    detail.as_object_mut().unwrap().remove("task_rejoin");
+    detail["rejoin_obligation_id"] = serde_json::json!(original.id);
+    detail["rejoin_generation"] = serde_json::json!(2);
     changed.updated_at = original.updated_at + chrono::Duration::milliseconds(1);
     write_child_task_for_test(runtime, &changed).await?;
     let current = runtime.capture_current_task_record(&original.id)?;

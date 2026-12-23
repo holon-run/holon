@@ -595,7 +595,7 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
                     repositories::upsert_turn_record_tx(tx,&TurnRecord::new(if mode=="foreign" {"foreign-agent"} else {"task-agent"},"unaccepted-output-turn",515))?;
                     tx.execute("UPDATE conversation_input_assignments SET turn_id='unaccepted-output-turn' WHERE agent_id='task-agent' AND message_id=?1",[SOURCE])?;
                 }
-                "task_revision" => { tx.execute("UPDATE task_domain_current SET revision=revision+1 WHERE agent_id='task-agent' AND identity_incarnation=1",[])?; }
+                "task_revision" => { tx.execute("UPDATE task_domain_current SET revision=revision+1 WHERE agent_id='task-agent'",[])?; }
                 "task_pruned" => {
                     let before = stored_on(tx, &scope().agent_id, &fact.locator.key)?
                         .context("fixture Task missing")?;
@@ -816,6 +816,7 @@ fn output_read_retired_scope_and_no_state_never_hydrate_successor_or_ready() -> 
             } else {
                 let mut successor = super::tests::identity();
                 successor.incarnation = 2;
+                super::tests::clear_task_snapshot_metadata(tx)?;
                 evidence::upsert_agent_identity_tx(tx, &successor)?;
                 tx.execute(
                     "UPDATE agent_states SET payload_json='{' WHERE agent_id='task-agent'",

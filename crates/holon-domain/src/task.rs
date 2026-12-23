@@ -190,27 +190,43 @@ impl TaskRecord {
         })
     }
 
+    /// Creator marker only; the source is checked separately by `rejoin_fence`.
+    /// Never interpret an incomplete legacy pair as a new creator.
+    pub fn creator_generation(id: &str, detail: &serde_json::Value) -> Option<u64> {
+        if id.is_empty() {
+            return None;
+        }
+        match (
+            detail.get("task_rejoin"),
+            detail.get("rejoin_obligation_id"),
+            detail.get("rejoin_generation"),
+        ) {
+            (Some(serde_json::Value::Bool(true)), None, None) => Some(1),
+            (None, Some(obligation), Some(generation)) if obligation.as_str() == Some(id) => {
+                generation.as_u64().filter(|n| *n != 0)
+            }
+            _ => None,
+        }
+    }
+
     pub fn rejoin_fence(
         &self,
     ) -> std::result::Result<crate::execution_protocol::RejoinFence, String> {
         let detail = self
             .detail
             .as_ref()
-            .and_then(serde_json::Value::as_object)
             .ok_or_else(|| "task rejoin contract is missing task detail".to_string())?;
-        let obligation_id = detail
+        if let Some(obligation) = detail
             .get("rejoin_obligation_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "task rejoin contract is missing obligation identity".to_string())?;
-        if obligation_id != self.id {
-            return Err("task rejoin obligation identity does not match task identity".into());
+            .and_then(|id| id.as_str())
+        {
+            if obligation != self.id {
+                return Err("task rejoin obligation identity does not match task identity".into());
+            }
         }
-        let generation = detail
-            .get("rejoin_generation")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|generation| *generation > 0)
-            .ok_or_else(|| "task rejoin contract is missing generation".to_string())?;
+        let generation = Self::creator_generation(&self.id, detail).ok_or_else(|| {
+            "task rejoin contract has invalid obligation or generation".to_string()
+        })?;
         use crate::execution_protocol::TaskRejoinSource;
         let source = match (
             detail.get("parent_turn_id"),
@@ -239,7 +255,7 @@ impl TaskRecord {
             _ => return Err("task rejoin contract requires exactly one creation source".into()),
         };
         Ok(crate::execution_protocol::RejoinFence {
-            obligation_id: obligation_id.to_string(),
+            obligation_id: self.id.clone(),
             generation,
             source,
         })

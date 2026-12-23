@@ -35,13 +35,14 @@ impl RuntimeHandle {
         fn field<'a>(task: &'a TaskRecord, name: &str) -> Option<&'a serde_json::Value> {
             task.detail.as_ref().and_then(|value| value.get(name))
         }
-        let has_rejoin_contract = ["rejoin_obligation_id", "rejoin_generation"]
+        let has_rejoin_contract = ["task_rejoin", "rejoin_obligation_id", "rejoin_generation"]
             .into_iter()
             .any(|name| field(original, name).is_some() || field(current, name).is_some());
         // A parser may add parent_turn_id as provenance without a rejoin contract.
         // Markers must describe the exact creator shape or a complete valid fence.
         let same_rejoin = !has_rejoin_contract
             || ([
+                "task_rejoin",
                 "rejoin_obligation_id",
                 "rejoin_generation",
                 "parent_turn_id",
