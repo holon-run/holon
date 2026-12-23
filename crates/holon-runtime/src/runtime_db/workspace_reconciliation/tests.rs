@@ -88,7 +88,7 @@ fn legacy_session_blocks_retirement_without_registered_projection() -> Result<()
     let (_temp, db, workspace, root) = fixture()?;
     assert!(matches!(
         db.preview_reconciliation_references(&workspace, &root)?,
-        ReconciliationReferences::Quiet(_)
+        ReconciliationReferences::Quiet { .. }
     ));
     let mut state = AgentState::new("legacy-agent");
     for path in [ROOT_PATH.to_string(), format!("{ROOT_PATH}/nested")] {
@@ -139,7 +139,7 @@ fn live_task_checkout_paths_block_retirement_and_apply_rechecks_preview() -> Res
     )?;
     assert!(matches!(
         db.preview_reconciliation_references(&workspace, &root)?,
-        ReconciliationReferences::Quiet(_)
+        ReconciliationReferences::Quiet { .. }
     ));
 
     for (id, path) in [
@@ -154,7 +154,7 @@ fn live_task_checkout_paths_block_retirement_and_apply_rechecks_preview() -> Res
         .check_worktree_retirable(&root)?;
     assert!(matches!(
         db.release_reconciliation_occupancies(&workspace, &root, "apply")?,
-        ReconciliationReferences::Quiet(_)
+        ReconciliationReferences::Quiet { .. }
     ));
     Ok(())
 }

@@ -411,6 +411,72 @@ curl -sS -X POST "$HOLON_URL/api/control/agents/<agent_id>/deletion/resolve" \
 curl -sS "$HOLON_URL/api/control/agent-deletions/<deletion_id>"
 ```
 
+### Unversioned Workspace Missing-Worktree Reconciliation and Original-Job Recovery (#5785)
+
+Legacy unversioned normal deletion jobs (`mode = delete`, no `deletion_handoffs`
+row) execute `process_relatable_worktree` in `Workspace`. When a managed
+`RuntimeCreated` worktree owned by the deleting incarnation disappears from disk
+and Git without a verified `removal_intent`, `process_relatable_worktree` fails
+closed and parks the job in
+`Deleting / Workspace / needs_attention / terminal_invariant / ownership_resolution`.
+That registration is neither a `#5450` unowned root (`resume_workspace`) nor a
+`quarantine_worktree` mismatch, and unversioned jobs do not have a v1→v2
+`deletion_handoffs` policy to migrate.
+
+1. **Read-only diagnostics and list posture**:
+   - New stops attach `workspace_conflict` (`conflict_type = "unversioned_missing_worktree"`)
+     naming the exact `execution_root_id`, `workspace_id`, and read-only
+     verification / recovery steps.
+   - Historical parked records without `workspace_conflict` reconstruct the
+     candidate registration read-only from durable `execution_root_entries` and
+     `workspace_entries` relations without writes or wakes; multiple ambiguous
+     candidates never guess an `execution_root_id`.
+   - `Deleting` identities never emit the administrative `start` lifecycle hint
+     in agent lists or status projections.
+2. **Explicit workspace reconciliation (`#5080`) with settled `Deleting` holders**:
+   - When the only remaining reference on a double-absent managed worktree is
+     the passive `agent_states` projection/session of its unloaded, settled,
+     unversioned `Deleting` owner parked at the matching `Workspace` stop,
+     read-only `holon workspace reconcile <workspace>` reports `eligible`
+     without writes or wakes, and `--apply` rechecks live runtime absence,
+     settlement, double-absence, and no other references before detaching that
+     passive projection and archiving the registration without reopening the
+     deletion job.
+   - Any active reference, nonterminal task, other holder, loaded runtime,
+     unsettled execution, or reappeared path remains `referenced` / `present` /
+     `uncertain`.
+3. **Explicit per-job recovery via `reverify_workspace` (both orderings)**:
+   - Reuses `POST /api/control/agents/{agent_id}/deletion/resolve` with
+     `reverify_workspace` (`incarnation`, `deletion_id`) — no new public
+     decision or schema migration, no guessed `deletion_handoffs` policy, no
+     fabricated `removal_intent`, no Git/disk mutation, and no queue deletion.
+   - Restricted strictly to the original `Deleting` incarnation, original
+     incomplete normal unversioned `Delete` job parked at `Workspace /
+     needs_attention / terminal_invariant / ownership_resolution` on the
+     missing-worktree stop (or an invalidated unversioned
+     `workspace_reverify_evidence_changed` re-park), with unloaded runtime and
+     complete execution settlement & quiescence proofs.
+   - Reuses `#5080` repository identity (`generation` + `git_common_dir`),
+     filesystem + fresh Git inventory double-absence, registration consistency,
+     no-conflict, and holder/ownership rules across both orderings:
+     1. **Already safely archived by reconciliation** (`removed_at >= job.created_at`):
+        confirms double-absence and zero live references, records the audited
+        `workspace_reverify` receipt, and resumes the original job at
+        `Workspace`.
+     2. **Registration still present** (`removed_at IS NULL`): confirms
+        double-absence, no foreign references/tasks/occupancies, and passive
+        self-projection match; records the audited receipt, and during worker
+        `Workspace` execution re-verifies live evidence under the per-root
+        cleanup lease, detaches the target's passive projection, archives the
+        registration (registry tombstone only), and continues remaining
+        `Workspace` checks.
+   - Preserves `attempts` (never resets retry budget), never skips `Workspace`
+     or later phases (`Archive -> Index -> Home -> Finalize`), surfaces any
+     other blockers accurately, preserves idempotent replay and restart safety,
+     and invalidates the receipt to re-park cleanly on concurrent evidence
+     drift. Existing `cleanup_repair`, versioned handoff policies, `#5450`
+     `resume_workspace`, and `quarantine_worktree` behavior remain unchanged.
+
 ## Explicit Control-Plane Force Delete for Supervised Children (#5575)
 
 Explicit force delete provides a control-plane escape hatch for currently

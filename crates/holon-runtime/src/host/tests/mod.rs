@@ -105,6 +105,8 @@ mod deletion_decoupling_5602_tests;
 #[cfg(holon_lib_test_shard = "d")]
 mod force_delete_tests;
 #[cfg(holon_lib_test_shard = "d")]
+mod unversioned_workspace_recovery_tests;
+#[cfg(holon_lib_test_shard = "d")]
 mod workspace_handoff_conflict_tests;
 #[cfg(holon_lib_test_shard = "d")]
 mod workspace_occupancy_reverify_tests;

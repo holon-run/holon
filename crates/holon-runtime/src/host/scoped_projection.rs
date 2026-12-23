@@ -125,13 +125,18 @@ impl RuntimeHost {
             observation.check().map_err(PublicAgentError::Runtime)?;
         }
         drop(reservations);
+        let identity_status = identity.status;
         let agent = LightweightAgentStateProjection {
             identity: AgentIdentityView::from_owned_record(
                 identity,
                 &self.config().default_agent_id,
             ),
             active_task_count,
-            lifecycle: AgentLifecycleHint::from_status(agent_id, agent_state.status.clone()),
+            lifecycle: AgentLifecycleHint::from_identity_and_status(
+                agent_id,
+                identity_status,
+                agent_state.status.clone(),
+            ),
             model: crate::runtime::agent_model_state_for_catalog(
                 &RuntimeModelCatalog::from_config(&self.config()),
                 &self.runtime_context_config(),

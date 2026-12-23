@@ -226,10 +226,20 @@ impl RuntimeHost {
         } else {
             DOUBLE_ABSENCE
         };
+        let runtime_absent = |agent_id: &str| self.deletion_runtime_absent_try(agent_id);
         let references = if apply {
-            db.release_reconciliation_occupancies(workspace, &root, batch_id)?
+            db.release_reconciliation_occupancies_with_runtime_check(
+                workspace,
+                &root,
+                batch_id,
+                runtime_absent,
+            )?
         } else {
-            db.preview_reconciliation_references(workspace, &root)?
+            db.preview_reconciliation_references_with_runtime_check(
+                workspace,
+                &root,
+                runtime_absent,
+            )?
         };
         match references {
             ReconciliationReferences::Blocked(reason) => {
@@ -240,7 +250,10 @@ impl RuntimeHost {
                     RESOLVE_REFERENCES,
                 );
             }
-            ReconciliationReferences::Quiet(proven) if apply => {
+            ReconciliationReferences::Quiet {
+                occupancies: proven,
+                deleting_projections,
+            } if apply => {
                 item.released_occupancy_ids = proven
                     .into_iter()
                     .map(|proof| proof.record.occupancy_id)
@@ -254,27 +267,53 @@ impl RuntimeHost {
                 } else {
                     archive_absent(db, workspace, &root)?;
                 }
+                let next_step = if let Some(holder) = deleting_projections.first() {
+                    format!(
+                        "Registration archived; to continue the parked deletion job run: \
+                         holon agent delete {} --resolve reverify-workspace --expected-incarnation {} --deletion-id {}",
+                        holder.agent_id, holder.incarnation, holder.deletion_id
+                    )
+                } else {
+                    "No action.".to_string()
+                };
                 report(
                     item,
                     Outcome::Archived,
                     format!("{absence_evidence}; only the registry was changed"),
-                    "No action.",
+                    &next_step,
                 );
             }
-            ReconciliationReferences::Quiet(proven) => {
-                if proven.is_empty() {
+            ReconciliationReferences::Quiet {
+                occupancies: proven,
+                deleting_projections,
+            } => {
+                if proven.is_empty() && deleting_projections.is_empty() {
                     db.execution_root_entries()
                         .check_worktree_retirable(&root)?;
                 }
-                let evidence = if proven.is_empty() {
+                let evidence = if proven.is_empty() && deleting_projections.is_empty() {
                     format!("{absence_evidence}; no live references")
                 } else {
-                    let ids = proven
-                        .iter()
-                        .map(|proof| proof.record.occupancy_id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("{absence_evidence}; terminal-holder evidence for occupancy IDs {ids}")
+                    let mut parts = Vec::new();
+                    if !proven.is_empty() {
+                        let ids = proven
+                            .iter()
+                            .map(|proof| proof.record.occupancy_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        parts.push(format!("terminal-holder evidence for occupancy IDs {ids}"));
+                    }
+                    if !deleting_projections.is_empty() {
+                        let holders = deleting_projections
+                            .iter()
+                            .map(|p| format!("{} (deletion {})", p.agent_id, p.deletion_id))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        parts.push(format!(
+                            "settled unloaded Deleting holder passive projection for {holders}"
+                        ));
+                    }
+                    format!("{absence_evidence}; {}", parts.join("; "))
                 };
                 report(
                     item,

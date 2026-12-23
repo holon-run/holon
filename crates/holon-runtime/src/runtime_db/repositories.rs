@@ -3219,7 +3219,7 @@ impl AgentDeletionRepository<'_> {
         deletion_id: &str,
     ) -> Result<Option<crate::types::AgentDeletionRecordView>> {
         self.db.with_read(|connection| {
-            let current_job = connection
+            let mut current_job = connection
                 .query_row(
                     "SELECT payload_json FROM agent_deletion_jobs WHERE deletion_id = ?1",
                     [deletion_id],
@@ -3231,6 +3231,11 @@ impl AgentDeletionRepository<'_> {
                         .context("decoding agent deletion job payload")
                 })
                 .transpose()?;
+            if let Some(job) = current_job.as_mut() {
+                super::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic_on(
+                    connection, job,
+                );
+            }
             let audit_row: Option<(
                 String,
                 u64,

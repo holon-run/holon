@@ -816,11 +816,17 @@ impl RuntimeHost {
                 agent_id: agent_id.to_string(),
             });
         }
-        let job = self
+        let mut job = self
             .runtime_db()
             .agent_deletions()
             .latest_for_agent(agent_id)
             .map_err(PublicAgentError::Runtime)?;
+        if let Some(job) = job.as_mut() {
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+                self.runtime_db(),
+                job,
+            );
+        }
         Ok((identity, job))
     }
 
@@ -843,11 +849,17 @@ impl RuntimeHost {
             .ok_or_else(|| PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        let job = self
+        let mut job = self
             .runtime_db()
             .agent_deletions()
             .latest_for_agent(agent_id)
             .map_err(PublicAgentError::Runtime)?;
+        if let Some(job) = job.as_mut() {
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+                self.runtime_db(),
+                job,
+            );
+        }
         Ok((identity, job))
     }
 
@@ -856,10 +868,18 @@ impl RuntimeHost {
     pub fn operator_agent_deletions_needing_attention(
         &self,
     ) -> std::result::Result<Vec<AgentDeletionJob>, PublicAgentError> {
-        self.runtime_db()
+        let mut jobs = self
+            .runtime_db()
             .agent_deletions()
             .needs_attention_jobs()
-            .map_err(PublicAgentError::Runtime)
+            .map_err(PublicAgentError::Runtime)?;
+        for job in &mut jobs {
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+                self.runtime_db(),
+                job,
+            );
+        }
+        Ok(jobs)
     }
 
     /// Agents currently quarantined in this boot's in-memory generation
@@ -898,6 +918,14 @@ impl RuntimeHost {
             .await
             .agents
             .contains_key(agent_id)
+    }
+
+    pub(crate) fn deletion_runtime_absent_try(&self, agent_id: &str) -> bool {
+        self.inner
+            .runtimes
+            .try_read()
+            .map(|registry| !registry.agents.contains_key(agent_id))
+            .unwrap_or(false)
     }
 
     /// Read-only inspection for historical deletion limbo. It never mutates
