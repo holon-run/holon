@@ -1483,3 +1483,82 @@ async fn failed_input_evidence_rebuild_keeps_typed_error_and_does_not_retry() {
     );
     runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks::default());
 }
+
+/// Outside startup bootstrap, in-place post-commit rebuild is scoped to
+/// `InputEvidence` (#5770). A rebuildable `Work` installation failure must not
+/// silently hydrate `Work`; it preserves `KnownCommit { work: None }` and
+/// requires explicit reconciliation / named installation.
+#[tokio::test]
+async fn non_startup_work_install_fault_preserves_named_installation_boundary() {
+    use crate::runtime::state_mutation::committed_publication::{
+        CommittedPublicationDomainTag, PostCommitFaultHooks, PostCommitInjectedDomainFault,
+        PostCommitInjectedRebuildFault,
+    };
+    let (runtime, _data, _workspace) = stale_runtime().await;
+    let rebuild_calls = Arc::new(std::sync::Mutex::new(0usize));
+    let counter = Arc::clone(&rebuild_calls);
+    runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks {
+        on_install: Some(Arc::new(|_, _| {
+            vec![PostCommitInjectedDomainFault::LocalDomain {
+                domain: CommittedPublicationDomainTag::Work,
+                raw_error_message: "injected local work install fault".into(),
+            }]
+        })),
+        on_rebuild: Some(Arc::new(move |_, _, _| {
+            *counter.lock().unwrap() += 1;
+            PostCommitInjectedRebuildFault::AllowRebuild
+        })),
+    });
+    let mut mutation = runtime.begin_mutation().await.unwrap();
+    let previous = mutation.committed_state().clone();
+    let mut next = previous.clone();
+    next.total_output_tokens += 11;
+    let event = AuditEvent::legacy("non_startup_work_fault_fixture", serde_json::json!({}));
+    let command = crate::runtime_db::transitions::AgentPostureTransitionCommand {
+        agent_id: next.id.clone(),
+        expected_incarnation: Some(runtime.inner.identity_incarnation),
+        agent_state: crate::runtime_db::transitions::AgentStateMutation {
+            expected: Some(Box::new(previous)),
+            record: Box::new(next.clone()),
+        },
+        audit_events: vec![event.clone()],
+        fault: None,
+    };
+    let error = mutation
+        .commit_transition(event.id.clone(), |scope| {
+            let committed = runtime
+                .inner
+                .runtime_db
+                .transitions_in_scope(scope)
+                .commit_agent_posture(&command)?;
+            Ok(committed)
+        })
+        .await
+        .expect_err("non-startup Work install failure must not auto-rebuild in place");
+    runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks::default());
+    assert_eq!(
+        *rebuild_calls.lock().unwrap(),
+        0,
+        "non-startup Work failure must not invoke in-place rebuild"
+    );
+    let post_commit = error
+        .downcast_ref::<StateMutationPostCommitError>()
+        .expect("typed post-commit error expected");
+    assert_eq!(
+        post_commit.failed_domains,
+        vec![DerivedPublicationDomain::Work]
+    );
+    assert!(post_commit.recoverable_derived_publication);
+    assert!(mutation.work.is_none());
+    let known = mutation.reservations[mutation.primary_index]
+        .recovery()
+        .unwrap()
+        .unwrap()
+        .known
+        .unwrap();
+    assert!(matches!(known, KnownCommit::State { work: None, .. }));
+    assert!(matches!(
+        runtime.inner.mutation_owner.capture(),
+        Err(crate::runtime::mutation_owner::MutationOwnerError::NeedsReconcile(_))
+    ));
+}
