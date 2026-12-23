@@ -4532,7 +4532,10 @@ async fn turn_local_continuation_recovers_by_reprojecting_recent_turns() {
             prompt_budget_estimated_tokens: 128_000,
             turn_projection_budget_ratio: 1.0,
             turn_projection_min_budget: 0,
-            turn_projection_max_budget: 12_000,
+            // Cap the recent-turns section near its rendered size so the
+            // minimum-exact-round retry can shrink it by the observed deficit.
+            turn_projection_max_budget: 6_000,
+            recent_messages: 40,
             callback_base_url: String::new(),
             ..context_config()
         },
@@ -4540,17 +4543,22 @@ async fn turn_local_continuation_recovers_by_reprojecting_recent_turns() {
     .unwrap();
 
     let (_, available_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
-    publish_committed_history_fixture(
-        &runtime,
-        "turn-large-history",
-        1,
-        None,
-        format!(
-            "historical context {}",
-            "large-history-token ".repeat(12_000)
-        ),
-    )
-    .await;
+    // Each historical turn's operator input is capped to a 180-char preview in
+    // the Older projection mode. Populate enough turns that removing them frees
+    // more than 4,096 tokens of recovery headroom.
+    for index in 1..=40 {
+        publish_committed_history_fixture(
+            &runtime,
+            &format!("turn-large-history-{index}"),
+            index,
+            None,
+            format!(
+                "historical context {index} {}",
+                "large-history-token ".repeat(1_000)
+            ),
+        )
+        .await;
+    }
 
     let prompt = runtime
         .preview_prompt(
