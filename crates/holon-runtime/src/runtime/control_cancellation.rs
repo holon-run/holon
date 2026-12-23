@@ -944,6 +944,19 @@ impl ControlCancellationRegistry {
     }
     /// Physical instance retirement only; no canonical Control/Task mutation.
     pub(super) fn cancel_local_producers(&self) {
+        self.cancel_local_producers_inner(false);
+    }
+
+    /// Retire local producers without cancelling an already-running command.
+    ///
+    /// Command tasks own an OS process and their terminal result remains
+    /// durable work after this runtime instance is unloaded. Other local
+    /// producers still need to stop before the instance is drained.
+    pub(super) fn cancel_local_producers_for_retirement(&self) {
+        self.cancel_local_producers_inner(true);
+    }
+
+    fn cancel_local_producers_inner(&self, preserve_commands: bool) {
         self.retiring.store(true, Ordering::Release);
         let leases = self
             .joins
@@ -960,6 +973,9 @@ impl ControlCancellationRegistry {
             .cloned()
             .collect::<Vec<_>>();
         for lease in leases {
+            if preserve_commands && lease.is_command_producer() {
+                continue;
+            }
             lease.cancel();
         }
         for run in runs {
@@ -994,7 +1010,7 @@ impl ControlCancellationRegistry {
         retiring: bool,
     ) -> Result<()> {
         if retiring {
-            self.cancel_local_producers();
+            self.cancel_local_producers_for_retirement();
         }
         self.drain_original_commands(Some(runtime)).await
     }
@@ -1025,7 +1041,7 @@ impl ControlCancellationRegistry {
         }
         drop(workers);
         if self.retiring.load(Ordering::Acquire) {
-            self.cancel_local_producers();
+            self.cancel_local_producers_for_retirement();
         }
         ensure!(
             self.prepared

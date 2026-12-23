@@ -870,6 +870,105 @@ impl AgentProvider for FastPathWaitProvider {
     }
 }
 
+pub async fn background_command_task_result_survives_runtime_exit() -> Result<()> {
+    let gate = tempfile::tempdir()?;
+    let release_path = gate.path().join("release");
+    let host =
+        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("ignored")))?;
+    let runtime = host.default_runtime().await?;
+    let agent_id = runtime.agent_state().await?.id;
+    let task = runtime
+        .schedule_command_task(
+            "complete after the runtime exits".into(),
+            CommandTaskSpec {
+                cmd: format!(
+                    "while [ ! -f '{}' ]; do sleep 0.01; done; printf runtime_exit_done",
+                    release_path.display()
+                ),
+                workdir: None,
+                shell: None,
+                login: true,
+                tty: false,
+                yield_time_ms: 500,
+                max_output_tokens: Some(256),
+                accepts_input: false,
+                terminal_reentry: true,
+            },
+            AuthorityClass::OperatorInstruction,
+        )
+        .await?;
+
+    eventually_for(Duration::from_secs(10), || {
+        let tasks = runtime.storage().latest_task_records()?;
+        Ok(tasks.iter().any(|record| {
+            record.id == task.id
+                && matches!(record.status, TaskStatus::Queued | TaskStatus::Running)
+        }))
+    })
+    .await
+    .context("task record did not become queued/running")?;
+
+    let unload = {
+        let host = host.clone();
+        let agent_id = agent_id.clone();
+        tokio::spawn(async move {
+            host.unload_runtime(&agent_id).await;
+        })
+    };
+    wait_until_async_for(Duration::from_secs(10), || {
+        let host = host.clone();
+        let agent_id = agent_id.clone();
+        async move { Ok(host.try_get_loaded_runtime(&agent_id).await.is_none()) }
+    })
+    .await
+    .context("runtime did not unload")?;
+    std::fs::write(&release_path, b"release")?;
+    unload.await.context("runtime unload task panicked")?;
+
+    eventually_for(Duration::from_secs(30), || {
+        let tasks = runtime.storage().latest_task_records()?;
+        let result_message = runtime
+            .storage()
+            .read_recent_messages(50)?
+            .into_iter()
+            .find(|message| {
+                message.kind == MessageKind::TaskResult
+                    && message.task_id.as_deref() == Some(task.id.as_str())
+            });
+        Ok(tasks
+            .iter()
+            .any(|record| record.id == task.id && record.status == TaskStatus::Completed)
+            && result_message.is_some())
+    })
+    .await
+    .context("terminal result was not durable")?;
+
+    let result_message = runtime
+        .storage()
+        .read_recent_messages(50)?
+        .into_iter()
+        .find(|message| {
+            message.kind == MessageKind::TaskResult
+                && message.task_id.as_deref() == Some(task.id.as_str())
+        })
+        .expect("runtime exit must preserve the task result message");
+    assert!(matches!(
+        &result_message.body,
+        MessageBody::Text { text } if text.contains("runtime_exit_done")
+    ));
+    let recovered = host.default_runtime().await?;
+    eventually_for(Duration::from_secs(30), || {
+        let entries = recovered.storage().latest_queue_entries()?;
+        Ok(entries.iter().any(|entry| {
+            entry.message_id == result_message.id
+                && entry.status == holon::types::QueueEntryStatus::Processed
+        }))
+    })
+    .await
+    .context("terminal result queue entry was not processed")?;
+    Ok(())
+}
+
 pub async fn late_terminal_task_wait_fast_path_wakes_agent_with_durable_wait() -> Result<()> {
     let gate = tempfile::tempdir()?;
     let release_path = gate.path().join("release");
