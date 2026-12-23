@@ -310,6 +310,22 @@ fn latest(db: &RuntimeDb, record: &TaskResultSettlementRecord) -> TaskResultSett
         .unwrap()
 }
 
+fn mark_agent_deleting(db: &RuntimeDb) {
+    let identity = crate::types::AgentIdentityRecord::new(
+        "agent-a",
+        crate::types::AgentKind::Named,
+        crate::types::AgentVisibility::Public,
+        crate::types::AgentOwnership::SelfOwned,
+        crate::types::AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    db.agent_identities().upsert(&identity).unwrap();
+    db.agent_deletions()
+        .begin("agent-a", identity.revision, "operator:test", false)
+        .unwrap();
+}
+
 #[test]
 fn direct_exact_waiter_local_stop_retains_uncharged_original_grant() {
     let (_dir, db, original, command, execution) =
@@ -1378,4 +1394,379 @@ fn local_dispatch_pause_does_not_bypass_task_or_canonical_attachment_fences() {
             "{corruption}",
         );
     }
+}
+
+#[test]
+fn paused_provider_dispatch_rejected_row_is_reconciled_only_by_strict_reconciliation() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    let parked = latest(&db, &original);
+    assert!(parked.recovery_paused_at.is_some());
+    assert!(parked.next_recheck_at.is_none());
+
+    // Ordinary recovery loop must keep it paused and never auto-settle it.
+    assert_eq!(
+        db.transaction(|tx| classify_obligation_tx(tx, &parked, None, Some("work-a")))
+            .unwrap(),
+        TaskResultObligation::Paused,
+    );
+
+    let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+    assert!(db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::is_paused_provider_dispatch_rejected_tx(
+                tx, &parked,
+            )
+        })
+        .unwrap());
+
+    // A row whose pause marker is missing is not reconciled.
+    let mut unpaused = parked.clone();
+    unpaused.recovery_paused_at = None;
+    db.transaction(|tx| update_tx(tx, &unpaused)).unwrap();
+    assert!(!db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::reconcile_provider_dispatch_rejected_tx(
+                tx,
+                "agent-a",
+                &parked.result_identity,
+                "unit_cleanup",
+                now,
+            )
+        })
+        .unwrap());
+    let still = latest(&db, &original);
+    assert_eq!(still.state, TaskResultSettlementState::CallerAdmitted);
+
+    // Restore the strict pause shape and reconcile exactly once.
+    db.transaction(|tx| update_tx(tx, &parked)).unwrap();
+    assert!(db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::reconcile_provider_dispatch_rejected_tx(
+                tx,
+                "agent-a",
+                &parked.result_identity,
+                "unit_cleanup",
+                now,
+            )
+        })
+        .unwrap());
+    let settled = latest(&db, &original);
+    assert_eq!(settled.state, TaskResultSettlementState::Settled);
+    assert_eq!(
+        settled.disposition,
+        Some(TaskResultSettlementDisposition::InterruptedReplaySourceFinal)
+    );
+
+    // Repeating reconciliation is idempotent and does not duplicate audit.
+    assert!(!db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::reconcile_provider_dispatch_rejected_tx(
+                tx,
+                "agent-a",
+                &parked.result_identity,
+                "unit_cleanup",
+                now,
+            )
+        })
+        .unwrap());
+    let audits: i64 = db
+        .with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE kind = 'task_result_provider_dispatch_recovery_reconciled'
+                   AND agent_id = 'agent-a'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(audits, 1);
+}
+
+#[test]
+fn cleanup_predicate_rejects_record_to_attempt_identity_corruption() {
+    // `caller_admitted` requires a non-null `activation_id` (table CHECK), so
+    // a null activation cannot exist in the table; the representable identity
+    // corruptions are a dangling attempt id, another source message, and a
+    // non-matching deferred reason.
+    for corruption in ["missing_attempt", "mismatched_source", "deferred_reason"] {
+        let (_dir, db, original, command, execution) = fixture();
+        db.transitions()
+            .commit_queue_terminal(&command, &execution, None, &[], None)
+            .unwrap();
+        let parked = latest(&db, &original);
+
+        db.transaction(|tx| {
+            if corruption == "deferred_reason" {
+                let mut missing = parked.clone();
+                missing.deferred_reason = Some("provider_shutdown".into());
+                update_tx(tx, &missing)?;
+            } else if corruption == "missing_attempt" {
+                let mut missing = parked.clone();
+                missing.activation_id = Some("missing-attempt".into());
+                update_tx(tx, &missing)?;
+            } else {
+                // Keep the rejected attempt's witness untouched. Point the
+                // record at a separate, settled attempt with another source.
+                let payload: String = tx.query_row(
+                    "SELECT payload_json FROM execution_protocol_attempts
+                     WHERE agent_id = ?1 AND attempt_id = ?2",
+                    [&parked.agent_id, parked.activation_id.as_deref().unwrap()],
+                    |row| row.get(0),
+                )?;
+                let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
+                payload["attempt_id"] = serde_json::json!("other-attempt");
+                payload["source_message_id"] = serde_json::json!("different-message");
+                tx.execute(
+                    "INSERT INTO execution_protocol_attempts (
+                       agent_id, attempt_id, lifecycle_state, source_identity_json,
+                       source_generation, recovery_of_attempt_id, terminal_outcome_id, payload_json
+                     ) VALUES (?1, 'other-attempt', 'settled', '{}', 1, NULL, NULL, ?2)",
+                    rusqlite::params![parked.agent_id, serde_json::to_string(&payload)?],
+                )?;
+                let mut mismatched = parked.clone();
+                mismatched.activation_id = Some("other-attempt".into());
+                update_tx(tx, &mismatched)?;
+            }
+            assert!(
+                !super::super::super::task_result_settlement::final_cleanup_reconcilable_tx(
+                    tx,
+                    &parked.agent_id,
+                    &parked.result_identity
+                )?
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn bounded_repair_settles_matching_rows_and_retains_mismatched_ones() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    let parked = latest(&db, &original);
+    let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+
+    let report = db
+        .transaction(|tx| {
+            super::super::super::task_result_settlement::repair_provider_dispatch_rejected_tx(
+                tx, "agent-a", 32, now,
+            )
+        })
+        .unwrap();
+    assert_eq!(report.settled, vec![parked.result_identity.clone()]);
+    assert!(report.retained.is_empty());
+    assert_eq!(
+        latest(&db, &original).state,
+        TaskResultSettlementState::Settled
+    );
+
+    // Each malformed candidate is selected by the bounded scan but retained
+    // by the strict predicate: agent, durable task, latest row, and attempt
+    // identity mismatches must never be converted to a terminal settlement.
+    for corruption in ["agent", "task", "latest", "attempt", "cas"] {
+        let (_dir, db, original, command, execution) = fixture();
+        db.transitions()
+            .commit_queue_terminal(&command, &execution, None, &[], None)
+            .unwrap();
+        let parked = latest(&db, &original);
+        let now = parked.recovery_paused_at.unwrap() + chrono::Duration::seconds(1);
+        db.transaction(|tx| {
+            match corruption {
+                "agent" => {
+                    let payload: String = tx.query_row(
+                        "SELECT payload_json FROM execution_protocol_attempts
+                         WHERE agent_id = ?1 AND attempt_id = ?2",
+                        [&parked.agent_id, parked.activation_id.as_deref().unwrap()],
+                        |row| row.get(0),
+                    )?;
+                    let mut payload: serde_json::Value = serde_json::from_str(&payload)?;
+                    payload["agent_id"] = serde_json::json!("agent-b");
+                    tx.execute(
+                        "UPDATE execution_protocol_attempts SET payload_json = ?3
+                         WHERE agent_id = ?1 AND attempt_id = ?2",
+                        rusqlite::params![
+                            parked.agent_id,
+                            parked.activation_id.as_deref().unwrap(),
+                            serde_json::to_string(&payload)?,
+                        ],
+                    )?;
+                }
+                "task" => {
+                    let mut mismatched = parked.clone();
+                    mismatched.task_id = "different-task".into();
+                    update_tx(tx, &mismatched)?;
+                }
+                "latest" => {
+                    // The settlement table has one row per message. Move this
+                    // row to another message identity so the original
+                    // message no longer resolves to the latest settlement.
+                    let mut mismatched = parked.clone();
+                    mismatched.message_id = "different-message".into();
+                    update_tx(tx, &mismatched)?;
+                }
+                "attempt" => {
+                    let mut mismatched = parked.clone();
+                    mismatched.activation_id = Some("missing-attempt".into());
+                    update_tx(tx, &mismatched)?;
+                }
+                "cas" => {
+                    // The scan has selected this row, but the conditional
+                    // settlement update loses its compare-and-set race.
+                    tx.execute_batch(
+                        "CREATE TEMP TRIGGER suppress_repair_update
+                         BEFORE UPDATE OF state ON main.task_result_settlements
+                         WHEN OLD.state = 'caller_admitted'
+                           AND OLD.deferred_reason = 'provider_dispatch_rejected'
+                         BEGIN
+                           SELECT RAISE(IGNORE);
+                         END;",
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let report = db
+            .transaction(|tx| {
+                super::super::super::task_result_settlement::repair_provider_dispatch_rejected_tx(
+                    tx, "agent-a", 32, now,
+                )
+            })
+            .unwrap();
+        assert!(report.settled.is_empty(), "{corruption}");
+        assert!(!report.retained.is_empty(), "{corruption}");
+        assert_eq!(
+            latest(&db, &original).state,
+            TaskResultSettlementState::CallerAdmitted
+        );
+    }
+}
+
+#[test]
+fn settle_execution_reconciles_strict_provider_dispatch_pause() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    mark_agent_deleting(&db);
+    super::super::super::agent_deletion_cleanup::settle_execution(&db, "agent-a", 1, Utc::now())
+        .unwrap();
+    super::super::super::agent_deletion_cleanup::settle_execution(&db, "agent-a", 1, Utc::now())
+        .unwrap();
+
+    let settled = latest(&db, &original);
+    assert_eq!(settled.state, TaskResultSettlementState::Settled);
+    assert_eq!(
+        settled.disposition,
+        Some(TaskResultSettlementDisposition::InterruptedReplaySourceFinal)
+    );
+    let audits: i64 = db
+        .with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE kind = 'task_result_provider_dispatch_recovery_reconciled'
+                   AND agent_id = 'agent-a'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(audits, 1);
+    let incarnation: i64 = db
+        .with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT json_extract(data_json, '$.data.agent_incarnation')
+                 FROM audit_events
+                 WHERE kind = 'task_result_provider_dispatch_recovery_reconciled'
+                   AND agent_id = 'agent-a'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(incarnation, 1);
+}
+
+#[test]
+fn settle_execution_rejects_incomplete_provider_dispatch_evidence() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    let parked = latest(&db, &original);
+    db.transaction(|tx| {
+        let mut incomplete = parked.clone();
+        incomplete.activation_id = Some("missing-attempt".into());
+        update_tx(tx, &incomplete)?;
+        Ok(())
+    })
+    .unwrap();
+    mark_agent_deleting(&db);
+    let error = super::super::super::agent_deletion_cleanup::settle_execution(
+        &db,
+        "agent-a",
+        1,
+        Utc::now(),
+    )
+    .expect_err("incomplete evidence must stop cleanup");
+    assert!(crate::types::deletion_failure::is_ownership_unresolved(
+        &error
+    ));
+    assert!(error.to_string().contains(&parked.result_identity));
+    assert!(error.to_string().contains("missing-attempt"));
+    let retained = latest(&db, &original);
+    assert_eq!(retained.state, TaskResultSettlementState::CallerAdmitted);
+    assert!(retained.recovery_paused_at.is_some());
+    assert_eq!(
+        retained.disposition, None,
+        "incomplete evidence must not be converted to OwnerClosed"
+    );
+    let audits: i64 = db
+        .with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE kind = 'task_result_provider_dispatch_recovery_reconciled'
+                   AND agent_id = 'agent-a'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(audits, 0);
+}
+
+#[test]
+fn safe_cleanup_does_not_block_on_reconcilable_provider_dispatch_pause() {
+    let (_dir, db, original, command, execution) = fixture();
+    db.transitions()
+        .commit_queue_terminal(&command, &execution, None, &[], None)
+        .unwrap();
+    db.transaction(|tx| {
+        let mut state = crate::types::AgentState::new("agent-a");
+        state.status = crate::types::AgentStatus::AwakeIdle;
+        super::super::super::evidence::upsert_agent_state_tx(tx, &state)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let blocker = db
+        .transaction(|tx| {
+            Ok(super::super::super::reclamation::parent_cleanup_blocker_tx(
+                tx, "agent-a",
+            )?)
+        })
+        .unwrap();
+    assert!(blocker.is_none(), "safe cleanup remained blocked");
+    assert_eq!(
+        latest(&db, &original).state,
+        TaskResultSettlementState::CallerAdmitted
+    );
 }

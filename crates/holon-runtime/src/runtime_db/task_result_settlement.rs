@@ -52,6 +52,12 @@ mod dropped_reply;
 mod exact_waiter;
 mod local_dispatch;
 pub(crate) use local_dispatch::pause_local_dispatch_rejected_tx;
+pub(crate) use local_dispatch::{
+    final_cleanup_reconcilable_tx, final_cleanup_reconcile_row_tx,
+    is_paused_provider_dispatch_rejected_by_identity_tx, is_paused_provider_dispatch_rejected_tx,
+    reconcile_provider_dispatch_rejected_tx, repair_provider_dispatch_rejected_tx,
+    ProviderDispatchRepairReport,
+};
 pub(crate) mod live_turn;
 mod obligation;
 pub(in crate::runtime_db) use obligation::settled_recovery_source_tx;

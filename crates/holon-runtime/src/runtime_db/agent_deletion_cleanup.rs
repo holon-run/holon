@@ -358,6 +358,12 @@ pub(crate) fn settle_execution(
                 upsert_queue_entry_tx(tx, &queue)?;
             }
         }
+        // Every other deletion prerequisite has already been cleared by the
+        // caller before this final cleanup runs. Rows parked by a local
+        // provider dispatch rejection name an unrecoverable replay source and
+        // are finalized idempotently here with an independent audit. Every
+        // other unsettled row keeps the normal owner-closed cleanup below; the
+        // global `pending_result_settlement` blocker stays unchanged.
         let activations = {
             let mut statement = tx.prepare(
                 "SELECT DISTINCT activation_id FROM task_result_settlements
@@ -369,13 +375,57 @@ pub(crate) fn settle_execution(
             activations
         };
         for activation in activations {
-            settle_activation_tx(
-                tx,
-                agent_id,
-                &activation,
-                TaskResultSettlementDisposition::OwnerClosed,
-                now,
-            )?;
+            let identities = {
+                let mut statement = tx.prepare(
+                    "SELECT result_identity FROM task_result_settlements
+                     WHERE agent_id = ?1 AND activation_id = ?2
+                       AND state = 'caller_admitted'",
+                )?;
+                let rows = statement
+                    .query_map(params![agent_id, activation], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let mut unreconciled = false;
+            let mut retained_provider_dispatch = None;
+            for identity in identities {
+                if crate::runtime_db::task_result_settlement::
+                    reconcile_provider_dispatch_rejected_tx(
+                        tx,
+                        agent_id,
+                        &identity,
+                        "delete_agent_cleanup",
+                        now,
+                    )?
+                {
+                    continue;
+                }
+                let provider_dispatch_paused = crate::runtime_db::task_result_settlement::
+                    is_paused_provider_dispatch_rejected_by_identity_tx(tx, agent_id, &identity)?;
+                if provider_dispatch_paused {
+                    // Strict reconciliation deliberately retains incomplete
+                    // evidence. Never disguise that blocker as OwnerClosed.
+                    retained_provider_dispatch
+                        .get_or_insert((identity.clone(), activation.clone()));
+                    continue;
+                }
+                unreconciled = true;
+            }
+            if let Some((result_identity, activation_id)) = retained_provider_dispatch {
+                return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                    "provider-dispatch recovery evidence incomplete for agent {agent_id}, \
+                     result_identity {result_identity}, activation_id {activation_id}"
+                )));
+            }
+            if unreconciled {
+                settle_activation_tx(
+                    tx,
+                    agent_id,
+                    &activation,
+                    TaskResultSettlementDisposition::OwnerClosed,
+                    now,
+                )?;
+            }
         }
         for mut state in payloads::<AgentState>(tx, "agent_states", agent_id)? {
             ensure!(state.id == agent_id, "runtime state ownership mismatch");

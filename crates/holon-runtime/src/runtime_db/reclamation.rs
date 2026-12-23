@@ -116,6 +116,47 @@ fn first_blocker_tx(
     Ok(None)
 }
 
+fn parent_cleanup_execution_blocker_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<Option<CleanupBlocker>> {
+    if let Some(blocker) = runtime_state_blocker_tx(tx, agent_id)? {
+        return Ok(Some(blocker));
+    }
+
+    // A provider dispatch rejection is an unrecoverable replay-source pause.
+    // It is safe cleanup work rather than live execution, so let the deletion
+    // transaction reach the existing reconciliation/settlement path. Other
+    // pending settlements remain a hard blocker.
+    for (reason, sql) in EXECUTION_BLOCKER_CHECKS {
+        if *reason == "pending_result_settlement" {
+            let identities: Vec<String> = {
+                let mut statement = tx.prepare(
+                    "SELECT result_identity
+                     FROM task_result_settlements
+                     WHERE agent_id = ?1 AND state != 'settled'",
+                )?;
+                let identities = statement
+                    .query_map([agent_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                identities
+            };
+            for identity in identities {
+                if !crate::runtime_db::task_result_settlement::final_cleanup_reconcilable_tx(
+                    tx, agent_id, &identity,
+                )? {
+                    return Ok(Some(CleanupBlocker::Other(reason)));
+                }
+            }
+            continue;
+        }
+        if tx.query_row(sql, [agent_id], |row| row.get::<_, bool>(0))? {
+            return Ok(Some(CleanupBlocker::Other(reason)));
+        }
+    }
+    Ok(None)
+}
+
 /// Full idle safety facts. Used by idle runtime retirement, which must keep
 /// considering retention state before exiting a runtime.
 pub(crate) fn idle_blocker_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<String>> {
@@ -171,10 +212,7 @@ pub(crate) fn parent_cleanup_admission_blocker_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<Option<CleanupBlocker>> {
-    if let Some(blocker) = runtime_state_blocker_tx(tx, agent_id)? {
-        return Ok(Some(blocker));
-    }
-    if let Some(blocker) = first_blocker_tx(tx, agent_id, EXECUTION_BLOCKER_CHECKS)? {
+    if let Some(blocker) = parent_cleanup_execution_blocker_tx(tx, agent_id)? {
         return Ok(Some(blocker));
     }
     first_blocker_tx(tx, agent_id, &[
