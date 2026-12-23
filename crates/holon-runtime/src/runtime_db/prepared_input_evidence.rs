@@ -1636,7 +1636,7 @@ impl RuntimeDb {
                     ..
                 } = execution
                 {
-                    self.install_committed_retention_cursors(scoped.next_cursors.clone());
+                    self.finish_committed_scoped_retention(scoped);
                 }
                 Ok(execution)
             }

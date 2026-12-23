@@ -141,6 +141,8 @@ stages! {
     INPUT_PREPARE_DECODE => "db.input.prepare.op.decode",
     INPUT_PREPARE_HASH => "db.input.prepare.op.hash",
     INPUT_PREPARE_SIZING => "db.input.prepare.op.sizing",
+    INPUT_PREPARE_CACHE_HIT => "db.input.prepare.cache.hit",
+    INPUT_PREPARE_CACHE_MISS => "db.input.prepare.cache.miss",
     INPUT_PREPARE_QUALIFY_REREAD => "db.input.prepare.op.qualification_reread",
     CURRENT_QUERY_PREPARE => "db.current.query.prepare",
     TASK_RESULT_RECOVERY_QUEUE => "db.task_result.recovery.queue_observation",

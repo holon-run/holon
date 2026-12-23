@@ -2443,7 +2443,7 @@ impl AgentDeletionRepository<'_> {
         cascade_supervised_children: bool,
         archive_root: Option<&std::path::Path>,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
-        self.db.transaction(|tx| {
+        let result = self.db.transaction(|tx| {
             let (identity, mut job, created) = ensure_agent_deletion_tx(
                 tx,
                 &AgentDeletionRequest {
@@ -2469,7 +2469,9 @@ impl AgentDeletionRepository<'_> {
                 }
             }
             Ok((identity, job, created))
-        })
+        })?;
+        self.db.evidence_cache().evict_agent(agent_id);
+        Ok(result)
     }
 
     pub(crate) fn begin_parent_cleanup(
@@ -2479,7 +2481,7 @@ impl AgentDeletionRepository<'_> {
         expected_incarnation: u64,
         parent_incarnation: u64,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
-        self.db.transaction(|tx| {
+        let result = self.db.transaction(|tx| {
             ensure_agent_deletion_tx(
                 tx,
                 &AgentDeletionRequest {
@@ -2493,7 +2495,9 @@ impl AgentDeletionRepository<'_> {
                     cascade_supervised_children: false,
                 },
             )
-        })
+        })?;
+        self.db.evidence_cache().evict_agent(agent_id);
+        Ok(result)
     }
 
     /// Control-plane safe cleanup admission entry (#4770 rule 1).
@@ -2503,7 +2507,7 @@ impl AgentDeletionRepository<'_> {
         expected_incarnation: u64,
         requested_by: &str,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
-        self.db.transaction(|tx| {
+        let result = self.db.transaction(|tx| {
             ensure_agent_deletion_tx(
                 tx,
                 &AgentDeletionRequest {
@@ -2515,7 +2519,9 @@ impl AgentDeletionRepository<'_> {
                     cascade_supervised_children: false,
                 },
             )
-        })
+        })?;
+        self.db.evidence_cache().evict_agent(agent_id);
+        Ok(result)
     }
 
     pub(crate) fn begin_terminal_ephemeral_child(
@@ -2525,7 +2531,7 @@ impl AgentDeletionRepository<'_> {
         task_id: &str,
         requested_by: &str,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
-        self.db.transaction(|tx| {
+        let result = self.db.transaction(|tx| {
             ensure_agent_deletion_tx(
                 tx,
                 &AgentDeletionRequest {
@@ -2538,14 +2544,16 @@ impl AgentDeletionRepository<'_> {
                     cascade_supervised_children: false,
                 },
             )
-        })
+        })?;
+        self.db.evidence_cache().evict_agent(agent_id);
+        Ok(result)
     }
 
     pub fn finalize(
         &self,
         job: &AgentDeletionJob,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob)> {
-        self.db.transaction(|tx| {
+        let result = self.db.transaction(|tx| {
             let job_payload = tx
                 .query_row(
                     "SELECT payload_json FROM agent_deletion_jobs WHERE deletion_id = ?1",
@@ -2675,7 +2683,17 @@ impl AgentDeletionRepository<'_> {
             );
             sync_force_delete_audit_job_state_tx(tx, &completed_job)?;
             Ok((identity, completed_job))
-        })
+        })?;
+        if result.0.status == AgentRegistryStatus::Active {
+            for inc in 1..result.0.incarnation {
+                self.db
+                    .evidence_cache()
+                    .evict_scope(&result.1.agent_id, inc);
+            }
+        } else {
+            self.db.evidence_cache().evict_agent(&result.1.agent_id);
+        }
+        Ok(result)
     }
 
     /// Persist an updated deletion job (phase advance, status change, etc.).

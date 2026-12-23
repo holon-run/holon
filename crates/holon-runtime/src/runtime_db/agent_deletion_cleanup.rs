@@ -527,6 +527,7 @@ pub(crate) fn purge_private_history_with_batch_rows(
                 Ok((false, idx))
             }
         })?;
+        db.evidence_cache().evict_agent(agent_id);
         if done {
             return Ok(());
         }

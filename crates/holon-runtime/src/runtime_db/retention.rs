@@ -269,6 +269,41 @@ impl RuntimeDb {
         *self.retention_cursors.lock().unwrap() = cursors;
     }
 
+    pub(crate) fn evict_committed_retention_from_cache(
+        &self,
+        committed: &RuntimeDbRetentionCommit,
+    ) {
+        let cache = self.evidence_cache();
+        for removed in &committed.removed_transcript_entries {
+            cache.evict_record(
+                &removed.agent_id,
+                InputEvidenceFamily::Transcript,
+                &removed.evidence_id,
+            );
+        }
+        for removed in &committed.removed_tool_executions {
+            cache.evict_record(
+                &removed.agent_id,
+                InputEvidenceFamily::ToolExecution,
+                &removed.evidence_id,
+            );
+        }
+    }
+
+    pub(crate) fn finish_committed_scoped_retention(
+        &self,
+        scoped: &ScopedRuntimeDbRetentionCommit,
+    ) {
+        self.install_committed_retention_cursors(scoped.next_cursors.clone());
+        self.evict_committed_retention_from_cache(&scoped.committed);
+        let cache = self.evidence_cache();
+        for (scope, delta) in &scoped.input_deltas {
+            for removal in &delta.removals {
+                cache.evict_record(&scope.agent_id, removal.key.family, &removal.key.id);
+            }
+        }
+    }
+
     /// Commit only canonical deletions and index intents. The caller must install
     /// returned removals before allowing fresh resident captures for affected scopes.
     pub fn commit_retention_pass(
@@ -298,6 +333,7 @@ impl RuntimeDb {
             },
         )?;
         self.install_committed_retention_cursors(next_cursors);
+        self.evict_committed_retention_from_cache(&committed);
         Ok(committed)
     }
 
@@ -341,7 +377,7 @@ impl RuntimeDb {
             RuntimeDbWriteContext::sync("runtime_db.retention.scoped", "retained_evidence"),
             |tx| self.commit_retention_pass_in_scopes_tx(tx, &policy, now, scopes),
         )?;
-        self.install_committed_retention_cursors(scoped.next_cursors.clone());
+        self.finish_committed_scoped_retention(&scoped);
         Ok(scoped)
     }
 

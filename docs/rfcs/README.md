@@ -23,6 +23,7 @@ implementation and tests.
 - [External ACP Agent Harness Integration (draft)](./external-acp-agent-harness.md)
 - [Agent State Model And Runtime Projection](./agent-state-model.md)
 - [Agent Runtime State and Context Snapshots](./agent-runtime-state-and-context-snapshots.md)
+- [Versioned Key-Value Evidence Cache and Decoupled Control Residency (draft)](./versioned-kv-context-cache.md)
 - [Agent Status Display Projection](./agent-status-display-projection.md)
 - [Agent Profile Model](./agent-profile-model.md)
 - [Canonical Agent Create Contract](./agent-create-contract.md)
