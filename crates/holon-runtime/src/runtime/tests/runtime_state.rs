@@ -23879,7 +23879,14 @@ async fn unbound_task_result_reduces_without_model_reentry() {
         .unwrap()
         .unwrap();
     assert!(reduced.input_message_ids.contains(&message.id));
-    assert!(reduced.attribution.is_none());
+    assert_eq!(
+        reduced.owner,
+        Some(crate::types::TurnOwner::AgentLifecycle {
+            agent_id: "default".into(),
+        })
+    );
+    assert_eq!(reduced.attribution, Some(Default::default()));
+    assert!(reduced.run_id.is_none());
     let active_tasks = runtime.active_tasks(10).await.unwrap();
     assert!(!active_tasks.iter().any(|task| task.id == "task-1"));
     let events = runtime.storage().read_recent_events(100).unwrap();
