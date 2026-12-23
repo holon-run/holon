@@ -703,6 +703,14 @@ pub(crate) fn enter_active_cache(cache: &Arc<VersionedEvidenceCache>) -> ActiveE
     ActiveEvidenceCacheGuard { previous }
 }
 
+/// Temporarily disables active cache consultation/population for finite,
+/// non-retained one-shot reads whose `Arc<QualifiedInputEvidence>` allocations
+/// must drop strictly with their caller-owned handle.
+pub(crate) fn suspend_active_cache() -> ActiveEvidenceCacheGuard {
+    let previous = ACTIVE_EVIDENCE_CACHE.with(|slot| slot.borrow_mut().take());
+    ActiveEvidenceCacheGuard { previous }
+}
+
 /// Returns the active `RuntimeDb` cache ONLY when `tx` is executing on a
 /// `PRAGMA query_only = ON` connection so uncommitted writer state or
 /// `SAVEPOINT` mutations can never consult or populate the cache.

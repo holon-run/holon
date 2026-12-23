@@ -70,11 +70,20 @@ fn input_prepare_attribution_stages_are_fixed_and_unique() {
             "db.input.prepare.op.decode",
             "db.input.prepare.op.hash",
             "db.input.prepare.op.sizing",
+            "db.input.prepare.cache.hit",
+            "db.input.prepare.cache.miss",
             "db.input.prepare.op.qualification_reread",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect()
+    );
+    assert_eq!(
+        snapshot()
+            .iter()
+            .filter(|stage| stage.name.starts_with("db.input.prepare."))
+            .count(),
+        stages.len()
     );
 }
 

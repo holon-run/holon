@@ -70,6 +70,10 @@ impl RuntimeMutation {
             } else {
                 crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly
             };
+            // Finite brief-image loans neither install into a published domain
+            // nor retain `Arc<QualifiedInputEvidence>` inside the shared cache;
+            // their source allocations drop with the last `GeneratedImageInputs`.
+            let _uncached = crate::runtime_db::evidence_cache::suspend_active_cache();
             let snapshot = load_input_evidence_with_scope_read_tx(
                 tx,
                 &scope,
