@@ -697,7 +697,7 @@ impl RuntimeHandle {
     }
 
     /// Rechecks are eligibility probes, not permission to consume a wait.
-    pub(super) async fn emit_due_task_result_recovery(&self) -> Result<bool> {
+    pub(crate) async fn emit_due_task_result_recovery(&self) -> Result<bool> {
         let state = self.agent_state().await?;
         if state.status == AgentStatus::Stopped {
             return Ok(false);

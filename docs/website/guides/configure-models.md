@@ -246,7 +246,7 @@ holon config set models.catalog '{"my-gateway/my-model":{"context_window_tokens"
 
 Route refs such as `my-gateway@default/my-model` belong in route fields such as `model.default` and agent overrides, not in `models.catalog` keys.
 
-> Automatic discovery currently covers only the OpenAI-compatible `GET /v1/models` shape, which standard responses expose as model IDs. Vendor extensions in the response body are not parsed yet; for example, llama.cpp's `meta.n_ctx` field is ignored, so set `context_window_tokens` in `models.catalog` when discovery reports no context window. Use `models.catalog` overrides when you need explicit budgets or capabilities.
+> Automatic discovery currently covers the OpenAI-compatible `GET /v1/models` shape. When a response includes a positive integer `meta.n_ctx` (as llama.cpp exposes), Holon records it as the discovered `context_window_tokens`. `meta.n_ctx_train` stays advertised-only metadata and is not used as the active context window. If `meta.n_ctx` is missing, zero, or malformed, the model falls back to the default prompt budget; set `context_window_tokens` in `models.catalog` to override it.
 
 <a id="multi-protocol-gateways"></a>
 

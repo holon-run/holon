@@ -154,7 +154,12 @@ The Dashboard provides a runtime overview:
   root, its row shows `via <name>`. The expanded list starts with all active
   children and fills up to five rows with idle children; **Show more** adds 15
   rows at a time. When a group is collapsed, a count badge on the root row shows
-  how many children need your attention.
+  how many children need your attention. Opening an agent automatically expands
+  its owning root subtree, loads or expands folded children as needed, and
+  scrolls its row into view. If a search or workspace filter, collapsed subtree,
+  or subagent pagination hides the current agent's row, a **Current** shortcut
+  button appears above the list; clicking it jumps to the current agent and
+  clears the agent and workspace filters.
 
 ### Agent Conversation
 

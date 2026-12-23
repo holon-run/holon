@@ -306,6 +306,7 @@ struct ImmediateWaitContinuationProvider {
     delivery: &'static str,
     disposition: &'static str,
     pending_runtime: Mutex<Option<RuntimeHandle>>,
+    round1_tools: Mutex<Option<serde_json::Value>>,
 }
 
 #[async_trait]
@@ -313,14 +314,28 @@ impl AgentProvider for ImmediateWaitContinuationProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         let mut calls = self.calls.lock().await;
         *calls += 1;
+        if *calls == 1 {
+            *self.round1_tools.lock().await = Some(serde_json::to_value(&request.tools).unwrap());
+        }
         let pending_runtime = self.pending_runtime.lock().await;
         if *calls == 2 {
             if let Some(runtime) = pending_runtime.as_ref() {
+                let expected_tools = self
+                    .round1_tools
+                    .lock()
+                    .await
+                    .clone()
+                    .expect("round 1 tools recorded");
+                assert_eq!(
+                    serde_json::to_value(&request.tools).unwrap(),
+                    expected_tools,
+                    "pending wait report continuation must keep ProviderTurnRequest.tools invariant"
+                );
                 assert!(request
                     .tools
                     .iter()
                     .any(|tool| tool.name == "CreateWorkItem"));
-                assert!(!request.tools.iter().any(|tool| tool.name == "WaitFor"));
+                assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
                 let dependency_runtime = runtime.clone();
                 tokio::spawn(async move {
                     complete_immediate_wait_dependency(&dependency_runtime, false).await;
@@ -446,6 +461,7 @@ async fn run_immediate_wait_continuation(delivery: &'static str, claimed: bool, 
             "task_result_settled"
         },
         pending_runtime: Mutex::new(None),
+        round1_tools: Mutex::new(None),
     });
     let runtime = RuntimeHandle::new(
         "default",
@@ -2459,6 +2475,7 @@ struct InboxHintDuringWaitProvider {
     final_report: bool,
     hint_round: usize,
     calls: std::sync::atomic::AtomicUsize,
+    round1_tools: Mutex<Option<serde_json::Value>>,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
     woke: tokio::sync::Notify,
@@ -2468,9 +2485,23 @@ struct InboxHintDuringWaitProvider {
 impl AgentProvider for InboxHintDuringWaitProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         let round = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if round == 0 {
+            *self.round1_tools.lock().await = Some(serde_json::to_value(&request.tools).unwrap());
+        }
         if round == self.hint_round {
             if round == 1 {
-                assert!(request.tools.iter().all(|tool| tool.name != "WaitFor"));
+                let expected_tools = self
+                    .round1_tools
+                    .lock()
+                    .await
+                    .clone()
+                    .expect("round 1 tools recorded");
+                assert_eq!(
+                    serde_json::to_value(&request.tools).unwrap(),
+                    expected_tools,
+                    "pending wait report continuation must keep ProviderTurnRequest.tools invariant"
+                );
+                assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
             }
             self.reached.notify_one();
             self.release.notified().await;
@@ -2525,6 +2556,7 @@ async fn inbox_wake_during_wait(final_report: bool, hint_round: usize, total: u6
         final_report,
         hint_round,
         calls: Default::default(),
+        round1_tools: Mutex::new(None),
         reached: Default::default(),
         release: Default::default(),
         woke: Default::default(),
@@ -2882,6 +2914,7 @@ async fn run_wait_for_final_report_test_with_compaction(
         saw_settlement_error_follow_up: Mutex::new(false),
         settlement_result_count: Mutex::new(0),
         settlement_timer: Mutex::new(None),
+        round1_tools: Mutex::new(None),
     });
     let compaction_provider = Arc::new(ReportCompactionProvider {
         inner: provider.clone(),

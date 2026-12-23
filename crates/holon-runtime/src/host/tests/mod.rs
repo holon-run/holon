@@ -29,6 +29,8 @@ mod quarantine_tests;
 #[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[path = "startup_dispatch_tests.rs"]
 mod startup_dispatch_tests;
+#[path = "task_result_wake_tests.rs"]
+mod task_result_wake_tests;
 #[cfg(holon_lib_test_shard = "d")]
 #[path = "task_stop_cold_tests.rs"]
 mod task_stop_cold_tests;

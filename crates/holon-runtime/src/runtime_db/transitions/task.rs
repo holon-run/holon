@@ -301,6 +301,7 @@ impl RuntimeTransitionRepository<'_> {
         let mut applied = task_applied;
         let mut agent_identities = Vec::new();
         let mut deletion_result = None;
+        let mut task_result_wake = None;
         if let Some(request) = command.agent_deletion.as_ref() {
             let (identity, job, created) = match (prepared_at, deletion_id) {
                 (Some(at), Some(id)) => {
@@ -332,6 +333,18 @@ impl RuntimeTransitionRepository<'_> {
                 bail!("Task pending Result returned a different operation")
             };
             applied |= changed;
+            if changed {
+                if let Some(result_identity) = ack.actual_result_ids.iter().next() {
+                    task_result_wake = tx
+                        .query_row(
+                            "SELECT payload_json FROM task_result_settlements WHERE result_identity=?1",
+                            [result_identity],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .ok()
+                        .and_then(|pending| serde_json::from_str(&pending).ok());
+                }
+            }
             task_write_keys.extend(ack.actual_result_ids.into_iter().map(|id| {
                 crate::runtime::resident_task::TaskKey::new(
                     crate::runtime::resident_task::TaskFamily::ResultSettlement,
@@ -341,6 +354,9 @@ impl RuntimeTransitionRepository<'_> {
         } else if let Some(settlement) = command.task_result_settlement.as_ref() {
             applied |=
                 crate::runtime_db::task_result_settlement::upsert_pending_tx(tx, settlement)?;
+        }
+        if let Some(settlement) = command.task_result_settlement.as_ref() {
+            task_result_wake = Some(settlement.clone());
         }
         if let Some(result) = trigger_wait_and_enqueue.as_ref() {
             applied |= result.applied();
@@ -408,6 +424,14 @@ impl RuntimeTransitionRepository<'_> {
                 deletion_result,
             ));
         }
+        if let Some(record) = task_result_wake.as_ref().filter(|record| {
+            record.state
+                == crate::runtime_db::task_result_settlement::TaskResultSettlementState::PersistedPending
+        }) {
+            task_result_wake = Some(record.clone());
+        } else {
+            task_result_wake = None;
+        }
         let (execution_protocol, input_evidence_delta) =
             execution_protocol_repository::persist_execution_commands_with_cleanup_input_facts_tx(
                 tx,
@@ -435,6 +459,7 @@ impl RuntimeTransitionRepository<'_> {
                 agent_identities,
                 work_items,
                 wait_condition_writes,
+                task_result_wake,
                 messages: command.message_evidence.clone(),
                 execution_protocol,
                 input_evidence_delta,

@@ -690,8 +690,10 @@ must retain the original execution binding and expected WorkItem revision.
 The report request is a soft finishing prompt, not a separate tool-round budget
 or read-only capability mode. Ordinary permission checks, cancellation and any
 configured general loop budget still apply. While a report is pending,
-`CompleteWorkItem`, `WaitFor`, `PickWorkItem` and legacy `Sleep` are not exposed
-or accepted: they could replace the pending terminal intent. Empty final text
+`CompleteWorkItem`, `WaitFor`, `PickWorkItem` and legacy `Sleep` still appear
+in `ProviderTurnRequest.tools` so the provider-side tool prefix stays
+byte-stable, but they are intercepted on the response side and not accepted:
+they could replace the pending terminal intent. Empty final text
 or a conflicting terminal tool call receives at most one corrective prompt;
 protocol abandonment leaves the WorkItem open. Mutating the target revision
 during cleanup invalidates the original completion request rather than

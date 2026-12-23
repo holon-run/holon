@@ -233,7 +233,7 @@ holon config set models.catalog '{"my-gateway/my-model":{"context_window_tokens"
 
 `my-gateway@default/my-model` 这类路由引用用于 `model.default` 与 Agent 覆盖等路由字段，不能用作 `models.catalog` 的 key。
 
-> 自动发现目前只覆盖 OpenAI 兼容的 `GET /v1/models` 形态，响应中的厂商扩展字段尚未解析；例如 llama.cpp 的 `meta.n_ctx` 会被忽略，发现结果没有上下文窗口时请在 `models.catalog` 中设置 `context_window_tokens`。需要显式预算或能力时请使用 `models.catalog` 覆盖。
+> 自动发现目前覆盖 OpenAI 兼容的 `GET /v1/models` 形态。当响应包含正整数 `meta.n_ctx`（例如 llama.cpp 暴露该字段）时，Holon 会将其解析为发现的 `context_window_tokens`。`meta.n_ctx_train` 仅作为对外声明的元数据保留，不用于实际上下文窗口。缺少、为零或格式错误的 `meta.n_ctx` 会回退到默认提示词预算；可通过 `models.catalog` 的 `context_window_tokens` 覆盖。需要显式预算或能力时也应使用 `models.catalog`。
 
 <a id="multi-protocol-gateways"></a>
 

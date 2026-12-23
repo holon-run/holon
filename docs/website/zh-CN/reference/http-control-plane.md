@@ -574,7 +574,13 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 状态都适用。支持的 `decision` 取值：
 
 - `"abandon"`：放弃本次删除，将作业标记为 `abandoned`，把 Agent 身份恢复为 `Active`，
-  并返回仍需手动清理的 `cleanup` 范围。
+  并返回仍需手动清理的 `cleanup` 范围。仅在**跨越不可逆清理边界之前**有效。一旦作业
+  越过 `index`（进入 `home` 或 `finalize`），或运行时在作业阶段仍为 `index` 时已观察到
+  私有历史清除证明，`"abandon"` 会被以 `409 Conflict`（`irreversible_cleanup_started`）
+  拒绝，且身份永远不能恢复为 `Active`。越过该边界后，`job.required_input` 会在因
+  `retry_budget_exhausted` 停止时报告 `retry_quarantined`，在因 `terminal_invariant`
+  停止时报告 `repair_reconcile`（请使用 `decision.retry_quarantined` 或
+  `/api/control/agents/:id/deletion/repair`）。
 - `{"quarantine_worktree": {"execution_root_id": "..."}}`：保留检出，解决某个确切的阻塞
   注册，不改动文件或分支，并继续 Workspace 归属停止或释放删除完成后的残留。
 - `{"resume_workspace": {"incarnation": <N>, "deletion_id": "...", "execution_root_id": "..."}}`：
@@ -595,6 +601,57 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 ```json
 { "decision": "abandon" }
 ```
+
+**`GET /api/control/agents/:id/deletion/repair`** — 检查删除修复状态
+
+仅限操作者，用于只读检查（`Cache-Control: no-store`）处于历史删除悬置、已停止或进行中
+删除状态的 Agent。它不会改动身份、删除、审计、队列、任务或工作区状态。
+
+返回 `AgentDeletionRepairResponse`（`applied: false`、`dry_run: true`、
+`idempotent: false`、`agent_id`、`diagnostic`、`before`、`after`；`GET` 不包含
+`audit_id`）。`diagnostic` 对象包含应用修复所需的证据快照：`expected_incarnation`、
+`deletion_id`、`observed_phase`、`identity_revision`、`job_revision`、
+`evidence_revision` 与 `evidence_hash`。它还会报告 `safe_to_repair`、
+`irreversible_cleanup_started`、`verdict`（`repair_required`、`manual_intervention`
+或 `blocked_workspace_handoff`）、`next_action`（`repair_reconcile`、
+`inspect_only`、`retry_quarantined` 或 `manual_intervention`）、`blockers`，以及
+`confirmation_token`（仅当 `safe_to_repair` 为 `true` 时出现）。如果该 Agent 没有
+可检查的历史悬置、已停止或进行中的删除状态，则返回 `409 Conflict`
+（`deletion_repair_blocked`，`blockers: ["not_in_historical_limbo"]`）。
+
+**`POST /api/control/agents/:id/deletion/repair`** — 试运行或应用删除修复
+
+仅限操作者的修复/协调端点，接收 `AgentDeletionRepairRequest`。`apply` 默认是 `false`
+（试运行）。试运行和应用请求都会写入一条 `agent_deletion_repair` 审计记录，并返回
+`audit_id`。将 `apply` 设为 `true` 时，必须提供来自检查的精确证据快照以及
+`confirmation_token`：
+
+```json
+{
+  "apply": true,
+  "expected_incarnation": 1,
+  "deletion_id": "del-abc123",
+  "observed_phase": "index",
+  "identity_revision": 4,
+  "job_revision": 1734912000000000000,
+  "evidence_revision": 9876543210,
+  "evidence_hash": "a1b2c3...",
+  "confirmation_token": "repair:agent-a:del-abc123:a1b2c3..."
+}
+```
+
+`observed_phase` 接受 `fence`、`quiesce`、`ingress`、`scheduler`、`workspace`、
+`archive`、`index`、`home` 或 `finalize`。应用修复会把身份改为 `Deleting`，把作业以
+观察到的阶段改为 `pending`，不会让阶段后退；它会通知删除协调器，且永远不会恢复
+`Active` 或绕过 Workspace 移交。返回包含 `applied`、`dry_run`、`idempotent`、
+`agent_id`、`diagnostic`、`before`、`after` 与 `audit_id` 的
+`AgentDeletionRepairResponse`。在运行时存在状态不变的前提下，使用相同证据和令牌重放
+已应用的请求会返回原响应，且 `idempotent: true`。以下情况按 fail-closed 拒绝：
+
+- `409 Conflict`（`stale_repair_evidence`）：任一证据字段、`confirmation_token` 或
+  运行时存在状态发生变化；请重新执行 `GET` 检查，并用当前证据应用。
+- `409 Conflict`（`deletion_repair_blocked`，存在阻塞项时附带 `blockers`）：活跃运行时、
+  未结算的 Workspace 移交、残留任务或队列条目、缺失删除作业或不可修复状态会阻止应用。
 
 **`GET /api/control/agents/:id/deletion/migrate-policy-preflight`** — 预检移交策略迁移
 

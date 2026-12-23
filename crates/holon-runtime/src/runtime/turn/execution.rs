@@ -460,14 +460,6 @@ fn attach_carried_provider_attempts(
     }
 }
 
-fn report_tools(available_tools: &[ToolSpec]) -> Vec<ToolSpec> {
-    available_tools
-        .iter()
-        .filter(|tool| report_tool_allowed(&tool.name))
-        .cloned()
-        .collect()
-}
-
 fn corrective_replay_blocks(blocks: &[ModelBlock]) -> Vec<ModelBlock> {
     blocks
         .iter()
@@ -7064,17 +7056,10 @@ impl<'a> TurnExecution<'a> {
                         let runtime_reminder = budget_warning;
                         let mut recent_turns_budget = effective_prompt.recent_turns_initial_budget();
                         let mut recent_turns_retry_attempts = 0usize;
-                        let request_tools_narrowed_for_report =
-                            pending_completion_report.is_some() || pending_wait_report.is_some();
-                        let request_tools = if request_tools_narrowed_for_report {
-                            report_tools(&available_tools)
-                        } else {
-                            available_tools.clone()
-                        };
+                        let request_tools = available_tools.clone();
                         let continuation_scope = crate::provider::ContinuationScopeId::new(agent_id);
                         let remote_window_state = if remote_compaction_failed_last_round
                             || !last_round_remote_window_eligible
-                            || request_tools_narrowed_for_report
                         {
                             None
                         } else {
