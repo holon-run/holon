@@ -178,8 +178,10 @@ fn turn_tool_executions(
     state: &AgentState,
 ) -> Vec<crate::types::ToolExecutionRecord> {
     let turn_id = state
-        .current_turn_id
-        .as_deref()
+        .last_turn_terminal
+        .as_ref()
+        .map(|terminal| terminal.turn_id.as_str())
+        .or(state.current_turn_id.as_deref())
         .expect("turn must be recorded");
     runtime
         .storage()
