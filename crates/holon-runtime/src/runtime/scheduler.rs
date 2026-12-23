@@ -403,6 +403,7 @@ pub(crate) fn projected_status_for_idle(
 pub(crate) fn apply_idle_projection(state: &mut AgentState, storage: &AppStorage) -> Result<()> {
     state.status = projected_status_for_idle(state, storage)?;
     state.current_run_id = None;
+    clear_active_execution_projection(state);
     Ok(())
 }
 
@@ -429,6 +430,7 @@ pub(crate) fn apply_start_projection(state: &mut AgentState) {
 pub(crate) fn apply_stop_projection(state: &mut AgentState) {
     state.status = AgentStatus::Stopped;
     state.current_run_id = None;
+    clear_active_execution_projection(state);
     state.sleeping_until = None;
     state.pending_wake_hint = None;
     if let Some(batch) = state.inbox_wake.as_mut() {
@@ -442,7 +444,19 @@ pub(crate) fn apply_sleep_projection(
 ) {
     state.status = AgentStatus::Asleep;
     state.current_run_id = None;
+    clear_active_execution_projection(state);
     state.sleeping_until = sleeping_until;
+}
+
+/// Clear fields that describe an execution admitted by the current turn.
+///
+/// Terminal history is retained in `last_turn_terminal`; these fields must
+/// never be repurposed to retain the last terminal turn as an active
+/// projection.
+pub(crate) fn clear_active_execution_projection(state: &mut AgentState) {
+    state.current_turn_id = None;
+    state.current_turn_work_item_id = None;
+    state.current_execution_binding = None;
 }
 
 #[cfg(holon_lib_test_shard = "a")]
