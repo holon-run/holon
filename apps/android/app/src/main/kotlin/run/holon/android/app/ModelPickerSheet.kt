@@ -22,6 +22,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -144,15 +145,21 @@ private fun ColumnScope.AcpModelStep(
     onModelSelect: (String?) -> Unit,
     onThinkingSelect: (String?) -> Unit,
 ) {
+    val primaryId = acpPrimaryModelId(acp)
+    val pendingId = acpPendingModelId(acp)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(ui("ACP 模型"), style = MaterialTheme.typography.titleLarge)
             Text(
-                ui("当前生效：") + (acp.currentModel ?: ui("默认")),
+                ui("当前生效：") + (primaryId?.let { acpChoiceName(acp, it) } ?: ui("默认")),
                 style = MaterialTheme.typography.bodySmall,
             )
-            if (acp.requestedModel != null && acp.requestedModel != acp.currentModel) {
-                Text(ui("下一轮生效：") + acp.requestedModel, style = MaterialTheme.typography.bodySmall)
+            if (pendingId != null) {
+                Text(
+                    acpPendingModelText(acp, pendingId),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (acp.modelAttempt == "failed") MaterialTheme.colorScheme.error else LocalContentColor.current,
+                )
             }
         }
         IconButton(onClick = onRefresh, enabled = !state.modelBusy && state.online && acp.canRefreshChoices) {
@@ -167,10 +174,11 @@ private fun ColumnScope.AcpModelStep(
         Modifier.fillMaxWidth().weight(1f, fill = false),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        val selectedModelId = acpSelectedModelId(acp)
         item(key = "acp-model-default") {
             AcpChoiceRow(
                 name = ui("默认"),
-                selected = acp.requestedModel == null && acp.currentModel == null,
+                selected = selectedModelId == null,
                 enabled = !state.modelBusy && state.online,
                 onClick = { onModelSelect(null) },
             )
@@ -178,7 +186,7 @@ private fun ColumnScope.AcpModelStep(
         items(acp.choices, key = { "acp-model-${it.id}" }) { choice ->
             AcpChoiceRow(
                 name = choice.name.ifBlank { choice.id },
-                selected = (acp.requestedModel ?: acp.currentModel) == choice.id,
+                selected = selectedModelId == choice.id,
                 enabled = !state.modelBusy && state.online,
                 onClick = { onModelSelect(choice.id) },
             )
@@ -189,10 +197,11 @@ private fun ColumnScope.AcpModelStep(
         Modifier.fillMaxWidth().weight(1f, fill = false),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        val selectedThinkingLevel = acpSelectedThinkingLevel(acp)
         item(key = "acp-thinking-default") {
             AcpChoiceRow(
                 name = ui("默认"),
-                selected = acp.requestedThinkingLevel == null && acp.currentThinkingLevel == null,
+                selected = selectedThinkingLevel == null,
                 enabled = !state.modelBusy && state.online,
                 onClick = { onThinkingSelect(null) },
             )
@@ -200,7 +209,7 @@ private fun ColumnScope.AcpModelStep(
         items(acp.thinkingChoices, key = { "acp-thinking-${it.value}" }) { choice ->
             AcpChoiceRow(
                 name = choice.name.ifBlank { choice.value },
-                selected = (acp.requestedThinkingLevel ?: acp.currentThinkingLevel) == choice.value,
+                selected = selectedThinkingLevel == choice.value,
                 enabled = !state.modelBusy && state.online,
                 onClick = { onThinkingSelect(choice.value) },
             )

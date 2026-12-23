@@ -23,6 +23,9 @@ public data class HolonAcpModelView(
     val modelFailure: String? = null,
     val thinkingFailure: String? = null,
     val canRefreshChoices: Boolean = false,
+    val lastConfirmedModel: String? = null,
+    val lastConfirmedThinkingLevel: String? = null,
+    val modelAttempt: String? = null,
 )
 
 public data class AgentSummary(
@@ -78,6 +81,9 @@ internal fun AgentListEntry.toAgentSummary(): AgentSummary =
                 modelFailure = acp.failure,
                 thinkingFailure = acp.thinkingFailure,
                 canRefreshChoices = acp.canRefreshChoices == true,
+                lastConfirmedModel = acp.lastConfirmedModel,
+                lastConfirmedThinkingLevel = acp.lastConfirmedThinkingLevel,
+                modelAttempt = acp.attempt?.value,
             )
         } ?: executionDriver?.kind?.value
             ?.takeIf { it == "acp" }
