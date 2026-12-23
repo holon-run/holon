@@ -5547,10 +5547,15 @@ async fn p1_recovery_rejects_missing_or_foreign_snapshot_admission() {
                     "message_agent" => {
                         let message = attachment_message.as_mut().unwrap();
                         message.agent_id = "foreign-agent".into();
+                        let payload = serde_json::to_string(&message)?;
+                        // Update the Message body version token (`content_hash`) so
+                        // `VersionedEvidenceCache` misses and reloads the foreign payload.
+                        let content_hash = crate::runtime_db::evidence::content_hash(&payload);
                         assert_eq!(
                             tx.execute(
-                                "UPDATE messages SET payload_json = ?1 WHERE evidence_id = ?2",
-                                rusqlite::params![serde_json::to_string(&message)?, second],
+                                "UPDATE messages SET payload_json = ?1, content_hash = ?2
+                                 WHERE evidence_id = ?3",
+                                rusqlite::params![payload, content_hash, second],
                             )?,
                             1
                         );
