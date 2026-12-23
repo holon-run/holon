@@ -297,7 +297,21 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
     migrate_observed(connection).map(|_| ())
 }
 
-#[cfg(test)]
+/// Build the actual predecessor schema, including the runtime backfills.
+#[cfg(feature = "migration-test-support")]
+#[doc(hidden)]
+pub fn create_previous_schema_fixture(connection: &mut Connection) -> Result<()> {
+    holon_storage::connection::configure_persistent_database(connection)?;
+    migrations::ensure_migration_table(connection)?;
+    let previous = MIGRATIONS
+        .iter()
+        .rev()
+        .nth(1)
+        .context("no prior migration")?;
+    migrate_to_version(connection, previous.version)
+}
+
+#[cfg(any(test, feature = "migration-test-support"))]
 pub(super) fn migrate_to_version(connection: &mut Connection, target: i64) -> Result<()> {
     let current = migrations::current_schema_version(connection)?;
     let mut pass = EvidencePass {

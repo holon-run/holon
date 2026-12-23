@@ -342,7 +342,7 @@ fn task_sidecar_preparation_rejects_successor_before_decoding_state() -> Result<
     identity.incarnation += 1;
     identity.updated_at += chrono::Duration::seconds(1);
     f.db.transaction(|tx| {
-        crate::runtime_db::test_support::clear_private_projection_fixture_tx(
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
             tx,
             &identity.agent_id,
         )?;

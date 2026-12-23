@@ -123,6 +123,10 @@ async fn state_http_rejects_a_published_cut_after_identity_revision_or_incarnati
         let mut identity = root.identity.as_deref().unwrap().clone();
         identity.revision += 1;
         if incarnation_change {
+            crate::runtime::http_test_support::clear_private_projection_fixture(
+                &host,
+                &identity.agent_id,
+            )?;
             identity.incarnation += 1;
         }
         host.append_agent_identity(&identity)?;

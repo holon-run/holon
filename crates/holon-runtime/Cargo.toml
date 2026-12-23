@@ -78,6 +78,7 @@ default = []
 local-onnx = ["dep:decision-local-onnx", "decision-local-onnx/onnx"]
 recovery-acceptance = []
 http-test-support = ["holon-storage/test-support"]
+migration-test-support = []
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["json"] }

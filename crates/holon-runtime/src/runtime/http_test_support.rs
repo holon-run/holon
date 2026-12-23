@@ -13,6 +13,14 @@ use crate::{
 };
 use anyhow::Result;
 
+/// Keep the published runtime and parent tasks intact while simulating deletion
+/// of the previous identity's private projections.
+pub fn clear_private_projection_fixture(host: &RuntimeHost, agent_id: &str) -> Result<()> {
+    host.runtime_db().transaction(|tx| {
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(tx, agent_id)
+    })
+}
+
 pub async fn persist_task_transition(
     runtime: &RuntimeHandle,
     record: &TaskRecord,

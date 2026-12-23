@@ -273,7 +273,7 @@ async fn timer_cancel_input_boundary_original_command_rejects_foreign_and_stale_
             identity.incarnation += 1;
             identity.updated_at = runtime.now();
             runtime.runtime_db().transaction(|tx| {
-                crate::runtime_db::test_support::clear_private_projection_fixture_tx(
+                crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
                     tx,
                     &scope.agent_id,
                 )

@@ -286,7 +286,7 @@ fn original_control_source_only_no_state_and_retired_keep_task_none_without_succ
                     .unwrap();
             identity.incarnation += 1;
             o.f.db.transaction(|tx| {
-                crate::runtime_db::test_support::clear_private_projection_fixture_tx(
+                crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
                     tx,
                     &identity.agent_id,
                 )

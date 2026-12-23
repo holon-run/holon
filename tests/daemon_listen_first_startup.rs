@@ -1238,13 +1238,13 @@ fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_b
         0
     );
 
-    // 3. Cross-version upgrade direct serve: rewind latest migration -> 1 backup, 1 migration, 1 open.
+    // 3. Cross-version upgrade: start with the actual prior schema, not just
+    // an older ledger on top of tables already rebuilt by the last migration.
+    let mut fixture = Fixture::new(&provider);
     {
-        let conn = Connection::open(fixture.path("state/runtime.sqlite")).unwrap();
-        conn.execute_batch(
-            "DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations);",
-        )
-        .unwrap();
+        fs::create_dir_all(fixture.path("state")).unwrap();
+        let mut conn = Connection::open(fixture.path("state/runtime.sqlite")).unwrap();
+        holon_runtime::runtime_db::migrations::create_previous_schema_fixture(&mut conn).unwrap();
     }
     fixture.spawn_serve();
     wait_healthy_ready(&mut fixture, &provider);
