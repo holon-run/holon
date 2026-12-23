@@ -35,6 +35,7 @@ pub(crate) use dispatch_memory::offline_repair as offline_dispatch_repair;
 pub(crate) mod episode_memory;
 pub(crate) mod episode_snapshot;
 pub mod evidence;
+pub(crate) mod evidence_cache;
 mod external_command_attempts;
 pub(crate) mod force_delete;
 pub(crate) mod initial_input_delivery;
@@ -313,6 +314,9 @@ pub struct RuntimeDb {
         std::sync::Arc<std::sync::Mutex<observer_sync::ObserverSyncCapabilityLogState>>,
     /// Rotating in-memory scan cursors for bounded online retention passes.
     retention_cursors: std::sync::Arc<std::sync::Mutex<retention::RetentionScanCursors>>,
+    /// Non-authoritative, rebuildable Phase 1 body cache for `InputEvidence`
+    /// preparation reads (`rfc-versioned-kv-context-cache`).
+    evidence_cache: std::sync::Arc<evidence_cache::VersionedEvidenceCache>,
 }
 
 pub use holon_storage::{
@@ -541,6 +545,7 @@ impl RuntimeDb {
             ),
             observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
+            evidence_cache: std::sync::Arc::default(),
         })
     }
 
@@ -591,6 +596,7 @@ impl RuntimeDb {
             ),
             observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
+            evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version: i64 = db.connection()?.query_row(
@@ -644,6 +650,7 @@ impl RuntimeDb {
             ),
             observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
+            evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version = db.current_schema_version()?;
@@ -709,6 +716,7 @@ impl RuntimeDb {
             ),
             observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
+            evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -775,6 +783,7 @@ impl RuntimeDb {
             ),
             observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
+            evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -951,6 +960,21 @@ impl RuntimeDb {
         self.readers.writer_weak()
     }
 
+    pub(crate) fn evidence_cache(&self) -> &std::sync::Arc<evidence_cache::VersionedEvidenceCache> {
+        &self.evidence_cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_evidence_cache_for_tests(
+        &mut self,
+        max_bytes: usize,
+        max_entry_bytes: usize,
+    ) {
+        self.evidence_cache = std::sync::Arc::new(
+            evidence_cache::VersionedEvidenceCache::with_limits(max_bytes, max_entry_bytes),
+        );
+    }
+
     /// Canonical preparation has reserved bounded query-only reader capacity.
     /// Ordinary query saturation must not fail cold runtime construction.
     /// Callbacks must not write, nest checkouts, or retain a lease across await.
@@ -960,8 +984,10 @@ impl RuntimeDb {
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let origin = read_block::ReadOrigin::from_location(std::panic::Location::caller());
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
         blocking::at_blocking_boundary(|| {
             self.preparation_readers.with_read_at(origin, |connection| {
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
                 let tx = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
                 let value = f(&tx)?;
@@ -981,8 +1007,10 @@ impl RuntimeDb {
     ) -> Result<T> {
         let origin =
             read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
         blocking::at_blocking_boundary(|| {
             self.preparation_readers.with_read_at(origin, |connection| {
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
                 let tx = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
                 let value = f(&tx)?;

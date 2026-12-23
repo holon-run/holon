@@ -85,6 +85,9 @@ const TOOL_SUMMARY_CHARS: usize = 4096;
 /// below SQLite's `SQLITE_MAX_VARIABLE_NUMBER` while amortizing statement setup
 /// and B-tree traversal across hundreds of records.
 const INPUT_PREPARE_PREFETCH_BATCH_SIZE: usize = 256;
+/// Sub-batch cap when materializing missed raw `payload_json` bodies so peak
+/// transient body memory stays bounded across large-payload families.
+const INPUT_PREPARE_PAYLOAD_MISS_CHUNK_SIZE: usize = 64;
 /// Maximum lookahead entries inspected in the BFS queue when filling one
 /// per-family prefetch batch, preventing quadratic queue scans on mixed graphs.
 const INPUT_PREPARE_PREFETCH_SCAN_LIMIT: usize = 2048;
@@ -1821,6 +1824,7 @@ fn prepare_input_records_tx(
     let mut provider_sources =
         BTreeMap::<String, (String, crate::types::TurnTerminalKind, usize)>::new();
     let mut expanded_provider_sources = BTreeSet::new();
+    let active_cache = super::evidence_cache::active_cache_for_query_only_tx(tx);
     let mut prefetched: BTreeMap<Key, PrefetchedRecord> = BTreeMap::new();
     let mut bytes = 0usize;
     loop {
@@ -1915,12 +1919,19 @@ fn prepare_input_records_tx(
         if !prefetched.contains_key(&key) {
             let batch_ids =
                 collect_prefetch_ids(&key, &pending, &records, &unavailable, &prefetched);
-            prefetch_family_batch_tx(tx, scope, key.family, &batch_ids, &mut prefetched)?;
+            prefetch_family_batch_tx(
+                tx,
+                scope,
+                key.family,
+                &batch_ids,
+                active_cache.as_ref(),
+                &mut prefetched,
+            )?;
         }
         let prefetched_record = prefetched
             .remove(&key)
             .context("prefetched input evidence entry missing")?;
-        let row = match prefetched_record {
+        let (qualified, message_related_turn_id) = match prefetched_record {
             PrefetchedRecord::Tombstoned => {
                 // A retained, unbound canonical row is not evidence that a
                 // generation-scoped tombstone has reappeared.
@@ -1963,20 +1974,81 @@ fn prepare_input_records_tx(
                 }
                 .into());
             }
-            PrefetchedRecord::Row(row) => row,
+            PrefetchedRecord::NeedsPreparation => {
+                return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+            }
+            PrefetchedRecord::CachedHit {
+                entry,
+                related_turn_id,
+            } => {
+                prepare_attribution::count(
+                    &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_HIT,
+                    1,
+                );
+                prepare_attribution::count(
+                    prepare_attribution::family_stage(key.family),
+                    entry.payload_bytes as u64,
+                );
+                prepare_attribution::record_family_load(key.family, entry.payload_bytes as u64);
+                let qualified = match &entry.qualified.record {
+                    PreparedInputEvidence::Attempt(attempt) => {
+                        let proof = attempt_turn::for_load(tx, scope, &binding, attempt)?;
+                        if entry.qualified.attempt_turn_keys.as_ref() == Some(&proof.turn_keys) {
+                            entry.qualified
+                        } else {
+                            let mut updated = (*entry.qualified).clone();
+                            let attempt_keys_bytes = json_encoded_len(&proof.turn_keys)?;
+                            updated.resident_bytes = entry
+                                .payload_bytes
+                                .saturating_add(16)
+                                .saturating_add(attempt_keys_bytes);
+                            updated.attempt_turn_keys = Some(proof.turn_keys);
+                            Arc::new(updated)
+                        }
+                    }
+                    _ => entry.qualified,
+                };
+                (qualified, related_turn_id)
+            }
+            PrefetchedRecord::Row(mut row) => {
+                if active_cache.is_some() {
+                    prepare_attribution::count(
+                        &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_MISS,
+                        1,
+                    );
+                }
+                let cache_put = row.cache_put.take();
+                let raw_payload_bytes = if key.family == Family::ToolExecution {
+                    0
+                } else {
+                    row.fingerprint.payload_bytes
+                };
+                let (observed, record) =
+                    observe_prefetched_qualification_tx(tx, scope, &binding, &key, row)?;
+                let message_related_turn_id = observed.fingerprint.related_turn_id.clone();
+                let qualified = Arc::new(qualified(
+                    scope,
+                    key.clone(),
+                    observed.revision,
+                    observed.digest,
+                    observed.fingerprint,
+                    record,
+                    observed.attempt_turn_proof,
+                )?);
+                if let (Some(ctx), Some((cache_key, read_gen))) = (active_cache.as_ref(), cache_put)
+                {
+                    ctx.cache.put_if_uninvalidated(
+                        cache_key,
+                        super::evidence_cache::CachedEvidenceEntry {
+                            qualified: Arc::clone(&qualified),
+                            payload_bytes: raw_payload_bytes,
+                        },
+                        read_gen,
+                    );
+                }
+                (qualified, message_related_turn_id)
+            }
         };
-        let (observed, record) =
-            observe_prefetched_qualification_tx(tx, scope, &binding, &key, row)?;
-        let message_related_turn_id = observed.fingerprint.related_turn_id.clone();
-        let qualified = Arc::new(qualified(
-            scope,
-            key.clone(),
-            observed.revision,
-            observed.digest,
-            observed.fingerprint,
-            record,
-            observed.attempt_turn_proof,
-        )?);
         bytes = bytes.saturating_add(qualified.resident_bytes);
 
         if let Some(proof) = replay_source_absence_tx(tx, scope, &qualified)? {
@@ -3806,11 +3878,17 @@ struct PrefetchedRow {
     revision: Option<u64>,
     payload_json: Option<String>,
     tool_projection_json: Option<String>,
+    cache_put: Option<(super::evidence_cache::VersionedEvidenceKey, u64)>,
 }
 
 enum PrefetchedRecord {
     Tombstoned,
     Missing,
+    NeedsPreparation,
+    CachedHit {
+        entry: super::evidence_cache::CachedEvidenceEntry,
+        related_turn_id: Option<String>,
+    },
     Row(PrefetchedRow),
 }
 
@@ -3858,12 +3936,15 @@ fn build_placeholders(start_index: usize, count: usize) -> String {
 
 /// Batch-load tombstones, scope ownership revision, fingerprint metadata, and
 /// body/projection for up to `INPUT_PREPARE_PREFETCH_BATCH_SIZE` keys of one
-/// family in at most 2 SQLite queries (1 tombstone batch + 1 canonical batch).
+/// family. When `cache` is active (`PRAGMA query_only = ON`), probes
+/// `VersionedEvidenceCache` after reading lightweight headers/version tokens and
+/// only fetches `payload_json` or SQLite tool projections for cache misses.
 fn prefetch_family_batch_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     family: Family,
     ids: &[String],
+    active_cache: Option<&super::evidence_cache::ActiveEvidenceCacheContext>,
     prefetched: &mut BTreeMap<Key, PrefetchedRecord>,
 ) -> Result<()> {
     if ids.is_empty() {
@@ -3908,7 +3989,595 @@ fn prefetch_family_batch_tx(
         return Ok(());
     }
 
-    // 2. Single batched canonical read for all non-tombstoned keys in this chunk.
+    // WorkExecution rows are tiny (~0-5 per agent) and legacy `in_flight`
+    // projection inspects open Attempts dynamically, so Phase 1 keeps them on
+    // the direct uncached path.
+    if let Some(ctx) =
+        active_cache.filter(|ctx| ctx.cache.is_enabled() && family != Family::WorkExecution)
+    {
+        if let Ok(fetched_rows) =
+            prefetch_family_batch_cached_tx(tx, scope, family, &live_ids, ctx, prefetched)
+        {
+            if fetched_rows > 0 {
+                timer.rows(fetched_rows);
+            }
+            for id in live_ids {
+                prefetched
+                    .entry(Key::new(family, id))
+                    .or_insert(PrefetchedRecord::Missing);
+            }
+            return Ok(());
+        }
+    }
+
+    let fetched_rows = prefetch_family_batch_uncached_tx(tx, scope, family, &live_ids, prefetched)?;
+    if fetched_rows > 0 {
+        timer.rows(fetched_rows);
+    }
+    for id in live_ids {
+        let key = Key::new(family, id);
+        prefetched.entry(key).or_insert(PrefetchedRecord::Missing);
+    }
+    Ok(())
+}
+
+fn prefetch_family_batch_cached_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: Family,
+    live_ids: &[&str],
+    active_cache: &super::evidence_cache::ActiveEvidenceCacheContext,
+    prefetched: &mut BTreeMap<Key, PrefetchedRecord>,
+) -> Result<usize> {
+    use super::evidence_cache::{EvidenceBodyVersion, VersionedEvidenceKey};
+
+    let cache = active_cache.cache.as_ref();
+    let read_gen = active_cache.read_gen;
+    let row_placeholders = build_placeholders(3, live_ids.len());
+    let mut row_values = Vec::with_capacity(live_ids.len() + 2);
+    row_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+    row_values.push(rusqlite::types::Value::Integer(i64::try_from(
+        scope.identity_incarnation,
+    )?));
+    row_values.extend(
+        live_ids
+            .iter()
+            .map(|id| rusqlite::types::Value::Text((*id).to_owned())),
+    );
+
+    let mut fetched_rows = 0usize;
+
+    if family == Family::ToolExecution {
+        let header_sql = format!(
+            "SELECT
+                r.evidence_id,
+                r.content_hash,
+                r.created_at,
+                CASE WHEN r.identity_incarnation=?2 THEN r.input_evidence_revision ELSE NULL END
+             FROM tool_executions r
+             WHERE r.agent_id=?1 AND r.evidence_id IN ({row_placeholders})"
+        );
+        let mut misses: Vec<(
+            String,
+            Option<String>,
+            String,
+            u64,
+            Option<(VersionedEvidenceKey, u64)>,
+        )> = Vec::new();
+        {
+            let mut stmt = tx.prepare(&header_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(row_values), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<u64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, content_hash, created_at, revision) = row?;
+                fetched_rows += 1;
+                let Some(rev) = revision else {
+                    prefetched.insert(
+                        Key::new(Family::ToolExecution, id),
+                        PrefetchedRecord::NeedsPreparation,
+                    );
+                    continue;
+                };
+                let cache_key = content_hash.as_ref().map(|hash| VersionedEvidenceKey {
+                    agent_id: scope.agent_id.clone(),
+                    identity_incarnation: scope.identity_incarnation,
+                    family: Family::ToolExecution,
+                    record_id: id.clone(),
+                    version: EvidenceBodyVersion::Hashed {
+                        input_evidence_revision: rev,
+                        content_hash: hash.clone(),
+                        sequence: None,
+                        created_at: created_at.clone(),
+                        transcript_turn_id: None,
+                    },
+                });
+                if let Some(ref ck) = cache_key {
+                    if let Some(entry) = cache.get(ck) {
+                        prefetched.insert(
+                            Key::new(Family::ToolExecution, id),
+                            PrefetchedRecord::CachedHit {
+                                entry,
+                                related_turn_id: None,
+                            },
+                        );
+                        continue;
+                    }
+                }
+                misses.push((
+                    id,
+                    content_hash,
+                    created_at,
+                    rev,
+                    cache_key.map(|ck| (ck, read_gen)),
+                ));
+            }
+        }
+
+        if !misses.is_empty() {
+            let miss_placeholders = build_placeholders(2, misses.len());
+            let mut miss_values = Vec::with_capacity(misses.len() + 1);
+            miss_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+            miss_values.extend(
+                misses
+                    .iter()
+                    .map(|(id, _, _, _, _)| rusqlite::types::Value::Text(id.clone())),
+            );
+            let projection = tool_projection_json_expr();
+            let miss_sql = format!(
+                "WITH tool AS (
+                    SELECT
+                        r.evidence_id,
+                        r.agent_id,
+                        r.work_item_id,
+                        r.turn_id,
+                        r.payload_json,
+                        CASE
+                            WHEN json_type(r.payload_json,'$.output.result') IS NOT NULL
+                                THEN '$.output.result'
+                            WHEN json_type(r.payload_json,'$.output.envelope.result') IS NOT NULL
+                                THEN '$.output.envelope.result'
+                            ELSE '$.output' END AS output_path,
+                        (COALESCE(json_extract(r.payload_json,'$.agent_id'),json_extract(r.payload_json,'$.session_id'))=?1
+                            AND json_extract(r.payload_json,'$.id')=r.evidence_id) AS scope_id_valid
+                    FROM tool_executions r
+                    WHERE r.agent_id=?1 AND r.evidence_id IN ({miss_placeholders})
+                )
+                SELECT
+                    evidence_id,
+                    CASE WHEN scope_id_valid THEN {projection} ELSE NULL END
+                FROM tool"
+            );
+            let mut projections = BTreeMap::new();
+            {
+                let mut stmt = tx.prepare(&miss_sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(miss_values), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, proj) = row?;
+                    projections.insert(id, proj);
+                }
+            }
+            for (id, content_hash, created_at, rev, cache_put) in misses {
+                let tool_projection_json = projections.remove(&id).flatten();
+                prefetched.insert(
+                    Key::new(Family::ToolExecution, id),
+                    PrefetchedRecord::Row(PrefetchedRow {
+                        fingerprint: Fingerprint {
+                            content_hash,
+                            sequence: None,
+                            turn_index: None,
+                            created_at,
+                            owner_kind: None,
+                            owner_id: None,
+                            revision_marker: "canonical_body".to_owned(),
+                            payload_bytes: 0,
+                            related_turn_id: None,
+                            frozen_payload_digest: None,
+                        },
+                        revision: Some(rev),
+                        payload_json: None,
+                        tool_projection_json,
+                        cache_put,
+                    }),
+                );
+            }
+        }
+        return Ok(fetched_rows);
+    }
+
+    if family == Family::Turn {
+        let header_sql = format!(
+            "SELECT
+                r.turn_id,
+                r.turn_index,
+                r.created_at,
+                r.owner_kind,
+                r.owner_id,
+                r.terminal_kind,
+                r.completed_at,
+                r.content_deleted_at,
+                CASE WHEN r.identity_incarnation=?2 THEN r.input_evidence_revision ELSE NULL END,
+                COALESCE(rev.summary_revision, 0),
+                COALESCE(rev.detail_revision, 0),
+                COALESCE(rev.result_settled, 0)
+             FROM turn_records r
+             LEFT JOIN conversation_turn_revisions rev
+               ON rev.agent_id = r.agent_id AND rev.turn_id = r.turn_id
+             WHERE r.agent_id=?1 AND r.turn_id IN ({row_placeholders})"
+        );
+        let mut misses: Vec<(
+            String,
+            Option<u64>,
+            String,
+            Option<String>,
+            Option<String>,
+            u64,
+            (VersionedEvidenceKey, u64),
+        )> = Vec::new();
+        {
+            let mut stmt = tx.prepare(&header_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(row_values), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<u64>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    id,
+                    turn_index_raw,
+                    created_at,
+                    owner_kind,
+                    owner_id,
+                    terminal_kind,
+                    completed_at,
+                    content_deleted_at,
+                    revision,
+                    summary_rev,
+                    detail_rev,
+                    result_settled,
+                ) = row?;
+                fetched_rows += 1;
+                let Some(rev) = revision else {
+                    prefetched.insert(
+                        Key::new(Family::Turn, id),
+                        PrefetchedRecord::NeedsPreparation,
+                    );
+                    continue;
+                };
+                let turn_index = turn_index_raw.map(u64::try_from).transpose()?;
+                let cache_key = VersionedEvidenceKey {
+                    agent_id: scope.agent_id.clone(),
+                    identity_incarnation: scope.identity_incarnation,
+                    family: Family::Turn,
+                    record_id: id.clone(),
+                    version: EvidenceBodyVersion::Turn {
+                        input_evidence_revision: rev,
+                        summary_revision: u64::try_from(summary_rev.max(0))?,
+                        detail_revision: u64::try_from(detail_rev.max(0))?,
+                        result_settled: result_settled != 0,
+                        turn_index,
+                        created_at: created_at.clone(),
+                        owner_kind: owner_kind.clone(),
+                        owner_id: owner_id.clone(),
+                        terminal_kind,
+                        completed_at,
+                        content_deleted_at,
+                    },
+                };
+                if let Some(entry) = cache.get(&cache_key) {
+                    prefetched.insert(
+                        Key::new(Family::Turn, id),
+                        PrefetchedRecord::CachedHit {
+                            entry,
+                            related_turn_id: None,
+                        },
+                    );
+                    continue;
+                }
+                misses.push((
+                    id,
+                    turn_index,
+                    created_at,
+                    owner_kind,
+                    owner_id,
+                    rev,
+                    (cache_key, read_gen),
+                ));
+            }
+        }
+
+        for chunk in misses.chunks(INPUT_PREPARE_PAYLOAD_MISS_CHUNK_SIZE) {
+            let miss_placeholders = build_placeholders(2, chunk.len());
+            let mut miss_values = Vec::with_capacity(chunk.len() + 1);
+            miss_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+            miss_values.extend(
+                chunk
+                    .iter()
+                    .map(|(id, _, _, _, _, _, _)| rusqlite::types::Value::Text(id.clone())),
+            );
+            let miss_sql = format!(
+                "SELECT r.turn_id, r.payload_json
+                 FROM turn_records r
+                 WHERE r.agent_id=?1 AND r.turn_id IN ({miss_placeholders})"
+            );
+            let mut payloads = BTreeMap::new();
+            {
+                let mut stmt = tx.prepare(&miss_sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(miss_values), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, payload) = row?;
+                    payloads.insert(id, payload);
+                }
+            }
+            for (id, turn_index, created_at, owner_kind, owner_id, rev, cache_put) in chunk {
+                let Some(payload_json) = payloads.remove(id) else {
+                    continue;
+                };
+                let payload_bytes = payload_json.len();
+                prefetched.insert(
+                    Key::new(Family::Turn, id),
+                    PrefetchedRecord::Row(PrefetchedRow {
+                        fingerprint: Fingerprint {
+                            content_hash: None,
+                            sequence: None,
+                            turn_index: *turn_index,
+                            created_at: created_at.clone(),
+                            owner_kind: owner_kind.clone(),
+                            owner_id: owner_id.clone(),
+                            revision_marker: "canonical_body".to_owned(),
+                            payload_bytes,
+                            related_turn_id: None,
+                            frozen_payload_digest: None,
+                        },
+                        revision: Some(*rev),
+                        payload_json: Some(payload_json),
+                        tool_projection_json: None,
+                        cache_put: Some(cache_put.clone()),
+                    }),
+                );
+            }
+        }
+        return Ok(fetched_rows);
+    }
+
+    // Remaining cacheable families: Message, Transcript, Brief, Attempt, Outcome.
+    let (table, id_col) = table(family);
+    let (hash, seq, header_created, revision_marker) = match family {
+        Family::Message => ("r.content_hash", "r.message_seq", "r.created_at", "'canonical_body'"),
+        Family::Transcript => (
+            "r.content_hash",
+            "r.transcript_seq",
+            "r.created_at",
+            "'canonical_body'",
+        ),
+        Family::Brief => (
+            "r.content_hash",
+            "NULL",
+            "r.created_at",
+            "CAST(COALESCE(r.created_event_seq,0) AS TEXT)",
+        ),
+        Family::Attempt => (
+            "NULL",
+            "NULL",
+            "''",
+            "r.lifecycle_state||':'||r.source_generation||':'||COALESCE(r.terminal_outcome_id,'')||':'||COALESCE(r.recovery_of_attempt_id,'')",
+        ),
+        Family::Outcome => ("NULL", "NULL", "''", "r.attempt_id"),
+        Family::Turn | Family::ToolExecution | Family::WorkExecution => {
+            unreachable!("handled above")
+        }
+    };
+    let related_turn = match family {
+        Family::Transcript => "r.turn_id",
+        Family::Message => "(SELECT a.turn_id FROM conversation_input_assignments a WHERE a.agent_id=r.agent_id AND a.message_id=r.evidence_id)",
+        _ => "NULL",
+    };
+    let header_sql = format!(
+        "SELECT
+            r.{id_col},
+            {hash},
+            {seq},
+            {header_created},
+            {revision_marker},
+            {related_turn},
+            CASE WHEN r.identity_incarnation=?2 THEN r.input_evidence_revision ELSE NULL END
+         FROM {table} r
+         WHERE r.agent_id=?1 AND r.{id_col} IN ({row_placeholders})"
+    );
+    struct NonTurnMiss {
+        id: String,
+        content_hash: Option<String>,
+        sequence: Option<u64>,
+        created_at: String,
+        revision_marker: String,
+        related_turn_id: Option<String>,
+        revision: u64,
+        cache_put: Option<(VersionedEvidenceKey, u64)>,
+    }
+    let mut misses: Vec<NonTurnMiss> = Vec::new();
+    {
+        let mut stmt = tx.prepare(&header_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(row_values), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<u64>>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, content_hash, seq_raw, created_at, revision_marker, related_turn_id, revision) =
+                row?;
+            fetched_rows += 1;
+            let Some(rev) = revision else {
+                prefetched.insert(Key::new(family, id), PrefetchedRecord::NeedsPreparation);
+                continue;
+            };
+            let sequence = seq_raw.map(u64::try_from).transpose()?;
+            let version = match family {
+                Family::Message => content_hash.as_ref().map(|h| EvidenceBodyVersion::Hashed {
+                    input_evidence_revision: rev,
+                    content_hash: h.clone(),
+                    sequence,
+                    created_at: created_at.clone(),
+                    transcript_turn_id: None,
+                }),
+                Family::Transcript => content_hash.as_ref().map(|h| EvidenceBodyVersion::Hashed {
+                    input_evidence_revision: rev,
+                    content_hash: h.clone(),
+                    sequence,
+                    created_at: created_at.clone(),
+                    transcript_turn_id: related_turn_id.clone(),
+                }),
+                Family::Brief => content_hash.as_ref().map(|h| EvidenceBodyVersion::Brief {
+                    input_evidence_revision: rev,
+                    created_event_seq_marker: revision_marker.clone(),
+                    content_hash: h.clone(),
+                    created_at: created_at.clone(),
+                }),
+                Family::Attempt => Some(EvidenceBodyVersion::Attempt {
+                    input_evidence_revision: rev,
+                    revision_marker: revision_marker.clone(),
+                }),
+                Family::Outcome => Some(EvidenceBodyVersion::Outcome {
+                    input_evidence_revision: rev,
+                    attempt_id_marker: revision_marker.clone(),
+                }),
+                _ => None,
+            };
+            let cache_key = version.map(|version| VersionedEvidenceKey {
+                agent_id: scope.agent_id.clone(),
+                identity_incarnation: scope.identity_incarnation,
+                family,
+                record_id: id.clone(),
+                version,
+            });
+            if let Some(ref ck) = cache_key {
+                if let Some(entry) = cache.get(ck) {
+                    prefetched.insert(
+                        Key::new(family, id),
+                        PrefetchedRecord::CachedHit {
+                            entry,
+                            related_turn_id,
+                        },
+                    );
+                    continue;
+                }
+            }
+            misses.push(NonTurnMiss {
+                id,
+                content_hash,
+                sequence,
+                created_at,
+                revision_marker,
+                related_turn_id,
+                revision: rev,
+                cache_put: cache_key.map(|ck| (ck, read_gen)),
+            });
+        }
+    }
+
+    let miss_created_expr = match family {
+        Family::Attempt => "COALESCE(json_extract(r.payload_json,'$.admitted_at'),'')",
+        Family::Outcome => "COALESCE(json_extract(r.payload_json,'$.created_at'),'')",
+        _ => "''",
+    };
+    for chunk in misses.chunks(INPUT_PREPARE_PAYLOAD_MISS_CHUNK_SIZE) {
+        let miss_placeholders = build_placeholders(2, chunk.len());
+        let mut miss_values = Vec::with_capacity(chunk.len() + 1);
+        miss_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+        miss_values.extend(
+            chunk
+                .iter()
+                .map(|m| rusqlite::types::Value::Text(m.id.clone())),
+        );
+        let miss_sql = format!(
+            "SELECT r.{id_col}, {miss_created_expr}, r.payload_json
+             FROM {table} r
+             WHERE r.agent_id=?1 AND r.{id_col} IN ({miss_placeholders})"
+        );
+        let mut payloads = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(&miss_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(miss_values), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, extracted_created, payload) = row?;
+                payloads.insert(id, (extracted_created, payload));
+            }
+        }
+        for miss in chunk {
+            let Some((extracted_created, payload_json)) = payloads.remove(&miss.id) else {
+                continue;
+            };
+            let created_at = if matches!(family, Family::Attempt | Family::Outcome) {
+                extracted_created
+            } else {
+                miss.created_at.clone()
+            };
+            let payload_bytes = payload_json.len();
+            prefetched.insert(
+                Key::new(family, &miss.id),
+                PrefetchedRecord::Row(PrefetchedRow {
+                    fingerprint: Fingerprint {
+                        content_hash: miss.content_hash.clone(),
+                        sequence: miss.sequence,
+                        turn_index: None,
+                        created_at,
+                        owner_kind: None,
+                        owner_id: None,
+                        revision_marker: miss.revision_marker.clone(),
+                        payload_bytes,
+                        related_turn_id: miss.related_turn_id.clone(),
+                        frozen_payload_digest: None,
+                    },
+                    revision: Some(miss.revision),
+                    payload_json: Some(payload_json),
+                    tool_projection_json: None,
+                    cache_put: miss.cache_put.clone(),
+                }),
+            );
+        }
+    }
+    Ok(fetched_rows)
+}
+
+fn prefetch_family_batch_uncached_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: Family,
+    live_ids: &[&str],
+    prefetched: &mut BTreeMap<Key, PrefetchedRecord>,
+) -> Result<usize> {
+    // Single batched canonical read for all non-tombstoned keys in this chunk.
     let row_placeholders = build_placeholders(3, live_ids.len());
     let mut row_values = Vec::with_capacity(live_ids.len() + 2);
     row_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
@@ -3986,6 +4655,7 @@ fn prefetch_family_batch_tx(
                     revision,
                     payload_json: None,
                     tool_projection_json,
+                    cache_put: None,
                 }),
             );
         }
@@ -4078,69 +4748,77 @@ fn prefetch_family_batch_tx(
              FROM {table} r
              WHERE r.agent_id=?1 AND r.{id_col} IN ({row_placeholders})"
         );
-        let mut statement = tx.prepare(&sql)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(row_values), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<u64>>(9)?,
-                r.get::<_, String>(10)?,
-            ))
-        })?;
-        for row in rows {
-            let (
-                id,
-                content_hash,
-                sequence,
-                turn_index,
-                created_at,
-                owner_kind,
-                owner_id,
-                revision_marker,
-                related_turn_id,
-                revision,
-                payload_json,
-            ) = row?;
-            fetched_rows += 1;
-            let payload_bytes = payload_json.len();
-            prefetched.insert(
-                Key::new(family, id),
-                PrefetchedRecord::Row(PrefetchedRow {
-                    fingerprint: Fingerprint {
-                        content_hash,
-                        sequence: sequence.map(u64::try_from).transpose()?,
-                        turn_index: turn_index.map(u64::try_from).transpose()?,
-                        created_at,
-                        owner_kind,
-                        owner_id,
-                        revision_marker,
-                        payload_bytes,
-                        related_turn_id,
-                        frozen_payload_digest: None,
-                    },
-                    revision,
-                    payload_json: Some(payload_json),
-                    tool_projection_json: None,
-                }),
+        for chunk in live_ids.chunks(INPUT_PREPARE_PAYLOAD_MISS_CHUNK_SIZE) {
+            let chunk_placeholders = build_placeholders(3, chunk.len());
+            let sql = sql.replacen(&row_placeholders, &chunk_placeholders, 1);
+            let mut chunk_values = Vec::with_capacity(chunk.len() + 2);
+            chunk_values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+            chunk_values.push(rusqlite::types::Value::Integer(i64::try_from(
+                scope.identity_incarnation,
+            )?));
+            chunk_values.extend(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text((*id).to_owned())),
             );
+            let mut statement = tx.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(chunk_values), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<u64>>(9)?,
+                    r.get::<_, String>(10)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    id,
+                    content_hash,
+                    sequence,
+                    turn_index,
+                    created_at,
+                    owner_kind,
+                    owner_id,
+                    revision_marker,
+                    related_turn_id,
+                    revision,
+                    payload_json,
+                ) = row?;
+                fetched_rows += 1;
+                let payload_bytes = payload_json.len();
+                prefetched.insert(
+                    Key::new(family, id),
+                    PrefetchedRecord::Row(PrefetchedRow {
+                        fingerprint: Fingerprint {
+                            content_hash,
+                            sequence: sequence.map(u64::try_from).transpose()?,
+                            turn_index: turn_index.map(u64::try_from).transpose()?,
+                            created_at,
+                            owner_kind,
+                            owner_id,
+                            revision_marker,
+                            payload_bytes,
+                            related_turn_id,
+                            frozen_payload_digest: None,
+                        },
+                        revision,
+                        payload_json: Some(payload_json),
+                        tool_projection_json: None,
+                        cache_put: None,
+                    }),
+                );
+            }
         }
     }
 
-    if fetched_rows > 0 {
-        timer.rows(fetched_rows);
-    }
-    for id in live_ids {
-        let key = Key::new(family, id);
-        prefetched.entry(key).or_insert(PrefetchedRecord::Missing);
-    }
-    Ok(())
+    Ok(fetched_rows)
 }
 
 fn observe_prefetched_qualification_tx(

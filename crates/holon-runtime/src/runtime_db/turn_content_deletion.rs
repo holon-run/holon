@@ -220,7 +220,7 @@ pub fn delete_turn_content(
     let canonical_agent_home = agent_home
         .as_deref()
         .and_then(|dir| std::fs::canonicalize(dir).ok());
-    db.transaction(|tx| {
+    let result = db.transaction(|tx| {
         let Some(target) = load_target_turn(tx, agent_id, turn_id)? else {
             return Ok(Err(TurnContentDeletionError::NotFound));
         };
@@ -316,7 +316,11 @@ pub fn delete_turn_content(
             removed_evidence,
             invalidated_episodes,
         }))
-    })
+    })?;
+    if result.is_ok() {
+        db.evidence_cache().evict_agent(agent_id);
+    }
+    Ok(result)
 }
 
 fn load_target_turn(
