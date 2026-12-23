@@ -96,6 +96,9 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
                     id,
                     version,
                 )?;
+                if !package.lock.is_openapi() {
+                    bail!("--package requires an OpenAPI package with basic or headers authentication");
+                }
                 holon::mcp::packages::load_package_document(&package).await?;
                 Some(package.lock)
             } else {

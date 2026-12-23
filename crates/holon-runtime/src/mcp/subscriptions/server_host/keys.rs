@@ -307,12 +307,16 @@ fn compute_version_and_transport_digests(
             id,
             version,
             protocol,
+            mcp_transport,
             config,
             allow_launch,
         } => {
-            if *protocol != Some(ConnectorPackageProtocol::Mcp) {
+            if *protocol != Some(ConnectorPackageProtocol::Mcp)
+                || *mcp_transport
+                    == Some(holon_config::ConnectorPackageMcpTransport::StreamableHttp)
+            {
                 return Err(McpHostError::UnsupportedCapability(format!(
-                    "connector '{connector_id}' is not an MCP package"
+                    "connector '{connector_id}' is not an MCP stdio package"
                 )));
             }
             let verified = packages::load_package(home_dir, *source, id, version)?;
@@ -485,15 +489,20 @@ fn compute_execution_env_digest(
         .unwrap_or_else(|_| home_dir.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let stdio_env_mode = match &installation.transport {
-        ConnectorTransportConfigFile::Package { .. } => "clean",
-        ConnectorTransportConfigFile::Stdio { .. } => "inherit",
-        _ => "none",
-    };
-    let managed_temp = matches!(
+    let stdio_env_mode = if installation.transport.is_mcp_stdio_package() {
+        "clean"
+    } else if matches!(
         installation.transport,
-        ConnectorTransportConfigFile::Stdio { .. } | ConnectorTransportConfigFile::Package { .. }
-    )
+        ConnectorTransportConfigFile::Stdio { .. }
+    ) {
+        "inherit"
+    } else {
+        "none"
+    };
+    let managed_temp = (matches!(
+        installation.transport,
+        ConnectorTransportConfigFile::Stdio { .. }
+    ) || installation.transport.is_mcp_stdio_package())
     .then(|| {
         temp_dir::connector_dir(home_dir, connector_id)
             .to_string_lossy()

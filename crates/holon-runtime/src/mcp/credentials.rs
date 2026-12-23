@@ -274,7 +274,7 @@ pub(super) async fn schema_http_auth(
         let package = Arc::new(super::packages::load_package(home, *source, id, version)?);
         if package.lock.is_mcp() {
             return Err(McpHostError::UnsupportedCapability(
-                "MCP stdio package cannot use the HTTP schema adapter".into(),
+                "MCP package cannot use the HTTP schema adapter".into(),
             ));
         }
         let auth = if let Some(profile_id) = &installation.credential_profile {
@@ -384,7 +384,7 @@ impl CredentialProvider for HolonMcpCredentialProvider {
         let mut profile = self.load_and_refresh_profile().await?;
         // Package mappings belong to this request, never to the shared profile.
         if let ProfilePurpose::Package(package) = &self.purpose {
-            if !package.lock.is_mcp() {
+            if package.lock.is_openapi() {
                 profile.headers = package.lock.http_header_templates().map_err(|_| {
                     CredentialError::Message("invalid package header mapping".into())
                 })?;
@@ -400,9 +400,9 @@ impl CredentialProvider for HolonMcpCredentialProvider {
         if pending.contains_key(&self.profile_id) {
             return Err(CredentialError::Message("credential reload pending".into()));
         }
-        // HTTP packages use static material. A retry observed a store rotation,
+        // Packages use static material. A retry observed a store rotation,
         // not an OAuth refresh; never write the observed snapshot back.
-        if matches!(&self.purpose, ProfilePurpose::Package(package) if !package.lock.is_mcp()) {
+        if matches!(&self.purpose, ProfilePurpose::Package(_)) {
             return Ok(());
         }
         if let Some(token) = credentials
@@ -659,6 +659,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
             id,
             version,
             protocol,
+            mcp_transport,
             config,
             allow_launch,
         } => {
@@ -675,44 +676,106 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                     "MCP package connector '{installation_id}' must declare protocol 'mcp'"
                 )));
             }
-            if !*allow_launch {
-                return Err(McpHostError::UnsupportedCapability(format!(
-                    "MCP package connector '{installation_id}' has not been approved to launch; \
-                     approve launch explicitly before starting the command"
-                )));
-            }
-            let mcp_spec = package
-                .lock
-                .mcp_spec()
-                .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
-            let profile = match &installation.credential_profile {
-                Some(profile_id) => {
-                    let mut provider = HolonMcpCredentialProvider::new(
-                        home_dir,
-                        profile_id.clone(),
-                        credential_lock,
-                    )?;
-                    provider.purpose = ProfilePurpose::Package(package.clone());
-                    let loaded = provider
-                        .load_and_refresh_profile()
-                        .await
-                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
-                    Some(loaded)
+            if package.lock.is_remote_mcp() {
+                if *mcp_transport
+                    != Some(holon_config::ConnectorPackageMcpTransport::StreamableHttp)
+                {
+                    return Err(McpHostError::InvalidArguments(format!(
+                        "Remote MCP package connector '{installation_id}' must declare \
+                         mcp_transport 'streamable_http'"
+                    )));
                 }
-                None => None,
-            };
-            let fingerprint = profile.as_ref().map(credential_profile_fingerprint);
-            let launch =
-                super::packages::resolve_mcp_package_launch(mcp_spec, config, profile.as_ref())
+                if !config.is_empty() || *allow_launch {
+                    return Err(McpHostError::InvalidArguments(format!(
+                        "Remote MCP package connector '{installation_id}' cannot use local \
+                         stdio config or allow_launch"
+                    )));
+                }
+                let (auth, fingerprint) = match &installation.credential_profile {
+                    None => {
+                        package
+                            .lock
+                            .validate_credential(None)
+                            .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                        (McpHttpAuth::Anonymous, None)
+                    }
+                    Some(profile_id) => {
+                        let mut provider = HolonMcpCredentialProvider::new(
+                            home_dir,
+                            profile_id.clone(),
+                            credential_lock,
+                        )?;
+                        provider.purpose = ProfilePurpose::Package(package.clone());
+                        let provider = Arc::new(provider);
+                        let profile = provider
+                            .load_and_refresh_profile()
+                            .await
+                            .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                        let fingerprint = Some(credential_profile_fingerprint(&profile));
+                        let initial = managed_from_profile(&profile)
+                            .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                        (
+                            McpHttpAuth::Managed(initial.with_shared_provider(provider)),
+                            fingerprint,
+                        )
+                    }
+                };
+                (
+                    McpEndpoint::StreamableHttp {
+                        url: package.lock.base_url.clone(),
+                        auth,
+                    },
+                    fingerprint,
+                )
+            } else {
+                if matches!(
+                    *mcp_transport,
+                    Some(holon_config::ConnectorPackageMcpTransport::StreamableHttp)
+                ) {
+                    return Err(McpHostError::InvalidArguments(format!(
+                        "MCP stdio package connector '{installation_id}' cannot declare \
+                         mcp_transport 'streamable_http'"
+                    )));
+                }
+                if !*allow_launch {
+                    return Err(McpHostError::UnsupportedCapability(format!(
+                        "MCP package connector '{installation_id}' has not been approved to launch; \
+                         approve launch explicitly before starting the command"
+                    )));
+                }
+                let mcp_spec = package
+                    .lock
+                    .mcp_spec()
                     .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
-            let endpoint = build_stdio_endpoint(
-                home_dir,
-                installation_id,
-                launch.command,
-                launch.args,
-                launch.env_overrides,
-            )?;
-            (endpoint, fingerprint)
+                let profile = match &installation.credential_profile {
+                    Some(profile_id) => {
+                        let mut provider = HolonMcpCredentialProvider::new(
+                            home_dir,
+                            profile_id.clone(),
+                            credential_lock,
+                        )?;
+                        provider.purpose = ProfilePurpose::Package(package.clone());
+                        let loaded = provider
+                            .load_and_refresh_profile()
+                            .await
+                            .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                        Some(loaded)
+                    }
+                    None => None,
+                };
+                let fingerprint = profile.as_ref().map(credential_profile_fingerprint);
+                let launch =
+                    super::packages::resolve_mcp_package_launch(mcp_spec, config, profile.as_ref())
+                        .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
+                let endpoint = build_stdio_endpoint(
+                    home_dir,
+                    installation_id,
+                    launch.command,
+                    launch.args,
+                    launch.env_overrides,
+                )?;
+                (endpoint, fingerprint)
+            }
         }
         ConnectorTransportConfigFile::Openapi { .. }
         | ConnectorTransportConfigFile::Graphql { .. }
@@ -726,10 +789,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
     // Registry MCP stdio packages launch from a clean subprocess environment
     // (base platform allowlist + controlled temp dir + declared config/credential
     // env mappings only). Manual stdio connectors preserve inherited env behavior.
-    let stdio_env = if matches!(
-        installation.transport,
-        ConnectorTransportConfigFile::Package { .. }
-    ) {
+    let stdio_env = if installation.transport.is_mcp_stdio_package() {
         StdioEnvMode::Clean
     } else {
         StdioEnvMode::Inherit

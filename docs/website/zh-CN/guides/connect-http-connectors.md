@@ -24,7 +24,11 @@ HTTP 连接器仅提供按需工具。如需向 Agent inbox 接入入站事件�
 
 对于受支持的服务，可以安装声明式连接器包，而不必手动填写 `--openapi` URL。官方目录发布在 `https://holon.run/connectors/`，包含可搜索的目录页、每个服务的详情页，以及位于 `/connectors/index.json` 的版本化索引（记录每个文件的大小与 SHA-256 摘要）。
 
-每个 HTTP 连接器包只包含不可变的声明式数据（`connector.yaml`、单份 OpenAPI 3 文档、`README.md` 与可选图标），不含可执行代码或凭据。同一目录还发布官方 MCP stdio 包（见[官方 MCP 连接器包](/zh-CN/guides/connect-mcp-event-sources.md#官方-mcp-连接器包)）。已发布版本不会被覆盖，修复会以新版本发布。manifest 格式与校验规则见仓库中的 `connectors/README.md`。
+每个 HTTP 连接器包只包含不可变的声明式数据（`connector.yaml`、`README.md`、可选图标，以及 OpenAPI 3 或 JSON-RPC 对应的单份自包含 `openapi.yaml` / `openrpc.json` 文档），不含可执行代码或凭据。单一 `schema: 1` 目录同时支持 OpenAPI 3、GraphQL、JSON-RPC、MCP stdio 与远程 MCP（`streamable_http`）包（见[官方 MCP 连接器包](/zh-CN/guides/connect-mcp-event-sources.md#官方-mcp-连接器包)）。已发布版本不会被覆盖，修复会以新版本发布。manifest 格式与校验规则见仓库中的 `connectors/README.md`。
+
+- **GraphQL 包**（`protocol: graphql`，能力 `http`、`graphql`）通过锁定 `baseUrl` 的运行时 introspection 发现 `query/<field>` 与 `mutation/<field>` 工具（复用结构化变量限制），支持 `none` 或 `bearer` 认证。配置 `bearer` 认证时，运行时 introspection 可能会向锁定端点发送绑定的 bearer 凭据（CLI 与 Web GUI 会明确提示）。
+- **JSON-RPC 包**（`protocol: jsonrpc`，能力 `http`、`jsonrpc`）在版本目录内打包自包含的 `openrpc.json` 文档并纳入 `package-lock.json` 的 SHA-256 摘要锁定，支持 `none` 或 `bearer` 认证。工具发现与调用仅使用已校验的本地文件，不在线抓取或回退。
+- **静态与动态切版确认：** OpenAPI 3 与 JSON-RPC 切版会静态比对操作/方法差异，并对现有绑定新覆盖的项逐一要求 `--allow-operation` 确认；GraphQL 与远程 MCP 切版会标明 `tools_unknown: true`（绝不把未知动态工具集当作无变化），且在存在活跃绑定时要求通过 `--confirm-binding <AGENT_ID>` 显式确认每个受影响的绑定。切版或凭据变化会驱逐旧会话与本地发现缓存。
 
 安装包、基于包注册实例并绑定操作：
 

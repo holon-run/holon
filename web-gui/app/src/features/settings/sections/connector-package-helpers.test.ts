@@ -22,6 +22,11 @@ import {
   emptySwitchConfirmationDraft,
   initialMcpConfigValues,
   isMcpPackageProtocol,
+  isMcpStdioPackage,
+  isRemoteMcpPackage,
+  isGraphqlPackage,
+  isJsonrpcPackage,
+  packageBranchKind,
   isSupportedPackageAuth,
   isSwitchPlanStale,
   localUpgradeTargets,
@@ -791,5 +796,162 @@ describe("custom import helpers", () => {
       confirmCredentials: true,
       confirmBindings: ["default"],
     });
+  });
+
+  it("distinguishes Remote MCP, GraphQL, and JSON-RPC package branches and builds accurate definitions", () => {
+    const remoteMcp = installed({
+      id: "demo-remote-mcp",
+      protocol: "mcp",
+      transport: "streamable_http",
+      baseUrl: "https://mcp.example.com/v1/mcp",
+      authType: "bearer",
+      capabilities: ["mcp", "mcp-streamable-http"],
+      remoteMcp: { transport: "streamable_http", permissions: ["tools"] },
+    });
+    const graphql = installed({
+      id: "demo-graphql",
+      protocol: "graphql",
+      baseUrl: "https://api.example.com/graphql",
+      authType: "none",
+      capabilities: ["http", "graphql"],
+    });
+    const jsonrpc = installed({
+      id: "demo-jsonrpc",
+      protocol: "jsonrpc",
+      baseUrl: "https://rpc.example.com/v2/rpc",
+      apiSchema: "openrpc.json",
+      authType: "bearer",
+      capabilities: ["http", "jsonrpc"],
+    });
+
+    expect(isRemoteMcpPackage(remoteMcp)).toBe(true);
+    expect(isMcpStdioPackage(remoteMcp)).toBe(false);
+    expect(packageBranchKind(remoteMcp)).toBe("mcp_streamable_http");
+    expect(isGraphqlPackage(graphql.protocol)).toBe(true);
+    expect(packageBranchKind(graphql)).toBe("graphql");
+    expect(isJsonrpcPackage(jsonrpc.protocol)).toBe(true);
+    expect(packageBranchKind(jsonrpc)).toBe("jsonrpc");
+
+    const remoteBuilt = buildPackageInstanceDefinition({
+      connectorId: "remote-mcp-inst",
+      pkg: remoteMcp,
+      credentialProfile: "remote-bearer",
+    });
+    expect(remoteBuilt.error).toBeUndefined();
+    expect(remoteBuilt.definition).toEqual({
+      transport: "package",
+      source: "official",
+      id: "demo-remote-mcp",
+      version: "1.0.0",
+      protocol: "mcp",
+      mcp_transport: "streamable_http",
+      enabled: true,
+      credential_profile: "remote-bearer",
+    });
+    expect(remoteBuilt.definition).not.toHaveProperty("allow_launch");
+    expect(remoteBuilt.definition).not.toHaveProperty("config");
+
+    const gqlBuilt = buildPackageInstanceDefinition({
+      connectorId: "gql-inst",
+      pkg: graphql,
+    });
+    expect(gqlBuilt.error).toBeUndefined();
+    expect(gqlBuilt.definition).toEqual({
+      transport: "package",
+      source: "official",
+      id: "demo-graphql",
+      version: "1.0.0",
+      protocol: "graphql",
+      enabled: true,
+    });
+
+    const rpcBuilt = buildPackageInstanceDefinition({
+      connectorId: "rpc-inst",
+      pkg: jsonrpc,
+      credentialProfile: "rpc-bearer",
+    });
+    expect(rpcBuilt.error).toBeUndefined();
+    expect(rpcBuilt.definition).toEqual({
+      transport: "package",
+      source: "official",
+      id: "demo-jsonrpc",
+      version: "1.0.0",
+      protocol: "jsonrpc",
+      enabled: true,
+      credential_profile: "rpc-bearer",
+    });
+
+    // Reject basic/headers auth on the three new protocols.
+    expect(
+      buildPackageInstanceDefinition({
+        connectorId: "bad-gql",
+        pkg: installed({ protocol: "graphql", authType: "basic" }),
+        credentialProfile: "some-basic",
+      }).error,
+    ).toBeTruthy();
+
+    // Dynamic remote switches gate on bindings confirmation and snapshot toolsUnknown/schemaChange.
+    const dynamicConfirmations: ConnectorSwitchConfirmations = {
+      target: true,
+      auth: false,
+      credential: false,
+      allowOperations: [],
+      bindings: ["agent-a", "agent-b"],
+    };
+    const draft = emptySwitchConfirmationDraft();
+    expect(canCommitSwitch(dynamicConfirmations, draft)).toBe(false);
+    expect(
+      canCommitSwitch(dynamicConfirmations, {
+        ...draft,
+        confirmTarget: true,
+        confirmBindings: false,
+      }),
+    ).toBe(false);
+    expect(
+      canCommitSwitch(dynamicConfirmations, {
+        ...draft,
+        confirmTarget: true,
+        confirmBindings: true,
+      }),
+    ).toBe(true);
+
+    const diffBase: ConnectorSwitchDiff = {
+      connectorId: "gql-inst",
+      fromVersion: "1.0.0",
+      toVersion: "2.0.0",
+      targetChange: { from: "https://api.example.com/graphql", to: "https://api.example.com/v2/graphql" },
+      authChange: null,
+      commandChange: null,
+      permissionsChange: null,
+      credentialSlotsChange: null,
+      configChange: null,
+      toolsUnknown: true,
+      schemaChange: null,
+      operationsAdded: [],
+      operationsRemoved: [],
+      operationsChanged: [],
+      newlyCoveredOperations: [],
+      grantsBecomingInert: [],
+      bindings: [{ agentId: "agent-a", tools: ["*"], wildcard: true }],
+    };
+    const switchReq = buildSwitchRequest({
+      targetVersion: "2.0.0",
+      confirm: true,
+      confirmations: dynamicConfirmations,
+      draft: { ...draft, confirmTarget: true, confirmBindings: true },
+      diff: diffBase,
+    });
+    expect(switchReq).toMatchObject({
+      to: "2.0.0",
+      confirm: true,
+      confirmTarget: "https://api.example.com/v2/graphql",
+      confirmBindings: ["agent-a", "agent-b"],
+    });
+    expect(
+      isSwitchPlanStale(
+        switchPlanSnapshot({ version: "1.0.0", credentialProfile: "tok", bindings: [] }),
+        switchPlanSnapshot({ version: "1.0.0", credentialProfile: "tok-2", bindings: [] }),
+      ),
+    ).toBe(true);
   });
 });

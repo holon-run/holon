@@ -85,12 +85,13 @@ for (const prefix of ["", "/zh-CN"]) {
   assert.ok(document?.chunkCount > 0, `${prefix}: connector catalog must be indexed for search`);
 }
 
-// The single `connectors` array branches on the explicit entry protocol.
-// OpenAPI and MCP entries stay structurally disjoint: MCP versions carry no
-// baseUrl, auth, or operations, and declare literal command + args.
+// The single `connectors` array branches on the explicit entry protocol (and
+// transport for mcp). Every protocol branch keeps its own closed field set and
+// capability list.
 for (const connector of index.connectors) {
-  assert.ok(["openapi3", "mcp"].includes(connector.protocol),
+  assert.ok(["openapi3", "mcp", "graphql", "jsonrpc"].includes(connector.protocol),
     "every index entry must declare an explicit protocol");
+  const mcpTransports = new Set();
   for (const version of connector.versions) {
     if (connector.protocol === "openapi3") {
       assert.ok(["none", "bearer", "basic", "headers"].includes(version.auth.type), "auth type must be declared");
@@ -101,32 +102,70 @@ for (const connector of index.connectors) {
       assert.ok(Array.isArray(version.requires.capabilities) && version.requires.capabilities.length > 0
         && version.requires.capabilities.every((capability) => ["http", "openapi3"].includes(capability)),
         "openapi3 entries must require a non-empty subset of the http/openapi3 capabilities");
+    } else if (connector.protocol === "graphql") {
+      assert.ok(typeof version.baseUrl === "string" && version.baseUrl.startsWith("https://"),
+        "graphql entries must declare an https baseUrl");
+      assert.ok(["none", "bearer"].includes(version.auth.type), "graphql auth must be none or bearer");
+      for (const forbidden of ["apiSchema", "operations", "methods", "transport", "command", "args", "config", "credentials", "permissions"]) {
+        assert.ok(!(forbidden in version), `graphql entries must not declare ${forbidden}`);
+      }
+      assert.deepEqual([...version.requires.capabilities].sort(), ["graphql", "http"],
+        "graphql entries must require exactly the http and graphql capabilities");
+    } else if (connector.protocol === "jsonrpc") {
+      assert.ok(typeof version.baseUrl === "string" && version.baseUrl.startsWith("https://"),
+        "jsonrpc entries must declare an https baseUrl");
+      assert.ok(typeof version.apiSchema === "string" && version.apiSchema.endsWith(".json"),
+        "jsonrpc entries must declare a .json apiSchema");
+      assert.ok(["none", "bearer"].includes(version.auth.type), "jsonrpc auth must be none or bearer");
+      assert.ok(Array.isArray(version.methods) && version.methods.length > 0
+        && version.methods.every((name) => typeof name === "string" && name.length > 0),
+        "jsonrpc entries must declare a non-empty methods list");
+      for (const forbidden of ["operations", "transport", "command", "args", "config", "credentials", "permissions"]) {
+        assert.ok(!(forbidden in version), `jsonrpc entries must not declare ${forbidden}`);
+      }
+      assert.deepEqual([...version.requires.capabilities].sort(), ["http", "jsonrpc"],
+        "jsonrpc entries must require exactly the http and jsonrpc capabilities");
     } else {
-      assert.equal(version.transport, "stdio", "mcp entries must declare stdio transport");
-      assert.ok(typeof version.command === "string" && version.command.trim().length > 0,
-        "mcp entries must declare a non-empty literal command");
-      assert.ok(Array.isArray(version.args) && version.args.every((arg) => typeof arg === "string"),
-        "mcp entries must declare a literal args string array");
-      for (const forbidden of ["baseUrl", "auth", "operations", "plugin"]) {
-        assert.ok(!(forbidden in version), `mcp entries must not declare ${forbidden}`);
-      }
-      assert.deepEqual([...version.requires.capabilities].sort(), ["mcp", "mcp-stdio"],
-        "mcp entries must require exactly the mcp and mcp-stdio capabilities");
-      if ("config" in version) {
-        assert.ok(
-          Array.isArray(version.config)
-            && version.config.length > 0
-            && version.config.every((field) => typeof field.env === "string" && field.env.length > 0 && typeof field.required === "boolean"),
-          "mcp config fields must declare env targets and boolean required flags",
-        );
-      }
-      if ("credentials" in version) {
-        assert.ok(
-          Array.isArray(version.credentials)
-            && version.credentials.length > 0
-            && version.credentials.every((slot) => slot.sensitive === true && typeof slot.env === "string" && slot.env.length > 0 && typeof slot.required === "boolean"),
-          "mcp credential slots must declare sensitive: true, env targets, and boolean required flags",
-        );
+      assert.ok(["stdio", "streamable_http"].includes(version.transport),
+        "mcp entries must declare stdio or streamable_http transport");
+      mcpTransports.add(version.transport);
+      if (version.transport === "stdio") {
+        assert.ok(typeof version.command === "string" && version.command.trim().length > 0,
+          "mcp stdio entries must declare a non-empty literal command");
+        assert.ok(Array.isArray(version.args) && version.args.every((arg) => typeof arg === "string"),
+          "mcp stdio entries must declare a literal args string array");
+        for (const forbidden of ["baseUrl", "auth", "operations", "methods", "apiSchema", "plugin"]) {
+          assert.ok(!(forbidden in version), `mcp stdio entries must not declare ${forbidden}`);
+        }
+        assert.deepEqual([...version.requires.capabilities].sort(), ["mcp", "mcp-stdio"],
+          "mcp stdio entries must require exactly the mcp and mcp-stdio capabilities");
+        if ("config" in version) {
+          assert.ok(
+            Array.isArray(version.config)
+              && version.config.length > 0
+              && version.config.every((field) => typeof field.env === "string" && field.env.length > 0 && typeof field.required === "boolean"),
+            "mcp config fields must declare env targets and boolean required flags",
+          );
+        }
+        if ("credentials" in version) {
+          assert.ok(
+            Array.isArray(version.credentials)
+              && version.credentials.length > 0
+              && version.credentials.every((slot) => slot.sensitive === true && typeof slot.env === "string" && slot.env.length > 0 && typeof slot.required === "boolean"),
+            "mcp credential slots must declare sensitive: true, env targets, and boolean required flags",
+          );
+        }
+      } else {
+        assert.ok(typeof version.baseUrl === "string" && version.baseUrl.startsWith("https://"),
+          "remote mcp entries must declare an https baseUrl");
+        assert.ok(["none", "bearer"].includes(version.auth.type), "remote mcp auth must be none or bearer");
+        assert.deepEqual(version.permissions, ["tools"],
+          "remote mcp entries must declare permissions: ['tools']");
+        for (const forbidden of ["command", "args", "config", "credentials", "operations", "methods", "apiSchema", "plugin"]) {
+          assert.ok(!(forbidden in version), `remote mcp entries must not declare ${forbidden}`);
+        }
+        assert.deepEqual([...version.requires.capabilities].sort(), ["mcp", "mcp-streamable-http"],
+          "remote mcp entries must require exactly the mcp and mcp-streamable-http capabilities");
       }
     }
     for (const file of version.files) {
@@ -139,6 +178,9 @@ for (const connector of index.connectors) {
         `/connectors/${file.path}: SHA-256 digest mismatch`,
       );
     }
+  }
+  if (connector.protocol === "mcp") {
+    assert.equal(mcpTransports.size, 1, `mcp connector ${connector.id} must keep one transport across all versions`);
   }
 }
 

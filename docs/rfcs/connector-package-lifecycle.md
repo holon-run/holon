@@ -1,7 +1,7 @@
 ---
-title: RFC: Connector Package Install And Instance Lifecycle (Stages 2, 3, 5 — Store, Import, MCP stdio)
+title: RFC: Connector Package Install And Instance Lifecycle (Store, Import, Multi-Protocol Packages)
 date: 2026-12-15
-status: accepted (stages 2, 3, and 5 of #5351)
+status: accepted (stages 2, 3, and 5 of #5351; extended in #5790 for Remote MCP, GraphQL, and JSON-RPC)
 ---
 
 # RFC: Connector Package Install And Instance Lifecycle
@@ -43,13 +43,30 @@ the "规格定稿 · A" and "拆分口径" comments (2026-12-14/15, jolestar).
 - No separate signing infrastructure. The first fetch trusts the built-in
   HTTPS origin; per-file SHA-256 digests from the index protect integrity
   after the first fetch and pin repository content, not the website itself.
-- Unknown protocol, auth type, or required capability is rejected instead of
-  being silently skipped. This client build supports `openapi3` (with `none`,
-  `bearer`, `basic`, or `headers` auth and `{http, openapi3}` capabilities) and
-  `mcp` (`transport: stdio` with exact `{mcp, mcp-stdio}` capabilities).
+- Index consumers tolerate unknown future branches while keeping all other
+  checks strict (#5790, Solution A): top-level and connector-level common fields,
+  global `id` uniqueness (including skipped entries), and non-empty valid
+  discriminators (`protocol`, plus a consistent `transport` across all versions
+  of an `mcp` id) are validated before dispatch. An entry with an unknown
+  `protocol` or a consistent-but-unknown `mcp` `transport` is skipped without
+  decoding branch-specific fields; listing an all-unknown index returns an empty
+  list with an upgrade notice, and directly querying or installing an
+  unsupported `id` fails explicitly with zero downloads, launches, credential
+  sends, or fallbacks. This client build supports five branches:
+  - `openapi3` (`none`, `bearer`, `basic`, or `headers`; capabilities subset of
+    `{http, openapi3}`)
+  - `mcp` + `transport: stdio` (exact `{mcp, mcp-stdio}`)
+  - `mcp` + `transport: streamable_http` (`none` or `bearer`; `permissions: [tools]`;
+    exact `{mcp, mcp-streamable-http}`)
+  - `graphql` (`none` or `bearer`; exact `{http, graphql}`)
+  - `jsonrpc` (`none` or `bearer`; version-local OpenRPC JSON `apiSchema`;
+    exact `{http, jsonrpc}`)
+  Unknown auth types, invalid capabilities, mixed transports on one `id`, and
+  corrupted manifests or locks are always rejected.
 - `/connectors/index.json` keeps `schema: 1` with a single non-empty
   `connectors` array where every entry declares its `protocol` explicitly; a
-  top-level `mcp` array or per-version protocol switching is rejected.
+  top-level `mcp` array, per-version protocol switching, or same-id MCP
+  transport switching is rejected.
 
 ## Package store
 
@@ -276,6 +293,55 @@ while keeping stage 3 custom import strictly OpenAPI-only:
   catalog origin is offline, installed local definitions continue to load with
   zero origin requests; uninstalling a version removes only that version
   directory and preserves shared credential profiles and other instances.
+
+## Remote MCP, GraphQL, and JSON-RPC packages (#5790)
+
+Issue [#5790](https://github.com/holon-run/holon/issues/5790) extends official
+catalog packages and the instance lifecycle to three remote protocol branches
+while keeping custom import OpenAPI-only:
+
+- **Explicit distinction between Remote MCP and MCP stdio.** Package-backed
+  instances persist `protocol` (`openapi3`, `mcp`, `graphql`, or `jsonrpc`;
+  omitted legacy instances remain `openapi3`) and, for `mcp` packages,
+  `mcp_transport` (`stdio` or `streamable_http`; omitted legacy MCP instances
+  remain `stdio`). Runtime dispatch, launch-approval gates, session isolation,
+  and UI views distinguish `mcp` + `streamable_http` from `mcp` + `stdio` rather
+  than checking `protocol == mcp` alone.
+- **Remote MCP (`mcp` + `streamable_http`).** Targets the locked `baseUrl`
+  through the shared Streamable HTTP MCP client, preserving the endpoint path.
+  Declares `permissions: [tools]`, `auth.type: none | bearer`, and exact
+  `{mcp, mcp-streamable-http}` capabilities. Forbids `command`, `args`, `env`,
+  `config`, `credentials` slots, local subprocess launch, and the `allow_launch`
+  / `approve-launch` workflow. Event subscriptions remain excluded for Remote
+  MCP packages (`permissions: [tools]` only). `bearer` requires a token-only
+  `bearer_token` profile and preserves MCP's rejection of HTTP-bound
+  (`http_binding`) credential profiles.
+- **GraphQL (`graphql`).** Targets the locked `baseUrl` through the shared
+  GraphQL HTTP adapter with structured variable enforcement (raw `_select`
+  overrides remain rejected). Declares `auth.type: none | bearer` and exact
+  `{http, graphql}` capabilities, with no `apiSchema` or second discovery URL.
+  Introspection may send the bound bearer credential to the locked `baseUrl`
+  just like manual GraphQL; clients surface this clearly in configuration and
+  switch views.
+- **JSON-RPC (`jsonrpc`).** Targets the locked `baseUrl` through the shared
+  JSON-RPC/OpenRPC adapter using only the verified version-local OpenRPC JSON
+  document (`apiSchema`, pinned by digest in `package-lock.json`). Rejects
+  external `$ref`, path traversal, and `servers` entries whose resolved endpoint
+  (origin and path) differs from `baseUrl`. Discovery and
+  invocation always reuse the verified local document and never fetch a remote
+  schema or fall back to online discovery.
+- **Upgrade, rollback, dynamic-toolset confirmation, and cache/session
+  invalidation.** Version-switch previews report target, auth, schema/description
+  changes, and affected bindings. JSON-RPC diffs static OpenRPC methods and
+  requires item-by-item `allow_operations` confirmation for newly covered
+  methods. Dynamic-toolset branches (GraphQL and Remote MCP) explicitly mark
+  `tools_unknown: true` instead of treating unknown toolsets as unchanged, and
+  require explicit `confirm_bindings` confirmation for every affected bound
+  agent whenever active bindings exist (reusing existing wildcard access
+  semantics without adding default grants). Switching versions, changing
+  instance credentials, or rotating a referenced credential profile invalidates
+  pooled sessions and local discovery caches so neither sessions nor cached
+  discoveries are reused across versions or identities.
 
 ## Control-plane and CLI surface
 

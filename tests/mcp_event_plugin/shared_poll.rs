@@ -201,6 +201,7 @@ fn install_github_registry_package(
         summary: "Official GitHub MCP event plugin".to_owned(),
         protocol: "mcp".to_owned(),
         base_url: String::new(),
+        api_schema: None,
         auth_type: String::new(),
         auth: None,
         mcp: Some(McpPackageSpec {
@@ -228,6 +229,7 @@ fn install_github_registry_package(
             credentials: Vec::new(),
             permissions: Vec::new(),
         }),
+        remote_mcp: None,
         capabilities: vec!["mcp".to_owned(), "mcp-stdio".to_owned()],
         description: None,
         files: vec![LockFileEntry {
@@ -250,6 +252,7 @@ fn install_github_registry_package(
             id: package_id.to_owned(),
             version: version.to_owned(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
+            mcp_transport: None,
             config: BTreeMap::from([
                 ("log_path".into(), log.to_string_lossy().into_owned()),
                 ("pages_path".into(), pages.to_string_lossy().into_owned()),

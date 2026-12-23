@@ -152,6 +152,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                         id: package_id.to_owned(),
                         version: version.to_owned(),
                         protocol: None,
+                        mcp_transport: None,
                         config: parse_pairs(&config, "--config", str::to_owned)?,
                         allow_launch: false,
                     }

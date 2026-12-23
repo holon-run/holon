@@ -120,6 +120,7 @@ def read_catalog(repo: Path, sha: str) -> dict:
         versions = []
         manifests = {}
         protocol = None
+        mcp_transport = None
         for version in sorted((path.name for path in (root / connector_id).iterdir()), key=version_key):
             version_dir = root / connector_id / version
             manifest = YAML.parse_file(version_dir / "connector.yaml")
@@ -132,6 +133,14 @@ def read_catalog(repo: Path, sha: str) -> dict:
                 raise ValueError(
                     f"connectors/{connector_id}: versions switch protocol "
                     f"({protocol} -> {manifest['protocol']}); publish a new id instead")
+            if protocol == "mcp":
+                current_transport = manifest["transport"]
+                if mcp_transport is None:
+                    mcp_transport = current_transport
+                elif current_transport != mcp_transport:
+                    raise ValueError(
+                        f"connectors/{connector_id}: MCP versions switch transport "
+                        f"({mcp_transport} -> {current_transport}); publish a new id instead")
             entry = {"version": version}
             if protocol == "openapi3":
                 # The restricted YAML reader returns strings. The validated
@@ -141,18 +150,35 @@ def read_catalog(repo: Path, sha: str) -> dict:
                 schema = YAML.parse_file(version_dir / str(manifest["apiSchema"]))
                 entry["baseUrl"] = manifest["baseUrl"]
                 entry["auth"] = manifest["auth"]
-            else:
+            elif protocol == "mcp" and manifest["transport"] == "stdio":
                 entry["transport"] = manifest["transport"]
                 entry["command"] = manifest["command"]
                 entry["args"] = VALIDATOR.normalize_mcp_args(
                     manifest["args"], f"connectors/{connector_id}/{version}/connector.yaml"
                 )
+            elif protocol == "mcp" and manifest["transport"] == "streamable_http":
+                entry["transport"] = manifest["transport"]
+                entry["baseUrl"] = manifest["baseUrl"]
+                entry["auth"] = manifest["auth"]
+                entry["permissions"] = manifest["permissions"]
+            elif protocol == "graphql":
+                entry["baseUrl"] = manifest["baseUrl"]
+                entry["auth"] = manifest["auth"]
+            elif protocol == "jsonrpc":
+                openrpc_doc = json.loads((version_dir / str(manifest["apiSchema"])).read_text(encoding="utf-8"))
+                entry["baseUrl"] = manifest["baseUrl"]
+                entry["apiSchema"] = manifest["apiSchema"]
+                entry["auth"] = manifest["auth"]
+            else:
+                raise ValueError(f"connectors/{connector_id}/{version}: unsupported protocol branch")
             entry["requires"] = manifest["requires"]
             entry["description"] = manifest.get("description", "README.md")
             entry["files"] = version_files(version_dir, connector_id, version)
             if protocol == "openapi3":
                 entry["operations"] = operations(schema)
-            else:
+            elif protocol == "jsonrpc":
+                entry["methods"] = [method["name"] for method in openrpc_doc["methods"]]
+            elif protocol == "mcp" and manifest["transport"] == "stdio":
                 if "config" in manifest:
                     entry["config"] = [
                         {
@@ -210,6 +236,14 @@ def read_catalog(repo: Path, sha: str) -> dict:
             "connectors": connectors}
 
 
+def _connector_branch_key(connector: dict) -> str:
+    protocol = connector["protocol"]
+    if protocol == "mcp":
+        transport = connector["versions"][-1].get("transport", "stdio")
+        return f"mcp:{transport}"
+    return protocol
+
+
 def render_directory(catalog: dict, locale: str) -> str:
     zh = locale == "zh-CN"
     base = "/zh-CN" if zh else ""
@@ -226,15 +260,21 @@ def render_directory(catalog: dict, locale: str) -> str:
         f'<h1>{title}</h1><p>{escape(summary)}</p>',
     ]
     connectors = catalog["connectors"]
-    sections = [
-        ("openapi3", [c for c in connectors if c["protocol"] == "openapi3"]),
-        ("mcp", [c for c in connectors if c["protocol"] == "mcp"]),
+    branch_labels = [
+        ("openapi3", "OpenAPI", "OpenAPI"),
+        ("mcp:stdio", "MCP stdio", "MCP stdio"),
+        ("mcp:streamable_http", "Remote MCP", "远程 MCP"),
+        ("graphql", "GraphQL", "GraphQL"),
+        ("jsonrpc", "JSON-RPC", "JSON-RPC"),
     ]
-    sections = [(protocol, entries) for protocol, entries in sections if entries]
-    for protocol, entries in sections:
+    sections = [
+        (en_label, zh_label, [c for c in connectors if _connector_branch_key(c) == branch_key])
+        for branch_key, en_label, zh_label in branch_labels
+    ]
+    sections = [(en_label, zh_label, entries) for en_label, zh_label, entries in sections if entries]
+    for en_label, zh_label, entries in sections:
         if len(sections) > 1:
-            label = "MCP stdio" if protocol == "mcp" else "OpenAPI"
-            heading = f'{label} {"连接器" if zh else "connectors"}'
+            heading = f'{zh_label} 连接器' if zh else f'{en_label} connectors'
             result.append(f'<h2 class="connector-protocol">{escape(heading)}</h2>')
         result.append('<ul class="connector-list">')
         for connector in entries:
@@ -295,6 +335,53 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
                     f' — <code>{escape(operation["operationId"])}</code></li>'
                 )
             tail.append('</ul>')
+        elif connector["protocol"] == "graphql":
+            facts.append(
+                f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>')
+            facts.append(
+                f'<dt>{"认证" if zh else "Authentication"}</dt><dd><code>{escape(version["auth"]["type"])}</code></dd>')
+            facts.append(
+                f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>')
+            discovery_note = (
+                "工具集在运行时通过 GraphQL introspection 动态发现；配置认证时，introspection 请求会向该端点发送凭据。包锁定的是端点与认证定义，不锁定远端动态工具集。"
+                if zh else
+                "Tools are discovered dynamically at runtime via GraphQL introspection; when authentication is configured, introspection requests may send credentials to this endpoint. The package locks the endpoint and auth definition, not the remote dynamic toolset."
+            )
+            tail.append(f'<p class="connector-dynamic-note">{escape(discovery_note)}</p>')
+        elif connector["protocol"] == "jsonrpc":
+            facts.append(
+                f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>')
+            facts.append(
+                f'<dt>{"描述文件" if zh else "API schema"}</dt><dd><code>{escape(version["apiSchema"])}</code></dd>')
+            facts.append(
+                f'<dt>{"认证" if zh else "Authentication"}</dt><dd><code>{escape(version["auth"]["type"])}</code></dd>')
+            facts.append(
+                f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>')
+            tail.append(f'<h3>{"方法" if zh else "Methods"}</h3>')
+            tail.append('<ul class="connector-methods">')
+            for method_name in version["methods"]:
+                tail.append(f'<li><code>{escape(method_name)}</code></li>')
+            tail.append('</ul>')
+        elif connector["protocol"] == "mcp" and version["transport"] == "streamable_http":
+            facts.append(
+                f'<dt>{"传输" if zh else "Transport"}</dt><dd><code>{escape(version["transport"])}</code></dd>')
+            facts.append(
+                f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>')
+            facts.append(
+                f'<dt>{"认证" if zh else "Authentication"}</dt><dd><code>{escape(version["auth"]["type"])}</code></dd>')
+            facts.append(
+                f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>')
+            permissions = '</code> <code>'.join(
+                escape(permission) for permission in version["permissions"]
+            )
+            facts.append(
+                f'<dt>{"所需权限" if zh else "Required permissions"}</dt><dd><code>{permissions}</code></dd>')
+            discovery_note = (
+                "工具集在运行时通过远端 MCP 端点动态发现；包不启动本地进程，锁定的是端点、认证与权限定义而非远端动态工具集。"
+                if zh else
+                "Tools are discovered dynamically at runtime through the remote MCP endpoint; this package never launches a local subprocess and locks the endpoint, auth, and permission definition rather than the remote dynamic toolset."
+            )
+            tail.append(f'<p class="connector-dynamic-note">{escape(discovery_note)}</p>')
         else:
             facts.append(
                 f'<dt>{"传输" if zh else "Transport"}</dt><dd><code>{escape(version["transport"])}</code></dd>')

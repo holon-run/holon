@@ -116,6 +116,18 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
   again before syncing. `uninstall` stays blocked while any instance references
   that version and never deletes credential profiles.
 
+- **Remote MCP packages (`transport: streamable_http`):** The catalog schema
+  also supports Remote MCP packages (`protocol: mcp`, `transport: streamable_http`,
+  `baseUrl`, `auth: none | bearer`, `permissions: [tools]`, exact capabilities
+  `mcp` and `mcp-streamable-http`). Unlike MCP stdio packages, Remote MCP
+  packages never declare `command`, `args`, `config`, or `credentials` slots,
+  never spawn a local process, and do not use `allow_launch` / `approve-launch`.
+  `bearer` auth binds a token-only `bearer_token` profile and preserves MCP's
+  rejection of HTTP-bound (`http_binding`) profiles. Event subscriptions are
+  excluded for Remote MCP v1 packages (`permissions: [tools]` only). Switching
+  versions marks `tools_unknown: true`, requires `--confirm-binding <AGENT_ID>`
+  for every bound agent, and evicts pooled sessions and discovery caches.
+
 For all package commands and confirmation flags, see
 [CLI reference: Connector packages](/reference/cli.md#connector-packages).
 

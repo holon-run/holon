@@ -449,6 +449,174 @@ class ConnectorCatalogTests(unittest.TestCase):
                     self.assertEqual(len(data), file["bytes"])
                     self.assertEqual(hashlib.sha256(data).hexdigest(), file["sha256"])
 
+    def test_builds_mixed_five_protocol_catalog_and_detail_pages(self):
+        self.write(
+            self.connectors / "demo-remote-mcp/1.0.0/connector.yaml",
+            """formatVersion: 1
+id: demo-remote-mcp
+version: 1.0.0
+name: Demo Remote MCP
+summary: Remote Streamable HTTP MCP fixture.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp.example.invalid/v1/mcp
+auth:
+  type: bearer
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
+""",
+        )
+        self.write(self.connectors / "demo-remote-mcp/1.0.0/README.md", DESCRIPTION)
+        self.write(
+            self.connectors / "demo-graphql/1.0.0/connector.yaml",
+            """formatVersion: 1
+id: demo-graphql
+version: 1.0.0
+name: Demo GraphQL
+summary: GraphQL fixture.
+description: README.md
+protocol: graphql
+baseUrl: https://api.example.invalid/graphql
+auth:
+  type: bearer
+requires:
+  capabilities:
+    - http
+    - graphql
+""",
+        )
+        self.write(self.connectors / "demo-graphql/1.0.0/README.md", DESCRIPTION)
+        self.write(
+            self.connectors / "demo-jsonrpc/1.0.0/connector.yaml",
+            """formatVersion: 1
+id: demo-jsonrpc
+version: 1.0.0
+name: Demo JSON-RPC
+summary: JSON-RPC fixture.
+description: README.md
+protocol: jsonrpc
+baseUrl: https://rpc.example.invalid/v1/rpc
+apiSchema: openrpc.json
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - jsonrpc
+""",
+        )
+        self.write(self.connectors / "demo-jsonrpc/1.0.0/README.md", DESCRIPTION)
+        self.write(
+            self.connectors / "demo-jsonrpc/1.0.0/openrpc.json",
+            json.dumps({
+                "openrpc": "1.2.6",
+                "info": {"title": "Demo RPC", "version": "1.0.0"},
+                "servers": [{"url": "/v1/rpc"}],
+                "methods": [{"name": "ping", "params": []}],
+            }) + "\n",
+        )
+
+        catalog = self.build()
+        by_id = {entry["id"]: entry for entry in catalog["connectors"]}
+        self.assertEqual(
+            sorted(by_id),
+            ["billing", "demo-graphql", "demo-jsonrpc", "demo-mcp", "demo-remote-mcp"],
+        )
+
+        remote = by_id["demo-remote-mcp"]["versions"][0]
+        self.assertEqual(remote["transport"], "streamable_http")
+        self.assertEqual(remote["baseUrl"], "https://mcp.example.invalid/v1/mcp")
+        self.assertEqual(remote["auth"], {"type": "bearer"})
+        self.assertEqual(remote["permissions"], ["tools"])
+        self.assertEqual(remote["requires"]["capabilities"], ["mcp", "mcp-streamable-http"])
+        for forbidden in ("command", "args", "config", "credentials", "operations", "methods", "apiSchema"):
+            self.assertNotIn(forbidden, remote)
+
+        gql = by_id["demo-graphql"]["versions"][0]
+        self.assertEqual(gql["baseUrl"], "https://api.example.invalid/graphql")
+        self.assertEqual(gql["auth"], {"type": "bearer"})
+        self.assertEqual(gql["requires"]["capabilities"], ["http", "graphql"])
+        for forbidden in ("apiSchema", "operations", "methods", "transport", "command"):
+            self.assertNotIn(forbidden, gql)
+
+        rpc = by_id["demo-jsonrpc"]["versions"][0]
+        self.assertEqual(rpc["baseUrl"], "https://rpc.example.invalid/v1/rpc")
+        self.assertEqual(rpc["apiSchema"], "openrpc.json")
+        self.assertEqual(rpc["auth"], {"type": "none"})
+        self.assertEqual(rpc["methods"], ["ping"])
+        self.assertEqual(rpc["requires"]["capabilities"], ["http", "jsonrpc"])
+        self.assertNotIn("operations", rpc)
+
+        for locale in ("", "zh-CN/"):
+            directory = (self.output / locale / "connectors/README.md").read_text(encoding="utf-8")
+            for cid in ("demo-remote-mcp", "demo-graphql", "demo-jsonrpc"):
+                self.assertIn(cid, directory)
+                detail = (self.output / locale / "connectors" / cid / "README.md").read_text(encoding="utf-8")
+                self.assertIn('class="connector-detail"', detail)
+            remote_detail = (self.output / locale / "connectors/demo-remote-mcp/README.md").read_text(encoding="utf-8")
+            self.assertIn("streamable_http", remote_detail)
+            self.assertIn("https://mcp.example.invalid/v1/mcp", remote_detail)
+            self.assertNotIn("connector-operations", remote_detail)
+            gql_detail = (self.output / locale / "connectors/demo-graphql/README.md").read_text(encoding="utf-8")
+            self.assertIn("https://api.example.invalid/graphql", gql_detail)
+            self.assertNotIn("connector-operations", gql_detail)
+            rpc_detail = (self.output / locale / "connectors/demo-jsonrpc/README.md").read_text(encoding="utf-8")
+            self.assertIn("openrpc.json", rpc_detail)
+            self.assertIn("ping", rpc_detail)
+
+    def test_generator_rejects_undefined_future_protocol_and_transport(self):
+        self.write(
+            self.connectors / "future-proto/1.0.0/connector.yaml",
+            """formatVersion: 1
+id: future-proto
+version: 1.0.0
+name: Future Protocol
+summary: Undefined protocol.
+description: README.md
+protocol: future_protocol
+baseUrl: https://future.example.invalid/api
+auth:
+  type: none
+requires:
+  capabilities:
+    - future
+""",
+        )
+        self.write(self.connectors / "future-proto/1.0.0/README.md", DESCRIPTION)
+        with self.assertRaisesRegex(ValueError, "unsupported protocol 'future_protocol'"):
+            self.build()
+
+        shutil.rmtree(self.connectors / "future-proto")
+        self.write(
+            self.connectors / "future-mcp/1.0.0/connector.yaml",
+            """formatVersion: 1
+id: future-mcp
+version: 1.0.0
+name: Future MCP
+summary: Undefined MCP transport.
+description: README.md
+protocol: mcp
+transport: future_transport
+baseUrl: https://future.example.invalid/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-future
+""",
+        )
+        self.write(self.connectors / "future-mcp/1.0.0/README.md", DESCRIPTION)
+        with self.assertRaisesRegex(ValueError, "unsupported transport 'future_transport'"):
+            self.build()
+
 
 if __name__ == "__main__":
     unittest.main()

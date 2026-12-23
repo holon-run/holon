@@ -23,9 +23,10 @@ import {
   compatibleMcpProfiles,
   packageCredentialFields,
   emptySwitchConfirmationDraft,
+  isGraphqlPackage,
+  isMcpStdioPackage,
   isSwitchPlanStale,
   packageDefinitionOf,
-  isMcpPackageProtocol,
   localUpgradeTargets,
   requiredSwitchConfirmations,
   rollbackTargets,
@@ -214,6 +215,7 @@ interface SwitchTargetOption {
   authType: string;
   baseUrl: string;
   protocol: string;
+  transport?: string | null;
   command?: string | null;
 }
 
@@ -222,6 +224,7 @@ function toTargetOption(target: {
   authType: string;
   baseUrl: string;
   protocol: string;
+  transport?: string | null;
   command?: string | null;
   mcp?: { command: string } | null;
 }): SwitchTargetOption {
@@ -230,6 +233,7 @@ function toTargetOption(target: {
     authType: target.authType,
     baseUrl: target.baseUrl,
     protocol: target.protocol,
+    transport: target.transport ?? null,
     command: target.command ?? target.mcp?.command ?? null,
   };
 }
@@ -363,17 +367,17 @@ export function ConnectorVersionSwitchModal({
     : null;
   const currentAuthType =
     plan?.diff.fromHttp?.authType ?? currentInstalledPkg?.authType ?? plan?.diff.authChange?.from ?? null;
-  const targetAuthType = plan?.diff.toHttp?.authType ??
+  const selectedTargetOption =
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
       (entry) => entry.version === selectedTarget,
-    )?.authType ?? null;
-  const currentProtocol = currentInstalledPkg?.protocol ?? null;
-  const targetProtocol =
-    (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
-      (entry) => entry.version === selectedTarget,
-    )?.protocol ?? null;
+    ) ?? null;
+  const targetAuthType = plan?.diff.toHttp?.authType ?? selectedTargetOption?.authType ?? null;
   const mcpInvolved =
-    isMcpPackageProtocol(currentProtocol) || isMcpPackageProtocol(targetProtocol);
+    (currentInstalledPkg ? isMcpStdioPackage(currentInstalledPkg) : false) ||
+    (selectedTargetOption ? isMcpStdioPackage(selectedTargetOption) : false);
+  const graphqlInvolved =
+    isGraphqlPackage(currentInstalledPkg?.protocol) ||
+    isGraphqlPackage(selectedTargetOption?.protocol);
   const targetMcpSpec = useMemo(() => {
     if (!detailPkg || !selectedTarget) return null;
     const installedTarget = packages.find(
@@ -384,7 +388,7 @@ export function ConnectorVersionSwitchModal({
     );
     if (installedTarget?.mcp) return installedTarget.mcp;
     const catalogTarget = catalogEntry?.versions.find((item) => item.version === selectedTarget);
-    if (catalogTarget && isMcpPackageProtocol(catalogTarget.protocol)) {
+    if (catalogTarget && isMcpStdioPackage(catalogTarget)) {
       return { credentials: catalogTarget.credentials ?? [] };
     }
     return null;
@@ -550,7 +554,7 @@ export function ConnectorVersionSwitchModal({
   const targetOptions =
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).map((entry) => ({
       version: entry.version,
-      label: isMcpPackageProtocol(entry.protocol)
+      label: isMcpStdioPackage(entry)
         ? [`v${entry.version}`, entry.protocol, entry.command].filter(Boolean).join(" · ")
         : [`v${entry.version}`, entry.authType, entry.baseUrl].filter(Boolean).join(" · "),
     }));
@@ -746,6 +750,38 @@ export function ConnectorVersionSwitchModal({
                           to: plan.diff.authChange.to,
                         })}
                       </p>
+                    ) : null}
+                    {plan.diff.schemaChange ? (
+                      <p>
+                        {t("settings.connectors.version.schemaChange", {
+                          from:
+                            [
+                              plan.diff.schemaChange.fromFile,
+                              plan.diff.schemaChange.fromSha256?.slice(0, 12),
+                            ]
+                              .filter(Boolean)
+                              .join(" @ ") || t("settings.connectors.version.diffNone"),
+                          to:
+                            [
+                              plan.diff.schemaChange.toFile,
+                              plan.diff.schemaChange.toSha256?.slice(0, 12),
+                            ]
+                              .filter(Boolean)
+                              .join(" @ ") || t("settings.connectors.version.diffNone"),
+                        })}
+                      </p>
+                    ) : null}
+                    {plan.diff.toolsUnknown && !mcpInvolved ? (
+                      <div className="settings-callout">
+                        <p className="settings-muted">
+                          {t("settings.connectors.version.dynamicToolsWarning")}
+                        </p>
+                        {graphqlInvolved && targetAuthType === "bearer" ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.version.graphqlIntrospectionWarning")}
+                          </p>
+                        ) : null}
+                      </div>
                     ) : null}
                     {plan.diff.commandChange ? (
                       <div className="settings-callout settings-section-stack">

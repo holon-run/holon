@@ -1403,4 +1403,118 @@ describe("ConnectorVersionSwitchModal", () => {
     await modal.toggleByLabel("I confirm the auth type changes to bearer");
     expect(confirmButton.disabled).toBe(true);
   });
+
+  it("shows dynamic toolset warning and requires binding confirmation for GraphQL/Remote MCP upgrades", async () => {
+    const graphqlCatalog = {
+      origin: "https://holon.run",
+      connectors: [
+        {
+          id: "billing",
+          name: "Billing GraphQL",
+          summary: "GraphQL service",
+          protocol: "graphql",
+          latest_version: "2.0.0",
+          versions: [
+            {
+              version: "1.0.0",
+              protocol: "graphql",
+              base_url: "https://gql.example/v1/graphql",
+              auth_type: "bearer",
+              capabilities: ["http", "graphql"],
+              operations: [],
+            },
+            {
+              version: "2.0.0",
+              protocol: "graphql",
+              base_url: "https://gql.example/v2/graphql",
+              auth_type: "bearer",
+              capabilities: ["http", "graphql"],
+              operations: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const modal = await mountModal({
+      catalog: () => graphqlCatalog,
+      packages: [
+        {
+          ...packageDto("1.0.0", "https://gql.example/v1/graphql"),
+          protocol: "graphql",
+          capabilities: ["http", "graphql"],
+        },
+        {
+          ...packageDto("2.0.0", "https://gql.example/v2/graphql"),
+          protocol: "graphql",
+          capabilities: ["http", "graphql"],
+        },
+      ],
+      connector: () => ({
+        ...connectorDetail({ bindings: [{ agent_id: "agent-a", tools: ["*"], events: [] }] }),
+        definition: {
+          transport: "package",
+          source: "official",
+          id: "billing",
+          version: "1.0.0",
+          protocol: "graphql",
+          enabled: true,
+          credential_profile: "billing-bearer",
+        },
+      }),
+      onSwitch: (_endpoint, body) => ({
+        body: {
+          committed: Boolean(body.confirm),
+          ...switchDiffBody({
+            target_change: {
+              from: "https://gql.example/v1/graphql",
+              to: "https://gql.example/v2/graphql",
+            },
+            tools_unknown: true,
+            schema_change: {
+              from_file: "README.md",
+              from_sha256: "1111",
+              to_file: "README.md",
+              to_sha256: "2222",
+            },
+            operations_added: [],
+            newly_covered_operations: [],
+            bindings: [{ agent_id: "agent-a", tools: ["*"], wildcard: true }],
+          }),
+          confirmations_required: body.confirm
+            ? null
+            : {
+                target: true,
+                auth: false,
+                credential: false,
+                allow_operations: [],
+                bindings: ["agent-a"],
+              },
+        },
+      }),
+    });
+
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).toContain("discovers tools dynamically at runtime");
+    expect(modal.container.textContent).toContain("GraphQL introspection may send");
+    expect(modal.container.textContent).toContain("Schema / description file changed");
+
+    const confirmButton = modal.button("Confirm and switch");
+    expect(confirmButton.disabled).toBe(true);
+    await modal.toggleByLabel("I confirm the target address changes to https://gql.example/v2/graphql");
+    expect(confirmButton.disabled).toBe(true);
+    await modal.toggleByLabel("I confirm the impact on bound agents: agent-a");
+    expect(confirmButton.disabled).toBe(false);
+
+    await modal.click("Confirm and switch");
+    const commitCall = modal.requests.find(
+      (req) => req.url.endsWith("/upgrade") && req.body?.confirm === true,
+    );
+    expect(commitCall?.body).toMatchObject({
+      to: "2.0.0",
+      confirm: true,
+      confirm_target: "https://gql.example/v2/graphql",
+      confirm_bindings: ["agent-a"],
+    });
+  });
 });

@@ -743,8 +743,10 @@ export type ConnectorDefinitionConfig = (
       /** Connector package id from the catalog. */
       id: string;
       version: string;
-      /** Declared package protocol (`openapi3` or `mcp`). */
-      protocol?: "openapi3" | "mcp" | null;
+      /** Declared package protocol (`openapi3`, `mcp`, `graphql`, or `jsonrpc`). */
+      protocol?: "openapi3" | "mcp" | "graphql" | "jsonrpc" | null;
+      /** Declared MCP package transport (`stdio` or `streamable_http`). */
+      mcp_transport?: "stdio" | "streamable_http" | null;
       /** Non-secret typed config values mapped to declared env vars (MCP stdio packages). */
       config?: Record<string, string>;
       /** Explicit launch approval state (MCP stdio packages only; defaults to false on configure). */
@@ -845,6 +847,11 @@ export interface McpPackageSpec {
   permissions: McpPermission[];
 }
 
+export interface RemoteMcpPackageSpec {
+  transport: string;
+  permissions: McpPermission[];
+}
+
 export interface McpPackageConfigMappingPreview {
   name: string;
   type: McpConfigFieldType;
@@ -919,10 +926,14 @@ export interface ConnectorCatalogVersion {
   version: string;
   protocol: string;
   baseUrl: string;
+  /** Version-local OpenRPC schema file path (JSON-RPC packages). */
+  apiSchema?: string | null;
   authType: string;
   capabilities: string[];
   operations: ConnectorCatalogOperation[];
-  /** Transport declared by MCP catalog versions (`stdio` today). */
+  /** Declared OpenRPC method names (JSON-RPC packages). */
+  methods?: string[];
+  /** Transport declared by MCP catalog versions (`stdio` or `streamable_http`). */
   transport?: string | null;
   /** Literal executable command declared by MCP stdio catalog versions. */
   command?: string | null;
@@ -932,7 +943,7 @@ export interface ConnectorCatalogVersion {
   config?: McpConfigFieldSpec[];
   /** Credential slots declared by MCP stdio catalog versions. */
   credentials?: McpCredentialSlotSpec[];
-  /** Requested MCP feature areas declared by MCP stdio catalog versions. */
+  /** Requested MCP feature areas declared by MCP catalog versions. */
   permissions?: McpPermission[];
 }
 
@@ -947,6 +958,8 @@ export interface ConnectorCatalogEntry {
 export interface ConnectorCatalog {
   origin: string;
   connectors: ConnectorCatalogEntry[];
+  /** Present when every entry in the catalog uses an unknown protocol/transport. */
+  upgradeNotice?: string | null;
 }
 
 export interface InstalledConnectorPackage {
@@ -957,10 +970,15 @@ export interface InstalledConnectorPackage {
   name: string;
   summary: string;
   protocol: string;
+  /** Transport declared by MCP packages (`stdio` or `streamable_http`). */
+  transport?: string | null;
   baseUrl: string;
+  /** Version-local OpenRPC schema file path (JSON-RPC packages). */
+  apiSchema?: string | null;
   authType: string;
   capabilities: string[];
   mcp?: McpPackageSpec | null;
+  remoteMcp?: RemoteMcpPackageSpec | null;
   files: number;
   installedAt: string | null;
   /** Present when the store directory exists but its lock is unreadable. */
@@ -1069,6 +1087,13 @@ export interface ConnectorSwitchCommandChange {
   toArgs: string[];
 }
 
+export interface ConnectorSwitchSchemaChange {
+  fromFile?: string | null;
+  fromSha256?: string | null;
+  toFile?: string | null;
+  toSha256?: string | null;
+}
+
 export interface ConnectorSwitchDiff {
   fromHttp?: ConnectorHttpAuth;
   toHttp?: ConnectorHttpAuth;
@@ -1077,6 +1102,9 @@ export interface ConnectorSwitchDiff {
   toVersion: string;
   targetChange: ConnectorSwitchEndpointChange | null;
   authChange: ConnectorSwitchEndpointChange | null;
+  schemaChange?: ConnectorSwitchSchemaChange | null;
+  /** True when the connector discovers tools dynamically at runtime. */
+  toolsUnknown?: boolean;
   /** Declared stdio command or args change, if any (MCP stdio packages). */
   commandChange: ConnectorSwitchCommandChange | null;
   /** Requested MCP permissions change, if any (MCP stdio packages). */

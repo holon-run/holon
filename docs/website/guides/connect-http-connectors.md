@@ -41,13 +41,34 @@ for each service, and a versioned index at `/connectors/index.json` that
 records each file's size and SHA-256 digest.
 
 Each HTTP connector package contains immutable declarative data
-(`connector.yaml`, a single OpenAPI 3 document, `README.md`, and an optional
-icon), with no executable code or credentials. The same catalog also publishes
-official MCP stdio packages (see
+(`connector.yaml`, `README.md`, an optional icon, and for OpenAPI 3 or JSON-RPC
+a single self-contained `openapi.yaml` or `openrpc.json` schema document), with
+no executable code or credentials. The single `schema: 1` catalog supports
+OpenAPI 3, GraphQL, JSON-RPC, MCP stdio, and Remote MCP (`streamable_http`)
+packages (see
 [Official MCP connector packages](/guides/connect-mcp-event-sources.md#official-mcp-connector-packages)).
 Released versions are never overwritten; fixes ship as a new version. See
 `connectors/README.md` in the repository for the manifest format and validation
 rules.
+
+- **GraphQL packages** (`protocol: graphql`, capabilities `http`, `graphql`)
+  discover `query/<field>` and `mutation/<field>` tools via runtime
+  introspection against the locked `baseUrl` (enforcing structured variable
+  rules) and support `none` or `bearer` authentication. When `bearer` auth is
+  configured, runtime introspection may send the bound bearer credential to the
+  locked endpoint (surfaced in CLI and Web GUI).
+- **JSON-RPC packages** (`protocol: jsonrpc`, capabilities `http`, `jsonrpc`)
+  bundle a verified self-contained `openrpc.json` document inside the version
+  directory, pinned by SHA-256 digest in `package-lock.json`, and support
+  `none` or `bearer` authentication. Discovery and invocation use only the
+  verified local file—never remote fetching or fallback.
+- **Dynamic vs. static version switches:** OpenAPI 3 and JSON-RPC switches diff
+  static operations/methods and require `--allow-operation` confirmation for
+  newly covered items. GraphQL and Remote MCP switches mark `tools_unknown: true`
+  (never treating dynamic toolsets as unchanged) and require explicit
+  `--confirm-binding <AGENT_ID>` confirmation for every affected bound agent.
+  Switching versions or rotating a referenced credential evicts pooled sessions
+  and local discovery caches.
 
 Install a package, register an instance from it, and bind operations:
 

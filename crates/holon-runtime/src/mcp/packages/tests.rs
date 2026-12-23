@@ -298,11 +298,14 @@ fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
         version: "1.0.0".into(),
         protocol: "grpc".into(),
         base_url: "https://api.billing.example.com".into(),
+        api_schema: None,
         auth: Some(HttpConnectorAuth::Basic {}),
         capabilities: vec!["http".into(), "grpc".into()],
         files: vec![],
         operations: vec![],
+        methods: vec![],
         mcp: None,
+        remote_mcp: None,
     };
     let error = entry.check_compatibility().unwrap_err();
     let message = error.to_string();

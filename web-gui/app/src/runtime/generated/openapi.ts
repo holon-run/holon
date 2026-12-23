@@ -8621,6 +8621,7 @@ export interface components {
                 protocol: string;
                 summary: string;
                 versions: {
+                    api_schema?: string | null;
                     args?: string[] | null;
                     auth_type: string;
                     base_url: string;
@@ -8665,6 +8666,7 @@ export interface components {
                         }[];
                         target: string;
                     } | null;
+                    methods?: string[];
                     operations: {
                         method: string;
                         operation_id: string;
@@ -8677,6 +8679,11 @@ export interface components {
                 }[];
             }[];
             origin: string;
+            /**
+             * @description Present when all entries in the catalog use newer protocols or MCP
+             *      transports unknown to this client build.
+             */
+            upgrade_notice?: string | null;
         };
         /** ConnectorDefinitionListResponse */
         ConnectorDefinitionListResponse: {
@@ -8841,14 +8848,14 @@ export interface components {
             } | {
                 /**
                  * @description Explicit operator approval to launch the declared local stdio
-                 *      command of an MCP package instance. Defaults to false: browsing,
-                 *      installing, and configuring never launch the command. Must stay
-                 *      false for OpenAPI packages.
+                 *      command of an MCP stdio package instance. Defaults to false:
+                 *      browsing, installing, and configuring never launch the command.
+                 *      Must stay false for all non-stdio packages (including Remote MCP).
                  */
                 allow_launch?: boolean;
                 /**
                  * @description Typed configuration values for MCP stdio packages, validated
-                 *      against the package manifest. Must stay empty for OpenAPI packages.
+                 *      against the package manifest. Must stay empty for all other packages.
                  */
                 config?: {
                     [key: string]: string;
@@ -8856,11 +8863,19 @@ export interface components {
                 /** @description Connector package id from the catalog. */
                 id: string;
                 /**
-                 * @description Protocol of the pinned package (`openapi3` or `mcp`). Omitted on
-                 *      legacy stage-2 OpenAPI instances (treated as `openapi3`).
+                 * @description Transport of a pinned `mcp` package (`stdio` or `streamable_http`).
+                 *      Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).
+                 *      Must stay omitted for non-MCP packages.
                  * @enum {string|null}
                  */
-                protocol?: "openapi3" | "mcp" | null;
+                mcp_transport?: "stdio" | "streamable_http" | null;
+                /**
+                 * @description Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or
+                 *      `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as
+                 *      `openapi3`).
+                 * @enum {string|null}
+                 */
+                protocol?: "openapi3" | "mcp" | "graphql" | "jsonrpc" | null;
                 /**
                  * @description Origin of an installed connector package under
                  *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
@@ -9067,14 +9082,14 @@ export interface components {
         } | {
             /**
              * @description Explicit operator approval to launch the declared local stdio
-             *      command of an MCP package instance. Defaults to false: browsing,
-             *      installing, and configuring never launch the command. Must stay
-             *      false for OpenAPI packages.
+             *      command of an MCP stdio package instance. Defaults to false:
+             *      browsing, installing, and configuring never launch the command.
+             *      Must stay false for all non-stdio packages (including Remote MCP).
              */
             allow_launch?: boolean;
             /**
              * @description Typed configuration values for MCP stdio packages, validated
-             *      against the package manifest. Must stay empty for OpenAPI packages.
+             *      against the package manifest. Must stay empty for all other packages.
              */
             config?: {
                 [key: string]: string;
@@ -9082,11 +9097,19 @@ export interface components {
             /** @description Connector package id from the catalog. */
             id: string;
             /**
-             * @description Protocol of the pinned package (`openapi3` or `mcp`). Omitted on
-             *      legacy stage-2 OpenAPI instances (treated as `openapi3`).
+             * @description Transport of a pinned `mcp` package (`stdio` or `streamable_http`).
+             *      Omitted on legacy stage-5 MCP stdio instances (treated as `stdio`).
+             *      Must stay omitted for non-MCP packages.
              * @enum {string|null}
              */
-            protocol?: "openapi3" | "mcp" | null;
+            mcp_transport?: "stdio" | "streamable_http" | null;
+            /**
+             * @description Protocol of the pinned package (`openapi3`, `mcp`, `graphql`, or
+             *      `jsonrpc`). Omitted on legacy stage-2 OpenAPI instances (treated as
+             *      `openapi3`).
+             * @enum {string|null}
+             */
+            protocol?: "openapi3" | "mcp" | "graphql" | "jsonrpc" | null;
             /**
              * @description Origin of an installed connector package under
              *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
@@ -9170,6 +9193,7 @@ export interface components {
          * @description Summary row for `list installed` responses.
          */
         ConnectorPackageImportResponse: {
+            api_schema?: string | null;
             auth_type: string;
             base_url: string;
             capabilities: string[];
@@ -9232,8 +9256,18 @@ export interface components {
             /** @description `installed` or `already_present` (same content; idempotent). */
             outcome: string;
             protocol: string;
+            /**
+             * @description Protocol-specific declarative metadata for a Remote MCP (`mcp` +
+             *      `streamable_http`) package. Carries no local command, args, config, or
+             *      credential slots.
+             */
+            remote_mcp?: {
+                permissions: ("tools" | "resources" | "prompts")[];
+                transport: string;
+            } | null;
             source: string;
             summary: string;
+            transport?: string | null;
             version: string;
         };
         /** PackageInstallRequest */
@@ -9247,6 +9281,7 @@ export interface components {
          * @description Summary row for `list installed` responses.
          */
         ConnectorPackageInstallResponse: {
+            api_schema?: string | null;
             auth_type: string;
             base_url: string;
             capabilities: string[];
@@ -9309,13 +9344,24 @@ export interface components {
             /** @description `installed` or `already_present` (same digests; idempotent). */
             outcome: string;
             protocol: string;
+            /**
+             * @description Protocol-specific declarative metadata for a Remote MCP (`mcp` +
+             *      `streamable_http`) package. Carries no local command, args, config, or
+             *      credential slots.
+             */
+            remote_mcp?: {
+                permissions: ("tools" | "resources" | "prompts")[];
+                transport: string;
+            } | null;
             source: string;
             summary: string;
+            transport?: string | null;
             version: string;
         };
         /** PackageListResponse */
         ConnectorPackageListResponse: {
             packages: {
+                api_schema?: string | null;
                 auth_type: string;
                 base_url: string;
                 capabilities: string[];
@@ -9376,8 +9422,18 @@ export interface components {
                 } | null;
                 name: string;
                 protocol: string;
+                /**
+                 * @description Protocol-specific declarative metadata for a Remote MCP (`mcp` +
+                 *      `streamable_http`) package. Carries no local command, args, config, or
+                 *      credential slots.
+                 */
+                remote_mcp?: {
+                    permissions: ("tools" | "resources" | "prompts")[];
+                    transport: string;
+                } | null;
                 source: string;
                 summary: string;
+                transport?: string | null;
                 version: string;
             }[];
         };
@@ -9460,7 +9516,7 @@ export interface components {
          *      instance, including the effect on effective bindings.
          */
         ConnectorPackageSwitchResponse: {
-            /** @description Full declaration change, including same-type changes (OpenAPI). */
+            /** @description Full declaration change, including same-type changes. */
             auth_change?: {
                 from: string;
                 to: string;
@@ -9577,14 +9633,21 @@ export interface components {
                 /** @description `requestBody` object (or null) for change detection. */
                 request_body: unknown;
             }[];
-            /** @description Requested MCP permissions change, if any (MCP stdio packages). */
+            /** @description Requested MCP permissions change, if any (MCP packages). */
             permissions_change?: {
                 added: string[];
                 from: string[];
                 removed: string[];
                 to: string[];
             } | null;
-            /** @description Target address change, if any (OpenAPI packages). */
+            /** @description Schema or description file digest change, if any. */
+            schema_change?: {
+                from_file?: string | null;
+                from_sha256?: string | null;
+                to_file?: string | null;
+                to_sha256?: string | null;
+            } | null;
+            /** @description Target address change, if any (OpenAPI, GraphQL, JSON-RPC, Remote MCP). */
             target_change?: {
                 from: string;
                 to: string;
@@ -9599,6 +9662,12 @@ export interface components {
                 target: string;
             } | null;
             to_version: string;
+            /**
+             * @description True when the connector discovers tools dynamically at runtime (GraphQL,
+             *      Remote MCP, MCP stdio), so static operation diffs are unknown rather
+             *      than unchanged.
+             */
+            tools_unknown?: boolean;
         };
         /** PackageUninstallResponse */
         ConnectorPackageUninstallResponse: {

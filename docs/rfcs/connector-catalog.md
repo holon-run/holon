@@ -1,8 +1,7 @@
 ---
-title: RFC: Connector Catalog (Stage 1 — Definitions, Validation, Website Publication)
+title: RFC: Connector Catalog (Definitions, Validation, Website Publication)
 date: 2026-12-15
-status: accepted (stage 1 of #5351; catalog layer extended in stage 5 of
-  #5460 for MCP stdio definitions)
+status: accepted (stage 1 of #5351; extended in #5460 for MCP stdio and in #5790 for Remote MCP, GraphQL, and JSON-RPC)
 ---
 
 # RFC: Connector Catalog
@@ -121,6 +120,58 @@ keeps a single protocol-branched list with no compatibility fallback
   only as isolated fixtures inside the CI tests: fake plugin ids, fake
   credential slot names, no network target, no executable, no subprocess.
 
+## Multi-protocol expansion and forward compatibility (#5790)
+
+Issue [#5790](https://github.com/holon-run/holon/issues/5790) (Solution A)
+extends `formatVersion: 1` manifests and the single `schema: 1` index
+(`/connectors/index.json`) to three additional remote protocol branches while
+keeping the existing index URL and structure (no dual index):
+
+| Branch | Required manifest fields (plus `auth`) | Exact capabilities | Tool discovery |
+| --- | --- | --- | --- |
+| Remote MCP | `protocol: mcp`, `transport: streamable_http`, `baseUrl`, `permissions: [tools]` | `mcp`, `mcp-streamable-http` | Runtime handshake, `tools/list`, and `tools/call` over the locked endpoint; forbids `command`/`args`/`env`/`config`/`credentials`, local launch, and `allow_launch` |
+| GraphQL | `protocol: graphql`, `baseUrl` | `http`, `graphql` | Runtime introspection against the locked endpoint with structured variable restrictions; forbids `apiSchema` or a second discovery URL |
+| JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema` (self-contained OpenRPC JSON, e.g. `openrpc.json`) | `http`, `jsonrpc` | Verified version-local OpenRPC JSON document (at least one valid method), pinned by file digest and local lock; forbids external `$ref`, path traversal, and `servers` entries whose resolved endpoint (origin and path) differs from `baseUrl`; never fetched online or fallen back |
+
+- **Closed fields, auth, and identity**: all three new branches support only
+  `auth.type: none | bearer` in v1 (`none` forbids a credential profile;
+  `bearer` binds a token-only `bearer_token` profile on the instance). `baseUrl`
+  is the full service endpoint preserving its path. Required capabilities must
+  match the branch set exactly without duplicates. A connector `id` keeps one
+  `protocol` across all versions, and an `mcp` `id` also keeps one `transport`
+  across all versions. Unknown fields, cross-branch fields, and index/manifest/
+  lock mismatches are rejected; clients never fall back to OpenAPI or stdio.
+- **No endpoint probing and no forged static operations**: static validation,
+  site builds, browsing, installation, reloads, and version-switch previews
+  never contact service endpoints. The index publishes accurate endpoint, auth,
+  capabilities, transport or schema file (`apiSchema`), and per-file digests;
+  dynamic branches (Remote MCP, GraphQL, MCP stdio) never emit a forged static
+  `operations` list. The lock pins the package definition, not a remote dynamic
+  toolset.
+- **Rollout (Solution A)**: to protect older clients that reject unknown
+  protocols in `/connectors/index.json`, the three new protocol examples stay in
+  isolated test fixtures in #5790 and are not added to the official `connectors/`
+  directory in the same change. Maintainers control when new protocol packages
+  are published after compatible clients ship; no temporary publication gate is
+  added to code, build scripts, or CI.
+- **Forward-compatible index consumption**: starting with #5790, future
+  protocols or MCP transports under `schema: 1` use a distinct connector `id`,
+  keep top-level and connector-level common fields unchanged, and place new
+  branch fields inside version entries. Index consumers validate top-level
+  structure, connector common fields, global `id` uniqueness (including skipped
+  entries), and non-empty valid discriminator syntax (`protocol`, and for `mcp`
+  a consistent `transport` across all versions) before dispatching. An entry
+  with an unknown `protocol`, or an `mcp` entry with a consistent but unknown
+  `transport`, is skipped without decoding branch-specific fields and does not
+  affect listing, querying, installing, upgrading, or running known entries.
+  When every entry in an index is unknown, listing returns an empty list with an
+  upgrade notice; requesting or installing an unsupported `id` fails explicitly
+  with zero downloads, launches, credential sends, or protocol fallbacks.
+  Malformed top-level/common structure, missing/invalid discriminators,
+  duplicate ids, mixed transports on one `id`, and invalid known branches still
+  fail. The validator, website generator, manifests, locks, and install checks
+  do not relax validation.
+
 
 ## Trust boundary
 
@@ -132,9 +183,12 @@ keeps a single protocol-branched list with no compatibility fallback
 - No separate signing infrastructure. First fetch trusts the built-in
   website HTTPS origin; digests protect integrity after first fetch and pin
   the repository content, not the website itself.
-- Compatibility is declared via `protocol`, `auth.type`, and
-  `requires.capabilities`; unknown values are rejected instead of silently
-  skipped.
+- Compatibility is declared via `protocol`, `transport` (for `mcp`),
+  `auth.type`, and `requires.capabilities`. Index consumers skip unknown
+  `protocol` or consistent-but-unknown `mcp` `transport` entries without
+  decoding branch-specific fields while rejecting direct requests for them;
+  unknown `auth.type`, invalid capabilities, and malformed known branches are
+  always rejected.
 
 ### Host-confirmed HTTP credential groups
 

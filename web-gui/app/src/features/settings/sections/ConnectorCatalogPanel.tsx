@@ -42,7 +42,11 @@ import {
   writeCachedInstalledPackages,
 } from "./connector-catalog-cache";
 import {
-  isMcpPackageProtocol,
+  isGraphqlPackage,
+  isJsonrpcPackage,
+  isMcpStdioPackage,
+  isRemoteMcpPackage,
+  packageBranchKind,
   packageDefinitionOf,
   upgradeTargets,
 } from "./connector-package-helpers";
@@ -148,7 +152,9 @@ export function ConnectorCatalogPanel({
   const [uninstallError, setUninstallError] = useState<string | undefined>();
   const [importOpen, setImportOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [protocolFilter, setProtocolFilter] = useState<"all" | "openapi" | "mcp">("all");
+  const [protocolFilter, setProtocolFilter] = useState<
+    "all" | "openapi" | "mcp" | "mcp_remote" | "graphql" | "jsonrpc"
+  >("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "installed" | "not_installed">("all");
 
   useEffect(() => {
@@ -269,11 +275,15 @@ export function ConnectorCatalogPanel({
       if (statusFilter === "installed" && !activeInHost) return false;
       if (statusFilter === "not_installed" && activeInHost) return false;
       if (protocolFilter !== "all") {
-        const matchesProtocol = entry.versions.some((version) =>
-          protocolFilter === "mcp"
-            ? isMcpPackageProtocol(version.protocol)
-            : !isMcpPackageProtocol(version.protocol),
-        );
+        const matchesProtocol = entry.versions.some((version) => {
+          const branch = packageBranchKind(version);
+          if (protocolFilter === "openapi") return branch === "openapi3";
+          if (protocolFilter === "mcp") return branch === "mcp_stdio";
+          if (protocolFilter === "mcp_remote") return branch === "mcp_streamable_http";
+          if (protocolFilter === "graphql") return branch === "graphql";
+          if (protocolFilter === "jsonrpc") return branch === "jsonrpc";
+          return true;
+        });
         if (!matchesProtocol) return false;
       }
       if (!normalizedQuery) return true;
@@ -284,10 +294,13 @@ export function ConnectorCatalogPanel({
         ...entry.versions.flatMap((version) => [
           version.version,
           version.protocol,
+          version.transport ?? "",
           version.baseUrl ?? "",
+          version.apiSchema ?? "",
           version.command ?? "",
           ...(version.args ?? []),
           ...version.capabilities,
+          ...(version.methods ?? []),
           ...version.operations.flatMap((op) => [op.method, op.path, op.operationId]),
         ]),
       ]
@@ -432,7 +445,10 @@ export function ConnectorCatalogPanel({
   ) {
     const key = `use:${entry.id}@${version.version}`;
     const installedPkg = installedByKey.get(`official/${entry.id}@${version.version}`);
-    const isMcp = isMcpPackageProtocol(version.protocol);
+    const isMcpStdio = isMcpStdioPackage(version);
+    const isRemoteMcp = isRemoteMcpPackage(version);
+    const isGraphql = isGraphqlPackage(version.protocol);
+    const isJsonrpc = isJsonrpcPackage(version.protocol);
     const isBusy = busyKey === key;
 
     return (
@@ -441,19 +457,46 @@ export function ConnectorCatalogPanel({
           <div className="connector-version-head">
             <span className="connector-version-tag">v{version.version}</span>
             <Badge tone="muted">{version.protocol}</Badge>
-            {isMcp && version.transport ? <Badge tone="muted">{version.transport}</Badge> : null}
-            {!isMcp && version.authType ? (
+            {(isMcpStdio || isRemoteMcp) && version.transport ? (
+              <Badge tone="muted">{version.transport}</Badge>
+            ) : null}
+            {!isMcpStdio && version.authType ? (
               <Badge tone="neutral">
                 {t(`settings.connectors.auth.${version.authType}`, {
                   defaultValue: version.authType,
                 })}
               </Badge>
             ) : null}
+            {isRemoteMcp || isGraphql ? (
+              <Badge tone="muted">{t("settings.connectors.catalog.dynamicToolsBadge")}</Badge>
+            ) : null}
           </div>
           {version.baseUrl ? (
             <code className="connector-version-endpoint">{version.baseUrl}</code>
           ) : null}
-          {isMcp && version.command ? (
+          {isJsonrpc && version.apiSchema ? (
+            <p className="settings-muted">
+              {t("settings.connectors.package.apiSchemaLabel")}:{" "}
+              <code>{version.apiSchema}</code>
+            </p>
+          ) : null}
+          {isRemoteMcp && version.permissions && version.permissions.length > 0 ? (
+            <p className="settings-muted">
+              {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+              {version.permissions.join(", ")}
+            </p>
+          ) : null}
+          {isRemoteMcp ? (
+            <p className="settings-muted">
+              {t("settings.connectors.catalog.remoteMcpDynamicNote")}
+            </p>
+          ) : null}
+          {isGraphql ? (
+            <p className="settings-muted">
+              {t("settings.connectors.catalog.graphqlDynamicNote")}
+            </p>
+          ) : null}
+          {isMcpStdio && version.command ? (
             <details className="connector-disclosure">
               <summary>
                 <span>{t("settings.connectors.catalog.mcpDetailsToggle")}</span>
@@ -537,6 +580,18 @@ export function ConnectorCatalogPanel({
                     )
                     .join(" · ")}
                 </p>
+              </div>
+            </details>
+          ) : null}
+          {version.methods && version.methods.length > 0 ? (
+            <details className="connector-disclosure">
+              <summary>
+                {t("settings.connectors.catalog.methodsToggle", {
+                  count: version.methods.length,
+                })}
+              </summary>
+              <div className="connector-disclosure-body">
+                <p className="settings-muted">{version.methods.join(" · ")}</p>
               </div>
             </details>
           ) : null}
@@ -763,12 +818,25 @@ export function ConnectorCatalogPanel({
                 <select
                   value={protocolFilter}
                   onChange={(event) =>
-                    setProtocolFilter(event.target.value as "all" | "openapi" | "mcp")
+                    setProtocolFilter(
+                      event.target.value as
+                        | "all"
+                        | "openapi"
+                        | "mcp"
+                        | "mcp_remote"
+                        | "graphql"
+                        | "jsonrpc",
+                    )
                   }
                 >
                   <option value="all">{t("settings.connectors.catalog.protocolAll")}</option>
                   <option value="openapi">{t("settings.connectors.catalog.protocolOpenApi")}</option>
                   <option value="mcp">{t("settings.connectors.catalog.protocolMcp")}</option>
+                  <option value="mcp_remote">
+                    {t("settings.connectors.catalog.protocolRemoteMcp")}
+                  </option>
+                  <option value="graphql">{t("settings.connectors.catalog.protocolGraphql")}</option>
+                  <option value="jsonrpc">{t("settings.connectors.catalog.protocolJsonrpc")}</option>
                 </select>
               </label>
               <label className="connector-catalog-filter">
@@ -812,8 +880,12 @@ export function ConnectorCatalogPanel({
           {catalog && catalog.connectors.length === 0 ? (
             <EmptyState
               icon={<Package size={20} />}
-              title={t("settings.connectors.catalog.empty")}
-              description={t("settings.connectors.catalog.description")}
+              title={
+                catalog.upgradeNotice
+                  ? t("settings.connectors.catalog.upgradeRequiredTitle")
+                  : t("settings.connectors.catalog.empty")
+              }
+              description={catalog.upgradeNotice ?? t("settings.connectors.catalog.description")}
             />
           ) : null}
 
@@ -856,8 +928,18 @@ export function ConnectorCatalogPanel({
                     .filter((v) => v.version !== latestVersion?.version)
                     .slice()
                     .reverse();
-                  const primaryProtocol = latestVersion?.protocol ?? "";
-                  const entryIsMcp = isMcpPackageProtocol(primaryProtocol);
+                  const entryBranch = latestVersion ? packageBranchKind(latestVersion) : "openapi3";
+                  const entryIsMcpStdio = entryBranch === "mcp_stdio";
+                  const entryProtocolLabel =
+                    entryBranch === "mcp_stdio"
+                      ? t("settings.connectors.catalog.protocolMcp")
+                      : entryBranch === "mcp_streamable_http"
+                        ? t("settings.connectors.catalog.protocolRemoteMcp")
+                        : entryBranch === "graphql"
+                          ? t("settings.connectors.catalog.protocolGraphql")
+                          : entryBranch === "jsonrpc"
+                            ? t("settings.connectors.catalog.protocolJsonrpc")
+                            : t("settings.connectors.catalog.protocolOpenApi");
                   const entryInstances = effectivePackageInstances.filter(
                     (inst) => inst.source === "official" && inst.id === entry.id,
                   );
@@ -880,18 +962,16 @@ export function ConnectorCatalogPanel({
                     <article key={entry.id} className="settings-provider-row connector-catalog-card">
                       <div className="connector-card-head">
                         <span
-                          className={`connector-icon-tile ${entryIsMcp ? "is-mcp" : "is-openapi"}`}
+                          className={`connector-icon-tile ${entryIsMcpStdio ? "is-mcp" : "is-openapi"}`}
                           aria-hidden="true"
                         >
-                          {entryIsMcp ? <Terminal size={17} /> : <Globe size={17} />}
+                          {entryIsMcpStdio ? <Terminal size={17} /> : <Globe size={17} />}
                         </span>
                         <div className="connector-card-title-group">
                           <div className="connector-card-title-row">
                             <strong>{entry.name}</strong>
-                            <Badge tone={entryIsMcp ? "accent" : "neutral"}>
-                              {entryIsMcp
-                                ? t("settings.connectors.catalog.protocolMcp")
-                                : t("settings.connectors.catalog.protocolOpenApi")}
+                            <Badge tone={entryIsMcpStdio ? "accent" : "neutral"}>
+                              {entryProtocolLabel}
                             </Badge>
                             {entryInstances.length > 0 ? (
                               <Badge tone="success">
@@ -1008,16 +1088,27 @@ export function ConnectorCatalogPanel({
             <div className="connector-installed-list">
               {packages.map((pkg) => {
                 const rowKey = `${pkg.source}/${pkg.id}@${pkg.version}`;
-                const isMcp = isMcpPackageProtocol(pkg.protocol);
+                const branch = packageBranchKind(pkg);
+                const isMcpStdio = branch === "mcp_stdio";
+                const protocolBadgeLabel =
+                  branch === "mcp_stdio"
+                    ? t("settings.connectors.catalog.protocolMcp")
+                    : branch === "mcp_streamable_http"
+                      ? t("settings.connectors.catalog.protocolRemoteMcp")
+                      : branch === "graphql"
+                        ? t("settings.connectors.catalog.protocolGraphql")
+                        : branch === "jsonrpc"
+                          ? t("settings.connectors.catalog.protocolJsonrpc")
+                          : t("settings.connectors.catalog.protocolOpenApi");
                 return (
                   <article key={rowKey} className="settings-provider-row connector-installed-card">
                     <div className="connector-installed-main">
                       <div className="connector-card-head">
                         <span
-                          className={`connector-icon-tile ${isMcp ? "is-mcp" : "is-openapi"}`}
+                          className={`connector-icon-tile ${isMcpStdio ? "is-mcp" : "is-openapi"}`}
                           aria-hidden="true"
                         >
-                          {isMcp ? <Terminal size={16} /> : <Globe size={16} />}
+                          {isMcpStdio ? <Terminal size={16} /> : <Globe size={16} />}
                         </span>
                         <div className="connector-card-title-group">
                           <div className="connector-card-title-row">
@@ -1027,8 +1118,8 @@ export function ConnectorCatalogPanel({
                             <Badge tone={pkg.source === "official" ? "accent" : "neutral"}>
                               {t(`settings.connectors.package.source_${pkg.source}`)}
                             </Badge>
-                            {isMcp ? <Badge tone="muted">MCP</Badge> : null}
-                            {!isMcp && pkg.authType ? (
+                            <Badge tone="muted">{protocolBadgeLabel}</Badge>
+                            {!isMcpStdio && pkg.authType ? (
                               <Badge tone="neutral">
                                 {t(`settings.connectors.auth.${pkg.authType}`, {
                                   defaultValue: pkg.authType,
@@ -1040,6 +1131,12 @@ export function ConnectorCatalogPanel({
                             {pkg.baseUrl ? (
                               <>
                                 <code>{pkg.baseUrl}</code>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            ) : null}
+                            {pkg.apiSchema ? (
+                              <>
+                                <code>{pkg.apiSchema}</code>
                                 <span aria-hidden="true">·</span>
                               </>
                             ) : null}

@@ -20,8 +20,12 @@ import {
   defaultPackageInstanceId,
   initialMcpConfigValues,
   isAnonymousPackageAuth,
-  isMcpPackageProtocol,
+  isGraphqlPackage,
+  isJsonrpcPackage,
+  isMcpStdioPackage,
+  isRemoteMcpPackage,
   isSupportedPackageAuth,
+  packageBranchKind,
   packageCredentialFields,
   packageRequiresBearerAuth,
   UNSUPPORTED_PACKAGE_AUTH_ERROR,
@@ -69,7 +73,12 @@ export function ConnectorPackageConfigureModal({
   onClose,
 }: ConnectorPackageConfigureModalProps) {
   const { t } = useTranslation();
-  const mcpPackage = isMcpPackageProtocol(pkg.protocol);
+  const branch = packageBranchKind(pkg);
+  const mcpPackage = isMcpStdioPackage(pkg);
+  const remoteMcpPackage = isRemoteMcpPackage(pkg);
+  const graphqlPackage = isGraphqlPackage(pkg.protocol);
+  const jsonrpcPackage = isJsonrpcPackage(pkg.protocol);
+  const simpleAuthOnly = remoteMcpPackage || graphqlPackage || jsonrpcPackage;
   const mcpSpec = mcpPackage ? (pkg.mcp ?? null) : null;
   const mcpSlots = mcpSpec?.credentials ?? [];
   const mcpHasCredentials = mcpSlots.length > 0;
@@ -86,8 +95,19 @@ export function ConnectorPackageConfigureModal({
   const unsupportedAuth = mcpPackage
     ? !mcpSpec
     : !isSupportedPackageAuth(pkg.authType) ||
+      (simpleAuthOnly && pkg.authType !== "none" && pkg.authType !== "bearer") ||
       (pkg.authType === "headers" && !fields.length);
   const isAnonymous = mcpPackage ? !mcpHasCredentials : isAnonymousPackageAuth(pkg.authType);
+  const protocolBadgeLabel =
+    branch === "mcp_stdio"
+      ? t("settings.connectors.catalog.protocolMcp")
+      : branch === "mcp_streamable_http"
+        ? t("settings.connectors.catalog.protocolRemoteMcp")
+        : branch === "graphql"
+          ? t("settings.connectors.catalog.protocolGraphql")
+          : branch === "jsonrpc"
+            ? t("settings.connectors.catalog.protocolJsonrpc")
+            : null;
 
   const [connectorId, setConnectorId] = useState(() =>
     existingInstance?.connectorId ?? defaultPackageInstanceId(pkg.id, existingConnectorIds),
@@ -280,7 +300,7 @@ export function ConnectorPackageConfigureModal({
                   {t(`settings.connectors.auth.${pkg.authType}`, { defaultValue: pkg.authType })}
                 </Badge>
               ) : null}
-              {mcpPackage ? <Badge tone="muted">MCP</Badge> : null}
+              {protocolBadgeLabel ? <Badge tone="muted">{protocolBadgeLabel}</Badge> : null}
             </div>
             <p className="settings-muted">
               {t(
@@ -289,6 +309,39 @@ export function ConnectorPackageConfigureModal({
                   : "settings.connectors.package.separationHint",
               )}
             </p>
+            {remoteMcpPackage ? (
+              <div className="settings-callout settings-section-stack">
+                <p className="settings-muted">
+                  {t("settings.connectors.package.remoteMcpAuthHint")}
+                </p>
+                {pkg.remoteMcp?.permissions?.length ? (
+                  <p className="settings-muted">
+                    {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                    {pkg.remoteMcp.permissions.join(", ")}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+            {graphqlPackage ? (
+              <div className="settings-callout">
+                <p className="settings-muted">
+                  {t(
+                    isAnonymous
+                      ? "settings.connectors.package.graphqlDynamicHint"
+                      : "settings.connectors.package.graphqlIntrospectionAuthHint",
+                  )}
+                </p>
+              </div>
+            ) : null}
+            {jsonrpcPackage && pkg.apiSchema ? (
+              <div className="settings-callout">
+                <p className="settings-muted">
+                  {t("settings.connectors.package.jsonrpcLocalSchemaHint", {
+                    schema: pkg.apiSchema,
+                  })}
+                </p>
+              </div>
+            ) : null}
             {mcpPackage && mcpSpec ? (
               <div className="settings-callout settings-section-stack">
                 <p className="settings-muted">
