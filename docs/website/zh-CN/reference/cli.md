@@ -149,6 +149,7 @@ holon (v0.61.0)
 │   ├── start    启动 Agent
 │   ├── stop     停止 Agent
 │   ├── delete   永久删除 Agent 及其数据
+│   ├── deletion-repair 检查或显式修复历史删除悬置
 │   ├── deletions 列出已停止的身份删除任务，或查看/重试保留的删除资源
 │   ├── abort    中止当前运行
 │   ├── reset-callback [兼容] 轮换 Agent 的外部触发器回调
@@ -365,7 +366,7 @@ holon agent delete reviewer --yes
 如果删除作业停在 `needs_attention` 或 `quarantined`，用
 `--resolve <DECISION>` 显式解决：
 
-- `abandon`：放弃本次删除，将身份恢复为 `Active`。
+- `abandon`：放弃本次删除，将身份恢复为 `Active`。仅能在不可逆清理边界之前使用。一旦清理已越过 `index`（进入 `home` 或 `finalize`），或运行时在作业仍处于 `index` 时已观察到私有历史清除证明，`abandon` 会被以 `409 Conflict`（`irreversible_cleanup_started`）拒绝，身份也永远不能恢复为 `Active`。越过该边界后，请查看 `required_input`：遇到 `retry_quarantined` 时执行 `--resolve retry-quarantined`，遇到 `repair_reconcile` 时执行 `holon agent deletion-repair`。
 - `quarantine-worktree`（需要 `--execution-root-id <ID>`）：保留文件与分支，在旧作业或
   删除完成后的残留上解决某个确切的阻塞注册。
 - `resume-workspace`（需要 `--expected-incarnation <N>`、`--deletion-id <JOB>` 与
@@ -433,7 +434,32 @@ holon agent deletions --resources --deletion-id <JOB> --incarnation <N> --retry-
 占用时序、登记路径及 `git worktree list --porcelain`。相同请求重放仅返回原决定；
 消费前证据变化会再次停住。请查删除状态确认是否完成。
 若 `workspace_resume.invalidated_at` 有值，则决定已失效，重放不能恢复本作业。
-如需重新发起删除，先用 `--resolve abandon` 放弃已停住的作业，将身份恢复为 `Active`。
+在不可逆清理边界之前，如需重新发起删除，先用 `--resolve abandon` 放弃已停住的作业，
+将身份恢复为 `Active`；越过该边界后，请改用 `holon agent deletion-repair <AGENT_ID>`
+检查。
+
+`holon agent deletion-repair <AGENT_ID>` 用于检查或修复历史删除悬置，例如不可逆清理
+边界之后仍停留在 `Active` 的身份，或可修复的已停止删除作业。不加 `--apply` 时，命令
+执行只读检查，并打印包含证据字段的诊断快照；在可安全修复时还会给出确认令牌：
+
+```bash
+# 1. 只读检查（打印当前证据与确认令牌）
+holon agent deletion-repair planner
+
+# 2. 使用检查返回的精确证据执行修复
+holon agent deletion-repair planner \
+  --apply \
+  --expected-incarnation 3 \
+  --deletion-id del_123 \
+  --observed-phase index \
+  --identity-revision 7 \
+  --job-revision 4 \
+  --evidence-revision 9 \
+  --evidence-hash sha256:... \
+  --confirmation-token repair_...
+```
+
+`--observed-phase` 接受 `fence`、`quiesce`、`ingress`、`scheduler`、`workspace`、`archive`、`index`、`home` 或 `finalize`。应用修复会将身份设为 `Deleting`，并把删除作业以当前阶段回到 `pending`，不会让阶段后退。修复永远不会恢复 `Active`，也不会绕过 Workspace 移交。证据发生变化（`stale_repair_evidence`）或仍有阻塞项（`deletion_repair_blocked`，例如存在活跃运行时、未结算的 Workspace 移交、残留任务或队列条目）时，修复会 fail-closed。在运行时存在状态不变的前提下，使用相同证据和令牌重复 `--apply` 是幂等的（`idempotent: true`）。
 
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
 持久化删除作业和幂等语义与 `DeleteAgent` 工具一致。若目标当前的 incarnation 与 `N`
@@ -1054,6 +1080,7 @@ WorkItem 状态，并返回对应的控制平面响应。
 
 ```bash
 holon timer create --after-ms 60000 --title "心跳" --instruction "执行心跳检查"
+holon timer create --at 2026-12-23T15:30:00Z --reason "跟进部署结果"
 holon timer list
 holon timer get <TIMER_ID>
 holon timer pause <TIMER_ID>
@@ -1062,19 +1089,31 @@ holon timer edit <TIMER_ID> --title "心跳（已更新）"
 holon timer cancel <TIMER_ID>
 ```
 
-`holon timer` 用于管理 Agent 的延时或周期性定时器。未指定 `--agent <AGENT>` 时，
-默认作用于当前配置的默认 Agent；在 Agent 模式下省略时指向声明的调用方，
-显式 `--agent <AGENT>` 仅选择目标而不改变调用方来源。
+`holon timer` 用于管理 Agent 的延时、绝对时间或周期性定时器。定时器命令遵循与其他
+命令一致的 peer 控制平面路由：代理模式之外未指定 `--agent <AGENT>` 时使用配置的默认
+Agent；代理模式下省略 `--agent` 会指向声明的调用方，显式 `--agent <AGENT>` 则指向
+该 Agent，且不改变调用方来源。
 `holon timer get <TIMER_ID> [--agent <AGENT>] [--output auto|json|text]` 通过
 `/agents/:agent_id/timers/:timer_id` 读取单个定时器，并返回与该 HTTP 路由一致的
 `TimerRecord` JSON（`--output auto` 在非 TTY 或 Agent 模式下输出紧凑 JSON，否则输出
 人类可读文本）。定时器不存在时以退出码 `1` 结束：JSON 输出模式（含 `--output auto`
 选择 JSON 时）在 stderr 输出结构化 `timer_not_found` 错误，而 `--output text` 与
 TTY 下的 `auto` 在 stderr 输出人类可读错误；畸形调用方上下文会在发送任何请求前
-fail-closed。
-创建时，`--title` 设置可选展示标签，
-`--instruction` 设置后续触发时投递的提示词（`--summary` 保留为 `--instruction`
-的旧别名）。`edit` 支持通过 `--title` / `--clear-title` 与 `--instruction` /
+fail-closed，并在 JSON 模式下输出 `invalid_caller_context`。
+
+在 `holon timer create` 上，需提供一种调度：`--after-ms <MS>`（别名
+`--duration-ms`）、`--at <RFC3339>`，或 `--calendar-expression <CRON>` 与
+`--timezone <TZ>`。`--at` 按 UTC 或显式偏移的 RFC3339 时间戳安排一次性定时器，时间
+必须位于未来。它不能与其他调度参数（`--after-ms`、`--every-ms` 或
+`--calendar-expression`）或 `--timezone` 同时使用。固定间隔定时器使用
+`--every-ms <MS>`，也可用 `--interval-ms`。`--title` 设置可选展示标签，
+`--instruction`（别名 `--reason`；`--summary` 仍为旧别名）设置定时器触发时投递的
+提示词。代理模式下创建的定时器使用调用方继承的权限，而不是假定为操作者权限；声明
+缺失或畸形时会在发送请求前失败。旧式 `holon timer --after-ms <MS>` 写法仍可用，
+但不接受 `--at`、`--title`、`--instruction`，也不接受 `create` 的别名
+（`--duration-ms`、`--interval-ms`、`--reason`）。
+
+`edit` 支持通过 `--title` / `--clear-title` 与 `--instruction` /
 `--clear-instruction` 就地修改内容，不影响调度周期或已入队的唤醒。
 
 与 `cancel` 一样，`pause` 和 `resume` 会将更新后的 `TimerRecord` 打印为 JSON。
