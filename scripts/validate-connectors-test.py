@@ -202,6 +202,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "moralis",
                             "near-jsonrpc",
                             "nodit",
+                            "notion",
                             "okx-mcp",
                             "playwright-mcp",
                             "slack",
