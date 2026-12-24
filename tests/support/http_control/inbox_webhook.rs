@@ -982,19 +982,10 @@ pub async fn inbox_webhook_agent_deletion_purges_ledger() -> Result<()> {
     let client = Client::new();
     let agent_id = "inbox-webhook-deletee";
 
-    // Create the target agent and a webhook binding with one queued event.
-    let created: Value = client
-        .post(format!("{base}/api/control/agents/{agent_id}/create"))
-        .bearer_auth(TOKEN)
-        .json(&json!({}))
-        .send()
-        .await?
-        .json()
-        .await?;
-    assert!(
-        created["receipt"].is_object(),
-        "agent creation failed: {created}"
-    );
+    // Create the target agent directly on the host: an HTTP creation would
+    // schedule an intro turn whose live execution blocks deletion admission
+    // with `unknown_execution` and races this ledger-focused test.
+    host.create_named_agent(agent_id, None).await?;
     let root = format!("{base}/api/control/agents/{agent_id}/inbox/webhooks");
     let ensured = expect_json(
         client
