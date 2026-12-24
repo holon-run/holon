@@ -407,3 +407,90 @@ fn rebuild_repairs_incomplete_projection_before_acknowledging_the_watermark() ->
     }
     Ok(())
 }
+
+#[test]
+fn rebuild_scan_defers_unmapped_fts_cleanup_to_rowid_repair_and_dedupes_search() -> Result<()> {
+    let directory = tempdir()?;
+    let mut index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
+    let doc = MemoryDocument {
+        source_ref: "message:unmapped-rebuild".into(),
+        source_kind: "message".into(),
+        scope_kind: "agent".into(),
+        workspace_id: None,
+        agent_id: AGENT_ID.into(),
+        source_path: None,
+        title: "unmapped fts rebuild target".into(),
+        body: "uniqueRebuildTokenAlpha searchable content".into(),
+        sanitized_excerpt: "uniqueRebuildTokenAlpha searchable content".into(),
+        updated_at: Utc::now(),
+        metadata: Value::Null,
+    };
+    index.upsert_document(&doc)?;
+    let key = document_key_for(AGENT_ID, "message:unmapped-rebuild");
+
+    // Drop the FTS rowid mapping while leaving the legacy FTS row in place.
+    index.connection.execute(
+        "DELETE FROM memory_documents_fts_rows WHERE document_key = ?1",
+        [&key],
+    )?;
+    let job = maintenance_test_job(&index, AGENT_ID, MEMORY_INDEX_REBUILD_PHASE_SCAN)?;
+    let (processed, used) =
+        index.apply_rebuild_scan_steps(&job, &[(doc.clone(), "cursor-1".into(), 0, 1)])?;
+    assert_eq!((processed, used), (1, 1));
+
+    // Before prune_repair runs, both the old unmapped FTS row and the fresh
+    // mapped FTS row exist in `memory_documents_fts`, and the repair sentinel
+    // is recorded in `memory_index_rebuild_seen`.
+    let fts_count_during_scan: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_documents_fts WHERE document_key = ?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fts_count_during_scan, 2);
+    let sentinel_present: bool = index.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_index_rebuild_seen
+             WHERE agent_id = ?1 AND generation = ?2 AND document_key = ?3)",
+        params![
+            job.agent_id,
+            job.generation,
+            MEMORY_INDEX_REBUILD_FTS_REPAIR_SENTINEL
+        ],
+        |row| row.get(0),
+    )?;
+    assert!(sentinel_present);
+
+    // Search must still deduplicate by `document_key` while the unmapped
+    // duplicate FTS row awaits `prune_rebuild_fts_repair_slice`.
+    let hits = index.search(
+        "uniqueRebuildTokenAlpha",
+        10,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source_ref, "message:unmapped-rebuild");
+
+    // Transition to PRUNE and drive bounded prune + rowid repair + cleanup.
+    index.update_rebuild_phase(&job, MEMORY_INDEX_REBUILD_PHASE_PRUNE)?;
+    for _ in 0..32 {
+        if !advance_existing_rebuild(&mut index, directory.path(), 4)? {
+            break;
+        }
+    }
+    assert!(index.rebuild_job(AGENT_ID)?.is_none());
+    let fts_count_after: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_documents_fts WHERE document_key = ?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fts_count_after, 1);
+    let seen_remaining: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_index_rebuild_seen",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(seen_remaining, 0);
+    Ok(())
+}

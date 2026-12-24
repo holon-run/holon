@@ -404,10 +404,13 @@ impl RuntimeHandle {
             candidate.starts_with(path)
                 || std::fs::canonicalize(candidate).is_ok_and(|actual| actual.starts_with(path))
         };
-        for other in db.execution_root_entries().latest_all()? {
-            if other.execution_root_id == root_id {
-                anyhow::ensure!(other == *root, "task worktree registration changed");
-            } else if other.removed_at.is_none() {
+        let current_root = db
+            .execution_root_entries()
+            .get(root_id)?
+            .context("task worktree registration missing")?;
+        anyhow::ensure!(current_root == *root, "task worktree registration changed");
+        for other in db.execution_root_entries().latest_all_file_roots()? {
+            if other.execution_root_id != root_id && !other.removed {
                 anyhow::ensure!(
                     !points_inside(&other.filesystem_path),
                     "competing execution root references the task worktree"

@@ -316,3 +316,65 @@ fn batched_purge_prepares_every_table_and_drains_without_rowid_fts_and_resumed_b
     })?;
     Ok(())
 }
+
+#[test]
+fn batch_private_history_verification_shares_auto_command_scan_and_preserves_outcomes() -> Result<()>
+{
+    let (_dir, db) = fixture()?;
+    let identity_c = AgentIdentityRecord::new(
+        "c",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    db.transaction(|tx| upsert_agent_identity_tx(tx, &identity_c))?;
+
+    for id in ["a", "b", "c"] {
+        insert_message(&db, id, &format!("msg-{id}"))?;
+        let rev = db.transaction(|tx| Ok(identity_tx(tx, id)?.revision))?;
+        db.agent_deletions().begin(id, rev, "test", false)?;
+        settle_execution(&db, id, 1, Utc::now())?;
+        purge_private_history(&db, id, 1, Utc::now())?;
+    }
+
+    // Inject an orphan automatic-command row naming only `b`, and re-insert
+    // private message residue only for `c`.
+    db.transaction(|tx| {
+        let dig = "a".repeat(64);
+        let payload_b = serde_json::json!({
+            "base": { "scopes": [{ "agent_id": "b", "identity_incarnation": 1 }] },
+            "final_descriptor": { "scopes": [{ "agent_id": "b", "identity_incarnation": 1 }] }
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO dispatch_memory_auto_commands(
+               command_nonce, base_command_digest, final_command_digest, metadata_digest, payload_json
+             ) VALUES ('orphan-b', ?1, ?1, ?1, ?2)",
+            rusqlite::params![dig, payload_b],
+        )?;
+        Ok(())
+    })?;
+    insert_message(&db, "c", "residue-c")?;
+
+    let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let outcomes = verify_private_history_cleared_batch(&db, &ids)?;
+    assert!(outcomes["a"].is_ok(), "clean agent a must pass");
+    let err_b = format!("{:#}", outcomes["b"].as_ref().unwrap_err());
+    assert!(
+        err_b.contains("automatic command history has no matching original ownership source"),
+        "mismatched agent b must fail closed: {err_b}"
+    );
+    let err_c = format!("{:#}", outcomes["c"].as_ref().unwrap_err());
+    let single_err_c = format!(
+        "{:#}",
+        assert_private_history_cleared(&db, "c").unwrap_err()
+    );
+    assert!(
+        err_c.contains("private history remains in ") && err_c == single_err_c,
+        "residue agent c must match single-agent failure ({single_err_c}): {err_c}"
+    );
+    Ok(())
+}

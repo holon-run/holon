@@ -978,52 +978,88 @@ fn historical_attempt_turn_abort_fence_and_scoped_projections_avoid_full_payload
     //    via `execution_protocol_attempts` (with `current_run_abort_intents` empty)
     //    must still fence that exact message while leaving unrelated inputs unfenced.
     f.db().transaction(|tx| {
-        tx.execute(
-            "INSERT INTO turn_records (
-                turn_id, agent_id, turn_index, terminal_kind, created_at, completed_at, payload_json
-             ) VALUES (?1, ?2, 99, 'aborted', ?3, ?3, ?4)",
-            params![
+        for (idx, turn_id, kind, reason, attempt_id, msg_id) in [
+            (
+                99i64,
                 "turn-hist-attempt-only",
-                f.scope.agent_id,
-                "2026-12-23T00:00:00Z",
-                serde_json::json!({
-                    "turn_id": "turn-hist-attempt-only",
-                    "agent_id": f.scope.agent_id,
-                    "turn_index": 99,
-                    "terminal": {
-                        "kind": "aborted",
-                        "reason": "operator_aborted",
-                        "completed_at": "2026-12-23T00:00:00Z",
-                        "duration_ms": 0
-                    },
-                    "input_message_ids": [],
-                    "tool_execution_ids": [],
-                    "produced_brief_ids": [],
-                    "created_at": "2026-12-23T00:00:00Z"
-                })
-                .to_string(),
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO execution_protocol_attempts (
-                agent_id, attempt_id, lifecycle_state, source_identity_json,
-                source_generation, payload_json
-             ) VALUES (?1, 'attempt-hist-live-msg', 'interrupted', '{}', 1, ?2)",
-            params![
-                f.scope.agent_id,
-                serde_json::json!({
-                    "turn_id": "turn-hist-attempt-only",
-                    "source_message_id": "msg-attached-via-attempt"
-                })
-                .to_string(),
-            ],
-        )?;
+                "aborted",
+                Some("operator_aborted"),
+                "attempt-hist-live-msg",
+                "msg-attached-via-attempt",
+            ),
+            (
+                100i64,
+                "turn-hist-attempt-second",
+                "interrupted",
+                Some("operator_aborted"),
+                "attempt-hist-live-msg-2",
+                "msg-attached-via-attempt-2",
+            ),
+            (
+                101i64,
+                "turn-hist-normal-completed",
+                "completed",
+                None,
+                "attempt-hist-completed-msg",
+                "msg-completed-normal",
+            ),
+        ] {
+            tx.execute(
+                "INSERT INTO turn_records (
+                    turn_id, agent_id, turn_index, terminal_kind, created_at, completed_at, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                params![
+                    turn_id,
+                    f.scope.agent_id,
+                    idx,
+                    kind,
+                    "2026-12-23T00:00:00Z",
+                    serde_json::json!({
+                        "turn_id": turn_id,
+                        "agent_id": f.scope.agent_id,
+                        "turn_index": idx,
+                        "terminal": {
+                            "kind": kind,
+                            "reason": reason,
+                            "completed_at": "2026-12-23T00:00:00Z",
+                            "duration_ms": 0
+                        },
+                        "input_message_ids": [],
+                        "tool_execution_ids": [],
+                        "produced_brief_ids": [],
+                        "created_at": "2026-12-23T00:00:00Z"
+                    })
+                    .to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO execution_protocol_attempts (
+                    agent_id, attempt_id, lifecycle_state, source_identity_json,
+                    source_generation, payload_json
+                 ) VALUES (?1, ?2, 'interrupted', '{}', 1, ?3)",
+                params![
+                    f.scope.agent_id,
+                    attempt_id,
+                    serde_json::json!({
+                        "turn_id": turn_id,
+                        "source_message_id": msg_id
+                    })
+                    .to_string(),
+                ],
+            )?;
+        }
         Ok(())
     })?;
     assert_eq!(f.count("current_run_abort_intents")?, 0);
     assert!(f
         .db()
         .operator_aborted_input(&f.scope.agent_id, "msg-attached-via-attempt")?);
+    assert!(f
+        .db()
+        .operator_aborted_input(&f.scope.agent_id, "msg-attached-via-attempt-2")?);
+    assert!(!f
+        .db()
+        .operator_aborted_input(&f.scope.agent_id, "msg-completed-normal")?);
     assert!(!f
         .db()
         .operator_aborted_input(&f.scope.agent_id, "msg-never-aborted")?);

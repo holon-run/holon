@@ -820,6 +820,88 @@ pub(crate) fn assert_private_history_cleared(db: &RuntimeDb, agent_id: &str) -> 
     })
 }
 
+/// Verify `assert_private_history_cleared_tx` across a batch of candidate agent
+/// IDs under one shared read snapshot, scanning `dispatch_memory_auto_commands`
+/// at most once for the whole batch instead of once per agent.
+pub(crate) fn verify_private_history_cleared_batch(
+    db: &RuntimeDb,
+    agent_ids: &[String],
+) -> Result<std::collections::BTreeMap<String, Result<()>>> {
+    if agent_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    db.with_read(|connection| {
+        let tx = connection.transaction()?;
+        verify_private_history_cleared_batch_tx(&tx, agent_ids)
+    })
+}
+
+pub(crate) fn verify_private_history_cleared_batch_tx(
+    tx: &Transaction<'_>,
+    agent_ids: &[String],
+) -> Result<std::collections::BTreeMap<String, Result<()>>> {
+    let mut outcomes = std::collections::BTreeMap::new();
+    if agent_ids.len() == 1 {
+        let id = &agent_ids[0];
+        outcomes.insert(id.clone(), assert_private_history_cleared_tx(tx, id));
+        return Ok(outcomes);
+    }
+
+    // Check cheap per-agent identity/proof prerequisites first so we only scan
+    // `dispatch_memory_auto_commands` if at least two candidates actually reach
+    // `assert_safe_ownership_tx`.
+    let mut proof_ready_ids = Vec::with_capacity(agent_ids.len());
+    for agent_id in agent_ids {
+        if outcomes.contains_key(agent_id) {
+            continue;
+        }
+        let precheck = (|| -> Result<()> {
+            let identity = identity_tx(tx, agent_id)?;
+            fenced_identity_tx(tx, agent_id, identity.incarnation)?;
+            let proof =
+                proof_tx(tx, agent_id)?.context("private history cleanup proof is missing")?;
+            ensure!(
+                proof.incarnation == identity.incarnation && proof.settled && proof.purged,
+                "private history cleanup proof is stale or incomplete"
+            );
+            Ok(())
+        })();
+        match precheck {
+            Ok(()) => proof_ready_ids.push(agent_id.clone()),
+            Err(err) => {
+                outcomes.insert(agent_id.clone(), Err(err));
+            }
+        }
+    }
+
+    let precomputed_auto = if proof_ready_ids.len() >= 2 {
+        Some(precompute_auto_side_mismatches_tx(tx))
+    } else {
+        None
+    };
+
+    for agent_id in proof_ready_ids {
+        let res = match &precomputed_auto {
+            Some(Ok(mismatched_agents)) => assert_private_history_cleared_after_proof_tx(
+                tx,
+                &agent_id,
+                Some(mismatched_agents),
+            ),
+            Some(Err(sql_error_message)) => {
+                // Fail closed if `dispatch_memory_auto_commands` has malformed JSON
+                // or raised a storage error during the batch scan. Re-run the
+                // single-agent path so error classification (`rusqlite::Error` vs
+                // ownership assertion) stays identical to `assert_private_history_cleared_tx`.
+                let _ = sql_error_message;
+                assert_private_history_cleared_after_proof_tx(tx, &agent_id, None)
+            }
+            None => assert_private_history_cleared_after_proof_tx(tx, &agent_id, None),
+        };
+        outcomes.insert(agent_id, res);
+    }
+    Ok(outcomes)
+}
+
 /// Reincarnation must call this inside its identity replacement writer transaction.
 /// A completed legacy job alone is not proof that content was erased.
 pub(crate) fn assert_private_history_cleared_tx(
@@ -833,7 +915,15 @@ pub(crate) fn assert_private_history_cleared_tx(
         proof.incarnation == identity.incarnation && proof.settled && proof.purged,
         "private history cleanup proof is stale or incomplete"
     );
-    assert_safe_ownership_tx(tx, agent_id)?;
+    assert_private_history_cleared_after_proof_tx(tx, agent_id, None)
+}
+
+fn assert_private_history_cleared_after_proof_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    assert_safe_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     assert_search_schema_tx(tx)?;
     for (table, owner) in PRIVATE_TABLES {
         if table_exists(tx, table)?
@@ -1071,11 +1161,20 @@ fn unclassified_ownership_schema(tx: &Transaction<'_>) -> Result<Vec<(String, Ve
 }
 
 fn assert_safe_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id, true).map_err(mark_ownership_assert)
+    assert_safe_ownership_with_auto_cache_tx(tx, agent_id, None)
+}
+
+fn assert_safe_ownership_with_auto_cache_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    assert_safe_ownership_inner(tx, agent_id, true, precomputed_auto_mismatches)
+        .map_err(mark_ownership_assert)
 }
 
 fn assert_safe_ownership_without_commands_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id, false).map_err(mark_ownership_assert)
+    assert_safe_ownership_inner(tx, agent_id, false, None).map_err(mark_ownership_assert)
 }
 
 /// Mark an ownership invariant violation, but keep a storage/IO failure on the
@@ -1096,9 +1195,10 @@ fn assert_safe_ownership_inner(
     tx: &Transaction<'_>,
     agent_id: &str,
     check_commands: bool,
+    precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
     if check_commands {
-        assert_command_ownership_tx(tx, agent_id)?;
+        assert_command_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     }
     if table_exists(tx, "source_revision_repair_block_sources")? {
         ensure!(
@@ -1748,7 +1848,37 @@ fn assert_child_receipt_owner_tx(
     Ok(())
 }
 
-fn assert_command_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+fn precompute_auto_side_mismatches_tx(
+    tx: &Transaction<'_>,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut mismatched_agents = std::collections::BTreeSet::new();
+    if !table_exists(tx, "input_mutation_receipts")?
+        || !table_exists(tx, "dispatch_memory_auto_commands")?
+    {
+        return Ok(mismatched_agents);
+    }
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT json_extract(s.value, '$.agent_id')
+         FROM dispatch_memory_auto_commands a
+         LEFT JOIN input_mutation_receipts r USING(command_nonce),
+              json_each(a.payload_json, '$.base.scopes') s
+         WHERE (r.command_nonce IS NULL
+            OR json(json_extract(a.payload_json, '$.base.scopes')) IS NOT json(r.scopes_json)
+            OR json(json_extract(a.payload_json, '$.final_descriptor.scopes')) IS NOT json(r.scopes_json))
+           AND json_type(s.value, '$.agent_id') = 'text'",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        mismatched_agents.insert(row?);
+    }
+    Ok(mismatched_agents)
+}
+
+fn assert_command_ownership_with_auto_cache_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
     if !table_exists(tx, "input_mutation_receipts")? {
         return Ok(());
     }
@@ -1775,21 +1905,24 @@ fn assert_command_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(
             .context("shared command history requires explicit ownership resolution")?;
     }
     if table_exists(tx, "dispatch_memory_auto_commands")? {
-        let auto_side_mismatch = exists(
-            tx,
-            "WITH matching_auto AS MATERIALIZED (
-               SELECT command_nonce, payload_json
-               FROM dispatch_memory_auto_commands a
-               WHERE EXISTS(SELECT 1 FROM json_each(a.payload_json,'$.base.scopes') s
-                         WHERE json_extract(s.value,'$.agent_id') = ?1)
-             )
-             SELECT EXISTS(SELECT 1 FROM matching_auto a
-               LEFT JOIN input_mutation_receipts r USING(command_nonce)
-               WHERE r.command_nonce IS NULL
-                  OR json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
-                  OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json))",
-            agent_id,
-        )?;
+        let auto_side_mismatch = match precomputed_auto_mismatches {
+            Some(mismatched_agents) => mismatched_agents.contains(agent_id),
+            None => exists(
+                tx,
+                "WITH matching_auto AS MATERIALIZED (
+                   SELECT command_nonce, payload_json
+                   FROM dispatch_memory_auto_commands a
+                   WHERE EXISTS(SELECT 1 FROM json_each(a.payload_json,'$.base.scopes') s
+                             WHERE json_extract(s.value,'$.agent_id') = ?1)
+                 )
+                 SELECT EXISTS(SELECT 1 FROM matching_auto a
+                   LEFT JOIN input_mutation_receipts r USING(command_nonce)
+                   WHERE r.command_nonce IS NULL
+                      OR json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
+                      OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json))",
+                agent_id,
+            )?,
+        };
         let receipt_side_mismatch =
             !auto_side_mismatch && exists(tx, AUTO_COMMAND_RECEIPT_SIDE_MISMATCH_SQL, agent_id)?;
         ensure!(
