@@ -214,7 +214,13 @@ async fn preparation_miss_preserves_original_deletion_cleanup() -> Result<()> {
     let home = tempdir()?;
     let runtime = runtime(home.path())?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let identity = root.identity.as_ref().unwrap();
+    let mut identity = root.identity.as_ref().unwrap().as_ref().clone();
+    identity.kind = crate::types::AgentKind::Named;
+    runtime
+        .inner
+        .runtime_db
+        .agent_identities()
+        .upsert(&identity)?;
     let mut reservation = runtime.inner.mutation_owner.reserve().await?;
     reservation.begin(crate::ids::audit_event_id())?;
     let (deleting, _, _) = runtime.inner.runtime_db.agent_deletions().begin(

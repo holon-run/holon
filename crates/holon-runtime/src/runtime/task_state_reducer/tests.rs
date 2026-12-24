@@ -678,11 +678,13 @@ fn original_v81_concurrent_terminal_boundary(original: &RuntimeFixture) -> Resul
             .collect::<Vec<_>>()
             .join(",");
         connection.execute(&format!("DELETE FROM {table}"), [])?;
-        // v82/v84 fixed-boundary markers did not exist in this actual v81
-        // database. Copying only those markers would suppress migration
-        // capture while their new continuity/eligibility tables are absent.
+        // v82/v84 fixed-boundary markers and post-v81 private birth sequence
+        // domains did not exist in this actual v81 database. Copying them
+        // would suppress migration capture or inject post-v152 sequence keys.
         let before_cutover = if table == "runtime_metadata" {
             " WHERE key NOT IN ('episode_continuity/v1/upgrade_boundary','input_evidence/v1/fixed_upgrade')"
+        } else if table == "runtime_sequences" {
+            " WHERE domain NOT IN ('task_birth','input_evidence_birth')"
         } else {
             ""
         };
@@ -1286,6 +1288,14 @@ async fn terminal_publication_is_fenced_by_owner_incarnation() {
         })
         .unwrap();
         if let Some((status, incarnation)) = replacement {
+            if incarnation != owner.incarnation {
+                db.transaction(|tx| {
+                    crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                        tx, "default",
+                    )
+                })
+                .unwrap();
+            }
             owner.status = status;
             owner.incarnation = incarnation;
             owner.revision += 1;
@@ -1333,6 +1343,14 @@ async fn enqueue_baseline_refresh_requires_current_owner_incarnation() {
         let before = runtime.agent_state().await.unwrap();
         let db = &runtime.inner.runtime_db;
         let mut owner = db.agent_identities().latest("default").unwrap().unwrap();
+        if incarnation != owner.incarnation {
+            db.transaction(|tx| {
+                crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                    tx, "default",
+                )
+            })
+            .unwrap();
+        }
         owner.status = status;
         owner.incarnation = incarnation;
         owner.revision += 1;

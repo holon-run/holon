@@ -790,7 +790,7 @@ async fn deletion_pipeline_aborts_pending_queue_entries() {
     // Create a public self-owned agent with queued entries.
     let agent = AgentIdentityRecord::new(
         "delete-queue-me",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,

@@ -505,12 +505,17 @@ async fn accepted_binding_updates_only_existing_metadata_under_parent_cleanup_an
 ) -> Result<()> {
     for lost_publication in [false, true] {
         let f = fixture().await?;
-        let identity = f
+        let mut identity = f
             .runtime
             .runtime_db()
             .agent_identities()
             .latest(f.runtime.instance_agent_id())?
             .context("original identity missing")?;
+        identity.kind = AgentKind::Named;
+        f.runtime
+            .runtime_db()
+            .agent_identities()
+            .upsert(&identity)?;
         // Begin the real deletion metadata, then exercise the exact ParentCleanup
         // fence mode as a DB actor fixture. This does not grant its admission or
         // claim that a live active Task passes the idle ParentCleanup selector.

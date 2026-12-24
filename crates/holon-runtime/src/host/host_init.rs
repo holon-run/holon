@@ -936,18 +936,15 @@ mod startup_observation_tests {
 
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        // Seed a current DB, then rewind the latest migration so reopening
-        // triggers a real cross-version backup + single migration step.
+        // Seed the actual prior schema so reopening triggers a real
+        // cross-version backup + single migration step.
         let latest_version = crate::runtime_db::migrations::max_known_migration_version();
         {
-            let db = RuntimeDb::open_and_migrate(
-                config.runtime_db_path(),
-                config.runtime_db_lock_path(),
-            )?;
-            db.connection()?.execute(
-                "DELETE FROM schema_migrations WHERE version = ?1",
-                [latest_version],
-            )?;
+            if let Some(parent) = config.runtime_db_path().parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
+            crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
         }
 
         let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -1578,17 +1575,22 @@ mod startup_observation_tests {
             host.shutdown().await?;
         }
 
-        // 3. Cross-version upgrade needed: rewind latest migration -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+        // 3. Cross-version upgrade needed: start from the actual prior schema -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
         {
+            let upgrade_home = tempfile::tempdir()?;
+            fs::write(
+                upgrade_home.path().join("config.json"),
+                r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":12,"preparation_max_connections":3}}}"#,
+            )?;
+            let mut config = AppConfig::load_with_home(Some(upgrade_home.path().to_path_buf()))?;
+            config.workspace_dir = upgrade_home.path().join("workspace");
+            fs::create_dir_all(&config.workspace_dir)?;
             {
-                let db = RuntimeDb::open_and_migrate(
-                    config.runtime_db_path(),
-                    config.runtime_db_lock_path(),
-                )?;
-                let conn = db.connection()?;
-                conn.execute_batch(
-                    "DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations);",
-                )?;
+                if let Some(parent) = config.runtime_db_path().parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
+                crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
             }
             let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
             let startup = StartupObservation::with_id("startup-handoff-upgrade".into());
@@ -1860,20 +1862,19 @@ mod startup_observation_tests {
             let home = tempfile::tempdir()?;
             let config = test_config(&home)?;
             let latest_version = crate::runtime_db::migrations::max_known_migration_version();
-            {
-                let db = RuntimeDb::open_and_migrate(
-                    config.runtime_db_path(),
-                    config.runtime_db_lock_path(),
-                )?;
-                db.connection()?.execute_batch(
-                    "DROP TRIGGER IF EXISTS transcript_tool_result_refs_insert;
-                     DROP TRIGGER IF EXISTS transcript_tool_result_refs_update;
-                     DROP TRIGGER IF EXISTS transcript_tool_result_refs_delete;
-                     DROP TABLE IF EXISTS transcript_tool_result_refs_backfill;
-                     DROP TABLE IF EXISTS transcript_tool_result_refs;
-                     DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations);",
-                )?;
-            }
+            let schema_before: Vec<(String, String, Option<String>)> = {
+                if let Some(parent) = config.runtime_db_path().parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
+                crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
+                let mut stmt =
+                    conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
 
             let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
             let startup_fail = StartupObservation::with_id("startup-backup-verify-fail".into());
@@ -1918,13 +1919,12 @@ mod startup_observation_tests {
                         r.get(0)
                     })?;
                 assert_eq!(max_ver, latest_version - 1);
-                let table_exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
-                      AND name = 'transcript_tool_result_refs')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                assert!(!table_exists);
+                let mut stmt =
+                    conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?;
+                let schema_after: Vec<(String, String, Option<String>)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(schema_after, schema_before);
             }
 
             // Independent restart without fault succeeds cleanly with 1 backup, 1 migration, 0 host_init DB opens.

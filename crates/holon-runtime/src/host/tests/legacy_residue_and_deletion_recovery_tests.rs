@@ -400,7 +400,7 @@ async fn deletion_coordinator_terminalizes_open_work_items() {
     let (_home, host) = test_host();
     let agent = AgentIdentityRecord::new(
         "delete-work",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -416,7 +416,31 @@ async fn deletion_coordinator_terminalizes_open_work_items() {
         .insert_new(&work_item)
         .unwrap();
 
+    let now = Utc::now();
+    let terminal = crate::types::TurnTerminalRecord {
+        turn_id: "turn-settled-delete-work".into(),
+        turn_index: 1,
+        kind: crate::types::TurnTerminalKind::Completed,
+        reason: None,
+        last_assistant_message: None,
+        no_brief_reason: None,
+        checkpoint: None,
+        completed_at: now,
+        duration_ms: 1,
+    };
+    let mut turn = crate::types::TurnRecord::new("delete-work", "turn-settled-delete-work", 1);
+    turn.current_work_item_id = Some(work_item.id.clone());
+    turn.terminal = Some(crate::types::TurnTerminalSummary::from_terminal(&terminal));
+    host.runtime_db()
+        .transaction(|tx| {
+            crate::runtime_db::repositories::upsert_turn_record_tx(tx, &turn).map(|_| ())
+        })
+        .unwrap();
+
     let mut state = AgentState::new("delete-work");
+    state.turn_index = 1;
+    state.current_turn_id = Some(terminal.turn_id.clone());
+    state.last_turn_terminal = Some(terminal);
     state.current_work_item_id = Some(work_item.id.clone());
     state.current_turn_work_item_id = Some(work_item.id.clone());
     host.runtime_db()
@@ -776,7 +800,7 @@ async fn deletion_coordinator_resumes_from_persisted_phase() {
     // Create a public self-owned agent.
     let agent = AgentIdentityRecord::new(
         "resume-me",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -850,7 +874,7 @@ async fn deletion_cascade_supervised_children_respects_canonical_supervision_and
     // Create parent agent with canonical independent relations.
     let parent = AgentIdentityRecord::new(
         parent_id,
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,

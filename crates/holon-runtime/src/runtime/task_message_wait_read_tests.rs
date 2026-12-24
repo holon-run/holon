@@ -776,6 +776,7 @@ async fn actual_unbound_message_wait_creator_preserves_partial_contract_through_
     let resource_refresh = runtime.hold_resource_refresh_for_test().await?;
     deny_body_tables(runtime)?;
     for case in [
+        "missing_compact_marker",
         "missing_obligation",
         "missing_generation",
         "wrong_obligation",
@@ -786,19 +787,36 @@ async fn actual_unbound_message_wait_creator_preserves_partial_contract_through_
         let mut candidate = original.clone();
         let detail = candidate.detail.as_mut().unwrap().as_object_mut().unwrap();
         match case {
+            "missing_compact_marker" => {
+                detail.remove("task_rejoin");
+            }
             "missing_obligation" => {
+                detail.remove("task_rejoin");
                 detail.remove("rejoin_obligation_id");
+                detail.insert("rejoin_generation".into(), serde_json::json!(1));
             }
             "missing_generation" => {
+                detail.remove("task_rejoin");
+                detail.insert(
+                    "rejoin_obligation_id".into(),
+                    serde_json::json!(original.id),
+                );
                 detail.remove("rejoin_generation");
             }
             "wrong_obligation" => {
+                detail.remove("task_rejoin");
                 detail.insert(
                     "rejoin_obligation_id".into(),
                     serde_json::json!("foreign-task"),
                 );
+                detail.insert("rejoin_generation".into(), serde_json::json!(1));
             }
             "zero_generation" => {
+                detail.remove("task_rejoin");
+                detail.insert(
+                    "rejoin_obligation_id".into(),
+                    serde_json::json!(original.id),
+                );
                 detail.insert("rejoin_generation".into(), serde_json::json!(0));
             }
             "null_parent" => {

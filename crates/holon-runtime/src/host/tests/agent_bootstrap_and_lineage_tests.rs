@@ -72,7 +72,7 @@ async fn operator_agent_tree_nests_lineage_and_hides_deleted_agents() {
     host.spawn_public_named_agent(
         parent,
         "gone-bot",
-        Some("temporary work".into()),
+        None,
         AuthorityClass::OperatorInstruction,
         None,
         inherited_model_resolution("anthropic", "claude-sonnet-4-6"),

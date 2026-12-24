@@ -385,15 +385,11 @@ async fn real_turnless_command_terminal_retains_result_fence() {
         )
         .await
         .unwrap();
-    assert!(task
-        .detail
-        .as_ref()
-        .unwrap()
-        .get("parent_turn_id")
-        .is_none());
-    let generation = task.detail.as_ref().unwrap()["rejoin_generation"]
-        .as_u64()
-        .unwrap();
+    let detail = task.detail.as_ref().unwrap();
+    assert!(detail.get("parent_turn_id").is_none());
+    assert!(detail.get("rejoin_obligation_id").is_none());
+    assert!(detail.get("rejoin_generation").is_none());
+    let generation = TaskRecord::creator_generation(&task.id, detail).unwrap();
     let creation_fence = task.rejoin_fence().unwrap();
     assert_eq!(
         creation_fence.source,
@@ -471,7 +467,14 @@ async fn real_turnless_command_terminal_retains_result_fence() {
         metadata["task_detail"]["result_execution_turn_id"],
         result.turn_id.as_deref().unwrap()
     );
-    assert_eq!(metadata["task_detail"]["rejoin_generation"], generation);
+    assert!(metadata["task_detail"]
+        .get("rejoin_obligation_id")
+        .is_none());
+    assert!(metadata["task_detail"].get("rejoin_generation").is_none());
+    assert_eq!(
+        TaskRecord::creator_generation(&task.id, &metadata["task_detail"]),
+        Some(generation)
+    );
     let settlement = runtime
         .runtime_db()
         .task_result_settlements()
@@ -670,13 +673,13 @@ async fn real_command_terminal_preserves_creation_fence_and_wait_reentry() {
             metadata["task_detail"]["parent_turn_id"],
             creation_fence.source.parent_turn_id().unwrap()
         );
+        assert!(metadata["task_detail"]
+            .get("rejoin_obligation_id")
+            .is_none());
+        assert!(metadata["task_detail"].get("rejoin_generation").is_none());
         assert_eq!(
-            metadata["task_detail"]["rejoin_obligation_id"],
-            creation_fence.obligation_id
-        );
-        assert_eq!(
-            metadata["task_detail"]["rejoin_generation"],
-            creation_fence.generation
+            TaskRecord::creator_generation(&created.id, &metadata["task_detail"]),
+            Some(creation_fence.generation)
         );
         let settlement = runtime
             .runtime_db()
