@@ -31,22 +31,32 @@ SELECT EXISTS(
            OR EXISTS(SELECT 1 FROM json_each(t.payload_json,'$.input_message_ids')
                      WHERE value=?2)))";
 
-/// Drives from `idx_turn_records_operator_abort_candidates` via `CROSS JOIN` so
-/// agents with zero operator-aborted/corrupt turns perform one empty B-tree
-/// probe instead of scanning all `turn_records` and `execution_protocol_attempts`.
+/// Materializes `idx_turn_records_operator_abort_candidates` once per check so:
+/// - agents with zero operator-aborted/corrupt turns perform one empty B-tree
+///   probe and return `0` without touching `execution_protocol_attempts`;
+/// - agents with `K >= 1` historical operator-aborted turns scan
+///   `execution_protocol_attempts` at most once (filtering by
+///   `source_message_id = ?2` first) instead of `K` nested-loop passes.
 pub(super) const HISTORICAL_ABORTED_ATTEMPT_TURN_SQL: &str = "
-SELECT EXISTS(
-    SELECT 1 FROM turn_records t
-    CROSS JOIN execution_protocol_attempts a
-      ON a.agent_id=t.agent_id
+WITH aborted_turns AS MATERIALIZED (
+    SELECT t.turn_id
+    FROM turn_records t
     WHERE t.agent_id=?1
       AND CASE WHEN json_valid(t.payload_json)
           THEN json_extract(t.payload_json,'$.terminal.reason')='operator_aborted'
             AND json_extract(t.payload_json,'$.terminal.kind') IN ('interrupted','aborted')
           ELSE 1 END
       AND json_extract(t.payload_json,'$.terminal.reason')='operator_aborted'
-      AND json_extract(a.payload_json,'$.turn_id')=t.turn_id
-      AND json_extract(a.payload_json,'$.source_message_id')=?2)";
+)
+SELECT CASE
+    WHEN NOT EXISTS (SELECT 1 FROM aborted_turns) THEN 0
+    ELSE EXISTS (
+        SELECT 1 FROM execution_protocol_attempts a
+        WHERE a.agent_id=?1
+          AND json_extract(a.payload_json,'$.source_message_id')=?2
+          AND json_extract(a.payload_json,'$.turn_id') IN (SELECT turn_id FROM aborted_turns)
+    )
+END";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CurrentRunAbortIntent {

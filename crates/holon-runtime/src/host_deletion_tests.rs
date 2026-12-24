@@ -2472,3 +2472,97 @@ async fn explicit_archive_omits_pending_artifacts_and_queue_rows() -> Result<()>
     );
     Ok(())
 }
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn home_linked_checkout_and_failed_completed_cleanup_repair_park_for_attention() -> Result<()>
+{
+    let fixture = provider_test_config(Some("dummy-token"));
+    let host = RuntimeHost::new(fixture.config)?;
+    host.default_runtime().await?;
+
+    // 1. A `.git` file inside `tmp/` (possible linked checkout) must park in
+    //    `NeedsAttention` on the first `Home` failure rather than retrying 50x.
+    let home_blocked_id = "home-linked-checkout-parks";
+    host.create_public_named_agent_with_name(
+        home_blocked_id,
+        None,
+        None,
+        None,
+        None,
+        AgentBootstrapExecution::Inline,
+        true,
+    )
+    .await?;
+    let tmp_checkout = host.agent_data_dir(home_blocked_id).join("tmp/linked");
+    fs::create_dir_all(&tmp_checkout)?;
+    fs::write(tmp_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n")?;
+
+    let (_, job, _) = host
+        .begin_public_agent_deletion(home_blocked_id, false, "test")
+        .await?;
+    let err = host.execute_deletion_job(job).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("possible linked checkout"),
+        "{err:#}"
+    );
+    let parked_home = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(home_blocked_id)?
+        .expect("parked home deletion job");
+    assert_eq!(parked_home.phase, AgentDeletionPhase::Home);
+    assert_eq!(parked_home.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(parked_home.attempts, 1);
+
+    // 2. An unverified Completed `CleanupRepair` job whose private-history
+    //    verification still fails must park in `NeedsAttention` instead of
+    //    staying `Completed` without `residue_verified_at` and re-scanning forever.
+    let repair_id = "completed-repair-residue-parks";
+    host.create_public_named_agent_with_name(
+        repair_id,
+        None,
+        None,
+        None,
+        None,
+        AgentBootstrapExecution::Inline,
+        true,
+    )
+    .await?;
+    let (_, initial_job, _) = host
+        .begin_public_agent_deletion(repair_id, false, "test")
+        .await?;
+    host.execute_deletion_job(initial_job).await?;
+    host.runtime_db()
+        .agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(repair_id))?;
+    let scan_created = host.scan_legacy_deletion_residue_batch().await?;
+    assert_eq!(scan_created.created, 1);
+    let repair_job = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(repair_id)?
+        .expect("cleanup repair job");
+    assert_eq!(repair_job.mode, AgentDeletionMode::CleanupRepair);
+    host.execute_deletion_job(repair_job).await?;
+
+    // Re-inject residue before the marker-less Completed `CleanupRepair` is
+    // verified by the residue scanner.
+    host.runtime_db()
+        .agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(repair_id))?;
+    while host
+        .scan_legacy_deletion_residue_batch()
+        .await?
+        .cursor
+        .is_some()
+    {}
+    let _ = host.scan_legacy_deletion_residue_batch().await?;
+    let parked_repair = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(repair_id)?
+        .expect("parked cleanup repair job");
+    assert_eq!(parked_repair.status, AgentDeletionStatus::NeedsAttention);
+    Ok(())
+}

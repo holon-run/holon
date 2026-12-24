@@ -90,6 +90,7 @@ pub const MEMORY_INDEX_REBUILD_PHASE_FINALIZE_COMMIT: &str = "finalize_commit";
 const MEMORY_INDEX_MAINTENANCE_BATCH: usize = 64;
 
 const MEMORY_INDEX_MAINTENANCE_SLICE_TIME: Duration = Duration::from_millis(25);
+const MEMORY_INDEX_REBUILD_FTS_REPAIR_SENTINEL: &str = "__fts_repair_needed__";
 
 const MEMORY_INDEX_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -384,6 +385,30 @@ fn mark_document_seen_in_active_rebuild_tx(
 }
 
 fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Result<()> {
+    delete_fts_document_tx(connection, &document_key(document))?;
+    write_document_and_fts_projection_tx(connection, document)
+}
+
+/// Rebuild scan variant that avoids the unindexed `DELETE FROM memory_documents_fts
+/// WHERE document_key = ?1` full-table scan while holding a maintenance writer
+/// turn. Returns `true` when an existing document lacked a valid mapped FTS
+/// rowid, signaling that `prune_rebuild_fts_repair_slice` must sweep unmapped
+/// duplicate FTS rows in bounded `rowid` slices.
+fn upsert_document_for_rebuild_scan_tx(
+    connection: &Connection,
+    document: &MemoryDocument,
+) -> Result<bool> {
+    let key = document_key(document);
+    let projection_was_known = projection_was_known_tx(connection, &key)?;
+    let removed_mapped_row = delete_mapped_fts_document_tx(connection, &key)?;
+    write_document_and_fts_projection_tx(connection, document)?;
+    Ok(projection_was_known && !removed_mapped_row)
+}
+
+fn write_document_and_fts_projection_tx(
+    connection: &Connection,
+    document: &MemoryDocument,
+) -> Result<()> {
     let metadata_json = serde_json::to_string(&document.metadata)?;
     let hash = projection_hash(document)?;
     let document_key = document_key(document);
@@ -394,7 +419,6 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
         .source_path
         .as_ref()
         .map(|path| path.display().to_string());
-    delete_fts_document_tx(connection, &document_key)?;
     connection.execute(
         r#"
         INSERT INTO memory_documents (
@@ -445,6 +469,44 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
     Ok(())
 }
 
+fn upsert_document_if_needed_for_rebuild_scan_tx(
+    connection: &Connection,
+    document: &MemoryDocument,
+) -> Result<bool> {
+    let hash = projection_hash(document)?;
+    let document_key = document_key(document);
+    let existing_state = connection
+        .query_row(
+            "SELECT content_hash, index_schema_version, projection_version
+             FROM memory_index_source_state
+             WHERE document_key = ?1",
+            [&document_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let state_matches = existing_state.as_ref().is_some_and(
+        |(existing_hash, schema_version, projection_version)| {
+            existing_hash == &hash
+                && *schema_version == MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION
+                && *projection_version == MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION
+        },
+    );
+    let needs_projection_refresh =
+        !state_matches || !document_projection_is_complete_tx(connection, &document_key, &hash)?;
+    if needs_projection_refresh {
+        upsert_document_for_rebuild_scan_tx(connection, document)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
 fn upsert_document_if_needed_tx(connection: &Connection, document: &MemoryDocument) -> Result<()> {
     let hash = projection_hash(document)?;
     let document_key = document_key(document);
@@ -600,8 +662,8 @@ fn delete_document_records_tx(connection: &Connection, document_key: &str) -> Re
     Ok(())
 }
 
-fn delete_fts_document_tx(connection: &Connection, document_key: &str) -> Result<()> {
-    let projection_was_known = connection.query_row(
+fn projection_was_known_tx(connection: &Connection, document_key: &str) -> Result<bool> {
+    Ok(connection.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM memory_documents WHERE document_key = ?1
              UNION ALL
@@ -609,7 +671,11 @@ fn delete_fts_document_tx(connection: &Connection, document_key: &str) -> Result
          )",
         [document_key],
         |row| row.get::<_, bool>(0),
-    )?;
+    )?)
+}
+
+fn delete_fts_document_tx(connection: &Connection, document_key: &str) -> Result<()> {
+    let projection_was_known = projection_was_known_tx(connection, document_key)?;
     let removed_mapped_row = delete_mapped_fts_document_tx(connection, document_key)?;
     if projection_was_known && !removed_mapped_row {
         // Ordinary single-source repair retains its existing fallback. Bulk
@@ -1956,6 +2022,33 @@ impl IndexStore {
                     transaction, "memory_documents", &job.agent_id, &job.source_cursor, slice_limit,
                 )?;
                 if keys.is_empty() {
+                    let scan_flagged_fts_repair = job.phase != MEMORY_INDEX_REBUILD_PHASE_PRUNE_REPAIRED
+                        && transaction.query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM memory_index_rebuild_seen
+                                 WHERE agent_id = ?1 AND generation = ?2 AND document_key = ?3
+                             )",
+                            params![
+                                job.agent_id,
+                                job.generation,
+                                MEMORY_INDEX_REBUILD_FTS_REPAIR_SENTINEL
+                            ],
+                            |row| row.get::<_, bool>(0),
+                        )?;
+                    if scan_flagged_fts_repair {
+                        transaction.execute(
+                            "UPDATE memory_index_rebuild_jobs
+                             SET phase = ?1, source_cursor = '', source_offset = 0, last_progress_at = ?2
+                             WHERE agent_id = ?3 AND generation = ?4",
+                            params![
+                                MEMORY_INDEX_REBUILD_PHASE_PRUNE_REPAIR,
+                                Utc::now().to_rfc3339(),
+                                job.agent_id,
+                                job.generation,
+                            ],
+                        )?;
+                        return Ok(1);
+                    }
                     transaction.execute(
                         "UPDATE memory_index_rebuild_jobs
                          SET phase = ?1, source_cursor = '', last_progress_at = ?2
@@ -2031,6 +2124,7 @@ impl IndexStore {
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
+            let agent_key_prefix = format!("{}:", job.agent_id);
             let mut cursor = job.source_offset;
             let mut examined = 0;
             for (rowid, key) in &rows {
@@ -2051,6 +2145,31 @@ impl IndexStore {
                         "DELETE FROM memory_documents_fts_rows WHERE document_key = ?1",
                         [key],
                     )?;
+                } else if key.starts_with(&agent_key_prefix) {
+                    // Clean up orphan or superseded duplicate FTS rows left
+                    // behind when `apply_rebuild_scan` avoided an unindexed
+                    // `DELETE FROM memory_documents_fts WHERE document_key = ?1`
+                    // scan while refreshing an unmapped projection.
+                    let is_active_mapped_row = transaction.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM memory_documents d
+                             JOIN memory_documents_fts_rows m ON m.document_key = d.document_key
+                             WHERE d.document_key = ?1 AND d.agent_id = ?2 AND m.fts_rowid = ?3
+                         )",
+                        params![key, job.agent_id, rowid],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !is_active_mapped_row {
+                        transaction.execute(
+                            "DELETE FROM memory_documents_fts WHERE rowid = ?1",
+                            [rowid],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM memory_documents_fts_rows
+                             WHERE document_key = ?1 AND fts_rowid = ?2",
+                            params![key, rowid],
+                        )?;
+                    }
                 }
                 cursor =
                     usize::try_from(*rowid).context("FTS rowid exceeds rebuild repair cursor")?;
@@ -2649,6 +2768,8 @@ impl IndexStore {
                 .then_with(|| right.result.updated_at.cmp(&left.result.updated_at))
                 .then_with(|| left.document_key.cmp(&right.document_key))
         });
+        let mut seen_document_keys = HashSet::with_capacity(candidates.len());
+        candidates.retain(|candidate| seen_document_keys.insert(candidate.document_key.clone()));
         candidates.truncate(limit);
         Ok(candidates
             .into_iter()
@@ -2694,7 +2815,15 @@ impl IndexStore {
                        snippet(memory_documents_fts, 1, ?, ?, ' … ', ?) AS fts_snippet
                 FROM memory_documents_fts
                 JOIN memory_documents d ON d.document_key = memory_documents_fts.document_key
+                LEFT JOIN memory_documents_fts_rows m
+                  ON m.document_key = d.document_key
+                 AND EXISTS (
+                     SELECT 1 FROM memory_documents_fts active_fts
+                     WHERE active_fts.rowid = m.fts_rowid
+                       AND active_fts.document_key = d.document_key
+                 )
                 WHERE memory_documents_fts MATCH ?
+                  AND (m.fts_rowid IS NULL OR m.fts_rowid = memory_documents_fts.rowid)
                   AND d.agent_id IN ({agent_filter})
                   AND d.source_kind NOT IN ({non_memory_filter})
                   {source_kind_clause}
@@ -2881,8 +3010,10 @@ impl IndexStore {
     ) -> Result<()> {
         let now = Utc::now();
         self.run_maintenance_write_transaction("memory_index.rebuild_scan", |transaction| {
+            let mut needs_fts_repair = false;
             for document in documents {
-                upsert_document_if_needed_tx(transaction, document)?;
+                needs_fts_repair |=
+                    upsert_document_if_needed_for_rebuild_scan_tx(transaction, document)?;
                 upsert_source_state_tx(
                     transaction,
                     document,
@@ -2893,6 +3024,18 @@ impl IndexStore {
                         agent_id, generation, document_key
                      ) VALUES (?1, ?2, ?3)",
                     params![job.agent_id, job.generation, document_key(document)],
+                )?;
+            }
+            if needs_fts_repair {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO memory_index_rebuild_seen (
+                        agent_id, generation, document_key
+                     ) VALUES (?1, ?2, ?3)",
+                    params![
+                        job.agent_id,
+                        job.generation,
+                        MEMORY_INDEX_REBUILD_FTS_REPAIR_SENTINEL
+                    ],
                 )?;
             }
             transaction.execute(
@@ -2911,6 +3054,75 @@ impl IndexStore {
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn apply_rebuild_scan_steps(
+        &self,
+        job: &RebuildJob,
+        steps: &[(MemoryDocument, String, usize, usize)],
+    ) -> Result<(usize, usize)> {
+        if steps.is_empty() {
+            return Ok((0, 0));
+        }
+        let now = Utc::now();
+        self.run_maintenance_write_transaction("memory_index.rebuild_scan", |transaction| {
+            let started = Instant::now();
+            let mut needs_fts_repair = false;
+            let mut docs_processed = 0usize;
+            let mut units_used = 0usize;
+            let mut applied_cursor = job.source_cursor.as_str();
+            let mut applied_offset = job.source_offset;
+            for (document, step_cursor, step_offset, step_units) in steps {
+                needs_fts_repair |=
+                    upsert_document_if_needed_for_rebuild_scan_tx(transaction, document)?;
+                upsert_source_state_tx(
+                    transaction,
+                    document,
+                    source_id_from_ref(&document.source_ref),
+                )?;
+                transaction.execute(
+                    "INSERT OR IGNORE INTO memory_index_rebuild_seen (
+                        agent_id, generation, document_key
+                     ) VALUES (?1, ?2, ?3)",
+                    params![job.agent_id, job.generation, document_key(document)],
+                )?;
+                docs_processed += 1;
+                units_used += *step_units;
+                applied_cursor = step_cursor.as_str();
+                applied_offset = *step_offset;
+                if started.elapsed() >= MEMORY_INDEX_MAINTENANCE_SLICE_TIME {
+                    break;
+                }
+            }
+            if needs_fts_repair {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO memory_index_rebuild_seen (
+                        agent_id, generation, document_key
+                     ) VALUES (?1, ?2, ?3)",
+                    params![
+                        job.agent_id,
+                        job.generation,
+                        MEMORY_INDEX_REBUILD_FTS_REPAIR_SENTINEL
+                    ],
+                )?;
+            }
+            transaction.execute(
+                "UPDATE memory_index_rebuild_jobs
+                 SET source_cursor = ?1, source_offset = ?2,
+                     documents_processed = documents_processed + ?3,
+                     last_progress_at = ?4
+                 WHERE agent_id = ?5 AND generation = ?6",
+                params![
+                    applied_cursor,
+                    i64::try_from(applied_offset).unwrap_or(i64::MAX),
+                    i64::try_from(docs_processed).unwrap_or(i64::MAX),
+                    now.to_rfc3339(),
+                    job.agent_id,
+                    job.generation,
+                ],
+            )?;
+            Ok((docs_processed, units_used))
         })
     }
 

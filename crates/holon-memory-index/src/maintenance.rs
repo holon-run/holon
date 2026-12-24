@@ -417,13 +417,34 @@ impl IndexStore {
         let mut remaining = slice_limit;
         let mut next_cursor = job.source_cursor.clone();
         let mut next_offset = job.source_offset;
-        let mut documents = Vec::new();
+        let mut steps = Vec::new();
+        let mut empty_record_units = 0usize;
         for record in records {
             let offset = record.document_offset.min(record.total_documents);
             let available = record.total_documents.saturating_sub(offset);
             let take = record.documents.len().min(remaining);
-            documents.extend(record.documents.into_iter().take(take));
-            remaining = remaining.saturating_sub(take.max(1));
+            if take == 0 {
+                empty_record_units = empty_record_units.saturating_add(1);
+                remaining = remaining.saturating_sub(1);
+                next_cursor = record.cursor;
+                next_offset = 0;
+                if remaining == 0 {
+                    break;
+                }
+                continue;
+            }
+            let taken_docs: Vec<_> = record.documents.into_iter().take(take).collect();
+            let last_idx = taken_docs.len() - 1;
+            for (idx, doc) in taken_docs.into_iter().enumerate() {
+                let (doc_cursor, doc_offset) = if idx < last_idx || take < available {
+                    (record.cursor.clone(), offset + idx + 1)
+                } else {
+                    (record.cursor.clone(), 0)
+                };
+                let units = 1 + std::mem::take(&mut empty_record_units);
+                steps.push((doc, doc_cursor, doc_offset, units));
+            }
+            remaining = remaining.saturating_sub(take);
             if take < available {
                 next_cursor = record.cursor;
                 next_offset = offset + take;
@@ -436,15 +457,25 @@ impl IndexStore {
             }
         }
 
-        self.apply_rebuild_scan(job, &documents, &next_cursor, next_offset)?;
+        let (docs_processed, used) = if steps.is_empty() {
+            self.apply_rebuild_scan(job, &[], &next_cursor, next_offset)?;
+            (0, slice_limit.saturating_sub(remaining))
+        } else {
+            let (docs, mut used_units) = self.apply_rebuild_scan_steps(job, &steps)?;
+            if docs == steps.len() && empty_record_units > 0 {
+                self.apply_rebuild_scan(job, &[], &next_cursor, next_offset)?;
+                used_units = used_units.saturating_add(empty_record_units);
+            }
+            (docs, used_units)
+        };
         tracing::debug!(
             agent_id = %job.agent_id,
             generation = %job.generation,
             source_kind,
-            documents = documents.len(),
+            documents = docs_processed,
             "advanced bounded memory index rebuild scan"
         );
-        Ok(slice_limit.saturating_sub(remaining))
+        Ok(used)
     }
 
     fn consume_pending_sources(

@@ -625,6 +625,8 @@ impl RuntimeHost {
             cursor: batch.cursor.clone(),
             ..LegacyDeletionRepairScanOutcome::default()
         };
+        let mut existing_jobs = std::collections::BTreeMap::new();
+        let mut unverified_completed_ids = Vec::new();
         for identity in &batch.identities {
             if identity.agent_id == self.config().default_agent_id {
                 continue;
@@ -633,6 +635,28 @@ impl RuntimeHost {
                 .runtime_db()
                 .agent_deletions()
                 .latest_for_agent(&identity.agent_id)?;
+            if identity.status == AgentRegistryStatus::Deleted {
+                if let Some(job) = existing_job.as_ref() {
+                    if job.status == AgentDeletionStatus::Completed
+                        && job.residue_verified_at.is_none()
+                    {
+                        unverified_completed_ids.push(identity.agent_id.clone());
+                    }
+                }
+            }
+            existing_jobs.insert(identity.agent_id.clone(), existing_job);
+        }
+        let mut batch_verifications =
+            crate::runtime_db::agent_deletion_cleanup::verify_private_history_cleared_batch(
+                self.runtime_db(),
+                &unverified_completed_ids,
+            )?;
+
+        for identity in &batch.identities {
+            if identity.agent_id == self.config().default_agent_id {
+                continue;
+            }
+            let existing_job = existing_jobs.remove(&identity.agent_id).unwrap_or(None);
             if existing_job.as_ref().is_some_and(|job| {
                 matches!(
                     job.status,
@@ -654,27 +678,33 @@ impl RuntimeHost {
                     // marker-less legacy jobs verify once and then persist the
                     // marker; a failed verification falls through to create a
                     // cleanup repair, preserving the reverse discovery path.
+                    let mut failed_completed_repair = None;
                     match existing_job
                         .as_ref()
                         .filter(|job| job.status == AgentDeletionStatus::Completed)
                     {
                         Some(job) if job.residue_verified_at.is_some() => continue,
                         Some(job) => {
-                            let cleared = self
-                                .runtime_db()
-                                .with_read(|connection| {
-                                    let tx = connection.transaction()?;
-                                    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared_tx(
-                                        &tx,
+                            let verify_res = batch_verifications
+                                .remove(&identity.agent_id)
+                                .unwrap_or_else(|| {
+                                    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+                                        self.runtime_db(),
                                         &identity.agent_id,
                                     )
-                                })
-                                .is_ok();
-                            if cleared {
-                                let mut verified = job.clone();
-                                verified.residue_verified_at = Some(Utc::now());
-                                self.runtime_db().agent_deletions().update(&verified)?;
-                                continue;
+                                });
+                            match verify_res {
+                                Ok(()) => {
+                                    let mut verified = job.clone();
+                                    verified.residue_verified_at = Some(Utc::now());
+                                    self.runtime_db().agent_deletions().update(&verified)?;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    if job.mode == AgentDeletionMode::CleanupRepair {
+                                        failed_completed_repair = Some((job.clone(), err));
+                                    }
+                                }
                             }
                         }
                         None => {}
@@ -705,6 +735,39 @@ impl RuntimeHost {
                     if created {
                         // Admission is durable even if later scan work fails.
                         self.notify_deletion_coordinator();
+                    } else if let Some((mut completed_repair, verify_err)) = failed_completed_repair
+                    {
+                        // `ensure_agent_deletion_tx` refuses to auto-spawn a nested
+                        // `CleanupRepair` on top of an already-Completed `CleanupRepair`.
+                        // Park the failed repair for operator attention unless the
+                        // verification read hit a transient SQLite busy/locked or I/O
+                        // error, so the residue scanner does not re-scan it forever.
+                        let is_transient_storage = verify_err.chain().any(|cause| {
+                            cause.downcast_ref::<std::io::Error>().is_some()
+                                || matches!(
+                                    cause.downcast_ref::<rusqlite::Error>(),
+                                    Some(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error {
+                                            code: rusqlite::ffi::ErrorCode::DatabaseBusy
+                                                | rusqlite::ffi::ErrorCode::DatabaseLocked,
+                                            ..
+                                        },
+                                        _
+                                    ))
+                                )
+                        });
+                        if !is_transient_storage {
+                            let now = Utc::now();
+                            completed_repair.park_for_attention_with_cleanup_state(
+                                AgentDeletionFailureKind::TerminalInvariant,
+                                deletion_failure_message(&verify_err),
+                                now,
+                                true,
+                            );
+                            self.runtime_db()
+                                .agent_deletions()
+                                .update(&completed_repair)?;
+                        }
                     }
                     outcome.created += usize::from(created);
                 }
@@ -1484,7 +1547,12 @@ impl RuntimeHost {
                 if let Some(blocker) =
                     crate::runtime_db::reclamation::parent_cleanup_blocker_tx(tx, agent_id)?
                 {
-                    anyhow::bail!("agent_cleanup_blocked: {blocker}");
+                    let is_unknown_state = blocker == "unknown_runtime_state";
+                    let err = anyhow!("agent_cleanup_blocked: {blocker}");
+                    if is_unknown_state {
+                        return Err(mark_ownership_unresolved(err));
+                    }
+                    return Err(err);
                 }
                 Ok(())
             })?;
@@ -2273,14 +2341,20 @@ impl RuntimeHost {
         // Rename to a trash name first to avoid partial-state visibility.
         let trash_dir = self.resolve_agent_home_trash_dir(agent_id, policy)?;
         if self.has_resource_policy(job)? {
-            for root in self.runtime_db().execution_root_entries().latest_all()? {
-                anyhow::ensure!(
-                    root.removed_at.is_some()
-                        || root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
-                        || !(root.filesystem_path.starts_with(&data_dir)
-                            || root.filesystem_path.starts_with(&trash_dir)),
-                    "agent home contains a registered linked checkout"
-                );
+            for root in self
+                .runtime_db()
+                .execution_root_entries()
+                .latest_all_file_roots()?
+            {
+                if !root.removed
+                    && root.kind == WorkspaceProjectionKind::GitWorktreeRoot
+                    && (root.filesystem_path.starts_with(&data_dir)
+                        || root.filesystem_path.starts_with(&trash_dir))
+                {
+                    return Err(mark_ownership_unresolved(anyhow!(
+                        "agent home contains a registered linked checkout"
+                    )));
+                }
             }
             for home in [&data_dir, &trash_dir] {
                 if agent_home_present(home)? {
@@ -2650,11 +2724,10 @@ fn ensure_no_linked_checkout(home: &Path) -> Result<()> {
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(entry.path());
-            } else {
-                anyhow::ensure!(
-                    entry.file_name() != ".git",
+            } else if entry.file_name() == ".git" {
+                return Err(mark_ownership_unresolved(anyhow!(
                     "agent home contains a possible linked checkout"
-                );
+                )));
             }
         }
     }

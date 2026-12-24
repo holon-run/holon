@@ -407,3 +407,182 @@ fn rebuild_repairs_incomplete_projection_before_acknowledging_the_watermark() ->
     }
     Ok(())
 }
+
+#[test]
+fn rebuild_scan_defers_unmapped_fts_cleanup_to_rowid_repair_and_excludes_superseded_fts_rows(
+) -> Result<()> {
+    let directory = tempdir()?;
+    let mut index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
+    let initial_doc = MemoryDocument {
+        source_ref: "message:unmapped-rebuild".into(),
+        source_kind: "message".into(),
+        scope_kind: "agent".into(),
+        workspace_id: None,
+        agent_id: AGENT_ID.into(),
+        source_path: None,
+        title: "unmapped fts rebuild target".into(),
+        body: "uniqueRebuildTokenAlpha sharedRebuildToken searchable content".into(),
+        sanitized_excerpt: "uniqueRebuildTokenAlpha sharedRebuildToken searchable content".into(),
+        updated_at: Utc::now(),
+        metadata: Value::Null,
+    };
+    index.upsert_document(&initial_doc)?;
+    let key = document_key_for(AGENT_ID, "message:unmapped-rebuild");
+
+    // Seed a second document whose rowid mapping is absent (legacy unmapped
+    // index row) and is NOT touched by the partial scan step below, ensuring
+    // search keeps backward compatibility for not-yet-mapped rows.
+    let legacy_unmapped_doc = MemoryDocument {
+        source_ref: "message:legacy-unmapped".into(),
+        source_kind: "message".into(),
+        scope_kind: "agent".into(),
+        workspace_id: None,
+        agent_id: AGENT_ID.into(),
+        source_path: None,
+        title: "legacy unmapped target".into(),
+        body: "legacyUnmappedCompatToken content".into(),
+        sanitized_excerpt: "legacyUnmappedCompatToken content".into(),
+        updated_at: Utc::now(),
+        metadata: Value::Null,
+    };
+    index.upsert_document(&legacy_unmapped_doc)?;
+    let legacy_key = document_key_for(AGENT_ID, "message:legacy-unmapped");
+    index.connection.execute(
+        "DELETE FROM memory_documents_fts_rows WHERE document_key IN (?1, ?2)",
+        params![&key, &legacy_key],
+    )?;
+
+    // Rebuild-scan the target key with updated body text (Alpha -> Beta) while
+    // its old unmapped Alpha FTS row still sits in `memory_documents_fts`.
+    let mut updated_doc = initial_doc.clone();
+    updated_doc.body = "uniqueRebuildTokenBeta sharedRebuildToken updated content".into();
+    updated_doc.sanitized_excerpt = updated_doc.body.clone();
+
+    let job = maintenance_test_job(&index, AGENT_ID, MEMORY_INDEX_REBUILD_PHASE_SCAN)?;
+    let (processed, used) =
+        index.apply_rebuild_scan_steps(&job, &[(updated_doc.clone(), "cursor-1".into(), 0, 1)])?;
+    assert_eq!((processed, used), (1, 1));
+    // Also mark `legacy_key` as seen (as if a later scan step saw it unchanged
+    // or verify legacy unmapped search directly before prune runs).
+
+    // Before prune_repair runs, both the old unmapped Alpha FTS row and the
+    // fresh mapped Beta FTS row exist in `memory_documents_fts`, and the repair
+    // sentinel is recorded in `memory_index_rebuild_seen`.
+    let fts_count_during_scan: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_documents_fts WHERE document_key = ?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fts_count_during_scan, 2);
+    let sentinel_present: bool = index.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_index_rebuild_seen
+             WHERE agent_id = ?1 AND generation = ?2 AND document_key = ?3)",
+        params![
+            job.agent_id,
+            job.generation,
+            MEMORY_INDEX_REBUILD_FTS_REPAIR_SENTINEL
+        ],
+        |row| row.get(0),
+    )?;
+    assert!(sentinel_present);
+
+    // Before prune_repair:
+    // 1. Stale superseded term `Alpha` must return 0 hits (excluded in SQL
+    //    before `LIMIT`, never re-attaching old FTS text to new metadata).
+    // 2. Updated term `Beta` and shared term `sharedRebuildToken` must each
+    //    match once with the updated Beta snippet.
+    // 3. Unmapped legacy document (`m.fts_rowid IS NULL`) remains searchable.
+    let stale_hits_before = index.search(
+        "uniqueRebuildTokenAlpha",
+        10,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert!(
+        stale_hits_before.is_empty(),
+        "superseded FTS row must not match before prune_repair: {stale_hits_before:?}"
+    );
+    let fresh_hits_before = index.search(
+        "uniqueRebuildTokenBeta",
+        10,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(fresh_hits_before.len(), 1);
+    assert_eq!(fresh_hits_before[0].source_ref, "message:unmapped-rebuild");
+
+    let shared_hits_before = index.search(
+        "sharedRebuildToken",
+        1,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(shared_hits_before.len(), 1);
+    assert!(
+        shared_hits_before[0]
+            .snippet
+            .contains("uniqueRebuildTokenBeta"),
+        "LIMIT 1 must select the active mapped Beta row, not the superseded Alpha row: {:?}",
+        shared_hits_before[0].snippet
+    );
+
+    let legacy_hits_before = index.search(
+        "legacyUnmappedCompatToken",
+        10,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(legacy_hits_before.len(), 1);
+    assert_eq!(legacy_hits_before[0].source_ref, "message:legacy-unmapped");
+
+    // Transition to PRUNE and drive bounded prune + rowid repair + cleanup.
+    index.update_rebuild_phase(&job, MEMORY_INDEX_REBUILD_PHASE_PRUNE)?;
+    for _ in 0..32 {
+        if !advance_existing_rebuild(&mut index, directory.path(), 4)? {
+            break;
+        }
+    }
+    assert!(index.rebuild_job(AGENT_ID)?.is_none());
+    let fts_count_after: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_documents_fts WHERE document_key = ?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fts_count_after, 1);
+    let seen_remaining: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_index_rebuild_seen",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(seen_remaining, 0);
+
+    // After prune_repair: old term still returns 0 hits; new term matches once.
+    let stale_hits_after = index.search(
+        "uniqueRebuildTokenAlpha",
+        10,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert!(stale_hits_after.is_empty());
+    let fresh_hits_after = index.search(
+        "uniqueRebuildTokenBeta",
+        10,
+        &[AGENT_ID.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(fresh_hits_after.len(), 1);
+    assert_eq!(fresh_hits_after[0].source_ref, "message:unmapped-rebuild");
+    Ok(())
+}
