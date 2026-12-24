@@ -230,6 +230,10 @@ impl WorkspaceView {
         self.access_mode
     }
 
+    pub fn effective_access(&self) -> super::types::WorkspaceEffectiveAccess {
+        WorkspaceAccessMode::effective_access(self.access_mode)
+    }
+
     pub fn projection_kind(&self) -> WorkspaceProjectionKind {
         self.projection_kind
     }

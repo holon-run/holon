@@ -306,6 +306,34 @@ impl RuntimeRegistry {
             .collect())
     }
 
+    /// Derive the unified workspace usage view in one consistent SQLite read
+    /// snapshot without consulting legacy `workspace_occupancies` rows.
+    pub(crate) fn workspace_usage_view(
+        &self,
+        query: &crate::runtime::workspace::WorkspaceUsageQuery,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+    ) -> Result<crate::runtime::workspace::WorkspaceUsageView> {
+        let db = self
+            .inner
+            .host_storage
+            .runtime_db()?
+            .ok_or_else(|| anyhow!("host registry has no runtime database"))?;
+        crate::runtime::workspace::query_workspace_usage(&db, query, live_executions)
+    }
+
+    /// Project the derived workspace usage view for external display without
+    /// weakening the underlying internal safety check.
+    pub(crate) fn workspace_usage_display_view(
+        &self,
+        query: &crate::runtime::workspace::WorkspaceUsageQuery,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        policy: &crate::runtime::workspace::WorkspaceUsageDisplayPolicy,
+    ) -> Result<crate::runtime::workspace::WorkspaceUsageDisplayView> {
+        Ok(self
+            .workspace_usage_view(query, live_executions)?
+            .project_for_display(policy))
+    }
+
     pub(crate) fn acquire_workspace_occupancy(
         &self,
         workspace_id: &str,

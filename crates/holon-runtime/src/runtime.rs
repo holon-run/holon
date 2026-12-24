@@ -4463,19 +4463,11 @@ impl RuntimeHandle {
                 self.inner.storage.data_dir(),
                 &guard.state.id,
             )?;
-            if next_state
-                .active_workspace_entry
-                .as_ref()
-                .is_some_and(|entry| {
-                    entry.workspace_id == AGENT_HOME_WORKSPACE_ID
-                        || entry.workspace_id.starts_with("agent_home:")
-                })
-            {
-                let access_mode = next_state
-                    .active_workspace_entry
-                    .as_ref()
-                    .map(|entry| entry.access_mode)
-                    .unwrap_or(WorkspaceAccessMode::ExclusiveWrite);
+            if let Some(entry) = next_state.active_workspace_entry.as_ref().filter(|entry| {
+                entry.workspace_id == AGENT_HOME_WORKSPACE_ID
+                    || entry.workspace_id.starts_with("agent_home:")
+            }) {
+                let access_mode = entry.access_mode;
                 next_state.active_workspace_entry =
                     Some(workspace::canonical_agent_home_active_entry(
                         self.inner.storage.data_dir(),

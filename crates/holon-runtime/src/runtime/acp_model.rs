@@ -306,13 +306,11 @@ pub(crate) fn state_execution_root_and_access<'a>(
     if let Some(entry) = state.active_workspace_entry.as_ref() {
         (
             Some(entry.execution_root.as_path()),
-            Some(entry.access_mode),
+            super::workspace::resolve_effective_workspace_access(state, None)
+                .to_legacy_access_mode(),
         )
     } else {
-        (
-            fallback_agent_home,
-            Some(WorkspaceAccessMode::ExclusiveWrite),
-        )
+        (fallback_agent_home, None)
     }
 }
 
@@ -354,24 +352,16 @@ pub(crate) fn compute_acp_model_cache_key_with_env(
         }
     }
 
-    let sandbox = match overrides.and_then(|profile| profile.sandbox.as_deref()) {
+    let override_sandbox = match overrides.and_then(|profile| profile.sandbox.as_deref()) {
         Some(raw) => match raw.trim() {
-            "read_only" => SandboxMode::ReadOnly,
-            "workspace_write" => SandboxMode::WorkspaceWrite,
-            "full_access" => SandboxMode::FullAccess,
+            "read_only" => Some(SandboxMode::ReadOnly),
+            "workspace_write" => Some(SandboxMode::WorkspaceWrite),
+            "full_access" => Some(SandboxMode::FullAccess),
             _ => return None,
         },
-        None => {
-            if profile_name == holon_acp::antigravity::NAME {
-                SandboxMode::FullAccess
-            } else {
-                match access_mode.unwrap_or(WorkspaceAccessMode::ExclusiveWrite) {
-                    WorkspaceAccessMode::SharedRead => SandboxMode::ReadOnly,
-                    WorkspaceAccessMode::ExclusiveWrite => SandboxMode::WorkspaceWrite,
-                }
-            }
-        }
+        None => None,
     };
+    let sandbox = super::acp::resolve_acp_sandbox_mode(profile_name, override_sandbox, access_mode);
 
     let filtered_host = spec.filter_env(host_env);
     let mut effective_env = BTreeMap::new();
