@@ -10,6 +10,7 @@ pub fn validate_provider_config(
     provider_config: &ProviderConfigFile,
 ) -> Result<()> {
     validate_provider_headers(provider_id, provider_config)?;
+    validate_provider_timeouts(provider_id, provider_config)?;
     validate_provider_discovery(provider_id, provider_config)?;
     let effective = provider_config_for_default_endpoint(provider_config);
     parse_url_value("providers.<id>.base_url", &effective.base_url)?;
@@ -30,6 +31,34 @@ pub fn validate_provider_config(
         }
     }
     validate_provider_builtin_web_search(provider_id, &effective)
+}
+
+pub(crate) fn validate_provider_timeouts(
+    provider_id: &ProviderId,
+    provider_config: &ProviderConfigFile,
+) -> Result<()> {
+    provider_config
+        .timeouts
+        .validate(&format!("providers.{}.timeouts", provider_id.as_str()))?;
+    for (endpoint_id, endpoint_config) in &provider_config.endpoints {
+        endpoint_config.timeouts.validate(&format!(
+            "providers.{}.endpoints.{}.timeouts",
+            provider_id.as_str(),
+            endpoint_id.as_str()
+        ))?;
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn effective_provider_timeouts(
+    provider: &ProviderConfigFile,
+    endpoint: &ProviderEndpointId,
+) -> ProviderTimeoutsConfig {
+    match provider.endpoints.get(endpoint) {
+        Some(overrides) => provider.timeouts.merged(&overrides.timeouts),
+        None => provider.timeouts,
+    }
 }
 
 pub(crate) fn persisted_provider_config_mut<'a>(
@@ -946,6 +975,7 @@ pub fn built_in_provider_default_config_with_settings(
                 ProviderAuthConfig::default()
             },
             headers: ProviderHeaders::default(),
+            timeouts: ProviderTimeoutsConfig::default(),
             reasoning_effort: None,
             builtin_web_search: None,
             cache_capabilities: None,
@@ -985,11 +1015,15 @@ pub fn resolve_provider_registry(
     credential_store: &CredentialStoreFile,
 ) -> Result<ProviderRegistry> {
     let mut registry = built_in_provider_registry_with_settings(settings_env)?;
-    // Template headers before any user configuration is merged; plan
-    // endpoint aliases recompute their header layering from these defaults.
+    // Template headers and timeouts before any user configuration is merged;
+    // plan endpoint aliases recompute their layering from these defaults.
     let builtin_headers: HashMap<ProviderId, ProviderHeaders> = registry
         .values()
         .map(|provider| (provider.id.clone(), provider.headers.clone()))
+        .collect();
+    let builtin_timeouts: HashMap<ProviderId, ProviderTimeoutsConfig> = registry
+        .values()
+        .map(|provider| (provider.id.clone(), provider.timeouts))
         .collect();
     for provider in registry.values_mut() {
         provider.credential = None;
@@ -1030,6 +1064,7 @@ pub fn resolve_provider_registry(
                 provider_config,
                 base_runtime.clone(),
                 builtin_headers.get(id).cloned().unwrap_or_default(),
+                builtin_timeouts.get(id).copied().unwrap_or_default(),
                 settings_env,
                 credential_store,
             )?;
@@ -1051,6 +1086,16 @@ pub fn resolve_provider_registry(
                 &provider.headers,
                 &provider.route_provider,
             )?;
+            if !stored_config.providers.contains_key(&provider.id) {
+                let template_timeouts = builtin_timeouts
+                    .get(&provider.id)
+                    .copied()
+                    .or_else(|| builtin_timeouts.get(&provider.route_provider).copied())
+                    .unwrap_or_default();
+                let configured_timeouts =
+                    effective_provider_timeouts(config, &provider.route_endpoint);
+                provider.timeouts = template_timeouts.merged(&configured_timeouts);
+            }
         }
         if provider.credential.is_none() {
             provider.credential =
@@ -1219,15 +1264,18 @@ fn materialize_provider_endpoint_config(
     provider_config: &ProviderConfigFile,
     mut runtime: ProviderRuntimeConfig,
     template_headers: ProviderHeaders,
+    template_timeouts: ProviderTimeoutsConfig,
     settings_env: &HashMap<String, String>,
     credential_store: &CredentialStoreFile,
 ) -> Result<ProviderRuntimeConfig> {
-    // Recompute the endpoint headers from the built-in template plus the
-    // provider-level and selected-endpoint layers. The incoming runtime
-    // already carries the default endpoint's header layer, which must not
-    // leak to an alias that routes to a different base URL.
+    // Recompute the endpoint headers and timeouts from the built-in template
+    // plus the provider-level and selected-endpoint layers. The incoming
+    // runtime already carries the default endpoint's layers, which must not
+    // leak to an alias that routes to a different endpoint.
     runtime.headers =
         template_headers.merged(&effective_provider_headers(provider_config, endpoint_id)?)?;
+    runtime.timeouts =
+        template_timeouts.merged(&effective_provider_timeouts(provider_config, endpoint_id));
     if let Some(endpoint_config) = provider_config.endpoints.get(endpoint_id) {
         if let Some(transport) = endpoint_config.transport {
             runtime.transport = transport;
@@ -1419,6 +1467,7 @@ fn insert_openai_codex_provider(
         definition,
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: definition.timeouts.unwrap_or_default(),
             id,
             route_provider: ProviderId::parse(definition.route_provider)?,
             route_endpoint: ProviderEndpointId::parse(definition.route_endpoint)?,
@@ -1464,6 +1513,7 @@ fn insert_github_copilot_provider(
         definition,
         ProviderRuntimeConfig {
             headers,
+            timeouts: definition.timeouts.unwrap_or_default(),
             id,
             route_provider: ProviderId::parse(definition.route_provider)?,
             route_endpoint: ProviderEndpointId::parse(definition.route_endpoint)?,
@@ -1499,6 +1549,7 @@ fn insert_openai_provider(
         definition,
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: definition.timeouts.unwrap_or_default(),
             id,
             route_provider: ProviderId::parse(definition.route_provider)?,
             route_endpoint: ProviderEndpointId::parse(definition.route_endpoint)?,
@@ -1537,6 +1588,7 @@ fn insert_anthropic_provider(
         definition,
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: definition.timeouts.unwrap_or_default(),
             id,
             route_provider: ProviderId::parse(definition.route_provider)?,
             route_endpoint: ProviderEndpointId::parse(definition.route_endpoint)?,
@@ -1573,6 +1625,7 @@ fn insert_gemini_provider(
         definition,
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: definition.timeouts.unwrap_or_default(),
             id,
             route_provider: ProviderId::parse(definition.route_provider)?,
             route_endpoint: ProviderEndpointId::parse(definition.route_endpoint)?,
@@ -1633,6 +1686,7 @@ fn insert_generic_provider(
         context_management,
         builtin_web_search,
         definition.default_reasoning_effort,
+        definition.timeouts.unwrap_or_default(),
     )
 }
 
@@ -1684,6 +1738,7 @@ pub(crate) fn insert_vercel_ai_gateway_provider(
         definition,
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: definition.timeouts.unwrap_or_default(),
             id,
             route_provider: ProviderId::parse(definition.route_provider)?,
             route_endpoint: ProviderEndpointId::parse(definition.route_endpoint)?,
@@ -1719,6 +1774,7 @@ fn insert_builtin_http_provider_with_context_management(
     context_management: AnthropicContextManagementConfig,
     builtin_web_search: Option<ProviderBuiltinWebSearchConfig>,
     default_reasoning_effort: Option<&str>,
+    timeouts: ProviderTimeoutsConfig,
 ) -> Result<()> {
     let id = ProviderId::parse(provider)?;
     let (provider_id, endpoint_id) = built_in_provider_endpoint_identity(&id)?;
@@ -1742,6 +1798,7 @@ fn insert_builtin_http_provider_with_context_management(
         id.clone(),
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts,
             id: id.clone(),
             route_provider: provider_id,
             route_endpoint: endpoint_id,
@@ -1872,6 +1929,7 @@ pub fn materialize_provider_config(
     built_in: Option<ProviderRuntimeConfig>,
 ) -> Result<ProviderRuntimeConfig> {
     validate_provider_headers(&id, &provider_config)?;
+    validate_provider_timeouts(&id, &provider_config)?;
     // Discovery declares a load-time contract too: an `openai_models` entry
     // without a valid relative path must fail loudly instead of silently
     // degrading to "no discovery" at request time.
@@ -1889,6 +1947,7 @@ pub fn materialize_provider_config(
         .unwrap_or_else(|| id.clone());
     let mut runtime = built_in.unwrap_or_else(|| ProviderRuntimeConfig {
         headers: Default::default(),
+        timeouts: Default::default(),
         id: id.clone(),
         route_provider: id.clone(),
         route_endpoint: ProviderEndpointId::default_endpoint(),
@@ -1930,6 +1989,9 @@ pub fn materialize_provider_config(
     // Built-in default headers (e.g. Copilot-Integration-Id) survive absent
     // user headers; explicit user headers win per name.
     runtime.headers = runtime.headers.merged(&configured_headers)?;
+    let configured_timeouts =
+        effective_provider_timeouts(&provider_config, &ProviderEndpointId::default_endpoint());
+    runtime.timeouts = runtime.timeouts.merged(&configured_timeouts);
     runtime.credential = credential;
     if provider_config.reasoning_effort.is_some() {
         runtime.reasoning_effort = provider_config.reasoning_effort;
@@ -2175,6 +2237,7 @@ pub fn provider_registry_for_tests(
         openai_codex.clone(),
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: Default::default(),
             id: openai_codex.clone(),
             route_provider: openai_codex,
             route_endpoint: ProviderEndpointId::default_endpoint(),
@@ -2202,6 +2265,7 @@ pub fn provider_registry_for_tests(
         openai.clone(),
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: Default::default(),
             id: openai.clone(),
             route_provider: openai,
             route_endpoint: ProviderEndpointId::default_endpoint(),
@@ -2229,6 +2293,7 @@ pub fn provider_registry_for_tests(
         anthropic.clone(),
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: Default::default(),
             id: anthropic.clone(),
             route_provider: anthropic,
             route_endpoint: ProviderEndpointId::default_endpoint(),
@@ -2256,6 +2321,7 @@ pub fn provider_registry_for_tests(
         gemini.clone(),
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: Default::default(),
             id: gemini.clone(),
             route_provider: gemini,
             route_endpoint: ProviderEndpointId::default_endpoint(),
@@ -2283,6 +2349,7 @@ pub fn provider_registry_for_tests(
         typesafe.clone(),
         ProviderRuntimeConfig {
             headers: Default::default(),
+            timeouts: Default::default(),
             id: typesafe.clone(),
             route_provider: typesafe,
             route_endpoint: ProviderEndpointId::default_endpoint(),

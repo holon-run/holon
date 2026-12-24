@@ -30,42 +30,128 @@ This RFC builds on:
 
 ## Inference HTTP Timeout Phases
 
-Inference transports share an HTTP client with a 30-second connection timeout.
+Inference routes resolve per-phase HTTP timeouts independently per field with
+the following precedence (highest to lowest):
+
+1. Process environment variables (`HOLON_PROVIDER_*`)
+2. Endpoint configuration (`providers.<id>.endpoints.<endpoint>.timeouts`)
+3. Provider configuration (`providers.<id>.timeouts`)
+4. Built-in `ProviderDefinition` timeout defaults
+5. Global defaults
+
+Each inference route owns its own HTTP client and resolves one effective
+`HttpTimeouts` snapshot per request, shared across client connection, send /
+response-headers, response-body, stream-idle, total-duration, and HTTP trace
+diagnostics. Client reuse never mixes timeout budgets across providers or
+endpoints.
+
 Request setup (DNS, connection/TLS, upload, and complete response headers) is
 separate from response-body consumption; missing headers alone do not prove a
 connection failure.
 
-| Operation | Send/headers budget | Body budget |
-| --- | --- | --- |
-| Anthropic Messages; OpenAI/Codex text Responses SSE | 90 seconds | 300 seconds without a stream chunk, including the first chunk |
-| Non-streaming Responses, Chat, Gemini, compaction | Existing 300-second full-request deadline | Existing 300-second body budget, subject to the full deadline |
-| Images JSON API; Responses image generation | Existing 300-second send-only budget | Existing JSON body / SSE idle budget |
+### Timeout Fields And Global Defaults
 
-Progressing text streams have no default total-duration cap. A headers timer
-must wrap only `send().await`, not use reqwest's request `.timeout()`, which
-continues through body consumption. Do not add a second client read timer over
-the existing JSON/body and stream-idle timers.
+| Field | Global default | Phase / effect |
+| --- | ---: | --- |
+| `connect_secs` | 30 | TCP/TLS connection establishment |
+| `request_secs` | 300 | Non-streaming (`FullRequest`) and `HeadersOnly` send/headers budget; caps `FullRequest` total duration |
+| `text_headers_secs` | 90 (600 built-in for `llamacpp`) | Text streaming (`TextStream`) send-to-response-headers budget; stops once headers arrive |
+| `body_secs` | 300 | Non-streaming JSON / error response body read and parse |
+| `idle_ms` | 300000 | Streaming chunk-to-chunk idle budget, including waiting for the first chunk |
+| `total_secs` | unset | Explicit client-wide total request duration cap |
 
-For compatibility, a positive `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` still supplies
-both the send/headers budget (including text SSE) and a client-wide total
-request cap. Explicit legacy configuration therefore can still terminate a
-progressing stream. `HOLON_PROVIDER_RESPONSE_BODY_TIMEOUT_SECS` overrides the
-body budget; otherwise it inherits the legacy HTTP value or 300 seconds.
-`HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS` independently overrides stream idle,
-defaulting to 300000 milliseconds. Zero or invalid values retain the defaults.
-No new public configuration or hot-reload contract is introduced.
+### Operation Phase Matrix
+
+| Operation | Deadline mode | Send/headers budget | Body / stream budget | Effective total cap |
+| --- | --- | --- | --- | --- |
+| Anthropic Messages; OpenAI/Codex/DeepSeek text Responses SSE | `TextStream` | `text_headers_secs` (90s global; 600s built-in on `llamacpp`) | `idle_ms` (300000ms default) without a chunk, including the first chunk | `total_secs` only when explicitly set (or via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`); no implicit 300s streaming total cap |
+| Non-streaming Responses, Chat, Gemini, compaction | `FullRequest` | `request_secs` (300s default) | `body_secs` (300s default), subject to effective total cap | `min(request_secs, total_secs)` when `total_secs` is set, otherwise `request_secs` |
+| Images JSON API; Responses image generation | `HeadersOnly` | `request_secs` (300s default) | `body_secs` (Images JSON) or `idle_ms` (Responses image SSE) | `total_secs` only when explicitly set (or via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`) |
+
+Built-in provider defaults are declared explicitly on the matching
+`ProviderDefinition` and are never inferred from endpoint URLs or hostnames.
+Currently only built-in `llamacpp` declares a built-in override
+(`text_headers_secs = 600`, with no `total_secs`); cloud providers and other
+built-in local providers keep the global default matrix unless configured.
+
+Progressing text streams have no default total-duration cap. Built-in
+definitions never set `total_secs`; an explicit cap applies only when set in
+config or via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`. A headers timer for
+`TextStream` and `HeadersOnly` wraps only `send().await`, not reqwest's request
+`.timeout()`, which continues through body consumption. Do not add a second
+client read timer over the existing JSON/body and stream-idle timers.
+
+### File Configuration And Validation
+
+Both provider and endpoint entries accept an optional `timeouts` table with the
+six fields above, preserving all existing required fields and route validation.
+Omitted fields inherit from the next lower layer (no disable sentinel is
+introduced). Config files accept only representable positive integers; zero,
+invalid types, unknown fields, and out-of-range/overflowing values fail
+validation with field-identifying errors.
+
+Example (TOML incremental fragment assuming endpoint `slow` is defined):
+
+```toml
+[providers.llamacpp.timeouts]
+text_headers_secs = 600
+idle_ms = 300000
+
+[providers.llamacpp.endpoints.slow.timeouts]
+text_headers_secs = 1200
+```
+
+Equivalent JSON fragment inside `config.json`:
+
+```json
+{
+  "providers": {
+    "llamacpp": {
+      "timeouts": {
+        "text_headers_secs": 600,
+        "idle_ms": 300000
+      },
+      "endpoints": {
+        "slow": {
+          "timeouts": {
+            "text_headers_secs": 1200
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Environment Variable Compatibility
+
+For compatibility, process environment variables remain the highest-precedence
+override, and zero, invalid, or out-of-range environment values are ignored and
+fall through to lower layers:
+
+- A positive `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` overrides `request`,
+  `text_headers`, and `total` (client-wide total cap), and acts as the
+  environment fallback for `body` (`HOLON_PROVIDER_RESPONSE_BODY_TIMEOUT_SECS` >
+  `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` > file/built-in/global). Explicit legacy
+  configuration therefore can still terminate a progressing stream.
+- A positive `HOLON_PROVIDER_RESPONSE_BODY_TIMEOUT_SECS` overrides `body`.
+- A positive `HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS` independently overrides
+  `idle` for all providers and is never derived from
+  `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`.
 
 HTTP traces distinguish received headers, first nonempty stream bytes, and
-subsequent byte progress, and record effective phase budgets. Stream pings are
-transport progress, not semantic model output. JSON completion timestamps are
-not presented as first-byte timestamps. These observations do not change retry
-classification, attempt/source lifecycle, or cancellation behavior.
+subsequent byte progress, and record the effective phase budgets resolved for
+that request. Stream pings are transport progress, not semantic model output.
+JSON completion timestamps are not presented as first-byte timestamps. These
+observations do not change retry classification, attempt/source lifecycle,
+cancellation, or hot-reload behavior.
 
 Decision/evaluation, OAuth, discovery, and downloads use separate clients and
 budgets; this policy does not redefine them. Production deployment and effective
 environment configuration must be checked separately from source verification.
 Provider OAuth refresh clients preserve their prior optional legacy total cap
-without inheriting the new inference connection timeout.
+(`HOLON_PROVIDER_HTTP_TIMEOUT_SECS`) without inheriting inference connection or
+per-provider file timeout budgets.
 
 ## Inference Request Headers And Session Identity
 

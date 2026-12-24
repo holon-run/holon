@@ -60,6 +60,7 @@ fn builtin_discovery_provider(id: &str) -> ProviderRuntimeConfig {
     };
     let id = ProviderId::parse(id).unwrap_or_else(|err| panic!("case={id}: {err}"));
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: id.clone(),
         route_provider: id,
@@ -86,6 +87,7 @@ fn builtin_discovery_provider(id: &str) -> ProviderRuntimeConfig {
 
 fn custom_openai_provider(base_url: String) -> ProviderRuntimeConfig {
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: ProviderId::parse("local-custom").unwrap(),
         route_provider: ProviderId::parse("local-custom").unwrap(),

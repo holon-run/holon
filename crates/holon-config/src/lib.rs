@@ -398,4 +398,7 @@ pub fn resolve_disable_provider_fallback_override(
 }
 
 #[cfg(test)]
+mod provider_timeouts_tests;
+
+#[cfg(test)]
 mod tests;

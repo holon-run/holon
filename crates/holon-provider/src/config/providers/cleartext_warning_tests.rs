@@ -2,6 +2,7 @@ use super::*;
 
 fn magpie_runtime(base_url: &str, credential: Option<&str>) -> ProviderRuntimeConfig {
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: ProviderId::parse("magpie").unwrap(),
         route_provider: ProviderId::parse("magpie").unwrap(),

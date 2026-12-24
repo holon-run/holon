@@ -322,6 +322,7 @@ fn github_copilot_configured_headers_keep_builtin_integration_id() {
     config.providers.insert(
         id.clone(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: Default::default(),
             cache_capabilities: None,
@@ -390,6 +391,7 @@ fn plan_endpoint_alias_headers_recompute_without_default_endpoint_leak() {
     endpoints.insert(
         ProviderEndpointId::parse("default").unwrap(),
         ProviderEndpointConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             transport: None,
             base_url: None,
@@ -404,6 +406,7 @@ fn plan_endpoint_alias_headers_recompute_without_default_endpoint_leak() {
     endpoints.insert(
         ProviderEndpointId::parse("coding").unwrap(),
         ProviderEndpointConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             transport: None,
             base_url: Some("https://api.githubcopilot.com".to_string()),
@@ -422,6 +425,7 @@ fn plan_endpoint_alias_headers_recompute_without_default_endpoint_leak() {
     config.providers.insert(
         id.clone(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: ProviderHeaders::new([(
                 "x-provider".to_string(),
@@ -509,6 +513,7 @@ fn provider_auth_client_id_config_keys_round_trip() {
     config.providers.insert(
         id.clone(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: Default::default(),
             cache_capabilities: None,
@@ -1838,6 +1843,7 @@ fn provider_config_file_overrides_cache_capabilities() {
     let runtime = super::materialize_provider_config(
         id.clone(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: Default::default(),
             cache_capabilities: Some(AnthropicCacheCapabilities {
@@ -2402,6 +2408,7 @@ fn model_selection_derives_custom_provider_from_catalog_override() {
     providers.insert(
         id.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: id.clone(),
             route_provider: id.clone(),
@@ -3060,6 +3067,7 @@ fn load_normalization_drops_empty_endpoint_entries_only() {
     endpoints.insert(
         ProviderEndpointId::parse("stub").unwrap(),
         ProviderEndpointConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             transport: None,
             base_url: None,

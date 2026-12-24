@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use holon_domain::PromptStability;
-use reqwest::{header::HeaderMap, Client, Response};
+use reqwest::{header::HeaderMap, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,8 +33,8 @@ use crate::{
 };
 
 use super::{
-    build_http_client, read_error_response_body, response_body_timeout, send_provider_request,
-    stream_idle_timeout, RequestDeadline,
+    read_error_response_body, send_provider_request, HttpTimeouts, ProviderHttpClient,
+    RequestDeadline,
 };
 use crate::provider::retry::{
     classify_reqwest_transport_error_with_trace, classify_status_error_with_trace,
@@ -50,7 +50,7 @@ const ANTHROPIC_PROVIDER_BLOCK_FORMAT: &str = "anthropic_messages/v1";
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
-    client: Client,
+    http: ProviderHttpClient,
     request_headers: crate::provider::request_headers::ProviderRequestHeaders,
     route_provider: String,
     route_endpoint: String,
@@ -212,7 +212,7 @@ impl AnthropicProvider {
         supports_reasoning: bool,
         holon_version: &'static str,
     ) -> Result<Self> {
-        let client = build_http_client()?;
+        let http = ProviderHttpClient::from_runtime_config(provider_config)?;
         let auth_token = provider_config
             .credential
             .clone()
@@ -233,7 +233,7 @@ impl AnthropicProvider {
             return Err(anyhow!("missing {credential_name}"));
         }
         Ok(Self {
-            client,
+            http,
             route_provider: provider_config.route_provider.as_str().to_string(),
             request_headers: crate::provider::request_headers::ProviderRequestHeaders::new(
                 provider_config,
@@ -744,7 +744,8 @@ impl AgentProvider for AnthropicProvider {
                 &request_payload,
             )
         });
-        let mut request_builder = self.client.post(&url);
+        let (client, timeouts) = self.http.for_request()?;
+        let mut request_builder = client.post(&url);
         for (name, value) in &headers {
             request_builder = request_builder.header(*name, value);
         }
@@ -757,6 +758,7 @@ impl AgentProvider for AnthropicProvider {
             Some(&model_ref),
             Some(url.as_str()),
             RequestDeadline::TextStream,
+            timeouts,
             request_trace.as_ref(),
             request.dispatch_guard.as_deref(),
         )
@@ -770,7 +772,7 @@ impl AgentProvider for AnthropicProvider {
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref()).await?;
+            let body = read_error_response_body(response, timeouts, request_trace.as_ref()).await?;
             return Err(crate::provider::retry::set_provider_transport_streaming(
                 classify_status_error_with_trace(
                     "Anthropic request failed",
@@ -791,6 +793,7 @@ impl AgentProvider for AnthropicProvider {
         let parsed = if streaming {
             read_anthropic_streaming_response(
                 response,
+                timeouts,
                 &self.route_provider,
                 &model_ref,
                 url.as_str(),
@@ -803,6 +806,7 @@ impl AgentProvider for AnthropicProvider {
         } else {
             read_anthropic_json_response(
                 response,
+                timeouts,
                 &self.route_provider,
                 &model_ref,
                 url.as_str(),
@@ -975,12 +979,13 @@ fn anthropic_response_is_sse(response: &Response) -> bool {
 
 async fn read_anthropic_json_response(
     response: Response,
+    timeouts: HttpTimeouts,
     provider: &str,
     model_ref: &str,
     url: &str,
     trace: Option<&ProviderHttpTraceRequest>,
 ) -> Result<MessagesResponse> {
-    let response_body = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+    let response_body = match tokio::time::timeout(timeouts.body, response.text()).await {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
             return Err(classify_reqwest_transport_error_with_trace(
@@ -1000,7 +1005,7 @@ async fn read_anthropic_json_response(
                 provider,
                 Some(model_ref),
                 Some(url),
-                format!("timed out after {:?}", response_body_timeout()),
+                format!("timed out after {:?}", timeouts.body),
                 trace,
             ));
         }
@@ -1023,6 +1028,7 @@ async fn read_anthropic_json_response(
 
 async fn read_anthropic_streaming_response(
     mut response: Response,
+    timeouts: HttpTimeouts,
     provider: &str,
     model_ref: &str,
     url: &str,
@@ -1030,7 +1036,7 @@ async fn read_anthropic_streaming_response(
 ) -> Result<MessagesResponse> {
     let mut parser = SseParser::default();
     let mut accumulator = AnthropicStreamAccumulator::default();
-    let idle_timeout = stream_idle_timeout();
+    let idle_timeout = timeouts.idle;
 
     while !accumulator.saw_message_stop {
         let next = tokio::time::timeout(idle_timeout, response.chunk())

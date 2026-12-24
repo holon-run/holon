@@ -3,6 +3,7 @@ use holon_config::{ProviderEndpointId, ProviderTransportKind};
 #[test]
 fn runtime_config_policy_preserves_exact_route_and_explicit_output_limit() {
     let mut config = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         id: ProviderId::openai_codex(),
         route_provider: ProviderId::openai_codex(),
         route_endpoint: ProviderEndpointId::default_endpoint(),

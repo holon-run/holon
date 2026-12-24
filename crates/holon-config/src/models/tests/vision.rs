@@ -224,6 +224,7 @@ fn view_image_vision_selection_uses_configured_custom_auto_discovery_capabilitie
     fixture.providers.insert(
         custom_model.provider.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: custom_model.provider.clone(),
             route_provider: custom_model.provider.clone(),

@@ -159,6 +159,7 @@ fn generate_image_selection_accepts_volcengine_image_openai_seedream() {
     fixture.providers.insert(
         ProviderId::parse("volcengine-image-openai").unwrap(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: ProviderId::parse("volcengine-image-openai").unwrap(),
             route_provider: ProviderId::parse("volcengine").unwrap(),

@@ -63,6 +63,7 @@ async fn send(
         None,
         None,
         deadline,
+        super::http_timeouts(),
         None,
         Some(guard),
     )

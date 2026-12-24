@@ -439,6 +439,7 @@ pub async fn explicit_model_refresh_discovers_credential_free_ollama_models() ->
     config.providers.insert(
         ollama_id.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             id: ollama_id.clone(),
             route_provider: ollama_id,
             route_endpoint: ProviderEndpointId::default_endpoint(),

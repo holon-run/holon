@@ -44,6 +44,7 @@ mod message;
 mod model;
 mod operator;
 mod provider_input;
+mod provider_timeouts;
 mod runtime_error;
 mod serde_helpers;
 mod skills;
@@ -89,6 +90,7 @@ pub use model_values::{
 pub use operator::*;
 pub use provider_events::*;
 pub use provider_input::*;
+pub use provider_timeouts::*;
 pub use runtime_error::*;
 pub use skills::*;
 pub use state::*;

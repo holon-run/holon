@@ -81,6 +81,7 @@ async fn anthropic_messages_auth_header_cases() {
         ),
     ] {
         let provider_config = ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: ProviderId::parse(provider_id).unwrap(),
             route_provider: ProviderId::parse(route_provider).unwrap(),
@@ -1019,6 +1020,7 @@ async fn assert_ollama_tool_result_tail_has_placeholder(
     ))
     .await;
     let provider_config = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: ProviderId::parse("ollama").unwrap(),
         route_provider: ProviderId::parse("ollama").unwrap(),

@@ -305,6 +305,7 @@ fn runtime_config_surface_reports_credential_free_providers_as_ready() {
     config.providers.insert(
         ollama_id.clone(),
         crate::config::ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: ollama_id.clone(),
             route_provider: ollama_id,
@@ -354,6 +355,7 @@ fn runtime_config_surface_projects_provider_discovery_decoder() {
     config.providers.insert(
         magpie_id.clone(),
         crate::config::ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: magpie_id.clone(),
             route_provider: magpie_id.clone(),

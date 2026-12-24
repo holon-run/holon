@@ -204,14 +204,14 @@ impl OpenAiCodexProvider {
         supports_reasoning: bool,
         holon_version: &'static str,
     ) -> Result<Self> {
-        let client = build_http_client()?;
+        let http = ProviderHttpClient::from_runtime_config(provider_config)?;
         let codex_home = provider_config
             .codex_home
             .clone()
             .ok_or_else(|| anyhow::anyhow!("missing codex_home for OpenAI Codex provider"))?;
         resolve_openai_codex_credential(provider_config, &codex_home)?;
         Ok(Self {
-            client,
+            http,
             oauth_client: build_oauth_http_client()?,
             request_headers: super::ProviderRequestHeaders::new(provider_config, holon_version),
             provider_id: provider_config.id.as_str().to_string(),

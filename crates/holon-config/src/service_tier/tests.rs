@@ -2,6 +2,7 @@ use super::*;
 
 fn runtime_config(transport: ProviderTransportKind, base_url: &str) -> ProviderRuntimeConfig {
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: ProviderId::openai_codex(),
         route_provider: ProviderId::openai_codex(),

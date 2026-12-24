@@ -1,7 +1,7 @@
 use anyhow::Result;
 use reqwest::{RequestBuilder, Response};
 
-use super::{http_timeouts, response_body_timeout, stream_idle_timeout};
+use super::HttpTimeouts;
 use crate::provider::{
     http_trace::ProviderHttpTraceRequest,
     retry::{classify_reqwest_transport_error_with_trace, timeout_transport_error_with_trace},
@@ -28,9 +28,10 @@ mod tests;
 
 pub(super) async fn read_error_response_body(
     response: Response,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTraceRequest>,
 ) -> Result<String> {
-    match tokio::time::timeout(response_body_timeout(), response.text()).await {
+    match tokio::time::timeout(timeouts.body, response.text()).await {
         Ok(Ok(body)) => {
             if let Some(trace) = trace {
                 trace.write_response_body(&body);
@@ -50,29 +51,29 @@ pub(super) async fn send_provider_request(
     model_ref: Option<&str>,
     url: Option<&str>,
     deadline: RequestDeadline,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTraceRequest>,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<Response> {
-    let timeouts = http_timeouts();
     let headers = match deadline {
         RequestDeadline::TextStream => timeouts.text_headers,
         RequestDeadline::FullRequest | RequestDeadline::HeadersOnly => timeouts.request,
+    };
+    let effective_total = match deadline {
+        RequestDeadline::FullRequest => Some(timeouts.full_request_total()),
+        RequestDeadline::HeadersOnly | RequestDeadline::TextStream => timeouts.total,
     };
     if let Some(trace) = trace {
         trace.write_timeout_policy(
             timeouts.connect,
             headers,
             timeouts.body,
-            stream_idle_timeout(),
-            if deadline == RequestDeadline::FullRequest {
-                Some(timeouts.request)
-            } else {
-                timeouts.total
-            },
+            timeouts.idle,
+            effective_total,
         );
     }
     let request = if deadline == RequestDeadline::FullRequest {
-        request.timeout(timeouts.request)
+        request.timeout(timeouts.full_request_total())
     } else {
         request
     };

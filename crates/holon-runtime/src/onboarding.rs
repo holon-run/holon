@@ -508,6 +508,7 @@ pub fn apply_onboarding_wizard_draft(
 fn provider_config_file_from_runtime(provider: &ProviderRuntimeConfig) -> ProviderConfigFile {
     ProviderConfigFile {
         headers: provider.headers.clone(),
+        timeouts: Default::default(),
         transport: provider.transport,
         base_url: provider.base_url.clone(),
         auth: provider.auth.clone(),

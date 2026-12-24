@@ -56,6 +56,7 @@ fn make_token(payload: serde_json::Value) -> String {
 
 fn test_openai_codex_config(credential: Option<String>) -> ProviderRuntimeConfig {
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: ProviderId::openai_codex(),
         route_provider: ProviderId::openai_codex(),

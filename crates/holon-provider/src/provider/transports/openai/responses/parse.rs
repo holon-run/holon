@@ -13,6 +13,7 @@ pub(super) async fn read_openai_streaming_response(
 ) -> Result<Value> {
     read_openai_streaming_response_with_context(
         response,
+        super::super::super::http_timeouts(),
         trace,
         max_bytes,
         "openai-codex",
@@ -24,6 +25,7 @@ pub(super) async fn read_openai_streaming_response(
 
 pub(super) async fn read_openai_streaming_response_with_context(
     response: Response,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTraceRequest>,
     max_bytes: Option<usize>,
     provider: &str,
@@ -32,7 +34,7 @@ pub(super) async fn read_openai_streaming_response_with_context(
 ) -> Result<Value> {
     read_openai_streaming_response_scoped(
         response,
-        stream_idle_timeout(),
+        timeouts.idle,
         trace,
         max_bytes,
         provider,

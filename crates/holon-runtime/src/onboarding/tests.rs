@@ -236,6 +236,7 @@ fn onboarding_report_warns_for_remote_cleartext_unauthenticated_provider() {
     config.providers.insert(
         ollama.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: ollama.clone(),
             route_provider: ollama,
@@ -293,6 +294,7 @@ fn credential_repair_plan_requires_confirmation_for_persisted_provider_config() 
     config.stored_config.providers.insert(
         ProviderId::openai(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: Default::default(),
             cache_capabilities: None,
@@ -363,6 +365,7 @@ fn onboarding_wizard_choices_include_provider_auth_and_models() {
     let mut config = test_config(None);
     let custom_provider = ProviderId::parse("custom-openai").unwrap();
     let custom_provider_config = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: custom_provider.clone(),
         route_provider: custom_provider.clone(),
@@ -391,6 +394,7 @@ fn onboarding_wizard_choices_include_provider_auth_and_models() {
     config.stored_config.providers.insert(
         custom_provider.clone(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: Default::default(),
             cache_capabilities: None,
@@ -405,6 +409,7 @@ fn onboarding_wizard_choices_include_provider_auth_and_models() {
     );
     let deepseek = ProviderId::parse("deepseek").unwrap();
     let deepseek_config = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: deepseek.clone(),
         route_provider: deepseek.clone(),

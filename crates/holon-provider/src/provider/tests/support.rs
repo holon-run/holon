@@ -78,6 +78,7 @@ impl ProviderFixture {
                     ..Default::default()
                 },
                 headers: Default::default(),
+                timeouts: Default::default(),
                 credential: Some(credential.into()),
                 credential_store_path: None,
                 codex_home: None,

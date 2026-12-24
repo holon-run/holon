@@ -116,6 +116,7 @@ pub async fn maybe_compact_openai_provider_window(
     client: &Client,
     compact_url: String,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -195,6 +196,7 @@ pub async fn maybe_compact_openai_provider_window(
         compact_url.clone(),
         compact_body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -396,6 +398,7 @@ pub async fn maybe_compact_openai_request_plan(
     client: &Client,
     compact_url: String,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -483,6 +486,7 @@ pub async fn maybe_compact_openai_request_plan(
         compact_url.clone(),
         compact_body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -1054,6 +1058,7 @@ pub async fn send_openai_compact_request(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -1093,6 +1098,7 @@ pub async fn send_openai_compact_request(
             Some(model_ref),
             Some(url.as_str()),
             RequestDeadline::FullRequest,
+            timeouts,
             request_trace.as_ref(),
             auxiliary_guard
                 .as_ref()
@@ -1108,7 +1114,7 @@ pub async fn send_openai_compact_request(
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref()).await?;
+            let body = read_error_response_body(response, timeouts, request_trace.as_ref()).await?;
             return Err(classify_status_error_with_trace(
                 "OpenAI compact request failed",
                 "response_status",
@@ -1121,32 +1127,31 @@ pub async fn send_openai_compact_request(
                 retry_after,
             ));
         }
-        let response_body =
-            match tokio::time::timeout(response_body_timeout(), response.text()).await {
-                Ok(Ok(text)) => text,
-                Ok(Err(error)) => {
-                    return Err(classify_reqwest_transport_error_with_trace(
-                        "OpenAI compact response body failed",
-                        "response_body",
-                        provider,
-                        Some(model_ref),
-                        Some(url.as_str()),
-                        error,
-                        request_trace.as_ref(),
-                    ));
-                }
-                Err(_) => {
-                    return Err(timeout_transport_error_with_trace(
-                        "OpenAI compact response body read timed out",
-                        "response_body",
-                        provider,
-                        Some(model_ref),
-                        Some(url.as_str()),
-                        format!("timed out after {:?}", response_body_timeout()),
-                        request_trace.as_ref(),
-                    ))
-                }
-            };
+        let response_body = match tokio::time::timeout(timeouts.body, response.text()).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                return Err(classify_reqwest_transport_error_with_trace(
+                    "OpenAI compact response body failed",
+                    "response_body",
+                    provider,
+                    Some(model_ref),
+                    Some(url.as_str()),
+                    error,
+                    request_trace.as_ref(),
+                ));
+            }
+            Err(_) => {
+                return Err(timeout_transport_error_with_trace(
+                    "OpenAI compact response body read timed out",
+                    "response_body",
+                    provider,
+                    Some(model_ref),
+                    Some(url.as_str()),
+                    format!("timed out after {:?}", timeouts.body),
+                    request_trace.as_ref(),
+                ))
+            }
+        };
         trace_response_body(request_trace.as_ref(), &response_body);
         let parsed: Value = serde_json::from_str(&response_body)
             .map_err(|error| invalid_response_error("invalid OpenAI compact JSON", error))?;

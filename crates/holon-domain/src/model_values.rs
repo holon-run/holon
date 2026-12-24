@@ -8,6 +8,7 @@ use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
 #[path = "provider_registry.rs"]
 mod provider_registry;
+pub use crate::provider_timeouts::*;
 pub use provider_registry::*;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
