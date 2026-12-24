@@ -2,8 +2,8 @@
 //! checkpointing, context projection, and completion.
 
 use super::input_budget::{
-    fingerprint, observed_input, request_budget_diagnostics, template_fingerprint,
-    InputBudgetSample,
+    effective_projection_budgets, fingerprint, observed_input, request_budget_diagnostics,
+    template_fingerprint, InputBudgetSample, PreSendBudgetDecision, PreSendInputBudgetEvaluation,
 };
 use std::{
     collections::HashSet,
@@ -275,6 +275,8 @@ struct ProviderContinuationRequestResources {
     runtime_reminder: Option<String>,
     _turn_budget: Option<crate::types::TurnBudget>,
     context_config: crate::context::ContextConfig,
+    effective_compaction_trigger: usize,
+    remote_compaction_active: bool,
 }
 
 #[inline(never)]
@@ -1020,7 +1022,381 @@ fn prepare_continuation_context_recovery_candidate(
     Err((rejection, reason))
 }
 
+struct PreSendContinuationCompaction {
+    effective_prompt: EffectivePrompt,
+    request: ProviderTurnRequest,
+    projection_compaction: Option<TurnLocalCompactionStats>,
+    candidate_cut: ActiveCompactionCut,
+    request_compaction_epoch: u64,
+    last_round_degraded: bool,
+    cut_advanced: bool,
+    committed_constraints: TurnLocalCompactionConstraints,
+    recent_turns_reprojected: Option<(usize, usize)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pre_send_initial_reprojection(
+    provider: &dyn crate::provider::AgentProvider,
+    effective_prompt: &EffectivePrompt,
+    available_tools: &[ToolSpec],
+    native_web_search: Option<&holon_provider::provider::ProviderNativeWebSearchRequest>,
+    provider_session_id: &crate::provider::ProviderSessionId,
+    inference_time: &str,
+    initial_projection: ProjectionInputEstimate,
+    initial_evaluation: &PreSendInputBudgetEvaluation,
+) -> Option<(EffectivePrompt, ProviderTurnRequest, usize, usize)> {
+    let initial_budget = effective_prompt.recent_turns_initial_budget()?;
+    if initial_budget == 0 {
+        return None;
+    }
+    let anchor = holon_context::turn_local_projection::TurnInputCalibration::new(
+        initial_projection,
+        initial_evaluation.effective_input_tokens,
+    );
+    let mut budgets = Vec::with_capacity(5);
+    let deficit_target = initial_budget.saturating_sub(
+        initial_evaluation
+            .output_headroom_deficit_tokens
+            .saturating_add(RECENT_TURNS_RETRY_SAFETY_MARGIN_TOKENS),
+    );
+    if deficit_target < initial_budget {
+        budgets.push(deficit_target);
+    }
+    for candidate in recent_turns_recovery_budget_schedule(initial_budget) {
+        if !budgets.contains(&candidate) {
+            budgets.push(candidate);
+        }
+    }
+
+    let mut smallest_fallback: Option<(usize, EffectivePrompt, ProviderTurnRequest, usize)> = None;
+    for next_budget in budgets {
+        let Some(reprojected) =
+            effective_prompt.reproject_recent_turns(next_budget, available_tools)
+        else {
+            continue;
+        };
+        let Ok(mut candidate_request) = build_initial_provider_turn_request(
+            provider,
+            &reprojected,
+            available_tools.to_vec(),
+            native_web_search.cloned(),
+            Some(provider_session_id.clone()),
+        ) else {
+            continue;
+        };
+        append_inference_time(&mut candidate_request.conversation, inference_time);
+        let candidate_projection = ProjectionInputEstimate::new(
+            &candidate_request.prompt_frame,
+            &candidate_request.conversation,
+            &candidate_request.tools,
+        );
+        if candidate_projection.original_tokens >= initial_projection.original_tokens {
+            continue;
+        }
+        let estimated = candidate_projection.estimate(Some(anchor)).0;
+        let fits_ceiling = initial_evaluation
+            .output_headroom_input_ceiling
+            .is_none_or(|ceiling| estimated <= ceiling);
+        if fits_ceiling {
+            return Some((reprojected, candidate_request, initial_budget, next_budget));
+        }
+        if smallest_fallback
+            .as_ref()
+            .is_none_or(|(best, ..)| candidate_projection.original_tokens < *best)
+        {
+            smallest_fallback = Some((
+                candidate_projection.original_tokens,
+                reprojected,
+                candidate_request,
+                next_budget,
+            ));
+        }
+    }
+
+    smallest_fallback
+        .map(|(_, prompt, request, next_budget)| (prompt, request, initial_budget, next_budget))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pre_send_continuation_compaction(
+    agent_id: &str,
+    effective_prompt: &EffectivePrompt,
+    completed_rounds: &[TurnRoundRecord],
+    request_tools: &[ToolSpec],
+    native_web_search: Option<&holon_provider::provider::ProviderNativeWebSearchRequest>,
+    provider_session_id: &crate::provider::ProviderSessionId,
+    runtime_reminder: Option<&str>,
+    inference_time: &str,
+    effective_prompt_budget: usize,
+    effective_trigger_budget: usize,
+    keep_recent_budget: usize,
+    default_tool_output_budget: usize,
+    current_constraints: &TurnLocalCompactionConstraints,
+    current_cut: &ActiveCompactionCut,
+    initial_projection: ProjectionInputEstimate,
+    initial_evaluation: &PreSendInputBudgetEvaluation,
+) -> Option<PreSendContinuationCompaction> {
+    let anchor = holon_context::turn_local_projection::TurnInputCalibration::new(
+        initial_projection,
+        initial_evaluation.effective_input_tokens,
+    );
+    let evaluate_candidate = |prompt: &EffectivePrompt,
+                              candidate_constraints: &TurnLocalCompactionConstraints,
+                              trigger_budget: usize,
+                              recent_turns_reprojected: Option<(usize, usize)>|
+     -> Option<(usize, bool, PreSendContinuationCompaction)> {
+        let prompt_frame = build_provider_prompt_frame(prompt);
+        let mut candidate_cut = current_cut.clone();
+        let outcome = build_turn_local_projection_with_hysteresis(
+            &prompt_frame,
+            completed_rounds,
+            request_tools,
+            TurnLocalProjectionOptions {
+                request_prompt_budget: effective_prompt_budget,
+                compaction_trigger_budget: trigger_budget.min(effective_prompt_budget),
+                keep_recent_budget,
+                tool_output_budget: default_tool_output_budget,
+                active_tail_tool_output_trigger: Some(usize::MAX),
+                remote_window_effective_tokens: None,
+            },
+            runtime_reminder,
+            Some(inference_time),
+            candidate_constraints,
+            &mut candidate_cut,
+            |estimate, _| estimate.estimate(Some(anchor)).0,
+        );
+        let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
+            return None;
+        };
+        let candidate_request = build_continuation_request(
+            crate::provider::ContinuationScopeId::new(agent_id),
+            Some(provider_session_id.clone()),
+            prompt_frame,
+            projection.conversation,
+            request_tools.to_vec(),
+            native_web_search.cloned(),
+        );
+        let candidate_projection = ProjectionInputEstimate::new(
+            &candidate_request.prompt_frame,
+            &candidate_request.conversation,
+            &candidate_request.tools,
+        );
+        if candidate_projection.original_tokens >= initial_projection.original_tokens {
+            return None;
+        }
+        let estimated = candidate_projection.estimate(Some(anchor)).0;
+        let fits_ceiling = initial_evaluation
+            .output_headroom_input_ceiling
+            .is_none_or(|ceiling| estimated <= ceiling);
+        let mut committed = candidate_constraints.clone();
+        if let Some(stats) = projection.compaction.as_ref() {
+            if stats.compacted_rounds > 0 {
+                committed.min_compacted_rounds =
+                    committed.min_compacted_rounds.max(stats.compacted_rounds);
+                let tail_cap = stats.exact_tail_rounds.max(1);
+                committed.max_exact_tail_rounds = Some(
+                    committed
+                        .max_exact_tail_rounds
+                        .map_or(tail_cap, |existing| existing.min(tail_cap)),
+                );
+            }
+        }
+        let request_compaction_epoch = projection.active_cut_epoch;
+        let last_round_degraded = projection
+            .compaction
+            .as_ref()
+            .is_some_and(|stats| stats.last_round_degraded);
+        Some((
+            candidate_projection.original_tokens,
+            fits_ceiling,
+            PreSendContinuationCompaction {
+                effective_prompt: prompt.clone(),
+                request: candidate_request,
+                projection_compaction: projection.compaction,
+                candidate_cut,
+                request_compaction_epoch,
+                last_round_degraded,
+                cut_advanced: projection.cut_advanced,
+                committed_constraints: committed,
+                recent_turns_reprojected,
+            },
+        ))
+    };
+
+    let mut smallest_fallback: Option<(usize, PreSendContinuationCompaction)> = None;
+    let mut record_fallback = |tokens: usize, candidate: PreSendContinuationCompaction| {
+        if smallest_fallback
+            .as_ref()
+            .is_none_or(|(best, _)| tokens < *best)
+        {
+            smallest_fallback = Some((tokens, candidate));
+        }
+    };
+
+    // Stage 1: Hysteresis round compaction anchored to the authoritative count.
+    if let Some((tokens, fits, candidate)) = evaluate_candidate(
+        effective_prompt,
+        current_constraints,
+        effective_trigger_budget,
+        None,
+    ) {
+        if fits || !initial_evaluation.output_headroom_insufficient {
+            return Some(candidate);
+        }
+        record_fallback(tokens, candidate);
+    }
+
+    // Stage 2: Strict tail cap + bounded structured tool-result compaction.
+    let tail_start = if completed_rounds.len() >= 2 {
+        completed_rounds.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let mut strict_constraints = current_constraints.clone();
+    if tail_start > 0 {
+        strict_constraints.min_compacted_rounds =
+            strict_constraints.min_compacted_rounds.max(tail_start);
+        strict_constraints.max_exact_tail_rounds = Some(1);
+        if let Some((tokens, fits, candidate)) = evaluate_candidate(
+            effective_prompt,
+            &strict_constraints,
+            effective_trigger_budget,
+            None,
+        ) {
+            if fits {
+                return Some(candidate);
+            }
+            record_fallback(tokens, candidate);
+        }
+    }
+
+    let tool_budget_ladder = recovery_tool_output_budget_ladder(
+        completed_rounds,
+        tail_start,
+        default_tool_output_budget,
+        current_constraints,
+    );
+    let mut best_tool_constraints = strict_constraints.clone();
+    for tool_budget in tool_budget_ladder {
+        let mut candidate_constraints = strict_constraints.clone();
+        for round in &completed_rounds[tail_start..] {
+            candidate_constraints
+                .round_tool_output_budgets
+                .insert(round.round, tool_budget);
+        }
+        best_tool_constraints = candidate_constraints.clone();
+        if let Some((tokens, fits, candidate)) = evaluate_candidate(
+            effective_prompt,
+            &candidate_constraints,
+            effective_trigger_budget,
+            None,
+        ) {
+            if fits {
+                return Some(candidate);
+            }
+            record_fallback(tokens, candidate);
+        }
+    }
+
+    // Stage 3: Bounded recent_turns history reprojection combined with tightened
+    // turn-local constraints.
+    if let Some(initial_budget) = effective_prompt.recent_turns_initial_budget() {
+        for next_budget in recent_turns_recovery_budget_schedule(initial_budget) {
+            let Some(reprojected) =
+                effective_prompt.reproject_recent_turns(next_budget, request_tools)
+            else {
+                continue;
+            };
+            if let Some((tokens, fits, candidate)) = evaluate_candidate(
+                &reprojected,
+                &best_tool_constraints,
+                effective_trigger_budget,
+                Some((initial_budget, next_budget)),
+            ) {
+                if fits {
+                    return Some(candidate);
+                }
+                record_fallback(tokens, candidate);
+            }
+        }
+    }
+
+    smallest_fallback.map(|(_, candidate)| candidate)
+}
+
 impl RuntimeHandle {
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_pre_send_budget_blocked_outcome(
+        &self,
+        agent_id: &str,
+        round: usize,
+        request_id: &str,
+        evaluation: &PreSendInputBudgetEvaluation,
+        initial_effective_input_tokens: Option<usize>,
+        compaction_applied: bool,
+        compaction_trigger_reason: Option<&str>,
+        wire_budget: Option<holon_provider::provider::ContextRetryPreview>,
+        duration_ms: u64,
+        persist_terminal: bool,
+    ) -> Result<AgentLoopOutcome> {
+        let budget_diagnostics = request_budget_diagnostics(
+            request_id,
+            round,
+            evaluation,
+            PreSendBudgetDecision::BlockedInsufficientOutputHeadroom,
+            initial_effective_input_tokens,
+            compaction_applied,
+            compaction_trigger_reason,
+            None,
+            wire_budget,
+        );
+        self.append_original_audit_event(AuditEvent::legacy(
+            "turn_local_pre_send_budget_blocked",
+            serde_json::json!({
+                "agent_id": agent_id,
+                "round": round,
+                "request_id": request_id,
+                "reason": "insufficient_output_headroom",
+                "request_input_budget": budget_diagnostics,
+            }),
+        ))
+        .await?;
+        let final_text = format!(
+            "Turn stopped before sending to the provider because remaining output headroom was insufficient even after compaction (effective_input_tokens={}, source={}, requested_output_tokens={}, context_window_tokens={}, available_output_tokens={}, deficit_tokens={}).",
+            evaluation.effective_input_tokens,
+            evaluation.effective_input_source,
+            evaluation.requested_output_tokens,
+            evaluation.context_window_tokens.unwrap_or_default(),
+            evaluation.available_output_tokens.unwrap_or_default(),
+            evaluation.output_headroom_deficit_tokens,
+        );
+        let terminal = self
+            .persist_turn_terminal_record(
+                TurnTerminalKind::BaselineOverBudget,
+                Some(final_text.clone()),
+                None,
+                duration_ms,
+                None,
+                persist_terminal,
+            )
+            .await?;
+        Ok(AgentLoopOutcome {
+            final_text,
+            final_citations: Vec::new(),
+            final_text_source_assistant_round_id: None,
+            turn_index: terminal.turn_index,
+            terminal,
+            should_sleep: false,
+            sleep_duration_ms: None,
+            allow_sleep_runnable_work_override: false,
+            terminal_kind: TurnTerminalKind::BaselineOverBudget,
+            prepared_work_item_completion: None,
+            prepared_wait_for: None,
+            provider_recovery_message: None,
+            terminal_tool_executions: Vec::new(),
+        })
+    }
+
     async fn record_context_retry(
         &self,
         agent_id: &str,
@@ -6414,10 +6790,10 @@ impl<'a> TurnExecution<'a> {
                 if round == 1 {
                     let pending_recovery = pending_context_retry.take();
                     let (
-                        request,
+                        mut request,
                         mut context_management,
                         context_build_ms,
-                        wire_budget,
+                        mut wire_budget,
                         context_retry_rejection,
                         context_retry_constraints,
                     ) = if let Some(recovery) = pending_recovery {
@@ -6528,15 +6904,132 @@ impl<'a> TurnExecution<'a> {
                     let dispatch_provider =
                         turn_model.model.effective_model.provider.as_str().to_string();
                     let dispatch_model_ref = turn_model.model.effective_model.as_string();
-                    let projection_input = ProjectionInputEstimate::new(
+                    let round1_context_config = runtime.current_context_config().await;
+                    let (_, effective_round1_trigger) = effective_projection_budgets(
+                        turn_model.model.resolved_policy.context_window_tokens,
+                        turn_model.model.resolved_policy.runtime_max_output_tokens,
+                        round1_context_config.prompt_budget_estimated_tokens,
+                        round1_context_config.compaction_trigger_estimated_tokens,
+                    );
+                    let mut projection_input = ProjectionInputEstimate::new(
                         &request.prompt_frame, &request.conversation, &request.tools,
                     );
-                    let input_template = template_fingerprint(&request);
-                    let (estimated_input_tokens, calibration_source) = projection_input.estimate(
-                        input_budget_sample.as_ref().and_then(|sample| sample.for_request(
-                            &dispatch_model_ref, provider.transport_id(), input_template, active_compaction_cut.epoch,
-                        )),
+                    let mut input_template = template_fingerprint(&request);
+                    let (mut estimated_input_tokens, mut calibration_source) = projection_input
+                        .estimate(input_budget_sample.as_ref().and_then(|sample| {
+                            sample.for_request(
+                                &dispatch_model_ref,
+                                provider.transport_id(),
+                                input_template,
+                                active_compaction_cut.epoch,
+                            )
+                        }));
+                    let mut provider_count = provider.count_request_input_tokens(&request).await;
+                    let mut pre_send = PreSendInputBudgetEvaluation::evaluate(
+                        turn_model.model.resolved_policy.context_window_tokens,
+                        turn_model.model.resolved_policy.runtime_max_output_tokens,
+                        effective_round1_trigger,
+                        projection_input.original_tokens,
+                        estimated_input_tokens,
+                        calibration_source,
+                        wire_budget.map(|budget| budget.candidate_input_tokens),
+                        &provider_count,
                     );
+                    let mut pre_send_decision = PreSendBudgetDecision::Allowed;
+                    let mut pre_send_initial_effective_input = None;
+                    let mut pre_send_compacted = false;
+                    let mut pre_send_compaction_reason: Option<&str> = None;
+                    if pre_send.output_headroom_insufficient {
+                        pre_send_initial_effective_input = Some(pre_send.effective_input_tokens);
+                        if let Some((
+                            reprojected_prompt,
+                            candidate_request,
+                            previous_budget,
+                            next_budget,
+                        )) = prepare_pre_send_initial_reprojection(
+                            provider.as_ref(),
+                            &effective_prompt,
+                            &available_tools,
+                            native_web_search.as_ref(),
+                            &runtime.inner.provider_session_id,
+                            &inference_time,
+                            projection_input,
+                            &pre_send,
+                        ) {
+                            let deficit = pre_send.output_headroom_deficit_tokens;
+                            runtime
+                                .append_original_audit_event(AuditEvent::legacy(
+                                    "turn_local_recent_turns_retry",
+                                    serde_json::json!({
+                                        "agent_id": agent_id,
+                                        "round": round,
+                                        "attempt": 1,
+                                        "reason": "pre_send_output_headroom_insufficient",
+                                        "previous_recent_turns_budget": previous_budget,
+                                        "next_recent_turns_budget": next_budget,
+                                        "deficit_estimated_tokens": deficit,
+                                    }),
+                                ))
+                                .await?;
+                            effective_prompt = reprojected_prompt;
+                            request = candidate_request;
+                            wire_budget = provider.preview_context_retry(&request, &request);
+                            input_budget_sample = None;
+                            projection_input = ProjectionInputEstimate::new(
+                                &request.prompt_frame,
+                                &request.conversation,
+                                &request.tools,
+                            );
+                            input_template = template_fingerprint(&request);
+                            (estimated_input_tokens, calibration_source) =
+                                projection_input.estimate(None);
+                            provider_count = provider.count_request_input_tokens(&request).await;
+                            pre_send = PreSendInputBudgetEvaluation::evaluate(
+                                turn_model.model.resolved_policy.context_window_tokens,
+                                turn_model.model.resolved_policy.runtime_max_output_tokens,
+                                effective_round1_trigger,
+                                projection_input.original_tokens,
+                                estimated_input_tokens,
+                                calibration_source,
+                                wire_budget.map(|budget| budget.candidate_input_tokens),
+                                &provider_count,
+                            );
+                            context_management["history_projection"] = projection_diagnostic(
+                                &effective_prompt,
+                                projection_selector,
+                                projection_fallback_reason,
+                                history_window_scope,
+                                history_window_limit,
+                                history_window_turns_loaded,
+                                history_window_source,
+                                projection_budget,
+                                projection_outcome,
+                            );
+                            pre_send_compacted = true;
+                            pre_send_compaction_reason =
+                                Some("pre_send_output_headroom_insufficient");
+                            if !pre_send.output_headroom_insufficient {
+                                pre_send_decision = PreSendBudgetDecision::CompactedAndAllowed;
+                            }
+                        }
+                        if pre_send.output_headroom_insufficient {
+                            let outcome = runtime
+                                .persist_pre_send_budget_blocked_outcome(
+                                    agent_id,
+                                    round,
+                                    &request_id,
+                                    &pre_send,
+                                    pre_send_initial_effective_input,
+                                    pre_send_compacted,
+                                    pre_send_compaction_reason,
+                                    wire_budget,
+                                    turn_started_at.elapsed().as_millis() as u64,
+                                    persist_terminal,
+                                )
+                                .await?;
+                            return Ok(ProviderRoundResult::Terminal(outcome));
+                        }
+                    }
                     runtime
                         .append_provider_request_started_event(
                             agent_id,
@@ -6600,9 +7093,14 @@ impl<'a> TurnExecution<'a> {
                         _ => None,
                     };
                     let request_input = request_budget_diagnostics(
-                        &request_id, round, projection_input.original_tokens,
-                        estimated_input_tokens, calibration_source, observed,
-                        turn_model.model.resolved_policy.runtime_max_output_tokens,
+                        &request_id,
+                        round,
+                        &pre_send,
+                        pre_send_decision,
+                        pre_send_initial_effective_input,
+                        pre_send_compacted,
+                        pre_send_compaction_reason,
+                        observed,
                         wire_budget,
                     );
                     context_management["request_input_budget"] = request_input.clone();
@@ -6943,14 +7441,14 @@ impl<'a> TurnExecution<'a> {
                 } else {
                     let pending_recovery = pending_context_retry.take();
                     let (
-                        request_resources,
-                        turn_local_compaction,
-                        request,
+                        mut request_resources,
+                        mut turn_local_compaction,
+                        mut request,
                         mut context_management,
                         context_build_ms,
-                        wire_budget,
+                        mut wire_budget,
                         context_retry_rejection,
-                        context_retry_constraints,
+                        mut context_retry_constraints,
                     ) = if let Some(recovery) = pending_recovery {
                         let context_config = runtime.current_context_config().await;
                         let turn_local_compaction = recovery
@@ -7012,6 +7510,9 @@ impl<'a> TurnExecution<'a> {
                                 tools,
                                 runtime_reminder: None,
                                 _turn_budget: None,
+                                effective_compaction_trigger: context_config
+                                    .compaction_trigger_estimated_tokens,
+                                remote_compaction_active: false,
                                 context_config,
                             },
                             turn_local_compaction,
@@ -7094,6 +7595,15 @@ impl<'a> TurnExecution<'a> {
                                 None,
                             )
                         };
+                        let (
+                            effective_prompt_budget,
+                            effective_compaction_trigger,
+                        ) = effective_projection_budgets(
+                            turn_model.model.resolved_policy.context_window_tokens,
+                            turn_model.model.resolved_policy.runtime_max_output_tokens,
+                            context_config.prompt_budget_estimated_tokens,
+                            effective_compaction_trigger,
+                        );
                         let (projection, candidate_cut) = loop {
                             let mut candidate_cut = active_compaction_cut.clone();
                             let template = fingerprint(&prompt_frame, &request_tools);
@@ -7105,8 +7615,7 @@ impl<'a> TurnExecution<'a> {
                                 TurnLocalProjectionOptions {
                                     // Turn-local continuation projection covers the complete provider request.
                                     // The bounded turn projection budget only applies to initial recent_turns.
-                                    request_prompt_budget: context_config
-                                        .prompt_budget_estimated_tokens,
+                                    request_prompt_budget: effective_prompt_budget,
                                     compaction_trigger_budget: effective_compaction_trigger,
                                     keep_recent_budget: context_config
                                         .compaction_keep_recent_estimated_tokens,
@@ -7303,6 +7812,8 @@ impl<'a> TurnExecution<'a> {
                             .compaction
                             .as_ref()
                             .is_some_and(|stats| stats.last_round_degraded);
+                        let remote_compaction_active =
+                            remote_window_state.is_some() && !projection.cut_advanced;
                         Ok::<_, anyhow::Error>(ProviderRequestBuild::Ready((
                             ProviderContinuationRequestResources {
                                 projection_compaction: projection.compaction,
@@ -7313,6 +7824,8 @@ impl<'a> TurnExecution<'a> {
                                 runtime_reminder,
                                 _turn_budget: turn_budget,
                                 context_config,
+                                effective_compaction_trigger,
+                                remote_compaction_active,
                             },
                             turn_local_compaction,
                             request,
@@ -7351,18 +7864,191 @@ impl<'a> TurnExecution<'a> {
                     let dispatch_provider =
                         turn_model.model.effective_model.provider.as_str().to_string();
                     let dispatch_model_ref = turn_model.model.effective_model.as_string();
-                    let projection_input = ProjectionInputEstimate::new(
-                        &request.prompt_frame, &request.conversation, &request.tools,
+                    let (effective_prompt_budget, effective_trigger_budget) =
+                        effective_projection_budgets(
+                            turn_model.model.resolved_policy.context_window_tokens,
+                            turn_model.model.resolved_policy.runtime_max_output_tokens,
+                            request_resources.context_config.prompt_budget_estimated_tokens,
+                            request_resources.effective_compaction_trigger,
+                        );
+                    let mut projection_input = ProjectionInputEstimate::new(
+                        &request.prompt_frame,
+                        &request.conversation,
+                        &request.tools,
                     );
-                    let input_template = template_fingerprint(&request);
-                    let (estimated_input_tokens, calibration_source) = projection_input.estimate(
-                        input_budget_sample.as_ref().and_then(|sample| sample.for_request(
-                            &dispatch_model_ref,
-                            provider.transport_id(),
-                            input_template,
-                            request_resources.request_compaction_epoch,
-                        )),
+                    let mut input_template = template_fingerprint(&request);
+                    let (mut estimated_input_tokens, mut calibration_source) = projection_input
+                        .estimate(input_budget_sample.as_ref().and_then(|sample| {
+                            sample.for_request(
+                                &dispatch_model_ref,
+                                provider.transport_id(),
+                                input_template,
+                                request_resources.request_compaction_epoch,
+                            )
+                        }));
+                    let mut provider_count = provider.count_request_input_tokens(&request).await;
+                    let mut pre_send = PreSendInputBudgetEvaluation::evaluate(
+                        turn_model.model.resolved_policy.context_window_tokens,
+                        turn_model.model.resolved_policy.runtime_max_output_tokens,
+                        effective_trigger_budget,
+                        projection_input.original_tokens,
+                        estimated_input_tokens,
+                        calibration_source,
+                        wire_budget.map(|budget| budget.candidate_input_tokens),
+                        &provider_count,
                     );
+                    let mut pre_send_decision = PreSendBudgetDecision::Allowed;
+                    let mut pre_send_initial_effective_input = None;
+                    let needs_pre_send_compaction = !request_resources.remote_compaction_active
+                        && (pre_send.output_headroom_insufficient
+                            || (pre_send.exceeds_compaction_trigger
+                                && turn_local_compaction.is_none()
+                                && request_resources.candidate_cut.cut_round
+                                    < completed_rounds.len().saturating_sub(1)));
+                    if needs_pre_send_compaction {
+                        pre_send_initial_effective_input = Some(pre_send.effective_input_tokens);
+                        let active_constraints = context_retry_constraints
+                            .as_ref()
+                            .unwrap_or(&compaction_constraints);
+                        if let Some(compacted) = prepare_pre_send_continuation_compaction(
+                            agent_id,
+                            &effective_prompt,
+                            &completed_rounds,
+                            &request_resources.tools,
+                            native_web_search.as_ref(),
+                            &runtime.inner.provider_session_id,
+                            request_resources.runtime_reminder.as_deref(),
+                            &inference_time,
+                            effective_prompt_budget,
+                            effective_trigger_budget,
+                            request_resources
+                                .context_config
+                                .compaction_keep_recent_estimated_tokens,
+                            turn_model
+                                .model
+                                .resolved_policy
+                                .tool_output_truncation_estimated_tokens,
+                            active_constraints,
+                            &active_compaction_cut,
+                            projection_input,
+                            &pre_send,
+                        ) {
+                            if compacted.cut_advanced {
+                                if let Some(scope) =
+                                    crate::provider::ContinuationScopeId::new(agent_id)
+                                {
+                                    provider.reset_remote_continuation_state(&scope);
+                                }
+                            }
+                            if let Some((previous_budget, next_budget)) =
+                                compacted.recent_turns_reprojected
+                            {
+                                runtime
+                                    .append_original_audit_event(AuditEvent::legacy(
+                                        "turn_local_recent_turns_retry",
+                                        serde_json::json!({
+                                            "agent_id": agent_id,
+                                            "round": round,
+                                            "attempt": 1,
+                                            "reason": "pre_send_output_headroom_insufficient",
+                                            "previous_recent_turns_budget": previous_budget,
+                                            "next_recent_turns_budget": next_budget,
+                                            "deficit_estimated_tokens": pre_send.output_headroom_deficit_tokens,
+                                        }),
+                                    ))
+                                    .await?;
+                                effective_prompt = compacted.effective_prompt;
+                                context_management["history_projection"] = projection_diagnostic(
+                                    &effective_prompt,
+                                    projection_selector,
+                                    projection_fallback_reason,
+                                    history_window_scope,
+                                    history_window_limit,
+                                    history_window_turns_loaded,
+                                    history_window_source,
+                                    projection_budget,
+                                    projection_outcome,
+                                );
+                            }
+                            let compacted_json = compacted
+                                .projection_compaction
+                                .as_ref()
+                                .map(compaction_stats_to_json);
+                            if let Some(compaction_json) = compacted_json.as_ref() {
+                                let mut event_data = compaction_json.clone();
+                                event_data["agent_id"] = agent_id.into();
+                                event_data["round"] = round.into();
+                                runtime
+                                    .append_original_audit_event(AuditEvent::legacy(
+                                        "turn_local_compaction_applied",
+                                        event_data,
+                                    ))
+                                    .await?;
+                            }
+                            turn_local_compaction = compacted_json.or(turn_local_compaction);
+                            request_resources.projection_compaction =
+                                compacted.projection_compaction;
+                            request_resources.candidate_cut = compacted.candidate_cut;
+                            request_resources.request_compaction_epoch =
+                                compacted.request_compaction_epoch;
+                            request_resources.last_round_degraded = compacted.last_round_degraded;
+                            if !compacted.committed_constraints.is_empty() {
+                                context_retry_constraints = Some(compacted.committed_constraints);
+                            }
+                            request = compacted.request;
+                            wire_budget = provider.preview_context_retry(&request, &request);
+                            projection_input = ProjectionInputEstimate::new(
+                                &request.prompt_frame,
+                                &request.conversation,
+                                &request.tools,
+                            );
+                            input_template = template_fingerprint(&request);
+                            (estimated_input_tokens, calibration_source) = projection_input
+                                .estimate(input_budget_sample.as_ref().and_then(|sample| {
+                                    sample.for_request(
+                                        &dispatch_model_ref,
+                                        provider.transport_id(),
+                                        input_template,
+                                        request_resources.request_compaction_epoch,
+                                    )
+                                }));
+                            provider_count = provider.count_request_input_tokens(&request).await;
+                            pre_send = PreSendInputBudgetEvaluation::evaluate(
+                                turn_model.model.resolved_policy.context_window_tokens,
+                                turn_model.model.resolved_policy.runtime_max_output_tokens,
+                                effective_trigger_budget,
+                                projection_input.original_tokens,
+                                estimated_input_tokens,
+                                calibration_source,
+                                wire_budget.map(|budget| budget.candidate_input_tokens),
+                                &provider_count,
+                            );
+                            if !pre_send.output_headroom_insufficient {
+                                pre_send_decision = PreSendBudgetDecision::CompactedAndAllowed;
+                            }
+                        }
+                        if pre_send.output_headroom_insufficient {
+                            let compaction_trigger_reason = request_resources
+                                .projection_compaction
+                                .as_ref()
+                                .map(|stats| stats.trigger_reason);
+                            let outcome = runtime
+                                .persist_pre_send_budget_blocked_outcome(
+                                    agent_id,
+                                    round,
+                                    &request_id,
+                                    &pre_send,
+                                    pre_send_initial_effective_input,
+                                    turn_local_compaction.is_some(),
+                                    compaction_trigger_reason,
+                                    wire_budget,
+                                    turn_started_at.elapsed().as_millis() as u64,
+                                    persist_terminal,
+                                )
+                                .await?;
+                            return Ok(ProviderRoundResult::Terminal(outcome));
+                        }
+                    }
                     runtime
                         .append_provider_request_started_event(
                             agent_id,
@@ -7433,10 +8119,19 @@ impl<'a> TurnExecution<'a> {
                                 .filter(|tokens| *tokens > 0),
                         _ => None,
                     };
+                    let compaction_trigger_reason = request_resources
+                        .projection_compaction
+                        .as_ref()
+                        .map(|stats| stats.trigger_reason);
                     let request_input = request_budget_diagnostics(
-                        &request_id, round, projection_input.original_tokens,
-                        estimated_input_tokens, calibration_source, observed,
-                        turn_model.model.resolved_policy.runtime_max_output_tokens,
+                        &request_id,
+                        round,
+                        &pre_send,
+                        pre_send_decision,
+                        pre_send_initial_effective_input,
+                        turn_local_compaction.is_some(),
+                        compaction_trigger_reason,
+                        observed,
                         wire_budget,
                     );
                     context_management["request_input_budget"] = request_input.clone();

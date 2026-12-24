@@ -130,6 +130,54 @@ pub struct ContextRetryPreview {
     pub smaller: bool,
 }
 
+/// Provider-native source for an authoritative pre-send input token count.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderInputTokenCountSource {
+    LlamaCppTokenize,
+}
+
+impl ProviderInputTokenCountSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LlamaCppTokenize => "llamacpp_tokenize",
+        }
+    }
+}
+
+/// Authoritative provider-reported pre-send input token count for one request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderInputTokenCount {
+    pub input_tokens: usize,
+    pub source: ProviderInputTokenCountSource,
+    pub template_applied: bool,
+}
+
+/// Result of an optional pre-send provider input token count.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ProviderInputTokenCountOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<ProviderInputTokenCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+impl ProviderInputTokenCountOutcome {
+    pub fn counted(count: ProviderInputTokenCount) -> Self {
+        Self {
+            count: Some(count),
+            fallback_reason: None,
+        }
+    }
+
+    pub fn fallback(reason: impl Into<String>) -> Self {
+        Self {
+            count: None,
+            fallback_reason: Some(reason.into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderTurnResponse {
     pub blocks: Vec<ModelBlock>,
@@ -773,6 +821,19 @@ pub trait AgentProvider: Send + Sync {
         _candidate: &ProviderTurnRequest,
     ) -> Option<ContextRetryPreview> {
         None
+    }
+
+    /// Optional provider-native input token count for the exact request as
+    /// rendered by the configured target endpoint (for example llama.cpp
+    /// `/apply-template` + `/tokenize`). Implementations must never forward
+    /// inputs to unrelated services, must use a bounded timeout, and must
+    /// return a structured fallback reason instead of failing the turn when
+    /// unavailable or timed out.
+    async fn count_request_input_tokens(
+        &self,
+        _request: &ProviderTurnRequest,
+    ) -> ProviderInputTokenCountOutcome {
+        ProviderInputTokenCountOutcome::fallback("provider_count_unsupported")
     }
 
     /// Wire transport this provider speaks, when it has one. Recorded on
