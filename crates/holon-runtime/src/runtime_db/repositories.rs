@@ -2509,6 +2509,8 @@ pub(crate) fn agent_deletion_abandon_conflict(
         .find_map(|cause| cause.downcast_ref::<AgentDeletionAbandonConflict>())
 }
 
+pub(crate) const RECREATION_PROOF_REPAIR_REQUESTER: &str = "agent_create_proof_repair";
+
 impl AgentDeletionRepository<'_> {
     pub fn latest_for_agent(&self, agent_id: &str) -> Result<Option<AgentDeletionJob>> {
         self.db.with_read(|connection| {
@@ -2564,7 +2566,6 @@ impl AgentDeletionRepository<'_> {
         &self,
         tombstone: &AgentIdentityRecord,
     ) -> Result<Option<(AgentDeletionJob, bool)>> {
-        const RECREATION_REPAIR: &str = "agent_create_proof_repair";
         let agent_id = &tombstone.agent_id;
         let result = self.db.transaction(|tx| {
             let (id, status, phase, payload): (String, String, String, String) = tx
@@ -2597,7 +2598,7 @@ impl AgentDeletionRepository<'_> {
             // spin if a completed explicit repair still cannot prove cleanup.
             anyhow::ensure!(
                 job.mode != AgentDeletionMode::CleanupRepair
-                    || job.requested_by != RECREATION_REPAIR,
+                    || job.requested_by != RECREATION_PROOF_REPAIR_REQUESTER,
                 "private history proof still missing or incomplete after recreation repair"
             );
             tx.execute(
@@ -2609,7 +2610,7 @@ impl AgentDeletionRepository<'_> {
                 &AgentDeletionRequest {
                     agent_id: agent_id.clone(),
                     admission: AgentDeletionAdmission::ExpectedRevision(tombstone.revision),
-                    requested_by: RECREATION_REPAIR.to_owned(),
+                    requested_by: RECREATION_PROOF_REPAIR_REQUESTER.to_owned(),
                     cascade_supervised_children: false,
                 },
             )

@@ -754,11 +754,25 @@ impl RuntimeHost {
                         self.notify_deletion_coordinator();
                     } else if let Some((mut completed_repair, verify_err)) = failed_completed_repair
                     {
+                        // A same-incarnation Completed `CleanupRepair` whose proof is
+                        // missing or not yet purged (and which was not already the
+                        // one-shot explicit recreation repair) is left untouched so
+                        // explicit `create` can re-validate incarnation and ownership
+                        // in its writer transaction and admit at most one repair
+                        // (#5788, #5792). Never park, create a nested job, or fake
+                        // `residue_verified_at`.
+                        let defer_to_explicit_recreation = verify_err
+                            .downcast_ref::<crate::runtime_db::agent_deletion_cleanup::RepairableCleanupProofError>()
+                            .is_some()
+                            && completed_repair.requested_by
+                                != crate::runtime_db::repositories::RECREATION_PROOF_REPAIR_REQUESTER
+                            && completed_repair.expected_identity_revision == identity.revision
+                            && completed_repair.created_at >= identity.created_at;
                         // `ensure_agent_deletion_tx` refuses to auto-spawn a nested
                         // `CleanupRepair` on top of an already-Completed `CleanupRepair`.
                         // Park the failed repair for operator attention unless the
                         // verification read hit a transient SQLite busy/locked or I/O
-                        // error, so the residue scanner does not re-scan it forever.
+                        // error, or is deferred to explicit recreation above.
                         let is_transient_storage = verify_err.chain().any(|cause| {
                             cause.downcast_ref::<std::io::Error>().is_some()
                                 || matches!(
@@ -773,7 +787,7 @@ impl RuntimeHost {
                                     ))
                                 )
                         });
-                        if !is_transient_storage {
+                        if !defer_to_explicit_recreation && !is_transient_storage {
                             let now = Utc::now();
                             completed_repair.park_for_attention_with_cleanup_state(
                                 AgentDeletionFailureKind::TerminalInvariant,

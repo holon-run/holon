@@ -812,6 +812,55 @@ pub(crate) fn private_history_purge_proof_is_current(
     .unwrap_or(false)
 }
 
+/// Typed proof-absence error for a same-incarnation `Deleted` tombstone whose
+/// private-history cleanup proof is missing or not yet purged. Background
+/// residue scanning defers eligible completed `CleanupRepair` jobs to explicit
+/// recreation (which re-validates incarnation and ownership in a writer
+/// transaction and admits at most one `agent_create_proof_repair`) instead of
+/// parking them in `NeedsAttention` or scanning private tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairableCleanupProofError {
+    Missing,
+    Incomplete,
+}
+
+impl std::fmt::Display for RepairableCleanupProofError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("private history cleanup proof is missing"),
+            Self::Incomplete => f.write_str("private history cleanup proof is stale or incomplete"),
+        }
+    }
+}
+
+impl std::error::Error for RepairableCleanupProofError {}
+
+fn verify_private_history_proof_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    let identity = identity_tx(tx, agent_id)?;
+    fenced_identity_tx(tx, agent_id, identity.incarnation)?;
+    let Some(proof) = proof_tx(tx, agent_id)? else {
+        if identity.status == AgentRegistryStatus::Deleted {
+            return Err(anyhow::Error::new(RepairableCleanupProofError::Missing));
+        }
+        bail!("private history cleanup proof is missing");
+    };
+    ensure!(
+        proof.incarnation == identity.incarnation,
+        "private history cleanup proof is stale or incomplete"
+    );
+    if proof.purged {
+        ensure!(
+            proof.settled,
+            "private history cleanup proof is stale or incomplete"
+        );
+        return Ok(());
+    }
+    if identity.status == AgentRegistryStatus::Deleted {
+        return Err(anyhow::Error::new(RepairableCleanupProofError::Incomplete));
+    }
+    bail!("private history cleanup proof is stale or incomplete")
+}
+
 /// Read-only legacy completion audit. Errors mean cleanup is not proven.
 pub(crate) fn assert_private_history_cleared(db: &RuntimeDb, agent_id: &str) -> Result<()> {
     db.with_read(|connection| {
@@ -855,18 +904,7 @@ pub(crate) fn verify_private_history_cleared_batch_tx(
         if outcomes.contains_key(agent_id) {
             continue;
         }
-        let precheck = (|| -> Result<()> {
-            let identity = identity_tx(tx, agent_id)?;
-            fenced_identity_tx(tx, agent_id, identity.incarnation)?;
-            let proof =
-                proof_tx(tx, agent_id)?.context("private history cleanup proof is missing")?;
-            ensure!(
-                proof.incarnation == identity.incarnation && proof.settled && proof.purged,
-                "private history cleanup proof is stale or incomplete"
-            );
-            Ok(())
-        })();
-        match precheck {
+        match verify_private_history_proof_tx(tx, agent_id) {
             Ok(()) => proof_ready_ids.push(agent_id.clone()),
             Err(err) => {
                 outcomes.insert(agent_id.clone(), Err(err));
@@ -908,13 +946,7 @@ pub(crate) fn assert_private_history_cleared_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<()> {
-    let identity = identity_tx(tx, agent_id)?;
-    fenced_identity_tx(tx, agent_id, identity.incarnation)?;
-    let proof = proof_tx(tx, agent_id)?.context("private history cleanup proof is missing")?;
-    ensure!(
-        proof.incarnation == identity.incarnation && proof.settled && proof.purged,
-        "private history cleanup proof is stale or incomplete"
-    );
+    verify_private_history_proof_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_tx(tx, agent_id, None)
 }
 
