@@ -2019,28 +2019,630 @@ fn continue_active_retries_after_runtime_error() {
 }
 
 #[test]
-fn continue_active_preserved_when_todo_list_has_pending_item() {
+fn continue_active_suppressed_when_unfinished_todo_list_is_unchanged_after_result() {
+    let test_runtime = test_runtime();
+    set_agent_idle(&test_runtime);
+
+    let mut active = add_current_work_item(&test_runtime, "wi-active", "active-target");
+    active.revision += 1;
+    active.todo_list = vec![
+        TodoItem {
+            text: "monitor upstream task A".to_string(),
+            state: TodoItemState::InProgress,
+        },
+        TodoItem {
+            text: "monitor upstream task B".to_string(),
+            state: TodoItemState::InProgress,
+        },
+        TodoItem {
+            text: "publish summary".to_string(),
+            state: TodoItemState::Pending,
+        },
+    ];
+    active.updated_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    persist_test_work_item(&test_runtime, &active);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for (generation, text) in [
+        (602_u64, "Progress report."),
+        (603_u64, "Status update."),
+        (604_u64, "Another progress report."),
+    ] {
+        set_work_item_generation(&test_runtime, &active.id, generation);
+        append_result_brief_for_work_item(&test_runtime, &active.id, text);
+
+        // Multiple idle-tick boundaries on the same or newer generations must
+        // keep suppressing continue_active when todos never changed after the brief.
+        for _ in 0..2 {
+            let emitted = rt
+                .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+                .unwrap();
+            assert!(
+                !emitted,
+                "unchanged unfinished todos must not trigger continue_active at generation {generation}"
+            );
+        }
+    }
+
+    assert!(
+        get_emitted_system_ticks(&test_runtime).is_empty(),
+        "no continue_active tick should be enqueued for unchanged unfinished todos"
+    );
+    let events = test_runtime
+        .runtime
+        .inner
+        .storage
+        .read_recent_events(50)
+        .unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == "system_tick_suppressed"
+            && event.data["reason"] == "no_new_signal_after_result_brief"
+            && event.data["work_item_id"] == active.id
+    }));
+}
+
+#[tokio::test]
+async fn continue_active_preserved_when_unfinished_todo_list_updated_after_result() {
+    let test_runtime = test_runtime();
+    {
+        let mut owner = test_runtime.runtime.begin_mutation().await.unwrap();
+        owner.state.status = AgentStatus::AwakeIdle;
+        owner.state.current_run_id = None;
+        owner.current_run_abort = None;
+        owner
+            .persist_state(&test_runtime.runtime.inner.storage)
+            .await
+            .unwrap();
+    }
+
+    let active = test_runtime
+        .runtime
+        .create_work_item(
+            "active-target".to_string(),
+            None,
+            None,
+            vec![TodoItem {
+                text: "initial step".to_string(),
+                state: TodoItemState::InProgress,
+            }],
+        )
+        .await
+        .unwrap();
+    test_runtime
+        .runtime
+        .pick_work_item(active.id.clone())
+        .await
+        .unwrap();
+    let mut brief = BriefRecord::new("default", BriefKind::Result, "Progress report.", None, None);
+    brief.work_item_id = Some(active.id.clone());
+    brief.created_at = chrono::Utc::now();
+    test_runtime
+        .runtime
+        .persist_prepared_evidence(
+            crate::runtime_db::prepared_input_evidence::InputEvidenceWrite::BriefCreated {
+                brief: brief.clone(),
+                event: AuditEvent::legacy(
+                    "brief_created",
+                    serde_json::json!({"brief_id": brief.id}),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        !test_runtime
+            .runtime
+            .maybe_emit_pending_system_tick(None)
+            .await
+            .unwrap(),
+        "before any post-brief update, static unfinished todo must stay suppressed"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let updated = test_runtime
+        .runtime
+        .update_work_item_fields(
+            active.id.clone(),
+            None,
+            None,
+            None,
+            Some(vec![
+                TodoItem {
+                    text: "initial step".to_string(),
+                    state: TodoItemState::Completed,
+                },
+                TodoItem {
+                    text: "finish remaining implementation".to_string(),
+                    state: TodoItemState::InProgress,
+                },
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Even if a subsequent post-dispatch refs refresh bumps the revision again,
+    // the substantive work_item_written after the result brief must remain a signal.
+    let mut with_refs = updated.clone();
+    with_refs.revision += 1;
+    with_refs.updated_at = chrono::Utc::now() + chrono::Duration::milliseconds(5);
+    with_refs.work_refs.push(crate::types::WorkItemRef {
+        kind: crate::types::WorkItemRefKind::ToolExecution,
+        ref_id: "tool_execution:tool-after-write:cmd".into(),
+        title: Some("echo check".into()),
+        reason: "command executed for this WorkItem".into(),
+        status: crate::types::WorkItemRefStatus::Active,
+        last_seen_at: with_refs.updated_at,
+        source_ref: Some("tool_execution:tool-after-write:cmd".into()),
+        metadata: serde_json::Map::new(),
+    });
+    persist_test_work_item_async(&test_runtime, &with_refs).await;
+    test_runtime
+        .runtime
+        .inner
+        .storage
+        .append_event(&AuditEvent::legacy(
+            "work_item_refs_updated",
+            serde_json::json!({
+                "agent_id": "default",
+                "work_item_id": with_refs.id,
+                "revision": with_refs.revision,
+                "previous_ref_count": 0,
+                "ref_count": 1,
+            }),
+        ))
+        .unwrap();
+
+    let emitted = test_runtime
+        .runtime
+        .maybe_emit_pending_system_tick(None)
+        .await
+        .unwrap();
+    assert!(
+        emitted,
+        "a todo update committed after the result brief must keep continue_active eligible"
+    );
+    let ticks = get_emitted_system_ticks(&test_runtime);
+    assert_eq!(ticks.len(), 1);
+    assert_eq!(ticks[0].1["reason"].as_str(), Some("continue_active"));
+}
+
+#[test]
+fn continue_active_suppressed_after_read_only_refs_update_beyond_recent_event_window() {
+    let test_runtime = test_runtime();
+    set_agent_idle(&test_runtime);
+
+    let mut active = add_current_work_item(&test_runtime, "wi-active", "active-target");
+    active.revision += 1;
+    active.todo_list = vec![
+        TodoItem {
+            text: "await external review".to_string(),
+            state: TodoItemState::InProgress,
+        },
+        TodoItem {
+            text: "follow up".to_string(),
+            state: TodoItemState::Pending,
+        },
+    ];
+    active.updated_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    persist_test_work_item(&test_runtime, &active);
+
+    let brief = append_result_brief_for_work_item(&test_runtime, &active.id, "Checked status.");
+
+    // Simulate post-dispatch refresh_current_work_item_refs running after result_brief.
+    active.revision += 1;
+    active.updated_at = brief.created_at + chrono::Duration::milliseconds(20);
+    active.work_refs.push(crate::types::WorkItemRef {
+        kind: crate::types::WorkItemRefKind::ToolExecution,
+        ref_id: "tool_execution:readonly-1:cmd".into(),
+        title: Some("gh pr view 5832".into()),
+        reason: "command executed for this WorkItem".into(),
+        status: crate::types::WorkItemRefStatus::Active,
+        last_seen_at: active.updated_at,
+        source_ref: Some("tool_execution:readonly-1:cmd".into()),
+        metadata: serde_json::Map::new(),
+    });
+    persist_test_work_item(&test_runtime, &active);
+    test_runtime
+        .runtime
+        .inner
+        .storage
+        .append_event(&AuditEvent::legacy(
+            "work_item_refs_updated",
+            serde_json::json!({
+                "agent_id": "default",
+                "work_item_id": active.id,
+                "revision": active.revision,
+                "previous_ref_count": 0,
+                "ref_count": 1,
+            }),
+        ))
+        .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for generation in [602_u64, 603_u64] {
+        set_work_item_generation(&test_runtime, &active.id, generation);
+        assert!(
+            !rt.block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+                .unwrap(),
+            "post-brief work_item_refs_updated alone must not trigger continue_active at generation {generation}"
+        );
+    }
+
+    // Push the refs-updated event out of the 512-event recent scan window and
+    // verify the persisted DB fallback still recognizes the refs-only revision.
+    let filler_events = (0..(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT + 8))
+        .map(|idx| AuditEvent::legacy("diagnostic_heartbeat", serde_json::json!({ "seq": idx })))
+        .collect::<Vec<_>>();
+    test_runtime
+        .runtime
+        .inner
+        .storage
+        .append_events(&filler_events)
+        .unwrap();
+
+    set_work_item_generation(&test_runtime, &active.id, 604);
+    assert!(
+        !rt.block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+            .unwrap(),
+        "aging work_item_refs_updated out of the recent-events window must not re-arm continue_active"
+    );
+    assert!(get_emitted_system_ticks(&test_runtime).is_empty());
+}
+
+#[test]
+fn continue_active_preserved_for_multi_step_tool_progress_and_task_result_after_result() {
     let test_runtime = test_runtime();
     set_agent_idle(&test_runtime);
 
     let mut active = add_current_work_item(&test_runtime, "wi-active", "active-target");
     active.revision += 1;
     active.todo_list = vec![TodoItem {
-        text: "finish remaining implementation".to_string(),
+        text: "step 1".to_string(),
         state: TodoItemState::InProgress,
     }];
-    active.updated_at = chrono::Utc::now();
+    active.updated_at = chrono::Utc::now() - chrono::Duration::seconds(5);
     persist_test_work_item(&test_runtime, &active);
-    append_result_brief_for_work_item(&test_runtime, &active.id, "Progress report.");
+    let first_brief =
+        append_result_brief_for_work_item(&test_runtime, &active.id, "Initial status.");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let emitted = rt
-        .block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+    assert!(
+        !rt.block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+            .unwrap(),
+        "unchanged work item with no post-brief progress should be suppressed"
+    );
+
+    // Multi-step execution: a tool ran after the earlier brief with no newer result brief.
+    let tool_at = first_brief.created_at + chrono::Duration::milliseconds(25);
+    let tool = crate::types::ToolExecutionRecord {
+        id: "tool-step-2".into(),
+        agent_id: "default".into(),
+        work_item_id: Some(active.id.clone()),
+        turn_index: 2,
+        turn_id: Some("turn-2".into()),
+        tool_name: "ExecCommand".into(),
+        created_at: tool_at,
+        completed_at: Some(tool_at),
+        duration_ms: 5,
+        authority_class: AuthorityClass::RuntimeInstruction,
+        status: crate::types::ToolExecutionStatus::Success,
+        input: serde_json::json!({"cmd": "cargo check"}),
+        output: serde_json::json!({"ok": true}),
+        summary: "cargo check succeeded".into(),
+        call_binding: None,
+        invocation_surface: None,
+    };
+    rt.block_on(test_runtime.runtime.persist_tool_execution_evidence(&tool))
         .unwrap();
 
     assert!(
-        emitted,
-        "an unfinished todo list should keep continue_active eligible"
+        rt.block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+            .unwrap(),
+        "a tool execution after the latest result brief must keep continue_active eligible"
+    );
+
+    // Clear the emitted tick from the queue, record a newer result brief after the tool,
+    // and verify a newer TaskResult also restores continue_active eligibility.
+    publish_fixture_state(&test_runtime, |owner| {
+        owner.queue.clear();
+    });
+    let mut second_brief =
+        BriefRecord::new("default", BriefKind::Result, "Step 2 reported.", None, None);
+    second_brief.work_item_id = Some(active.id.clone());
+    second_brief.created_at = tool_at.max(chrono::Utc::now()) + chrono::Duration::milliseconds(50);
+    rt.block_on(test_runtime.runtime.persist_prepared_evidence(
+        crate::runtime_db::prepared_input_evidence::InputEvidenceWrite::BriefCreated {
+            brief: second_brief.clone(),
+            event: AuditEvent::legacy(
+                "brief_created",
+                serde_json::json!({"brief_id": second_brief.id}),
+            ),
+        },
+    ))
+    .unwrap();
+    set_work_item_generation(&test_runtime, &active.id, 3);
+    assert!(
+        !rt.block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+            .unwrap(),
+        "once a newer result brief covers the tool execution, continue_active should suppress again"
+    );
+
+    let mut task_result = MessageEnvelope::new(
+        "default",
+        MessageKind::TaskResult,
+        MessageOrigin::Task {
+            task_id: "child-task-1".into(),
+        },
+        AuthorityClass::IntegrationSignal,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "child task completed".into(),
+        },
+    );
+    task_result.created_at = second_brief.created_at + chrono::Duration::milliseconds(25);
+    persist_fixture_message(&test_runtime, &task_result);
+
+    assert!(
+        rt.block_on(test_runtime.runtime.maybe_emit_pending_system_tick(None))
+            .unwrap(),
+        "a newer TaskResult must keep continue_active eligible"
+    );
+}
+
+struct ReadOnlyThenTextScriptedProvider {
+    calls: tokio::sync::Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl crate::provider::AgentProvider for ReadOnlyThenTextScriptedProvider {
+    async fn complete_turn(
+        &self,
+        _request: crate::provider::ProviderTurnRequest,
+    ) -> Result<crate::provider::ProviderTurnResponse> {
+        let mut calls = self.calls.lock().await;
+        *calls += 1;
+        let blocks = match *calls {
+            // Turn 1: one read-only ExecCommand (causes refresh_current_work_item_refs),
+            // then a plain result brief with no WaitFor and no UpdateWorkItem.
+            1 => vec![crate::provider::ModelBlock::ToolUse {
+                id: "ro-check-1".into(),
+                name: "ExecCommand".into(),
+                input: serde_json::json!({
+                    "cmd": "printf 'status-ok'",
+                    "shell": "sh"
+                }),
+                kind: crate::provider::ModelToolCallKind::Function,
+                provider_data: None,
+            }],
+            2 => vec![crate::provider::ModelBlock::Text {
+                text: "Checked status with read-only command.".into(),
+            }],
+            // Turn 2 (after explicit WaitFor expiry): plain result brief only,
+            // no tools, no refs update, no WaitFor.
+            3 => vec![crate::provider::ModelBlock::Text {
+                text: "Rechecked after wait expiry.".into(),
+            }],
+            // Turn 3 (after new operator prompt): plain result brief.
+            _ => vec![crate::provider::ModelBlock::Text {
+                text: "Handled new operator message.".into(),
+            }],
+        };
+        Ok(crate::provider::ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks,
+            stop_reason: None,
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_loop_suppresses_continue_active_across_idle_boundaries_with_and_without_read_only_tool_refs(
+) {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let provider = Arc::new(ReadOnlyThenTextScriptedProvider {
+        calls: tokio::sync::Mutex::new(0),
+    });
+    let runtime = RuntimeHandle::new_with_clock(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider.clone(),
+        "default".into(),
+        ContextConfig::default(),
+        Arc::new(crate::runtime::clock::SystemClock),
+    )
+    .unwrap();
+
+    let work = runtime
+        .create_work_item(
+            "long-lived tracking work item".into(),
+            None,
+            None,
+            vec![
+                TodoItem {
+                    text: "track PR A".into(),
+                    state: TodoItemState::InProgress,
+                },
+                TodoItem {
+                    text: "track PR B".into(),
+                    state: TodoItemState::InProgress,
+                },
+                TodoItem {
+                    text: "summarize".into(),
+                    state: TodoItemState::Pending,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    runtime.pick_work_item(work.id.clone()).await.unwrap();
+
+    let wait_until_asleep_with_calls =
+        |runtime: RuntimeHandle,
+         provider: Arc<ReadOnlyThenTextScriptedProvider>,
+         expected_calls: usize| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let state = runtime.agent_state().await.unwrap();
+                    let calls = *provider.calls.lock().await;
+                    if calls >= expected_calls
+                        && state.current_run_id.is_none()
+                        && state.status == AgentStatus::Asleep
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("runtime should finish turn and settle into asleep idle posture");
+        };
+
+    let runtime_task = tokio::spawn(runtime.clone().run());
+
+    // Turn 1: operator prompt triggers a read-only ExecCommand + Result brief (no WaitFor),
+    // causing post-dispatch work_item_refs_updated after result_brief.created_at.
+    let mut initial = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "check current status".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::HttpControlPrompt,
+        AdmissionContext::ControlAuthenticated,
+    );
+    initial.work_item_id = Some(work.id.clone());
+    runtime.enqueue(initial).await.unwrap();
+
+    wait_until_asleep_with_calls(runtime.clone(), provider.clone(), 2).await;
+
+    // Confirm post-dispatch refs refresh actually incremented revision and emitted audit event.
+    let after_turn_1 = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
+    assert!(
+        after_turn_1.revision > work.revision,
+        "read-only ExecCommand turn should have refreshed work_refs"
+    );
+    assert!(
+        runtime
+            .storage()
+            .read_recent_events(100)
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event.kind == "work_item_refs_updated"
+                    && event.data["work_item_id"].as_str() == Some(work.id.as_str())
+                    && event.data["revision"].as_u64() == Some(after_turn_1.revision)
+            }),
+        "turn 1 should record work_item_refs_updated for the read-only tool"
+    );
+
+    // Repeatedly wake the idle loop past the one-shot model-reentry suppression;
+    // continue_active must stay suppressed with zero extra provider calls.
+    for _ in 0..3 {
+        runtime.inner.notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        *provider.calls.lock().await,
+        2,
+        "read-only tool refs update + unchanged unfinished todos must not trigger immediate continue_active"
+    );
+
+    // Turn 2: explicit WaitFor expiry wakes promptly; provider returns text-only result
+    // without tools, refs update, or a new WaitFor.
+    runtime
+        .register_wait_for(
+            "default",
+            Some(work.id.clone()),
+            WaitForWakeKind::External,
+            None,
+            "recheck external task".into(),
+            Some(0),
+        )
+        .await
+        .unwrap();
+    runtime.inner.notify.notify_one();
+    wait_until_asleep_with_calls(runtime.clone(), provider.clone(), 3).await;
+
+    let after_turn_2 = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
+    for _ in 0..3 {
+        runtime.inner.notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        *provider.calls.lock().await,
+        3,
+        "text-only result after wait expiry with unchanged unfinished todos must not re-dispatch continue_active"
+    );
+    assert_eq!(
+        runtime
+            .latest_work_item(&work.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        after_turn_2.revision
+    );
+
+    // Turn 3: a real operator message still wakes and runs promptly.
+    let mut followup = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "new operator instruction".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::HttpControlPrompt,
+        AdmissionContext::ControlAuthenticated,
+    );
+    followup.work_item_id = Some(work.id.clone());
+    runtime.enqueue(followup).await.unwrap();
+    wait_until_asleep_with_calls(runtime.clone(), provider.clone(), 4).await;
+
+    runtime_task.abort();
+
+    let events = runtime.storage().read_recent_events(200).unwrap();
+    let continue_active_emitted = events.iter().any(|event| {
+        event.kind == "system_tick_emitted"
+            && event.data["subsystem"].as_str() == Some("work_queue")
+            && event.data["work_queue"]["reason"].as_str() == Some("continue_active")
+    });
+    assert!(
+        !continue_active_emitted,
+        "no continue_active tick should have been emitted across idle boundaries"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "system_tick_suppressed"
+                && event.data["reason"].as_str() == Some("no_new_signal_after_result_brief")
+                && event.data["work_item_id"].as_str() == Some(work.id.as_str())
+        }),
+        "idle suppression must record structured no_new_signal_after_result_brief evidence"
     );
 }
 

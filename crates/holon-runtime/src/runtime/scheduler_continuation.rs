@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{BriefKind, TodoItemState};
+use crate::types::BriefKind;
 
 const CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT: usize = 512;
 const QUEUED_AVAILABLE_NO_PROGRESS_LIMIT: usize = 5;
@@ -939,16 +939,12 @@ impl RuntimeHandle {
         tasks: &super::resident_task::CapturedTasks,
     ) -> Result<bool> {
         let work_item_id = work_item.id.as_str();
+        let recent_events = self
+            .inner
+            .storage
+            .read_recent_events(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT)?;
 
-        if work_item.updated_at > anchor {
-            return Ok(true);
-        }
-
-        if work_item
-            .todo_list
-            .iter()
-            .any(|item| item.state != TodoItemState::Completed)
-        {
+        if self.work_item_updated_signal_after(work_item, anchor, &recent_events)? {
             return Ok(true);
         }
 
@@ -989,10 +985,7 @@ impl RuntimeHandle {
             return Ok(true);
         }
 
-        if self
-            .inner
-            .storage
-            .read_recent_events(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT)?
+        if recent_events
             .iter()
             .any(|event| event.kind == "runtime_error" && event.created_at > anchor)
         {
@@ -1000,6 +993,71 @@ impl RuntimeHandle {
         }
 
         Ok(false)
+    }
+
+    fn work_item_updated_signal_after(
+        &self,
+        work_item: &crate::types::WorkItemRecord,
+        anchor: chrono::DateTime<chrono::Utc>,
+        recent_events: &[AuditEvent],
+    ) -> Result<bool> {
+        if work_item.updated_at <= anchor {
+            return Ok(false);
+        }
+
+        let work_item_id = work_item.id.as_str();
+        if recent_events
+            .iter()
+            .any(|event| is_work_item_written_after(event, work_item_id, anchor))
+        {
+            return Ok(true);
+        }
+
+        if recent_events.iter().any(|event| {
+            is_work_item_refs_updated_for_revision(event, work_item_id, work_item.revision)
+        }) {
+            return Ok(false);
+        }
+
+        // If the bounded recent-events scan is saturated, inspect persisted
+        // WorkItem audit events so an older post-brief refs refresh cannot age
+        // out of the window and re-arm continue_active.
+        if recent_events.len() >= CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT {
+            return self.work_item_updated_signal_after_from_db(work_item, anchor);
+        }
+
+        Ok(true)
+    }
+
+    fn work_item_updated_signal_after_from_db(
+        &self,
+        work_item: &crate::types::WorkItemRecord,
+        anchor: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let work_item_id = work_item.id.as_str();
+        let revision = work_item.revision;
+        let agent_id = work_item.agent_id.as_str();
+        self.inner.runtime_db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT data_json FROM audit_events
+                 WHERE agent_id = ?1
+                   AND kind IN ('work_item_written', 'work_item_refs_updated')
+                 ORDER BY event_seq DESC, created_at DESC",
+            )?;
+            let mut rows = statement.query(rusqlite::params![agent_id])?;
+            let mut revision_is_refs_only = false;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let event: AuditEvent = serde_json::from_str(&raw)?;
+                if is_work_item_written_after(&event, work_item_id, anchor) {
+                    return Ok(true);
+                }
+                if is_work_item_refs_updated_for_revision(&event, work_item_id, revision) {
+                    revision_is_refs_only = true;
+                }
+            }
+            Ok(!revision_is_refs_only)
+        })
     }
 
     pub(super) async fn emit_system_tick_from_wake_hint(
@@ -1452,6 +1510,38 @@ fn latest_nonempty_result_brief_for_work_item<'a>(
                 && !brief.text.trim().is_empty()
         })
         .max_by_key(|brief| brief.created_at)
+}
+
+fn is_work_item_written_after(
+    event: &AuditEvent,
+    work_item_id: &str,
+    anchor: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    event.created_at > anchor
+        && event.kind == "work_item_written"
+        && event
+            .data
+            .get("work_item_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(work_item_id)
+}
+
+fn is_work_item_refs_updated_for_revision(
+    event: &AuditEvent,
+    work_item_id: &str,
+    revision: u64,
+) -> bool {
+    event.kind == "work_item_refs_updated"
+        && event
+            .data
+            .get("work_item_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(work_item_id)
+        && event
+            .data
+            .get("revision")
+            .and_then(serde_json::Value::as_u64)
+            == Some(revision)
 }
 
 fn is_runtime_work_queue_message_for_work_item(
