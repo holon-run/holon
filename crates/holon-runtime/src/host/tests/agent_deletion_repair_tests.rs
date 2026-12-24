@@ -315,6 +315,141 @@ async fn inspect_repair_fails_closed_when_canonical_relations_are_missing() {
     host.shutdown().await.unwrap();
 }
 
+fn repair_proof_generations(host: &RuntimeHost) -> (i64, i64) {
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT event_generation, verified_event_generation
+             FROM observer_sync_capability_verifications
+             WHERE capability = 'event_projection_effect_complete'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn repair_audit_uses_standard_append_and_replays_without_legacy_proof_maintenance() {
+    let (_home, host) = test_host();
+    let agent_id = "limbo-proof";
+    let identity = seed_ephemeral_limbo_child(&host, agent_id, 2);
+    let _job = insert_deletion_job(
+        &host,
+        agent_id,
+        "del-proof-1",
+        AgentDeletionStatus::Quarantined,
+        AgentDeletionPhase::Archive,
+        identity.revision,
+        1,
+    );
+
+    // Scheme C (#5808): the whole-inventory proof row is no longer maintained
+    // by repair or ordinary appends and no longer gates capability; it stays
+    // as a legacy diagnostic row with stable generations.
+    let before = repair_proof_generations(&host);
+
+    let first = host.inspect_deletion_repair(agent_id).await.unwrap();
+    let request = repair_request_from(&first, true);
+    let applied = host
+        .apply_deletion_repair(agent_id, "operator", &request)
+        .await
+        .unwrap();
+    assert!(applied.applied);
+    let audit_id = applied
+        .audit_id
+        .clone()
+        .expect("applied repair returns an audit id");
+
+    // 1. The repair audit goes through the trusted append path inside the
+    //    repair transaction; the retained insert trigger still advances the
+    //    inventory generation, but the legacy verified generation is not
+    //    maintained and no longer gates capability.
+    let after = repair_proof_generations(&host);
+    assert_eq!(
+        (after.0, after.1),
+        (before.0 + 1, before.1),
+        "repair appends one event and leaves the legacy verified generation alone"
+    );
+
+    // 2. Ordinary trusted appends after the repair do not maintain the proof
+    //    either; per-event classification is guaranteed by construction.
+    host.runtime_db()
+        .audit_events()
+        .append(
+            Some(agent_id),
+            &holon_domain::AuditEvent::legacy("agent_heartbeat", serde_json::json!({ "seq": 1 })),
+        )
+        .unwrap();
+    let after_append = repair_proof_generations(&host);
+    assert_eq!(
+        (after_append.0, after_append.1),
+        (after.0 + 1, after.1),
+        "ordinary appends advance the inventory generation only"
+    );
+
+    // 3. The trusted-path audit row replays idempotently without a silent
+    //    skip and keeps the original audit id.
+    let replay = host
+        .apply_deletion_repair(agent_id, "operator", &request)
+        .await
+        .unwrap();
+    assert!(replay.idempotent);
+    assert_eq!(replay.audit_id, Some(audit_id.clone()));
+
+    // 4. Pre-trusted-path rows stored the audit directly in data_json; they
+    //    must still replay with their original audit id.
+    let (row_id, raw_envelope): (String, String) = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT audit_event_id, data_json FROM audit_events
+             WHERE agent_id = ?1 AND kind = 'agent_deletion_repair' ORDER BY event_seq DESC LIMIT 1",
+            [agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row_id, audit_id, "the trusted append keeps the audit id");
+    let envelope: serde_json::Value = serde_json::from_str(&raw_envelope).unwrap();
+    let audit_payload = envelope["data"].clone();
+    assert!(
+        audit_payload
+            .get("audit_id")
+            .is_some_and(|id| id == &serde_json::json!(audit_id)),
+        "trusted rows carry the audit in the event payload: {audit_payload}"
+    );
+    let mut legacy_payload = audit_payload.clone();
+    legacy_payload["audit_id"] = json!("legacy-direct-audit-row");
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_events (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+             VALUES (?1, (SELECT COALESCE(MAX(event_seq), 0) + 1 FROM audit_events WHERE agent_id = ?2),
+                     ?2, 'agent_deletion_repair', ?3, ?4)",
+            rusqlite::params![
+                "legacy-direct-audit-row",
+                agent_id,
+                "2999-01-01T00:00:00.000Z",
+                legacy_payload.to_string(),
+            ],
+        )
+        .unwrap();
+    let legacy_replay = host
+        .apply_deletion_repair(agent_id, "operator", &request)
+        .await
+        .unwrap();
+    assert!(legacy_replay.idempotent);
+    assert_eq!(
+        legacy_replay.audit_id,
+        Some("legacy-direct-audit-row".to_string()),
+        "old-format direct rows must replay instead of being silently skipped"
+    );
+
+    host.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn safe_cleanup_preflight_reports_insufficient_evidence_for_active_limbo() {
     let (_home, host) = test_host();

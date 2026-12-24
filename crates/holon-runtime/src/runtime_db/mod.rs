@@ -310,11 +310,6 @@ pub struct RuntimeDb {
     /// Throttles the heal so a failing capability gate does not re-run the
     /// S1 verification on every request.
     observer_sync_self_heal_last_attempt_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Per-database observed availability state for observer-sync capabilities,
-    /// used to emit WARN on first absence / regression, deduplicate repeated
-    /// missing observations, and emit INFO on recovery.
-    observer_sync_capability_log_state:
-        std::sync::Arc<std::sync::Mutex<observer_sync::ObserverSyncCapabilityLogState>>,
     /// Rotating in-memory scan cursors for bounded online retention passes.
     retention_cursors: std::sync::Arc<std::sync::Mutex<retention::RetentionScanCursors>>,
     /// Non-authoritative, rebuildable Phase 1 body cache for `InputEvidence`
@@ -546,7 +541,6 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
-            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
         })
@@ -597,7 +591,6 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
-            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
@@ -651,7 +644,6 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
-            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
@@ -717,7 +709,6 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
-            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),
@@ -784,7 +775,6 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
-            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
             lock_path: lock_path.into(),

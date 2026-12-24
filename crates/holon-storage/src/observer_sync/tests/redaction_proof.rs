@@ -2,7 +2,7 @@ use super::*;
 use rusqlite::params;
 
 fn insert_tool_event(connection: &Connection, id: &str, turn_id: &str, secret: &str) -> Result<()> {
-    let event = AuditEvent::legacy(
+    let event = holon_domain::AuditEvent::legacy(
         "tool_executed",
         serde_json::json!({
             "turn_id": turn_id,
@@ -20,34 +20,36 @@ fn insert_tool_event(connection: &Connection, id: &str, turn_id: &str, secret: &
     Ok(())
 }
 
-fn proof_row(connection: &Connection) -> Result<(bool, i64, String, i64, i64, String)> {
-    Ok(connection.query_row(
-        "SELECT verified, verification_version, COALESCE(event_log_epoch, ''),
-                event_generation, verified_event_generation, verified_at
-         FROM observer_sync_capability_verifications
-         WHERE capability = ?1",
-        [EVENT_PROJECTION_EFFECT_COMPLETE],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)? != 0,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        },
-    )?)
+fn seed_verified_proof(connection: &Connection) -> Result<()> {
+    // The whole-inventory proof is no longer maintained by startup scans,
+    // append hooks, or redaction; seed one row directly to exercise the
+    // diagnostic status reader below (#5808).
+    connection.execute(
+        "INSERT INTO observer_sync_capability_verifications (
+             capability, verified, verified_at, detail, verification_version,
+             event_log_epoch, event_generation, verified_event_generation
+         ) VALUES (?1, 1, '2026-12-18T00:00:00.000Z', 'seeded', ?2,
+                   (SELECT value FROM runtime_metadata WHERE key = 'event_log_epoch'), 0, 0)
+         ON CONFLICT(capability) DO UPDATE SET
+           verified = 1,
+           verified_at = excluded.verified_at,
+           detail = excluded.detail,
+           verification_version = excluded.verification_version,
+           event_log_epoch = excluded.event_log_epoch,
+           event_generation = 0,
+           verified_event_generation = 0",
+        params![
+            EVENT_PROJECTION_EFFECT_COMPLETE,
+            EVENT_PROJECTION_EFFECT_VERIFIER_VERSION
+        ],
+    )?;
+    Ok(())
 }
 
 #[test]
-fn redaction_rejects_non_data_paths_and_leaves_proof_untouched() -> Result<()> {
+fn redaction_rejects_non_data_paths() -> Result<()> {
     let mut connection = migrated_connection()?;
     insert_tool_event(&connection, "evt-1", "turn-1", "secret-body")?;
-    SYNC.verify_observer_sync_foundations(&mut connection)?;
-    let before = proof_row(&connection)?;
-    assert!(before.0);
-    assert_eq!(before.3, before.4);
 
     for illegal in [
         "$.payload_schema",
@@ -61,7 +63,7 @@ fn redaction_rejects_non_data_paths_and_leaves_proof_untouched() -> Result<()> {
     ] {
         let tx = connection.transaction()?;
         let err = SYNC
-            .preserve_event_projection_effect_proof_for_redaction(&tx, |redaction| {
+            .run_trusted_audit_event_redaction(&tx, |redaction| {
                 redaction.redact_json_data_fields(
                     "audit_event_id = ?1",
                     params!["evt-1"],
@@ -79,15 +81,13 @@ fn redaction_rejects_non_data_paths_and_leaves_proof_untouched() -> Result<()> {
 
     let tx = connection.transaction()?;
     let empty_err = SYNC
-        .preserve_event_projection_effect_proof_for_redaction(&tx, |redaction| {
+        .run_trusted_audit_event_redaction(&tx, |redaction| {
             redaction.redact_json_data_fields("audit_event_id = ?1", params!["evt-1"], &[])?;
             Ok(())
         })
         .unwrap_err();
     assert!(empty_err.to_string().contains("at least one"));
     tx.rollback()?;
-
-    assert_eq!(proof_row(&connection)?, before);
     Ok(())
 }
 
@@ -95,102 +95,65 @@ fn redaction_rejects_non_data_paths_and_leaves_proof_untouched() -> Result<()> {
 fn redaction_counts_trigger_executions_across_overlapping_statements() -> Result<()> {
     let mut connection = migrated_connection()?;
     insert_tool_event(&connection, "evt-overlap", "turn-1", "secret-body")?;
-    SYNC.verify_observer_sync_foundations(&mut connection)?;
-    let before = proof_row(&connection)?;
-    assert!(before.0);
-    let base_gen = before.3;
-    assert_eq!(before.4, base_gen);
 
     // Two statements matching the same event fire the AFTER UPDATE trigger
     // twice; N must be 2 (trigger count), not 1 (deduplicated event count).
     let updated = {
         let tx = connection.transaction()?;
-        let count =
-            SYNC.preserve_event_projection_effect_proof_for_redaction(&tx, |redaction| {
-                redaction.redact_json_data_fields(
-                    "audit_event_id = ?1",
-                    params!["evt-overlap"],
-                    &["$.data.input"],
-                )?;
-                redaction.redact_json_data_fields(
-                    "audit_event_id = ?1",
-                    params!["evt-overlap"],
-                    &["$.data.summary"],
-                )?;
-                Ok(())
-            })?;
+        let count = SYNC.run_trusted_audit_event_redaction(&tx, |redaction| {
+            redaction.redact_json_data_fields(
+                "audit_event_id = ?1",
+                params!["evt-overlap"],
+                &["$.data.input"],
+            )?;
+            redaction.redact_json_data_fields(
+                "audit_event_id = ?1",
+                params!["evt-overlap"],
+                &["$.data.summary"],
+            )?;
+            Ok(())
+        })?;
         tx.commit()?;
         count
     };
     assert_eq!(updated, 2);
-
-    let after = proof_row(&connection)?;
-    assert!(after.0);
-    assert_eq!(after.3, base_gen + 2);
-    assert_eq!(after.4, base_gen + 2);
-    assert!(evaluate_event_projection_effect_status(&connection).complete);
     Ok(())
 }
 
 #[test]
-fn redaction_zero_hits_does_not_touch_proof_row() -> Result<()> {
+fn redaction_zero_hits_report_no_updates() -> Result<()> {
     let mut connection = migrated_connection()?;
     insert_tool_event(&connection, "evt-1", "turn-1", "secret-body")?;
-    SYNC.verify_observer_sync_foundations(&mut connection)?;
-    connection.execute(
-        "UPDATE observer_sync_capability_verifications
-         SET verified_at = '2026-01-01T00:00:00.000Z'
-         WHERE capability = ?1",
-        [EVENT_PROJECTION_EFFECT_COMPLETE],
-    )?;
-    let before = proof_row(&connection)?;
 
     let updated = {
         let tx = connection.transaction()?;
-        let count =
-            SYNC.preserve_event_projection_effect_proof_for_redaction(&tx, |redaction| {
-                redaction.redact_json_data_fields(
-                    "audit_event_id = ?1",
-                    params!["does-not-exist"],
-                    &["$.data.input"],
-                )?;
-                Ok(())
-            })?;
+        let count = SYNC.run_trusted_audit_event_redaction(&tx, |redaction| {
+            redaction.redact_json_data_fields(
+                "audit_event_id = ?1",
+                params!["does-not-exist"],
+                &["$.data.input"],
+            )?;
+            Ok(())
+        })?;
         tx.commit()?;
         count
     };
     assert_eq!(updated, 0);
-    assert_eq!(proof_row(&connection)?, before);
     Ok(())
 }
 
 #[test]
-fn redaction_refuses_advancement_when_trigger_mutates_classification_inputs() -> Result<()> {
+fn redaction_rolls_back_with_the_owning_transaction() -> Result<()> {
     let mut connection = migrated_connection()?;
     insert_tool_event(&connection, "evt-1", "turn-1", "secret-body")?;
-    SYNC.verify_observer_sync_foundations(&mut connection)?;
-    let before = proof_row(&connection)?;
-    let base_gen = before.3;
-
-    // Mutate `kind` via an AFTER UPDATE trigger and cancel out the trigger's
-    // extra `event_generation` increment so `event_generation == G + N`; the
-    // explicit classification-input check alone must still refuse advancement.
-    connection.execute_batch(
-        "CREATE TEMP TRIGGER test_corrupt_classification
-         AFTER UPDATE ON audit_events
-         WHEN NEW.audit_event_id = 'evt-1' AND NEW.kind = 'tool_executed'
-         BEGIN
-           UPDATE audit_events
-           SET kind = 'unknown_mutated_kind'
-           WHERE audit_event_id = NEW.audit_event_id;
-           UPDATE observer_sync_capability_verifications
-           SET event_generation = event_generation - 1
-           WHERE capability = 'event_projection_effect_complete';
-         END;",
+    let before: String = connection.query_row(
+        "SELECT data_json FROM audit_events WHERE audit_event_id = 'evt-1'",
+        [],
+        |row| row.get(0),
     )?;
 
     let tx = connection.transaction()?;
-    let updated = SYNC.preserve_event_projection_effect_proof_for_redaction(&tx, |redaction| {
+    let updated = SYNC.run_trusted_audit_event_redaction(&tx, |redaction| {
         redaction.redact_json_data_fields(
             "audit_event_id = ?1",
             params!["evt-1"],
@@ -198,25 +161,35 @@ fn redaction_refuses_advancement_when_trigger_mutates_classification_inputs() ->
         )?;
         Ok(())
     })?;
-    tx.commit()?;
     assert_eq!(updated, 1);
+    tx.rollback()?;
 
-    let after = proof_row(&connection)?;
-    assert_eq!(after.3, base_gen + 1);
-    assert_eq!(
-        after.4, base_gen,
-        "verified_event_generation must not advance when classification inputs changed"
-    );
+    let after: String = connection.query_row(
+        "SELECT data_json FROM audit_events WHERE audit_event_id = 'evt-1'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[test]
+fn startup_no_longer_scans_or_persists_inventory_proof() -> Result<()> {
+    let mut connection = migrated_connection()?;
+    insert_tool_event(&connection, "evt-1", "turn-1", "secret-body")?;
+    SYNC.verify_observer_sync_foundations(&mut connection)?;
+    // Migrations seed a proof row with `verification_version = 0`; without
+    // the startup scan it stays untouched and reports a version mismatch.
     let status = evaluate_event_projection_effect_status(&connection);
     assert!(!status.complete);
-    assert_eq!(status.reason_code, "event_generation_drift");
+    assert_eq!(status.reason_code, "verification_version_mismatch");
     Ok(())
 }
 
 #[test]
 fn evaluate_projection_effect_status_reports_exact_reason_codes() -> Result<()> {
-    let mut connection = migrated_connection()?;
-    SYNC.verify_observer_sync_foundations(&mut connection)?;
+    let connection = migrated_connection()?;
+    seed_verified_proof(&connection)?;
     let ok = evaluate_event_projection_effect_status(&connection);
     assert!(ok.complete);
     assert_eq!(ok.reason_code, "verified");

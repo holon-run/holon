@@ -1580,7 +1580,8 @@ pub async fn events_page_and_stream_emit_matching_projection_effects() -> Result
     Ok(())
 }
 
-pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()> {
+pub async fn unsafe_event_blocks_replay_without_disabling_projection_effect_after_reopen(
+) -> Result<()> {
     let data_dir = tempdir()?.keep();
     let workspace_dir = tempdir()?.keep();
     std::fs::create_dir_all(&workspace_dir)?;
@@ -1597,8 +1598,7 @@ pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()
     let (base, server) = spawn_server_for_host(host.clone()).await?;
     let client = reqwest::Client::new();
 
-    // Before any unclassifiable event lands, the capability is advertised
-    // and envelopes carry the field.
+    // Record a safe cursor before the unclassifiable event lands.
     runtime
         .append_audit_event_for_fixture(AuditEvent::legacy(
             "turn_started",
@@ -1616,14 +1616,11 @@ pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()
         .expect("event")
         .contains_key("projection_effect"));
 
-    // A typed-shaped event this binary cannot inventory flips the durable
-    // verification after reopen.
+    let safe_seq = page["cursor_seq"].as_u64().expect("safe cursor");
     let mut future = AuditEvent::legacy("future_kind", serde_json::json!({ "opaque": true }));
     future.contract_version = holon::runtime_event::RUNTIME_EVENT_CONTRACT_VERSION;
     future.payload_schema = "holon.runtime_event.future".into();
-    runtime
-        .append_audit_event_for_fixture(future.clone())
-        .await?;
+    runtime.append_audit_event_for_fixture(future).await?;
 
     host.shutdown().await?;
     server.abort();
@@ -1634,31 +1631,26 @@ pub async fn projection_effect_capability_gates_envelope_emission() -> Result<()
 
     let capabilities = handshake_capabilities(&base2, &client).await?;
     assert!(
-        !capabilities
+        capabilities
             .iter()
             .any(|capability| capability == "events.projection-effect.v1"),
-        "unclassifiable stored event must disable the capability: {capabilities:?}"
+        "a stored gap must not disable the runtime capability: {capabilities:?}"
     );
-    let page_after: serde_json::Value = client
-        .get(format!("{base2}/api/agents/default/events?order=asc"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let events = page_after["events"].as_array().expect("events");
-    for event in events {
-        assert!(
-            !event
-                .as_object()
-                .expect("event")
-                .contains_key("projection_effect"),
-            "envelope must omit projection_effect while the capability is off: {event}"
-        );
+    for path in [
+        format!("events?order=asc&after_seq={safe_seq}"),
+        format!("events/stream?after_seq={safe_seq}"),
+    ] {
+        let response = client
+            .get(format!("{base2}/api/agents/default/{path}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let gap: serde_json::Value = response.json().await?;
+        assert_eq!(gap["code"], "unsafe_event_gap");
+        assert_eq!(gap["agent_id"], "default");
+        assert_eq!(gap["kind"], "future_kind");
+        assert_eq!(gap["event_seq"], safe_seq + 1);
     }
-    assert!(
-        events.iter().any(|event| event["type"] == "future_kind"),
-        "the unclassifiable event must still be served as raw evidence: {page_after}"
-    );
 
     server2.abort();
     Ok(())

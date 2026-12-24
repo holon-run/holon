@@ -473,7 +473,6 @@ fn insert_audit_event_with_sequence_tx(
         |_| Ok(()),
         |_| Ok(()),
     )?;
-    crate::runtime_db::observer_sync::record_appended_event_projection_effect(tx, event)?;
     Ok(())
 }
 

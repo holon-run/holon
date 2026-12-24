@@ -241,9 +241,11 @@ pub(crate) fn advertised_observer_sync_capabilities(
     {
         capabilities.push(PROJECTION_SNAPSHOT_CAPABILITY);
     }
-    if verification.event_projection_effect_complete {
-        capabilities.push(PROJECTION_EFFECT_CAPABILITY);
-    }
+    // `events.projection-effect.v1` is guaranteed per delivered event by the
+    // runtime classification contract (#5808): every page and SSE frame
+    // carries a projection effect or the affected Agent is blocked before the
+    // unsafe event. It no longer depends on the whole-inventory proof.
+    capabilities.push(PROJECTION_EFFECT_CAPABILITY);
     if verification.brief_atomic_linkage_verified {
         capabilities.push(ATOMIC_BRIEF_CREATED_EVENT_CAPABILITY);
     }

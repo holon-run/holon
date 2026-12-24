@@ -778,9 +778,8 @@ fn scrub_retained_payloads(
     // Audit projections: strip body-bearing fields for this turn's events so
     // replay cannot leak content; diagnostics keep kind, ids, and timestamps.
     // Both redactions touch only `$.data.*` body fields and preserve every
-    // projection-effect classification input, so advance `verified_event_generation`
-    // in the same transaction when a reusable true proof existed beforehand.
-    super::observer_sync::preserve_event_projection_effect_proof_for_redaction(tx, |redaction| {
+    // projection-effect classification input.
+    super::observer_sync::run_trusted_audit_event_redaction(tx, |redaction| {
         redaction.redact_json_data_fields(
             "agent_id = ?1
                AND kind = 'tool_executed'

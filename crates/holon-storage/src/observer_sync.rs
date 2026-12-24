@@ -16,7 +16,7 @@ use crate::diagnostics::{StorageDiagnostics, StorageStage};
 use holon_domain::conversation::ConversationSourceKind;
 use holon_domain::{
     AgentCanonicalRelationsProjection, AgentIdentityRecord, AgentKind, AgentOwnership,
-    AgentProfilePreset, AgentRegistryStatus, AgentVisibility, AuditEvent,
+    AgentProfilePreset, AgentRegistryStatus, AgentVisibility,
 };
 
 pub const RUNTIME_IDENTITY_STABLE: &str = "runtime_identity_stable";
@@ -236,11 +236,6 @@ struct AuditEventClassificationInputs {
     contract_version: rusqlite::types::Value,
     payload_schema: rusqlite::types::Value,
     payload_schema_version: rusqlite::types::Value,
-}
-
-struct TrustedAuditEventRewriteProof {
-    event_log_epoch: String,
-    verified_event_generation: i64,
 }
 
 /// Scoped write helper for trusted `audit_events` body redactions that preserve
@@ -656,8 +651,10 @@ fn verify_brief_atomic_linkage(connection: &Connection) -> Result<BriefAtomicLin
     Ok(report)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct InventoryDiagnostics<'a>(&'a [String]);
 
+#[cfg(any(test, feature = "test-support"))]
 impl std::fmt::Display for InventoryDiagnostics<'_> {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (index, diagnostic) in self.0.iter().enumerate() {
@@ -702,6 +699,7 @@ fn event_projection_effect_proof(
     proof
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn reusable_event_projection_effect_verification(
     connection: &Connection,
     event_log_epoch: &str,
@@ -865,77 +863,6 @@ pub fn evaluate_event_projection_effect_status(
             }
         }
     }
-}
-
-fn capture_reusable_true_event_projection_effect_proof(
-    connection: &Connection,
-) -> Result<Option<TrustedAuditEventRewriteProof>> {
-    if !table_exists(connection, "observer_sync_capability_verifications")?
-        || !table_exists(connection, "runtime_metadata")?
-    {
-        return Ok(None);
-    }
-    let event_log_epoch: Option<String> = match connection
-        .query_row(
-            "SELECT value FROM runtime_metadata WHERE key = 'event_log_epoch'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-    {
-        Ok(epoch) => epoch,
-        Err(_) => return Ok(None),
-    };
-    let Some(event_log_epoch) = event_log_epoch else {
-        return Ok(None);
-    };
-    let Some(proof) = event_projection_effect_proof(connection, &event_log_epoch)? else {
-        return Ok(None);
-    };
-    if !proof.verified
-        || proof.verification_version != EVENT_PROJECTION_EFFECT_VERIFIER_VERSION
-        || !proof.event_log_epoch_matches
-        || proof.event_generation < 0
-        || proof.event_generation != proof.verified_event_generation
-    {
-        return Ok(None);
-    }
-    Ok(Some(TrustedAuditEventRewriteProof {
-        event_log_epoch,
-        verified_event_generation: proof.verified_event_generation,
-    }))
-}
-
-fn persist_event_projection_effect_verification(
-    connection: &Connection,
-    verified: bool,
-    event_log_epoch: &str,
-    verified_at: &str,
-    detail: &str,
-) -> Result<()> {
-    connection.execute(
-        "INSERT INTO observer_sync_capability_verifications (
-             capability, verified, verified_at, detail, verification_version,
-             event_log_epoch, event_generation, verified_event_generation
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)
-         ON CONFLICT(capability) DO UPDATE SET
-           verified = excluded.verified,
-           verified_at = excluded.verified_at,
-           detail = excluded.detail,
-           verification_version = excluded.verification_version,
-           event_log_epoch = excluded.event_log_epoch,
-           verified_event_generation =
-             observer_sync_capability_verifications.event_generation",
-        rusqlite::params![
-            EVENT_PROJECTION_EFFECT_COMPLETE,
-            verified,
-            verified_at,
-            detail,
-            EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
-            event_log_epoch,
-        ],
-    )?;
-    Ok(())
 }
 
 fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
@@ -1177,33 +1104,6 @@ impl ObserverSync {
             &now,
             &reserved_detail,
         )?;
-        {
-            let transaction = connection.transaction()?;
-            if reusable_event_projection_effect_verification(&transaction, &event_log_epoch)?
-                .is_none()
-            {
-                let inventory = self.verify_event_projection_effect_inventory(&transaction);
-                let inventory_detail = match &inventory {
-                    Ok(complete) => {
-                        self.verification_success_detail(&VerificationSuccessDetail::Inventory {
-                            complete: *complete,
-                            registry_kinds: holon_domain::runtime_event::ALL_RUNTIME_EVENT_KINDS
-                                .len(),
-                            source: "full_inventory",
-                        })?
-                    }
-                    Err(error) => self.verification_error_detail(error, Some("full_inventory"))?,
-                };
-                persist_event_projection_effect_verification(
-                    &transaction,
-                    inventory.unwrap_or(false),
-                    &event_log_epoch,
-                    &now,
-                    &inventory_detail,
-                )?;
-            }
-            transaction.commit()?;
-        }
         let linkage = verify_brief_atomic_linkage(connection);
         let linkage_detail = match &linkage {
             Ok(report) => {
@@ -1526,128 +1426,11 @@ impl ObserverSync {
     /// `event_generation`; only a proof that covered the immediately preceding
     /// generation may advance. Writes outside the trusted helper therefore leave
     /// a stale proof and force fail-closed full re-verification on next open.
-    pub fn record_appended_event_projection_effect(
-        &self,
-        connection: &Connection,
-        event: &AuditEvent,
-    ) -> Result<()> {
-        if !table_exists(connection, "observer_sync_capability_verifications")? {
-            return Ok(());
-        }
-        let Some(proof) = event_projection_effect_proof(connection, &event.event_log_epoch)? else {
-            return Ok(());
-        };
-        if proof.verification_version != EVENT_PROJECTION_EFFECT_VERIFIER_VERSION
-            || !proof.event_log_epoch_matches
-            || proof.event_generation <= 0
-            || proof.verified_event_generation != proof.event_generation - 1
-        {
-            return Ok(());
-        }
-
-        let classification = holon_domain::runtime_event::classify_projection_effect(
-            &event.kind,
-            event.contract_version,
-            &event.payload_schema,
-            event.payload_schema_version,
-        );
-        let now = self.observer_verification_timestamp(chrono::Utc::now())?;
-        let updated = match classification {
-            holon_domain::runtime_event::ProjectionEffectClassification::Exact(_)
-            | holon_domain::runtime_event::ProjectionEffectClassification::ConservativeLegacy(_) => {
-                connection.execute(
-                    "UPDATE observer_sync_capability_verifications
-                     SET verified_event_generation = event_generation,
-                         verified_at = ?1
-                     WHERE capability = ?2
-                       AND verification_version = ?3
-                       AND event_log_epoch = ?4
-                       AND event_generation = ?5
-                       AND verified_event_generation = ?6",
-                    rusqlite::params![
-                        now,
-                        EVENT_PROJECTION_EFFECT_COMPLETE,
-                        EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
-                        event.event_log_epoch,
-                        proof.event_generation,
-                        proof.verified_event_generation,
-                    ],
-                )?
-            }
-            holon_domain::runtime_event::ProjectionEffectClassification::Unsupported(reason) => {
-                #[derive(serde::Serialize)]
-                struct Detail<'a> {
-                    complete: bool,
-                    kind: &'a str,
-                    reason: &'static str,
-                    source: &'static str,
-                }
-                use holon_domain::runtime_event::UnsupportedProjectionEvent;
-                let reason = match reason {
-                    UnsupportedProjectionEvent::UnknownTypedKind => "UnknownTypedKind",
-                    UnsupportedProjectionEvent::PayloadSchemaMismatch => "PayloadSchemaMismatch",
-                    UnsupportedProjectionEvent::FuturePayloadSchemaVersion => {
-                        "FuturePayloadSchemaVersion"
-                    }
-                    UnsupportedProjectionEvent::InvalidMetadata => "InvalidMetadata",
-                };
-                let detail = Detail {
-                    complete: false,
-                    kind: &event.kind,
-                    reason,
-                    source: "trusted_append",
-                };
-                let detail = serde_json::to_string(&detail)?;
-                connection.execute(
-                    "UPDATE observer_sync_capability_verifications
-                     SET verified = 0,
-                         verified_at = ?1,
-                         detail = ?2,
-                         verified_event_generation = event_generation
-                     WHERE capability = ?3
-                       AND verification_version = ?4
-                       AND event_log_epoch = ?5
-                       AND event_generation = ?6
-                       AND verified_event_generation = ?7",
-                    rusqlite::params![
-                        now,
-                        detail,
-                        EVENT_PROJECTION_EFFECT_COMPLETE,
-                        EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
-                        event.event_log_epoch,
-                        proof.event_generation,
-                        proof.verified_event_generation,
-                    ],
-                )?
-            }
-        };
-        if updated == 0 {
-            tracing::debug!(
-                event_id = %event.id,
-                event_generation = proof.event_generation,
-                verified_event_generation = proof.verified_event_generation,
-                "projection-effect proof did not advance after trusted append"
-            );
-        }
-        Ok(())
-    }
-
-    /// Runs trusted, classification-preserving `audit_events` body redactions
-    /// inside an existing write transaction and advances
-    /// `verified_event_generation` by the exact trigger count `N > 0` iff:
-    /// 1. Before the rewrite, the proof is reusable and `verified = true`
-    ///    (matching classifier version and `event_log_epoch`, and both
-    ///    generations equal to the same non-negative `G`);
-    /// 2. Every updated row keeps its classification inputs (`kind`,
-    ///    `contract_version`, `payload_schema`, `payload_schema_version`)
-    ///    unchanged;
-    /// 3. Immediately after the rewrite, `verified = 1`, classifier version and
-    ///    `event_log_epoch` still match, `verified_event_generation == G`, and
-    ///    `event_generation == G + N`.
-    ///
-    /// Never writes `verified = 1`, never masks pre-existing drift or negative
-    /// proofs, and never advances on zero hits or unexpected generation deltas.
-    pub fn preserve_event_projection_effect_proof_for_redaction<F>(
+    /// Runs trusted `audit_events` body redactions inside an existing write
+    /// transaction. The `$.data.*` field-path boundary stays enforced; the
+    /// durable whole-inventory projection-effect proof is no longer read or
+    /// advanced here (#5808: per-event classification replaced proof upkeep).
+    pub fn run_trusted_audit_event_redaction<F>(
         &self,
         tx: &Transaction<'_>,
         run_redaction: F,
@@ -1655,73 +1438,13 @@ impl ObserverSync {
     where
         F: FnOnce(&mut TrustedAuditEventRedactionTx<'_, '_>) -> Result<()>,
     {
-        let pre_proof = capture_reusable_true_event_projection_effect_proof(tx)?;
         let mut redaction = TrustedAuditEventRedactionTx {
             tx,
             updated_rows: 0,
             classification_preserved: true,
-            track_classification: pre_proof.is_some(),
+            track_classification: false,
         };
         run_redaction(&mut redaction)?;
-
-        let Some(pre_proof) = pre_proof else {
-            return Ok(redaction.updated_rows);
-        };
-        if !redaction.classification_preserved {
-            tracing::debug!(
-                updated_rows = redaction.updated_rows,
-                verified_event_generation = pre_proof.verified_event_generation,
-                "projection-effect proof did not advance because audit event classification inputs changed"
-            );
-            return Ok(redaction.updated_rows);
-        }
-        if redaction.updated_rows == 0 {
-            return Ok(0);
-        }
-        let Some(expected_generation) = i64::try_from(redaction.updated_rows)
-            .ok()
-            .and_then(|delta| pre_proof.verified_event_generation.checked_add(delta))
-        else {
-            tracing::debug!(
-                updated_rows = redaction.updated_rows,
-                verified_event_generation = pre_proof.verified_event_generation,
-                "projection-effect proof did not advance due to generation arithmetic overflow"
-            );
-            return Ok(redaction.updated_rows);
-        };
-
-        let now = self.observer_verification_timestamp(chrono::Utc::now())?;
-        let updated = tx.execute(
-            "UPDATE observer_sync_capability_verifications
-             SET verified_event_generation = event_generation,
-                 verified_at = ?1
-             WHERE capability = ?2
-               AND verified = 1
-               AND verification_version = ?3
-               AND event_log_epoch = ?4
-               AND EXISTS (
-                 SELECT 1 FROM runtime_metadata
-                 WHERE key = 'event_log_epoch' AND value = ?4
-               )
-               AND event_generation = ?5
-               AND verified_event_generation = ?6",
-            rusqlite::params![
-                now,
-                EVENT_PROJECTION_EFFECT_COMPLETE,
-                EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
-                pre_proof.event_log_epoch,
-                expected_generation,
-                pre_proof.verified_event_generation,
-            ],
-        )?;
-        if updated == 0 {
-            tracing::debug!(
-                updated_rows = redaction.updated_rows,
-                expected_generation,
-                verified_event_generation = pre_proof.verified_event_generation,
-                "projection-effect proof did not advance after trusted audit redaction"
-            );
-        }
         Ok(redaction.updated_rows)
     }
 
@@ -1991,6 +1714,7 @@ impl ObserverSync {
     /// and recognizable legacy events are both soundly classified.
     /// Unsupported typed shapes cannot be inventoried by this binary, so
     /// `events.projection-effect.v1` stays unadvertised.
+    #[cfg(any(test, feature = "test-support"))]
     fn verify_event_projection_effect_inventory(&self, connection: &Connection) -> Result<bool> {
         if !table_exists(connection, "audit_events")? {
             return Ok(false);
@@ -2052,6 +1776,7 @@ impl ObserverSync {
         Ok(false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn inventory_diagnostic(&self, arguments: std::fmt::Arguments<'_>) -> Result<String> {
         Ok(std::fmt::format(arguments))
     }

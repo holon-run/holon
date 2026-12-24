@@ -34,6 +34,6 @@ http_async_tests!(
     events_stream_requires_control_auth_when_configured,
     events_stream_with_missing_cursor_returns_not_found,
     events_page_and_stream_emit_matching_projection_effects,
-    projection_effect_capability_gates_envelope_emission,
+    unsafe_event_blocks_replay_without_disabling_projection_effect_after_reopen,
     filtered_event_page_does_not_claim_raw_continuity,
 );

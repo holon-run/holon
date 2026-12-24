@@ -117,7 +117,6 @@ pub use tailscale_serve::TailscaleServeStatus;
 pub use unread::MarkBriefReadRequest;
 
 // Re-export shared helpers used across submodules.
-pub(crate) use agents::load_observer_sync_verification;
 pub use auth::{
     CurrentUserResponse, NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest,
     SessionExchangeRequest, SessionResponse,
@@ -131,7 +130,6 @@ pub use conversation::{
 pub(crate) use holon_server::web::accepts_html;
 pub(crate) use observer_sync::{
     advertised_observer_sync_capabilities, ObserverSyncCapabilityVerification,
-    PROJECTION_EFFECT_CAPABILITY,
 };
 pub(crate) use projection_gate::{
     ProjectionFailure, ProjectionGate, ProjectionGateError, ProjectionKey,

@@ -384,8 +384,9 @@ Within the server, `holon-storage` owns the SQLite snapshot queries, event
 recovery windows, and durable capability verification. `holon-runtime` selects
 the connection and read transaction, supplies the resource budget, and
 throttles capability self-healing. The reservation probe uses the runtime's
-registry write path and rolls its transaction back. Audit event appends update
-the projection-effect proof in the same write transaction.
+registry write path and rolls its transaction back. Audit event appends carry
+their per-event classification and no longer maintain a whole-inventory
+projection-effect proof (#5808).
 
 The browser owns these derived facts:
 
@@ -665,66 +666,59 @@ legacy or otherwise unclassified events default conservatively to
 version; clients still accept older envelopes under the compatibility rules
 below.
 
-Capability verification distinguishes recognizable legacy envelopes from
-unsupported typed shapes. A legacy envelope remains complete when it can be
-soundly classified as `display_invalidation`, even if its wire name is now a
-known registry kind; completeness does not imply the most precise effect.
-Unknown typed kinds, mismatched typed schemas, and future schema versions keep
-the capability disabled.
+## Per-Event Classification And Per-Agent Gap Isolation (#5808)
 
-The durable verification proof is keyed by an explicit classifier version,
-`event_log_epoch`, and an audit-event mutation generation. The audit table
-triggers stay active and advance `event_generation` once per inserted or
-updated row (`AFTER INSERT`, `AFTER UPDATE OF kind, data_json`). Trusted
-runtime appends classify the new envelope and advance
-`verified_event_generation` in the same transaction.
+`events.projection-effect.v1` guarantees only that every *successfully
+delivered* event carries a reliable `projection_effect`. It does not guarantee
+that the whole stored inventory is classifiable, and the runtime no longer
+depends on any whole-inventory classification proof: there is no startup scan,
+no handshake or output gate keyed on the legacy proof row, and no proof
+maintenance during appends, redaction, or out-of-band writes. The legacy
+`observer_sync_capability_verifications` row, its triggers, and its generation
+counters are retained unchanged for observability; they no longer gate
+delivery, are never backfilled or forged, and reopen performs no full-history
+rescan over them.
 
-Trusted in-place body redaction during turn-content deletion is the only other
-write path allowed to advance `verified_event_generation`, and only inside the
-same write transaction immediately around its fixed `$.data.*` body-scrubbing
-`UPDATE` statements when all of the following hold:
+Classification is uniform across event pages, per-Agent SSE replay, and live
+output:
 
-1. Before the rewrite, the proof is reusable and `verified = true`: classifier
-   version and `event_log_epoch` match, and both `event_generation` and
-   `verified_event_generation` equal the same non-negative value `G`.
-2. Every rewritten row removes only specified `$.data.*` body fields and leaves
-   all classification inputs (`kind`, `contract_version`, `payload_schema`,
-   `payload_schema_version`) unchanged.
-3. `N` is the sum of rows actually matched by those redaction `UPDATE`
-   statements (counted by trigger executions, not deduplicated event count).
-   When `N == 0`, the proof row is not touched. When `N > 0`,
-   `verified_event_generation` advances from `G` to `G + N` only if the proof
-   row still holds `verified = true`, matching classifier version and
-   `event_log_epoch`, `verified_event_generation == G`, and
-   `event_generation == G + N`.
-4. Any unmet precondition leaves the proof untouched without writing
-   `verified = true`, so redaction never masks prior drift, negative proofs, or
-   extra generation increments; SQL errors roll back with the transaction.
-   Arbitrary `data_json` updates are never whitelisted, and any new rewrite
-   path that cannot uphold the same classification-preservation contract leaves
-   the proof stale until re-verification.
+1. A typed kind known to the local registry with a matching
+   `payload_schema`/`payload_schema_version` is classified by the registry.
+2. A recognizable legacy event (including typed shapes whose wire name is now
+   a known registry kind) is classified as `display_invalidation`.
+3. Unknown typed kinds, schema mismatches, future schema versions, and
+   corrupt rows that cannot be safely interpreted are *unsafe*: they are never
+   delivered as `legacy`, `none`, or a normal success.
 
-Direct SQL, import, recovery writes, or arbitrary updates that bypass these
-trusted helpers leave the proof stale. Recovery for a stale proof runs only on
-database reopen / daemon restart through the existing full historical inventory
-verification: valid proofs continue to be reused without scanning, while an
-invalidated proof triggers a full inventory check and restores
-`events.projection-effect.v1` only when every stored `audit_events` row
-classifies soundly. Read-side identity self-heal is not expanded to
-projection-effect drift, no background scan is added, and neither turn deletion
-nor handshake/GUI retries trigger a full inventory scan. Clients (including the
-Web GUI) remain fail-closed when `events.projection-effect.v1` is absent rather
-than silently downgrading or advancing projection readiness across unknown
-events. `event_seq` is Agent-scoped, so the mutation generation is the global
-verification boundary rather than a fabricated global event sequence.
+An unsafe event blocks only the Agent that owns it:
+
+* An event page containing an unsafe event fails with an identifiable
+  non-success error (HTTP 422, `code = "unsafe_event_gap"`), distinct from
+  `cursor_not_found`; the response carries no event bodies.
+* An in-progress per-Agent SSE stream stops before the unsafe event: the event
+  is neither sent nor crossed. Reconnect from the last safe position stays
+  blocked at the same gap until an authoritative snapshot or a binary that
+  supports the event resolves it.
+* The affected Agent's projection readiness watermark never advances past the
+  gap; clients must not skip the gap, reset to the newest sequence, or treat
+  the error as global disconnection.
+* Other Agents keep syncing normally; there is no global `Disconnected`.
+
+Trusted write paths keep their write legality checks, in-place redaction
+boundaries, and transactional rollback (`#5587` turns remain redacted with
+classification inputs preserved). Out-of-band writes and drift are handled per
+Agent at delivery instead of being re-verified by a global scan. `event_seq`
+is Agent-scoped, so per-Agent gap isolation is the delivery boundary rather
+than a fabricated global event sequence.
 
 A known self-contained event may be applied directly. A reference event creates
 or updates durable hydration work. A delete event must include enough tombstone
 identity to complete projection without fetching a record that no longer
 exists.
 
-Unknown events remain stored as diagnostic evidence. An unknown event marked
-`none` does not block projection readiness. An unknown event marked
+Unknown events remain stored as diagnostic evidence, never delivered as
+successes (see per-event classification above). An unknown event marked `none`
+does not block projection readiness. An unknown event marked
 `display_invalidation` blocks readiness until a supported snapshot or newer
 client resolves it. If an older envelope omits `projection_effect`, a client
 may use its static registry only for a known schema and version; an unknown
@@ -1148,8 +1142,9 @@ a consistency boundary when one record or watermark failed to load.
 - make canonical record and event visibility atomic through a transaction or
   durable outbox; and
 - persist the projection-effect classifier version, event-log epoch, audit
-  mutation generation, and verified generation so unchanged history is not
-  re-inventoried on every database open; and
+  mutation generation, and verified generation as legacy observability state
+  only; delivery no longer depends on it and reopening performs no full
+  inventory rescan (#5808); and
 - keep capabilities disabled until migration verification succeeds.
 
 ### Phase 2: Recovery Endpoints
@@ -1241,8 +1236,9 @@ They should not be implemented as aliases for the new contract.
 14. Retention loss is represented as truncation, not fabricated exact history.
 15. Epoch and visibility changes partition or clear local state before reuse.
 16. Global SSE is a hint and never the sole correctness source.
-17. A projection-effect capability is advertised only while its classifier,
-    epoch, and verified audit-mutation generation match the current database.
+17. A projection-effect capability is advertised while the binary supports
+    per-event classification (#5808); delivery guarantees are enforced per
+    Agent at the point of service, not by a whole-inventory proof.
 
 ## Acceptance Matrix
 
