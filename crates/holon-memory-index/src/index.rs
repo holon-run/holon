@@ -2815,7 +2815,15 @@ impl IndexStore {
                        snippet(memory_documents_fts, 1, ?, ?, ' … ', ?) AS fts_snippet
                 FROM memory_documents_fts
                 JOIN memory_documents d ON d.document_key = memory_documents_fts.document_key
+                LEFT JOIN memory_documents_fts_rows m
+                  ON m.document_key = d.document_key
+                 AND EXISTS (
+                     SELECT 1 FROM memory_documents_fts active_fts
+                     WHERE active_fts.rowid = m.fts_rowid
+                       AND active_fts.document_key = d.document_key
+                 )
                 WHERE memory_documents_fts MATCH ?
+                  AND (m.fts_rowid IS NULL OR m.fts_rowid = memory_documents_fts.rowid)
                   AND d.agent_id IN ({agent_filter})
                   AND d.source_kind NOT IN ({non_memory_filter})
                   {source_kind_clause}
