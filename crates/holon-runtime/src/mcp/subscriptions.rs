@@ -289,7 +289,7 @@ pub(crate) async fn add_subscription(
         None => None,
     };
 
-    let persisted_cfg = PersistedMcpSubscriptionConfig {
+    let mut persisted_cfg = PersistedMcpSubscriptionConfig {
         connector_id: connector_id.clone(),
         event_name: request.event_name.clone(),
         arguments: request.arguments.clone(),
@@ -299,24 +299,69 @@ pub(crate) async fn add_subscription(
         filters: request.filters,
         exclusive: exclusive_push_metadata,
     };
-    let config_value =
-        serde_json::to_value(&persisted_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
 
     let ensure_owner = agent_id.to_string();
     let ensure_binding_id = binding_id.clone();
-    let options = McpSubscriptionOptions {
-        notify_policy: request.policy.unwrap_or(NotifyPolicy::Coalesced),
-        quiet_window_ms: request.quiet_window_ms.unwrap_or(0),
-        max_hold_ms: request.max_hold_ms.unwrap_or(0),
-        config: config_value,
-    };
+    let trusted_provider_for_persist = trusted_provider.clone();
+    let notify_policy = request.policy.unwrap_or(NotifyPolicy::Coalesced);
+    let quiet_window_ms = request.quiet_window_ms.unwrap_or(0);
+    let max_hold_ms = request.max_hold_ms.unwrap_or(0);
 
     let ensured = host
         .with_inbox(move |store| {
+            if let Some(existing) = store
+                .get_binding(&ensure_owner, &ensure_binding_id)?
+                .filter(|binding| binding.spec.kind == BindingKind::McpSubscription)
+            {
+                if let Ok(existing_cfg) =
+                    serde_json::from_value::<PersistedMcpSubscriptionConfig>(existing.spec.config)
+                {
+                    if matches!(
+                        existing.spec.status,
+                        BindingStatus::Opening
+                            | BindingStatus::Active
+                            | BindingStatus::Degraded
+                            | BindingStatus::Paused
+                    ) && is_legacy_exclusive_binding(
+                        &existing_cfg,
+                        trusted_provider_for_persist.as_deref(),
+                    ) {
+                        return Err(InboxError::Invalid(
+                            "legacy exclusive binding requires explicit migration",
+                        ));
+                    }
+                    preserve_migrated_exclusive_push_metadata(
+                        existing.spec.status,
+                        &existing_cfg,
+                        &mut persisted_cfg,
+                    );
+                }
+            }
+            let config_value = serde_json::to_value(&persisted_cfg)
+                .map_err(|_| InboxError::Invalid("failed to serialize subscription config"))?;
+            let options = McpSubscriptionOptions {
+                notify_policy,
+                quiet_window_ms,
+                max_hold_ms,
+                config: config_value,
+            };
             store.ensure_mcp_subscription_binding(&ensure_owner, &ensure_binding_id, options, now)
         })
         .await
-        .map_err(McpHostError::Storage)?;
+        .map_err(|err| {
+            if matches!(
+                err.downcast_ref::<InboxError>(),
+                Some(InboxError::Invalid(
+                    "legacy exclusive binding requires explicit migration"
+                ))
+            ) {
+                McpHostError::SourceConflict(format!(
+                    "existing binding '{binding_id}' uses removed legacy exclusive configuration; run explicit migration to standard Push instead of overwriting or resetting cursor"
+                ))
+            } else {
+                McpHostError::Storage(err)
+            }
+        })?;
 
     ensure_worker_running_with_coalesce(host, ensured.binding.clone(), verified_replayable_stream)
         .await;
@@ -331,6 +376,55 @@ pub(crate) async fn add_subscription(
         start_position: ensured.start_position,
         created: ensured.created,
     })
+}
+
+/// When re-adding an already migrated Standard Push subscription for the exact
+/// same verified upstream source and filters, preserve its migration metadata
+/// (`intake_scope_digest`, `pre_migration_poll_interval_secs`,
+/// `pre_migration_stream_key`) so `ensure_mcp_subscription_binding` keeps the
+/// existing `generation`, `remote_checkpoint`, `gap_detected`, and unsettled
+/// historical pending deliveries intact. Real source changes (different verified
+/// `exclusive_host_key` / `stream_key` / `trusted_provider_id` / `recovery_mode`),
+/// filter changes, or recreated `Paused`/`Revoked` bindings intentionally keep
+/// fresh metadata so generation isolation still triggers.
+pub(super) fn preserve_migrated_exclusive_push_metadata(
+    existing_status: BindingStatus,
+    existing_cfg: &PersistedMcpSubscriptionConfig,
+    next_cfg: &mut PersistedMcpSubscriptionConfig,
+) {
+    if !matches!(
+        existing_status,
+        BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+    ) {
+        return;
+    }
+    if existing_cfg.connector_id != next_cfg.connector_id
+        || existing_cfg.event_name != next_cfg.event_name
+        || existing_cfg.arguments != next_cfg.arguments
+        || existing_cfg.delivery_mode != next_cfg.delivery_mode
+        || existing_cfg.filters.clone().unwrap_or_default()
+            != next_cfg.filters.clone().unwrap_or_default()
+    {
+        return;
+    }
+    let (Some(existing_meta), Some(next_meta)) =
+        (existing_cfg.exclusive.as_ref(), next_cfg.exclusive.as_mut())
+    else {
+        return;
+    };
+    if !existing_cfg.is_exclusive_push()
+        || existing_meta.collection_path != next_meta.collection_path
+        || existing_meta.exclusive_host_key != next_meta.exclusive_host_key
+        || existing_meta.stream_key != next_meta.stream_key
+        || existing_meta.trusted_provider_id != next_meta.trusted_provider_id
+        || existing_meta.recovery_mode != next_meta.recovery_mode
+    {
+        return;
+    }
+    next_meta.intake_scope_digest = existing_meta.intake_scope_digest.clone();
+    next_meta.pre_migration_poll_interval_secs =
+        existing_meta.pre_migration_poll_interval_secs.clone();
+    next_meta.pre_migration_stream_key = existing_meta.pre_migration_stream_key.clone();
 }
 
 pub(crate) async fn list_subscriptions(

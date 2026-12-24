@@ -1363,3 +1363,346 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
     host.shutdown_mcp_host().await;
     drop(tmp);
 }
+
+#[tokio::test]
+async fn duplicate_add_preserves_migrated_metadata_for_same_source_and_isolates_source_change() {
+    use crate::mcp::{
+        subscriptions::preserve_migrated_exclusive_push_metadata, ExclusiveCollectionPath,
+        PersistedExclusiveSubscriptionMetadata, PersistedMcpSubscriptionConfig,
+    };
+    use chrono::Utc;
+    use holon_inbox::{
+        BindingFilters, BindingScope, BusinessKeys, CursorUpdate, EventFilter, EventMatch,
+        IncomingPayload, McpSubscriptionOptions, NotifyPolicy, SourceBatchCommit, SourceBatchEvent,
+        SourcePendingTarget, SourceRecoveryMode, SourceStreamSpec, WakeClass,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host = build_host(tmp.path());
+    let now = Utc::now();
+
+    let args: serde_json::Map<String, Value> =
+        serde_json::from_value(json!({ "chatId": "oc_mig" })).unwrap();
+    let canonical_args = serde_json::to_string(&args).unwrap();
+    let binding_id = holon_inbox::mcp_subscription_binding_id(
+        "default",
+        "fs-mig",
+        "feishu.chat.messages",
+        &canonical_args,
+    );
+    let legacy_stream_key =
+        "stream:v1:feishu-mcp:127.0.0.1%3A9999:feishu_app:cli_bot_a:live_events";
+    let host_key_a = "host:v1:feishu-mcp:127.0.0.1%3A9999:feishu_app:cli_bot_a";
+    let host_key_b = "host:v1:feishu-mcp:127.0.0.1%3A9999:feishu_app:cli_bot_b";
+
+    let migrated_cfg = PersistedMcpSubscriptionConfig {
+        connector_id: "fs-mig".to_owned(),
+        event_name: "feishu.chat.messages".to_owned(),
+        arguments: args.clone(),
+        delivery_mode: "push".to_owned(),
+        retire_on_terminal: false,
+        expires_at: None,
+        filters: None,
+        exclusive: Some(PersistedExclusiveSubscriptionMetadata {
+            exclusive_host_key: host_key_a.to_owned(),
+            stream_key: "push:v1:feishu-mcp:127.0.0.1:9999:cli_bot_a".to_owned(),
+            trusted_provider_id: "feishu-mcp".to_owned(),
+            recovery_mode: "live_only".to_owned(),
+            intake_scope_digest: "sha256:legacy-fs-scope".to_owned(),
+            collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: None,
+            pre_migration_stream_key: Some(legacy_stream_key.to_owned()),
+        }),
+    };
+
+    let (initial_gen, initial_cp) = {
+        let bid = binding_id.clone();
+        let cfg_val = serde_json::to_value(&migrated_cfg).unwrap();
+        host.with_inbox(move |store| {
+            let ensured = store.ensure_mcp_subscription_binding(
+                "default",
+                &bid,
+                McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: cfg_val,
+                },
+                now,
+            )?;
+            let scope = BindingScope {
+                owner_agent_id: "default",
+                binding_id: &bid,
+                generation: ensured.binding.generation,
+            };
+            store.set_binding_status(scope, BindingStatus::Active, now)?;
+            store.ingest_poll_page(scope, &[], Some("cp-live-1"), true, now)?;
+
+            let stream = store.acquire_source_stream_generation(
+                &SourceStreamSpec {
+                    stream_key: legacy_stream_key,
+                    exclusive_host_key: host_key_a,
+                    trusted_provider_id: "feishu-mcp",
+                    recovery_mode: SourceRecoveryMode::LiveOnly,
+                    intake_scope_digest: "sha256:legacy-fs-scope",
+                },
+                now,
+            )?;
+            let prov = json!({"authority_class":"integration_signal","kind":"mcp_event","connector_id":"fs-mig"});
+            let target = SourcePendingTarget {
+                binding: scope,
+                source: "mcp:fs-mig",
+                event_name: "feishu.chat.messages",
+                subject: None,
+                group_key: None,
+                wake_class: WakeClass::Windowed,
+                summary: "unsettled pre-migration event",
+                provenance: &prov,
+                projected_hints: None,
+            };
+            let ev = SourceBatchEvent {
+                source_event_id: "fs:pending-unit-1",
+                event_type: "feishu.chat.messages",
+                occurred_at: now,
+                business_keys: BusinessKeys::default(),
+                payload: IncomingPayload {
+                    content_type: "application/json",
+                    bytes: br#"{"event_id":"ev_unit_1"}"#,
+                },
+                targets: &[target],
+            };
+            store.commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key: legacy_stream_key,
+                    stream_generation: stream.stream_generation,
+                    lease_token: &stream.lease_token,
+                    expected_committed_cursor: None,
+                    expected_last_committed_seq: 0,
+                    participants: &[scope],
+                    events: &[ev],
+                    cursor: CursorUpdate::Clear,
+                    gap: None,
+                },
+                now,
+            )?;
+            Ok((ensured.binding.generation, "cp-live-1".to_owned()))
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Re-add for the EXACT same verified source and filters MUST preserve
+    //    migration metadata, generation, checkpoint, gap, and pending rows.
+    let mut same_source_readd = PersistedMcpSubscriptionConfig {
+        connector_id: "fs-mig".to_owned(),
+        event_name: "feishu.chat.messages".to_owned(),
+        arguments: args.clone(),
+        delivery_mode: "push".to_owned(),
+        retire_on_terminal: true,
+        expires_at: None,
+        filters: Some(BindingFilters::default()),
+        exclusive: Some(PersistedExclusiveSubscriptionMetadata {
+            exclusive_host_key: host_key_a.to_owned(),
+            stream_key: "push:v1:feishu-mcp:127.0.0.1:9999:cli_bot_a".to_owned(),
+            trusted_provider_id: "feishu-mcp".to_owned(),
+            recovery_mode: "live_only".to_owned(),
+            intake_scope_digest: "push".to_owned(),
+            collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: None,
+            pre_migration_stream_key: None,
+        }),
+    };
+    {
+        let bid = binding_id.clone();
+        let outcome = host
+            .with_inbox(move |store| {
+                let existing = store.get_binding("default", &bid)?.unwrap();
+                let existing_cfg: PersistedMcpSubscriptionConfig =
+                    serde_json::from_value(existing.spec.config).unwrap();
+                preserve_migrated_exclusive_push_metadata(
+                    existing.spec.status,
+                    &existing_cfg,
+                    &mut same_source_readd,
+                );
+                let opts = McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: serde_json::to_value(&same_source_readd).unwrap(),
+                };
+                let ensured = store.ensure_mcp_subscription_binding("default", &bid, opts, now)?;
+                let pending: u64 = store
+                    .summarize_pending_source_deliveries(None, None)?
+                    .into_iter()
+                    .filter(|s| s.binding_id == bid && s.binding_generation == initial_gen)
+                    .map(|s| s.pending_count)
+                    .sum();
+                Ok((ensured, pending))
+            })
+            .await
+            .unwrap();
+        assert!(!outcome.0.created);
+        assert_eq!(outcome.0.binding.generation, initial_gen);
+        assert_eq!(
+            outcome.0.binding.remote_checkpoint.as_deref(),
+            Some(initial_cp.as_str())
+        );
+        assert!(outcome.0.binding.gap_detected);
+        assert_eq!(
+            outcome.1, 1,
+            "same-source duplicate add must keep historical pending row active"
+        );
+        let stored_cfg: PersistedMcpSubscriptionConfig =
+            serde_json::from_value(outcome.0.binding.spec.config).unwrap();
+        assert_eq!(
+            stored_cfg
+                .exclusive
+                .as_ref()
+                .and_then(|m| m.pre_migration_stream_key.as_deref()),
+            Some(legacy_stream_key)
+        );
+        assert_eq!(
+            stored_cfg
+                .exclusive
+                .as_ref()
+                .map(|m| m.intake_scope_digest.as_str()),
+            Some("sha256:legacy-fs-scope")
+        );
+    }
+
+    // 2. Changing filters on the same source must NOT carry over migration metadata.
+    let mut filter_changed_cfg = migrated_cfg.clone();
+    filter_changed_cfg.filters = Some(BindingFilters {
+        receive: Some(EventFilter {
+            include: Some(EventMatch {
+                event_name: Some(vec!["feishu.chat.messages".to_owned()]),
+                ..Default::default()
+            }),
+            exclude: None,
+        }),
+        wake: None,
+    });
+    filter_changed_cfg
+        .exclusive
+        .as_mut()
+        .unwrap()
+        .pre_migration_stream_key = None;
+    filter_changed_cfg
+        .exclusive
+        .as_mut()
+        .unwrap()
+        .intake_scope_digest = "push".to_owned();
+    preserve_migrated_exclusive_push_metadata(
+        BindingStatus::Active,
+        &migrated_cfg,
+        &mut filter_changed_cfg,
+    );
+    assert!(
+        filter_changed_cfg
+            .exclusive
+            .as_ref()
+            .unwrap()
+            .pre_migration_stream_key
+            .is_none(),
+        "filter change must not carry over pre_migration_stream_key"
+    );
+
+    // 3. Re-add after Paused must NOT carry over migration metadata.
+    let mut paused_readd_cfg = migrated_cfg.clone();
+    paused_readd_cfg
+        .exclusive
+        .as_mut()
+        .unwrap()
+        .pre_migration_stream_key = None;
+    paused_readd_cfg
+        .exclusive
+        .as_mut()
+        .unwrap()
+        .intake_scope_digest = "push".to_owned();
+    preserve_migrated_exclusive_push_metadata(
+        BindingStatus::Paused,
+        &migrated_cfg,
+        &mut paused_readd_cfg,
+    );
+    assert!(
+        paused_readd_cfg
+            .exclusive
+            .as_ref()
+            .unwrap()
+            .pre_migration_stream_key
+            .is_none(),
+        "Paused binding recreation must not carry over pre_migration_stream_key"
+    );
+
+    // 4. Real source identity change (Bot A -> Bot B) MUST bump generation,
+    //    clear checkpoint & gap, drop old migration metadata, and invalidate
+    //    old-generation pending deliveries.
+    let mut changed_source_readd = PersistedMcpSubscriptionConfig {
+        connector_id: "fs-mig".to_owned(),
+        event_name: "feishu.chat.messages".to_owned(),
+        arguments: args,
+        delivery_mode: "push".to_owned(),
+        retire_on_terminal: true,
+        expires_at: None,
+        filters: None,
+        exclusive: Some(PersistedExclusiveSubscriptionMetadata {
+            exclusive_host_key: host_key_b.to_owned(),
+            stream_key: "push:v1:feishu-mcp:127.0.0.1:9999:cli_bot_b".to_owned(),
+            trusted_provider_id: "feishu-mcp".to_owned(),
+            recovery_mode: "live_only".to_owned(),
+            intake_scope_digest: "push".to_owned(),
+            collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: None,
+            pre_migration_stream_key: None,
+        }),
+    };
+    {
+        let bid = binding_id.clone();
+        let outcome = host
+            .with_inbox(move |store| {
+                let existing = store.get_binding("default", &bid)?.unwrap();
+                let existing_cfg: PersistedMcpSubscriptionConfig =
+                    serde_json::from_value(existing.spec.config).unwrap();
+                preserve_migrated_exclusive_push_metadata(
+                    existing.spec.status,
+                    &existing_cfg,
+                    &mut changed_source_readd,
+                );
+                let opts = McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: serde_json::to_value(&changed_source_readd).unwrap(),
+                };
+                let ensured = store.ensure_mcp_subscription_binding("default", &bid, opts, now)?;
+                let pending: u64 = store
+                    .summarize_pending_source_deliveries(None, None)?
+                    .into_iter()
+                    .filter(|s| s.binding_id == bid)
+                    .map(|s| s.pending_count)
+                    .sum();
+                Ok((ensured, pending))
+            })
+            .await
+            .unwrap();
+        assert!(outcome.0.created);
+        assert_eq!(outcome.0.binding.generation, initial_gen + 1);
+        assert!(outcome.0.binding.remote_checkpoint.is_none());
+        assert!(!outcome.0.binding.gap_detected);
+        assert_eq!(
+            outcome.1, 0,
+            "real source change must invalidate old-generation pending deliveries"
+        );
+        let stored_cfg: PersistedMcpSubscriptionConfig =
+            serde_json::from_value(outcome.0.binding.spec.config).unwrap();
+        assert!(stored_cfg
+            .exclusive
+            .as_ref()
+            .unwrap()
+            .pre_migration_stream_key
+            .is_none());
+    }
+
+    host.shutdown_mcp_host().await;
+    drop(tmp);
+}

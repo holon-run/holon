@@ -2288,10 +2288,21 @@ async fn feishu_push_legacy_rejection_explicit_migration_pending_drain_and_inter
         0
     );
 
-    // 2. Seed persisted legacy Resolve/Collect Feishu binding + committed entry +
-    //    unsettled pending delivery in historical `inbox_source_pending_deliveries`.
-    let legacy_bid = "mcp:legacy-fs-mig-5620".to_owned();
-    let peer_bid = "mcp:legacy-fs-peer-5620".to_owned();
+    // 2. Seed persisted legacy Resolve/Collect Feishu binding using the real
+    //    deterministic binding ID (matching production add/migrate coordinates)
+    //    + committed entry + unsettled pending delivery in `inbox_source_pending_deliveries`.
+    let legacy_bid = holon_inbox::mcp_subscription_binding_id(
+        "default",
+        "fs-mig",
+        "feishu.chat.messages",
+        r#"{"chatId":"oc_mig"}"#,
+    );
+    let peer_bid = holon_inbox::mcp_subscription_binding_id(
+        "peer-alias-agent",
+        "fs-peer-alias",
+        "feishu.chat.messages",
+        r#"{"chatId":"oc_peer"}"#,
+    );
     let legacy_config_json = json!({
         "connector_id": "fs-mig",
         "event_name": "feishu.chat.messages",
@@ -2600,8 +2611,7 @@ async fn feishu_push_legacy_rejection_explicit_migration_pending_drain_and_inter
     assert!(coord.confirm_unconfirmed_stop(&expected_host_key, active_gen));
 
     // Run explicit migration while `legacy_bid` is Paused so `preserved_pending_deliveries == 1`
-    // is deterministic (no race with the background drainer), then resume the migrated
-    // Standard Push binding so it opens Push and drains `fs:legacy-pending-3`.
+    // is deterministic (no race with the background drainer).
     let mig_report = host
         .mcp_migrate_exclusive_connector_to_push("fs-mig")
         .await?;
@@ -2614,10 +2624,33 @@ async fn feishu_push_legacy_rejection_explicit_migration_pending_drain_and_inter
         BindingStatus::Paused,
         "paused legacy Feishu binding stays Paused until explicitly resumed"
     );
+
+    // Defer `fs:legacy-pending-3` (`next_retry_at = now + 60s`) BEFORE resuming so the
+    // migrated Push binding becomes Active and advances its live checkpoint while the
+    // historical pending delivery is deterministically still unsettled; then verify that
+    // repeating `mcp_add_subscription` on the exact same migrated Feishu Push binding
+    // preserves `generation`, `remote_checkpoint`, `gap_detected`, and the pending row,
+    // and that once released the historical event drains exactly once.
+    let inbox_db_path = host.config().runtime_db_path().with_file_name("inbox.db");
+    {
+        let db = rusqlite::Connection::open(&inbox_db_path)?;
+        let deferred_until = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        let updated = db.execute(
+            "UPDATE inbox_source_pending_deliveries
+             SET next_retry_at = ?1
+             WHERE binding_id = ?2 AND binding_generation = ?3",
+            rusqlite::params![deferred_until, legacy_bid, legacy_gen],
+        )?;
+        assert_eq!(
+            updated, 1,
+            "expected exactly 1 unsettled pending row to defer"
+        );
+    }
+
     host.mcp_resume_subscription("default", &legacy_bid).await?;
 
     fs_wait_for(
-        "migrated Feishu Push active with 1 WS and post-migration pending delivery drained",
+        "migrated Feishu Push active with 1 WS while historical pending remains deferred",
         Duration::from_secs(15),
         || {
             let host = host.clone();
@@ -2625,29 +2658,123 @@ async fn feishu_push_legacy_rejection_explicit_migration_pending_drain_and_inter
             let bid = legacy_bid.clone();
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
-                let ids = fs_read_event_ids(&host, "default").await?;
                 Ok(s.status == BindingStatus::Active
                     && s.delivery_mode == "push"
-                    && mock.active_ws_count() == 1
-                    && ids.contains(&"fs:legacy-pending-3".to_owned()))
+                    && mock.active_ws_count() == 1)
             }
         },
     )
     .await?;
-    let after_mig = host.mcp_subscription_status("default", &legacy_bid).await?;
-    assert!(after_mig.gap_detected);
-    assert_eq!(after_mig.generation, legacy_gen);
 
     mock.push_event(
         "mig-2",
         &fs_message_envelope("ev_mig_2", "om_mig_2", "oc_mig", "group", "new push", &[]),
     );
     fs_wait_for(
-        "Push delivers ev_mig_2 preserving prior committed and drained pending events",
+        "Push delivers ev_mig_2 and records live checkpoint while historical pending stays unsettled",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 4) }
+            let bid = legacy_bid.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                let ids = fs_read_event_ids(&host, "default").await?;
+                Ok(ids.len() == 3 && s.remote_checkpoint.is_some())
+            }
+        },
+    )
+    .await?;
+
+    let before_readd = host.mcp_subscription_status("default", &legacy_bid).await?;
+    assert!(before_readd.gap_detected);
+    assert_eq!(before_readd.generation, legacy_gen);
+    assert!(before_readd.remote_checkpoint.is_some());
+    {
+        let bid = legacy_bid.clone();
+        let pending_before: u64 = host
+            .with_inbox(move |store| {
+                Ok(store
+                    .summarize_pending_source_deliveries(None, None)?
+                    .into_iter()
+                    .filter(|s| s.binding_id == bid && s.binding_generation == legacy_gen)
+                    .map(|s| s.pending_count)
+                    .sum())
+            })
+            .await?;
+        assert_eq!(
+            pending_before, 1,
+            "historical pending row must still be unsettled before duplicate add"
+        );
+    }
+
+    // Duplicate `mcp_add_subscription` on the same migrated Push binding MUST preserve
+    // generation, checkpoint, gap, and the unsettled historical pending delivery!
+    let readd = host
+        .mcp_add_subscription(
+            "default",
+            McpSubscriptionAddRequest {
+                event_name: "feishu.chat.messages".to_owned(),
+                connector_id: Some("fs-mig".to_owned()),
+                arguments: serde_json::from_value(json!({ "chatId": "oc_mig" }))?,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(readd.binding_id, legacy_bid);
+    assert!(
+        !readd.created,
+        "duplicate add on same migrated Push subscription must not bump generation"
+    );
+    assert_eq!(readd.generation, legacy_gen);
+    let after_readd = host.mcp_subscription_status("default", &legacy_bid).await?;
+    assert_eq!(after_readd.generation, before_readd.generation);
+    assert_eq!(
+        after_readd.remote_checkpoint,
+        before_readd.remote_checkpoint
+    );
+    assert_eq!(after_readd.gap_detected, before_readd.gap_detected);
+    assert!(after_readd.gap_detected);
+
+    // Release backoff on the unsettled pending delivery and verify it drains EXACTLY ONCE.
+    {
+        let db = rusqlite::Connection::open(&inbox_db_path)?;
+        let released = db.execute(
+            "UPDATE inbox_source_pending_deliveries
+             SET next_retry_at = NULL
+             WHERE binding_id = ?1 AND binding_generation = ?2",
+            rusqlite::params![legacy_bid, legacy_gen],
+        )?;
+        assert_eq!(
+            released, 1,
+            "unsettled pending row must survive duplicate add intact"
+        );
+    }
+    fs_wait_for(
+        "historical pending delivery drains exactly once after duplicate add",
+        Duration::from_secs(15),
+        || {
+            let host = host.clone();
+            let bid = legacy_bid.clone();
+            async move {
+                let ids = fs_read_event_ids(&host, "default").await?;
+                let pending: u64 = host
+                    .with_inbox(move |store| {
+                        Ok(store
+                            .summarize_pending_source_deliveries(None, None)?
+                            .into_iter()
+                            .filter(|s| s.binding_id == bid)
+                            .map(|s| s.pending_count)
+                            .sum())
+                    })
+                    .await?;
+                Ok(ids.len() == 4
+                    && ids
+                        .iter()
+                        .filter(|id| id.as_str() == "fs:legacy-pending-3")
+                        .count()
+                        == 1
+                    && pending == 0)
+            }
         },
     )
     .await?;
