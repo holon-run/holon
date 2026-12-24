@@ -2274,3 +2274,6 @@ mod status_metadata_actor_tests;
 
 #[path = "scheduling_write_tests.rs"]
 mod scheduling_write_tests;
+
+#[path = "occupancy_mismatch_tests.rs"]
+mod occupancy_mismatch_tests;
