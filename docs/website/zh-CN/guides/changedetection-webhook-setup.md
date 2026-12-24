@@ -12,26 +12,32 @@ changedetection.io 是开源（Apache-2.0）的网页变更监控工具：你告
 
 ## 前置条件
 
-- 一台能跑 Docker 的机器。
+- 一台已安装 Docker 并预载 changedetection.io 镜像的一次性 Linux 虚拟机。
+- 隔离虚拟机前，准备好可离线运行的本地模型，并配置专用的 Holon 测试 agent 使用该模型。不要在虚拟机中放置真实凭据。
 - Holon 0.59.0 或更高（支持外部回调入口 `POST /api/callbacks/wake/:token`；v0.64.0 起提供 `holon agent trigger`，更早版本可用兼容命令 `holon agent reset-callback`）。
 - changedetection.io 0.70.3（2026-11-10 实测版本）。
 
 ## 第 1 步：部署 changedetection.io
 
+**执行下列任何命令前，先将虚拟机与所有外部网络隔离，并在整个测试期间保持隔离。** Holon 和测试页也要在同一台虚拟机内运行。host 网络让容器能通过回环地址访问二者，但在此模式下 Docker 会忽略 `-p`，默认无需登录的管理界面可能通过虚拟机的其他网络接口在 5000 端口对外开放。
+
+**仅限隔离的本机测试，禁止用于生产环境。** 示例会放宽 SSRF 防护，让 watch 能访问回环地址上的测试页。确认隔离后，才可在同一 Bash 会话中将 `ISOLATED_TEST_ONLY` 设为 `true`，否则下列命令不会启动容器。
+
 ```bash
-docker run -d --name changedetection \
-  --network host \
-  -p 127.0.0.1:5000:5000 \
-  -v "$PWD/cdet-data:/datastore" \
-  dgtlmoon/changedetection.io:0.70.3
+[[ ${ISOLATED_TEST_ONLY:?请先确认虚拟机已隔离} == true ]] &&
+  docker run -d --name changedetection \
+    --network host \
+    -e "ALLOW_IANA_RESTRICTED_ADDRESSES=$ISOLATED_TEST_ONLY" \
+    -v "$PWD/cdet-data:/datastore" \
+    dgtlmoon/changedetection.io:0.70.3
 ```
 
 两个实测要点：
 
 - **数据卷挂载点是 `/datastore` 而不是 `/data`**。0.70.3 镜像内的数据目录是 `/datastore`（每个 watch 一个 `<uuid>/watch.json`，外加全局 `changedetection.json`）。挂错到 `/data` 不会有任何报错，重启后配置全部丢失——这是最常见的坑。
-- 如果要监控**内网/本机地址**（例如同一台机器上的自建服务），需要额外加 `-e ALLOW_IANA_RESTRICTED_ADDRESSES=true`。这是 changedetection.io 的 SSRF 防护开关（GHSA-rph4-96w6-q594）：默认拒绝 loopback/私有地址目标，防止把工具变成内网探测跳板。只在隔离测试环境打开，生产实例不要开。
+- 启用 `ALLOW_IANA_RESTRICTED_ADDRESSES` 会放宽 changedetection.io 的 SSRF 防护（GHSA-rph4-96w6-q594），不仅允许访问回环地址，还允许访问私有地址。生产环境应保留默认防护，防止内网端口扫描。
 
-启动后访问 `http://<host>:5000` 即管理界面。界面无需登录（可用环境变量另设密码），所有操作也可以通过 REST API（`/api/v1/...`，需在 Settings 里生成 API key）完成。
+启动后在虚拟机内访问 `http://127.0.0.1:5000` 即管理界面。界面无需登录（可用环境变量另设密码），所有操作也可以通过 REST API（`/api/v1/...`，需在 Settings 里生成 API key）完成。
 
 ## 第 2 步：准备 watch 目标
 
@@ -50,13 +56,17 @@ python3 -m http.server 8088 --directory /srv/watch-target --bind 127.0.0.1 &
 Holon 按需创建每个 agent 的默认外部回调 URL。执行 `holon agent trigger url` 获取或按需创建（如要为隔离实验替换已有 token，可用 `holon agent trigger rotate`，或兼容命令 `holon agent reset-callback`）：
 
 ```bash
-holon agent trigger url --agent <agent-id> > callback.json
-chmod 600 callback.json
-jq -r '.delivery_mode' callback.json   # 期望 wake_hint
-jq -r '.trigger_url' callback.json     # 即回调 URL，按机密处理，不要写进任何文档/日志
+(
+  callback_file=$(mktemp) || exit 1
+  trap 'rm -f -- "$callback_file"' EXIT
+  holon agent trigger url --agent '<agent-id>' > "$callback_file" || exit 1
+  jq -r '.delivery_mode' "$callback_file" || exit 1  # 期望 wake_hint
+  printf '私有文件：%s\n' "$callback_file"
+  read -r -p '完成第 4 步后按回车删除文件。'
+)
 ```
 
-回调 URL 是 capability secret：任何持有者都能唤醒该 agent。它只应存在于发送方（changedetection.io）的配置里；本文以下一律用 `<wake-url>` 占位。
+回调 URL 是 capability secret：任何持有者都能唤醒该 agent。命令等待输入时，用本地查看器打开私有文件，只将 `trigger_url`（下文用 `<wake-url>` 占位）复制到第 4 步的 changedetection.io 配置中，不要将其输出到终端或日志。关闭查看器后按回车删除文件。
 
 agent 侧在等待期间注册外部等待（这是 agent 工具调用，不是 HTTP 配置）：
 
@@ -84,7 +94,7 @@ agent 侧在等待期间注册外部等待（这是 agent 工具调用，不是 
 ## 第 5 步：端到端验证
 
 1. 修改目标页内容（v1 → v2），点「Check now」。
-2. changedetection.io 日志应出现 `Change detected in UUID <uuid>`（实测从触发到检出 <1s），随后 `Notifying 1 service(s)` 与完整 `JSON POST URL: ... /api/callbacks/wake/...` 日志。
+2. changedetection.io 日志应出现 `Change detected in UUID <uuid>`（实测从触发到检出 <1s），随后是 `Notifying 1 service(s)`。`JSON POST URL` 日志可能包含完整回调 URL，不要分享未脱敏的日志。
 3. agent 被 wake 唤醒续跑：`holon tail --agent <agent-id> --include-progress` 可见新 turn 与「外部唤醒已到达」进度；agent 自查目标页确认新内容后交付结论。
 
 反向用例实测（0.70.3 × Holon 0.59.0，2026-11-10~19）：
@@ -131,7 +141,7 @@ agent 侧在等待期间注册外部等待（这是 agent 工具调用，不是 
 |---|---|
 | 重启后 watch 全部丢失 | 数据卷挂到了 `/data`；改挂 `/datastore` |
 | 添加 watch 报 400（自动化/API 场景） | 表单有 CSRF 保护：先 GET 页面取 `csrf_token` 与 session cookie 再 POST |
-| 添加本机 URL 报不可达/拒绝 | SSRF 防护拦截；隔离环境加 `ALLOW_IANA_RESTRICTED_ADDRESSES=true`（生产勿开） |
+| 添加本机 URL 报不可达/拒绝 | 仅在隔离测试虚拟机内检查是否按第 1 步显式允许访问回环地址。生产环境不要放宽 SSRF 防护 |
 | 通知报 `Invalid notification format: "Text"` | 格式字段必须用小写合法值（`text`/`html`/`markdown` 等） |
 | 通知报 `Read timed out` 但 agent 确实被唤醒 | Holon #4016 的响应挂起问题，见上一节 |
 | agent 没被唤醒 | 确认 agent 已注册 `WaitFor(wake=external)` 且未停止；停止的 agent 会吊销其全部外部 trigger，发送方保存的旧 URL 随之失效 |
@@ -139,4 +149,4 @@ agent 侧在等待期间注册外部等待（这是 agent 工具调用，不是 
 
 ## 清理
 
-验证结束后：删除 watch 与容器（`docker rm -f changedetection` 及数据卷），删除测试页进程与文件；用 `holon agent trigger revoke --agent <agent-id>` 显式吊销测试回调（或停止 agent 以吊销其 trigger），并删除包含明文 URL 的 `callback.json`。
+验证结束后：删除 watch 与容器（`docker rm -f changedetection` 及数据卷），删除测试页进程与文件；用 `holon agent trigger revoke --agent <agent-id>` 显式吊销测试回调（或停止 agent 以吊销其 trigger），并确认第 3 步的私有文件已删除。

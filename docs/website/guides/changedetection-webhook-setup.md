@@ -12,26 +12,32 @@ This scenario implements Holon's [Connect external events](./connect-external-ev
 
 ## Prerequisites
 
-- A host capable of running Docker.
+- A disposable Linux VM with Docker and the changedetection.io image preloaded.
+- Before isolating the VM, prepare a local model that runs offline and configure a dedicated Holon test agent to use it. Do not put real credentials in the VM.
 - Holon 0.59.0 or higher (with external callback ingress `POST /api/callbacks/wake/:token`; `holon agent trigger` is available from v0.64.0, while `holon agent reset-callback` remains available for compatibility).
 - changedetection.io 0.70.3 (verified in November 2026).
 
 ## Step 1: Deploy changedetection.io
 
+**Isolate the VM from all external networks before running any commands below and keep it isolated throughout the test.** Run Holon and the test page in the same VM. Host networking lets the container reach both over loopback, but Docker ignores `-p` in this mode. The unauthenticated UI on port 5000 may be reachable on other VM interfaces.
+
+**Isolated local test only, never production.** This example relaxes SSRF protection so the watch can reach the loopback test page. Only after confirming isolation, set `ISOLATED_TEST_ONLY` to `true` in the same Bash session. Otherwise the command will not start the container.
+
 ```bash
-docker run -d --name changedetection \
-  --network host \
-  -p 127.0.0.1:5000:5000 \
-  -v "$PWD/cdet-data:/datastore" \
-  dgtlmoon/changedetection.io:0.70.3
+[[ ${ISOLATED_TEST_ONLY:?Confirm VM isolation first} == true ]] &&
+  docker run -d --name changedetection \
+    --network host \
+    -e "ALLOW_IANA_RESTRICTED_ADDRESSES=$ISOLATED_TEST_ONLY" \
+    -v "$PWD/cdet-data:/datastore" \
+    dgtlmoon/changedetection.io:0.70.3
 ```
 
 Two critical operational details verified in testing:
 
 - **The container volume mount point must be `/datastore`, not `/data`**. In the 0.70.3 image, all watch definitions and snapshots live in `/datastore` (each watch under a `<uuid>/watch.json` directory, plus a global `changedetection.json`). Mounting to `/data` produces no warning or error, but all configurations are silently lost upon container restart.
-- If you plan to monitor **loopback or private network addresses** (such as internal services on the same host), add `-e ALLOW_IANA_RESTRICTED_ADDRESSES=true`. This controls changedetection.io's built-in SSRF protection (GHSA-rph4-96w6-q594), which by default blocks loopback and private IP ranges to prevent internal port scanning. Enable this flag only in isolated testing environments; keep it disabled in production.
+- Enabling `ALLOW_IANA_RESTRICTED_ADDRESSES` relaxes changedetection.io's SSRF protection (GHSA-rph4-96w6-q594) for private IP ranges as well as loopback. Keep the default protection against internal port scanning in production.
 
-Once started, open `http://<host>:5000` to access the web UI. Authentication is disabled by default (passwords can be configured via environment variables), and all management actions can also be driven via the REST API (`/api/v1/...` after generating an API key in Settings).
+Once started, open `http://127.0.0.1:5000` inside the VM to access the web UI. Authentication is disabled by default (passwords can be configured via environment variables), and all management actions can also be driven via the REST API (`/api/v1/...` after generating an API key in Settings).
 
 ## Step 2: Prepare a target watch
 
@@ -50,13 +56,17 @@ In the changedetection.io web UI, click **Add a watch**, enter `http://127.0.0.1
 Holon provisions each agent's default external callback URL on demand. Fetch or create it with `holon agent trigger url` (or use `holon agent trigger rotate`—or the compatibility command `holon agent reset-callback`—when replacing an existing token for an isolated test):
 
 ```bash
-holon agent trigger url --agent <agent-id> > callback.json
-chmod 600 callback.json
-jq -r '.delivery_mode' callback.json   # Expected: wake_hint
-jq -r '.trigger_url' callback.json     # The secret callback URL; treat as confidential
+(
+  callback_file=$(mktemp) || exit 1
+  trap 'rm -f -- "$callback_file"' EXIT
+  holon agent trigger url --agent '<agent-id>' > "$callback_file" || exit 1
+  jq -r '.delivery_mode' "$callback_file" || exit 1  # Expected: wake_hint
+  printf 'Private file: %s\n' "$callback_file"
+  read -r -p 'Press Enter after Step 4 to delete the file. '
+)
 ```
 
-The callback URL is a capability secret: anyone with the URL can wake the agent. It should reside solely in the sender's configuration (changedetection.io). Throughout this document, `<wake-url>` is used as a placeholder.
+The callback URL is a capability secret: anyone with the URL can wake the agent. While the prompt waits, open the private file in a local viewer and copy `trigger_url` (`<wake-url>`) only into changedetection.io in Step 4. Do not print it to the terminal or logs. Close the viewer and press Enter to delete the file.
 
 Inside the agent, register an external wait before pausing (this is an agent tool call, not an HTTP setting):
 
@@ -84,7 +94,7 @@ Valid notification formats are `text`, `html`, `htmlcolor`, `markdown`, and `Sys
 ## Step 5: End-to-end verification
 
 1. Update the target page content (v1 → v2) and click **Check now**.
-2. The changedetection.io container log should show `Change detected in UUID <uuid>` (typically <1s latency in local tests), followed by `Notifying 1 service(s)` and the outgoing `JSON POST URL: ... /api/callbacks/wake/...`.
+2. The changedetection.io container log should show `Change detected in UUID <uuid>` (typically <1s latency in local tests), followed by `Notifying 1 service(s)`. The `JSON POST URL` entry may contain the full secret; do not share unredacted logs.
 3. The agent is resumed: running `holon tail --agent <agent-id> --include-progress` displays the new turn and "external wake arrived" status. The agent inspects the target page, confirms the new content, and delivers its conclusion.
 
 Negative test results verified on changedetection.io 0.70.3 × Holon 0.59.0 (November 10–19, 2026):
@@ -131,7 +141,7 @@ During retesting on the same Holon 0.59.0 build (2026-11-18), Holon admission ac
 |---|---|
 | Watches disappear after container restart | Volume mounted to `/data`; change mount to `/datastore` |
 | Adding watch returns HTTP 400 in API automation | Form requires CSRF token: GET the page first to capture `csrf_token` and session cookie before sending the POST |
-| Target URL rejected or unreachable | SSRF protection active; add `ALLOW_IANA_RESTRICTED_ADDRESSES=true` for local testing |
+| Target URL rejected or unreachable | In the isolated test VM only, check the loopback opt-in in Step 1. Never relax SSRF protection in production |
 | Notification reports `Invalid notification format: "Text"` | Format parameter must be lowercase (e.g., `text`, `html`, `markdown`) |
 | Notification logs `Read timed out` but agent resumes | Known behavior in Holon #4016; see Known Issue above |
 | Agent does not resume | Ensure agent registered `WaitFor(wake=external)` and is not stopped. Stopping an agent automatically revokes all its external triggers |
@@ -139,4 +149,4 @@ During retesting on the same Holon 0.59.0 build (2026-11-18), Holon admission ac
 
 ## Cleanup
 
-After verification: remove the watch and container (`docker rm -f changedetection` and volume directories), and terminate test server processes. Revoke the test callback explicitly with `holon agent trigger revoke --agent <agent-id>` (or stop the agent, which revokes its triggers), and delete temporary files such as `callback.json` that contain unmasked URLs.
+After verification: remove the watch and container (`docker rm -f changedetection` and volume directories), and terminate test server processes. Revoke the test callback explicitly with `holon agent trigger revoke --agent <agent-id>` (or stop the agent, which revokes its triggers), and confirm the private file from Step 3 was deleted.
