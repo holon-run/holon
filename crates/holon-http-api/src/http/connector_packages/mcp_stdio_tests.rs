@@ -673,14 +673,29 @@ async fn mixed_catalog_staged_config_launch_preview_upgrade_approval_reset_offli
     assert!(persisted.connectors.bindings.is_empty());
 
     // 12. Uninstall blocked while referenced; removing instance and uninstalling preserves shared credential & other instances.
-    let (status, _) = request_json(
+    let manual_mcp_tool = home.path().join("other-manual-mcp-tool");
+    fs::write(&manual_mcp_tool, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&manual_mcp_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (status, other_manual) = request_json(
         &app,
         "PUT",
         "/api/control/connectors/other-manual-mcp",
-        Some(r#"{"enabled":true,"transport":"stdio","program":"/bin/true","credential_profile":"mcp-shared-prof"}"#),
+        Some(
+            &json!({
+                "enabled": true,
+                "transport": "stdio",
+                "program": manual_mcp_tool.to_str().unwrap(),
+                "credential_profile": "mcp-shared-prof",
+            })
+            .to_string(),
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{other_manual}");
     let (status, in_use) = request_json(
         &app,
         "DELETE",
