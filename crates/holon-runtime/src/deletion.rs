@@ -1227,48 +1227,43 @@ impl RuntimeHost {
             && job.workspace_reverify.as_ref().is_some_and(|receipt| {
                 receipt.consumed_at.is_none() && receipt.invalidated_at.is_none()
             });
-        if job.phase > AgentDeletionPhase::Quiesce && !resume && !active_reverify {
-            let ready = if job.phase > AgentDeletionPhase::Index {
-                crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
-                    self.runtime_db(),
-                    &agent_id,
-                )
-            } else {
-                crate::runtime_db::agent_deletion_cleanup::assert_execution_settled(
-                    self.runtime_db(),
-                    &agent_id,
-                )
-            };
-            if let Err(error) = ready {
-                debug!(agent_id, %error, "restarting deletion without current cleanup proof");
-                job.phase = if job.mode == AgentDeletionMode::CleanupRepair {
-                    AgentDeletionPhase::Quiesce
-                } else {
-                    AgentDeletionPhase::Fence
-                };
+        let mut recovery_failure: Option<(anyhow::Error, bool)> = None;
+        if !resume && !active_reverify {
+            use crate::runtime_db::agent_deletion_cleanup::DeletionPhaseRecoveryCheck;
+            match crate::runtime_db::agent_deletion_cleanup::check_deletion_phase_recovery(
+                self.runtime_db(),
+                &agent_id,
+                job.phase,
+                job.mode,
+            ) {
+                Ok(DeletionPhaseRecoveryCheck::Ready) => {}
+                Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired { reason }) => {
+                    debug!(
+                        agent_id,
+                        %reason,
+                        "restarting deletion without current cleanup proof"
+                    );
+                    job.phase = if job.mode == AgentDeletionMode::CleanupRepair {
+                        AgentDeletionPhase::Quiesce
+                    } else {
+                        AgentDeletionPhase::Fence
+                    };
+                }
+                Ok(DeletionPhaseRecoveryCheck::ResumeAtIndex { reason }) => {
+                    debug!(
+                        agent_id = %agent_id,
+                        %reason,
+                        "cleanup repair resumes at the private history purge phase"
+                    );
+                    job.phase = AgentDeletionPhase::Index;
+                }
+                Ok(DeletionPhaseRecoveryCheck::Blocked { error }) => {
+                    recovery_failure = Some((mark_ownership_unresolved(error), true));
+                }
+                Err(error) => {
+                    recovery_failure = Some((error, false));
+                }
             }
-        }
-        // A cleanup repair whose incarnation already settled and purged
-        // private history must not replay settlement writers: only residue
-        // re-purge can remain, so resume at the purge phase instead of the
-        // Quiesce gate, where the settlement short-circuit fails forever.
-        if job.mode == AgentDeletionMode::CleanupRepair
-            && job.phase == AgentDeletionPhase::Quiesce
-            && self
-                .agent_identity_record(&agent_id)?
-                .is_some_and(|identity| {
-                    crate::runtime_db::agent_deletion_cleanup::private_history_purge_proof_is_current(
-                        self.runtime_db(),
-                        &agent_id,
-                        identity.incarnation,
-                    )
-                })
-        {
-            debug!(
-                agent_id = %agent_id,
-                "cleanup repair resumes at the private history purge phase"
-            );
-            job.phase = AgentDeletionPhase::Index;
         }
         job.status = AgentDeletionStatus::Running;
         job.attempts = job.attempts.saturating_add(1);
@@ -1286,6 +1281,44 @@ impl RuntimeHost {
         {
             debug!(agent_id = %job.agent_id, "deletion job claim lost");
             return Ok(());
+        }
+        if let Some((err, blocked)) = recovery_failure {
+            let phase = job.phase;
+            let error_msg = deletion_failure_message(&err);
+            warn!(
+                agent_id = %agent_id,
+                phase = ?phase,
+                blocked,
+                error = %error_msg,
+                "deletion recovery check halted phase progression"
+            );
+            let now = Utc::now();
+            let residue_retained = self.observed_quarantine_residue_retained(&job);
+            let private_history_cleanup_started = self
+                .runtime_db()
+                .transaction(|tx| {
+                    crate::runtime_db::agent_deletion_cleanup::private_history_cleanup_started_tx(
+                        tx, &agent_id,
+                    )
+                })
+                .unwrap_or_else(|_| job.phase.is_irreversible_cleanup_started());
+            settle_deletion_failure(
+                &mut job,
+                &err,
+                error_msg,
+                now,
+                residue_retained,
+                private_history_cleanup_started,
+            )?;
+            self.runtime_db().agent_deletions().update(&job)?;
+            if job.status == AgentDeletionStatus::NeedsAttention || job.status.is_terminal() {
+                if let Ok(Some(identity)) = self.agent_identity_record(&agent_id) {
+                    self.refresh_agent_list_identity(&identity);
+                }
+            }
+            return Err(anyhow!(
+                "deletion job for {agent_id} failed at phase {phase:?}: {err}"
+            ));
         }
 
         // Execute each phase from the current one onward.

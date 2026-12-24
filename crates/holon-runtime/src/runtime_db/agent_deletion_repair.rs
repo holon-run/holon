@@ -5,13 +5,23 @@
 //! Repair only reattaches `Deleting`/`Deleted` cleanup. It never restores
 //! `Active`, never bypasses Workspace handoff, and always records an audit row.
 
-use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeSet;
+
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_domain::AuditEvent;
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
-use super::{agent_deletion_cleanup::private_history_cleanup_started_tx, RuntimeDb};
+use super::{
+    agent_deletion_cleanup::{
+        assert_execution_settled_tx, assert_no_live_resources_tx,
+        assert_private_history_cleared_except_proven_repair_audits_tx,
+        assert_private_history_cleared_tx, handoff::sync_handoff_identity_state_tx,
+        is_storage_or_io_error, read_cleanup_proof_tx, CleanupProofRead,
+    },
+    RuntimeDb,
+};
 use crate::types::{
     AgentDeletionJob, AgentDeletionPhase, AgentDeletionRepairAudit, AgentDeletionRepairBeforeAfter,
     AgentDeletionRepairNextAction, AgentDeletionRepairRequest, AgentDeletionRepairResponse,
@@ -144,6 +154,8 @@ fn evidence_hash(
     relations_present: bool,
     irreversible: bool,
     runtime_present: bool,
+    target_phase: Option<AgentDeletionPhase>,
+    proven_legacy_audits: &[ProvenLegacyRepairAudit],
 ) -> String {
     let job_part = match job {
         Some(job) => format!(
@@ -156,10 +168,373 @@ fn evidence_hash(
         ),
         None => "none".to_owned(),
     };
+    let recovery_suffix =
+        if target_phase != job.map(|j| j.phase) || !proven_legacy_audits.is_empty() {
+            let ids = proven_legacy_audits
+                .iter()
+                .map(|row| row.audit_event_id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("|target_phase={target_phase:?}|legacy_audits={ids}")
+        } else {
+            String::new()
+        };
     sha256_hex(&format!(
-        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}",
+        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}{recovery_suffix}",
         identity.incarnation, identity.revision, identity.status
     ))
+}
+
+#[derive(Clone)]
+struct ProvenLegacyRepairAudit {
+    audit_event_id: String,
+    parsed_envelope: Option<AuditEvent>,
+    raw_data_json: String,
+}
+
+enum ParsedRepairAudit {
+    Direct(AgentDeletionRepairAudit),
+    Envelope {
+        event: AuditEvent,
+        audit: AgentDeletionRepairAudit,
+    },
+}
+
+fn parse_repair_audit_json(raw: &str) -> Option<ParsedRepairAudit> {
+    // Trusted-path rows carry the audit in the `AuditEvent` envelope; pre-trusted
+    // rows stored `AgentDeletionRepairAudit` directly at top level. Always
+    // support both formats without letting a lenient parse hide a direct row.
+    if let Ok(audit) = serde_json::from_str::<AgentDeletionRepairAudit>(raw) {
+        return Some(ParsedRepairAudit::Direct(audit));
+    }
+    let event = serde_json::from_str::<AuditEvent>(raw).ok()?;
+    if event.kind != "agent_deletion_repair" {
+        return None;
+    }
+    let audit = serde_json::from_value::<AgentDeletionRepairAudit>(event.data.clone()).ok()?;
+    Some(ParsedRepairAudit::Envelope { event, audit })
+}
+
+fn table_has_column_tx(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    if !table_exists_tx(tx, table)? {
+        return Ok(false);
+    }
+    let statement = tx.prepare(&format!("SELECT * FROM \"{table}\" LIMIT 0"))?;
+    Ok(statement.column_names().iter().any(|name| *name == column))
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Inspect all target-scoped `audit_events` rows (`agent_id = target`).
+/// Returns `Ok(Ok(rows))` ONLY when every single row is proven to be a legacy
+/// `agent_deletion_repair` audit belonging to this exact `(agent_id,
+/// incarnation, deletion_id)`. Any non-repair, malformed, foreign, wrong-job,
+/// or wrong-incarnation row fails closed with `Ok(Err(blocker))`.
+fn inspect_target_repair_audits_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+) -> Result<std::result::Result<Vec<ProvenLegacyRepairAudit>, String>> {
+    if !table_exists_tx(tx, "audit_events")? {
+        return Ok(Ok(Vec::new()));
+    }
+    let has_incarnation_col = table_has_column_tx(tx, "audit_events", "identity_incarnation")?;
+    let sql = if has_incarnation_col {
+        "SELECT audit_event_id, kind, data_json, identity_incarnation
+         FROM audit_events
+         WHERE agent_id = ?1
+         ORDER BY event_seq ASC, created_at ASC, audit_event_id ASC"
+    } else {
+        "SELECT audit_event_id, kind, data_json, NULL
+         FROM audit_events
+         WHERE agent_id = ?1
+         ORDER BY event_seq ASC, created_at ASC, audit_event_id ASC"
+    };
+    let mut statement = tx.prepare(sql)?;
+    let rows = statement.query_map([identity.agent_id.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    let expected_scope_prefix = format!("deletion_repair:{}:", job.deletion_id);
+    let mut proven = Vec::new();
+    for row in rows {
+        let (audit_event_id, kind, data_json, row_incarnation) = row?;
+        if kind != "agent_deletion_repair" {
+            return Ok(Err("unproven_private_audit_residue".to_owned()));
+        }
+        if let Some(inc) = row_incarnation {
+            if u64::try_from(inc).ok() != Some(identity.incarnation) {
+                return Ok(Err("unproven_private_audit_residue".to_owned()));
+            }
+        }
+        let Some(parsed) = parse_repair_audit_json(&data_json) else {
+            return Ok(Err("unproven_private_audit_residue".to_owned()));
+        };
+        let (parsed_envelope, audit) = match parsed {
+            ParsedRepairAudit::Direct(audit) => (None, audit),
+            ParsedRepairAudit::Envelope { event, audit } => {
+                if event.id != audit_event_id || event.kind != "agent_deletion_repair" {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                }
+                (Some(event), audit)
+            }
+        };
+        let provenance_matches = audit.audit_id == audit_event_id
+            && audit.agent_id == identity.agent_id
+            && audit.before.deletion_id.as_deref() == Some(job.deletion_id.as_str())
+            && audit.after.deletion_id.as_deref() == Some(job.deletion_id.as_str())
+            && audit.scope.starts_with(&expected_scope_prefix)
+            && audit.created_at >= job.created_at
+            && is_sha256_hex(&audit.evidence_hash);
+        if !provenance_matches {
+            return Ok(Err("unproven_private_audit_residue".to_owned()));
+        }
+        let result_matches = match audit.result.as_str() {
+            "applied" => audit.repair_response.as_ref().is_some_and(|response| {
+                response.agent_id == identity.agent_id
+                    && response.diagnostic.agent_id == identity.agent_id
+                    && response.diagnostic.expected_incarnation == identity.incarnation
+                    && response.diagnostic.deletion_id.as_deref() == Some(job.deletion_id.as_str())
+            }),
+            "dry_run" => audit.repair_response.is_none() && audit.created_at >= identity.created_at,
+            _ => false,
+        };
+        if !result_matches {
+            return Ok(Err("unproven_private_audit_residue".to_owned()));
+        }
+        proven.push(ProvenLegacyRepairAudit {
+            audit_event_id,
+            parsed_envelope,
+            raw_data_json: data_json,
+        });
+    }
+    Ok(Ok(proven))
+}
+
+/// Atomically re-home proven legacy target-scoped `agent_deletion_repair` rows
+/// to host scope (`agent_id IS NULL`) with fresh host `event_seq` values while
+/// preserving `audit_event_id`, `created_at`, and audit payload traceability.
+fn rehome_legacy_repair_audits_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    proven: &[ProvenLegacyRepairAudit],
+) -> Result<()> {
+    if proven.is_empty() {
+        return Ok(());
+    }
+    let has_incarnation_col = table_has_column_tx(tx, "audit_events", "identity_incarnation")?;
+    let has_revision_col = table_has_column_tx(tx, "audit_events", "current_read_revision")?;
+    for row in proven {
+        let host_seq = super::evidence::allocate_runtime_sequence_tx(
+            tx,
+            super::evidence::AUDIT_EVENT_SEQUENCE_DOMAIN,
+            "host",
+        )?;
+        let host_seq_i64 =
+            i64::try_from(host_seq).context("host audit sequence exceeds SQLite integer range")?;
+        let data_json = match &row.parsed_envelope {
+            Some(envelope) => {
+                let mut updated = envelope.clone();
+                updated.event_seq = host_seq;
+                serde_json::to_string(&updated)
+                    .context("serializing re-homed deletion repair audit envelope")?
+            }
+            None => row.raw_data_json.clone(),
+        };
+        let updated = if has_incarnation_col && has_revision_col {
+            tx.execute(
+                "UPDATE audit_events
+                 SET agent_id = NULL,
+                     event_seq = ?1,
+                     data_json = ?2,
+                     identity_incarnation = NULL,
+                     current_read_revision = NULL
+                 WHERE audit_event_id = ?3
+                   AND agent_id = ?4
+                   AND kind = 'agent_deletion_repair'",
+                params![host_seq_i64, data_json, row.audit_event_id, agent_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE audit_events
+                 SET agent_id = NULL,
+                     event_seq = ?1,
+                     data_json = ?2
+                 WHERE audit_event_id = ?3
+                   AND agent_id = ?4
+                   AND kind = 'agent_deletion_repair'",
+                params![host_seq_i64, data_json, row.audit_event_id, agent_id],
+            )?
+        };
+        ensure!(
+            updated == 1,
+            "legacy deletion repair audit {} changed before host-scope migration",
+            row.audit_event_id
+        );
+    }
+    Ok(())
+}
+
+fn classify_private_history_blocker(error: &anyhow::Error) -> String {
+    let message = error.to_string();
+    if let Some(table) = message.strip_prefix("private history remains in ") {
+        let safe_table: String = table
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !safe_table.is_empty() {
+            return format!("private_history_residue:{safe_table}");
+        }
+    }
+    if message.contains("scheduler conflict") {
+        return "private_history_residue:scheduler_protocol_command_conflict_attempts".to_owned();
+    }
+    if message.contains("ownership") {
+        return "private_history_ownership_unresolved".to_owned();
+    }
+    if message.contains("search") || message.contains("fts") {
+        return "private_history_search_schema_unresolved".to_owned();
+    }
+    "private_history_not_cleared".to_owned()
+}
+
+struct PostPurgeAssessment {
+    blockers: Vec<String>,
+    target_phase: Option<AgentDeletionPhase>,
+    proven_legacy_audits: Vec<ProvenLegacyRepairAudit>,
+    post_purge_verified: bool,
+}
+
+fn assess_cleanup_proof_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: Option<&AgentDeletionJob>,
+    proof: &CleanupProofRead,
+    workspace_unsettled: bool,
+) -> Result<PostPurgeAssessment> {
+    let Some(job) = job else {
+        return Ok(PostPurgeAssessment {
+            blockers: Vec::new(),
+            target_phase: None,
+            proven_legacy_audits: Vec::new(),
+            post_purge_verified: false,
+        });
+    };
+    let mut blockers = Vec::new();
+    let mut target_phase = Some(job.phase);
+    let mut proven_legacy_audits = Vec::new();
+    let mut post_purge_verified = false;
+
+    match proof {
+        CleanupProofRead::Corrupt(_) => {
+            blockers.push("cleanup_proof_unreadable".to_owned());
+        }
+        CleanupProofRead::Present(p) if p.incarnation != identity.incarnation => {
+            if job.phase > AgentDeletionPhase::Quiesce || !workspace_unsettled {
+                blockers.push("cleanup_proof_incarnation_mismatch".to_owned());
+            }
+        }
+        CleanupProofRead::Present(p) => {
+            if p.purged && !p.settled {
+                blockers.push("cleanup_proof_inconsistent".to_owned());
+            } else if p.purge_started && !p.purged {
+                if job.phase != AgentDeletionPhase::Index {
+                    blockers.push("private_history_purge_incomplete".to_owned());
+                } else {
+                    if let Err(err) = assert_execution_settled_tx(tx, &identity.agent_id) {
+                        if is_storage_or_io_error(&err) {
+                            return Err(err);
+                        }
+                        blockers.push("unsettled_execution".to_owned());
+                    }
+                    target_phase = Some(AgentDeletionPhase::Index);
+                }
+            } else if p.settled && !p.purged {
+                if job.phase > AgentDeletionPhase::Index {
+                    blockers.push("private_history_purge_incomplete".to_owned());
+                } else if job.phase <= AgentDeletionPhase::Quiesce {
+                    if !workspace_unsettled {
+                        blockers.push("private_history_purge_incomplete".to_owned());
+                    }
+                } else if let Err(err) = assert_execution_settled_tx(tx, &identity.agent_id) {
+                    if is_storage_or_io_error(&err) {
+                        return Err(err);
+                    }
+                    blockers.push("unsettled_execution".to_owned());
+                }
+            } else if p.settled && p.purged && !p.purge_started {
+                // Same-incarnation completed settlement & purge proof: re-verify
+                // live execution quiescence, zero live resources, and full
+                // private history clearance (allowing only provably owned
+                // legacy repair audit rows that `apply` will re-home).
+                if let Err(err) = assert_execution_settled_tx(tx, &identity.agent_id) {
+                    if is_storage_or_io_error(&err) {
+                        return Err(err);
+                    }
+                    blockers.push("unsettled_execution".to_owned());
+                }
+                if let Err(err) = assert_no_live_resources_tx(tx, &identity.agent_id) {
+                    if is_storage_or_io_error(&err) {
+                        return Err(err);
+                    }
+                    blockers.push("live_resources_present".to_owned());
+                }
+                match inspect_target_repair_audits_tx(tx, identity, job)? {
+                    Err(audit_blocker) => {
+                        blockers.push(audit_blocker);
+                    }
+                    Ok(proven) => {
+                        let allowed_ids: BTreeSet<String> = proven
+                            .iter()
+                            .map(|row| row.audit_event_id.clone())
+                            .collect();
+                        match assert_private_history_cleared_except_proven_repair_audits_tx(
+                            tx,
+                            &identity.agent_id,
+                            &allowed_ids,
+                        ) {
+                            Ok(()) => {
+                                if blockers.is_empty() {
+                                    post_purge_verified = true;
+                                    proven_legacy_audits = proven;
+                                    target_phase = if job.phase > AgentDeletionPhase::Index {
+                                        Some(job.phase)
+                                    } else {
+                                        // Recover regressed Fence/Quiesce (or pre-Index) jobs
+                                        // to Index so remaining Index work (shared index, MCP
+                                        // subscriptions, inbox purge) and Home checkout guards
+                                        // both run idempotently without re-entering Quiesce.
+                                        Some(AgentDeletionPhase::Index)
+                                    };
+                                }
+                            }
+                            Err(err) if is_storage_or_io_error(&err) => return Err(err),
+                            Err(err) => {
+                                blockers.push(classify_private_history_blocker(&err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CleanupProofRead::Missing => {}
+    }
+
+    Ok(PostPurgeAssessment {
+        blockers,
+        target_phase,
+        proven_legacy_audits,
+        post_purge_verified,
+    })
 }
 
 struct RepairFacts {
@@ -171,6 +546,12 @@ struct RepairFacts {
     job_revision: u64,
     evidence_revision: u64,
     evidence_hash: String,
+    proof: CleanupProofRead,
+    workspace_unsettled: bool,
+    proof_blockers: Vec<String>,
+    target_phase: Option<AgentDeletionPhase>,
+    proven_legacy_audits: Vec<ProvenLegacyRepairAudit>,
+    post_purge_verified: bool,
 }
 
 fn has_canonical_relation_source(
@@ -205,19 +586,22 @@ fn is_irreversible_cleanup_started_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     job: Option<&AgentDeletionJob>,
-) -> Result<bool> {
-    let cleanup_started = match job {
-        Some(_) => private_history_cleanup_started_tx(tx, agent_id)?,
-        None => false,
-    };
-    Ok(cleanup_started
+) -> Result<(bool, CleanupProofRead)> {
+    let proof = read_cleanup_proof_tx(tx, agent_id)?;
+    let cleanup_started = job.is_some()
+        && matches!(
+            &proof,
+            CleanupProofRead::Present(p) if p.purge_started || p.purged
+        );
+    let irreversible = cleanup_started
         || job.is_some_and(|job| {
             job.phase.is_irreversible_cleanup_started()
                 || job
                     .quarantine
                     .as_ref()
                     .is_some_and(|q| q.phase.is_irreversible_cleanup_started())
-        }))
+        });
+    Ok((irreversible, proof))
 }
 
 fn finish_facts_tx(
@@ -227,6 +611,7 @@ fn finish_facts_tx(
     job: Option<AgentDeletionJob>,
     relations_present: bool,
     irreversible: bool,
+    proof: CleanupProofRead,
     runtime_present: bool,
 ) -> Result<RepairFacts> {
     let projection_present = scalar_tx(
@@ -234,6 +619,9 @@ fn finish_facts_tx(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id = ?1)",
         agent_id,
     )? != 0;
+    let workspace_unsettled = workspace_handoff_unsettled_tx(tx, &identity, job.as_ref(), &proof)?;
+    let assessment =
+        assess_cleanup_proof_tx(tx, &identity, job.as_ref(), &proof, workspace_unsettled)?;
     let job_revision = job.as_ref().map(job_revision).unwrap_or(0);
     let hash = evidence_hash(
         agent_id,
@@ -243,6 +631,8 @@ fn finish_facts_tx(
         relations_present,
         irreversible,
         runtime_present,
+        assessment.target_phase,
+        &assessment.proven_legacy_audits,
     );
     Ok(RepairFacts {
         identity,
@@ -253,6 +643,12 @@ fn finish_facts_tx(
         job_revision,
         evidence_revision: stable_u64(&hash),
         evidence_hash: hash,
+        proof,
+        workspace_unsettled,
+        proof_blockers: assessment.blockers,
+        target_phase: assessment.target_phase,
+        proven_legacy_audits: assessment.proven_legacy_audits,
+        post_purge_verified: assessment.post_purge_verified,
     })
 }
 
@@ -269,7 +665,7 @@ fn collect_facts_tx(
         super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
             .as_ref()
             .is_some_and(has_canonical_relation_source);
-    let irreversible = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
+    let (irreversible, proof) = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
     Ok(Some(finish_facts_tx(
         tx,
         agent_id,
@@ -277,44 +673,52 @@ fn collect_facts_tx(
         job,
         relations_present,
         irreversible,
+        proof,
         runtime_present,
     )?))
 }
 
 fn workspace_handoff_unsettled_tx(
     tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
     job: Option<&AgentDeletionJob>,
+    proof: &CleanupProofRead,
 ) -> Result<bool> {
     let Some(job) = job else {
         return Ok(false);
     };
-    if job.phase > AgentDeletionPhase::Workspace {
-        // Handoff is behind the job; only a contradictory unsettled row
-        // (missing `handed_off_at`) blocks. `completed_at` is set only at
-        // `Finalize`, not when Workspace handoff completes.
-        if !table_exists_tx(tx, "deletion_handoffs")? {
-            return Ok(false);
-        }
-        let handed_off: Option<Option<String>> = tx
-            .query_row(
-                "SELECT handed_off_at FROM deletion_handoffs WHERE deletion_id = ?1",
+    let same_incarnation_purged = matches!(
+        proof,
+        CleanupProofRead::Present(p)
+            if p.incarnation == identity.incarnation
+                && p.settled
+                && p.purged
+                && !p.purge_started
+    );
+    let handoff_row: Option<(String, i64, Option<String>)> =
+        if table_exists_tx(tx, "deletion_handoffs")? {
+            tx.query_row(
+                "SELECT agent_id, incarnation, handed_off_at
+                 FROM deletion_handoffs
+                 WHERE deletion_id = ?1",
                 [job.deletion_id.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?;
-        return Ok(matches!(handed_off, Some(None)));
+            .optional()?
+        } else {
+            None
+        };
+    if let Some((row_agent, row_incarnation, handed_off_at)) = handoff_row {
+        let matches_identity = row_agent == identity.agent_id
+            && u64::try_from(row_incarnation).ok() == Some(identity.incarnation);
+        return Ok(!matches_identity || handed_off_at.is_none());
     }
-    if !table_exists_tx(tx, "deletion_handoffs")? {
-        return Ok(true);
+    if job.phase > AgentDeletionPhase::Workspace || same_incarnation_purged {
+        // Unversioned job past Workspace (or with a current same-incarnation
+        // completed purge proof) has no `deletion_handoffs` row by design.
+        return Ok(false);
     }
-    let handed_off: Option<Option<String>> = tx
-        .query_row(
-            "SELECT handed_off_at FROM deletion_handoffs WHERE deletion_id = ?1",
-            [job.deletion_id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(!matches!(handed_off, Some(Some(_))))
+    Ok(true)
 }
 
 fn active_task_count_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<i64> {
@@ -345,28 +749,29 @@ fn active_queue_count_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<i64> {
 
 fn blockers_tx(
     tx: &Transaction<'_>,
-    identity: &AgentIdentityRecord,
-    job: Option<&AgentDeletionJob>,
+    facts: &RepairFacts,
     runtime_present: bool,
 ) -> Result<Vec<String>> {
     let mut blockers = Vec::new();
     if runtime_present {
         blockers.push("active_runtime".to_owned());
     }
-    if workspace_handoff_unsettled_tx(tx, job)? {
+    if facts.workspace_unsettled {
         blockers.push("workspace_handoff_unsettled".to_owned());
     }
-    let tasks = active_task_count_tx(tx, &identity.agent_id)?;
+    let tasks = active_task_count_tx(tx, &facts.identity.agent_id)?;
     if tasks > 0 {
         blockers.push(format!("residual_tasks:{tasks}"));
     }
-    let queue = active_queue_count_tx(tx, &identity.agent_id)?;
+    let queue = active_queue_count_tx(tx, &facts.identity.agent_id)?;
     if queue > 0 {
         blockers.push(format!("residual_queue_entries:{queue}"));
     }
-    if job.is_none() {
+    if facts.job.is_none() {
         blockers.push("deletion_job_missing".to_owned());
     }
+    blockers.extend(facts.proof_blockers.iter().cloned());
+    let _ = &facts.proof;
     Ok(blockers)
 }
 
@@ -390,12 +795,14 @@ fn before_after(
 
 fn planned_after(
     before: &AgentDeletionRepairBeforeAfter,
+    target_phase: Option<AgentDeletionPhase>,
     repair: bool,
 ) -> AgentDeletionRepairBeforeAfter {
     if repair {
         AgentDeletionRepairBeforeAfter {
             identity_status: AgentRegistryStatus::Deleting,
             deletion_status: Some(AgentDeletionStatus::Pending),
+            observed_phase: target_phase.or(before.observed_phase),
             ..before.clone()
         }
     } else {
@@ -403,10 +810,11 @@ fn planned_after(
     }
 }
 
-/// Audits the repair through the standard transactional event append path
-/// (#5808): the audit shares the repair transaction and replays through the
-/// same idempotency scan, while both the trusted payload format and the
-/// historical direct format stay replayable.
+/// Audits the repair through the standard host-scoped control-plane event
+/// append path (`agent_id = None`, matching `agent_deletion_admitted` and
+/// `agent_deletion_workspace_handed_off`): the audit shares the repair
+/// transaction, survives private-history purge and reincarnation, and never
+/// re-populates the target agent's private `audit_events` rows after `Index`.
 fn write_audit_tx(tx: &Transaction<'_>, audit: &AgentDeletionRepairAudit) -> Result<()> {
     let mut event = AuditEvent::legacy(
         "agent_deletion_repair",
@@ -414,7 +822,7 @@ fn write_audit_tx(tx: &Transaction<'_>, audit: &AgentDeletionRepairAudit) -> Res
     );
     event.id = audit.audit_id.clone();
     event.created_at = audit.created_at;
-    super::evidence::append_audit_event_tx(tx, Some(&audit.agent_id), &event)?;
+    super::evidence::append_audit_event_tx(tx, None, &event)?;
     Ok(())
 }
 
@@ -453,7 +861,7 @@ fn build_diagnostic_from_facts_tx(
         return Ok(None);
     }
 
-    let blockers = blockers_tx(tx, &facts.identity, facts.job.as_ref(), runtime_present)?;
+    let blockers = blockers_tx(tx, &facts, runtime_present)?;
     let has_blockers = !blockers.is_empty();
     let workspace_blocked = blockers.iter().any(|b| b == "workspace_handoff_unsettled");
     let needs_repair = (active_limbo || stopped_job) && facts.job.is_some();
@@ -487,7 +895,7 @@ fn build_diagnostic_from_facts_tx(
         facts.job.as_ref(),
         facts.projection_present,
     );
-    let after = planned_after(&before, safe_to_repair);
+    let after = planned_after(&before, facts.target_phase, safe_to_repair);
     let confirmation_token = if safe_to_repair {
         facts.job.as_ref().map(|job| {
             format!(
@@ -614,7 +1022,7 @@ fn evaluate_history_limbo_with_preloaded_tx(
     if relations_present && !abandoned_job {
         return Ok(None);
     }
-    let irreversible = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
+    let (irreversible, proof) = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
     if relations_present && !(abandoned_job && irreversible) {
         return Ok(None);
     }
@@ -625,6 +1033,7 @@ fn evaluate_history_limbo_with_preloaded_tx(
         job,
         relations_present,
         irreversible,
+        proof,
         runtime_present,
     )?;
     let Some((diagnostic, facts)) =
@@ -725,7 +1134,7 @@ pub(crate) fn inspect_deletion_repair(
         {
             return Ok(None);
         }
-        let irreversible = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
+        let (irreversible, proof) = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
         let facts = finish_facts_tx(
             tx,
             agent_id,
@@ -733,6 +1142,7 @@ pub(crate) fn inspect_deletion_repair(
             job,
             relations_present,
             irreversible,
+            proof,
             runtime_present,
         )?;
         let Some((diagnostic, _)) =
@@ -757,49 +1167,97 @@ pub(crate) fn inspect_deletion_repair(
 fn find_applied_replay_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
+    current_identity: &AgentIdentityRecord,
+    current_job: Option<&AgentDeletionJob>,
     request: &AgentDeletionRepairRequest,
     runtime_present: bool,
 ) -> Result<Option<AgentDeletionRepairResponse>> {
     let mut statement = tx.prepare(
-        "SELECT data_json FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_deletion_repair' ORDER BY created_at DESC LIMIT 100",
+        "SELECT data_json FROM audit_events
+         WHERE kind = 'agent_deletion_repair'
+           AND (
+             agent_id = ?1
+             OR (
+               agent_id IS NULL
+               AND (
+                 json_extract(data_json, '$.data.agent_id') = ?1
+                 OR json_extract(data_json, '$.agent_id') = ?1
+               )
+             )
+           )
+         ORDER BY created_at DESC, event_seq DESC
+         LIMIT 100",
     )?;
     let rows = statement.query_map([agent_id], |row| row.get::<_, String>(0))?;
     for raw in rows {
         let raw = raw?;
-        // Trusted-path rows carry the audit in the event payload; rows written
-        // before that path stored the audit directly at the top level. A
-        // lenient `AuditEvent` parse must never make a direct-format row
-        // silently unskippable, so always fall back to a direct parse.
-        let audit = serde_json::from_str::<AgentDeletionRepairAudit>(&raw)
-            .ok()
-            .or_else(|| {
-                serde_json::from_str::<AuditEvent>(&raw)
-                    .ok()
-                    .and_then(|event| {
-                        serde_json::from_value::<AgentDeletionRepairAudit>(event.data).ok()
-                    })
-            });
-        let Some(audit) = audit else { continue };
-        if audit.evidence_hash == request.evidence_hash && audit.result == "applied" {
-            if let Some(mut response) = audit.repair_response {
-                if response.diagnostic.runtime_presence
-                    != if runtime_present { "present" } else { "absent" }
-                {
-                    return Err(stale(
-                        agent_id,
-                        "runtime presence changed since the applied repair evidence",
-                    ));
-                }
-                if validate_evidence(request, &response.diagnostic, agent_id).is_err() {
-                    continue;
-                }
-                response.applied = true;
-                response.dry_run = false;
-                response.idempotent = true;
-                response.audit_id = Some(audit.audit_id);
-                return Ok(Some(*response));
-            }
+        let audit = match parse_repair_audit_json(&raw) {
+            Some(ParsedRepairAudit::Direct(audit)) => audit,
+            Some(ParsedRepairAudit::Envelope { audit, .. }) => audit,
+            None => continue,
+        };
+        if audit.agent_id != agent_id || audit.result != "applied" {
+            continue;
         }
+        let Some(mut response) = audit.repair_response else {
+            continue;
+        };
+        if response.agent_id != agent_id || response.diagnostic.agent_id != agent_id {
+            continue;
+        }
+        if response.diagnostic.expected_incarnation != current_identity.incarnation {
+            continue;
+        }
+        if response.diagnostic.deletion_id != request.deletion_id {
+            continue;
+        }
+        if audit.evidence_hash != request.evidence_hash {
+            // A more recent repair was already applied for this same
+            // (agent_id, incarnation, deletion_id), so this older request is
+            // superseded and must not replay idempotently.
+            return Ok(None);
+        }
+        let Some(job) = current_job else {
+            return Err(stale(
+                agent_id,
+                "deletion job is missing for the applied repair evidence",
+            ));
+        };
+        if Some(job.deletion_id.as_str()) != request.deletion_id.as_deref() {
+            return Err(stale(
+                agent_id,
+                "deletion_id changed since the applied repair evidence",
+            ));
+        }
+        if current_identity.status == AgentRegistryStatus::Active {
+            return Ok(None);
+        }
+        if matches!(
+            job.status,
+            AgentDeletionStatus::NeedsAttention
+                | AgentDeletionStatus::Quarantined
+                | AgentDeletionStatus::Abandoned
+        ) {
+            // The job stopped again after this repair was applied; force the
+            // caller to re-inspect and submit fresh evidence.
+            return Ok(None);
+        }
+        if response.diagnostic.runtime_presence
+            != if runtime_present { "present" } else { "absent" }
+        {
+            return Err(stale(
+                agent_id,
+                "runtime presence changed since the applied repair evidence",
+            ));
+        }
+        if validate_evidence(request, &response.diagnostic, agent_id).is_err() {
+            continue;
+        }
+        response.applied = true;
+        response.dry_run = false;
+        response.idempotent = true;
+        response.audit_id = Some(audit.audit_id);
+        return Ok(Some(*response));
     }
     Ok(None)
 }
@@ -891,15 +1349,33 @@ pub(crate) fn apply_deletion_repair(
     request: &AgentDeletionRepairRequest,
 ) -> Result<AgentDeletionRepairResponse> {
     db.transaction(|tx| {
+        let Some(current_identity) = identity_tx(tx, agent_id)? else {
+            return Err(DeletionRepairError::NotFound {
+                agent_id: agent_id.to_owned(),
+            }
+            .into());
+        };
+        if current_identity.incarnation != request.expected_incarnation {
+            return Err(stale(
+                agent_id,
+                format!(
+                    "expected_incarnation changed: request {} observed {}",
+                    request.expected_incarnation, current_identity.incarnation
+                ),
+            ));
+        }
+        let current_job = latest_job_tx(tx, agent_id)?;
         if request.apply {
-            if let Some(mut replay) =
-                find_applied_replay_tx(tx, agent_id, request, runtime_present)?
-            {
+            if let Some(mut replay) = find_applied_replay_tx(
+                tx,
+                agent_id,
+                &current_identity,
+                current_job.as_ref(),
+                request,
+                runtime_present,
+            )? {
                 if request.confirmation_token.as_deref()
-                    != replay
-                        .diagnostic
-                        .confirmation_token
-                        .as_deref()
+                    != replay.diagnostic.confirmation_token.as_deref()
                 {
                     return Err(stale(
                         agent_id,
@@ -987,9 +1463,24 @@ pub(crate) fn apply_deletion_repair(
             ],
         )?;
 
+        if !facts.proven_legacy_audits.is_empty() {
+            rehome_legacy_repair_audits_tx(tx, agent_id, &facts.proven_legacy_audits)?;
+        }
+        if facts.post_purge_verified {
+            // Re-run the full unmodified private-history clearance check in
+            // this write transaction after re-homing proven legacy repair
+            // audits, before advancing or reattaching the job.
+            assert_private_history_cleared_tx(tx, agent_id)?;
+        }
+
         job.status = AgentDeletionStatus::Pending;
-        // Never regress the observed phase: cleanup phases are idempotent and
-        // reattaching resumes from exactly where the job stopped.
+        // Preserve Home/Finalize when proven clean; for already-regressed
+        // Fence/Quiesce jobs with verified same-incarnation purge proof,
+        // resume at Index so remaining Index work and Home checkout guards
+        // run without re-entering Quiesce.
+        if let Some(target_phase) = facts.target_phase {
+            job.phase = target_phase;
+        }
         job.updated_at = now;
         job.completed_at = None;
         job.next_attempt_at = Some(now);
@@ -1011,12 +1502,17 @@ pub(crate) fn apply_deletion_repair(
                 agent_id,
             ],
         )?;
+        if table_exists_tx(tx, "deletion_handoffs")? {
+            sync_handoff_identity_state_tx(tx, &job)?;
+        }
 
         let after = before_after(&identity, Some(&job), facts.projection_present);
         diagnostic.after = after.clone();
         diagnostic.identity_status = identity.status;
         diagnostic.deletion_status = Some(job.status);
-        diagnostic.observed_phase = Some(job.phase);
+        // Keep `diagnostic.observed_phase` as the pre-apply observed phase so
+        // idempotent replay validates the caller's original request cleanly
+        // even when a regressed job recovers to `Index`.
         diagnostic.safe_to_repair = false;
 
         let audit_id = crate::ids::audit_event_id();

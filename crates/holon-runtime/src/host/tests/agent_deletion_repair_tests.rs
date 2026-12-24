@@ -125,12 +125,35 @@ fn repair_request_from(
     }
 }
 
-fn repair_audit_count(host: &RuntimeHost, agent_id: &str) -> i64 {
+fn target_repair_audit_count(host: &RuntimeHost, agent_id: &str) -> i64 {
     host.runtime_db()
         .connection()
         .unwrap()
         .query_row(
             "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_deletion_repair'",
+            [agent_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+}
+
+fn repair_audit_count(host: &RuntimeHost, agent_id: &str) -> i64 {
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_events
+             WHERE kind = 'agent_deletion_repair'
+               AND (
+                 agent_id = ?1
+                 OR (
+                   agent_id IS NULL
+                   AND (
+                     json_extract(data_json, '$.data.agent_id') = ?1
+                     OR json_extract(data_json, '$.agent_id') = ?1
+                   )
+                 )
+               )",
             [agent_id],
             |row| row.get::<_, i64>(0),
         )
@@ -272,17 +295,16 @@ async fn inspect_repair_is_zero_side_effect_and_apply_is_idempotent_audited() {
         reconciled.diagnostic.deletion_status,
         Some(AgentDeletionStatus::Pending)
     );
-    let audit_count = host
-        .runtime_db()
-        .connection()
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_deletion_repair'",
-            [agent_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap();
-    assert_eq!(audit_count, 1, "only the applied repair is audited");
+    assert_eq!(
+        repair_audit_count(&host, agent_id),
+        1,
+        "only the applied repair is audited"
+    );
+    assert_eq!(
+        target_repair_audit_count(&host, agent_id),
+        0,
+        "repair audit must be host-scoped, never written into target private history"
+    );
 
     let _ = &mut job;
     host.shutdown().await.unwrap();
@@ -397,15 +419,24 @@ async fn repair_audit_uses_standard_append_and_replays_without_legacy_proof_main
     assert!(replay.idempotent);
     assert_eq!(replay.audit_id, Some(audit_id.clone()));
 
-    // 4. Pre-trusted-path rows stored the audit directly in data_json; they
-    //    must still replay with their original audit id.
+    // 4. Pre-trusted-path rows stored the audit directly in data_json under the
+    //    target agent; new trusted-path rows are host-scoped (`agent_id IS NULL`),
+    //    and legacy target-scoped direct rows must still replay with their original
+    //    audit id.
+    assert_eq!(
+        target_repair_audit_count(&host, agent_id),
+        0,
+        "new trusted-path repair audit must be host-scoped"
+    );
     let (row_id, raw_envelope): (String, String) = host
         .runtime_db()
         .connection()
         .unwrap()
         .query_row(
             "SELECT audit_event_id, data_json FROM audit_events
-             WHERE agent_id = ?1 AND kind = 'agent_deletion_repair' ORDER BY event_seq DESC LIMIT 1",
+             WHERE agent_id IS NULL AND kind = 'agent_deletion_repair'
+               AND json_extract(data_json, '$.data.agent_id') = ?1
+             ORDER BY event_seq DESC LIMIT 1",
             [agent_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1411,5 +1442,1136 @@ async fn detail_limbo_and_repair_inspection_bypass_blocked_writer_and_preserve_c
 
     writer_release_tx.send(()).unwrap();
     held_writer.join().unwrap();
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_cleanup_post_index_home_checkout_repair_completes_across_restart_without_quiesce_reentry(
+) {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let agent_id = "safe-cleanup-home-checkout-5850";
+    let child = retained_cleanup_fixture(&host, agent_id);
+    let home_dir = host.agent_data_dir(agent_id);
+    let tmp_checkout = home_dir.join("tmp/linked");
+    fs::create_dir_all(&tmp_checkout).unwrap();
+    fs::write(tmp_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n").unwrap();
+
+    let job = host
+        .begin_parent_agent_deletion(&parent, agent_id, child.incarnation)
+        .await
+        .unwrap();
+    assert_eq!(job.mode, AgentDeletionMode::ParentCleanup);
+
+    // 1. First pass runs through Index (retiring agent_states and target private
+    //    history) and parks at Home on the simulated linked checkout.
+    let err = host.execute_deletion_job(job.clone()).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("possible linked checkout"),
+        "expected linked-checkout stop at Home, got: {err:#}"
+    );
+    let parked = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parked.deletion_id, job.deletion_id);
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(parked.phase, AgentDeletionPhase::Home);
+    assert_eq!(parked.attempts, 1);
+    assert!(
+        host.runtime_db()
+            .agent_states()
+            .latest(agent_id)
+            .unwrap()
+            .is_none(),
+        "Index purge must have retired agent_states before Home"
+    );
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+        host.runtime_db(),
+        agent_id,
+    )
+    .unwrap();
+
+    // Irreversible abandon must remain rejected after Index.
+    let abandon_err = host
+        .resolve_agent_deletion(
+            agent_id,
+            crate::types::AgentDeletionResolution::Abandon,
+            "operator",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{abandon_err:#}").contains("irreversible_cleanup_started")
+            || format!("{abandon_err:#}").contains("irreversible"),
+        "expected post-Index abandon rejection, got: {abandon_err:#}"
+    );
+
+    // 2. While the checkout blocker is still present, dry-run and apply repair
+    //    must keep Home protection intact and must not write target-scoped
+    //    private audit residue or regress back to Fence/Quiesce.
+    let inspect_blocked = host.inspect_deletion_repair(agent_id).await.unwrap();
+    assert!(inspect_blocked.diagnostic.safe_to_repair);
+    assert_eq!(
+        inspect_blocked.diagnostic.observed_phase,
+        Some(AgentDeletionPhase::Home)
+    );
+    assert_eq!(
+        inspect_blocked.after.observed_phase,
+        Some(AgentDeletionPhase::Home)
+    );
+    let dry_run_req = repair_request_from(&inspect_blocked, false);
+    let dry_run = host
+        .apply_deletion_repair(agent_id, "operator", &dry_run_req)
+        .await
+        .unwrap();
+    assert!(dry_run.dry_run && !dry_run.applied);
+    assert!(dry_run.audit_id.is_some());
+    assert_eq!(
+        target_repair_audit_count(&host, agent_id),
+        0,
+        "dry-run repair audit must not write into target private audit_events"
+    );
+
+    let first_apply_req = repair_request_from(&inspect_blocked, true);
+    let first_apply = host
+        .apply_deletion_repair(agent_id, "operator", &first_apply_req)
+        .await
+        .unwrap();
+    assert!(first_apply.applied && !first_apply.idempotent);
+    assert_eq!(
+        first_apply.after.observed_phase,
+        Some(AgentDeletionPhase::Home)
+    );
+    assert_eq!(
+        target_repair_audit_count(&host, agent_id),
+        0,
+        "applied repair audit must not write into target private audit_events"
+    );
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+        host.runtime_db(),
+        agent_id,
+    )
+    .unwrap();
+
+    let pending_blocked = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_blocked.phase, AgentDeletionPhase::Home);
+    let still_blocked_err = host
+        .execute_deletion_job(pending_blocked)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{still_blocked_err:#}").contains("possible linked checkout"),
+        "expected Home checkout protection to hold without regressing to Quiesce, got: {still_blocked_err:#}"
+    );
+    let reparked = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reparked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(reparked.phase, AgentDeletionPhase::Home);
+    assert_eq!(reparked.attempts, 2);
+
+    // 3. Remove the checkout blocker. The expired repair request from attempt 1
+    //    must be rejected; fresh evidence reattaches at Home idempotently, and
+    //    restarting the host completes the exact same job to Deleted.
+    fs::remove_dir_all(&tmp_checkout).unwrap();
+    assert!(
+        matches!(
+            host.apply_deletion_repair(agent_id, "operator", &first_apply_req)
+                .await,
+            Err(PublicAgentError::StaleRepairEvidence { .. })
+        ),
+        "expired repair request from prior parked attempt must be rejected"
+    );
+
+    let inspect_clear = host.inspect_deletion_repair(agent_id).await.unwrap();
+    assert!(inspect_clear.diagnostic.safe_to_repair);
+    assert_eq!(
+        inspect_clear.diagnostic.observed_phase,
+        Some(AgentDeletionPhase::Home)
+    );
+    let second_apply_req = repair_request_from(&inspect_clear, true);
+    let second_apply = host
+        .apply_deletion_repair(agent_id, "operator", &second_apply_req)
+        .await
+        .unwrap();
+    assert!(second_apply.applied && !second_apply.idempotent);
+    let replay = host
+        .apply_deletion_repair(agent_id, "operator", &second_apply_req)
+        .await
+        .unwrap();
+    assert!(replay.applied && replay.idempotent);
+    assert_eq!(replay.audit_id, second_apply.audit_id);
+
+    let host_audit_count: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_events
+             WHERE agent_id IS NULL AND kind = 'agent_deletion_repair'
+               AND json_extract(data_json, '$.data.agent_id') = ?1",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        host_audit_count, 3,
+        "expected exactly dry_run + first apply + second apply (no duplicate on replay)"
+    );
+    assert_eq!(target_repair_audit_count(&host, agent_id), 0);
+
+    let config = (*host.config()).clone();
+    host.shutdown().await.unwrap();
+    let restarted =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    restarted.spawn_daemon_deletion_coordinator();
+    for _ in 0..100 {
+        if restarted
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .is_some_and(|j| j.status == AgentDeletionStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let (final_id, final_job) = restarted.operator_agent_deletion_status(agent_id).unwrap();
+    let final_job = final_job.expect("completed deletion job");
+    assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(final_job.deletion_id, job.deletion_id);
+    assert_eq!(final_job.status, AgentDeletionStatus::Completed);
+    assert_eq!(final_job.attempts, 3);
+    assert!(!home_dir.exists(), "AgentHome must be removed");
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+        restarted.runtime_db(),
+        agent_id,
+    )
+    .unwrap();
+
+    // 4. Recreating the same agent_id advances incarnation; replaying incarnation
+    //    1's applied repair request against incarnation 2 must be rejected.
+    let recreated = restarted
+        .create_public_named_agent(agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recreated.identity.incarnation, child.incarnation + 1);
+    assert!(
+        matches!(
+            restarted
+                .apply_deletion_repair(agent_id, "operator", &second_apply_req)
+                .await,
+            Err(PublicAgentError::StaleRepairEvidence { .. })
+        ),
+        "cross-incarnation replay of incarnation 1 repair request must be rejected"
+    );
+
+    restarted.shutdown().await.unwrap();
+}
+
+fn insert_legacy_target_repair_audit(
+    host: &RuntimeHost,
+    agent_id: &str,
+    audit: &crate::types::AgentDeletionRepairAudit,
+    wrapped_envelope: bool,
+) {
+    let db = host.runtime_db();
+    db.transaction(|tx| {
+        if wrapped_envelope {
+            let mut event = holon_domain::AuditEvent::legacy(
+                "agent_deletion_repair",
+                serde_json::to_value(audit)?,
+            );
+            event.id = audit.audit_id.clone();
+            event.created_at = audit.created_at;
+            crate::runtime_db::evidence::append_audit_event_tx(tx, Some(agent_id), &event)?;
+        } else {
+            tx.execute(
+                "INSERT INTO audit_events (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                 VALUES (?1, (SELECT COALESCE(MAX(event_seq), 0) + 1 FROM audit_events WHERE agent_id = ?2),
+                         ?2, 'agent_deletion_repair', ?3, ?4)",
+                rusqlite::params![
+                    audit.audit_id,
+                    agent_id,
+                    audit.created_at.to_rfc3339(),
+                    serde_json::to_string(audit)?,
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn build_legacy_repair_audit(
+    audit_id: &str,
+    agent_id: &str,
+    deletion_id: &str,
+    incarnation: u64,
+    phase: AgentDeletionPhase,
+    result: &str,
+    created_at: chrono::DateTime<Utc>,
+) -> crate::types::AgentDeletionRepairAudit {
+    let before = crate::types::AgentDeletionRepairBeforeAfter {
+        identity_status: AgentRegistryStatus::Deleting,
+        projection_status: "missing".into(),
+        deletion_status: Some(AgentDeletionStatus::NeedsAttention),
+        deletion_id: Some(deletion_id.to_owned()),
+        observed_phase: Some(phase),
+    };
+    let after = crate::types::AgentDeletionRepairBeforeAfter {
+        identity_status: AgentRegistryStatus::Deleting,
+        projection_status: "missing".into(),
+        deletion_status: Some(AgentDeletionStatus::Pending),
+        deletion_id: Some(deletion_id.to_owned()),
+        observed_phase: Some(phase),
+    };
+    let evidence_hash =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+    let repair_response = (result == "applied").then(|| {
+        Box::new(crate::types::AgentDeletionRepairResponse {
+            applied: true,
+            dry_run: false,
+            idempotent: false,
+            agent_id: agent_id.to_owned(),
+            diagnostic: crate::types::AgentHistoryLimboDiagnostic {
+                state: crate::types::AgentHistoryLimboState::HistoryLimbo,
+                agent_id: agent_id.to_owned(),
+                identity_status: AgentRegistryStatus::Deleting,
+                expected_incarnation: incarnation,
+                deletion_id: Some(deletion_id.to_owned()),
+                deletion_status: Some(AgentDeletionStatus::Pending),
+                observed_phase: Some(phase),
+                identity_revision: 1,
+                job_revision: Some(1),
+                evidence_revision: 1,
+                projection_status: "missing".into(),
+                canonical_relations_status: "present".into(),
+                runtime_presence: "absent".into(),
+                deletion_job: "needsattention".into(),
+                safe_to_delete: true,
+                safe_to_repair: false,
+                irreversible_cleanup_started: true,
+                verdict: AgentDeletionRepairVerdict::RepairRequired,
+                next_action: AgentDeletionRepairNextAction::RepairReconcile,
+                blockers: Vec::new(),
+                missing_evidence: Vec::new(),
+                invariants: crate::types::AgentHistoryLimboInvariants {
+                    never_restore_active: true,
+                    workspace_handoff_guarded: true,
+                },
+                before: before.clone(),
+                after: after.clone(),
+                evidence_hash: evidence_hash.clone(),
+                confirmation_token: Some(format!(
+                    "repair:{agent_id}:{deletion_id}:0123456789abcdef"
+                )),
+            },
+            before: before.clone(),
+            after: after.clone(),
+            audit_id: Some(audit_id.to_owned()),
+        })
+    });
+    crate::types::AgentDeletionRepairAudit {
+        audit_id: audit_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        operator: "trusted_local_operator".to_owned(),
+        scope: format!(
+            "deletion_repair:{deletion_id}:{}",
+            format!("{phase:?}").to_lowercase()
+        ),
+        evidence_hash,
+        verdict: AgentDeletionRepairVerdict::RepairRequired,
+        before,
+        after,
+        blockers: Vec::new(),
+        result: result.to_owned(),
+        created_at,
+        repair_response,
+    }
+}
+
+#[tokio::test]
+async fn legacy_regressed_post_index_jobs_with_multiple_target_audits_recover_via_repair() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+
+    // Cover both regressed phases (`Quiesce` and `Fence`) with multiple legacy
+    // target-scoped repair audits (envelope applied + dry_run + direct legacy).
+    for (agent_id, regressed_phase) in [
+        ("legacy-regressed-quiesce-5850", AgentDeletionPhase::Quiesce),
+        ("legacy-regressed-fence-5850", AgentDeletionPhase::Fence),
+    ] {
+        let child = retained_cleanup_fixture(&host, agent_id);
+        let home_dir = host.agent_data_dir(agent_id);
+        let tmp_checkout = home_dir.join("tmp/linked");
+        fs::create_dir_all(&tmp_checkout).unwrap();
+        fs::write(tmp_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n").unwrap();
+
+        let job = host
+            .begin_parent_agent_deletion(&parent, agent_id, child.incarnation)
+            .await
+            .unwrap();
+        let err = host.execute_deletion_job(job.clone()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("possible linked checkout"));
+        assert!(host
+            .runtime_db()
+            .agent_states()
+            .latest(agent_id)
+            .unwrap()
+            .is_none());
+
+        // Simulate the legacy-version bug state: multiple target-scoped repair
+        // audits written after Index, plus job regressed to Fence/Quiesce and
+        // parked on `unknown_runtime_state`.
+        let now = Utc::now();
+        let legacy_ids = [
+            format!("legacy-dryrun-{agent_id}"),
+            format!("legacy-apply-1-{agent_id}"),
+            format!("legacy-direct-2-{agent_id}"),
+        ];
+        insert_legacy_target_repair_audit(
+            &host,
+            agent_id,
+            &build_legacy_repair_audit(
+                &legacy_ids[0],
+                agent_id,
+                &job.deletion_id,
+                child.incarnation,
+                AgentDeletionPhase::Home,
+                "dry_run",
+                now + chrono::Duration::milliseconds(10),
+            ),
+            true,
+        );
+        insert_legacy_target_repair_audit(
+            &host,
+            agent_id,
+            &build_legacy_repair_audit(
+                &legacy_ids[1],
+                agent_id,
+                &job.deletion_id,
+                child.incarnation,
+                AgentDeletionPhase::Home,
+                "applied",
+                now + chrono::Duration::milliseconds(20),
+            ),
+            true,
+        );
+        insert_legacy_target_repair_audit(
+            &host,
+            agent_id,
+            &build_legacy_repair_audit(
+                &legacy_ids[2],
+                agent_id,
+                &job.deletion_id,
+                child.incarnation,
+                regressed_phase,
+                "applied",
+                now + chrono::Duration::milliseconds(30),
+            ),
+            false,
+        );
+
+        let mut regressed = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        regressed.phase = regressed_phase;
+        regressed.status = AgentDeletionStatus::NeedsAttention;
+        regressed.failure_kind = Some(crate::types::AgentDeletionFailureKind::TerminalInvariant);
+        regressed.last_error = Some("agent_cleanup_blocked: unknown_runtime_state".into());
+        regressed.attempts = 3;
+        regressed.updated_at = now + chrono::Duration::milliseconds(40);
+        host.runtime_db()
+            .agent_deletions()
+            .update(&regressed)
+            .unwrap();
+
+        assert_eq!(target_repair_audit_count(&host, agent_id), 3);
+        assert!(
+            crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+                host.runtime_db(),
+                agent_id,
+            )
+            .is_err(),
+            "legacy target-scoped repair audits must still trip assert_private_history_cleared before repair"
+        );
+
+        // Inspect must recognize the safe recovery point (`Index`) without
+        // mutating DB state.
+        let inspect = host.inspect_deletion_repair(agent_id).await.unwrap();
+        assert!(
+            inspect.diagnostic.safe_to_repair,
+            "{agent_id}: {:?}",
+            inspect.diagnostic
+        );
+        assert_eq!(inspect.before.observed_phase, Some(regressed_phase));
+        assert_eq!(
+            inspect.after.observed_phase,
+            Some(AgentDeletionPhase::Index)
+        );
+        assert_eq!(
+            target_repair_audit_count(&host, agent_id),
+            3,
+            "inspect must remain strictly read-only"
+        );
+
+        // Apply atomically re-homes all 3 legacy repair audits to host scope,
+        // verifies full private-history clearance, and recovers to `Index`.
+        let apply_req = repair_request_from(&inspect, true);
+        let applied = host
+            .apply_deletion_repair(agent_id, "operator", &apply_req)
+            .await
+            .unwrap();
+        assert!(applied.applied && !applied.idempotent);
+        assert_eq!(applied.before.observed_phase, Some(regressed_phase));
+        assert_eq!(
+            applied.after.observed_phase,
+            Some(AgentDeletionPhase::Index)
+        );
+        assert_eq!(target_repair_audit_count(&host, agent_id), 0);
+        crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+            host.runtime_db(),
+            agent_id,
+        )
+        .unwrap();
+
+        // All 3 original audit IDs survive in host scope for traceability.
+        for legacy_id in &legacy_ids {
+            let migrated: i64 = host
+                .runtime_db()
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_events
+                     WHERE audit_event_id = ?1 AND agent_id IS NULL AND kind = 'agent_deletion_repair'",
+                    [legacy_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                migrated, 1,
+                "legacy audit {legacy_id} must be preserved in host scope"
+            );
+        }
+
+        // Exact replay of the recovery request stays idempotent even though
+        // the phase advanced from Fence/Quiesce to Index.
+        let replay = host
+            .apply_deletion_repair(agent_id, "operator", &apply_req)
+            .await
+            .unwrap();
+        assert!(replay.applied && replay.idempotent);
+        assert_eq!(replay.audit_id, applied.audit_id);
+
+        // Running worker while checkout blocker is still present runs Index
+        // (never bypassing remaining Index work) and STILL stops at Home's
+        // linked-checkout guard (never bypassing Home protection).
+        let pending = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.phase, AgentDeletionPhase::Index);
+        let home_err = host.execute_deletion_job(pending).await.unwrap_err();
+        assert!(
+            format!("{home_err:#}").contains("possible linked checkout"),
+            "{agent_id}: expected Home checkout protection after Index, got {home_err:#}"
+        );
+        let parked_home = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parked_home.phase, AgentDeletionPhase::Home);
+        assert_eq!(parked_home.status, AgentDeletionStatus::NeedsAttention);
+
+        // Remove the checkout blocker, re-inspect, apply, and finish to Deleted.
+        fs::remove_dir_all(&tmp_checkout).unwrap();
+        let inspect_home = host.inspect_deletion_repair(agent_id).await.unwrap();
+        assert!(inspect_home.diagnostic.safe_to_repair);
+        assert_eq!(
+            inspect_home.after.observed_phase,
+            Some(AgentDeletionPhase::Home)
+        );
+        let apply_home_req = repair_request_from(&inspect_home, true);
+        host.apply_deletion_repair(agent_id, "operator", &apply_home_req)
+            .await
+            .unwrap();
+        let pending_home = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        host.execute_deletion_job(pending_home).await.unwrap();
+
+        let (final_id, final_job) = host.operator_agent_deletion_status(agent_id).unwrap();
+        assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+        let final_job = final_job.unwrap();
+        assert_eq!(final_job.deletion_id, job.deletion_id);
+        assert_eq!(final_job.status, AgentDeletionStatus::Completed);
+        assert!(!home_dir.exists());
+        crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+            host.runtime_db(),
+            agent_id,
+        )
+        .unwrap();
+    }
+
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_purge_recovery_and_worker_fail_closed_on_missing_state_bad_proofs_residue_and_read_errors(
+) {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let db = host.runtime_db();
+
+    // 1. First admission with missing `agent_states` (no purge proof) must NOT
+    //    be exempted; Quiesce fails closed with `unknown_runtime_state`.
+    let missing_state_id = "first-admit-missing-state-5850";
+    let missing_child = retained_cleanup_fixture(&host, missing_state_id);
+    let first_job = host
+        .begin_parent_agent_deletion(&parent, missing_state_id, missing_child.incarnation)
+        .await
+        .unwrap();
+    db.connection()
+        .unwrap()
+        .execute(
+            "DELETE FROM agent_states WHERE agent_id = ?1",
+            [missing_state_id],
+        )
+        .unwrap();
+    let first_err = host.execute_deletion_job(first_job).await.unwrap_err();
+    assert!(
+        format!("{first_err:#}").contains("unknown_runtime_state"),
+        "missing agent_states on first admission must fail closed: {first_err:#}"
+    );
+    let parked_missing = db
+        .agent_deletions()
+        .latest_for_agent(missing_state_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parked_missing.phase, AgentDeletionPhase::Quiesce);
+    assert_eq!(parked_missing.status, AgentDeletionStatus::NeedsAttention);
+    let missing_inspect = host
+        .inspect_deletion_repair(missing_state_id)
+        .await
+        .unwrap();
+    assert!(!missing_inspect.diagnostic.safe_to_repair);
+
+    // Helper to create a post-Index parked Home child for negative proof/residue tests.
+    let setup_post_index_home_stop = |agent_id: &str| {
+        let host = host.clone();
+        let parent = parent.clone();
+        let agent_id = agent_id.to_owned();
+        async move {
+            let child = retained_cleanup_fixture(&host, &agent_id);
+            let tmp_checkout = host.agent_data_dir(&agent_id).join("tmp/linked");
+            fs::create_dir_all(&tmp_checkout).unwrap();
+            fs::write(tmp_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n").unwrap();
+            let job = host
+                .begin_parent_agent_deletion(&parent, &agent_id, child.incarnation)
+                .await
+                .unwrap();
+            assert!(host.execute_deletion_job(job.clone()).await.is_err());
+            fs::remove_dir_all(&tmp_checkout).unwrap();
+            (child, job)
+        }
+    };
+
+    // 2. Cross-incarnation proof, `purge_started` (incomplete), and corrupt proof
+    //    must all block repair AND park worker at Home without rewinding.
+    for (agent_id, proof_json, expected_blocker) in [
+        (
+            "bad-proof-incarnation-5850",
+            r#"{"incarnation":99,"settled":true,"purged":true}"#,
+            "cleanup_proof_incarnation_mismatch",
+        ),
+        (
+            "bad-proof-purge-started-5850",
+            r#"{"incarnation":1,"settled":true,"purged":false,"purge_started":true}"#,
+            "private_history_purge_incomplete",
+        ),
+        (
+            "bad-proof-unpurged-5850",
+            r#"{"incarnation":1,"settled":true,"purged":false}"#,
+            "private_history_purge_incomplete",
+        ),
+        (
+            "bad-proof-corrupt-5850",
+            "{not-valid-json",
+            "cleanup_proof_unreadable",
+        ),
+    ] {
+        let (_child, _job) = setup_post_index_home_stop(agent_id).await;
+        db.connection()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_metadata SET value = ?1 WHERE key = ?2",
+                rusqlite::params![proof_json, format!("agent_deletion_cleanup:{agent_id}")],
+            )
+            .unwrap();
+        let inspect = host.inspect_deletion_repair(agent_id).await.unwrap();
+        assert!(
+            !inspect.diagnostic.safe_to_repair,
+            "{agent_id} must not be repairable"
+        );
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == expected_blocker),
+            "{agent_id}: expected blocker {expected_blocker}, got {:?}",
+            inspect.diagnostic.blockers
+        );
+        let apply_req = repair_request_from(&inspect, true);
+        assert!(matches!(
+            host.apply_deletion_repair(agent_id, "operator", &apply_req)
+                .await,
+            Err(PublicAgentError::DeletionRepairBlocked { .. })
+        ));
+
+        // Even if the job is Pending at Home, worker must park at Home instead
+        // of rewinding to Fence/Quiesce or skipping Index.
+        let mut pending = db
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        pending.status = AgentDeletionStatus::Pending;
+        db.agent_deletions().update(&pending).unwrap();
+        assert!(host.execute_deletion_job(pending).await.is_err());
+        let after = db
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.phase,
+            AgentDeletionPhase::Home,
+            "{agent_id}: worker must not rewind bad proof back to Fence/Quiesce"
+        );
+        assert_eq!(after.status, AgentDeletionStatus::NeedsAttention);
+    }
+
+    // 3. Non-audit private residue (even alongside a valid legacy repair audit)
+    //    must block repair without re-homing the legacy audit and park worker
+    //    at Home without rewinding.
+    let non_audit_id = "non-audit-residue-5850";
+    let (non_audit_child, non_audit_job) = setup_post_index_home_stop(non_audit_id).await;
+    insert_legacy_target_repair_audit(
+        &host,
+        non_audit_id,
+        &build_legacy_repair_audit(
+            "legacy-valid-alongside-bootstrap",
+            non_audit_id,
+            &non_audit_job.deletion_id,
+            non_audit_child.incarnation,
+            AgentDeletionPhase::Home,
+            "applied",
+            Utc::now() + chrono::Duration::milliseconds(10),
+        ),
+        true,
+    );
+    db.agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(non_audit_id))
+        .unwrap();
+    let non_audit_inspect = host.inspect_deletion_repair(non_audit_id).await.unwrap();
+    assert!(!non_audit_inspect.diagnostic.safe_to_repair);
+    assert!(
+        non_audit_inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "private_history_residue:agent_bootstraps"),
+        "got blockers: {:?}",
+        non_audit_inspect.diagnostic.blockers
+    );
+    let non_audit_req = repair_request_from(&non_audit_inspect, true);
+    assert!(matches!(
+        host.apply_deletion_repair(non_audit_id, "operator", &non_audit_req)
+            .await,
+        Err(PublicAgentError::DeletionRepairBlocked { .. })
+    ));
+    assert_eq!(
+        target_repair_audit_count(&host, non_audit_id),
+        1,
+        "blocked repair must not migrate legacy repair audit rows"
+    );
+
+    let mut non_audit_pending = db
+        .agent_deletions()
+        .latest_for_agent(non_audit_id)
+        .unwrap()
+        .unwrap();
+    non_audit_pending.status = AgentDeletionStatus::Pending;
+    db.agent_deletions().update(&non_audit_pending).unwrap();
+    assert!(host.execute_deletion_job(non_audit_pending).await.is_err());
+    let non_audit_after = db
+        .agent_deletions()
+        .latest_for_agent(non_audit_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(non_audit_after.phase, AgentDeletionPhase::Home);
+    assert_eq!(non_audit_after.status, AgentDeletionStatus::NeedsAttention);
+
+    // 4. Unproven / foreign-job / wrong-incarnation / non-repair audit rows
+    //    must never be exempted or migrated.
+    for (agent_id, bad_kind) in [
+        ("unproven-audit-kind-5850", "non_repair_kind"),
+        ("unproven-audit-job-5850", "wrong_job"),
+        ("unproven-audit-incarnation-5850", "wrong_incarnation"),
+        ("unproven-audit-corrupt-5850", "malformed_json"),
+    ] {
+        let (child, job) = setup_post_index_home_stop(agent_id).await;
+        match bad_kind {
+            "non_repair_kind" => {
+                db.audit_events()
+                    .append(
+                        Some(agent_id),
+                        &holon_domain::AuditEvent::legacy(
+                            "agent_heartbeat",
+                            serde_json::json!({"seq": 1}),
+                        ),
+                    )
+                    .unwrap();
+            }
+            "wrong_job" => {
+                insert_legacy_target_repair_audit(
+                    &host,
+                    agent_id,
+                    &build_legacy_repair_audit(
+                        &format!("wrong-job-{agent_id}"),
+                        agent_id,
+                        "other-deletion-id",
+                        child.incarnation,
+                        AgentDeletionPhase::Home,
+                        "applied",
+                        Utc::now() + chrono::Duration::milliseconds(10),
+                    ),
+                    true,
+                );
+            }
+            "wrong_incarnation" => {
+                insert_legacy_target_repair_audit(
+                    &host,
+                    agent_id,
+                    &build_legacy_repair_audit(
+                        &format!("wrong-inc-{agent_id}"),
+                        agent_id,
+                        &job.deletion_id,
+                        child.incarnation + 1,
+                        AgentDeletionPhase::Home,
+                        "applied",
+                        Utc::now() + chrono::Duration::milliseconds(10),
+                    ),
+                    true,
+                );
+            }
+            "malformed_json" => {
+                db.connection()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO audit_events (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                         VALUES (?1, 1, ?2, 'agent_deletion_repair', ?3, '{bad-json')",
+                        rusqlite::params![format!("bad-json-{agent_id}"), agent_id, Utc::now().to_rfc3339()],
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let inspect = host.inspect_deletion_repair(agent_id).await.unwrap();
+        assert!(!inspect.diagnostic.safe_to_repair, "{agent_id} must block");
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == "unproven_private_audit_residue"),
+            "{agent_id}: expected unproven_private_audit_residue, got {:?}",
+            inspect.diagnostic.blockers
+        );
+        let apply_req = repair_request_from(&inspect, true);
+        assert!(matches!(
+            host.apply_deletion_repair(agent_id, "operator", &apply_req)
+                .await,
+            Err(PublicAgentError::DeletionRepairBlocked { .. })
+        ));
+    }
+
+    // 4b. Unsettled / active execution (e.g. open turn record) on a post-Index
+    //     job must never be exempted, and regressed Quiesce jobs with
+    //     `purge_started` (incomplete) or wrong-incarnation proof must stay blocked.
+    let active_exec_id = "unsettled-exec-post-index-5850";
+    let (_active_child, _active_job) = setup_post_index_home_stop(active_exec_id).await;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO turn_records (turn_id, turn_index, agent_id, created_at, payload_json)
+             VALUES ('turn-open-5850', 1, ?1, ?2, '{}')",
+            rusqlite::params![active_exec_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let active_inspect = host.inspect_deletion_repair(active_exec_id).await.unwrap();
+    assert!(!active_inspect.diagnostic.safe_to_repair);
+    assert!(
+        active_inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "unsettled_execution"),
+        "expected unsettled_execution blocker, got {:?}",
+        active_inspect.diagnostic.blockers
+    );
+    let active_req = repair_request_from(&active_inspect, true);
+    assert!(matches!(
+        host.apply_deletion_repair(active_exec_id, "operator", &active_req)
+            .await,
+        Err(PublicAgentError::DeletionRepairBlocked { .. })
+    ));
+
+    for (agent_id, proof_json, expected_blocker) in [
+        (
+            "regressed-quiesce-purge-started-5850",
+            r#"{"incarnation":1,"settled":true,"purged":false,"purge_started":true}"#,
+            "private_history_purge_incomplete",
+        ),
+        (
+            "regressed-quiesce-wrong-incarnation-5850",
+            r#"{"incarnation":99,"settled":true,"purged":true}"#,
+            "cleanup_proof_incarnation_mismatch",
+        ),
+    ] {
+        let (_child, _job) = setup_post_index_home_stop(agent_id).await;
+        db.connection()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_metadata SET value = ?1 WHERE key = ?2",
+                rusqlite::params![proof_json, format!("agent_deletion_cleanup:{agent_id}")],
+            )
+            .unwrap();
+        let mut regressed = db
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        regressed.phase = AgentDeletionPhase::Quiesce;
+        regressed.status = AgentDeletionStatus::NeedsAttention;
+        db.agent_deletions().update(&regressed).unwrap();
+        let inspect = host.inspect_deletion_repair(agent_id).await.unwrap();
+        assert!(!inspect.diagnostic.safe_to_repair, "{agent_id} must block");
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == expected_blocker),
+            "{agent_id}: expected {expected_blocker}, got {:?}",
+            inspect.diagnostic.blockers
+        );
+        // Post-irreversible abandon must still be rejected on regressed jobs.
+        let abandon_err = host
+            .resolve_agent_deletion(
+                agent_id,
+                crate::types::AgentDeletionResolution::Abandon,
+                "operator",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{abandon_err:#}").contains("irreversible"),
+            "{agent_id}: expected irreversible abandon rejection, got {abandon_err:#}"
+        );
+    }
+
+    // 4c. Regression: normal DeleteAgentData deletion and CleanupRepair
+    //     re-purge of residue after completed deletion still converge cleanly.
+    let normal_id = "normal-delete-and-cleanup-repair-5850";
+    host.create_public_named_agent(normal_id, None, None, None)
+        .await
+        .unwrap();
+    let (_, normal_job, _) = host
+        .begin_public_agent_deletion(normal_id, false, "operator")
+        .await
+        .unwrap();
+    host.execute_deletion_job(normal_job).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(normal_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, normal_id)
+        .unwrap();
+    db.agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(normal_id))
+        .unwrap();
+    let scan = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    assert!(scan.created >= 1);
+    let cleanup_repair_job = db
+        .agent_deletions()
+        .latest_for_agent(normal_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleanup_repair_job.mode, AgentDeletionMode::CleanupRepair);
+    host.execute_deletion_job(cleanup_repair_job).await.unwrap();
+    assert_eq!(
+        db.agent_deletions()
+            .latest_for_agent(normal_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentDeletionStatus::Completed
+    );
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, normal_id)
+        .unwrap();
+
+    // 4d. Audit append write failure must roll back the entire repair
+    //     transaction atomically (identity, job, and legacy target-scoped
+    //     repair audits remain completely unchanged).
+    let audit_fail_id = "audit-write-fail-5850";
+    let (audit_fail_child, audit_fail_job) = setup_post_index_home_stop(audit_fail_id).await;
+    insert_legacy_target_repair_audit(
+        &host,
+        audit_fail_id,
+        &build_legacy_repair_audit(
+            "legacy-rollback-audit-5850",
+            audit_fail_id,
+            &audit_fail_job.deletion_id,
+            audit_fail_child.incarnation,
+            AgentDeletionPhase::Home,
+            "applied",
+            Utc::now() + chrono::Duration::milliseconds(10),
+        ),
+        true,
+    );
+    let audit_fail_inspect = host.inspect_deletion_repair(audit_fail_id).await.unwrap();
+    assert!(audit_fail_inspect.diagnostic.safe_to_repair);
+    let audit_fail_req = repair_request_from(&audit_fail_inspect, true);
+    db.connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_repair_audit_insert
+             BEFORE INSERT ON audit_events
+             WHEN NEW.kind = 'agent_deletion_repair' AND NEW.agent_id IS NULL
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated repair audit write failure');
+             END;",
+        )
+        .unwrap();
+    let audit_write_err = host
+        .apply_deletion_repair(audit_fail_id, "operator", &audit_fail_req)
+        .await
+        .expect_err("audit append write failure must fail closed and roll back repair");
+    assert!(
+        matches!(audit_write_err, PublicAgentError::Runtime(_)),
+        "expected Runtime error on audit append failure, got {audit_write_err:?}"
+    );
+    db.connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_repair_audit_insert;")
+        .unwrap();
+    let after_rollback_job = db
+        .agent_deletions()
+        .latest_for_agent(audit_fail_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_rollback_job.status,
+        AgentDeletionStatus::NeedsAttention
+    );
+    assert_eq!(after_rollback_job.phase, AgentDeletionPhase::Home);
+    assert_eq!(
+        target_repair_audit_count(&host, audit_fail_id),
+        1,
+        "audit append failure must roll back legacy audit re-homing as well"
+    );
+
+    // 5. Storage read failure during private-history verification must propagate
+    //    as an error (never exempting or rewinding Home -> Fence/Quiesce).
+    let (_read_home, read_host) = test_host();
+    let read_parent = read_host.default_runtime().await.unwrap();
+    let read_agent = "read-failure-5850";
+    let read_child = retained_cleanup_fixture(&read_host, read_agent);
+    let read_checkout = read_host.agent_data_dir(read_agent).join("tmp/linked");
+    fs::create_dir_all(&read_checkout).unwrap();
+    fs::write(read_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n").unwrap();
+    let read_job = read_host
+        .begin_parent_agent_deletion(&read_parent, read_agent, read_child.incarnation)
+        .await
+        .unwrap();
+    assert!(read_host.execute_deletion_job(read_job).await.is_err());
+    fs::remove_dir_all(&read_checkout).unwrap();
+
+    // Drop an unconditionally queried cleanup table to trigger a genuine
+    // rusqlite read failure during private-history verification.
+    read_host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .execute("DROP TABLE subagent_cleanup_outbox", [])
+        .unwrap();
+    assert!(
+        matches!(
+            read_host.inspect_deletion_repair(read_agent).await,
+            Err(PublicAgentError::Runtime(_))
+        ),
+        "SQLite read failure must surface as Runtime error, never safe_to_repair"
+    );
+    let mut read_pending = read_host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(read_agent)
+        .unwrap()
+        .unwrap();
+    read_pending.status = AgentDeletionStatus::Pending;
+    read_host
+        .runtime_db()
+        .agent_deletions()
+        .update(&read_pending)
+        .unwrap();
+    assert!(read_host.execute_deletion_job(read_pending).await.is_err());
+    let read_after = read_host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(read_agent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_after.phase,
+        AgentDeletionPhase::Home,
+        "read failure must preserve Home phase rather than rewinding to Fence/Quiesce"
+    );
+    assert_eq!(
+        read_after.status,
+        AgentDeletionStatus::RetryableFailed,
+        "transient storage read failure must remain retryable"
+    );
+
+    read_host.shutdown().await.unwrap();
     host.shutdown().await.unwrap();
 }
