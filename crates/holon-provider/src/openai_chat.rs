@@ -115,6 +115,27 @@ impl OpenAiChatCompletionsProvider {
         Value::Object(body)
     }
 
+    pub fn max_output_tokens_parameter(&self) -> &'static str {
+        self.max_output_tokens_parameter
+    }
+
+    pub(crate) fn context_budget_overflow(
+        &self,
+        body: &Value,
+    ) -> Option<crate::budget::ContextBudget> {
+        let output_limit = body[self.max_output_tokens_parameter]
+            .as_u64()
+            .and_then(|limit| u32::try_from(limit).ok())
+            .unwrap_or(self.max_output_tokens);
+        estimate_context_budget(
+            self.context_window_tokens,
+            output_limit,
+            body,
+            &[self.max_output_tokens_parameter],
+        )
+        .filter(|budget| budget.overflow_tokens() > 0)
+    }
+
     /// Apply the runtime-selected context window after continuation planning.
     pub fn apply_output_budget(&self, body: &mut Value) {
         let output_limit = effective_output_tokens(

@@ -20,8 +20,9 @@ use super::{
     AgentProvider, ContextRetryPreview, ContinuationScopeId, ConversationMessage,
     PromptContentBlock, ProviderAttemptOutcome, ProviderAttemptRecord, ProviderAttemptTimeline,
     ProviderBuiltinWebSearchCapability, ProviderContextManagementPolicy,
-    ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderNativeWebSearchRequest,
-    ProviderTurnRequest, ProviderTurnResponse, RemoteCompactionWindowState,
+    ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderInputTokenCountOutcome,
+    ProviderNativeWebSearchRequest, ProviderTurnRequest, ProviderTurnResponse,
+    RemoteCompactionWindowState,
 };
 use crate::config::ModelRouteRef;
 use holon_domain::PromptStability;
@@ -78,6 +79,20 @@ impl AgentProvider for FallbackProvider {
         route
             .provider
             .preview_context_retry(&lower(previous)?, &lower(candidate)?)
+    }
+
+    async fn count_request_input_tokens(
+        &self,
+        request: &ProviderTurnRequest,
+    ) -> ProviderInputTokenCountOutcome {
+        let Some(route) = self.candidates.first() else {
+            return ProviderInputTokenCountOutcome::fallback("provider_count_unsupported");
+        };
+        let Ok(lowered) = lower_request_for_candidate(request, route) else {
+            return ProviderInputTokenCountOutcome::fallback("request_lowering_failed");
+        };
+        let lowered = request_for_model_attempt(&lowered, &route.model_ref, &route.model_ref);
+        route.provider.count_request_input_tokens(&lowered).await
     }
 
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {

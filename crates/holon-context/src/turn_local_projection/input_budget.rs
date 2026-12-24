@@ -1,7 +1,6 @@
 use super::{
-    estimate_projection_tokens, estimate_prompt_blocks_tokens, estimate_prompt_frame_tokens,
-    estimate_text_tokens, estimate_tool_specs_tokens, ConversationMessage, ModelBlock,
-    ProviderPromptFrame, ToolSpec,
+    estimate_image_tokens, estimate_projection_tokens, estimate_tool_specs_tokens,
+    ConversationMessage, ProviderPromptFrame, ToolSpec,
 };
 
 /// Character-based projection budget; not the provider's JSON-byte admission estimate.
@@ -19,27 +18,19 @@ impl ProjectionInputEstimate {
     ) -> Self {
         let original_tokens = estimate_projection_tokens(frame, conversation)
             .saturating_add(estimate_tool_specs_tokens(tools));
-        let mut text_tokens = estimate_prompt_frame_tokens(frame);
-        for message in conversation {
-            text_tokens = text_tokens.saturating_add(match message {
-                ConversationMessage::UserText(text)
-                | ConversationMessage::UserImage { prompt: text, .. } => estimate_text_tokens(text),
-                ConversationMessage::UserBlocks(blocks) => estimate_prompt_blocks_tokens(blocks),
-                ConversationMessage::AssistantBlocks(blocks) => blocks
-                    .iter()
-                    .map(|block| match block {
-                        ModelBlock::Text { text }
-                        | ModelBlock::Thinking { text, .. }
-                        | ModelBlock::ReasoningText { text } => estimate_text_tokens(text),
-                        _ => 0,
-                    })
-                    .sum(),
-                ConversationMessage::UserToolResults(results) => results
-                    .iter()
-                    .map(|result| estimate_text_tokens(&result.content))
-                    .sum(),
-            });
-        }
+        // Only inline image reserves are non-textual; system prompt, messages,
+        // tool definitions, tool calls, and tool results are all subject to
+        // unknown-tokenizer and chat-template expansion when uncalibrated.
+        let image_reserve_tokens: usize = conversation
+            .iter()
+            .map(|message| match message {
+                ConversationMessage::UserImage { data_base64, .. } => {
+                    estimate_image_tokens(data_base64)
+                }
+                _ => 0,
+            })
+            .sum();
+        let text_tokens = original_tokens.saturating_sub(image_reserve_tokens);
         Self {
             original_tokens,
             text_tokens,

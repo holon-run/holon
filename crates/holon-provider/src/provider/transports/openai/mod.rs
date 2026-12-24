@@ -214,6 +214,7 @@ pub struct OpenAiChatCompletionsProvider {
     quota_identity: Option<ProviderQuotaIdentity>,
     trace_home_dir: PathBuf,
     continuation: Arc<Mutex<OpenAiContinuationState>>,
+    token_counter: chat::LlamaCppTokenCounter,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -573,7 +574,14 @@ impl OpenAiChatCompletionsProvider {
             quota_identity: ProviderQuotaIdentity::for_api_credential(provider_config),
             trace_home_dir: trace_home_dir.to_path_buf(),
             continuation: Arc::new(Mutex::new(OpenAiContinuationState::default())),
+            token_counter: chat::LlamaCppTokenCounter::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_token_count_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.token_counter = chat::LlamaCppTokenCounter::with_timeout(timeout);
+        self
     }
 
     /// Resolve the request headers, using the OAuth credential profile when
@@ -1781,11 +1789,53 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
         )
     }
 
+    async fn count_request_input_tokens(
+        &self,
+        request: &ProviderTurnRequest,
+    ) -> crate::provider::ProviderInputTokenCountOutcome {
+        let Ok(full_body) = self.full_wire_body(request) else {
+            return crate::provider::ProviderInputTokenCountOutcome::fallback(
+                "request_lowering_failed",
+            );
+        };
+        let headers = match self
+            .resolve_auth_headers(request.provider_session_id.as_ref())
+            .await
+        {
+            Ok(headers) => headers,
+            Err(_) => {
+                return crate::provider::ProviderInputTokenCountOutcome::fallback(
+                    "auth_headers_unavailable",
+                );
+            }
+        };
+        self.token_counter
+            .count_chat_request_tokens(
+                &self.route_provider,
+                self.transport.base_url(),
+                &full_body,
+                &[self.transport.max_output_tokens_parameter()],
+                &headers,
+                request.dispatch_guard.as_deref(),
+            )
+            .await
+    }
+
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         let full_body = self.full_wire_body(&request)?;
         let (mut body, plan) =
             plan_chat_completion_request(full_body, &request, &self.continuation)?;
         self.transport.apply_output_budget(&mut body);
+        if let Some(budget) = self.transport.context_budget_overflow(&body) {
+            let model_ref = format!("{}@default/{}", self.route_provider, self.transport.model());
+            let url = crate::openai_chat::chat_completions_url(self.transport.base_url());
+            return Err(chat_context_budget_overflow_error(
+                &self.route_provider,
+                &model_ref,
+                &url,
+                budget,
+            ));
+        }
         let mut sent_diagnostics = plan.diagnostics.clone();
         sent_diagnostics.reasoning_effort = self.transport.reasoning_effort().map(str::to_owned);
         let mut headers = self
@@ -1963,6 +2013,67 @@ impl ParsedOpenAiResponse {
         }
         self
     }
+}
+
+fn chat_context_budget_overflow_error(
+    route_provider: &str,
+    model_ref: &str,
+    url: &str,
+    budget: crate::budget::ContextBudget,
+) -> anyhow::Error {
+    const SUGGESTION: &str =
+        "reduce prompt/context or requested output tokens, or increase the provider context window";
+    let required_tokens = budget.required_tokens();
+    let diagnostics = ProviderTransportDiagnostics {
+        stage: "request_preflight".to_string(),
+        streaming: Some(false),
+        response_stream_started: Some(false),
+        provider: Some(route_provider.to_string()),
+        model_ref: Some(model_ref.to_string()),
+        url: Some(crate::provider::retry::sanitize_transport_url(url)),
+        status: None,
+        stream_read_error: None,
+        stream_body_bytes_received: None,
+        stream_chunk_count: None,
+        sse_event_count: None,
+        reqwest: None,
+        context_budget: Some(crate::provider::ProviderContextBudgetDiagnostics {
+            estimated_input_tokens: budget.estimated_input_tokens,
+            estimated_text_tokens: budget.estimated_text_tokens,
+            image_reserve_tokens: budget.image_reserve_tokens,
+            image_count: budget.image_count,
+            inline_image_base64_bytes: budget.inline_image_base64_bytes,
+            estimated_inline_image_decoded_bytes: budget.estimated_inline_image_decoded_bytes,
+            requested_output_tokens: budget.requested_output_tokens,
+            safety_headroom_tokens: budget.safety_headroom_tokens,
+            required_tokens,
+            context_window_tokens: budget.context_window_tokens,
+            overflow_tokens: budget.overflow_tokens(),
+            suggestion: SUGGESTION.to_string(),
+        }),
+        http_trace: None,
+        quota_identity: None,
+        retry_after_not_before: None,
+        throttle: None,
+        source_chain: Vec::new(),
+    };
+    crate::provider::retry::provider_transport_error_with_code(
+        ProviderFailureClassification {
+            kind: ProviderFailureKind::ContractError,
+            disposition: RetryDisposition::FailFast,
+        },
+        Some("context_length_exceeded"),
+        None,
+        Some(diagnostics),
+        format!(
+            "Chat Completions request exceeds the estimated context budget before dispatch (estimated_input_tokens={}, requested_output_tokens={}, safety_headroom_tokens={}, context_window_tokens={}, overflow_tokens={}); {SUGGESTION}",
+            budget.estimated_input_tokens,
+            budget.requested_output_tokens,
+            budget.safety_headroom_tokens,
+            budget.context_window_tokens,
+            budget.overflow_tokens(),
+        ),
+    )
 }
 
 fn openai_codex_auth_error(

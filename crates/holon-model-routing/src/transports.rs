@@ -15,9 +15,10 @@ use holon_model_catalog::{
 use holon_provider::provider::{
     AgentProvider, ContextRetryPreview, ContinuationScopeId, ProviderAttemptTimeline,
     ProviderBuiltinWebSearchCapability, ProviderContextManagementPolicy,
-    ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderNativeSearchFailure,
-    ProviderNativeSearchOutcome, ProviderNativeWebSearchRequest, ProviderPromptCapability,
-    ProviderQuotaIdentity, ProviderTurnRequest, ProviderTurnResponse, RemoteCompactionWindowState,
+    ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderInputTokenCountOutcome,
+    ProviderNativeSearchFailure, ProviderNativeSearchOutcome, ProviderNativeWebSearchRequest,
+    ProviderPromptCapability, ProviderQuotaIdentity, ProviderTurnRequest, ProviderTurnResponse,
+    RemoteCompactionWindowState,
 };
 
 use crate::RoutingConfig;
@@ -49,6 +50,13 @@ macro_rules! delegate_provider {
                 candidate: &ProviderTurnRequest,
             ) -> Option<ContextRetryPreview> {
                 self.0.preview_context_retry(previous, candidate)
+            }
+
+            async fn count_request_input_tokens(
+                &self,
+                request: &ProviderTurnRequest,
+            ) -> ProviderInputTokenCountOutcome {
+                self.0.count_request_input_tokens(request).await
             }
 
             fn quota_identity(&self) -> Option<ProviderQuotaIdentity> {
