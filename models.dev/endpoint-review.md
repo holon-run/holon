@@ -9,6 +9,68 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-25: endpoint review
+
+The December 25 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`d531bd36e6db382558863df33ff5f7b5642ddbdb3b59f847044472dc991111f6`,
+7,464,424 bytes, sampled **December 24, 2026 20:30 UTC**) against main
+`e835bc84c5eb`. The pinned refresh (with `--supplement-path`) reported 14
+drafted, 65 retained, 1 removed, 137 deferred. **No route changes were
+adopted this cycle.** All fourteen drafted entries repeat previously declined
+candidates (three macaron international variants, seven OpenAI healthcare
+variants, `gemini-4-argon`, `stepaudio-3-chat`, Volcengine
+`glm-5-4-261123` and `kimi-k3-1-pro-261024`). The
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a fifteenth
+time: OpenAI's official
+[model page](https://developers.openai.com/api/docs/models/gpt-realtime-2.1.md)
+(rechecked December 24, 2026 20:37 UTC) still lists GPT-Realtime-2.1 as a
+live reasoning model (128,000 context, 32,000 max output, reasoning token
+support).
+
+The upstream snapshot grew from the December 24 pin (10,125 → 10,803 upstream
+model IDs) but the growth is dominated by unmapped aggregator providers. The
+material new upstream entries are already routed in Holon: Anthropic
+`claude-opus-5-6` / `claude-sonnet-5-6` (released 2026-12-21; the Anthropic
+platform [models overview](https://platform.claude.com/docs/en/models/overview)
+lists Opus 5.6, Sonnet 5.6, Fable 5.2, and Haiku 5.5 as the current lineup),
+`google/gemini-helium`, and `mistral/mistral-5-flash` / `mistral-5-nano` are
+all already registered in `supplemental_catalog.json` and
+`metadata-review.json`; models.dev upstream merely caught up this cycle.
+
+**Declined, deferred, or unchanged this cycle.**
+
+- OpenCode Go's live [`/v1/models`](https://opencode.ai/inference/go/v1/models)
+  (re-sampled December 24, 2026 20:38 UTC) lists 42 IDs (34 chat). The new
+  chat IDs `subq-savant-1.4` and `subq-savant-1.5` (released 2026-12-22), plus
+  `beam-contributor` and `iceman-contributor-free`, are unshelled contributor
+  IDs and stay runtime-discovered per `090-opencode-go-model-catalog.md`. The
+  four registered IDs still absent from the live listing (`beam-free`, `hy3`,
+  `muse-spark-1.2-contributor`, `muse-spark-1.3-contributor`) have no official
+  deprecation notice and are not auto-retired.
+- Moonshot / Kimi: the official
+  [models page](https://platform.kimi.ai/docs/models.md) (re-sampled this
+  cycle) lists `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, and `kimi-k3` as
+  current; `kimi-k2.5` is fully Deprecated; `kimi-k2.6`, `kimi-k2.7-code`, and
+  `kimi-k2.7-code-highspeed` still say "late December 2026" without a firm
+  shutdown date. No route changes.
+- Volcengine Coding Plan's official
+  [model deprecation notice](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-model-deprecation.md)
+  has no new sections after the December 23 notice: `glm-5.3` EOS
+  **2027-01-05 14:00 (UTC+8)**, `kimi-k2.8-preview` and `deepseek-v4-flash`
+  EOS **2027-01-06 14:00 (UTC+8)**. Recheck on or after those dates.
+- Qianfan's six **2026-12-31** retirements and Tencent TokenHub's `hy3`
+  (**2026-12-30 00:00 Beijing**) and `kimi-k2.6`/`kimi-k2.7-code`/
+  `kimi-k2.7-code-highspeed` (**2027-01-07 00:00 Beijing**) dates are
+  unchanged; their rechecks fall in later cycles, not today.
+- Mistral and Venice remain unreachable per prior cycles and are recorded as
+  unconfirmed rather than retired. No affirmative retirement evidence was
+  found anywhere this cycle, so no removals.
+
+Local gates re-run at the unchanged baseline: `models-dev validate`
+(1087 models, stale=0; supplement 66 models), `coverage --check` (627 routes),
+and `sync-generated-pages.py --check` all pass. No Rust, data, or generated
+files changed, so the Rust fmt/check gates are unaffected by this commit.
+
 ## 2026-12-24: endpoint review
 
 The December 24 Beijing cycle pinned the live `models.dev` payload (SHA-256

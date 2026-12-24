@@ -5,6 +5,30 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-25
+
+Pinned payload: SHA-256
+`d531bd36e6db382558863df33ff5f7b5642ddbdb3b59f847044472dc991111f6`,
+7,464,424 bytes, sampled December 24, 2026 20:30 UTC, against main
+`e835bc84c5eb`. Pinned refresh (with `--supplement-path`): 14 drafted /
+65 retained / 1 removed / 137 deferred. **No route changes were adopted this
+cycle**; the isolated draft run kept all refresh products out of the repo, so
+the checked-in catalog stays exactly at HEAD. The coverage gate re-passed at
+the unchanged 627-route baseline (validate: 1087 models, stale=0; supplement
+66 models).
+
+Declined metadata signals: the fourteen drafted candidates repeat the
+multi-cycle declined classes (three macaron international variants, seven
+OpenAI healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, Volcengine
+dated internal IDs `glm-5-4-261123` and `kimi-k3-1-pro-261024`) with no new
+official listing evidence; the `openai/gpt-realtime-2.1` MissingUpstream
+removal is rejected a fifteenth time (the OpenAI model page, re-verified
+December 24, 2026 20:37 UTC, still lists the model as live with 128,000
+context and 32,000 max output). Retained-model field drift written only to
+the isolated draft output was not copied into the repo. No capacity fields
+changed this cycle; unknown-capacity entries in `metadata-review.json` stay
+as recorded.
+
 ## Capacity review: 2026-12-24
 
 Pinned models.dev SHA-256
