@@ -4,6 +4,7 @@ date: 2026-07-18
 status: accepted
 issue:
   - 1224
+  - 5839
 ---
 
 # RFC: Agent Workspace Tool Surface
@@ -43,11 +44,29 @@ workspace identity.
 `agent_home` is the permanent fallback binding and active projection. It cannot
 be detached.
 
+## Shared use
+
+The [registry rollout](./workspace-execution-root-registry.md#usage-and-access)
+defines when shared writes become available. Binding grants no additional
+access by virtue of another agent using the same root. Activation selects a
+projection, not a reservation. Report `read` or `write` intent separately
+from effective access. Two authorized writers may see each other and a
+conflict warning; neither must confirm, queue, or switch to another worktree.
+Changes can interfere. Use separate worktrees when isolation matters.
+
+An unavailable source root does not prevent inspection, explicit detach or
+switch to a verified destination. Preserve the AgentHome detach rules. A
+failed switch leaves the binding unchanged. Never silently reroute a project
+command, adopt a replacement directory, or recreate a missing worktree.
+Identify the affected root and suggest inspection, switching, or explicit
+creation. A concurrent execution still protects its original root.
+
 ## Read Surface
 
 `GetWorkspaceState` returns attached bindings, the active projection,
 registered execution roots, worktree provenance and lifecycle metadata, and
-live occupancy and Git cleanup evidence when available.
+current users, the basis for each reference, and Git cleanup evidence when
+available. Distinguish an incomplete inspection from an empty user list.
 
 The result is derived from durable runtime state and refreshed against live Git
 state. Retained and removed artifacts remain inspectable. Linked worktree
@@ -71,7 +90,7 @@ local to the affected root, not cached workspace failures.
 Cleanup operations continue to perform their own fresh safety checks.
 
 Content-free `workspace.state.*` attribution stages distinguish initial agent
-lock wait and clone, registry reads, Git inventory and status, occupancy reads,
+lock wait and clone, registry reads, Git inventory and status, usage reads,
 and serialization/model rendering. Git timings include execution preparation,
 subprocess execution and parsing; list attempts count only actual inventory
 loads, status attempts only actual per-root status reads. The total stage covers
@@ -175,7 +194,7 @@ cleanup or relocation of existing content. With `on_existing="reuse"`, an
 explicit path is honored only when its normalized identity matches the unique
 live worktree for the branch; otherwise the request returns a structured
 conflict instead of silently reusing a different location. Explicit-path
-worktrees enter the same registration, occupancy, activation, and
+worktrees enter the same registration, usage, activation, and
 safety-removal lifecycle; removal never touches the parent directory or
 adjacent files.
 
@@ -211,17 +230,19 @@ the native operation provides safety checks, audit, and registry consistency.
 A clean and unoccupied worktree is mechanically removable, not necessarily
 abandoned: agents must still respect their task scope.
 
-The runtime validates the durable artifact generation against live Git
-common-directory, worktree git-directory, path, branch, and checkout state. It
+For explicit removal, the runtime validates the selected live checkout as
+specified by the [registry](./workspace-execution-root-registry.md). Automatic
+cleanup additionally requires proof of the original generation. The runtime
 refuses canonical roots, arbitrary directories, force removal, dirty or
 untracked or ignored files, dirty submodules, non-empty Git stashes, locked
-worktrees, and roots with any active task, projection, or additional occupancy.
+worktrees, and roots still referenced by another selection, task or execution.
 
-An active target requires `return_to`. All read-only identity, occupancy,
+An active target requires `return_to`. All read-only identity, usage,
 active-task, dirty/untracked/ignored, stash, and reachability checks complete
 before the switch. After the switch, the shared runtime registry atomically
-grants a cleanup lease only when no occupancy remains. The lease blocks new
-occupancy until Git removal and the execution-root tombstone are complete.
+checks for remaining references and acquires the cleanup lease. Uncertain
+use blocks removal. The lease prevents new use until removal and tombstoning
+finish or the operation aborts safely; it is not a writer lock.
 
 `branch_policy="keep"` removes only the worktree. `delete_if_merged` deletes
 the branch only after proving its tip is an ancestor of `merged_into`.

@@ -4,6 +4,7 @@ date: 2026-07-14
 status: draft
 issue:
   - 2238
+  - 5839
 ---
 
 # RFC: Execution Root Registry
@@ -26,6 +27,92 @@ the canonical or currently active root — opening the wrong path or failing.
 The HTTP file API scanned all agents' `active_workspace_entry` to find a
 matching `execution_root_id`, which is fragile and breaks when agents switch
 roots.
+
+## Usage and access
+
+This is the target contract for #5839, not a claim that deployed runtimes
+already allow concurrent writers. Git, editors and other daemons need not
+consult Holon. The registry identifies a root; it cannot reserve a directory.
+
+Keep three decisions separate:
+
+- **Access** comes from current grants and execution policy. A read-only
+  sandbox stays read-only, including on ACP launch and resume. Intent cannot
+  grant access, and a missing record never defaults to a write grant.
+- **Projection** selects a canonical root or a particular worktree. Sharing
+  a root does not authorize another workspace, principal or generation.
+- **Usage** reports who selected the root, which nonterminal tasks reference
+  it and which executions may still be using it. Query by workspace and root
+  identity, distinguish holder incarnations and retain all reference reasons
+  when coalescing a holder. A passive attachment is not a selection. Switching
+  or stopping does not erase a running or cancelling execution. Unknown exit
+  is not absence. Apply existing visibility rules to the result, not to the
+  internal safety check.
+
+Derive usage from these sources in a consistent snapshot, not another table,
+heartbeat or lease. A task handoff verifies task ownership, current child
+incarnation, the exact root and generation, and required access; a write
+record proves none of them. A transfer is atomic with respect to cleanup:
+never expose a gap where neither party protects the root.
+
+### Destructive operations
+
+Ordinary users do not exclude each other. Destructive operations still
+exclude use. Serialize the final reference check and short cleanup lease
+against selection, task handoff, execution admission and recovery for that
+checkout, including aliases. If a user wins, cleanup refuses; if cleanup
+wins, a contender must revalidate after it ends. An inconclusive reference
+check blocks cleanup. Recheck authorization, pinned identity and Git safety
+before mutation. On interruption preserve the existing intent and recovery
+rules. This fence covers Holon admissions, not external filesystem actors.
+
+### External changes
+
+At activation, recovery and before project I/O, check the selected root,
+not every historical registration. Distinguish these observations without
+persisting a second directory state machine:
+
+| Observation | Action |
+| --- | --- |
+| Original identity and access verified | Allow use under existing policy. |
+| Path absent, Git still lists the checkout | Show the residual entry; allow switch or detach. Never prune it. |
+| Path and original Git entry both absent | On explicit reconciliation, archive only the exact eligible registration after fresh checks under the lease. No prior Holon removal intent is required. |
+| Moved, replaced, ambiguous or mismatched | Block use through the old identity. Require explicit selection and verification of the new root. Never follow a reused path. |
+| Repository or mount uncertain, permission denied, or Git failed | Report unknown and retain evidence. Do not infer absence from a failed probe. |
+
+Check the original repository identity, possible moves, other registrations,
+live references and outstanding operations before archival. Preview is
+read-only; repeated apply and restart preserve the same tombstone. Archival
+does not attest physical removal or mutate Git, a branch or the filesystem.
+Keep inspection, switch and detach available even when project I/O fails.
+The narrow AgentHome recovery below is not a retry of the failed command.
+
+### Rollout and compatibility
+
+1. #5840 separates access and derives usage. #5841 moves cleanup and task
+   transfer to these facts. Maintain the old writer check and its records
+   temporarily; test safety with occupancy missing.
+2. #5842 recovers projections from durable selections and target probes.
+   #5843 applies [incarnation-scoped handoff](./agent-deletion-lifecycle.md#workspace-handoff-without-occupancy).
+   Neither repair nor Stop (#5836) requires recreating occupancy.
+3. Only after both paths and Stop pass, #5844 removes writer exclusion and
+   stops occupancy writes together. Expose `read` / `write` intent and an
+   explicit indication that writes are non-exclusive. Do not reject, queue
+   or require confirmation solely because another writer exists. Keep
+   reading persisted `SharedRead` / `ExclusiveWrite` as historical intent,
+   subject to current access checks. Reject requests requiring exclusivity
+   before mutation, with upgrade guidance. Never advertise an exclusive
+   result or infer new behavior from an old server's missing capability.
+4. After upgrade, restart and concurrent-use tests, #5845 removes acquisition,
+   release, reconstruction and consistency checks, not historical decoding.
+   No schema change in this sequence. Defer retired storage removal to a
+   separately reviewed necessary migration.
+
+Do not run mixed writers against the same state. Before downgrade, stop
+admissions, drain executions and verify selections, tasks, pending operations
+and old-version compatibility offline. Stale rows cannot reestablish the old
+invariant. If compatibility is unproven, use a verified pre-cutover backup
+with explicit data-loss review or fix forward, not an in-place binary swap.
 
 ## Design
 
@@ -98,7 +185,7 @@ the registrar is historical provenance, not a grant to a later agent with
 the same name. Only a runtime-created linked checkout registered by the
 deleted incarnation can qualify. Under the root cleanup lease, verify the
 original generation, repository, Git inventory and administration directory,
-exclusive use, no occupancy, cleanliness and lock state. Persist an exact
+absence of live use, cleanliness and lock state. Persist an exact
 generation intent and recheck before ordinary `git worktree remove`; keep
 the branch. Never force or recursively delete. A crash with an outstanding
 intent is not permission to repeat Git: reconcile only with matching evidence
@@ -112,7 +199,7 @@ directories and branch or detached state. A rebuild before the call is allowed;
 missing or conflicting historical generation evidence is not a veto. An
 archived ID returns `already_removed` and never follows a reused path.
 
-Preflight checks occupancy, lock, cleanliness, `return_to` and branch policy
+Preflight checks usage, lock, cleanliness, `return_to` and branch policy
 before switching away. Directory handles pin the current instance across the
 switch and cleanup lease. Recheck identity, HEAD and safety conditions under
 the lease and again after persisting an `explicit:` operation ID. This ID is
@@ -138,7 +225,7 @@ archive an unproven historical registration.
 For an original task Stop, retiring the child identity is not sufficient to
 remove its checkout. Under the root cleanup lease, the same Stop must also
 prove that the original child exited before it can detach that child's exact
-projection and release its occupancy. A child already retired by another
+projection. A child already retired by another
 operation does not supply that proof; other live references still block
 removal.
 
@@ -151,9 +238,7 @@ file-resolution surfaces.
 Operator reconciliation is a separate, workspace-ID-scoped command. Preview
 does not write; apply takes the root's cleanup lease, rechecks fresh checkout
 and Git absence plus live references, and only archives registrations.
-Applied batches have an audit trail. Occupancies are not treated as expired:
-release requires a terminal holder and no live references, proven in the same
-transaction as the audited release.
+Applied batches have an audit trail. Elapsed time never proves a user exited.
 Removal and reconciliation also block on legacy sessions and nonterminal
 tasks that name the checkout or a descendant by path. A path protects a
 checkout from cleanup but cannot prove a registration match for an exemption.
@@ -186,7 +271,7 @@ exit-0-without-double-absence outcome preserves `intent_at`, settles as
 `removal_unconfirmed`, and never blindly replays `git worktree remove` (nor
 does an explicit resource retry clear a previously recorded `intent_at`). A
 recreated agent with the same ID never inherits old-incarnation worktree
-registrations, authorizations, or occupancies.
+registrations, authorizations, or active selections.
 
 If the active worktree root itself is missing, the scheduler may switch the
 agent to its own AgentHome without requiring repository identity evidence.
@@ -196,7 +281,7 @@ rechecks the binding, absence, AgentHome availability, and live execution,
 task, and claim evidence at commit. A historical interjection or a settled
 claim is not live work. A missing cwd beneath an existing worktree, an
 unreadable path, or uncertain claim evidence does not authorize fallback.
-The switch releases only the holder's matching occupancy; it neither archives
+The switch changes only the holder's selection; it neither archives
 the original root nor changes Git, registry generation, or cleanup rules.
 
 A `caller_admitted` result is historical for this check only if its activation

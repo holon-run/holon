@@ -145,6 +145,51 @@ deduplicates across repeated scans. Names such as `tmp_child_*` are never
 evidence. Terminal `ActorInvocation` tasks with `retain`, including reusable
 `InvokeAgent(new_subagent)` children, remain active.
 
+## Workspace handoff without occupancy
+
+This is the #5839 target for #5843. It replaces the global candidate scan,
+occupancy-based association and release requirements in the older Workspace
+procedures below. Preserve their historical formats and scoped recovery
+receipts; do not make those procedures prerequisites for new handoffs.
+See [usage and access](./workspace-execution-root-registry.md#usage-and-access).
+
+Stop (#5836) persists the scheduling fence independently of occupancy and
+requests interruption. Report unconfirmed exits separately. A stopped
+schedule, cleared binding or missing directory is never proof of exit.
+
+For deletion, start from the original job and target incarnation. Resolve
+current bindings, grants (including passive access), task and execution
+references, and owned or already handed-off resources by target. Verify that
+all access paths are covered. An unrelated malformed historical row must
+not fail the job. A missing lookup is not proof of no grants: if a complete
+target lookup cannot be established, stop at the revocation boundary rather
+than skipping an authority source. Do not decode every agent's root and
+occupancy history on the normal path.
+
+1. Fence admissions and verify settlement. If exit, revocation or protection
+   against same-ID inheritance cannot be established, park the original job
+   in `needs_attention` with the missing evidence. Do not revoke a peer.
+2. In the existing handoff transaction revoke only the target's authority,
+   record unresolved resources as retained, audit and commit the handoff
+   marker last. A stale occupancy is neither an entitlement nor a veto.
+   Record ambiguity without choosing a checkout by path, granting removal
+   rights or scheduling automatic disposal. Failed recording rolls back
+   revocation and the marker together.
+3. Complete the remaining identity phases normally. Distinguish identity
+   completion, retained resources, registry archival and proven physical
+   removal. Only the separate disposal path can report physical removal.
+   A leftover resource never reopens a completed identity.
+
+For existing stops, inspect one `deletion_id` read-only first. Recheck that
+job, incarnation, policy, phase and evidence on explicit resume. Reuse an
+existing handoff only after checking revocation; repeated resume or restart
+must not duplicate receipts, resources or audit events. A job blocked solely
+by old occupancy may proceed if these checks pass. Missing worktrees need
+not be archived to finish revocation. Keep incompatible unversioned jobs on
+their explicit migration path; never silently change policy. An upgrade or
+recheck does not enqueue bulk retries, invoke Git removal or clear a pending
+removal intent.
+
 ## Coordinator Ownership and Retry
 
 One daemon-owned coordinator is the only normal executor of deletion jobs.
@@ -182,6 +227,9 @@ terminal_invariant`; a retryable failure that reaches
 retry_budget_exhausted`. Both leave `next_attempt_at` empty and keep
 `last_error` to one actionable layer plus the root cause, without repeating a
 context that nested assertion layers already added.
+
+The following legacy Workspace procedures describe pre-#5843 evidence and
+explicit historical repair, not live usage or authority after cutover.
 
 For unversioned jobs, dirty, foreign, or shared worktrees and a workspace root held by another agent
 carry the same marker: the Workspace phase cannot clear them by retrying, so
@@ -919,15 +967,14 @@ infer a policy from the job phase, identity revision, or daemon version.
 Identity deletion proves that the old identity has lost access and that
 unresolved external resources are durably recorded; it does not require
 repairing or reclaiming every Workspace before identity deletion completes.
-Workspace evaluates all association sources for the original job and target
-incarnation—including roots associated by occupancy alone—before mutating any
-state:
+Evaluate current associations for the original job and target incarnation
+before mutation, as defined in [Workspace handoff without occupancy](#workspace-handoff-without-occupancy):
 
 | Verifiable evidence | Identity deletion | Resource & observable outcome |
 | --- | --- | --- |
-| Released, semantically consistent (canonical or #5597 legacy UTC `released_at` matching column/payload parity), proven unrelated historical occupancy (`released_at < job.created_at`) or proven unrelated root | Continue | Counted in minimal handoff audit without rewriting history; mere presence of `released_at` (for example `released_at >= job.created_at`) never excludes current-incarnation association |
+| History only, including occupancy without current authority or use | Continue | No release or repair of historical records required |
 | Shared, dirty, or unclear-ownership root where target exit is confirmed, revocation succeeds, and generational isolation is proven | Continue after durable handoff | Preserved untouched with structured `reason`, `evidence_basis`, and allowed `next_step`; other holders stay untouched; retention grants no deletion authority |
-| Active execution remains, active holders cannot be distinguished (for example undecodable/mismatched occupancy or unproven active occupancy incarnation), or revocation / same-ID new-incarnation non-inheritance cannot be proven | Park at safety boundary (`needs_attention`), listing missing evidence and next step | No speculative release, no mutation of other holders' occupancies, no destructive operation |
+| Exit, isolation of the target's current grants, revocation or same-ID non-inheritance cannot be proven | Park at safety boundary (`needs_attention`), listing missing evidence and next step | No speculative release, mutation of peers or destructive operation |
 | Failure writing revocation, pending/retained `deletion_resources`, minimal handoff audit, or `handed_off_at` | Roll back the handoff transaction; do not advance phase or report `Completed` | Classify error to retry or park on the original job; never delegate revocation to the resource worker |
 
 #### Handoff transaction and crash recovery
@@ -935,11 +982,11 @@ state:
 1. Fence old-incarnation admission and confirm target exit first. Inside one
    SQLite transaction, re-verify the original job, incarnation, settlement
    proof, and holding evidence; revoke target bindings, passive projections,
-   `authorized_agent_ids`, and current-incarnation occupancies; write pending
+   and target grants in `authorized_agent_ids`; write pending
    or retained `deletion_resources` rows with structured `evidence_basis`;
    append a minimal content-free `agent_deletion_workspace_handed_off` audit
-   event (including counts of released occupancies, handed-off resources, and
-   counted unrelated history—never path snapshots, file contents, or Git
+   event (including revocations and handed-off resources, without scanning
+   unrelated history—never path snapshots, file contents, or Git
    output); re-verify every admission path no longer grants old authority; and
    set `deletion_handoffs.handed_off_at` last. A conflict-retention record
    alone is never revocation proof and never widens existing explicit

@@ -15,6 +15,9 @@ superseded_by:
 > [`Agent Workspace Tool Surface`](./agent-workspace-tool-surface.md), which
 > separates binding, activation, and worktree-artifact lifecycle and keeps
 > `UseWorkspace` only as a compatibility alias.
+> The occupancy and release rules below are historical. See the
+> [execution root registry](./workspace-execution-root-registry.md#usage-and-access)
+> for the replacement contract and staged removal of write exclusion (#5839).
 
 ## Summary
 
