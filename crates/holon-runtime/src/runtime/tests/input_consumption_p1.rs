@@ -5165,13 +5165,17 @@ fn legacy_recovery_home_with_current_upgrade(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        // The schema-89 copy has no qualification tables. Post-cutover
-        // sentinels would suppress the original migration's one-time capture.
-        let historical_rows = if table == "runtime_metadata" {
-            " WHERE key NOT IN ('episode_continuity/v1/upgrade_boundary', \
-              'input_evidence/v1/fixed_upgrade')"
-        } else {
-            ""
+        // The schema-89 copy has no qualification tables or post-v89 native
+        // birth sequences. Post-cutover sentinels would suppress the original
+        // migration's one-time capture, and post-v152 collapsed birth keys
+        // (`<agent_id>`) are invalid pre-v152 input.
+        let historical_rows = match table.as_str() {
+            "runtime_metadata" => {
+                " WHERE key NOT IN ('episode_continuity/v1/upgrade_boundary', \
+                  'input_evidence/v1/fixed_upgrade')"
+            }
+            "runtime_sequences" => " WHERE domain NOT IN ('input_evidence_birth', 'task_birth')",
+            _ => "",
         };
         tx.execute_batch(&format!(
             "INSERT OR REPLACE INTO main.\"{table}\" ({columns})
@@ -5547,10 +5551,15 @@ async fn p1_recovery_rejects_missing_or_foreign_snapshot_admission() {
                     "message_agent" => {
                         let message = attachment_message.as_mut().unwrap();
                         message.agent_id = "foreign-agent".into();
+                        let payload = serde_json::to_string(&message)?;
+                        // Update the Message body version token (`content_hash`) so
+                        // `VersionedEvidenceCache` misses and reloads the foreign payload.
+                        let content_hash = crate::runtime_db::evidence::content_hash(&payload);
                         assert_eq!(
                             tx.execute(
-                                "UPDATE messages SET payload_json = ?1 WHERE evidence_id = ?2",
-                                rusqlite::params![serde_json::to_string(&message)?, second],
+                                "UPDATE messages SET payload_json = ?1, content_hash = ?2
+                                 WHERE evidence_id = ?3",
+                                rusqlite::params![payload, content_hash, second],
                             )?,
                             1
                         );
