@@ -4413,11 +4413,28 @@ export interface components {
                     attempts: number;
                     /** @default false */
                     cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
                     /** Format: date-time */
                     completed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
                     /** Format: uint64 */
                     expected_identity_revision: number;
                     failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -4434,6 +4451,10 @@ export interface components {
                             incarnation: number;
                         }[];
                         cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
                         /** @description Trusted control-plane principal derived strictly from control admission. */
                         control_principal: string;
                         /**
@@ -4685,11 +4706,28 @@ export interface components {
                 attempts: number;
                 /** @default false */
                 cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -4706,6 +4744,10 @@ export interface components {
                         incarnation: number;
                     }[];
                     cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
                     /** @description Trusted control-plane principal derived strictly from control admission. */
                     control_principal: string;
                     /**
@@ -4922,6 +4964,10 @@ export interface components {
                         incarnation: number;
                     }[];
                     cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
                     /** @description Trusted control-plane principal derived strictly from control admission. */
                     control_principal: string;
                     /**
@@ -4996,11 +5042,28 @@ export interface components {
                     attempts: number;
                     /** @default false */
                     cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
                     /** Format: date-time */
                     completed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
                     /** Format: uint64 */
                     expected_identity_revision: number;
                     failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -5017,6 +5080,10 @@ export interface components {
                             incarnation: number;
                         }[];
                         cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
                         /** @description Trusted control-plane principal derived strictly from control admission. */
                         control_principal: string;
                         /**
@@ -5431,11 +5498,28 @@ export interface components {
                 attempts: number;
                 /** @default false */
                 cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -5452,6 +5536,10 @@ export interface components {
                         incarnation: number;
                     }[];
                     cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
                     /** @description Trusted control-plane principal derived strictly from control admission. */
                     control_principal: string;
                     /**
@@ -5700,11 +5788,28 @@ export interface components {
                 attempts: number;
                 /** @default false */
                 cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -5721,6 +5826,10 @@ export interface components {
                         incarnation: number;
                     }[];
                     cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
                     /** @description Trusted control-plane principal derived strictly from control admission. */
                     control_principal: string;
                     /**
@@ -5911,6 +6020,8 @@ export interface components {
                 } | null;
             };
             ok: boolean;
+            /** @enum {string|null} */
+            outcome?: "accepted" | "completed" | null;
             /** @description Content-free summary for an already authorized deletion receipt. */
             resources?: {
                 /** Format: uint64 */
@@ -5977,11 +6088,28 @@ export interface components {
                 attempts: number;
                 /** @default false */
                 cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -5998,6 +6126,10 @@ export interface components {
                         incarnation: number;
                     }[];
                     cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
                     /** @description Trusted control-plane principal derived strictly from control admission. */
                     control_principal: string;
                     /**
@@ -6187,6 +6319,8 @@ export interface components {
                     stopped_at: string;
                 } | null;
             } | null;
+            /** @enum {string|null} */
+            outcome?: "accepted" | "completed" | null;
             /** @description Content-free summary for an already authorized deletion receipt. */
             resources?: {
                 /** Format: uint64 */
@@ -6407,11 +6541,28 @@ export interface components {
                 attempts: number;
                 /** @default false */
                 cascade_supervised_children: boolean;
+                /** @description Resource dispositions, independent of the identity's deletion status. */
+                cleanup_deferred?: string[];
                 /** Format: date-time */
                 completed_at?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 deletion_id: string;
+                execution_blockers?: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -6428,6 +6579,10 @@ export interface components {
                         incarnation: number;
                     }[];
                     cascade_supervised_children: boolean;
+                    /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                    command_leases?: {
+                        [key: string]: string;
+                    };
                     /** @description Trusted control-plane principal derived strictly from control admission. */
                     control_principal: string;
                     /**
@@ -11678,7 +11833,7 @@ export interface components {
                     attempt_id?: string | null;
                     /** Format: uint64 */
                     incarnation: number;
-                    /** @description `live_run`, `live_command_task`, `stale_or_unproven_execution`, or `runtime_exiting`. */
+                    /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
                     kind: string;
                     message: string;
                     /** @default [] */
@@ -11714,11 +11869,28 @@ export interface components {
                     attempts: number;
                     /** @default false */
                     cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
                     /** Format: date-time */
                     completed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
                     /** Format: uint64 */
                     expected_identity_revision: number;
                     failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -11735,6 +11907,10 @@ export interface components {
                             incarnation: number;
                         }[];
                         cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
                         /** @description Trusted control-plane principal derived strictly from control admission. */
                         control_principal: string;
                         /**
@@ -14154,11 +14330,28 @@ export interface components {
                     attempts: number;
                     /** @default false */
                     cascade_supervised_children: boolean;
+                    /** @description Resource dispositions, independent of the identity's deletion status. */
+                    cleanup_deferred?: string[];
                     /** Format: date-time */
                     completed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     deletion_id: string;
+                    execution_blockers?: {
+                        agent_id: string;
+                        attempt_id?: string | null;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** @description `live_execution`, `stale_projection`, or `unknown_execution`. */
+                        kind: string;
+                        message: string;
+                        /** @default [] */
+                        recovery_steps: string[];
+                        run_id?: string | null;
+                        task_id?: string | null;
+                        task_status?: string | null;
+                        turn_id?: string | null;
+                    }[];
                     /** Format: uint64 */
                     expected_identity_revision: number;
                     failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
@@ -14175,6 +14368,10 @@ export interface components {
                             incarnation: number;
                         }[];
                         cascade_supervised_children: boolean;
+                        /** @description Original command monitor leases that must prove exit before advancing Fence. */
+                        command_leases?: {
+                            [key: string]: string;
+                        };
                         /** @description Trusted control-plane principal derived strictly from control admission. */
                         control_principal: string;
                         /**
