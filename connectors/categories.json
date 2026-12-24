@@ -45,33 +45,118 @@
     }
   ],
   "defaults": {
-    "agentinbox-email-mcp": ["communication"],
-    "agentinbox-feishu-mcp": ["communication", "productivity"],
-    "agentinbox-github-mcp": ["developer-tools"],
-    "agentinbox-telegram-mcp": ["communication"],
-    "billing": ["business"],
-    "bitget-public": ["finance"],
-    "blockscout": ["blockchain"],
-    "bybit-public": ["finance"],
-    "chainbase": ["blockchain"],
-    "chrome-devtools-mcp": ["developer-tools"],
-    "coinapi": ["finance"],
-    "coingecko": ["finance"],
-    "context7-mcp": ["developer-tools"],
-    "defillama": ["finance", "blockchain"],
-    "defillama-prices": ["finance"],
-    "defillama-yields": ["finance", "blockchain"],
-    "dexscreener": ["finance", "blockchain"],
-    "goldrush-mcp": ["blockchain"],
-    "helius": ["blockchain"],
-    "kraken-public": ["finance"],
-    "kucoin-public": ["finance"],
-    "matrix": ["communication"],
-    "mempool-space": ["blockchain"],
-    "moralis": ["blockchain"],
-    "nodit": ["blockchain"],
-    "playwright-mcp": ["developer-tools"],
-    "slack": ["communication", "productivity"],
-    "upbit-public": ["finance"]
+    "agentinbox-email-mcp": [
+      "communication"
+    ],
+    "agentinbox-feishu-mcp": [
+      "communication",
+      "productivity"
+    ],
+    "agentinbox-github-mcp": [
+      "developer-tools"
+    ],
+    "agentinbox-telegram-mcp": [
+      "communication"
+    ],
+    "billing": [
+      "business"
+    ],
+    "bitget-public": [
+      "finance"
+    ],
+    "blockscout": [
+      "blockchain"
+    ],
+    "bybit-public": [
+      "finance"
+    ],
+    "chainbase": [
+      "blockchain"
+    ],
+    "chrome-devtools-mcp": [
+      "developer-tools"
+    ],
+    "coinapi": [
+      "finance"
+    ],
+    "coingecko": [
+      "finance"
+    ],
+    "context7-mcp": [
+      "developer-tools"
+    ],
+    "defillama": [
+      "finance",
+      "blockchain"
+    ],
+    "defillama-prices": [
+      "finance"
+    ],
+    "defillama-yields": [
+      "finance",
+      "blockchain"
+    ],
+    "dexscreener": [
+      "finance",
+      "blockchain"
+    ],
+    "goldrush-mcp": [
+      "blockchain"
+    ],
+    "helius": [
+      "blockchain"
+    ],
+    "kraken-public": [
+      "finance"
+    ],
+    "kucoin-public": [
+      "finance"
+    ],
+    "matrix": [
+      "communication"
+    ],
+    "mempool-space": [
+      "blockchain"
+    ],
+    "moralis": [
+      "blockchain"
+    ],
+    "nodit": [
+      "blockchain"
+    ],
+    "playwright-mcp": [
+      "developer-tools"
+    ],
+    "slack": [
+      "communication",
+      "productivity"
+    ],
+    "upbit-public": [
+      "finance"
+    ],
+    "crypto-com-mcp": [
+      "finance"
+    ],
+    "deepwiki-mcp": [
+      "developer-tools"
+    ],
+    "etherscan-mcp": [
+      "blockchain"
+    ],
+    "ethereum-jsonrpc": [
+      "blockchain"
+    ],
+    "hive-mcp": [
+      "blockchain"
+    ],
+    "lifi-mcp": [
+      "blockchain"
+    ],
+    "near-jsonrpc": [
+      "blockchain"
+    ],
+    "okx-mcp": [
+      "blockchain"
+    ]
   }
 }

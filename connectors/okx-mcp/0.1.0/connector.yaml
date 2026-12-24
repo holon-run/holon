@@ -1,0 +1,17 @@
+formatVersion: 1
+id: okx-mcp
+version: 0.1.0
+name: OKX Onchainos MCP
+summary: Multichain wallet balances, DEX aggregator quotes, token prices and swap transactions through the official OKX Onchainos MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://web3.okx.com/api/v1/onchainos-mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

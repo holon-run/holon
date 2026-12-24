@@ -1,0 +1,17 @@
+formatVersion: 1
+id: lifi-mcp
+version: 0.1.0
+name: LI.FI MCP
+summary: Cross-chain swap quotes, chain/token catalogs, gas prices and earn portfolios through the official LI.FI MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp.li.quest/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

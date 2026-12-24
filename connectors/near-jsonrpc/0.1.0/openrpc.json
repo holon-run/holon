@@ -1,0 +1,154 @@
+{
+  "openrpc": "1.2.6",
+  "info": {
+    "title": "NEAR JSON-RPC",
+    "version": "1.0.0",
+    "description": "Read-only JSON-RPC methods verified against the locked endpoint."
+  },
+  "servers": [
+    {
+      "name": "default",
+      "url": "https://free.rpc.fastnear.com"
+    }
+  ],
+  "methods": [
+    {
+      "name": "status",
+      "summary": "Node status",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "health",
+      "summary": "Node health",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "block",
+      "summary": "Block details",
+      "params": [
+        {
+          "name": "block_id",
+          "description": "Block height or hash",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "query",
+      "summary": "Query result",
+      "params": [
+        {
+          "name": "request_type",
+          "description": "Query type such as view_account or call_function",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "finality",
+          "description": "Finality mode",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "account_id",
+          "description": "Account to query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "keys",
+          "description": "Access key list",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "method_name",
+          "description": "Contract method",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "args_base64",
+          "description": "Base64 arguments",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "gas_price",
+      "summary": "Gas price",
+      "params": [
+        {
+          "name": "block_id",
+          "description": "Block height or hash",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "validators",
+      "summary": "Validator set",
+      "params": [
+        {
+          "name": "epoch_id",
+          "description": "Epoch ID hex",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "block_id",
+          "description": "Block height or hash",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    }
+  ]
+}

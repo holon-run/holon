@@ -1,0 +1,15 @@
+formatVersion: 1
+id: ethereum-jsonrpc
+version: 0.1.0
+name: Ethereum JSON-RPC
+summary: Read-only Ethereum mainnet chain queries through a public Ethereum JSON-RPC endpoint.
+description: README.md
+protocol: jsonrpc
+baseUrl: https://ethereum-rpc.publicnode.com
+apiSchema: openrpc.json
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - jsonrpc
