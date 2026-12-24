@@ -46,6 +46,10 @@ async fn agent_message_wait_preserves_caller_attribution_with_late_status() {
             peer_release: Notify::new(),
         });
         config.default_agent_id = "default".into();
+        // The test runner may itself be hosted with HOLON_AGENT_ID set, which
+        // would mark this synthetic default as explicitly configured and fail
+        // lookup.
+        config.default_agent_explicitly_configured = false;
         let host = RuntimeHost::new_with_provider(config, provider.clone()).unwrap();
         let parent = host.default_runtime().await.unwrap();
         parent
@@ -974,6 +978,11 @@ async fn cancelling_agent_message_wait_does_not_stop_the_target_or_late_messages
     write_test_model_config(_home.path());
     let mut config = AppConfig::load_with_home(Some(_home.path().to_path_buf())).unwrap();
     config.user_home_dir = Some(_home.path().to_path_buf());
+    // The test runner may itself be hosted with HOLON_AGENT_ID set, which
+    // would mark this synthetic default as explicitly configured and fail
+    // lookup.
+    config.default_agent_id = "default".into();
+    config.default_agent_explicitly_configured = false;
     let provider = Arc::new(PendingTarget {
         started: Notify::new(),
     });

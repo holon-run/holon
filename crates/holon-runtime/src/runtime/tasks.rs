@@ -801,7 +801,7 @@ impl RuntimeHandle {
         let control_lease = self.inner.control_cancellations.task(&task_record);
         let control_lease_for_cleanup = control_lease.clone();
         let mut task_handles = self.inner.task_handles.lock().await;
-        let handle = tokio::spawn(async move {
+        let monitor = async move {
             let _ = runtime
                 .monitor_agent_message_wait(
                     task_record,
@@ -815,7 +815,11 @@ impl RuntimeHandle {
             runtime
                 .release_completed_task_handle_exact(&task_id, control_lease_for_cleanup.lease_id())
                 .await;
-        });
+        };
+        // The host (group d) message-wait retry tests capture the spawned monitor's logs.
+        #[cfg(all(test, holon_lib_test_shard = "d"))]
+        let monitor = tracing::instrument::WithSubscriber::with_current_subscriber(monitor);
+        let handle = tokio::spawn(monitor);
         control_lease.attach(handle);
         task_handles.insert(
             queued_task.id.clone(),
@@ -828,8 +832,30 @@ impl RuntimeHandle {
 
     #[cfg(test)]
     pub(crate) async fn abort_async_task_monitor_for_test(&self, task_id: &str) {
-        let handle = self.inner.task_handles.lock().await.remove(task_id);
-        let Some(command_task::ManagedTaskHandle::Async(handle)) = handle else {
+        // The durable task record can become visible before the monitor spawn
+        // finishes its handle registration under load; poll for the handle with a
+        // hang-protection budget instead of panicking on the first miss (#5811).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let handle = loop {
+            let handle = self.inner.task_handles.lock().await.remove(task_id);
+            match handle {
+                Some(handle) => break handle,
+                None if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                None => {
+                    let record = self.task_record(task_id).await;
+                    let keys = {
+                        let handles = self.inner.task_handles.lock().await;
+                        handles.keys().take(12).cloned().collect::<Vec<_>>()
+                    };
+                    panic!(
+                        "expected async task monitor for {task_id}; record={record:?} live_handles={keys:?}"
+                    );
+                }
+            }
+        };
+        let command_task::ManagedTaskHandle::Async(handle) = handle else {
             panic!("expected async task monitor for {task_id}");
         };
         handle.abort();

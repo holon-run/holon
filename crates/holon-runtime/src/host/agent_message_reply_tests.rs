@@ -137,6 +137,9 @@ async fn reply_gate_host(
     let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     config.default_agent_id = "default".into();
+    // The test runner may itself be hosted with HOLON_AGENT_ID set, which would
+    // mark this synthetic default as explicitly configured and fail lookup.
+    config.default_agent_explicitly_configured = false;
     let provider = Arc::new(ReplyGateProvider {
         first: AtomicBool::new(false),
         started: Notify::new(),
@@ -569,6 +572,7 @@ async fn agent_message_wait_recovery_keeps_deadline_and_does_not_resend() {
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn agent_message_wait_retries_outbox_read_and_terminal_commit_without_synthetic_failure() {
+    use tracing::instrument::WithSubscriber;
     let (_home, host, parent, peer, gate, receipt) =
         reply_gate_fixture(0, "durable answer after storage repair", false).await;
     let task = parent
@@ -601,11 +605,29 @@ async fn agent_message_wait_retries_outbox_read_and_terminal_commit_without_synt
             Ok(original)
         })
         .unwrap();
+    // Recover the wait under a captured subscriber so the monitor's retry
+    // warnings become events the test can wait for instead of fixed
+    // wall-clock sleeps (#5800).
+    let logs = Arc::new(InvocationDiagnosticLog::default());
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.clone())
+        .finish();
     parent
         .recover_supervised_child_tasks(vec![task.clone()])
+        .with_subscriber(subscriber)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The recovered monitor fails the outbox read on the corrupted reply and
+    // retries it instead of converging the wait as failed.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !logs.text().contains("message wait reply read failed; retrying") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("recovered monitor must retry the corrupted outbox read");
     assert_eq!(reply_result_count(&host, &task.id), 0);
     assert_eq!(
         parent
@@ -625,7 +647,16 @@ async fn agent_message_wait_retries_outbox_read_and_terminal_commit_without_synt
             Ok(())
         })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // With the reply payload repaired, the read retry succeeds and the fixture
+    // trigger blocks the terminal commit, so the monitor retries the commit
+    // while the durable task stays untouched.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !logs.text().contains("message wait result commit failed; retrying") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("recovered monitor must retry the blocked terminal commit");
     assert_eq!(reply_result_count(&host, &task.id), 0);
     assert_eq!(
         parent
