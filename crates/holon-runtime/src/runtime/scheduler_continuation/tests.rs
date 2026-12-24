@@ -2646,6 +2646,201 @@ async fn run_loop_suppresses_continue_active_across_idle_boundaries_with_and_wit
     );
 }
 
+struct ClearBlockerThenContinueScriptedProvider {
+    work_item_id: String,
+    calls: tokio::sync::Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl crate::provider::AgentProvider for ClearBlockerThenContinueScriptedProvider {
+    async fn complete_turn(
+        &self,
+        _request: crate::provider::ProviderTurnRequest,
+    ) -> Result<crate::provider::ProviderTurnResponse> {
+        let mut calls = self.calls.lock().await;
+        *calls += 1;
+        let blocks = match *calls {
+            // Wake turn: clear the external wait via PickWorkItem(clear_blocker=true),
+            // then end the wake turn with a non-final acknowledgement brief.
+            1 => vec![crate::provider::ModelBlock::ToolUse {
+                id: "pick-unblock-1".into(),
+                name: crate::tool::names::PICK_WORK_ITEM.into(),
+                input: serde_json::json!({
+                    "work_item_id": self.work_item_id,
+                    "clear_blocker": true,
+                    "reason": "external inbox wake received"
+                }),
+                kind: crate::provider::ModelToolCallKind::Function,
+                provider_data: None,
+            }],
+            2 => vec![crate::provider::ModelBlock::Text {
+                text: "Resumed waiting WorkItem after external inbox wake.".into(),
+            }],
+            // Independent continue_active continuation turn: returns a plain result
+            // brief without WaitFor or todo progress; must not trigger a second loop.
+            _ => vec![crate::provider::ModelBlock::Text {
+                text: "Continuation turn checked status with no new progress.".into(),
+            }],
+        };
+        Ok(crate::provider::ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks,
+            stop_reason: None,
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_loop_resumes_continue_active_after_pick_work_item_clear_blocker_then_suppresses_no_progress(
+) {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let probe = RuntimeHandle::new_with_clock(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(StubProvider::new("unused")),
+        "default".into(),
+        ContextConfig::default(),
+        Arc::new(crate::runtime::clock::SystemClock),
+    )
+    .unwrap();
+    let work = probe
+        .create_work_item(
+            "external wait resume work item".into(),
+            None,
+            None,
+            vec![
+                TodoItem {
+                    text: "external-wait".into(),
+                    state: TodoItemState::Pending,
+                },
+                TodoItem {
+                    text: "external-complete".into(),
+                    state: TodoItemState::Pending,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    probe.pick_work_item(work.id.clone()).await.unwrap();
+    probe
+        .register_wait_for(
+            "default",
+            Some(work.id.clone()),
+            WaitForWakeKind::External,
+            Some("docker-e2e:resume".into()),
+            "waiting for external inbox wake".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(probe);
+
+    let provider = Arc::new(ClearBlockerThenContinueScriptedProvider {
+        work_item_id: work.id.clone(),
+        calls: tokio::sync::Mutex::new(0),
+    });
+    let runtime = RuntimeHandle::new_with_clock(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider.clone(),
+        "default".into(),
+        ContextConfig::default(),
+        Arc::new(crate::runtime::clock::SystemClock),
+    )
+    .unwrap();
+
+    let runtime_task = tokio::spawn(runtime.clone().run());
+
+    // Deliver an agent-bound wake hint (like external inbox wake) while the WorkItem is waiting.
+    let mut wake_msg = MessageEnvelope::new(
+        "default",
+        MessageKind::SystemTick,
+        MessageOrigin::System {
+            subsystem: "wake_hint".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "wake hint: external inbox wake".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::RuntimeSystem,
+        AdmissionContext::RuntimeOwned,
+    );
+    wake_msg.metadata = Some(serde_json::json!({
+        "wake_hint": {
+            "idempotency_key": "wake_hint:test:external_resume",
+            "reason": "inbox wake: external event",
+            "source": "inbox_wake_bridge"
+        }
+    }));
+    runtime.enqueue(wake_msg).await.unwrap();
+
+    // Expect 2 calls for the wake turn (PickWorkItem + ack brief) plus 1 call for
+    // the independent continue_active continuation turn = 3 calls total.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let state = runtime.agent_state().await.unwrap();
+            let calls = *provider.calls.lock().await;
+            if calls >= 3 && state.current_run_id.is_none() && state.status == AgentStatus::Asleep {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("clearing a blocker via PickWorkItem must allow the independent continue_active turn");
+
+    // Once the continuation turn itself ends with a result brief and no progress,
+    // repeated idle wakeups must suppress further continue_active ticks.
+    for _ in 0..3 {
+        runtime.inner.notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        *provider.calls.lock().await,
+        3,
+        "after the independent continuation turn emits a no-progress result brief, continue_active must suppress"
+    );
+
+    runtime_task.abort();
+
+    let events = runtime.storage().read_recent_events(200).unwrap();
+    let continue_active_ticks = events
+        .iter()
+        .filter(|event| {
+            event.kind == "system_tick_emitted"
+                && event.data["subsystem"].as_str() == Some("work_queue")
+                && event.data["work_queue"]["reason"].as_str() == Some("continue_active")
+                && event.data["work_queue"]["work_item_id"].as_str() == Some(work.id.as_str())
+        })
+        .count();
+    assert_eq!(
+        continue_active_ticks, 1,
+        "expected exactly one independent continue_active tick after blocker clearance"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "system_tick_suppressed"
+                && event.data["reason"].as_str() == Some("no_new_signal_after_result_brief")
+                && event.data["work_item_id"].as_str() == Some(work.id.as_str())
+        }),
+        "post-continuation idle suppression must record no_new_signal_after_result_brief"
+    );
+}
+
 #[test]
 fn restart_ordering_no_tick_when_ineligible_status() {
     let test_runtime = test_runtime();

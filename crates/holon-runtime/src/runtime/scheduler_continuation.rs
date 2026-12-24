@@ -827,6 +827,15 @@ impl RuntimeHandle {
             return Ok(None);
         };
 
+        // A turn that explicitly unblocked or unwound this WorkItem via
+        // PickWorkItem(clear_blocker=true / continuation_resolved) emits an
+        // acknowledgement brief before the WorkItem's own continuation turn has
+        // run. Allow the independent continue_active turn; subsequent turns
+        // without blocker clearance still deduplicate normally.
+        if self.result_brief_turn_unblocked_work_item(result_brief, &work_item.id)? {
+            return Ok(None);
+        }
+
         if self.has_work_signal_after(
             work_item,
             result_brief.created_at,
@@ -837,6 +846,22 @@ impl RuntimeHandle {
         }
 
         Ok(Some(result_brief.id.clone()))
+    }
+
+    fn result_brief_turn_unblocked_work_item(
+        &self,
+        result_brief: &BriefRecord,
+        work_item_id: &str,
+    ) -> Result<bool> {
+        let Some(turn_id) = result_brief.turn_id.as_deref() else {
+            return Ok(false);
+        };
+        Ok(self
+            .inner
+            .storage
+            .read_recent_tool_executions(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT)?
+            .iter()
+            .any(|tool| is_blocker_clearing_pick_for_turn(tool, turn_id, work_item_id)))
     }
 
     fn duplicate_work_queue_tick_message_id(
@@ -939,13 +964,17 @@ impl RuntimeHandle {
         tasks: &super::resident_task::CapturedTasks,
     ) -> Result<bool> {
         let work_item_id = work_item.id.as_str();
-        let recent_events = self
-            .inner
-            .storage
-            .read_recent_events(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT)?;
+        let mut recent_events: Option<Vec<AuditEvent>> = None;
 
-        if self.work_item_updated_signal_after(work_item, anchor, &recent_events)? {
-            return Ok(true);
+        if work_item.updated_at > anchor {
+            let events = self
+                .inner
+                .storage
+                .read_recent_events(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT)?;
+            if self.work_item_updated_signal_after(work_item, anchor, &events)? {
+                return Ok(true);
+            }
+            recent_events = Some(events);
         }
 
         if self
@@ -985,6 +1014,13 @@ impl RuntimeHandle {
             return Ok(true);
         }
 
+        let recent_events = match recent_events {
+            Some(events) => events,
+            None => self
+                .inner
+                .storage
+                .read_recent_events(CONTINUE_ACTIVE_SIGNAL_SCAN_LIMIT)?,
+        };
         if recent_events
             .iter()
             .any(|event| event.kind == "runtime_error" && event.created_at > anchor)
@@ -1510,6 +1546,38 @@ fn latest_nonempty_result_brief_for_work_item<'a>(
                 && !brief.text.trim().is_empty()
         })
         .max_by_key(|brief| brief.created_at)
+}
+
+fn is_blocker_clearing_pick_for_turn(
+    tool: &crate::types::ToolExecutionRecord,
+    turn_id: &str,
+    work_item_id: &str,
+) -> bool {
+    if tool.tool_name != crate::tool::names::PICK_WORK_ITEM
+        || tool.status != crate::types::ToolExecutionStatus::Success
+        || tool.turn_id.as_deref() != Some(turn_id)
+    {
+        return false;
+    }
+    let result = tool
+        .output
+        .get("envelope")
+        .and_then(|envelope| envelope.get("result"));
+    let target_work_item_id = result
+        .and_then(|value| value.get("current_work_item_id"))
+        .and_then(serde_json::Value::as_str)
+        .or(tool.work_item_id.as_deref());
+    if target_work_item_id != Some(work_item_id) {
+        return false;
+    }
+    result
+        .and_then(|value| value.get("transition"))
+        .and_then(|value| value.get("blocker_cleared"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || result
+            .and_then(|value| value.get("continuation_resolved"))
+            .is_some_and(|value| !value.is_null())
 }
 
 fn is_work_item_written_after(
