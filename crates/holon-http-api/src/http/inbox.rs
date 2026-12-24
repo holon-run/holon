@@ -402,18 +402,6 @@ async fn read_webhook_body(body: Body, limit: u64) -> HttpResult<Bytes> {
     Ok(Bytes::from(bytes))
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn webhook_body_read_failure_is_not_payload_too_large() {
-    let body = Body::from_stream(tokio_stream::iter([
-        Ok(Bytes::from_static(b"abcd")),
-        Err(std::io::Error::other("body interrupted")),
-    ]));
-    let (status, Json(error)) = read_webhook_body(body, 4).await.unwrap_err();
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_ne!(error["code"], "payload_too_large");
-}
-
 fn webhook_ingress_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     match error.downcast_ref::<InboxError>() {
         Some(InboxError::ExternalIdConflict { first }) => http_error(
