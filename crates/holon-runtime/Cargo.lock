@@ -1762,14 +1762,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "fs2",
  "holon-config",
  "holon-domain",
  "holon-provider",
  "holon-storage",
+ "libc",
  "reqwest",
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "url",
 ]
@@ -1792,8 +1796,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "toml",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
