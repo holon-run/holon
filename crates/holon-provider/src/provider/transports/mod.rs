@@ -83,7 +83,7 @@ impl ProviderHttpClient {
     }
 }
 
-#[cfg(any(test, feature = "runtime-tests"))]
+#[cfg(test)]
 pub(super) fn build_http_client() -> Result<Client> {
     let timeouts = http_timeouts();
     build_provider_http_client(Some(timeouts.connect), timeouts.total)

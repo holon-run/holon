@@ -81,6 +81,7 @@ fn openai_runtime_config(base_url: String) -> ProviderRuntimeConfig {
             ..Default::default()
         },
         headers: Default::default(),
+        timeouts: Default::default(),
         credential: Some("test-openai-key".into()),
         credential_store_path: None,
         codex_home: None,

@@ -46,7 +46,7 @@ use crate::{
 };
 
 use super::super::budget::{effective_output_tokens, preview_context_retry};
-#[cfg(any(test, feature = "runtime-tests"))]
+#[cfg(test)]
 use super::build_http_client;
 use super::{
     build_oauth_http_client, read_error_response_body,
