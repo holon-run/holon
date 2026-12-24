@@ -220,7 +220,9 @@ but its target does not restrict HTTP reuse. It remains incompatible with
 non-HTTP consumers such as model providers, OAuth refresh and MCP.
 
 Before discovery and invocation the runtime checks the whole group, including
-static header conflicts. OpenAPI input parameters cannot shadow the mapping.
+static header conflicts. OpenAPI header parameters cannot shadow the mapping.
+An exact match for a declared query or path parameter may share a package
+header's name because its value is sent only in the URL.
 OpenAPI and OpenRPC discovery fetch anonymously; operation requests use one
 credential snapshot and the adapter's no-redirect origin guard. GraphQL
 introspection currently uses the authenticated client, so HTTP header groups

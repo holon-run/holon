@@ -151,7 +151,7 @@ fn openapi_catalog_checks_request_inputs_but_not_responses() {
         "parameters": {"Attachment": {"in": "formData", "type": "file"}},
     });
     for allowed in ["get:/public", "post:/data", "post:/text"] {
-        assert!(validate_openapi_operation(&document, allowed, &HashSet::new()).is_ok());
+        assert!(validate_openapi_operation(&document, allowed, &HashSet::new(), None).is_ok());
     }
     for denied in [
         "post:/files",
@@ -159,7 +159,7 @@ fn openapi_catalog_checks_request_inputs_but_not_responses() {
         "get:/authority",
         "trace:/debug",
     ] {
-        assert!(validate_openapi_operation(&document, denied, &HashSet::new()).is_err());
+        assert!(validate_openapi_operation(&document, denied, &HashSet::new(), None).is_err());
     }
 }
 

@@ -149,8 +149,8 @@ async fn mixed_manifest_headers_are_locked_and_sent_once_only_to_checked_operati
     let sink = TcpListener::bind("127.0.0.1:0").await?;
     let redirect = format!("http://{}/leak", sink.local_addr()?);
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let capture = get(move |headers: HeaderMap| async move {
-        sent.send(headers).unwrap();
+    let capture = get(move |uri: axum::http::Uri, headers: HeaderMap| async move {
+        sent.send((uri, headers)).unwrap();
         Json(json!({"ok":true}))
     });
     let other = Router::new().route("/leak", capture.clone());
@@ -178,9 +178,15 @@ async fn mixed_manifest_headers_are_locked_and_sent_once_only_to_checked_operati
     let op = json!({"responses":{"200":{"description":"OK"}}});
     let mut conflict = op.clone();
     conflict["parameters"] = param.clone();
+    let mut lookup = op.clone();
+    lookup["parameters"] = json!([{"$ref":"#/components/parameters/Lookup"}]);
     files[1].1 = serde_json::to_vec(
         &json!({"openapi":"3.0.3","info":{"title":"Fixture","version":"1"},
+        "components":{"parameters":{"Lookup":{"name":"authorization","in":"query",
+            "required":true,"schema":{"type":"string"}}}},
         "servers":[{"url":endpoint}],"paths":{"/users/me":{"get":op},"/read":{"get":op},
+        "/read/{notion-version}":{"parameters":[{"name":"notion-version","in":"path",
+            "required":true,"schema":{"type":"string"}}],"get":lookup},
         "/path":{"parameters":param,"get":op},"/operation":{"get":conflict},"/move":{"get":op}}}),
     )?;
     let mut index = billing_index();
@@ -212,9 +218,18 @@ async fn mixed_manifest_headers_are_locked_and_sent_once_only_to_checked_operati
             host.inner.mcp_host.credential_lock.clone(),
         )
     };
-    for tool in ["get:/users/me", "get:/read"] {
-        call(tool, json!({})).await?;
-        let actual = requests.try_recv()?;
+    for (tool, args, expected) in [
+        ("get:/users/me", json!({}), "/users/me"),
+        ("get:/read", json!({}), "/read"),
+        (
+            "get:/read/{notion-version}",
+            json!({"notion-version":"book","authorization":"lookup"}),
+            "/read/book?authorization=lookup",
+        ),
+    ] {
+        call(tool, args).await?;
+        let (uri, actual) = requests.try_recv()?;
+        assert_eq!(uri, expected);
         assert_eq!(actual.get_all("notion-version").iter().count(), 1);
         assert_eq!(actual["notion-version"], "2026-03-11");
         assert_eq!(actual.get_all("authorization").iter().count(), 1);
@@ -223,6 +238,12 @@ async fn mixed_manifest_headers_are_locked_and_sent_once_only_to_checked_operati
     assert!(call("get:/read", json!({"NOTION-version":"bad"}))
         .await
         .is_err());
+    assert!(call(
+        "get:/read/{notion-version}",
+        json!({"notion-version":"book","authorization":"lookup","Authorization":"bad"})
+    )
+    .await
+    .is_err());
     for tool in ["get:/path", "get:/operation", "get:/move"] {
         assert!(call(tool, json!({})).await.is_err());
     }
