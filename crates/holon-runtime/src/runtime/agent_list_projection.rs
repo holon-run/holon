@@ -235,15 +235,30 @@ impl AgentListProjection {
 
     pub(crate) fn workspace_execution_root_and_access<'a>(
         &'a self,
+        agent_id: &str,
         fallback_agent_home: &'a std::path::Path,
-    ) -> (&'a std::path::Path, crate::system::WorkspaceAccessMode) {
+    ) -> (
+        &'a std::path::Path,
+        Option<crate::system::WorkspaceAccessMode>,
+    ) {
         if let Some(entry) = self.workspace.as_ref() {
-            (entry.execution_root.as_path(), entry.access_mode)
-        } else {
+            let attached_ids = self
+                .attached_workspaces
+                .iter()
+                .map(|ws| ws.workspace_id.clone())
+                .collect::<Vec<_>>();
+            let effective = super::workspace::effective_access_for_active_entry(
+                agent_id,
+                &attached_ids,
+                Some(entry),
+                None,
+            );
             (
-                fallback_agent_home,
-                crate::system::WorkspaceAccessMode::ExclusiveWrite,
+                entry.execution_root.as_path(),
+                effective.to_legacy_access_mode(),
             )
+        } else {
+            (fallback_agent_home, None)
         }
     }
 

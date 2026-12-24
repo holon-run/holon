@@ -1,0 +1,1060 @@
+use super::*;
+use crate::{
+    config::AppConfig,
+    host_registry::RuntimeRegistry,
+    runtime::acp_model::state_execution_root_and_access,
+    runtime_db::RuntimeDb,
+    system::{
+        WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+        WorkspaceUsageIntent,
+    },
+    types::{
+        agent_home_workspace_id, ActiveWorkspaceEntry, AgentIdentityRecord, AgentKind,
+        AgentOwnership, AgentProfilePreset, AgentRegistryStatus, AgentState, AgentStatus,
+        AgentVisibility, ExecutionRootEntry, TaskKind, TaskRecord, TaskStatus,
+        WorkspaceOccupancyRecord, WorktreeArtifactMetadata, WorktreeGeneration, WorktreeProvenance,
+    },
+};
+use chrono::Utc;
+use rusqlite::params;
+use serde_json::json;
+use tempfile::tempdir;
+
+struct UsageFixture {
+    _home: tempfile::TempDir,
+    db: RuntimeDb,
+    registry: RuntimeRegistry,
+    ws_a: String,
+    ws_b: String,
+    root_a1: ExecutionRootEntry,
+    root_a2: ExecutionRootEntry,
+    root_b1: ExecutionRootEntry,
+}
+
+impl UsageFixture {
+    fn new() -> Self {
+        let home = tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+        )
+        .unwrap();
+        let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let db =
+            RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())
+                .unwrap();
+        let registry = RuntimeRegistry::new(config, db.clone()).unwrap();
+
+        let ws_a = "ws_usage_a".to_string();
+        let ws_b = "ws_usage_b".to_string();
+        let anchor_a = home.path().join("repo-a");
+        let anchor_b = home.path().join("repo-b");
+        let wt_a1 = home.path().join("repo-a-wt-1");
+        let wt_a2 = home.path().join("repo-a-wt-2");
+        let wt_b1 = home.path().join("repo-b-wt-1");
+        for dir in [&anchor_a, &anchor_b, &wt_a1, &wt_a2, &wt_b1] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        registry
+            .host_storage()
+            .append_workspace_entry(&WorkspaceEntry::new(
+                ws_a.clone(),
+                anchor_a.clone(),
+                Some("repo-a".into()),
+            ))
+            .unwrap();
+        registry
+            .host_storage()
+            .append_workspace_entry(&WorkspaceEntry::new(
+                ws_b.clone(),
+                anchor_b.clone(),
+                Some("repo-b".into()),
+            ))
+            .unwrap();
+
+        let now = Utc::now();
+        let root_a1 = make_worktree_root(&ws_a, "root_a1", &wt_a1, "gen_a1", now);
+        let root_a2 = make_worktree_root(&ws_a, "root_a2", &wt_a2, "gen_a2", now);
+        let root_b1 = make_worktree_root(&ws_b, "root_b1", &wt_b1, "gen_b1", now);
+        db.execution_root_entries().upsert(&root_a1).unwrap();
+        db.execution_root_entries().upsert(&root_a2).unwrap();
+        db.execution_root_entries().upsert(&root_b1).unwrap();
+
+        Self {
+            _home: home,
+            db,
+            registry,
+            ws_a,
+            ws_b,
+            root_a1,
+            root_a2,
+            root_b1,
+        }
+    }
+
+    fn upsert_identity(
+        &self,
+        agent_id: &str,
+        incarnation: u64,
+        visibility: AgentVisibility,
+        status: AgentRegistryStatus,
+    ) {
+        let mut record = AgentIdentityRecord::new(
+            agent_id.to_string(),
+            AgentKind::Named,
+            visibility,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        record.incarnation = incarnation;
+        record.status = status;
+        self.registry.append_agent_identity(&record).unwrap();
+    }
+
+    fn upsert_state(&self, state: &AgentState) {
+        self.db
+            .transaction(|tx| crate::runtime_db::evidence::upsert_agent_state_tx(tx, state))
+            .unwrap();
+    }
+
+    fn active_entry(
+        &self,
+        root: &ExecutionRootEntry,
+        access_mode: WorkspaceAccessMode,
+    ) -> ActiveWorkspaceEntry {
+        ActiveWorkspaceEntry {
+            workspace_id: root.workspace_id.clone(),
+            workspace_anchor: root.filesystem_path.clone(),
+            execution_root_id: root.execution_root_id.clone(),
+            execution_root: root.filesystem_path.clone(),
+            projection_kind: root.root_kind,
+            access_mode,
+            cwd: root.filesystem_path.clone(),
+            occupancy_id: None,
+            projection_metadata: None,
+        }
+    }
+
+    fn upsert_task(
+        &self,
+        task_id: &str,
+        owner_agent_id: &str,
+        incarnation: Option<u64>,
+        status: TaskStatus,
+        kind: TaskKind,
+        detail: serde_json::Value,
+    ) {
+        let now = Utc::now();
+        let task = TaskRecord {
+            id: task_id.to_string(),
+            agent_id: owner_agent_id.to_string(),
+            kind,
+            status: status.clone(),
+            created_at: now,
+            updated_at: now,
+            parent_message_id: None,
+            work_item_id: None,
+            summary: Some(format!("fixture task {task_id}")),
+            detail: Some(detail),
+            recovery: None,
+        };
+        self.db.tasks().upsert(&task).unwrap();
+        let conn = self.db.connection().unwrap();
+        if let Some(inc) = incarnation {
+            conn.execute(
+                "UPDATE tasks SET identity_incarnation = ?1, task_publication_revision = 1, task_birth_seq = 1 WHERE task_id = ?2",
+                params![inc as i64, task_id],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "UPDATE tasks SET identity_incarnation = NULL, task_publication_revision = NULL, task_birth_seq = NULL WHERE task_id = ?1",
+                params![task_id],
+            )
+            .unwrap();
+        }
+    }
+
+    fn insert_occupancy(
+        &self,
+        occupancy_id: &str,
+        root: &ExecutionRootEntry,
+        holder_agent_id: &str,
+        access_mode: WorkspaceAccessMode,
+        released: bool,
+    ) {
+        let now = Utc::now();
+        let record = WorkspaceOccupancyRecord {
+            occupancy_id: occupancy_id.to_string(),
+            execution_root_id: root.execution_root_id.clone(),
+            workspace_id: root.workspace_id.clone(),
+            holder_agent_id: holder_agent_id.to_string(),
+            access_mode,
+            acquired_at: now,
+            released_at: released.then_some(now),
+        };
+        self.registry.append_workspace_occupancy(&record).unwrap();
+    }
+
+    fn clear_occupancies(&self) {
+        self.db
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM workspace_occupancies", [])
+            .unwrap();
+    }
+}
+
+fn make_worktree_root(
+    workspace_id: &str,
+    execution_root_id: &str,
+    path: &Path,
+    generation_token: &str,
+    now: chrono::DateTime<Utc>,
+) -> ExecutionRootEntry {
+    ExecutionRootEntry {
+        execution_root_id: execution_root_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        filesystem_path: path.to_path_buf(),
+        root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        worktree: Some(WorktreeArtifactMetadata {
+            provenance: WorktreeProvenance::RuntimeCreated,
+            registered_by_agent_id: None,
+            registered_by_incarnation: None,
+            authorized_agent_ids: Vec::new(),
+            branch: Some(format!("branch-{execution_root_id}")),
+            branch_ref: Some(format!("refs/heads/branch-{execution_root_id}")),
+            head_commit: Some("deadbeef".into()),
+            detached: false,
+            requested_base_ref: None,
+            resolved_base_commit: None,
+            git_common_dir: None,
+            git_dir: None,
+            generation: Some(WorktreeGeneration {
+                token: generation_token.to_string(),
+                checkout_birth: now,
+                repository_birth: now,
+            }),
+            removal_intent: None,
+            last_cleanup: None,
+            availability: None,
+        }),
+        created_at: now,
+        removed_at: None,
+    }
+}
+
+#[test]
+fn workspace_usage_coalesces_same_holder_sources_and_isolates_incarnations_and_roots() {
+    let fx = UsageFixture::new();
+    fx.upsert_identity(
+        "alice",
+        2,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    fx.upsert_identity(
+        "charlie",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+
+    // alice (incarnation 2) has active selection on root_a1 (SharedRead).
+    let mut alice_state = AgentState::new("alice");
+    alice_state.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    alice_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::SharedRead));
+    fx.upsert_state(&alice_state);
+
+    // charlie is active on a completely separate workspace ws_b / root_b1.
+    let mut charlie_state = AgentState::new("charlie");
+    charlie_state.attached_workspaces = vec![agent_home_workspace_id("charlie"), fx.ws_b.clone()];
+    charlie_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_b1, WorkspaceAccessMode::ExclusiveWrite));
+    fx.upsert_state(&charlie_state);
+
+    // alice (incarnation 2) owns a running task on root_a1 (gen_a1).
+    fx.upsert_task(
+        "task_alice_inc2_root1",
+        "alice",
+        Some(2),
+        TaskStatus::Running,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": fx.root_a1.execution_root_id,
+            "root_generation": "gen_a1",
+        }),
+    );
+
+    // Same agent_id "alice", DIFFERENT incarnation (incarnation 1), owns a running task on root_a1.
+    fx.upsert_task(
+        "task_alice_inc1_root1",
+        "alice",
+        Some(1),
+        TaskStatus::Running,
+        TaskKind::WorktreeSubagentTask,
+        json!({
+            "worktree": {
+                "worktree_path": fx.root_a1.filesystem_path,
+                "registration": {
+                    "workspace_id": fx.ws_a,
+                    "execution_root_id": fx.root_a1.execution_root_id,
+                    "generation_token": "gen_a1",
+                    "parent_incarnation": 1,
+                }
+            }
+        }),
+    );
+
+    // alice (incarnation 2) also owns a running task on a DIFFERENT root (root_a2, gen_a2).
+    fx.upsert_task(
+        "task_alice_inc2_root2",
+        "alice",
+        Some(2),
+        TaskStatus::Running,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": fx.root_a2.execution_root_id,
+            "root_generation": "gen_a2",
+        }),
+    );
+
+    // Live running execution for alice (incarnation 2) on root_a1 (gen_a1).
+    let live = vec![WorkspaceExecutionObservation {
+        execution_id: "exec_alice_1".into(),
+        holder_agent_id: "alice".into(),
+        holder_incarnation: Some(2),
+        workspace_id: Some(fx.ws_a.clone()),
+        execution_root_id: Some(fx.root_a1.execution_root_id.clone()),
+        root_generation: Some("gen_a1".into()),
+        execution_root_path: Some(fx.root_a1.filesystem_path.clone()),
+        intent: Some(WorkspaceUsageIntent::Write),
+        state: WorkspaceExecutionState::Running,
+    }];
+
+    // Query scoped to ws_a + root_a1 + gen_a1.
+    let view_a1 = fx
+        .registry
+        .workspace_usage_view(
+            &WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+                .with_execution_root(&fx.root_a1.execution_root_id)
+                .with_root_generation("gen_a1"),
+            &live,
+        )
+        .unwrap();
+
+    assert_eq!(view_a1.completeness, WorkspaceUsageCompleteness::Complete);
+    assert_eq!(
+        view_a1.holders.len(),
+        2,
+        "alice(inc=1) and alice(inc=2) must stay separate; root_a2 and ws_b must not leak in"
+    );
+
+    let inc1 = view_a1
+        .holders
+        .iter()
+        .find(|h| h.holder.agent_id == "alice" && h.holder.incarnation == Some(1))
+        .expect("alice incarnation 1 entry");
+    assert_eq!(inc1.reasons.len(), 1);
+    assert!(matches!(
+        &inc1.reasons[0],
+        WorkspaceUsageReason::NonterminalTask { task_id, .. } if task_id == "task_alice_inc1_root1"
+    ));
+
+    let inc2 = view_a1
+        .holders
+        .iter()
+        .find(|h| h.holder.agent_id == "alice" && h.holder.incarnation == Some(2))
+        .expect("alice incarnation 2 entry");
+    assert_eq!(inc2.intent, WorkspaceUsageIntent::Write);
+    assert_eq!(
+        inc2.reasons.len(),
+        3,
+        "same holder/incarnation must coalesce all 3 sources without dropping any reason"
+    );
+    assert!(inc2
+        .reasons
+        .iter()
+        .any(|r| matches!(r, WorkspaceUsageReason::ActiveSelection { .. })));
+    assert!(inc2.reasons.iter().any(|r| matches!(
+        r,
+        WorkspaceUsageReason::NonterminalTask { task_id, .. } if task_id == "task_alice_inc2_root1"
+    )));
+    assert!(inc2.reasons.iter().any(|r| matches!(
+        r,
+        WorkspaceUsageReason::InFlightExecution { execution_id, .. } if execution_id == "exec_alice_1"
+    )));
+
+    // Holder-incarnation-scoped query isolates incarnation 1 vs incarnation 2.
+    let only_inc1 = fx
+        .registry
+        .workspace_usage_view(
+            &WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+                .with_execution_root(&fx.root_a1.execution_root_id)
+                .with_holder("alice", Some(1)),
+            &live,
+        )
+        .unwrap();
+    assert_eq!(only_inc1.holders.len(), 1);
+    assert_eq!(only_inc1.holders[0].holder.incarnation, Some(1));
+
+    // Mismatched root generation query returns empty and complete.
+    let wrong_gen = fx
+        .registry
+        .workspace_usage_view(
+            &WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+                .with_execution_root(&fx.root_a1.execution_root_id)
+                .with_root_generation("gen_other"),
+            &live,
+        )
+        .unwrap();
+    assert!(wrong_gen.is_proven_unused());
+
+    // Workspace-wide query keeps root_a1 and root_a2 distinct and excludes ws_b.
+    let ws_a_all = fx
+        .registry
+        .workspace_usage_view(&WorkspaceUsageQuery::for_workspace(&fx.ws_a), &live)
+        .unwrap();
+    assert_eq!(ws_a_all.holders.len(), 3);
+    assert!(ws_a_all
+        .holders
+        .iter()
+        .all(|h| h.workspace_id == fx.ws_a && h.holder.agent_id != "charlie"));
+}
+
+#[test]
+fn workspace_usage_excludes_passive_attachments_and_legacy_occupancies_and_protects_across_switch_stop_cancel(
+) {
+    let fx = UsageFixture::new();
+    fx.upsert_identity(
+        "alice",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    fx.upsert_identity(
+        "bob",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+
+    // Phase 0: bob is passively attached to ws_a AND has both active + released legacy occupancies.
+    let mut bob_state = AgentState::new("bob");
+    bob_state.attached_workspaces = vec![agent_home_workspace_id("bob"), fx.ws_a.clone()];
+    bob_state.active_workspace_entry = None;
+    fx.upsert_state(&bob_state);
+    fx.insert_occupancy(
+        "occ_bob_active",
+        &fx.root_a1,
+        "bob",
+        WorkspaceAccessMode::ExclusiveWrite,
+        false,
+    );
+    fx.insert_occupancy(
+        "occ_bob_released",
+        &fx.root_a1,
+        "bob",
+        WorkspaceAccessMode::SharedRead,
+        true,
+    );
+
+    let q_a1 = WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+        .with_execution_root(&fx.root_a1.execution_root_id)
+        .with_root_generation("gen_a1");
+    let phase0 = fx.registry.workspace_usage_view(&q_a1, &[]).unwrap();
+    assert!(
+        phase0.is_proven_unused(),
+        "passive attachment and historical/legacy occupancies must not count as usage"
+    );
+
+    // Phase 1: alice holds active selection + running task + running execution on root_a1.
+    let mut alice_state = AgentState::new("alice");
+    alice_state.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    alice_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::ExclusiveWrite));
+    fx.upsert_state(&alice_state);
+    fx.upsert_task(
+        "task_lifecycle",
+        "alice",
+        Some(1),
+        TaskStatus::Running,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": fx.root_a1.execution_root_id,
+            "root_generation": "gen_a1",
+        }),
+    );
+    let mut exec = WorkspaceExecutionObservation {
+        execution_id: "exec_lifecycle".into(),
+        holder_agent_id: "alice".into(),
+        holder_incarnation: Some(1),
+        workspace_id: Some(fx.ws_a.clone()),
+        execution_root_id: Some(fx.root_a1.execution_root_id.clone()),
+        root_generation: Some("gen_a1".into()),
+        execution_root_path: Some(fx.root_a1.filesystem_path.clone()),
+        intent: Some(WorkspaceUsageIntent::Write),
+        state: WorkspaceExecutionState::Running,
+    };
+
+    let phase1 = fx
+        .registry
+        .workspace_usage_view(&q_a1, std::slice::from_ref(&exec))
+        .unwrap();
+    assert_eq!(phase1.holders.len(), 1);
+    assert_eq!(phase1.holders[0].reasons.len(), 3);
+
+    // Phase 2: alice switches active selection to root_a2 while task and execution remain running on root_a1.
+    alice_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a2, WorkspaceAccessMode::SharedRead));
+    fx.upsert_state(&alice_state);
+
+    let phase2_a1 = fx
+        .registry
+        .workspace_usage_view(&q_a1, std::slice::from_ref(&exec))
+        .unwrap();
+    assert_eq!(phase2_a1.holders.len(), 1);
+    assert_eq!(
+        phase2_a1.holders[0].reasons.len(),
+        2,
+        "switching roots must keep protecting original root via task + execution"
+    );
+    let phase2_a2 = fx
+        .registry
+        .workspace_usage_view(
+            &WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+                .with_execution_root(&fx.root_a2.execution_root_id),
+            std::slice::from_ref(&exec),
+        )
+        .unwrap();
+    assert_eq!(phase2_a2.holders.len(), 1);
+    assert_eq!(phase2_a2.holders[0].reasons.len(), 1);
+
+    // Phase 3: alice stops (status=Stopped, active_workspace_entry=None), task and execution enter Cancelling.
+    alice_state.status = AgentStatus::Stopped;
+    alice_state.active_workspace_entry = None;
+    fx.upsert_state(&alice_state);
+    fx.upsert_task(
+        "task_lifecycle",
+        "alice",
+        Some(1),
+        TaskStatus::Cancelling,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": fx.root_a1.execution_root_id,
+            "root_generation": "gen_a1",
+        }),
+    );
+    exec.state = WorkspaceExecutionState::Cancelling;
+
+    let phase3 = fx
+        .registry
+        .workspace_usage_view(&q_a1, std::slice::from_ref(&exec))
+        .unwrap();
+    assert_eq!(phase3.holders.len(), 1);
+    assert_eq!(
+        phase3.holders[0].reasons.len(),
+        2,
+        "stopping and cancelling must continue protecting root_a1"
+    );
+
+    // Phase 4: task finishes (Cancelled), execution is still Cancelling.
+    fx.upsert_task(
+        "task_lifecycle",
+        "alice",
+        Some(1),
+        TaskStatus::Cancelled,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": fx.root_a1.execution_root_id,
+            "root_generation": "gen_a1",
+        }),
+    );
+    let phase4 = fx
+        .registry
+        .workspace_usage_view(&q_a1, std::slice::from_ref(&exec))
+        .unwrap();
+    assert_eq!(phase4.holders.len(), 1);
+    assert_eq!(phase4.holders[0].reasons.len(), 1);
+
+    // Phase 5: final execution exits -> root_a1 disappears and is proven unused.
+    exec.state = WorkspaceExecutionState::Exited;
+    let phase5 = fx
+        .registry
+        .workspace_usage_view(&q_a1, std::slice::from_ref(&exec))
+        .unwrap();
+    assert!(
+        phase5.is_proven_unused(),
+        "root must become unused only after the last reference ends"
+    );
+}
+
+#[test]
+fn workspace_usage_and_effective_access_are_invariant_to_missing_duplicate_and_stale_occupancies() {
+    let fx = UsageFixture::new();
+    fx.upsert_identity(
+        "alice",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    fx.upsert_identity(
+        "bob",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    fx.upsert_identity(
+        "unattached",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+
+    let mut alice_state = AgentState::new("alice");
+    alice_state.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    alice_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::SharedRead));
+    fx.upsert_state(&alice_state);
+
+    let mut bob_state = AgentState::new("bob");
+    bob_state.attached_workspaces = vec![agent_home_workspace_id("bob"), fx.ws_a.clone()];
+    bob_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a2, WorkspaceAccessMode::ExclusiveWrite));
+    fx.upsert_state(&bob_state);
+
+    let mut unattached_state = AgentState::new("unattached");
+    unattached_state.attached_workspaces = vec![agent_home_workspace_id("unattached")];
+    unattached_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::ExclusiveWrite));
+    fx.upsert_state(&unattached_state);
+
+    let query = WorkspaceUsageQuery::for_workspace(&fx.ws_a);
+    let check_access = || {
+        (
+            resolve_effective_workspace_access(&alice_state, Some(WorkspaceUsageIntent::Write)),
+            resolve_effective_workspace_access(&bob_state, Some(WorkspaceUsageIntent::Write)),
+            resolve_effective_workspace_access(&bob_state, Some(WorkspaceUsageIntent::Read)),
+            resolve_effective_workspace_access(
+                &unattached_state,
+                Some(WorkspaceUsageIntent::Write),
+            ),
+        )
+    };
+
+    // Baseline (missing occupancies).
+    fx.clear_occupancies();
+    let baseline_view = fx.registry.workspace_usage_view(&query, &[]).unwrap();
+    let baseline_access = check_access();
+    assert_eq!(
+        baseline_access,
+        (
+            WorkspaceEffectiveAccess::ReadOnly,
+            WorkspaceEffectiveAccess::ReadWrite,
+            WorkspaceEffectiveAccess::ReadOnly,
+            WorkspaceEffectiveAccess::Unauthorized,
+        )
+    );
+
+    // Perturbation 1: duplicate active occupancy rows for the same holders.
+    fx.insert_occupancy(
+        "occ_dup_1",
+        &fx.root_a1,
+        "alice",
+        WorkspaceAccessMode::ExclusiveWrite,
+        false,
+    );
+    fx.insert_occupancy(
+        "occ_dup_2",
+        &fx.root_a1,
+        "alice",
+        WorkspaceAccessMode::ExclusiveWrite,
+        false,
+    );
+    fx.insert_occupancy(
+        "occ_dup_bob",
+        &fx.root_a2,
+        "bob",
+        WorkspaceAccessMode::SharedRead,
+        false,
+    );
+    assert_eq!(
+        fx.registry.workspace_usage_view(&query, &[]).unwrap(),
+        baseline_view,
+        "duplicate occupancy rows must not change derived usage view"
+    );
+    assert_eq!(check_access(), baseline_access);
+
+    // Perturbation 2: stale ExclusiveWrite occupancy for unattached & ghost holders + released history.
+    fx.insert_occupancy(
+        "occ_stale_unattached",
+        &fx.root_a1,
+        "unattached",
+        WorkspaceAccessMode::ExclusiveWrite,
+        false,
+    );
+    fx.insert_occupancy(
+        "occ_stale_ghost",
+        &fx.root_a1,
+        "ghost-agent",
+        WorkspaceAccessMode::ExclusiveWrite,
+        false,
+    );
+    fx.insert_occupancy(
+        "occ_released_hist",
+        &fx.root_a2,
+        "ghost-agent",
+        WorkspaceAccessMode::ExclusiveWrite,
+        true,
+    );
+    assert_eq!(
+        fx.registry.workspace_usage_view(&query, &[]).unwrap(),
+        baseline_view,
+        "stale/historical occupancy rows must not change derived usage view"
+    );
+    assert_eq!(check_access(), baseline_access);
+
+    // Perturbation 3: clear all occupancies again (missing).
+    fx.clear_occupancies();
+    assert_eq!(
+        fx.registry.workspace_usage_view(&query, &[]).unwrap(),
+        baseline_view,
+        "missing occupancy rows must not change derived usage view"
+    );
+    assert_eq!(check_access(), baseline_access);
+}
+
+#[test]
+fn workspace_usage_reports_incomplete_when_exit_association_incarnation_or_generation_unknown() {
+    let fx = UsageFixture::new();
+    fx.upsert_identity(
+        "alice",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    fx.upsert_identity(
+        "reborn",
+        2,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+
+    let q_a1 = WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+        .with_execution_root(&fx.root_a1.execution_root_id);
+
+    // Case A: live execution with ExitUnknown protects root and reports Incomplete.
+    let exit_unknown = vec![WorkspaceExecutionObservation {
+        execution_id: "exec_unknown_exit".into(),
+        holder_agent_id: "alice".into(),
+        holder_incarnation: Some(1),
+        workspace_id: Some(fx.ws_a.clone()),
+        execution_root_id: Some(fx.root_a1.execution_root_id.clone()),
+        root_generation: Some("gen_a1".into()),
+        execution_root_path: Some(fx.root_a1.filesystem_path.clone()),
+        intent: Some(WorkspaceUsageIntent::Write),
+        state: WorkspaceExecutionState::ExitUnknown,
+    }];
+    let view_a = fx
+        .registry
+        .workspace_usage_view(&q_a1, &exit_unknown)
+        .unwrap();
+    assert_eq!(view_a.completeness, WorkspaceUsageCompleteness::Incomplete);
+    assert!(!view_a.is_proven_unused());
+    assert_eq!(view_a.holders.len(), 1);
+    assert!(view_a.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::ExecutionExitUnknown { execution_id, .. }
+            if execution_id == "exec_unknown_exit"
+    )));
+
+    // Case B: live execution with unknown workspace/root association never collapses to empty.
+    let assoc_unknown = vec![WorkspaceExecutionObservation {
+        execution_id: "exec_unknown_assoc".into(),
+        holder_agent_id: "alice".into(),
+        holder_incarnation: Some(1),
+        workspace_id: None,
+        execution_root_id: None,
+        root_generation: None,
+        execution_root_path: None,
+        intent: None,
+        state: WorkspaceExecutionState::Running,
+    }];
+    let view_b = fx
+        .registry
+        .workspace_usage_view(&q_a1, &assoc_unknown)
+        .unwrap();
+    assert!(view_b.holders.is_empty());
+    assert_eq!(view_b.completeness, WorkspaceUsageCompleteness::Incomplete);
+    assert!(
+        !view_b.is_proven_unused(),
+        "unknown association must never collapse to proven unused"
+    );
+    assert!(view_b.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::ExecutionAssociationUnknown { execution_id, .. }
+            if execution_id == "exec_unknown_assoc"
+    )));
+
+    // Case C: durable open run after Stop cleared active_workspace_entry while attached to ws_a.
+    let mut stopped_running = AgentState::new("alice");
+    stopped_running.status = AgentStatus::Stopped;
+    stopped_running.current_run_id = Some("run_still_open".into());
+    stopped_running.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    stopped_running.active_workspace_entry = None;
+    fx.upsert_state(&stopped_running);
+    let view_c = fx.registry.workspace_usage_view(&q_a1, &[]).unwrap();
+    assert_eq!(view_c.completeness, WorkspaceUsageCompleteness::Incomplete);
+    assert!(!view_c.is_proven_unused());
+    assert!(view_c.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::ExecutionAssociationUnknown {
+            execution_id,
+            source: WorkspaceExecutionSource::DurableRun,
+            ..
+        } if execution_id == "run_still_open"
+    )));
+    // Clear open run so subsequent subcases isolate their own failure mode.
+    stopped_running.current_run_id = None;
+    fx.upsert_state(&stopped_running);
+
+    // Case D: generation-scoped query with a path-only task (no generation_token).
+    fx.upsert_task(
+        "task_path_only",
+        "alice",
+        Some(1),
+        TaskStatus::Running,
+        TaskKind::CommandTask,
+        json!({
+            "workdir": fx.root_a1.filesystem_path,
+        }),
+    );
+    let view_d = fx
+        .registry
+        .workspace_usage_view(&q_a1.clone().with_root_generation("gen_a1"), &[])
+        .unwrap();
+    assert_eq!(view_d.completeness, WorkspaceUsageCompleteness::Incomplete);
+    assert_eq!(view_d.holders.len(), 1);
+    assert!(view_d.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::RootGenerationUnknown { record_id, .. }
+            if record_id == "task_path_only"
+    )));
+
+    // Case E: recreated agent (incarnation=2) with legacy task lacking identity_incarnation.
+    fx.upsert_task(
+        "task_legacy_reborn",
+        "reborn",
+        None,
+        TaskStatus::Running,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": fx.root_a2.execution_root_id,
+            "root_generation": "gen_a2",
+        }),
+    );
+    let view_e = fx
+        .registry
+        .workspace_usage_view(
+            &WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+                .with_execution_root(&fx.root_a2.execution_root_id),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(view_e.completeness, WorkspaceUsageCompleteness::Incomplete);
+    assert_eq!(view_e.holders.len(), 1);
+    assert_eq!(
+        view_e.holders[0].holder.incarnation, None,
+        "legacy task on reincarnated agent must not be guessed as incarnation 2"
+    );
+    assert!(view_e.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::HolderIncarnationUnknown { holder_agent_id, .. }
+            if holder_agent_id == "reborn"
+    )));
+}
+
+#[test]
+fn workspace_usage_display_projection_preserves_internal_safety_and_redacts_private_identities_and_paths(
+) {
+    let fx = UsageFixture::new();
+    fx.upsert_identity(
+        "public-agent",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    fx.upsert_identity(
+        "private-child",
+        1,
+        AgentVisibility::Private,
+        AgentRegistryStatus::Active,
+    );
+
+    let mut pub_state = AgentState::new("public-agent");
+    pub_state.attached_workspaces = vec![agent_home_workspace_id("public-agent"), fx.ws_a.clone()];
+    pub_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::SharedRead));
+    fx.upsert_state(&pub_state);
+
+    let mut priv_state = AgentState::new("private-child");
+    priv_state.attached_workspaces =
+        vec![agent_home_workspace_id("private-child"), fx.ws_a.clone()];
+    priv_state.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::ExclusiveWrite));
+    fx.upsert_state(&priv_state);
+
+    let query = WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+        .with_execution_root(&fx.root_a1.execution_root_id);
+    let internal = fx.registry.workspace_usage_view(&query, &[]).unwrap();
+
+    // Internal safety check sees ALL holders, including Private child agents.
+    assert_eq!(internal.holders.len(), 2);
+    assert!(internal.is_in_use());
+    assert!(internal.has_other_holders("public-agent", Some(1)));
+
+    // Display view for `public-agent` (attached to ws_a) hides `private-child` identity/path.
+    let agent_policy =
+        WorkspaceUsageDisplayPolicy::for_agent("public-agent", vec![fx.ws_a.clone()]);
+    let display_for_agent = internal.project_for_display(&agent_policy);
+    assert_eq!(display_for_agent.holders.len(), 1);
+    assert_eq!(display_for_agent.holders[0].holder.agent_id, "public-agent");
+    assert_eq!(
+        display_for_agent.holders[0].execution_root_path.as_deref(),
+        Some(fx.root_a1.filesystem_path.as_path())
+    );
+    assert_eq!(display_for_agent.redacted_holder_count, 1);
+    assert!(display_for_agent.has_redacted_write_intent);
+
+    // Display view for an unauthorized external caller (not attached to ws_a) leaks neither identities nor paths.
+    let unauthorized_policy =
+        WorkspaceUsageDisplayPolicy::for_public_surface(Vec::<String>::new(), true);
+    let display_unauthorized = internal.project_for_display(&unauthorized_policy);
+    assert!(display_unauthorized.holders.is_empty());
+    assert_eq!(display_unauthorized.redacted_holder_count, 2);
+    assert!(display_unauthorized.has_redacted_write_intent);
+
+    // Internal view remains completely unaffected by display projections.
+    assert_eq!(internal.holders.len(), 2);
+    assert!(internal
+        .holders
+        .iter()
+        .any(|h| h.holder.agent_id == "private-child"));
+}
+
+#[test]
+fn workspace_access_resolution_and_legacy_write_exclusivity_matrix() {
+    let fx = UsageFixture::new();
+    let detached_root = fx._home.path().join("detached");
+    std::fs::create_dir_all(&detached_root).unwrap();
+
+    // 1. Missing active selection never defaults to write.
+    let detached_state = AgentState::new("alice");
+    let detached_view = workspace_view_from_state(&detached_state, detached_root.clone()).unwrap();
+    assert_eq!(detached_view.access_mode(), None);
+    assert_eq!(
+        detached_view.effective_access(),
+        WorkspaceEffectiveAccess::Unauthorized
+    );
+    assert_eq!(
+        state_execution_root_and_access(&detached_state, Some(detached_root.as_path())),
+        (Some(detached_root.as_path()), None)
+    );
+
+    // 2. Foreign agent_home binding resolves to Unauthorized even if access_mode claims ExclusiveWrite.
+    let mut foreign_home = AgentState::new("alice");
+    foreign_home.attached_workspaces = vec![agent_home_workspace_id("alice")];
+    foreign_home.active_workspace_entry = Some(ActiveWorkspaceEntry {
+        workspace_id: agent_home_workspace_id("other-agent"),
+        workspace_anchor: detached_root.clone(),
+        execution_root_id: "canonical_root:agent_home:other-agent".into(),
+        execution_root: detached_root.clone(),
+        projection_kind: WorkspaceProjectionKind::CanonicalRoot,
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        cwd: detached_root.clone(),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    assert_eq!(
+        resolve_effective_workspace_access(&foreign_home, Some(WorkspaceUsageIntent::Write)),
+        WorkspaceEffectiveAccess::Unauthorized
+    );
+    assert_eq!(
+        workspace_view_from_state(&foreign_home, detached_root.clone())
+            .unwrap()
+            .access_mode(),
+        None
+    );
+
+    // 3. Unattached project workspace resolves to Unauthorized.
+    let mut unattached = AgentState::new("alice");
+    unattached.attached_workspaces = vec![agent_home_workspace_id("alice")];
+    unattached.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::ExclusiveWrite));
+    assert_eq!(
+        resolve_effective_workspace_access(&unattached, Some(WorkspaceUsageIntent::Write)),
+        WorkspaceEffectiveAccess::Unauthorized
+    );
+
+    // 4. Attached SharedRead stays ReadOnly even under Write intent.
+    let mut read_only = AgentState::new("alice");
+    read_only.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    read_only.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::SharedRead));
+    assert_eq!(
+        resolve_effective_workspace_access(&read_only, Some(WorkspaceUsageIntent::Write)),
+        WorkspaceEffectiveAccess::ReadOnly
+    );
+
+    // 5. Attached ExclusiveWrite preserves legitimate writes and narrows under Read intent.
+    let mut writable = AgentState::new("alice");
+    writable.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    writable.active_workspace_entry =
+        Some(fx.active_entry(&fx.root_a1, WorkspaceAccessMode::ExclusiveWrite));
+    assert_eq!(
+        resolve_effective_workspace_access(&writable, None),
+        WorkspaceEffectiveAccess::ReadWrite
+    );
+    assert_eq!(
+        resolve_effective_workspace_access(&writable, Some(WorkspaceUsageIntent::Write)),
+        WorkspaceEffectiveAccess::ReadWrite
+    );
+    assert_eq!(
+        resolve_effective_workspace_access(&writable, Some(WorkspaceUsageIntent::Read)),
+        WorkspaceEffectiveAccess::ReadOnly
+    );
+
+    // 6. Legacy write exclusivity and occupancy maintenance remain unchanged in #5840.
+    let first = fx
+        .registry
+        .acquire_workspace_occupancy(
+            &fx.ws_a,
+            &fx.root_a1.execution_root_id,
+            "writer-1",
+            WorkspaceAccessMode::ExclusiveWrite,
+        )
+        .unwrap()
+        .expect("first exclusive writer succeeds");
+    let second = fx.registry.acquire_workspace_occupancy(
+        &fx.ws_a,
+        &fx.root_a1.execution_root_id,
+        "writer-2",
+        WorkspaceAccessMode::ExclusiveWrite,
+    );
+    assert!(
+        second.is_err(),
+        "second writer must still be rejected by legacy write exclusivity in #5840"
+    );
+    fx.registry
+        .release_workspace_occupancy(&first.occupancy_id)
+        .unwrap();
+}

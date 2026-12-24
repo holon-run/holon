@@ -412,6 +412,7 @@ impl AcpGrantScope {
 /// the operator cannot see. Every decision is recorded with its reason.
 struct AcpPermissionGate {
     roots: Vec<PathBuf>,
+    access: crate::system::WorkspaceEffectiveAccess,
     writable: bool,
     process_execution_exposed: bool,
     mode: AcpPermissionMode,
@@ -424,6 +425,20 @@ struct AcpPermissionGate {
 impl AcpPermissionGate {
     fn new(
         execution: &EffectiveExecution,
+        mode: AcpPermissionMode,
+        interaction: Option<Arc<dyn AcpInteractionChannel>>,
+    ) -> Self {
+        Self::with_effective_access(
+            execution,
+            execution.workspace.effective_access(),
+            mode,
+            interaction,
+        )
+    }
+
+    fn with_effective_access(
+        execution: &EffectiveExecution,
+        access: crate::system::WorkspaceEffectiveAccess,
         mode: AcpPermissionMode,
         interaction: Option<Arc<dyn AcpInteractionChannel>>,
     ) -> Self {
@@ -441,10 +456,8 @@ impl AcpPermissionGate {
             .join("\n");
         Self {
             roots,
-            writable: matches!(
-                execution.workspace.access_mode(),
-                Some(crate::system::WorkspaceAccessMode::ExclusiveWrite)
-            ),
+            access,
+            writable: access.allows_write(),
             process_execution_exposed: execution.profile.process_execution_exposed,
             mode,
             trust_domain,
@@ -523,6 +536,19 @@ impl AcpPermissionGate {
                     tool_call_id,
                     kind,
                     path: Some(path),
+                },
+            );
+        }
+
+        if !self.access.allows_read() {
+            return self.reject(
+                request,
+                AcpPermissionDecision {
+                    outcome: "reject",
+                    reason: "bound_workspace_unauthorized".to_string(),
+                    tool_call_id,
+                    kind,
+                    path: None,
                 },
             );
         }
@@ -1901,10 +1927,15 @@ fn resolve_profile_with_host_env(
         binding.profile
     );
 
-    let sandbox = match overrides.and_then(|profile| profile.sandbox.clone()) {
-        Some(value) => parse_sandbox_mode(&value)?,
-        None => default_sandbox_mode(&binding.profile, execution),
-    };
+    let override_sandbox = overrides
+        .and_then(|profile| profile.sandbox.as_deref())
+        .map(parse_sandbox_mode)
+        .transpose()?;
+    let sandbox = resolve_acp_sandbox_mode(
+        &binding.profile,
+        override_sandbox,
+        execution.workspace.access_mode(),
+    );
 
     let host_env = spec.filter_env(process_env);
     let profile_env = overrides
@@ -1965,21 +1996,61 @@ fn resolve_profile_with_host_env(
     })
 }
 
-/// The sandbox mode implied by the bound execution scope.
+/// Resolve the effective ACP sandbox mode from profile policy and current
+/// workspace access grants.
 ///
+/// Missing access proof (`None`) never defaults to write or `FullAccess`.
+/// A read-only or unauthorized workspace cannot be elevated to `WorkspaceWrite`
+/// (or to `FullAccess` on non-antigravity profiles) by profile sandbox config.
 /// Antigravity's `--sandbox` only restricts terminal commands and blocks
 /// Holon's local control socket (`holon.sock`) and loopback callbacks, so
-/// `antigravity` defaults to `FullAccess` and keeps `--sandbox` opt-in via
-/// `runtime.acp.profiles.antigravity.sandbox`.
-fn default_sandbox_mode(profile_name: &str, execution: &EffectiveExecution) -> SandboxMode {
-    if profile_name == holon_acp::antigravity::NAME {
-        return SandboxMode::FullAccess;
+/// `antigravity` keeps `--sandbox` opt-in by default while `AcpPermissionGate`
+/// enforces workspace access ceilings.
+pub(super) fn resolve_acp_sandbox_mode(
+    profile_name: &str,
+    override_sandbox: Option<SandboxMode>,
+    access_mode: Option<crate::system::WorkspaceAccessMode>,
+) -> SandboxMode {
+    let effective = crate::system::WorkspaceEffectiveAccess::from_access_mode(access_mode);
+    match override_sandbox {
+        Some(SandboxMode::ReadOnly) => SandboxMode::ReadOnly,
+        Some(SandboxMode::WorkspaceWrite) => {
+            if effective.allows_write() {
+                SandboxMode::WorkspaceWrite
+            } else {
+                SandboxMode::ReadOnly
+            }
+        }
+        Some(SandboxMode::FullAccess) => {
+            if profile_name == holon_acp::antigravity::NAME || effective.allows_write() {
+                SandboxMode::FullAccess
+            } else {
+                SandboxMode::ReadOnly
+            }
+        }
+        None => {
+            if profile_name == holon_acp::antigravity::NAME {
+                SandboxMode::FullAccess
+            } else if effective.allows_write() {
+                SandboxMode::WorkspaceWrite
+            } else {
+                SandboxMode::ReadOnly
+            }
+        }
     }
-    match execution.workspace.access_mode() {
-        Some(crate::system::WorkspaceAccessMode::SharedRead) => SandboxMode::ReadOnly,
-        Some(crate::system::WorkspaceAccessMode::ExclusiveWrite) => SandboxMode::WorkspaceWrite,
-        None => SandboxMode::FullAccess,
-    }
+}
+
+/// Effective workspace access enforced by ACP launch and resume after applying
+/// the resolved sandbox ceiling. A read-only sandbox stays read-only even when
+/// the bound workspace carries write intent.
+pub(super) fn effective_acp_workspace_access(
+    execution: &EffectiveExecution,
+    sandbox: SandboxMode,
+) -> crate::system::WorkspaceEffectiveAccess {
+    execution
+        .workspace
+        .effective_access()
+        .with_policy_ceiling(sandbox != SandboxMode::ReadOnly)
 }
 
 fn parse_sandbox_mode(value: &str) -> Result<SandboxMode> {
@@ -2850,6 +2921,7 @@ pub(crate) struct AcpResidentSession {
     /// Permission posture the resident connection was opened with. The ACP
     /// handler is bound at connect time, so a reuse must re-check it instead of
     /// inheriting a gate from an earlier, more permissive execution profile.
+    bound_access: crate::system::WorkspaceEffectiveAccess,
     bound_writable: bool,
     bound_process_execution_exposed: bool,
     bound_interactive: bool,
@@ -3392,7 +3464,8 @@ impl super::RuntimeHandle {
                 &binding.profile,
                 &bound_execution_root,
                 &bound_additional_dirs,
-            ) && resident.bound_writable == gate.writable
+            ) && resident.bound_access == gate.access
+                && resident.bound_writable == gate.writable
                 && resident.bound_process_execution_exposed == gate.process_execution_exposed
                 && resident.bound_interactive == gate.mode.is_interactive()
                 && resident.bound_disable_telemetry == profile.disable_telemetry
@@ -3780,6 +3853,7 @@ impl super::RuntimeHandle {
         };
         gate.load_grants(&session_grants);
 
+        let bound_access = gate.access;
         let bound_writable = gate.writable;
         let bound_process_execution_exposed = gate.process_execution_exposed;
         let bound_interactive = gate.mode.is_interactive();
@@ -3802,6 +3876,7 @@ impl super::RuntimeHandle {
                 profile: binding.profile.clone(),
                 bound_execution_root,
                 bound_additional_dirs,
+                bound_access,
                 bound_writable,
                 bound_process_execution_exposed,
                 bound_interactive,
@@ -4302,8 +4377,10 @@ impl super::RuntimeHandle {
                     profile.interaction_timeout,
                 )) as Arc<dyn AcpInteractionChannel>
             });
-        let gate = Arc::new(AcpPermissionGate::new(
+        let effective_access = effective_acp_workspace_access(execution, profile.sandbox);
+        let gate = Arc::new(AcpPermissionGate::with_effective_access(
             execution,
+            effective_access,
             profile.permission_mode,
             interaction,
         ));
@@ -5002,6 +5079,7 @@ mod acp_driver_tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    mod access_matrix_tests;
     mod authenticate_tests;
     mod continuity_tests;
     mod model_tests;

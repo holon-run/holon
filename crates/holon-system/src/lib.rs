@@ -31,6 +31,7 @@ pub use types::{
     ExecutionScopeKind, ExecutionSnapshot, FileContent, FileRead, FileStat, ProcessEnvPolicy,
     ProcessExecutionCapabilitySnapshot, ProcessPurpose, ProcessRequest, ProcessResult,
     ProgramInvocation, RemoveOptions, ResourceAuthoritySnapshot, RunningProcessExitStatus,
-    StdioSpec, StopSignal, WorkspaceAccessMode, WorkspaceProjectionKind, WriteOptions,
+    StdioSpec, StopSignal, WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+    WorkspaceUsageIntent, WriteOptions,
 };
 pub use workspace::WorkspaceView;

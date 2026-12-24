@@ -10,13 +10,71 @@ use crate::{
     storage::AppStorage,
     system::{
         EffectiveExecution, ExecutionProfile, ExecutionRootRef, ExecutionScopeKind,
-        ExecutionSnapshot, WorkspaceAccessMode, WorkspaceProjectionKind, WorkspaceView,
+        ExecutionSnapshot, WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+        WorkspaceUsageIntent, WorkspaceView,
     },
     types::{
         agent_home_workspace_id, ActiveWorkspaceEntry, AgentState, ExecutionRootEntry,
         WorkspaceEntry, AGENT_HOME_WORKSPACE_ID,
     },
 };
+
+pub(crate) mod usage;
+
+#[allow(unused_imports)]
+pub(crate) use usage::{
+    query_workspace_usage, query_workspace_usage_on, WorkspaceExecutionObservation,
+    WorkspaceExecutionSource, WorkspaceExecutionState, WorkspaceUsageCompleteness,
+    WorkspaceUsageDisplayHolder, WorkspaceUsageDisplayPolicy, WorkspaceUsageDisplayReason,
+    WorkspaceUsageDisplayView, WorkspaceUsageHolder, WorkspaceUsageHolderIdentity,
+    WorkspaceUsageQuery, WorkspaceUsageReason, WorkspaceUsageUncertainty, WorkspaceUsageView,
+};
+
+/// Resolve effective workspace access from the agent's current active binding
+/// and attached workspace grants, completely independent of legacy
+/// `workspace_occupancies` records.
+///
+/// Missing active selection, foreign `agent_home:*` bindings, or unattached
+/// project workspaces resolve to `Unauthorized` rather than defaulting to
+/// write. A declared usage intent can narrow a writable grant to `ReadOnly`
+/// but can never elevate `ReadOnly` or `Unauthorized`.
+pub(crate) fn effective_access_for_active_entry(
+    agent_id: &str,
+    attached_workspaces: &[String],
+    active: Option<&ActiveWorkspaceEntry>,
+    declared_intent: Option<WorkspaceUsageIntent>,
+) -> WorkspaceEffectiveAccess {
+    let Some(entry) = active else {
+        return WorkspaceEffectiveAccess::Unauthorized;
+    };
+    let own_agent_home = agent_home_workspace_id(agent_id);
+    if entry.workspace_id.starts_with("agent_home:") && entry.workspace_id != own_agent_home {
+        return WorkspaceEffectiveAccess::Unauthorized;
+    }
+    let is_own_agent_home =
+        entry.workspace_id == own_agent_home || entry.workspace_id == AGENT_HOME_WORKSPACE_ID;
+    if !is_own_agent_home
+        && !attached_workspaces
+            .iter()
+            .any(|workspace_id| workspace_id == &entry.workspace_id)
+    {
+        return WorkspaceEffectiveAccess::Unauthorized;
+    }
+    WorkspaceEffectiveAccess::from_access_mode(Some(entry.access_mode))
+        .apply_intent(declared_intent)
+}
+
+pub(crate) fn resolve_effective_workspace_access(
+    state: &AgentState,
+    declared_intent: Option<WorkspaceUsageIntent>,
+) -> WorkspaceEffectiveAccess {
+    effective_access_for_active_entry(
+        &state.id,
+        &state.attached_workspaces,
+        state.active_workspace_entry.as_ref(),
+        declared_intent,
+    )
+}
 
 pub(crate) fn build_execution_root_id(
     workspace_id: &str,
@@ -54,21 +112,15 @@ pub(crate) fn canonicalize_agent_home_bindings(
     let canonical_id = agent_home_workspace_id(agent_id);
     let mut changed = false;
 
-    if state
+    if let Some(previous_entry) = state
         .active_workspace_entry
         .as_ref()
-        .is_some_and(|entry| entry.workspace_id == AGENT_HOME_WORKSPACE_ID)
+        .filter(|entry| entry.workspace_id == AGENT_HOME_WORKSPACE_ID)
     {
-        let previous_entry = state.active_workspace_entry.as_ref();
-        let access_mode = previous_entry
-            .map(|entry| entry.access_mode)
-            .unwrap_or(WorkspaceAccessMode::ExclusiveWrite);
+        let access_mode = previous_entry.access_mode;
         let mut entry = canonical_agent_home_active_entry(data_dir, agent_id, access_mode)?;
-        if let Some(previous_cwd) = previous_entry
-            .map(|entry| entry.cwd.as_path())
-            .filter(|cwd| cwd.starts_with(&entry.execution_root))
-        {
-            entry.cwd = previous_cwd.to_path_buf();
+        if previous_entry.cwd.starts_with(&entry.execution_root) {
+            entry.cwd = previous_entry.cwd.clone();
         }
         state.active_workspace_entry = Some(entry);
         state.worktree_session = None;
@@ -179,7 +231,10 @@ pub(crate) fn execution_root_entry_from_active(
 /// Convert the active entry into an immutable `WorkspaceView`.
 /// Centralizes the field mapping that was previously duplicated across
 /// `workspace_view_from_state` and other call sites.
-fn active_entry_workspace_view(entry: &ActiveWorkspaceEntry) -> Result<WorkspaceView> {
+fn active_entry_workspace_view(
+    entry: &ActiveWorkspaceEntry,
+    effective_access: WorkspaceEffectiveAccess,
+) -> Result<WorkspaceView> {
     let worktree_root = (entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot)
         .then(|| entry.execution_root.clone());
     WorkspaceView::new(
@@ -188,7 +243,7 @@ fn active_entry_workspace_view(entry: &ActiveWorkspaceEntry) -> Result<Workspace
         entry.execution_root.clone(),
         entry.cwd.clone(),
         Some(entry.execution_root_id.clone()),
-        Some(entry.access_mode),
+        effective_access.to_legacy_access_mode(),
         entry.projection_kind,
         worktree_root,
     )
@@ -199,7 +254,8 @@ pub(crate) fn workspace_view_from_state(
     detached_execution_root: PathBuf,
 ) -> Result<WorkspaceView> {
     if let Some(entry) = state.active_workspace_entry.as_ref() {
-        return active_entry_workspace_view(entry);
+        let effective_access = resolve_effective_workspace_access(state, None);
+        return active_entry_workspace_view(entry, effective_access);
     }
 
     let execution_root = detached_execution_root;
@@ -209,7 +265,7 @@ pub(crate) fn workspace_view_from_state(
         execution_root.clone(),
         execution_root.clone(),
         None,
-        Some(WorkspaceAccessMode::ExclusiveWrite),
+        None,
         WorkspaceProjectionKind::CanonicalRoot,
         None,
     )
@@ -237,10 +293,7 @@ pub(crate) fn workspace_view_for_root(
         .active_workspace_entry
         .as_ref()
         .map(|entry| entry.execution_root_id.clone());
-    let access_mode = state
-        .active_workspace_entry
-        .as_ref()
-        .map(|entry| entry.access_mode);
+    let access_mode = resolve_effective_workspace_access(&state, None).to_legacy_access_mode();
     let projection_kind = if worktree_root.is_some() {
         WorkspaceProjectionKind::GitWorktreeRoot
     } else {
@@ -469,3 +522,7 @@ pub(crate) fn execution_root_sync(storage: &AppStorage) -> PathBuf {
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+mod usage_tests;

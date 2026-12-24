@@ -94,18 +94,150 @@ pub struct ExecutionPolicySnapshot {
     pub process_execution: ProcessExecutionCapabilitySnapshot,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, ValueEnum)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceProjectionKind {
     CanonicalRoot,
     GitWorktreeRoot,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, ValueEnum)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceAccessMode {
     SharedRead,
     ExclusiveWrite,
+}
+
+/// Non-exclusive usage intent derived from a workspace selection, task, or execution.
+///
+/// Intent describes what a holder plans to do on a root; it never grants access
+/// and never elevates a read-only or missing authorization.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceUsageIntent {
+    Read,
+    Write,
+}
+
+impl WorkspaceUsageIntent {
+    /// Merge intents from multiple reference reasons for the same holder on a root.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Write, _) | (_, Self::Write) => Self::Write,
+            (Self::Read, Self::Read) => Self::Read,
+        }
+    }
+}
+
+/// Effective workspace access derived from current grants and execution policy.
+///
+/// Missing authorization (`Unauthorized`) never defaults to write, and intent
+/// can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceEffectiveAccess {
+    Unauthorized,
+    ReadOnly,
+    ReadWrite,
+}
+
+impl WorkspaceEffectiveAccess {
+    pub fn from_access_mode(mode: Option<WorkspaceAccessMode>) -> Self {
+        match mode {
+            Some(WorkspaceAccessMode::ExclusiveWrite) => Self::ReadWrite,
+            Some(WorkspaceAccessMode::SharedRead) => Self::ReadOnly,
+            None => Self::Unauthorized,
+        }
+    }
+
+    pub fn allows_read(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadWrite)
+    }
+
+    pub fn allows_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    pub fn cap_to_read_only(self) -> Self {
+        match self {
+            Self::ReadWrite => Self::ReadOnly,
+            Self::ReadOnly => Self::ReadOnly,
+            Self::Unauthorized => Self::Unauthorized,
+        }
+    }
+
+    /// Apply a declared usage intent under the current grant ceiling.
+    ///
+    /// A `Read` intent narrows a writable grant to `ReadOnly`, while a `Write`
+    /// intent can never elevate `ReadOnly` or `Unauthorized`.
+    pub fn apply_intent(self, intent: Option<WorkspaceUsageIntent>) -> Self {
+        match (self, intent) {
+            (Self::ReadWrite, Some(WorkspaceUsageIntent::Read)) => Self::ReadOnly,
+            (other, _) => other,
+        }
+    }
+
+    /// Apply an execution-policy ceiling (for example a read-only sandbox).
+    pub fn with_policy_ceiling(self, policy_allows_write: bool) -> Self {
+        if policy_allows_write {
+            self
+        } else {
+            self.cap_to_read_only()
+        }
+    }
+
+    pub fn to_legacy_access_mode(self) -> Option<WorkspaceAccessMode> {
+        match self {
+            Self::ReadWrite => Some(WorkspaceAccessMode::ExclusiveWrite),
+            Self::ReadOnly => Some(WorkspaceAccessMode::SharedRead),
+            Self::Unauthorized => None,
+        }
+    }
+}
+
+impl WorkspaceAccessMode {
+    pub fn allows_write(self) -> bool {
+        matches!(self, Self::ExclusiveWrite)
+    }
+
+    pub fn usage_intent(self) -> WorkspaceUsageIntent {
+        match self {
+            Self::SharedRead => WorkspaceUsageIntent::Read,
+            Self::ExclusiveWrite => WorkspaceUsageIntent::Write,
+        }
+    }
+
+    pub fn effective_access(mode: Option<Self>) -> WorkspaceEffectiveAccess {
+        WorkspaceEffectiveAccess::from_access_mode(mode)
+    }
 }
 
 pub fn execution_backend_label(value: ExecutionBackendKind) -> &'static str {
