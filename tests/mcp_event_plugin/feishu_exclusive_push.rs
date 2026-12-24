@@ -841,9 +841,100 @@ impl GapPersistHook for FsToggleGapFailHook {
     }
 }
 
+/// Directly probe a candidate Feishu MCP stdio plugin from the test harness
+/// (tracked strictly separately from Holon host RPC logs) to verify that legacy
+/// `events/resolve` and `events/collect` are NOT registered (`-32601`).
+async fn probe_fs_candidate_removed_methods(
+    node_bin: &Path,
+    server_js: &Path,
+    env_vars: &[(&str, &str)],
+) -> Result<BTreeMap<String, usize>> {
+    let mut cmd = tokio::process::Command::new(node_bin);
+    cmd.arg(server_js)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .context("spawn candidate feishu plugin for probe")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout).lines();
+
+    let mut probe_counts = BTreeMap::new();
+    let probes = [
+        (
+            1u64,
+            "server/discover",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {} }),
+            false,
+        ),
+        (
+            2u64,
+            "events/resolve",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "events/resolve",
+                "params": { "schemaVersion": 1, "name": "feishu.mentions", "arguments": {} }
+            }),
+            true,
+        ),
+        (
+            3u64,
+            "events/collect",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "events/collect",
+                "params": { "schemaVersion": 1, "streamId": "live_events", "intakeArguments": {} }
+            }),
+            true,
+        ),
+    ];
+
+    for (expected_id, method, payload, expect_not_found) in probes {
+        *probe_counts.entry(method.to_owned()).or_insert(0) += 1;
+        stdin.write_all(payload.to_string().as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .context("timed out waiting for candidate feishu probe response")??
+            .context("candidate feishu plugin closed stdout during probe")?;
+        let resp: Value = serde_json::from_str(&line)?;
+        ensure!(
+            resp.get("id").and_then(Value::as_u64) == Some(expected_id),
+            "unexpected probe response id for {method}: {resp}"
+        );
+        if expect_not_found {
+            let code = resp
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64);
+            ensure!(
+                code == Some(-32601),
+                "candidate feishu plugin must return -32601 for removed method {method}, got: {resp}"
+            );
+        } else {
+            ensure!(
+                resp.get("result").is_some(),
+                "candidate feishu plugin must answer {method}: {resp}"
+            );
+        }
+    }
+    let _ = child.kill().await;
+    Ok(probe_counts)
+}
+
 #[tokio::test]
-async fn feishu_push_default_admission_denied_and_identity_verification_fail_closed() -> Result<()>
-{
+async fn feishu_push_default_admission_identity_fail_closed_and_active_probe() -> Result<()> {
     let (node_bin, server_js) = resolve_fs_push_plugin().await?;
     let tmp = tempfile::tempdir()?;
     let rpc_log = tmp.path().join("rpc.jsonl");
@@ -915,24 +1006,7 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
     )
     .await?;
 
-    // 1. Default admission MUST deny Feishu standard Push (and unknown/renamed
-    //    binaries must never be admitted onto exclusive Push migration).
-    let err_default = host
-        .mcp_add_subscription(
-            "default",
-            McpSubscriptionAddRequest {
-                event_name: "feishu.mentions".to_owned(),
-                connector_id: Some("fs-main".to_owned()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err_default,
-        McpHostError::UnsupportedCapability(_)
-    ));
-
+    // 1. Renamed/unknown binary must never be admitted onto exclusive Push migration.
     let err_renamed_mig = host
         .mcp_migrate_exclusive_connector_to_push("fs-renamed")
         .await
@@ -941,12 +1015,7 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
     assert_eq!(mock.ws_discover_count(), 0);
     assert_eq!(mock.total_ws_connections(), 0);
 
-    // 2. Enable explicit Feishu Push admission in isolated runtime.
-    host.mcp_set_exclusive_push_admission(ExclusivePushAdmissionPolicy {
-        allow_telegram: false,
-        allow_feishu: true,
-    });
-
+    // 2. Under formal candidate default admission:
     // Bad app_secret -> rejected before WS or stream open, zero secret leak!
     let err_bad = host
         .mcp_add_subscription(
@@ -1011,9 +1080,97 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
     assert_eq!(mock.ws_discover_count(), 0);
     assert_eq!(mock.total_ws_connections(), 0);
 
-    let rpcs = read_fs_rpc_counts(&rpc_log);
-    assert_eq!(rpcs.get("events/resolve").copied().unwrap_or(0), 0);
-    assert_eq!(rpcs.get("events/stream").copied().unwrap_or(0), 0);
+    // Normal startup under default admission succeeds and delivers a real event!
+    let sub_live = host
+        .mcp_add_subscription(
+            "default",
+            McpSubscriptionAddRequest {
+                event_name: "feishu.mentions".to_owned(),
+                connector_id: Some("fs-main".to_owned()),
+                arguments: serde_json::from_value(json!({ "chatId": "oc_default_5620" }))?,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(sub_live.delivery_mode, "push");
+    fs_wait_for(
+        "live Feishu Push active under default admission",
+        Duration::from_secs(15),
+        || {
+            let host = host.clone();
+            let mock = mock.clone();
+            let bid = sub_live.binding_id.clone();
+            async move {
+                Ok(host.mcp_subscription_status("default", &bid).await?.status
+                    == BindingStatus::Active
+                    && mock.active_ws_count() == 1)
+            }
+        },
+    )
+    .await?;
+    mock.push_event(
+        "default-5620",
+        &fs_message_envelope(
+            "ev_default_5620",
+            "om_default_5620",
+            "oc_default_5620",
+            "group",
+            "hello @bot",
+            &[FS_PUSH_APP_A_BOT_OPEN_ID],
+        ),
+    );
+    fs_wait_for(
+        "default admission delivers real Feishu mention",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 1) }
+        },
+    )
+    .await?;
+
+    // Explicit admission revocation stops active Push stream and blocks new subscriptions.
+    host.mcp_try_set_exclusive_push_admission(ExclusivePushAdmissionPolicy::deny_all())?;
+    fs_wait_for(
+        "revoking admission stops active Feishu Push stream",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = sub_live.binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                Ok(s.status == BindingStatus::Degraded
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("admission is disabled"))
+                    && host
+                        .mcp_exclusive_coordinator_snapshot()
+                        .iter()
+                        .all(|c| c.state == "vacant"))
+            }
+        },
+    )
+    .await?;
+
+    let host_rpcs = read_fs_rpc_counts(&rpc_log);
+    assert_eq!(host_rpcs.get("events/resolve").copied().unwrap_or(0), 0);
+    assert_eq!(host_rpcs.get("events/collect").copied().unwrap_or(0), 0);
+    assert_eq!(host_rpcs.get("events/poll").copied().unwrap_or(0), 0);
+    assert!(host_rpcs.get("events/stream").copied().unwrap_or(0) >= 1);
+
+    let probe_rpcs = probe_fs_candidate_removed_methods(
+        &node_bin,
+        &server_js,
+        &[
+            ("FEISHU_APP_ID", FS_PUSH_APP_A_ID),
+            ("FEISHU_APP_SECRET", FS_PUSH_APP_A_SECRET),
+            ("FEISHU_API_BASE", &api_base),
+        ],
+    )
+    .await?;
+    eprintln!(
+        "[5620-evidence:feishu-default] host_rpcs={host_rpcs:?} test_probe_rpcs={probe_rpcs:?} delivered=1"
+    );
 
     host.shutdown_mcp_host().await;
     http_task.abort();
@@ -1540,7 +1697,7 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
     assert_eq!(mock_b.total_ws_connections(), 1);
 
     eprintln!(
-        "[5619-evidence:feishu-multiplex] bot_a_rpcs={rpcs_a:?} bot_b_rpcs={rpcs_b:?} \
+        "[5620-evidence:feishu-multiplex] bot_a_rpcs={rpcs_a:?} bot_b_rpcs={rpcs_b:?} \
          bot_a_ws={} bot_b_ws={} bot_a_max_ws={} bot_a_bot_info={}",
         mock_a.total_ws_connections(),
         mock_b.total_ws_connections(),
@@ -1917,8 +2074,9 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
 
     let rpcs = read_fs_rpc_counts(&rpc_log);
     assert_eq!(rpcs.get("events/resolve").copied().unwrap_or(0), 0);
+    assert_eq!(rpcs.get("events/collect").copied().unwrap_or(0), 0);
     eprintln!(
-        "[5619-evidence:feishu-recovery] rpcs={rpcs:?} max_ws={} total_ws={} bot_info={}",
+        "[5620-evidence:feishu-recovery] rpcs={rpcs:?} max_ws={} total_ws={} bot_info={}",
         mock.max_concurrent_ws(),
         mock.total_ws_connections(),
         mock.bot_info_count()
@@ -1931,7 +2089,15 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
 }
 
 #[tokio::test]
-async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Result<()> {
+async fn feishu_push_legacy_rejection_explicit_migration_pending_drain_and_interrupt_recovery(
+) -> Result<()> {
+    use holon::mcp::subscriptions::source_host::ExclusiveHostKey;
+    use holon_inbox::{
+        BusinessKeys, CursorUpdate, IncomingEvent, IncomingPayload, McpSubscriptionOptions,
+        NotifyPolicy, SourceBatchCommit, SourceBatchEvent, SourcePendingTarget, SourceRecoveryMode,
+        SourceStreamSpec, WakeClass,
+    };
+
     let (node_bin, push_server_js) = resolve_fs_push_plugin().await?;
     let fixture_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_event_plugin/fixtures/feishu-mcp");
@@ -2043,6 +2209,19 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         FS_PUSH_APP_A_BOT_OPEN_ID,
     );
     let (api_base, http_task, ws_task) = spawn_mock_fs_push_server(mock.clone()).await?;
+    let api_env = api_base.strip_prefix("http://").unwrap_or(&api_base);
+    let api_env = api_env.strip_suffix("/open-apis").unwrap_or(api_env);
+    let expected_host_key = ExclusiveHostKey::from_verified_parts(
+        "feishu-mcp",
+        api_env,
+        "feishu_app",
+        FS_PUSH_APP_A_ID,
+    )?;
+    let legacy_stream_key = format!(
+        "stream:v1:feishu-mcp:{}:feishu_app:{}:live_events",
+        holon::mcp::subscriptions::source_host::encode_key_segment(api_env),
+        FS_PUSH_APP_A_ID
+    );
 
     let mut instances = BTreeMap::new();
     instances.insert(
@@ -2053,17 +2232,12 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         "fs-peer-alias".to_owned(),
         fs_push_stdio_connector(&legacy_launcher, &api_base, "cred-fs-a", &[]),
     );
-    instances.insert(
-        "fs-push-rival".to_owned(),
-        fs_push_stdio_connector(&push_launcher, &api_base, "cred-fs-a", &[]),
-    );
     let connectors = ConnectorConfigFile {
         instances,
         access: None,
         bindings: vec![
             grant_fs_delivery("default", "fs-mig", &["poll", "push"]),
-            grant_fs_delivery("peer-alias-agent", "fs-peer-alias", &["poll"]),
-            grant_fs_delivery("rival", "fs-push-rival", &["push"]),
+            grant_fs_delivery("peer-alias-agent", "fs-peer-alias", &["poll", "push"]),
         ],
     };
 
@@ -2074,150 +2248,265 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         None,
     )
     .await?;
-    host.mcp_set_exclusive_push_admission(ExclusivePushAdmissionPolicy {
-        allow_telegram: false,
-        allow_feishu: true,
-    });
+    let _ = host.create_named_agent("peer-alias-agent", None).await;
 
-    // 1. Start legacy Collect v0.1.0 Feishu binding & deliver live event!
-    let sub_legacy = host
+    // 1. Legacy v0.1.0 Feishu plugin MUST be rejected BEFORE collection or WS open!
+    let legacy_add_err = host
         .mcp_add_subscription(
             "default",
             McpSubscriptionAddRequest {
                 event_name: "feishu.chat.messages".to_owned(),
                 connector_id: Some("fs-mig".to_owned()),
-                arguments: serde_json::from_value(json!({ "chatId": "oc_mig" }))?,
-                ..Default::default()
-            },
-        )
-        .await?;
-    fs_wait_for("legacy Feishu WS active", Duration::from_secs(10), || {
-        let mock = mock.clone();
-        async move { Ok(mock.active_ws_count() == 1) }
-    })
-    .await?;
-    mock.push_event(
-        "mig-1",
-        &fs_message_envelope(
-            "ev_mig_1",
-            "om_mig_1",
-            "oc_mig",
-            "group",
-            "legacy collect",
-            &[],
-        ),
-    );
-    fs_wait_for(
-        "legacy Collect commits ev_mig_1",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 1) }
-        },
-    )
-    .await?;
-
-    // 2. Old-New contention: rival Push MUST fail closed while legacy Collect holds the app lease!
-    let rival_err = host
-        .mcp_add_subscription(
-            "rival",
-            McpSubscriptionAddRequest {
-                event_name: "feishu.chat.messages".to_owned(),
-                connector_id: Some("fs-push-rival".to_owned()),
-                arguments: serde_json::from_value(json!({ "chatId": "oc_mig" }))?,
-                delivery: Some(McpDeliveryPreference::Stream),
+                arguments: serde_json::from_value(json!({ "chatId": "oc_reject" }))?,
                 ..Default::default()
             },
         )
         .await
         .unwrap_err();
-    assert!(matches!(rival_err, McpHostError::SourceConflict(_)));
-    assert_eq!(mock.max_concurrent_ws(), 1);
+    assert!(
+        matches!(legacy_add_err, McpHostError::UnsupportedCapability(_))
+            && legacy_add_err
+                .to_string()
+                .contains("exclusive_single_consumer"),
+        "legacy v0.1.0 Feishu plugin must be rejected before collection: {legacy_add_err:?}"
+    );
+    assert_eq!(mock.ws_discover_count(), 0);
+    assert_eq!(mock.total_ws_connections(), 0);
+    let legacy_rpcs_after_add = read_fs_rpc_counts(&legacy_rpc_log);
+    assert_eq!(
+        legacy_rpcs_after_add
+            .get("events/resolve")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        legacy_rpcs_after_add
+            .get("events/collect")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
 
-    let host_key = host
-        .mcp_exclusive_coordinator_snapshot()
-        .first()
-        .expect("active feishu collect slot")
-        .exclusive_host_key
-        .clone();
+    // 2. Seed persisted legacy Resolve/Collect Feishu binding + committed entry +
+    //    unsettled pending delivery in historical `inbox_source_pending_deliveries`.
+    let legacy_bid = "mcp:legacy-fs-mig-5620".to_owned();
+    let peer_bid = "mcp:legacy-fs-peer-5620".to_owned();
+    let legacy_config_json = json!({
+        "connector_id": "fs-mig",
+        "event_name": "feishu.chat.messages",
+        "arguments": { "chatId": "oc_mig" },
+        "delivery_mode": "poll",
+        "retire_on_terminal": false,
+        "exclusive": {
+            "exclusive_host_key": expected_host_key.as_str(),
+            "stream_key": legacy_stream_key,
+            "trusted_provider_id": "feishu-mcp",
+            "recovery_mode": "live_only",
+            "intake_scope_digest": "sha256:legacy-fs-scope",
+            "collection_path": "resolve_collect"
+        }
+    });
+    let peer_config_json = json!({
+        "connector_id": "fs-peer-alias",
+        "event_name": "feishu.chat.messages",
+        "arguments": { "chatId": "oc_peer" },
+        "delivery_mode": "poll",
+        "retire_on_terminal": false,
+        "exclusive": {
+            "exclusive_host_key": expected_host_key.as_str(),
+            "stream_key": legacy_stream_key,
+            "trusted_provider_id": "feishu-mcp",
+            "recovery_mode": "live_only",
+            "intake_scope_digest": "sha256:legacy-fs-scope",
+            "collection_path": "resolve_collect"
+        }
+    });
+    let legacy_gen = {
+        let bid = legacy_bid.clone();
+        let pbid = peer_bid.clone();
+        let cfg_main = legacy_config_json.clone();
+        let cfg_peer = peer_config_json.clone();
+        let hk = expected_host_key.as_str().to_owned();
+        let sk = legacy_stream_key.clone();
+        host.with_inbox(move |store| {
+            let now = Utc::now();
+            let ensured = store.ensure_mcp_subscription_binding(
+                "default",
+                &bid,
+                McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: cfg_main,
+                },
+                now,
+            )?;
+            let scope = BindingScope {
+                owner_agent_id: "default",
+                binding_id: &bid,
+                generation: ensured.binding.generation,
+            };
+            store.set_binding_status(scope, BindingStatus::Active, now)?;
+            let prov = json!({"authority_class":"integration_signal","kind":"mcp_event","connector_id":"fs-mig"});
+            let committed_ev = IncomingEvent {
+                external_event_id: Some("fs:legacy-committed-1"),
+                business_keys: BusinessKeys::default(),
+                source: "mcp:fs-mig",
+                event_name: "feishu.chat.messages",
+                subject: None,
+                group_key: Some("chat:oc_mig:committed"),
+                wake_class: WakeClass::Windowed,
+                summary: "pre-upgrade committed feishu event",
+                provenance: &prov,
+                occurred_at: now,
+                payload: Some(IncomingPayload {
+                    content_type: "application/json",
+                    bytes: br#"{"event_id":"ev_mig_1"}"#,
+                }),
+            };
+            store.ingest_poll_page(scope, &[committed_ev], Some("legacy-fs-cur-1"), false, now)?;
 
-    // 3. Peer alias conflict guard (B6): if another legacy connector alias shares
-    //    the same ExclusiveHostKey, migration MUST REFUSE without killing peer WS!
-    let _ = host.create_named_agent("peer-alias-agent", None).await;
-    let sub_peer = host
-        .mcp_add_subscription(
-            "peer-alias-agent",
-            McpSubscriptionAddRequest {
-                event_name: "feishu.chat.messages".to_owned(),
-                connector_id: Some("fs-peer-alias".to_owned()),
-                arguments: serde_json::from_value(json!({ "chatId": "oc_peer" }))?,
-                ..Default::default()
-            },
-        )
-        .await?;
+            let stream = store.acquire_source_stream_generation(
+                &SourceStreamSpec {
+                    stream_key: &sk,
+                    exclusive_host_key: &hk,
+                    trusted_provider_id: "feishu-mcp",
+                    recovery_mode: SourceRecoveryMode::LiveOnly,
+                    intake_scope_digest: "sha256:legacy-fs-scope",
+                },
+                now,
+            )?;
+            let target = SourcePendingTarget {
+                binding: scope,
+                source: "mcp:fs-mig",
+                event_name: "feishu.chat.messages",
+                subject: None,
+                group_key: None,
+                wake_class: WakeClass::Windowed,
+                summary: "pre-upgrade pending feishu event",
+                provenance: &prov,
+                projected_hints: None,
+            };
+            let ev = SourceBatchEvent {
+                source_event_id: "fs:legacy-pending-2",
+                event_type: "feishu.chat.messages",
+                occurred_at: now,
+                business_keys: BusinessKeys::default(),
+                payload: IncomingPayload {
+                    content_type: "application/json",
+                    bytes: br#"{"event_id":"ev_mig_pending"}"#,
+                },
+                targets: &[target],
+            };
+            store.commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key: &sk,
+                    stream_generation: stream.stream_generation,
+                    lease_token: &stream.lease_token,
+                    expected_committed_cursor: None,
+                    expected_last_committed_seq: 0,
+                    participants: &[scope],
+                    events: &[ev],
+                    cursor: CursorUpdate::Clear,
+                    gap: None,
+                },
+                now,
+            )?;
+
+            let peer = store.ensure_mcp_subscription_binding(
+                "peer-alias-agent",
+                &pbid,
+                McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: cfg_peer,
+                },
+                now,
+            )?;
+            store.set_binding_status(
+                BindingScope {
+                    owner_agent_id: "peer-alias-agent",
+                    binding_id: &pbid,
+                    generation: peer.binding.generation,
+                },
+                BindingStatus::Active,
+                now,
+            )?;
+            Ok(ensured.binding.generation)
+        })
+        .await?
+    };
+
+    host.shutdown_mcp_host().await;
+    drop(host);
+
+    // 3. Boot fresh candidate RuntimeHost: rejects persisted legacy binding with
+    //    explicit migration prompt, preserves cursor, opens 0 WS, drains pending row!
+    let mut boot_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
+    boot_cfg.user_home_dir = None;
+    boot_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    boot_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), tmp.path().join(".codex"));
+    let host = RuntimeHost::new(boot_cfg)?;
+    host.mount_inbox().await?;
+    host.spawn_mcp_subscriptions();
+
+    fs_wait_for(
+        "boot rejects persisted legacy Feishu binding and drains historical pending delivery",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = legacy_bid.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                let ids = fs_read_event_ids(&host, "default").await?;
+                Ok(s.status == BindingStatus::Degraded
+                    && s.remote_checkpoint.as_deref() == Some("legacy-fs-cur-1")
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("explicit migration"))
+                    && ids.contains(&"fs:legacy-committed-1".to_owned())
+                    && ids.contains(&"fs:legacy-pending-2".to_owned()))
+            }
+        },
+    )
+    .await?;
+    assert_eq!(mock.total_ws_connections(), 0);
+    assert!(matches!(
+        host.mcp_resume_subscription("default", &legacy_bid).await,
+        Err(McpHostError::UnsupportedCapability(_))
+    ));
+
+    // 4. Peer alias conflict guard & capability mismatch preflight!
     let peer_conflict = host
         .mcp_migrate_exclusive_connector_to_push("fs-mig")
         .await
         .unwrap_err();
-    assert!(
-        matches!(peer_conflict, McpHostError::SourceConflict(_)),
-        "Feishu migration must refuse while peer alias shares exclusive host key: {peer_conflict:?}"
-    );
-    mock.push_event(
-        "peer-alive",
-        &fs_message_envelope(
-            "ev_peer_alive",
-            "om_peer_alive",
-            "oc_peer",
-            "group",
-            "peer ok",
-            &[],
-        ),
-    );
-    fs_wait_for(
-        "peer alias still receives after refused Feishu migration",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "peer-alias-agent").await?.len() == 1) }
-        },
-    )
-    .await?;
-    host.mcp_remove_subscription("peer-alias-agent", &sub_peer.binding_id)
+    assert!(matches!(peer_conflict, McpHostError::SourceConflict(_)));
+    host.mcp_remove_subscription("peer-alias-agent", &peer_bid)
         .await?;
 
-    // 3a. R2-B1 preflight preservation: migration against legacy non-push plugin
-    //     MUST refuse BEFORE stopping the active legacy Collect WS!
     let preflight_mig_err = host
         .mcp_migrate_exclusive_connector_to_push("fs-mig")
         .await
         .unwrap_err();
-    assert!(
-        matches!(preflight_mig_err, McpHostError::UnsupportedCapability(_)),
-        "Feishu migration against legacy non-push plugin must fail preflight: {preflight_mig_err:?}"
+    assert!(matches!(
+        preflight_mig_err,
+        McpHostError::UnsupportedCapability(_)
+    ));
+    assert_eq!(
+        host.mcp_subscription_status("default", &legacy_bid)
+            .await?
+            .remote_checkpoint
+            .as_deref(),
+        Some("legacy-fs-cur-1")
     );
-    mock.push_event(
-        "mig-1b",
-        &fs_message_envelope(
-            "ev_mig_1b",
-            "om_mig_1b",
-            "oc_mig",
-            "group",
-            "legacy alive after failed preflight",
-            &[],
-        ),
-    );
-    fs_wait_for(
-        "legacy Collect remains alive after failed Feishu migration preflight",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 2) }
-        },
-    )
-    .await?;
 
-    // Explicit Collect -> Push migration!
+    // 5. Switch connector to candidate Push plugin (`0.2.0`) and test StopUnconfirmed
+    //    interrupt guard + explicit migration + post-migration pending drain!
     let mut cfg_file = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_file.connectors.instances.insert(
         "fs-mig".to_owned(),
@@ -2225,58 +2514,145 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     );
     save_persisted_config_at(&persisted_config_path(tmp.path()), &cfg_file)?;
 
+    // Stage one unsettled pending row while Paused so we verify `preserved_pending_deliveries == 1`
+    // drains cleanly AFTER `stream_key` transitions to `push:v1:...`.
+    {
+        let bid = legacy_bid.clone();
+        let sk = legacy_stream_key.clone();
+        let hk = expected_host_key.as_str().to_owned();
+        host.with_inbox(move |store| {
+            let now = Utc::now();
+            let scope = BindingScope {
+                owner_agent_id: "default",
+                binding_id: &bid,
+                generation: legacy_gen,
+            };
+            let stream = store.acquire_source_stream_generation(
+                &SourceStreamSpec {
+                    stream_key: &sk,
+                    exclusive_host_key: &hk,
+                    trusted_provider_id: "feishu-mcp",
+                    recovery_mode: SourceRecoveryMode::LiveOnly,
+                    intake_scope_digest: "sha256:legacy-fs-scope",
+                },
+                now,
+            )?;
+            let prov = json!({"authority_class":"integration_signal","kind":"mcp_event","connector_id":"fs-mig"});
+            let target = SourcePendingTarget {
+                binding: scope,
+                source: "mcp:fs-mig",
+                event_name: "feishu.chat.messages",
+                subject: None,
+                group_key: None,
+                wake_class: WakeClass::Windowed,
+                summary: "pending drained after feishu migration",
+                provenance: &prov,
+                projected_hints: None,
+            };
+            let ev = SourceBatchEvent {
+                source_event_id: "fs:legacy-pending-3",
+                event_type: "feishu.chat.messages",
+                occurred_at: now,
+                business_keys: BusinessKeys::default(),
+                payload: IncomingPayload {
+                    content_type: "application/json",
+                    bytes: br#"{"event_id":"ev_mig_pending_3"}"#,
+                },
+                targets: &[target],
+            };
+            store.commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key: &sk,
+                    stream_generation: stream.stream_generation,
+                    lease_token: &stream.lease_token,
+                    expected_committed_cursor: stream.committed_cursor.as_deref(),
+                    expected_last_committed_seq: stream.last_committed_seq,
+                    participants: &[scope],
+                    events: &[ev],
+                    cursor: CursorUpdate::Clear,
+                    gap: None,
+                },
+                now,
+            )?;
+            store.set_binding_status(scope, BindingStatus::Paused, now)?;
+            Ok(())
+        })
+        .await?;
+    }
+
+    let coord = host.mcp_exclusive_coordinator();
+    let dummy_key = holon::mcp::subscriptions::server_host::ServerInstanceKey {
+        connector_id: "fs-stop-test".to_owned(),
+        resolved_version_digest: [2; 32],
+        transport_config_digest: [2; 32],
+        credential_identity_digest: [2; 32],
+        effective_auth_digest: [2; 32],
+        execution_env_digest: [2; 32],
+    };
+    let unconfirmed_lease = coord.acquire_standard_push(&expected_host_key, &dummy_key)?;
+    let active_gen = unconfirmed_lease.generation();
+    unconfirmed_lease.mark_stop_unconfirmed_unresolved();
+    assert!(matches!(
+        host.mcp_migrate_exclusive_connector_to_push("fs-mig").await,
+        Err(McpHostError::SourceConflict(_))
+    ));
+    assert!(!coord.confirm_unconfirmed_stop(&expected_host_key, active_gen + 99));
+    assert!(coord.confirm_unconfirmed_stop(&expected_host_key, active_gen));
+
+    // Run explicit migration while `legacy_bid` is Paused so `preserved_pending_deliveries == 1`
+    // is deterministic (no race with the background drainer), then resume the migrated
+    // Standard Push binding so it opens Push and drains `fs:legacy-pending-3`.
     let mig_report = host
         .mcp_migrate_exclusive_connector_to_push("fs-mig")
         .await?;
+    assert_eq!(mig_report.migrated_bindings, vec![legacy_bid.clone()]);
+    assert_eq!(mig_report.preserved_pending_deliveries, 1);
     assert_eq!(
-        mig_report.migrated_bindings,
-        vec![sub_legacy.binding_id.clone()]
+        host.mcp_subscription_status("default", &legacy_bid)
+            .await?
+            .status,
+        BindingStatus::Paused,
+        "paused legacy Feishu binding stays Paused until explicitly resumed"
     );
+    host.mcp_resume_subscription("default", &legacy_bid).await?;
 
     fs_wait_for(
-        "migrated Feishu Push active with 1 WS",
+        "migrated Feishu Push active with 1 WS and post-migration pending delivery drained",
         Duration::from_secs(15),
         || {
             let host = host.clone();
             let mock = mock.clone();
-            let bid = sub_legacy.binding_id.clone();
+            let bid = legacy_bid.clone();
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
+                let ids = fs_read_event_ids(&host, "default").await?;
                 Ok(s.status == BindingStatus::Active
                     && s.delivery_mode == "push"
-                    && mock.active_ws_count() == 1)
+                    && mock.active_ws_count() == 1
+                    && ids.contains(&"fs:legacy-pending-3".to_owned()))
             }
         },
     )
     .await?;
-    let after_mig = host
-        .mcp_subscription_status("default", &sub_legacy.binding_id)
-        .await?;
+    let after_mig = host.mcp_subscription_status("default", &legacy_bid).await?;
     assert!(after_mig.gap_detected);
-    assert_eq!(after_mig.generation, sub_legacy.generation);
+    assert_eq!(after_mig.generation, legacy_gen);
 
     mock.push_event(
         "mig-2",
         &fs_message_envelope("ev_mig_2", "om_mig_2", "oc_mig", "group", "new push", &[]),
     );
     fs_wait_for(
-        "Push delivers ev_mig_2 preserving ev_mig_1+ev_mig_1b",
+        "Push delivers ev_mig_2 preserving prior committed and drained pending events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 3) }
+            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 4) }
         },
     )
     .await?;
-    let push_rpcs = read_fs_rpc_counts(&push_rpc_log);
-    assert_eq!(push_rpcs.get("events/resolve").copied().unwrap_or(0), 0);
-    assert_eq!(push_rpcs.get("events/collect").copied().unwrap_or(0), 0);
-    assert!(push_rpcs.get("events/stream").copied().unwrap_or(0) >= 1);
 
-    // 3b. Daemon restart recovery (B4): shut down host and reopen a fresh
-    //     RuntimeHost on the same `$HOLON_HOME` WITHOUT calling
-    //     `mcp_set_exclusive_push_admission` again; persisted admission keeps
-    //     migrated StandardPush binding Active and receiving events!
+    // 6. Daemon restart interrupt recovery!
     host.shutdown_mcp_host().await;
     drop(host);
 
@@ -2290,20 +2666,14 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     host.mount_inbox().await?;
     host.spawn_mcp_subscriptions();
     fs_wait_for(
-        "restarted daemon admits migrated Feishu Push binding (Active or cross-epoch CURSOR_EXPIRED)",
+        "restarted daemon admits migrated Feishu Push binding",
         Duration::from_secs(15),
         || {
             let host = host.clone();
             let mock = mock.clone();
-            let bid = sub_legacy.binding_id.clone();
+            let bid = legacy_bid.clone();
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
-                if s.last_error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("admission is disabled"))
-                {
-                    anyhow::bail!("persisted admission was lost across daemon restart: {s:?}");
-                }
                 let cross_epoch_expired = s.status == BindingStatus::Degraded
                     && s.gap_detected
                     && s.last_error
@@ -2317,11 +2687,13 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         },
     )
     .await?;
-    let restart_status = host
-        .mcp_subscription_status("default", &sub_legacy.binding_id)
-        .await?;
-    if restart_status.status == BindingStatus::Degraded {
-        host.mcp_reestablish_subscription_baseline("default", &sub_legacy.binding_id)
+    if host
+        .mcp_subscription_status("default", &legacy_bid)
+        .await?
+        .status
+        == BindingStatus::Degraded
+    {
+        host.mcp_reestablish_subscription_baseline("default", &legacy_bid)
             .await?;
         fs_wait_for(
             "restarted Feishu Push active after explicit baseline reset",
@@ -2329,7 +2701,7 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
             || {
                 let host = host.clone();
                 let mock = mock.clone();
-                let bid = sub_legacy.binding_id.clone();
+                let bid = legacy_bid.clone();
                 async move {
                     let s = host.mcp_subscription_status("default", &bid).await?;
                     Ok(s.status == BindingStatus::Active
@@ -2356,111 +2728,16 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 4) }
-        },
-    )
-    .await?;
-
-    // 3c. R2-B2 rollback preflight preservation: calling rollback while `fs-mig`
-    //     still points at the Push plugin (not yet downgraded to legacy Collect)
-    //     MUST refuse BEFORE stopping the active Push WS!
-    let preflight_rb_err = host
-        .mcp_rollback_exclusive_connector_to_collect("fs-mig")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(preflight_rb_err, McpHostError::UnsupportedCapability(_)),
-        "Feishu rollback against non-legacy push plugin must fail preflight: {preflight_rb_err:?}"
-    );
-    mock.push_event(
-        "mig-2c",
-        &fs_message_envelope(
-            "ev_mig_2c",
-            "om_mig_2c",
-            "oc_mig",
-            "group",
-            "push alive after failed rollback preflight",
-            &[],
-        ),
-    );
-    fs_wait_for(
-        "Push remains alive after failed Feishu rollback preflight",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
             async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 5) }
         },
     )
     .await?;
 
-    // 4. Rollback interruption: once the coordinator holds an unresolved
-    //    StopUnconfirmed slot (no auto-reconcilable instance_key), rollback
-    //    MUST REFUSE with SourceConflict and generation validation must hold!
-    host.mcp_pause_subscription("default", &sub_legacy.binding_id)
-        .await?;
-    let coord = host.mcp_exclusive_coordinator();
-    let unconfirmed_lease = coord.acquire_legacy_collect(&host_key)?;
-    let gen = unconfirmed_lease.generation();
-    unconfirmed_lease.mark_stop_unconfirmed();
-    let rb_blocked = host
-        .mcp_rollback_exclusive_connector_to_collect("fs-mig")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(rb_blocked, McpHostError::SourceConflict(_)),
-        "unconfirmed push stop must block rollback start: {rb_blocked:?}"
-    );
-    assert!(!coord.confirm_unconfirmed_stop(&host_key, gen + 99));
-    assert!(coord.confirm_unconfirmed_stop(&host_key, gen));
-    host.mcp_resume_subscription("default", &sub_legacy.binding_id)
-        .await?;
-    fs_wait_for(
-        "resumed Feishu Push active or cross-epoch CURSOR_EXPIRED before rollback",
-        Duration::from_secs(15),
-        || {
-            let host = host.clone();
-            let mock = mock.clone();
-            let bid = sub_legacy.binding_id.clone();
-            async move {
-                let s = host.mcp_subscription_status("default", &bid).await?;
-                let cross_epoch = s.status == BindingStatus::Degraded
-                    && s.gap_detected
-                    && s.last_error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("CURSOR_EXPIRED"));
-                Ok(
-                    (s.status == BindingStatus::Active && mock.active_ws_count() == 1)
-                        || cross_epoch,
-                )
-            }
-        },
-    )
-    .await?;
-    if host
-        .mcp_subscription_status("default", &sub_legacy.binding_id)
-        .await?
-        .status
-        == BindingStatus::Degraded
-    {
-        host.mcp_reestablish_subscription_baseline("default", &sub_legacy.binding_id)
-            .await?;
-        fs_wait_for(
-            "resumed Feishu Push active after baseline reset before rollback",
-            Duration::from_secs(15),
-            || {
-                let host = host.clone();
-                let mock = mock.clone();
-                let bid = sub_legacy.binding_id.clone();
-                async move {
-                    let s = host.mcp_subscription_status("default", &bid).await?;
-                    Ok(s.status == BindingStatus::Active && mock.active_ws_count() == 1)
-                }
-            },
-        )
-        .await?;
-    }
-
-    // 5. Explicit rollback Push -> matching legacy Collect v0.1.0!
+    // 7. Version-level rollback boundary: stop new host cleanly, point connector back at
+    //    legacy v0.1.0 binary, confirm new host refuses without probing legacy RPCs or opening WS!
+    host.shutdown_mcp_host().await;
+    drop(host);
+    let ws_before_rollback_check = mock.total_ws_connections();
     let mut cfg_rb = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_rb.connectors.instances.insert(
         "fs-mig".to_owned(),
@@ -2468,53 +2745,72 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
     );
     save_persisted_config_at(&persisted_config_path(tmp.path()), &cfg_rb)?;
 
-    let rb_report = host
-        .mcp_rollback_exclusive_connector_to_collect("fs-mig")
-        .await?;
-    assert_eq!(
-        rb_report.rolled_back_bindings,
-        vec![sub_legacy.binding_id.clone()]
-    );
-
+    let mut rb_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
+    rb_cfg.user_home_dir = None;
+    rb_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    rb_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), tmp.path().join(".codex"));
+    let host_rb = RuntimeHost::new(rb_cfg)?;
+    host_rb.mount_inbox().await?;
+    host_rb.spawn_mcp_subscriptions();
     fs_wait_for(
-        "rolled-back legacy Collect WS active",
+        "new candidate host rejects downgraded legacy Feishu plugin without probing old RPCs",
         Duration::from_secs(15),
         || {
-            let mock = mock.clone();
-            async move { Ok(mock.active_ws_count() == 1) }
+            let host = host_rb.clone();
+            let bid = legacy_bid.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                Ok(s.status == BindingStatus::Degraded
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("explicit migration")))
+            }
         },
     )
     .await?;
-    mock.push_event(
-        "mig-3",
-        &fs_message_envelope(
-            "ev_mig_3",
-            "om_mig_3",
-            "oc_mig",
-            "group",
-            "after rollback",
-            &[],
-        ),
+    assert_eq!(mock.total_ws_connections(), ws_before_rollback_check);
+    host_rb.shutdown_mcp_host().await;
+
+    let host_push_rpcs = read_fs_rpc_counts(&push_rpc_log);
+    let host_legacy_rpcs = read_fs_rpc_counts(&legacy_rpc_log);
+    assert_eq!(
+        host_push_rpcs.get("events/resolve").copied().unwrap_or(0),
+        0
     );
-    fs_wait_for(
-        "rolled-back Collect delivers ev_mig_3 preserving all prior events",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(fs_read_event_ids(&host, "default").await?.len() == 6) }
-        },
+    assert_eq!(
+        host_push_rpcs.get("events/collect").copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(host_push_rpcs.get("events/poll").copied().unwrap_or(0), 0);
+    assert!(host_push_rpcs.get("events/stream").copied().unwrap_or(0) >= 2);
+    assert_eq!(
+        host_legacy_rpcs.get("events/resolve").copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        host_legacy_rpcs.get("events/collect").copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(mock.max_concurrent_ws(), 1);
+
+    let test_probe_rpcs = probe_fs_candidate_removed_methods(
+        &node_bin,
+        &push_server_js,
+        &[
+            ("FEISHU_APP_ID", FS_PUSH_APP_A_ID),
+            ("FEISHU_APP_SECRET", FS_PUSH_APP_A_SECRET),
+            ("FEISHU_API_BASE", &api_base),
+        ],
     )
     .await?;
-    assert_eq!(mock.max_concurrent_ws(), 1);
-    let legacy_rpcs = read_fs_rpc_counts(&legacy_rpc_log);
-    assert!(legacy_rpcs.get("events/resolve").copied().unwrap_or(0) >= 2);
 
     eprintln!(
-        "[5619-evidence:feishu-migration] legacy_rpcs={legacy_rpcs:?} push_rpcs={push_rpcs:?} max_ws={}",
+        "[5620-evidence:feishu-migration] host_push_rpcs={host_push_rpcs:?} host_legacy_rpcs={host_legacy_rpcs:?} test_probe_rpcs={test_probe_rpcs:?} max_ws={} delivered=5",
         mock.max_concurrent_ws()
     );
 
-    host.shutdown_mcp_host().await;
     http_task.abort();
     ws_task.abort();
     Ok(())

@@ -1307,7 +1307,7 @@ impl InboxStore {
                         "UPDATE inbox_bindings
                          SET status = 'active', last_error = NULL,
                              mcp_failure_kind = NULL, stop_reason = NULL, updated_at = ?2
-                         WHERE binding_id = ?1",
+                         WHERE binding_id = ?1 AND mcp_failure_kind IS NULL",
                         params![key.binding.binding_id, stamped],
                     )?;
                 }

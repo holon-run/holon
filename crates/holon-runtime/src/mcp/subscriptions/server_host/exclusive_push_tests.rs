@@ -793,6 +793,7 @@ async fn exclusive_metadata_on_unknown_source_fails_closed() {
         intake_scope_digest: "d".into(),
         collection_path: Some(ExclusiveCollectionPath::ResolveCollect),
         pre_migration_poll_interval_secs: None,
+        pre_migration_stream_key: None,
     });
 
     let handle = tokio::spawn(super::run_hosted_stream_worker(
@@ -1240,6 +1241,7 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
         intake_scope_digest: "d".to_owned(),
         collection_path: Some(ExclusiveCollectionPath::StandardPush),
         pre_migration_poll_interval_secs: None,
+        pre_migration_stream_key: None,
     });
     let val = serde_json::to_value(&sub_cfg).unwrap();
     let mut paused_cfg: PersistedMcpSubscriptionConfig =
@@ -1291,9 +1293,12 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
     // Put coordinator into StopUnconfirmed with NO pending McpServerHost instances
     // (so `evict_connector_confirmed_with_pending` returns `(true, [])`).
     let coord = host.mcp_exclusive_coordinator();
-    let lease = coord.acquire_legacy_collect(&host_key).unwrap();
+    let unconfirmed_key = test_spec("tg-other-stopped", 99).key;
+    let lease = coord
+        .acquire_standard_push(&host_key, &unconfirmed_key)
+        .unwrap();
     let lease_gen = lease.generation();
-    lease.mark_stop_unconfirmed();
+    lease.mark_stop_unconfirmed_unresolved();
 
     let err = host
         .mcp_restart_connector_sessions("tg-r4")

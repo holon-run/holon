@@ -1,19 +1,44 @@
 {
   "schemaVersion": 1,
-  "issue": "holon-run/holon#5619",
+  "issue": "holon-run/holon#5620",
   "sourceRepository": "https://github.com/holon-run/agentinbox",
   "sourceBranch": "main",
-  "sourceCommit": "97ac3b6f2c31d302214014355493a5fddfe93e5a",
+  "sourceCommit": "4280e7a0695f87cfff3cb0c1a87e3278d9e06783",
   "plugins": {
     "telegram": {
+      "packageName": "@holon-run/agentinbox-plugin-telegram",
+      "packageVersion": "0.2.0",
       "directory": "plugins/telegram-mcp",
       "distEntry": "plugins/telegram-mcp/dist/src/server.js",
       "env": "HOLON_TEST_TELEGRAM_PUSH_MCP_JS"
     },
     "feishu": {
+      "packageName": "@holon-run/agentinbox-plugin-feishu",
+      "packageVersion": "0.2.0",
       "directory": "plugins/feishu-mcp",
       "distEntry": "plugins/feishu-mcp/dist/src/server.js",
       "env": "HOLON_TEST_FEISHU_PUSH_MCP_JS"
+    },
+    "github": {
+      "packageName": "@holon-run/agentinbox-plugin-github",
+      "packageVersion": "0.2.0",
+      "directory": "plugins/github-mcp",
+      "distEntry": "plugins/github-mcp/dist/src/server.js",
+      "env": "HOLON_TEST_GITHUB_POLL_MCP_JS"
+    },
+    "email": {
+      "packageName": "@holon-run/agentinbox-plugin-email",
+      "packageVersion": "0.2.0",
+      "directory": "plugins/email-mcp",
+      "distEntry": "plugins/email-mcp/dist/src/server.js",
+      "env": "HOLON_TEST_EMAIL_POLL_MCP_JS"
+    },
+    "ntfy": {
+      "packageName": "@holon-run/agentinbox-plugin-ntfy",
+      "packageVersion": "0.2.0",
+      "directory": "plugins/ntfy-mcp",
+      "distEntry": "plugins/ntfy-mcp/dist/src/server.js",
+      "env": "HOLON_TEST_NTFY_POLL_MCP_JS"
     }
   }
 }

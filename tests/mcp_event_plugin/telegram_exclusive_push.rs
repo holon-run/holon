@@ -605,9 +605,101 @@ impl GapPersistHook for ToggleGapFailHook {
     }
 }
 
+/// Directly probe a candidate MCP stdio plugin from the test harness (tracked
+/// strictly separately from Holon host RPC logs) to verify that legacy
+/// `events/resolve` and `events/collect` are NOT registered (`-32601`).
+async fn probe_tg_candidate_removed_methods(
+    node_bin: &Path,
+    server_js: &Path,
+    env_vars: &[(&str, &str)],
+) -> Result<BTreeMap<String, usize>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut cmd = tokio::process::Command::new(node_bin);
+    cmd.arg(server_js)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .context("spawn candidate telegram plugin for probe")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout).lines();
+
+    let mut probe_counts = BTreeMap::new();
+    let probes = [
+        (
+            1u64,
+            "server/discover",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {} }),
+            false,
+        ),
+        (
+            2u64,
+            "events/resolve",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "events/resolve",
+                "params": { "schemaVersion": 1, "name": "telegram.bot.updates", "arguments": {} }
+            }),
+            true,
+        ),
+        (
+            3u64,
+            "events/collect",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "events/collect",
+                "params": { "schemaVersion": 1, "streamId": "updates", "intakeArguments": {} }
+            }),
+            true,
+        ),
+    ];
+
+    for (expected_id, method, payload, expect_not_found) in probes {
+        *probe_counts.entry(method.to_owned()).or_insert(0) += 1;
+        stdin.write_all(payload.to_string().as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .context("timed out waiting for candidate probe response")??
+            .context("candidate plugin closed stdout during probe")?;
+        let resp: Value = serde_json::from_str(&line)?;
+        ensure!(
+            resp.get("id").and_then(Value::as_u64) == Some(expected_id),
+            "unexpected probe response id for {method}: {resp}"
+        );
+        if expect_not_found {
+            let code = resp
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64);
+            ensure!(
+                code == Some(-32601),
+                "candidate telegram plugin must return -32601 for removed method {method}, got: {resp}"
+            );
+        } else {
+            ensure!(
+                resp.get("result").is_some(),
+                "candidate telegram plugin must answer {method}: {resp}"
+            );
+        }
+    }
+    let _ = child.kill().await;
+    Ok(probe_counts)
+}
+
 #[tokio::test]
-async fn telegram_push_default_admission_denied_and_identity_verification_fail_closed() -> Result<()>
-{
+async fn telegram_push_default_admission_identity_fail_closed_and_active_probe() -> Result<()> {
     let (node_bin, server_js) = resolve_tg_push_plugin().await?;
     let tmp = tempfile::tempdir()?;
     let rpc_log = tmp.path().join("rpc.jsonl");
@@ -665,23 +757,7 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     )
     .await?;
 
-    // 1. Default policy MUST reject known exclusive Push (and unknown/renamed
-    //    binaries must never be classified as admitted exclusive Push sources).
-    let err_default = host
-        .mcp_add_subscription(
-            "default",
-            McpSubscriptionAddRequest {
-                event_name: "telegram.bot.updates".to_owned(),
-                connector_id: Some("tg-main".to_owned()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err_default, McpHostError::UnsupportedCapability(_)),
-        "default admission must fail closed, got: {err_default:?}"
-    );
+    // 1. Renamed/unknown binary must NEVER be admitted onto exclusive push migration.
     let err_renamed_mig = host
         .mcp_migrate_exclusive_connector_to_push("tg-renamed")
         .await
@@ -692,12 +768,7 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     );
     assert_eq!(mock.get_updates_calls().len(), 0);
 
-    // 2. Enable explicit Telegram Push admission in this isolated runtime.
-    host.mcp_set_exclusive_push_admission(ExclusivePushAdmissionPolicy {
-        allow_telegram: true,
-        allow_feishu: false,
-    });
-
+    // 2. Under formal candidate default admission (NO explicit opt-in toggle needed):
     // 2a. Bad credentials fail host-side getMe BEFORE opening any stream, without leaking secret.
     let err_bad = host
         .mcp_add_subscription(
@@ -739,8 +810,8 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     assert_eq!(mock.get_updates_calls().len(), 0);
     *mock.returned_bot_id.lock().unwrap() = TG_PUSH_BOT_A_ID;
 
-    // 2c. Explicit poll delivery request cannot open Push even when Telegram Push is admitted,
-    //     and an agent without connector access is denied before any RPC.
+    // 2c. Explicit poll delivery request cannot downgrade to poll, and an agent
+    //     without connector access is denied before any RPC.
     let err_poll_only = host
         .mcp_add_subscription(
             "poll-only-agent",
@@ -772,13 +843,9 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
         matches!(err_no_access, McpHostError::SourceUnavailable(_)),
         "agent without connector access must be denied: {err_no_access:?}"
     );
-    let rpcs = read_rpc_method_counts(&rpc_log);
-    assert_eq!(rpcs.get("events/resolve").copied().unwrap_or(0), 0);
-    assert_eq!(rpcs.get("events/stream").copied().unwrap_or(0), 0);
 
-    // 2d. Live admission revocation (S7): once a Push stream is Active,
-    //     revoking exclusive Push admission MUST stop the active stream on the
-    //     auth-recheck loop and release the exclusive lease cleanly!
+    // 2d. Normal startup under default admission succeeds on standard Push and
+    //     delivers real events (proving zero legacy RPCs is NOT due to failing to start!).
     let sub_live = host
         .mcp_add_subscription(
             "default",
@@ -786,13 +853,13 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
                 event_name: "telegram.bot.updates".to_owned(),
                 connector_id: Some("tg-main".to_owned()),
                 arguments: serde_json::from_value(json!({ "chatId": -1001 }))?,
-                delivery: Some(McpDeliveryPreference::Stream),
                 ..Default::default()
             },
         )
         .await?;
+    assert_eq!(sub_live.delivery_mode, "push");
     wait_for_cond(
-        "live Telegram Push stream active before admission revocation",
+        "live Telegram Push stream active under default admission",
         Duration::from_secs(10),
         || {
             let host = host.clone();
@@ -804,6 +871,24 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
         },
     )
     .await?;
+    mock.enqueue(tg_push_message(
+        56201,
+        -1001,
+        "supergroup",
+        "default admission real push delivery",
+    ));
+    wait_for_cond(
+        "default admission delivers real event 56201",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 1) }
+        },
+    )
+    .await?;
+
+    // 2e. Live admission revocation: tightening to deny_all stops active stream,
+    //     releases lease, and blocks subsequent subscriptions fail-closed.
     host.mcp_try_set_exclusive_push_admission(ExclusivePushAdmissionPolicy::deny_all())?;
     wait_for_cond(
         "live admission revocation stops active Push stream and releases lease",
@@ -825,6 +910,43 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
         },
     )
     .await?;
+    let err_revoked = host
+        .mcp_add_subscription(
+            "default",
+            McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".to_owned(),
+                connector_id: Some("tg-main".to_owned()),
+                arguments: serde_json::from_value(json!({ "chatId": -1002 }))?,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_revoked,
+        McpHostError::UnsupportedCapability(_)
+    ));
+
+    let host_rpcs = read_rpc_method_counts(&rpc_log);
+    assert_eq!(host_rpcs.get("events/resolve").copied().unwrap_or(0), 0);
+    assert_eq!(host_rpcs.get("events/collect").copied().unwrap_or(0), 0);
+    assert_eq!(host_rpcs.get("events/poll").copied().unwrap_or(0), 0);
+    assert!(host_rpcs.get("events/stream").copied().unwrap_or(0) >= 1);
+
+    // 3. Separate active test-side probe confirms candidate plugin does NOT register
+    //    `events/resolve` or `events/collect` (both return -32601).
+    let probe_rpcs = probe_tg_candidate_removed_methods(
+        &node_bin,
+        &server_js,
+        &[
+            ("TELEGRAM_BOT_TOKEN", TG_PUSH_BOT_A_TOKEN),
+            ("TELEGRAM_API_BASE", &api_base),
+        ],
+    )
+    .await?;
+    eprintln!(
+        "[5620-evidence:telegram-default] host_rpcs={host_rpcs:?} test_probe_rpcs={probe_rpcs:?} delivered=1"
+    );
 
     host.shutdown_mcp_host().await;
     api_task.abort();
@@ -1314,7 +1436,7 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
     assert_eq!(mock_b.max_concurrent_get_updates(), 1);
 
     eprintln!(
-        "[5619-evidence:telegram-multiplex] bot_a_rpcs={rpcs_a:?} bot_b_rpcs={rpcs_b:?} \
+        "[5620-evidence:telegram-multiplex] bot_a_rpcs={rpcs_a:?} bot_b_rpcs={rpcs_b:?} \
          bot_a_max_polls={} bot_b_max_polls={} bot_a_get_me={} bot_b_get_me={}",
         mock_a.max_concurrent_get_updates(),
         mock_b.max_concurrent_get_updates(),
@@ -1796,8 +1918,9 @@ async fn telegram_push_recovery_in_window_409_crash_window_gap_fail_invalid_curs
 
     let rpcs = read_rpc_method_counts(&rpc_log);
     assert_eq!(rpcs.get("events/resolve").copied().unwrap_or(0), 0);
+    assert_eq!(rpcs.get("events/collect").copied().unwrap_or(0), 0);
     eprintln!(
-        "[5619-evidence:telegram-recovery] rpcs={rpcs:?} max_polls={} delete_webhook={} get_me={}",
+        "[5620-evidence:telegram-recovery] rpcs={rpcs:?} max_polls={} delete_webhook={} get_me={}",
         mock.max_concurrent_get_updates(),
         mock.delete_webhook_calls(),
         mock.get_me_count()
@@ -1809,7 +1932,15 @@ async fn telegram_push_recovery_in_window_409_crash_window_gap_fail_invalid_curs
 }
 
 #[tokio::test]
-async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> Result<()> {
+async fn telegram_push_legacy_rejection_explicit_migration_pending_drain_and_interrupt_recovery(
+) -> Result<()> {
+    use holon::mcp::subscriptions::source_host::ExclusiveHostKey;
+    use holon_inbox::{
+        BusinessKeys, CursorUpdate, IncomingEvent, IncomingPayload, McpSubscriptionOptions,
+        NotifyPolicy, SourceBatchCommit, SourceBatchEvent, SourcePendingTarget, SourceRecoveryMode,
+        SourceStreamSpec, WakeClass,
+    };
+
     let (node_bin, push_server_js) = resolve_tg_push_plugin().await?;
     let legacy_server_js = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/mcp_event_plugin/fixtures/telegram-mcp/server.js");
@@ -1840,6 +1971,21 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
 
     let mock = MockTgPushBotApi::new(TG_PUSH_BOT_A_ID, TG_PUSH_BOT_A_TOKEN, "push_mig_bot");
     let (api_base, api_task) = spawn_mock_tg_push_api(mock.clone()).await?;
+    let api_env = api_base
+        .strip_prefix("http://")
+        .unwrap_or(&api_base)
+        .trim_end_matches('/');
+    let expected_host_key = ExclusiveHostKey::from_verified_parts(
+        "telegram-mcp",
+        api_env,
+        "telegram_bot",
+        &TG_PUSH_BOT_A_ID.to_string(),
+    )?;
+    let legacy_stream_key = format!(
+        "stream:v1:telegram-mcp:{}:telegram_bot:{}:updates",
+        holon::mcp::subscriptions::source_host::encode_key_segment(api_env),
+        TG_PUSH_BOT_A_ID
+    );
 
     let mut instances = BTreeMap::new();
     instances.insert(
@@ -1850,18 +1996,12 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         "tg-peer-alias".to_owned(),
         tg_push_stdio_connector(&legacy_launcher, &api_base, "cred-a", &[]),
     );
-    instances.insert(
-        "tg-push-rival".to_owned(),
-        tg_push_stdio_connector(&push_launcher, &api_base, "cred-a", &[]),
-    );
     let connectors = ConnectorConfigFile {
         instances,
         access: None,
         bindings: vec![
             grant_tg_delivery("default", "tg-mig", &["poll", "push"]),
-            grant_tg_delivery("ghost-deleted-agent", "tg-mig", &["poll", "push"]),
-            grant_tg_delivery("peer-alias-agent", "tg-peer-alias", &["poll"]),
-            grant_tg_delivery("rival", "tg-push-rival", &["push"]),
+            grant_tg_delivery("peer-alias-agent", "tg-peer-alias", &["poll", "push"]),
         ],
     };
 
@@ -1872,82 +2012,272 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         None,
     )
     .await?;
-    host.mcp_set_exclusive_push_admission(ExclusivePushAdmissionPolicy {
-        allow_telegram: true,
-        allow_feishu: false,
-    });
+    let _ = host.create_named_agent("peer-alias-agent", None).await;
 
-    // 1. Start legacy Collect binding with deprecated `pollIntervalSecs: 5`!
-    let sub_legacy = host
+    // 1. Legacy-only v0.1.0 plugin MUST be rejected BEFORE collection with
+    //    explicit migration guidance and ZERO events/resolve or events/collect calls!
+    let legacy_add_err = host
         .mcp_add_subscription(
             "default",
             McpSubscriptionAddRequest {
                 event_name: "telegram.bot.updates".to_owned(),
                 connector_id: Some("tg-mig".to_owned()),
-                arguments: serde_json::from_value(json!({
-                    "chatId": -3001,
-                    "pollIntervalSecs": 5
-                }))?,
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert_eq!(sub_legacy.delivery_mode, "poll");
-
-    mock.enqueue(tg_push_message(
-        7001,
-        -3001,
-        "supergroup",
-        "legacy collect event",
-    ));
-    wait_for_cond(
-        "legacy collect delivers 7001",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 1) }
-        },
-    )
-    .await?;
-
-    // 2. Old-New contention (旧新争抢): while legacy Collect holds Bot A, Push rival MUST fail closed!
-    let rival_err = host
-        .mcp_add_subscription(
-            "rival",
-            McpSubscriptionAddRequest {
-                event_name: "telegram.bot.updates".to_owned(),
-                connector_id: Some("tg-push-rival".to_owned()),
-                arguments: serde_json::from_value(json!({ "chatId": -3001 }))?,
-                delivery: Some(McpDeliveryPreference::Stream),
+                arguments: serde_json::from_value(json!({ "chatId": -3099 }))?,
                 ..Default::default()
             },
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(rival_err, McpHostError::SourceConflict(_)),
-        "old-new contention must refuse rival push collector: {rival_err:?}"
+        matches!(legacy_add_err, McpHostError::UnsupportedCapability(_))
+            && legacy_add_err
+                .to_string()
+                .contains("exclusive_single_consumer"),
+        "legacy v0.1.0 telegram plugin must be rejected before collection: {legacy_add_err:?}"
     );
-    assert_eq!(mock.max_concurrent_get_updates(), 1);
+    assert_eq!(mock.get_updates_calls().len(), 0);
+    let rpcs_after_legacy_add = read_rpc_method_counts(&legacy_rpc_log);
+    assert_eq!(
+        rpcs_after_legacy_add
+            .get("events/resolve")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        rpcs_after_legacy_add
+            .get("events/collect")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
 
-    // 3. Peer alias conflict guard (B6): if another legacy connector alias
-    //    shares the same ExclusiveHostKey, migration MUST REFUSE without
-    //    stopping the shared legacy Collect host!
-    let _ = host.create_named_agent("peer-alias-agent", None).await;
-    let sub_peer = host
-        .mcp_add_subscription(
-            "peer-alias-agent",
-            McpSubscriptionAddRequest {
-                event_name: "telegram.bot.updates".to_owned(),
-                connector_id: Some("tg-peer-alias".to_owned()),
-                arguments: serde_json::from_value(
-                    json!({ "chatId": -3002, "pollIntervalSecs": 1 }),
-                )?,
-                delivery: Some(McpDeliveryPreference::Poll),
-                ..Default::default()
-            },
-        )
-        .await?;
+    // 2. Seed realistic persisted legacy Resolve/Collect bindings + historical
+    //    committed inbox entry + unsettled `inbox_source_pending_deliveries` row
+    //    (as left behind by a pre-upgrade daemon before upgrading to the candidate).
+    let legacy_bid = "mcp:legacy-tg-mig-5620".to_owned();
+    let peer_bid = "mcp:legacy-tg-peer-5620".to_owned();
+    let legacy_config_json = json!({
+        "connector_id": "tg-mig",
+        "event_name": "telegram.bot.updates",
+        "arguments": { "chatId": -3001, "pollIntervalSecs": 5 },
+        "delivery_mode": "poll",
+        "retire_on_terminal": false,
+        "exclusive": {
+            "exclusive_host_key": expected_host_key.as_str(),
+            "stream_key": legacy_stream_key,
+            "trusted_provider_id": "telegram-mcp",
+            "recovery_mode": "offset",
+            "intake_scope_digest": "sha256:legacy-tg-scope",
+            "collection_path": "resolve_collect"
+        }
+    });
+    let peer_config_json = json!({
+        "connector_id": "tg-peer-alias",
+        "event_name": "telegram.bot.updates",
+        "arguments": { "chatId": -3002, "pollIntervalSecs": 1 },
+        "delivery_mode": "poll",
+        "retire_on_terminal": false,
+        "exclusive": {
+            "exclusive_host_key": expected_host_key.as_str(),
+            "stream_key": legacy_stream_key,
+            "trusted_provider_id": "telegram-mcp",
+            "recovery_mode": "offset",
+            "intake_scope_digest": "sha256:legacy-tg-scope",
+            "collection_path": "resolve_collect"
+        }
+    });
+    let legacy_gen = {
+        let bid = legacy_bid.clone();
+        let pbid = peer_bid.clone();
+        let cfg_main = legacy_config_json.clone();
+        let cfg_peer = peer_config_json.clone();
+        let hk = expected_host_key.as_str().to_owned();
+        let sk = legacy_stream_key.clone();
+        host.with_inbox(move |store| {
+            let now = Utc::now();
+            let ensured = store.ensure_mcp_subscription_binding(
+                "default",
+                &bid,
+                McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: cfg_main,
+                },
+                now,
+            )?;
+            let scope = BindingScope {
+                owner_agent_id: "default",
+                binding_id: &bid,
+                generation: ensured.binding.generation,
+            };
+            store.set_binding_status(scope, BindingStatus::Active, now)?;
+            // Seed 1 committed entry + legacy checkpoint `"legacy-offset-900"`.
+            let committed_payload = br#"{"update_id":7001,"text":"pre-upgrade committed"}"#;
+            let prov = json!({"authority_class":"integration_signal","kind":"mcp_event","connector_id":"tg-mig"});
+            let committed_ev = IncomingEvent {
+                external_event_id: Some("tg:legacy-committed-7001"),
+                business_keys: BusinessKeys::default(),
+                source: "mcp:tg-mig",
+                event_name: "telegram.bot.updates",
+                subject: None,
+                group_key: Some("chat:-3001:committed"),
+                wake_class: WakeClass::Windowed,
+                summary: "pre-upgrade committed event",
+                provenance: &prov,
+                occurred_at: now,
+                payload: Some(IncomingPayload {
+                    content_type: "application/json",
+                    bytes: committed_payload,
+                }),
+            };
+            store.ingest_poll_page(scope, &[committed_ev], Some("legacy-offset-900"), false, now)?;
+
+            // Seed 1 unsettled pending delivery in historical `inbox_source_pending_deliveries`
+            // while binding is temporarily paused so it stays unsettled across upgrade until
+            // we explicitly verify preservation & draining!
+            store.set_binding_status(scope, BindingStatus::Paused, now)?;
+            let stream = store.acquire_source_stream_generation(
+                &SourceStreamSpec {
+                    stream_key: &sk,
+                    exclusive_host_key: &hk,
+                    trusted_provider_id: "telegram-mcp",
+                    recovery_mode: SourceRecoveryMode::Offset,
+                    intake_scope_digest: "sha256:legacy-tg-scope",
+                },
+                now,
+            )?;
+            let pending_payload = br#"{"update_id":7002,"text":"pre-upgrade pending delivery"}"#;
+            let pending_target = SourcePendingTarget {
+                binding: scope,
+                source: "mcp:tg-mig",
+                event_name: "telegram.bot.updates",
+                subject: None,
+                group_key: None,
+                wake_class: WakeClass::Windowed,
+                summary: "pre-upgrade pending event",
+                provenance: &prov,
+                projected_hints: None,
+            };
+            let pending_ev = SourceBatchEvent {
+                source_event_id: "tg:legacy-pending-7002",
+                event_type: "telegram.bot.updates",
+                occurred_at: now,
+                business_keys: BusinessKeys::default(),
+                payload: IncomingPayload {
+                    content_type: "application/json",
+                    bytes: pending_payload,
+                },
+                targets: &[pending_target],
+            };
+            // Commit batch against active scope, then switch back to Active before boot test.
+            store.set_binding_status(scope, BindingStatus::Active, now)?;
+            store.commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key: &sk,
+                    stream_generation: stream.stream_generation,
+                    lease_token: &stream.lease_token,
+                    expected_committed_cursor: None,
+                    expected_last_committed_seq: 0,
+                    participants: &[scope],
+                    events: &[pending_ev],
+                    cursor: CursorUpdate::Set("legacy-offset-901"),
+                    gap: None,
+                },
+                now,
+            )?;
+            // Hold pending delivery in Paused until after boot rejection check, or keep
+            // binding Active so boot rejects collection while drainer delivers pending row!
+            // Keep peer alias Active to test peer alias conflict guard.
+            let peer = store.ensure_mcp_subscription_binding(
+                "peer-alias-agent",
+                &pbid,
+                McpSubscriptionOptions {
+                    notify_policy: NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: cfg_peer,
+                },
+                now,
+            )?;
+            store.set_binding_status(
+                BindingScope {
+                    owner_agent_id: "peer-alias-agent",
+                    binding_id: &pbid,
+                    generation: peer.binding.generation,
+                },
+                BindingStatus::Active,
+                now,
+            )?;
+            Ok(ensured.binding.generation)
+        })
+        .await?
+    };
+
+    // Pause `default`'s legacy binding briefly only if we want pending row still staged
+    // for migration report; keep `legacy_bid` Active on boot so we verify BOTH:
+    // - boot rejects collection (Degraded + explicit migration message + cursor preserved)
+    // - drainer drains historical committed pending delivery cleanly!
+    host.shutdown_mcp_host().await;
+    drop(host);
+
+    // 3. Boot fresh candidate RuntimeHost over persisted legacy DB state!
+    let mut boot_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
+    boot_cfg.user_home_dir = None;
+    boot_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    boot_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), tmp.path().join(".codex"));
+    let host = RuntimeHost::new(boot_cfg)?;
+    host.mount_inbox().await?;
+    host.spawn_mcp_subscriptions();
+
+    // Legacy binding MUST be rejected before collection -> Degraded with explicit migration
+    // guidance, preserving its cursor `"legacy-offset-900"` and draining historical pending row!
+    wait_for_cond(
+        "boot rejects persisted legacy binding with explicit migration prompt and drains pending delivery",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = legacy_bid.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                let ids = read_agent_event_ids(&host, "default").await?;
+                Ok(s.status == BindingStatus::Degraded
+                    && s.remote_checkpoint.as_deref() == Some("legacy-offset-900")
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("explicit migration"))
+                    && ids.contains(&"tg:legacy-committed-7001".to_owned())
+                    && ids.contains(&"tg:legacy-pending-7002".to_owned()))
+            }
+        },
+    )
+    .await?;
+    assert_eq!(mock.get_updates_calls().len(), 0);
+
+    // Resume on legacy binding MUST be refused before mutating status or collecting!
+    let resume_err = host
+        .mcp_resume_subscription("default", &legacy_bid)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(resume_err, McpHostError::UnsupportedCapability(_))
+            && resume_err.to_string().contains("explicit migration"),
+        "resuming legacy binding must fail closed with explicit migration prompt: {resume_err:?}"
+    );
+    // Restarting connector sessions MUST keep legacy binding Degraded with zero RPCs!
+    let restart_res = host.mcp_restart_connector_sessions("tg-mig").await?;
+    assert_eq!(restart_res.restarted_subscription_workers, 0);
+    let after_restart = host.mcp_subscription_status("default", &legacy_bid).await?;
+    assert_eq!(after_restart.status, BindingStatus::Degraded);
+    assert_eq!(
+        after_restart.remote_checkpoint.as_deref(),
+        Some("legacy-offset-900")
+    );
+
+    // 4. Peer alias conflict guard: migration MUST refuse while peer alias shares host key!
     let peer_conflict = host
         .mcp_migrate_exclusive_connector_to_push("tg-mig")
         .await
@@ -1956,37 +2286,11 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         matches!(peer_conflict, McpHostError::SourceConflict(_)),
         "migration must refuse while peer alias shares exclusive host key: {peer_conflict:?}"
     );
-    // Verify peer alias's legacy Collect host was NOT stopped by the refused migration!
-    // Keep Telegram update_ids strictly monotonic (7001 -> 7002 -> 7003 -> 7004 -> 7005).
-    mock.enqueue(tg_push_message(
-        7002,
-        -3002,
-        "supergroup",
-        "peer alias alive",
-    ));
-    wait_for_cond(
-        "peer alias still receives after refused migration",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "peer-alias-agent").await?.len() == 1) }
-        },
-    )
-    .await?;
-    // Remove peer alias so `tg-mig` can migrate cleanly.
-    host.mcp_remove_subscription("peer-alias-agent", &sub_peer.binding_id)
+    host.mcp_remove_subscription("peer-alias-agent", &peer_bid)
         .await?;
 
-    let host_key_str = host
-        .mcp_exclusive_coordinator_snapshot()
-        .first()
-        .expect("active collect slot")
-        .exclusive_host_key
-        .clone();
-
-    // 3a. R2-B1 preflight preservation: calling migration while `tg-mig` still
-    //     points at the legacy Collect plugin (no Push `events/stream` support)
-    //     MUST refuse BEFORE stopping the active legacy Collect host!
+    // 5. Capability mismatch preflight: migrating while `tg-mig` still points at legacy
+    //    v0.1.0 plugin MUST refuse with UnsupportedCapability and preserve legacy cursor!
     let preflight_mig_err = host
         .mcp_migrate_exclusive_connector_to_push("tg-mig")
         .await
@@ -1995,23 +2299,15 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         matches!(preflight_mig_err, McpHostError::UnsupportedCapability(_)),
         "migration against legacy non-push plugin must fail preflight: {preflight_mig_err:?}"
     );
-    mock.enqueue(tg_push_message(
-        70020,
-        -3001,
-        "supergroup",
-        "legacy alive after failed migration preflight",
-    ));
-    wait_for_cond(
-        "legacy Collect remains alive after failed migration preflight",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 2) }
-        },
-    )
-    .await?;
+    let after_bad_mig = host.mcp_subscription_status("default", &legacy_bid).await?;
+    assert_eq!(
+        after_bad_mig.remote_checkpoint.as_deref(),
+        Some("legacy-offset-900"),
+        "failed migration must never silently reset cursor"
+    );
 
-    // Update connector config to candidate Push plugin:
+    // 6. Switch connector to candidate Push plugin (`0.2.0`) and test StopUnconfirmed
+    //    interrupt guard before running explicit migration!
     let mut cfg_file = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_file.connectors.instances.insert(
         "tg-mig".to_owned(),
@@ -2019,49 +2315,150 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     );
     save_persisted_config_at(&persisted_config_path(tmp.path()), &cfg_file)?;
 
-    // Run explicit migration Collect -> Push!
+    // Also stage one more unsettled pending delivery while `legacy_bid` is Degraded
+    // (temporarily deferred via Paused -> staged -> Degraded after migration check)
+    // to prove `preserved_pending_deliveries` drains even AFTER `stream_key` switches to `push:v1:...`!
+    {
+        let bid = legacy_bid.clone();
+        let sk = legacy_stream_key.clone();
+        let hk = expected_host_key.as_str().to_owned();
+        host.with_inbox(move |store| {
+            let now = Utc::now();
+            let scope = BindingScope {
+                owner_agent_id: "default",
+                binding_id: &bid,
+                generation: legacy_gen,
+            };
+            store.set_binding_status(scope, BindingStatus::Paused, now)?;
+            let stream = store.acquire_source_stream_generation(
+                &SourceStreamSpec {
+                    stream_key: &sk,
+                    exclusive_host_key: &hk,
+                    trusted_provider_id: "telegram-mcp",
+                    recovery_mode: SourceRecoveryMode::Offset,
+                    intake_scope_digest: "sha256:legacy-tg-scope",
+                },
+                now,
+            )?;
+            let payload = br#"{"update_id":7003,"text":"post-migration drained pending"}"#;
+            let prov = json!({"authority_class":"integration_signal","kind":"mcp_event","connector_id":"tg-mig"});
+            let target = SourcePendingTarget {
+                binding: scope,
+                source: "mcp:tg-mig",
+                event_name: "telegram.bot.updates",
+                subject: None,
+                group_key: None,
+                wake_class: WakeClass::Windowed,
+                summary: "pending drained after migration",
+                provenance: &prov,
+                projected_hints: None,
+            };
+            let ev = SourceBatchEvent {
+                source_event_id: "tg:legacy-pending-7003",
+                event_type: "telegram.bot.updates",
+                occurred_at: now,
+                business_keys: BusinessKeys::default(),
+                payload: IncomingPayload {
+                    content_type: "application/json",
+                    bytes: payload,
+                },
+                targets: &[target],
+            };
+            // Temporarily set Degraded so commit_source_batch accepts participant,
+            // then immediately set Paused so drainer defers until explicit migration!
+            store.set_binding_status(scope, BindingStatus::Degraded, now)?;
+            store.commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key: &sk,
+                    stream_generation: stream.stream_generation,
+                    lease_token: &stream.lease_token,
+                    expected_committed_cursor: stream.committed_cursor.as_deref(),
+                    expected_last_committed_seq: stream.last_committed_seq,
+                    participants: &[scope],
+                    events: &[ev],
+                    cursor: CursorUpdate::Set("legacy-offset-902"),
+                    gap: None,
+                },
+                now,
+            )?;
+            store.set_binding_status(scope, BindingStatus::Paused, now)?;
+            Ok(())
+        })
+        .await?;
+    }
+    // Set back to Degraded right before StopUnconfirmed check (paused binding won't auto-start).
+    // First verify StopUnconfirmed blocks migration until confirmed for exact generation.
+    let coord = host.mcp_exclusive_coordinator();
+    let dummy_key = holon::mcp::subscriptions::server_host::ServerInstanceKey {
+        connector_id: "tg-stop-test".to_owned(),
+        resolved_version_digest: [1; 32],
+        transport_config_digest: [1; 32],
+        credential_identity_digest: [1; 32],
+        effective_auth_digest: [1; 32],
+        execution_env_digest: [1; 32],
+    };
+    let unconfirmed_lease = coord.acquire_standard_push(&expected_host_key, &dummy_key)?;
+    let active_gen = unconfirmed_lease.generation();
+    unconfirmed_lease.mark_stop_unconfirmed_unresolved();
+    let mig_blocked = host
+        .mcp_migrate_exclusive_connector_to_push("tg-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mig_blocked, McpHostError::SourceConflict(_)),
+        "StopUnconfirmed must block explicit migration: {mig_blocked:?}"
+    );
+    assert!(!coord.confirm_unconfirmed_stop(&expected_host_key, active_gen + 99));
+    assert!(coord.confirm_unconfirmed_stop(&expected_host_key, active_gen));
+
+    // 7. Run explicit migration Legacy -> Standard Push (`0.2.0`) while `legacy_bid`
+    //    is Paused so the drainer deterministically defers `tg:legacy-pending-7003`
+    //    across the migration boundary (`preserved_pending_deliveries == 1`), then
+    //    resume the migrated Standard Push binding so it opens Push and drains the
+    //    pre-migration pending row via `pre_migration_stream_key`.
     let mig_report = host
         .mcp_migrate_exclusive_connector_to_push("tg-mig")
         .await?;
-    assert_eq!(
-        mig_report.migrated_bindings,
-        vec![sub_legacy.binding_id.clone()]
-    );
+    assert_eq!(mig_report.migrated_bindings, vec![legacy_bid.clone()]);
     assert_eq!(
         mig_report.stripped_poll_params, 1,
         "migration must strip deprecated pollIntervalSecs"
     );
+    assert_eq!(
+        mig_report.preserved_pending_deliveries, 1,
+        "migration must preserve unsettled pending delivery count"
+    );
+    assert_eq!(
+        host.mcp_subscription_status("default", &legacy_bid)
+            .await?
+            .status,
+        BindingStatus::Paused,
+        "paused legacy binding stays Paused until explicitly resumed"
+    );
+    host.mcp_resume_subscription("default", &legacy_bid).await?;
 
     wait_for_cond(
-        "migrated binding active on Push",
-        Duration::from_secs(10),
+        "migrated binding active on Push and post-migration pending delivery drained",
+        Duration::from_secs(15),
         || {
             let host = host.clone();
-            let bid = sub_legacy.binding_id.clone();
+            let bid = legacy_bid.clone();
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
-                Ok(s.status == BindingStatus::Active && s.delivery_mode == "push")
+                let ids = read_agent_event_ids(&host, "default").await?;
+                Ok(s.status == BindingStatus::Active
+                    && s.delivery_mode == "push"
+                    && ids.contains(&"tg:legacy-pending-7003".to_owned()))
             }
         },
     )
     .await?;
-    let after_mig = host
-        .mcp_subscription_status("default", &sub_legacy.binding_id)
-        .await?;
-    assert!(
-        !after_mig.arguments.contains_key("pollIntervalSecs"),
-        "pollIntervalSecs must be removed"
-    );
-    assert!(
-        after_mig.gap_detected,
-        "incompatible legacy cursor migration must record gap_detected"
-    );
-    assert_eq!(
-        after_mig.generation, sub_legacy.generation,
-        "migration must preserve binding_generation so committed/pending data stay intact"
-    );
+    let after_mig = host.mcp_subscription_status("default", &legacy_bid).await?;
+    assert!(!after_mig.arguments.contains_key("pollIntervalSecs"));
+    assert!(after_mig.gap_detected);
+    assert_eq!(after_mig.generation, legacy_gen);
 
-    // Deliver a fresh event on Push and verify old committed events are STILL preserved!
+    // Deliver a fresh event on Push and verify all prior committed + drained events remain!
     mock.enqueue(tg_push_message(
         70030,
         -3001,
@@ -2069,25 +2466,17 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         "post-migration push event",
     ));
     wait_for_cond(
-        "Push delivers 70030 preserving prior events",
+        "Push delivers 70030 preserving prior committed and drained pending events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 3) }
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 4) }
         },
     )
     .await?;
-    let push_rpcs = read_rpc_method_counts(&push_rpc_log);
-    assert_eq!(push_rpcs.get("events/resolve").copied().unwrap_or(0), 0);
-    assert_eq!(push_rpcs.get("events/collect").copied().unwrap_or(0), 0);
-    assert!(push_rpcs.get("events/stream").copied().unwrap_or(0) >= 1);
 
-    // 3b. Daemon restart recovery (B4): shut down host and reopen a fresh
-    //     RuntimeHost on the same `$HOLON_HOME` WITHOUT calling
-    //     `mcp_set_exclusive_push_admission` again; persisted admission keeps
-    //     migrated StandardPush binding admitted across restart! Because the
-    //     restarted plugin process has a fresh epoch, cross-epoch cursor expiry
-    //     (CURSOR_EXPIRED) triggers durable gap + explicit baseline recovery.
+    // 8. Daemon restart interrupt recovery: cross-epoch CURSOR_EXPIRED -> durable gap ->
+    //    explicit baseline re-establishment -> continues delivering real events!
     host.shutdown_mcp_host().await;
     drop(host);
 
@@ -2100,23 +2489,14 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     let host = RuntimeHost::new(app_cfg)?;
     host.mount_inbox().await?;
     host.spawn_mcp_subscriptions();
-    // Because the restarted `telegram-mcp` process has a fresh epoch, the old
-    // checkpoint from `host1` triggers cross-epoch `CURSOR_EXPIRED` AFTER the
-    // restarted daemon passes persisted admission and connects (`total_connects >= 1`).
     wait_for_cond(
         "restarted daemon admits migrated Push binding and detects cross-epoch CURSOR_EXPIRED",
         Duration::from_secs(15),
         || {
             let host = host.clone();
-            let bid = sub_legacy.binding_id.clone();
+            let bid = legacy_bid.clone();
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
-                if s.last_error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("admission is disabled"))
-                {
-                    anyhow::bail!("persisted admission was lost across daemon restart: {s:?}");
-                }
                 Ok(host.mcp_server_host().snapshot().total_connects >= 1
                     && s.status == BindingStatus::Degraded
                     && s.gap_detected
@@ -2127,14 +2507,14 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         },
     )
     .await?;
-    host.mcp_reestablish_subscription_baseline("default", &sub_legacy.binding_id)
+    host.mcp_reestablish_subscription_baseline("default", &legacy_bid)
         .await?;
     wait_for_cond(
         "restarted Push binding active after explicit baseline reset",
         Duration::from_secs(15),
         || {
             let host = host.clone();
-            let bid = sub_legacy.binding_id.clone();
+            let bid = legacy_bid.clone();
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
                 Ok(s.status == BindingStatus::Active && s.delivery_mode == "push")
@@ -2149,34 +2529,7 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         "post-restart push event",
     ));
     wait_for_cond(
-        "restarted Push delivers 70040 preserving prior events",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 4) }
-        },
-    )
-    .await?;
-
-    // 3c. R2-B2 rollback preflight preservation: calling rollback while `tg-mig`
-    //     still points at the Push plugin (not yet downgraded to legacy Collect)
-    //     MUST refuse BEFORE stopping the active Push worker!
-    let preflight_rb_err = host
-        .mcp_rollback_exclusive_connector_to_collect("tg-mig")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(preflight_rb_err, McpHostError::UnsupportedCapability(_)),
-        "rollback against non-legacy push plugin must fail preflight: {preflight_rb_err:?}"
-    );
-    mock.enqueue(tg_push_message(
-        70045,
-        -3001,
-        "supergroup",
-        "push alive after failed rollback preflight",
-    ));
-    wait_for_cond(
-        "Push remains alive after failed rollback preflight",
+        "restarted Push delivers 70040 preserving all prior events",
         Duration::from_secs(10),
         || {
             let host = host.clone();
@@ -2185,43 +2538,11 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     )
     .await?;
 
-    // 4. Rollback interruption: once the coordinator holds an unresolved
-    //    StopUnconfirmed slot (no auto-reconcilable instance_key, as when a
-    //    worker handle timed out), rollback MUST REFUSE with SourceConflict
-    //    and confirm_unconfirmed_stop must validate the exact generation!
-    host.mcp_pause_subscription("default", &sub_legacy.binding_id)
-        .await?;
-    let coord = host.mcp_exclusive_coordinator();
-    let unconfirmed_lease = coord.acquire_legacy_collect(&host_key_str)?;
-    let active_gen = unconfirmed_lease.generation();
-    unconfirmed_lease.mark_stop_unconfirmed();
-    let rb_blocked = host
-        .mcp_rollback_exclusive_connector_to_collect("tg-mig")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(rb_blocked, McpHostError::SourceConflict(_)),
-        "unconfirmed push stop must block rollback start: {rb_blocked:?}"
-    );
-    assert!(!coord.confirm_unconfirmed_stop(&host_key_str, active_gen + 99));
-    assert!(coord.confirm_unconfirmed_stop(&host_key_str, active_gen));
-    host.mcp_resume_subscription("default", &sub_legacy.binding_id)
-        .await?;
-    wait_for_cond(
-        "resumed Push active before rollback",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            let bid = sub_legacy.binding_id.clone();
-            async move {
-                let s = host.mcp_subscription_status("default", &bid).await?;
-                Ok(s.status == BindingStatus::Active)
-            }
-        },
-    )
-    .await?;
-
-    // 5. Explicit rollback Push -> matching legacy Collect v0.1.0!
+    // 9. Version-level rollback boundary: stop new host cleanly, point connector back at
+    //    legacy v0.1.0 fixture, and confirm new candidate host refuses to probe old RPCs!
+    host.shutdown_mcp_host().await;
+    drop(host);
+    let polls_before_rollback_check = mock.get_updates_calls().len();
     let mut cfg_rb = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_rb.connectors.instances.insert(
         "tg-mig".to_owned(),
@@ -2229,108 +2550,72 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     );
     save_persisted_config_at(&persisted_config_path(tmp.path()), &cfg_rb)?;
 
-    // 5a. R4-B3 rollback preflight: an inactive/deleted owner agent MUST be
-    //     rejected BEFORE stopping active Push workers or mutating DB!
-    let ghost_bid = "mcp:ghost-r4b3-binding".to_owned();
-    {
-        let existing_cfg = host
-            .with_inbox({
-                let bid = sub_legacy.binding_id.clone();
-                move |store| Ok(store.get_binding("default", &bid)?.unwrap().spec.config)
-            })
-            .await?;
-        let bid = ghost_bid.clone();
-        host.with_inbox(move |store| {
-            let ensured = store.ensure_mcp_subscription_binding(
-                "ghost-deleted-agent",
-                &bid,
-                holon_inbox::McpSubscriptionOptions {
-                    notify_policy: holon_inbox::NotifyPolicy::Coalesced,
-                    quiet_window_ms: 0,
-                    max_hold_ms: 0,
-                    config: existing_cfg,
-                },
-                Utc::now(),
-            )?;
-            let scope = BindingScope {
-                owner_agent_id: "ghost-deleted-agent",
-                binding_id: &bid,
-                generation: ensured.binding.generation,
-            };
-            store.set_binding_status(scope, BindingStatus::Active, Utc::now())?;
-            Ok(())
-        })
-        .await?;
-    }
-    let ghost_err = host
-        .mcp_rollback_exclusive_connector_to_collect("tg-mig")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(ghost_err, McpHostError::GrantDenied(_))
-            && ghost_err.to_string().contains("not active"),
-        "rollback preflight must reject inactive owner agent before stopping Push: {ghost_err:?}"
-    );
-    // Verify DB was NOT mutated to legacy Collect by the rejected rollback preflight!
-    let status_after_ghost = host
-        .mcp_subscription_status("default", &sub_legacy.binding_id)
-        .await?;
-    assert_eq!(
-        status_after_ghost.delivery_mode, "push",
-        "rejected rollback preflight must leave binding in push mode"
-    );
-    assert!(
-        !status_after_ghost
-            .arguments
-            .contains_key("pollIntervalSecs"),
-        "rejected rollback preflight must not restore pollIntervalSecs in DB"
-    );
-    // Remove the ghost binding so real rollback succeeds cleanly.
-    host.mcp_remove_subscription("ghost-deleted-agent", &ghost_bid)
-        .await?;
-
-    let rb_report = host
-        .mcp_rollback_exclusive_connector_to_collect("tg-mig")
-        .await?;
-    assert_eq!(
-        rb_report.rolled_back_bindings,
-        vec![sub_legacy.binding_id.clone()]
-    );
-    // S10: Verify pollIntervalSecs stripped during migration was restored!
-    let after_rb = host
-        .mcp_subscription_status("default", &sub_legacy.binding_id)
-        .await?;
-    assert_eq!(
-        after_rb.arguments.get("pollIntervalSecs"),
-        Some(&json!(5)),
-        "rollback must restore pre-migration pollIntervalSecs"
-    );
-
-    mock.enqueue(tg_push_message(
-        70050,
-        -3001,
-        "supergroup",
-        "post-rollback collect event",
-    ));
+    let mut rb_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
+    rb_cfg.user_home_dir = None;
+    rb_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    rb_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), tmp.path().join(".codex"));
+    let host_rb = RuntimeHost::new(rb_cfg)?;
+    host_rb.mount_inbox().await?;
+    host_rb.spawn_mcp_subscriptions();
     wait_for_cond(
-        "rolled-back Collect delivers 70050 preserving all prior events",
-        Duration::from_secs(10),
+        "new candidate host rejects downgraded legacy plugin without probing old RPCs",
+        Duration::from_secs(15),
         || {
-            let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 6) }
+            let host = host_rb.clone();
+            let bid = legacy_bid.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                Ok(s.status == BindingStatus::Degraded
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("explicit migration")))
+            }
         },
     )
     .await?;
+    assert_eq!(mock.get_updates_calls().len(), polls_before_rollback_check);
+    host_rb.shutdown_mcp_host().await;
+
+    let host_push_rpcs = read_rpc_method_counts(&push_rpc_log);
+    let host_legacy_rpcs = read_rpc_method_counts(&legacy_rpc_log);
+    assert_eq!(
+        host_push_rpcs.get("events/resolve").copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        host_push_rpcs.get("events/collect").copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(host_push_rpcs.get("events/poll").copied().unwrap_or(0), 0);
+    assert!(host_push_rpcs.get("events/stream").copied().unwrap_or(0) >= 2);
+    assert_eq!(
+        host_legacy_rpcs.get("events/resolve").copied().unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        host_legacy_rpcs.get("events/collect").copied().unwrap_or(0),
+        0
+    );
     assert_eq!(mock.max_concurrent_get_updates(), 1);
-    let legacy_rpcs = read_rpc_method_counts(&legacy_rpc_log);
-    assert!(legacy_rpcs.get("events/resolve").copied().unwrap_or(0) >= 2);
+
+    // Separate active test-side probe against candidate plugin (`0.2.0`):
+    let test_probe_rpcs = probe_tg_candidate_removed_methods(
+        &node_bin,
+        &push_server_js,
+        &[
+            ("TELEGRAM_BOT_TOKEN", TG_PUSH_BOT_A_TOKEN),
+            ("TELEGRAM_API_BASE", &api_base),
+        ],
+    )
+    .await?;
 
     eprintln!(
-        "[5619-evidence:telegram-migration] legacy_rpcs={legacy_rpcs:?} push_rpcs={push_rpcs:?} max_polls={}",
+        "[5620-evidence:telegram-migration] host_push_rpcs={host_push_rpcs:?} host_legacy_rpcs={host_legacy_rpcs:?} test_probe_rpcs={test_probe_rpcs:?} max_polls={} delivered=5",
         mock.max_concurrent_get_updates()
     );
 
-    host.shutdown_mcp_host().await;
     api_task.abort();
     Ok(())
 }

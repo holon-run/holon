@@ -27,8 +27,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uxc_mcp::{
     EventDescriptor, EventItem, ListEventsParams, McpClient, McpError, PollEventsParams,
-    ResolveEventParams,
 };
+
+pub(crate) const LEGACY_EXCLUSIVE_MIGRATION_REQUIRED: &str = "legacy exclusive Resolve/Collect configuration is no longer supported (events/resolve and events/collect were removed); upgrade to a standard Push plugin and run explicit migration";
+
+fn is_legacy_exclusive_binding(
+    sub_cfg: &PersistedMcpSubscriptionConfig,
+    trusted_provider: Option<&str>,
+) -> bool {
+    !sub_cfg.is_exclusive_push()
+        && (sub_cfg.exclusive.is_some()
+            || source_host::is_known_exclusive_provider(trusted_provider))
+}
 
 const MAX_EVENT_CATALOG_PAGES: usize = 16;
 const MAX_BURST_POLL_PAGES: usize = 8;
@@ -77,7 +87,7 @@ pub(crate) async fn add_subscription(
         &request.event_name,
         &canonical_args_json,
     );
-    let existing_active_delivery_mode = {
+    let existing_active_cfg = {
         let check_owner = agent_id.to_string();
         let check_bid = binding_id.clone();
         host.with_inbox(move |store| store.get_binding(&check_owner, &check_bid))
@@ -87,19 +97,30 @@ pub(crate) async fn add_subscription(
                 binding.spec.kind == BindingKind::McpSubscription
                     && matches!(
                         binding.spec.status,
-                        BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+                        BindingStatus::Opening
+                            | BindingStatus::Active
+                            | BindingStatus::Degraded
+                            | BindingStatus::Paused
                     )
             })
             .and_then(|binding| {
                 serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config).ok()
             })
-            .filter(|cfg| cfg.exclusive.is_none())
-            .map(|cfg| cfg.delivery_mode)
     };
+    if let Some(ref existing_cfg) = existing_active_cfg {
+        if is_legacy_exclusive_binding(existing_cfg, trusted_provider.as_deref()) {
+            return Err(McpHostError::SourceConflict(format!(
+                "existing binding '{binding_id}' uses removed legacy exclusive configuration; run explicit migration to standard Push instead of overwriting or resetting cursor"
+            )));
+        }
+    }
+    let existing_active_delivery_mode = existing_active_cfg
+        .filter(|cfg| cfg.exclusive.is_none())
+        .map(|cfg| cfg.delivery_mode);
 
     // Connect and verify server capability + EventDescriptor + inputSchema
-    // (and side-effect-free `events/resolve` for exclusive sources) before
-    // admitting or modifying any inbox binding.
+    // before admitting or modifying any inbox binding (zero legacy
+    // events/resolve or events/collect RPCs).
     let options = build_connect_options(
         &host.config().home_dir,
         &connector_id,
@@ -116,123 +137,87 @@ pub(crate) async fn add_subscription(
             )));
         }
         let descriptor = find_event_descriptor(&mut client, &request.event_name).await?;
-        let classified = source_host::classify_consumption_declaration(&descriptor, known_exclusive);
-        let exclusive_push_kind = match &classified {
-            Err(source_host::SourceHostError::MissingConsumptionDeclaration { .. })
-                if known_exclusive =>
-            {
+        let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
+            .map_err(map_source_host_error)?;
+        validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
+
+        match path {
+            source_host::ConsumptionPath::ExclusiveStandardPush => {
                 let source_kind = exclusive_identity::classify_exclusive_push_source(
                     trusted_provider.as_deref(),
                     &request.event_name,
                 )
-                .map_err(|e| e.into_host_error())?;
-                match source_kind {
-                    Some(kind) if kind.is_admitted(exclusive_push_policy) => Some(kind),
-                    _ => {
-                        return Err(map_source_host_error(classified.unwrap_err()));
-                    }
+                .map_err(|e| e.into_host_error())?
+                .ok_or_else(|| {
+                    McpHostError::UnsupportedCapability(format!(
+                        "event '{}' on connector '{connector_id}' is not a recognized exclusive Push source",
+                        request.event_name
+                    ))
+                })?;
+                if !source_kind.is_admitted(exclusive_push_policy) {
+                    return Err(McpHostError::UnsupportedCapability(
+                        "standard push admission is disabled for this exclusive source".to_owned(),
+                    ));
                 }
-            }
-            _ => None,
-        };
-        validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
-
-        if let Some(source_kind) = exclusive_push_kind {
-            if matches!(request.delivery, Some(McpDeliveryPreference::Poll)) {
-                return Err(McpHostError::UnsupportedCapability(
-                    "exclusive standard push source does not support poll delivery".to_owned(),
-                ));
-            }
-            let delivery_mode = select_delivery_mode(
-                &descriptor.delivery,
-                &resolved,
-                McpDeliveryPreference::Stream,
-            )?;
-            return Ok((delivery_mode, None, Some(source_kind), false));
-        }
-
-        let path = classified.map_err(map_source_host_error)?;
-        let delivery_mode = match (
-            &path,
-            existing_active_delivery_mode.as_deref(),
-            request.delivery,
-        ) {
-            (
-                source_host::ConsumptionPath::ReplayableExistingPath,
-                Some(persisted_mode),
-                None | Some(McpDeliveryPreference::Auto),
-            ) => {
-                if !resolved.allows_delivery(persisted_mode) {
-                    return Err(McpHostError::GrantDenied(format!(
-                        "persisted delivery mode '{persisted_mode}' is no longer granted"
-                    )));
+                if matches!(request.delivery, Some(McpDeliveryPreference::Poll)) {
+                    return Err(McpHostError::UnsupportedCapability(
+                        "exclusive standard push source does not support poll delivery; do not downgrade to poll".to_owned(),
+                    ));
                 }
-                if !descriptor_supports_persisted_mode(&descriptor.delivery, persisted_mode) {
+                if !descriptor_supports_persisted_mode(&descriptor.delivery, "push") {
                     return Err(McpHostError::UnsupportedCapability(format!(
-                        "persisted delivery mode '{persisted_mode}' for event '{}' is no longer advertised by the MCP server (advertised={:?})",
+                        "exclusive source '{}' does not advertise standard push delivery (advertised={:?}); upgrade to a standard Push plugin and run explicit migration",
                         request.event_name, descriptor.delivery
                     )));
                 }
-                persisted_mode.to_owned()
+                let delivery_mode = select_delivery_mode(
+                    &descriptor.delivery,
+                    &resolved,
+                    McpDeliveryPreference::Stream,
+                )?;
+                Ok::<(String, Option<exclusive_identity::ExclusivePushSourceKind>, bool), McpHostError>((
+                    delivery_mode,
+                    Some(source_kind),
+                    false,
+                ))
             }
-            _ => select_delivery_mode(
-                &descriptor.delivery,
-                &resolved,
-                request.delivery.unwrap_or_default(),
-            )?,
-        };
-
-        let (exclusive_validated, verified_replayable_stream) = match path {
             source_host::ConsumptionPath::ReplayableExistingPath => {
-                let verified = matches!(
+                let delivery_mode = match (existing_active_delivery_mode.as_deref(), request.delivery) {
+                    (Some(persisted_mode), None | Some(McpDeliveryPreference::Auto)) => {
+                        if !resolved.allows_delivery(persisted_mode) {
+                            return Err(McpHostError::GrantDenied(format!(
+                                "persisted delivery mode '{persisted_mode}' is no longer granted"
+                            )));
+                        }
+                        if !descriptor_supports_persisted_mode(&descriptor.delivery, persisted_mode) {
+                            return Err(McpHostError::UnsupportedCapability(format!(
+                                "persisted delivery mode '{persisted_mode}' for event '{}' is no longer advertised by the MCP server (advertised={:?})",
+                                request.event_name, descriptor.delivery
+                            )));
+                        }
+                        persisted_mode.to_owned()
+                    }
+                    _ => select_delivery_mode(
+                        &descriptor.delivery,
+                        &resolved,
+                        request.delivery.unwrap_or_default(),
+                    )?,
+                };
+                let verified_replayable_stream = matches!(
                     replayable_stream::verify_replayable_stream_semantics(&discovery, &descriptor),
                     replayable_stream::ReplayableVerification::VerifiedCursorReplay
                 );
-                (None, verified)
+                Ok((delivery_mode, None, verified_replayable_stream))
             }
-            source_host::ConsumptionPath::ExclusiveSingleConsumer { recovery } => {
-                let provider_id = source_host::derive_exclusive_provider_id(&installation)
-                    .map_err(map_source_host_error)?;
-                let mut resolve_params = ResolveEventParams::new(request.event_name.clone());
-                resolve_params.arguments = request.arguments.clone();
-                source_host::validate_resolve_params(&resolve_params)
-                    .map_err(map_source_host_error)?;
-                let resolved_event = client
-                    .resolve_event(resolve_params)
-                    .await
-                    .map_err(map_resolve_client_error)?;
-                let validated = source_host::validate_and_derive_source(
-                    &provider_id,
-                    Some(recovery),
-                    &resolved_event,
-                )
-                .map_err(map_source_host_error)?;
-                (Some((provider_id, validated)), false)
-            }
-        };
-        Ok::<
-            (
-                String,
-                Option<(String, source_host::ValidatedExclusiveSource)>,
-                Option<exclusive_identity::ExclusivePushSourceKind>,
-                bool,
-            ),
-            McpHostError,
-        >((
-            delivery_mode,
-            exclusive_validated,
-            None,
-            verified_replayable_stream,
-        ))
+        }
     }
     .await;
     let _ = client.close().await;
-    let (delivery_mode, exclusive_validated, exclusive_push_kind, verified_replayable_stream) =
-        discovery_result?;
+    let (delivery_mode, exclusive_push_kind, verified_replayable_stream) = discovery_result?;
 
-    // For explicitly admitted exclusive standard Push sources, verify upstream
-    // identity directly from trusted config + current-generation credentials
-    // and check shared exclusive lease compatibility BEFORE admitting binding.
+    // For exclusive standard Push sources, verify upstream identity directly
+    // from trusted config + current-generation credentials and check shared
+    // exclusive lease compatibility BEFORE admitting binding.
     let exclusive_push_metadata = if let Some(source_kind) = exclusive_push_kind {
         let verified = exclusive_identity::verify_exclusive_push_identity(
             &host.config().home_dir,
@@ -278,22 +263,11 @@ pub(crate) async fn add_subscription(
             intake_scope_digest: "push".to_owned(),
             collection_path: Some(ExclusiveCollectionPath::StandardPush),
             pre_migration_poll_interval_secs: None,
+            pre_migration_stream_key: None,
         })
     } else {
         None
     };
-
-    let installation_scope = Map::new();
-    let compat_digest =
-        source_host::installation_compatibility_digest(&installation, &installation_scope);
-    if let Some((_, ref validated)) = exclusive_validated {
-        host.inner
-            .mcp_host
-            .exclusive
-            .check_host_compatibility(host, validated, &compat_digest)
-            .await
-            .map_err(map_source_host_error)?;
-    }
 
     let now = Utc::now();
     let expires_at = match request.ttl_ms {
@@ -323,10 +297,7 @@ pub(crate) async fn add_subscription(
         retire_on_terminal: request.retire_on_terminal.unwrap_or(true),
         expires_at,
         filters: request.filters,
-        exclusive: exclusive_validated
-            .as_ref()
-            .map(|(_, v)| exclusive_dispatch::metadata_from_validated(v))
-            .or(exclusive_push_metadata),
+        exclusive: exclusive_push_metadata,
     };
     let config_value =
         serde_json::to_value(&persisted_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
@@ -340,119 +311,15 @@ pub(crate) async fn add_subscription(
         config: config_value,
     };
 
-    let mut ensured = host
+    let ensured = host
         .with_inbox(move |store| {
             store.ensure_mcp_subscription_binding(&ensure_owner, &ensure_binding_id, options, now)
         })
         .await
         .map_err(McpHostError::Storage)?;
 
-    if let Some((provider_id, _)) = exclusive_validated {
-        // Stop any replayable stream or per-binding worker before attaching
-        // to the exclusive Source Host so a route-path transition can never
-        // leave two collectors running for the same binding.
-        stop_worker(host, &binding_id).await;
-
-        // Exclusive streams commit batches strictly against `Active | Degraded`
-        // bindings, so transition newly opened bindings to `Active` before
-        // attaching to the Source Host loop.
-        if ensured.binding.spec.status == BindingStatus::Opening {
-            let activate_owner = agent_id.to_string();
-            let activate_id = binding_id.clone();
-            let activate_gen = ensured.binding.generation;
-            ensured.binding = host
-                .with_inbox(move |store| {
-                    store.set_binding_status(
-                        BindingScope {
-                            owner_agent_id: &activate_owner,
-                            binding_id: &activate_id,
-                            generation: activate_gen,
-                        },
-                        BindingStatus::Active,
-                        Utc::now(),
-                    )
-                })
-                .await
-                .map_err(McpHostError::Storage)?;
-        }
-
-        let attach_req = source_host::AttachSubscriptionRequest {
-            binding_id: ensured.binding.spec.binding_id.clone(),
-            binding_generation: ensured.binding.generation,
-            owner_agent_id: agent_id.to_string(),
-            connector_id: connector_id.clone(),
-            trusted_provider_id: provider_id,
-            event_name: request.event_name.clone(),
-            delivery_mode: delivery_mode.clone(),
-            arguments: request.arguments.clone(),
-            installation_scope,
-            installation_compatibility: compat_digest,
-            known_exclusive_source: known_exclusive,
-            min_poll_interval_ms: installation.min_poll_interval_ms.unwrap_or(1_000),
-        };
-
-        let manager = host.inner.mcp_host.exclusive.manager(host);
-        let cancel = host.inner.mcp_host.shutdown_token.child_token();
-        if let Err(err) = manager.attach_subscription(attach_req, cancel).await {
-            if ensured.created && ensured.binding.generation == 1 {
-                let rollback_owner = agent_id.to_string();
-                let rollback_id = binding_id.clone();
-                let _ = host
-                    .with_inbox(move |store| {
-                        store.rollback_created_mcp_subscription_binding(BindingScope {
-                            owner_agent_id: &rollback_owner,
-                            binding_id: &rollback_id,
-                            generation: 1,
-                        })
-                    })
-                    .await;
-            } else {
-                // Replacement attach failed after a generation bump: detach any
-                // stale prior-generation subscriber immediately so the stream
-                // never retries against an orphaned old generation.
-                if ensured.binding.generation > 1 {
-                    let _ = host
-                        .inner
-                        .mcp_host
-                        .exclusive
-                        .remove_subscription_if_generation_at_most(
-                            &binding_id,
-                            ensured.binding.generation - 1,
-                        )
-                        .await;
-                }
-                record_health_degraded(
-                    host,
-                    agent_id,
-                    &binding_id,
-                    ensured.binding.generation,
-                    &err.to_string(),
-                    source_host_failure_kind(&err),
-                )
-                .await;
-            }
-            return Err(map_source_host_error(err));
-        }
-
-        host.inner.mcp_host.exclusive.ensure_drainer_started(host);
-        host.inner.mcp_host.exclusive.notify_drain();
-    } else {
-        // Detach any prior-generation exclusive subscription before starting a
-        // replayable worker so switching off the exclusive path never leaves
-        // both collectors consuming the same upstream.
-        let _ = host
-            .inner
-            .mcp_host
-            .exclusive
-            .remove_subscription_if_generation_at_most(&binding_id, ensured.binding.generation)
-            .await;
-        ensure_worker_running_with_coalesce(
-            host,
-            ensured.binding.clone(),
-            verified_replayable_stream,
-        )
+    ensure_worker_running_with_coalesce(host, ensured.binding.clone(), verified_replayable_stream)
         .await;
-    }
 
     Ok(McpSubscriptionAddResult {
         binding_id: ensured.binding.spec.binding_id,
@@ -612,12 +479,6 @@ pub(crate) async fn pause_subscription(
         })?;
 
     stop_worker(host, binding_id).await;
-    let _ = host
-        .inner
-        .mcp_host
-        .exclusive
-        .remove_subscription_if_generation_at_most(binding_id, paused.generation)
-        .await;
 
     Ok(summary_from_binding(paused))
 }
@@ -654,8 +515,8 @@ pub(crate) async fn resume_subscription(
     let parsed: PersistedMcpSubscriptionConfig =
         serde_json::from_value(existing.spec.config.clone())
             .map_err(|_| McpHostError::InvalidArguments("invalid subscription config".into()))?;
-    match authorize_subscription(host, agent_id, &parsed) {
-        Ok(inst) if inst.enabled && inst.transport.launch_permitted() => {}
+    let inst = match authorize_subscription(host, agent_id, &parsed) {
+        Ok(inst) if inst.enabled && inst.transport.launch_permitted() => inst,
         Ok(_) => {
             return Err(McpHostError::GrantDenied(
                 "connector installation is disabled".into(),
@@ -669,6 +530,12 @@ pub(crate) async fn resume_subscription(
                 AUTHORIZATION_UNAVAILABLE.into(),
             ));
         }
+    };
+    let trusted_provider = source_host::derive_trusted_provider_id(&inst);
+    if is_legacy_exclusive_binding(&parsed, trusted_provider.as_deref()) {
+        return Err(McpHostError::UnsupportedCapability(
+            LEGACY_EXCLUSIVE_MIGRATION_REQUIRED.into(),
+        ));
     }
 
     let owner = agent_id.to_string();
@@ -727,12 +594,6 @@ pub(crate) async fn remove_subscription(
         })?;
 
     stop_worker(host, binding_id).await;
-    let _ = host
-        .inner
-        .mcp_host
-        .exclusive
-        .remove_subscription_if_generation_at_most(binding_id, revoked.generation)
-        .await;
 
     Ok(McpSubscriptionRemoveResult {
         binding_id: revoked.spec.binding_id,
@@ -767,9 +628,7 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
         };
         let lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
         let cfg = load_effective_mcp_config(&host).ok();
-        let mut exclusive_requests = Vec::new();
-        let mut exclusive_meta: BTreeMap<String, (String, u64)> = BTreeMap::new();
-        let mut legacy_bindings = Vec::new();
+        let mut active_bindings = Vec::new();
 
         for binding in bindings {
             if !matches!(
@@ -783,99 +642,32 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
             )
             .ok();
             let Some(sub_cfg) = parsed_cfg else {
-                legacy_bindings.push(binding);
+                active_bindings.push(binding);
                 continue;
             };
             let installation = cfg
                 .as_ref()
-                .and_then(|c| c.instances.get(&sub_cfg.connector_id))
-                .cloned();
-            let trusted_provider = installation
-                .as_ref()
-                .and_then(source_host::derive_trusted_provider_id);
-            let is_legacy_exclusive = !sub_cfg.is_exclusive_push()
-                && (sub_cfg.exclusive.is_some()
-                    || source_host::is_known_exclusive_provider(trusted_provider.as_deref()));
-            if !is_legacy_exclusive {
-                legacy_bindings.push(binding);
-                continue;
-            }
-            let Some(installation) = installation else {
+                .and_then(|c| c.instances.get(&sub_cfg.connector_id));
+            let trusted_provider = installation.and_then(source_host::derive_trusted_provider_id);
+            if is_legacy_exclusive_binding(&sub_cfg, trusted_provider.as_deref()) {
+                // Reject removed legacy Resolve/Collect configurations BEFORE
+                // collection, preserving committed entries, checkpoints, gaps,
+                // and unsettled pending deliveries until explicit migration.
                 record_health_degraded(
                     &host,
                     &binding.spec.owner_agent_id,
                     &binding.spec.binding_id,
                     binding.generation,
-                    "exclusive event source connector installation is missing",
+                    LEGACY_EXCLUSIVE_MIGRATION_REQUIRED,
                     Some(McpSubscriptionFailureKind::InvalidConfiguration),
                 )
                 .await;
                 continue;
-            };
-            if binding.spec.status == BindingStatus::Opening {
-                let owner = binding.spec.owner_agent_id.clone();
-                let bid = binding.spec.binding_id.clone();
-                let gen = binding.generation;
-                let _ = host
-                    .with_inbox(move |store| {
-                        store.set_binding_status(
-                            BindingScope {
-                                owner_agent_id: &owner,
-                                binding_id: &bid,
-                                generation: gen,
-                            },
-                            BindingStatus::Active,
-                            Utc::now(),
-                        )
-                    })
-                    .await;
             }
-            match build_attach_request(&binding, &sub_cfg, &installation) {
-                Ok(req) => {
-                    exclusive_meta.insert(
-                        binding.spec.binding_id.clone(),
-                        (binding.spec.owner_agent_id.clone(), binding.generation),
-                    );
-                    exclusive_requests.push(req);
-                }
-                Err(err) => {
-                    record_health_degraded(
-                        &host,
-                        &binding.spec.owner_agent_id,
-                        &binding.spec.binding_id,
-                        binding.generation,
-                        &err.to_string(),
-                        source_host_failure_kind(&err),
-                    )
-                    .await;
-                }
-            }
+            active_bindings.push(binding);
         }
 
-        if !exclusive_requests.is_empty() {
-            let manager = host.inner.mcp_host.exclusive.manager(&host);
-            let report = manager
-                .recover_persisted_subscriptions(exclusive_requests)
-                .await;
-            for (binding_id, err) in report.failed {
-                if let Some((owner, gen)) = exclusive_meta.get(&binding_id) {
-                    record_health_degraded(
-                        &host,
-                        owner,
-                        &binding_id,
-                        *gen,
-                        &err.to_string(),
-                        source_host_failure_kind(&err),
-                    )
-                    .await;
-                }
-            }
-            if !report.attached.is_empty() {
-                host.inner.mcp_host.exclusive.notify_drain();
-            }
-        }
-
-        for binding in legacy_bindings {
+        for binding in active_bindings {
             ensure_worker_running_locked(&host, binding, &lifecycle).await;
         }
     });
@@ -900,11 +692,6 @@ pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &st
     for worker in handles {
         let _ = worker.handle.await;
     }
-    host.inner
-        .mcp_host
-        .exclusive
-        .cancel_agent_subscriptions(agent_id)
-        .await;
 }
 
 pub(crate) async fn shutdown_all(host: &RuntimeHost) {
@@ -1118,16 +905,6 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                 .exclusive_coordinator
                 .is_stop_unconfirmed(host_key)
             {
-                if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
-                    manager.reconcile_host_stop(host_key).await;
-                }
-            }
-            if host
-                .inner
-                .mcp_host
-                .exclusive_coordinator
-                .is_stop_unconfirmed(host_key)
-            {
                 let last_gen = host
                     .inner
                     .mcp_host
@@ -1215,9 +992,7 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         .as_ref()
         .and_then(source_host::derive_trusted_provider_id);
 
-    let mut exclusive_replacements = Vec::new();
-    let mut exclusive_binding_meta: BTreeMap<String, (String, u64)> = BTreeMap::new();
-    let mut legacy_candidates = Vec::new();
+    let mut candidates = Vec::new();
 
     for binding in bindings {
         if !matches!(
@@ -1234,83 +1009,29 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         if parsed.connector_id != connector_id {
             continue;
         }
-        let is_legacy_exclusive = !parsed.is_exclusive_push()
-            && (parsed.exclusive.is_some()
-                || source_host::is_known_exclusive_provider(trusted_provider.as_deref()));
-        if is_legacy_exclusive {
+        if is_legacy_exclusive_binding(&parsed, trusted_provider.as_deref()) {
             if connector_enabled && !host.inner.mcp_host.shutdown_token.is_cancelled() {
-                if let Some(ref inst) = installation {
-                    match build_attach_request(&binding, &parsed, inst) {
-                        Ok(req) => {
-                            exclusive_binding_meta.insert(
-                                binding.spec.binding_id.clone(),
-                                (binding.spec.owner_agent_id.clone(), binding.generation),
-                            );
-                            exclusive_replacements.push(req);
-                        }
-                        Err(err) => {
-                            record_health_degraded(
-                                host,
-                                &binding.spec.owner_agent_id,
-                                &binding.spec.binding_id,
-                                binding.generation,
-                                &err.to_string(),
-                                source_host_failure_kind(&err),
-                            )
-                            .await;
-                        }
-                    }
-                } else {
-                    record_health_degraded(
-                        host,
-                        &binding.spec.owner_agent_id,
-                        &binding.spec.binding_id,
-                        binding.generation,
-                        "exclusive event source connector installation is missing",
-                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                    )
-                    .await;
-                }
+                record_health_degraded(
+                    host,
+                    &binding.spec.owner_agent_id,
+                    &binding.spec.binding_id,
+                    binding.generation,
+                    LEGACY_EXCLUSIVE_MIGRATION_REQUIRED,
+                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                )
+                .await;
             }
         } else {
-            legacy_candidates.push(binding);
+            candidates.push(binding);
         }
     }
 
     let mut restarted = 0usize;
-    if host.inner.mcp_host.exclusive.existing_manager().is_some()
-        || !exclusive_replacements.is_empty()
-    {
-        let manager = host.inner.mcp_host.exclusive.manager(host);
-        let report = manager
-            .reload_connector(connector_id, connector_enabled, exclusive_replacements)
-            .await;
-        stopped += report.detached_bindings.len();
-        restarted += report.attached.len();
-        for (binding_id, err) in report.failed {
-            if let Some((owner, generation)) = exclusive_binding_meta.get(&binding_id) {
-                record_health_degraded(
-                    host,
-                    owner,
-                    &binding_id,
-                    *generation,
-                    &err.to_string(),
-                    source_host_failure_kind(&err),
-                )
-                .await;
-            }
-        }
-        if !report.attached.is_empty() {
-            host.inner.mcp_host.exclusive.ensure_drainer_started(host);
-            host.inner.mcp_host.exclusive.notify_drain();
-        }
-    }
-
     if !connector_enabled || host.inner.mcp_host.shutdown_token.is_cancelled() {
         return Ok((stopped, restarted));
     }
 
-    for binding in legacy_candidates {
+    for binding in candidates {
         if ensure_worker_running_locked(host, binding, lifecycle).await {
             restarted += 1;
         }
@@ -1363,9 +1084,9 @@ async fn ensure_worker_running_locked_with_coalesce(
     let generation = binding.generation;
     let config_snapshot = binding.spec.config.clone();
 
-    // Route persisted legacy exclusive Collect subscriptions strictly through
-    // `ExclusiveSourceHostManager`, while explicitly persisted exclusive
-    // StandardPush bindings run through `McpServerHost` (never `replayable_stream`).
+    // Reject persisted legacy exclusive Resolve/Collect subscriptions before
+    // collection, while explicitly persisted exclusive StandardPush bindings
+    // run through `McpServerHost` (never `replayable_stream`).
     let mut allow_coalesced = allow_coalesced;
     if let Some(sub_cfg) = parsed_cfg.as_ref() {
         if sub_cfg.is_exclusive_push() {
@@ -1374,14 +1095,9 @@ async fn ensure_worker_running_locked_with_coalesce(
             let cfg = load_effective_mcp_config(host).ok();
             let installation = cfg
                 .as_ref()
-                .and_then(|c| c.instances.get(&sub_cfg.connector_id))
-                .cloned();
-            let trusted_provider = installation
-                .as_ref()
-                .and_then(source_host::derive_trusted_provider_id);
-            let is_legacy_exclusive = sub_cfg.exclusive.is_some()
-                || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
-            if is_legacy_exclusive {
+                .and_then(|c| c.instances.get(&sub_cfg.connector_id));
+            let trusted_provider = installation.and_then(source_host::derive_trusted_provider_id);
+            if is_legacy_exclusive_binding(sub_cfg, trusted_provider.as_deref()) {
                 let existing = {
                     let mut workers = host.inner.mcp_host.workers.lock().unwrap();
                     workers.remove(&binding_id)
@@ -1390,20 +1106,16 @@ async fn ensure_worker_running_locked_with_coalesce(
                     existing.cancel.cancel();
                     let _ = existing.handle.await;
                 }
-                let Some(installation) = installation else {
-                    record_health_degraded(
-                        host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        "exclusive event source connector installation is missing",
-                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                    )
-                    .await;
-                    return false;
-                };
-                return attach_persisted_exclusive_binding(host, binding, sub_cfg, &installation)
-                    .await;
+                record_health_degraded(
+                    host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    LEGACY_EXCLUSIVE_MIGRATION_REQUIRED,
+                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                )
+                .await;
+                return false;
             }
         }
     }
@@ -2240,179 +1952,17 @@ async fn sleep_or_cancel(
     }
 }
 
-fn build_attach_request(
-    binding: &InboxBinding,
-    sub_cfg: &PersistedMcpSubscriptionConfig,
-    installation: &ConnectorInstanceConfigFile,
-) -> Result<source_host::AttachSubscriptionRequest, source_host::SourceHostError> {
-    let provider_id = source_host::derive_exclusive_provider_id(installation)?;
-    let trusted_provider = source_host::derive_trusted_provider_id(installation);
-    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
-    let installation_scope = Map::new();
-    let compat_digest =
-        source_host::installation_compatibility_digest(installation, &installation_scope);
-    Ok(source_host::AttachSubscriptionRequest {
-        binding_id: binding.spec.binding_id.clone(),
-        binding_generation: binding.generation,
-        owner_agent_id: binding.spec.owner_agent_id.clone(),
-        connector_id: sub_cfg.connector_id.clone(),
-        trusted_provider_id: provider_id,
-        event_name: sub_cfg.event_name.clone(),
-        delivery_mode: sub_cfg.delivery_mode.clone(),
-        arguments: sub_cfg.arguments.clone(),
-        installation_scope,
-        installation_compatibility: compat_digest,
-        known_exclusive_source: known_exclusive,
-        min_poll_interval_ms: installation.min_poll_interval_ms.unwrap_or(1_000),
-    })
-}
-
-async fn attach_persisted_exclusive_binding(
-    host: &RuntimeHost,
-    binding: InboxBinding,
-    sub_cfg: &PersistedMcpSubscriptionConfig,
-    installation: &ConnectorInstanceConfigFile,
-) -> bool {
-    let binding_id = binding.spec.binding_id.clone();
-    let owner_agent_id = binding.spec.owner_agent_id.clone();
-    let generation = binding.generation;
-
-    let attach_req = match build_attach_request(&binding, sub_cfg, installation) {
-        Ok(req) => req,
-        Err(err) => {
-            record_health_degraded(
-                host,
-                &owner_agent_id,
-                &binding_id,
-                generation,
-                &err.to_string(),
-                source_host_failure_kind(&err),
-            )
-            .await;
-            return false;
-        }
-    };
-
-    if binding.spec.status == BindingStatus::Opening {
-        let owner = owner_agent_id.clone();
-        let bid = binding_id.clone();
-        let _ = host
-            .with_inbox(move |store| {
-                store.set_binding_status(
-                    BindingScope {
-                        owner_agent_id: &owner,
-                        binding_id: &bid,
-                        generation,
-                    },
-                    BindingStatus::Active,
-                    Utc::now(),
-                )
-            })
-            .await;
-    }
-
-    let manager = host.inner.mcp_host.exclusive.manager(host);
-    let cancel = host.inner.mcp_host.shutdown_token.child_token();
-    match manager.attach_subscription(attach_req, cancel).await {
-        Ok(_) => {
-            host.inner.mcp_host.exclusive.ensure_drainer_started(host);
-            host.inner.mcp_host.exclusive.notify_drain();
-            true
-        }
-        Err(err) => {
-            record_health_degraded(
-                host,
-                &owner_agent_id,
-                &binding_id,
-                generation,
-                &err.to_string(),
-                source_host_failure_kind(&err),
-            )
-            .await;
-            false
-        }
-    }
-}
-
-fn map_resolve_client_error(error: McpError) -> McpHostError {
-    if error.json_rpc_code() == Some(-32601) || matches!(error, McpError::UnsupportedCapability) {
-        return McpHostError::UnsupportedCapability(
-            "MCP server does not support events/resolve for exclusive event source".to_string(),
-        );
-    }
-    McpHostError::Client(error)
-}
-
 fn map_source_host_error(error: source_host::SourceHostError) -> McpHostError {
     use source_host::SourceHostError;
     match error {
-        SourceHostError::AuthorizationDenied { reason } => {
-            McpHostError::GrantDenied(reason.to_string())
-        }
-        SourceHostError::SourceConflict { reason } => {
-            McpHostError::SourceConflict(reason.to_string())
-        }
-        SourceHostError::ProgressStore(source_host::StreamProgressError::Conflict(reason)) => {
-            McpHostError::SourceConflict(reason)
-        }
-        SourceHostError::MissingConsumptionDeclaration { .. }
+        SourceHostError::LegacyExclusiveProtocolRemoved { .. }
         | SourceHostError::UnsupportedContractVersion { .. }
-        | SourceHostError::InvalidConsumptionDeclaration(_)
-        | SourceHostError::NotExclusiveSource { .. }
-        | SourceHostError::UnsupportedCapability(_) => {
+        | SourceHostError::InvalidConsumptionDeclaration(_) => {
             McpHostError::UnsupportedCapability(error.to_string())
         }
-        SourceHostError::InvalidResolveRequest(_)
-        | SourceHostError::InvalidVerifiedIdentity { .. }
-        | SourceHostError::InvalidIntakeArguments { .. }
-        | SourceHostError::StaleBindingGeneration { .. } => {
+        SourceHostError::InvalidVerifiedIdentity { .. } => {
             McpHostError::InvalidArguments(error.to_string())
         }
-        SourceHostError::DescriptorNotFound { .. }
-        | SourceHostError::IdentityUnavailable { .. }
-        | SourceHostError::ResolveFailed { .. }
-        | SourceHostError::AuthorizationUnavailable
-        | SourceHostError::StopConfirmationFailed
-        | SourceHostError::HostNotFound { .. }
-        | SourceHostError::Cancelled
-        | SourceHostError::ShuttingDown
-        | SourceHostError::ProgressStore(_) => McpHostError::SourceUnavailable(error.to_string()),
-    }
-}
-
-fn source_host_failure_kind(
-    error: &source_host::SourceHostError,
-) -> Option<McpSubscriptionFailureKind> {
-    use source_host::SourceHostError;
-    match error {
-        SourceHostError::MissingConsumptionDeclaration { .. }
-        | SourceHostError::UnsupportedContractVersion { .. }
-        | SourceHostError::InvalidConsumptionDeclaration(_)
-        | SourceHostError::InvalidResolveRequest(_)
-        | SourceHostError::InvalidVerifiedIdentity { .. }
-        | SourceHostError::InvalidIntakeArguments { .. }
-        | SourceHostError::UnsupportedCapability(_)
-        | SourceHostError::DescriptorNotFound { .. }
-        | SourceHostError::NotExclusiveSource { .. } => {
-            Some(McpSubscriptionFailureKind::InvalidConfiguration)
-        }
-        SourceHostError::AuthorizationDenied { .. } => {
-            Some(McpSubscriptionFailureKind::CredentialsUnavailable)
-        }
-        SourceHostError::SourceConflict { .. } | SourceHostError::StopConfirmationFailed => {
-            Some(McpSubscriptionFailureKind::UpstreamConflict)
-        }
-        SourceHostError::ResolveFailed { code, .. } => match *code {
-            "AUTHENTICATION_FAILED" | "PERMISSION_DENIED" => {
-                Some(McpSubscriptionFailureKind::CredentialsUnavailable)
-            }
-            "UPSTREAM_UNAVAILABLE" | "RATE_LIMITED" => {
-                Some(McpSubscriptionFailureKind::TemporaryNetworkFailure)
-            }
-            "GET_UPDATES_CONFLICT" => Some(McpSubscriptionFailureKind::UpstreamConflict),
-            _ => Some(McpSubscriptionFailureKind::InvalidConfiguration),
-        },
-        _ => None,
     }
 }
 
@@ -2425,8 +1975,8 @@ fn ensure_legacy_consumption_allowed(
     let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
     match source_host::classify_consumption_declaration(descriptor, known_exclusive) {
         Ok(source_host::ConsumptionPath::ReplayableExistingPath) => Ok(()),
-        Ok(source_host::ConsumptionPath::ExclusiveSingleConsumer { .. }) => Err(format!(
-            "exclusive single-consumer event '{event_name}' cannot run on a legacy poll/stream worker"
+        Ok(source_host::ConsumptionPath::ExclusiveStandardPush) => Err(format!(
+            "exclusive event '{event_name}' must run on the admitted standard Push path; upgrade plugin and run explicit migration"
         )),
         Err(err) => Err(err.to_string()),
     }

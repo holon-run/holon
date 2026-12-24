@@ -2723,9 +2723,12 @@ fn exclusive_sources_cannot_bypass_into_hosted_push_worker() {
     };
     let err = verify_hosted_descriptor(&discovery, &[excl_desc], &generic_inst, &sub_cfg, false)
         .unwrap_err();
-    assert!(err.contains("exclusive single-consumer"));
+    assert!(
+        err.contains("exclusive_single_consumer") && err.contains("explicitly migrate"),
+        "expected legacy removal error, got: {err}"
+    );
 
-    // Case 2: Known exclusive provider missing io.holon.consumption fails closed.
+    // Case 2: Known exclusive provider cannot run on un-admitted non-exclusive path.
     let known_tg_inst = ConnectorInstanceConfigFile {
         transport: ConnectorTransportConfigFile::Stdio {
             program: "agentinbox-telegram-mcp".to_owned(),
@@ -2742,7 +2745,10 @@ fn exclusive_sources_cannot_bypass_into_hosted_push_worker() {
         false,
     )
     .unwrap_err();
-    assert!(err.contains("io.holon.consumption"));
+    assert!(
+        err.contains("admitted standard Push") && err.contains("explicit migration"),
+        "expected standard push admission / migration error, got: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
