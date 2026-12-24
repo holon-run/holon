@@ -3,13 +3,63 @@
 //!
 //! Unlike safe cleanup (`admit_idle_cleanup_reserved`), force delete permits
 //! queued inputs, sleeping deadlines, timers, and pending wakes — while strictly
-//! refusing any live running turn, live command task, or in-flight execution
+//! refusing any live running turn, unqualified task, or in-flight execution
 //! admission. On rejection, every acquired `ClosedAdmission` guard drops without
 //! committing so no partial fencing occurs.
 
 use super::*;
 use std::future::Future;
 use std::pin::Pin;
+
+#[derive(Clone)]
+pub(crate) struct DeletionCommand {
+    lease: Arc<control_cancellation::ControlJoinLease>,
+    incarnation: u64,
+}
+
+impl DeletionCommand {
+    pub(crate) fn lease_id(&self) -> &str {
+        self.lease.lease_id()
+    }
+    pub(crate) fn stop(&self) {
+        self.lease.cancel();
+    }
+    pub(crate) fn hand_off_to_deletion(&self) -> Result<()> {
+        self.lease
+            .original_command()?
+            .context("unknown_execution: missing command producer")?
+            .hand_off_to_deletion()
+    }
+    pub(crate) fn matches(&self, task: &TaskRecord, incarnation: u64) -> bool {
+        self.incarnation == incarnation
+            && self.lease.matches_task_generation(task)
+            && self
+                .lease
+                .original_command()
+                .ok()
+                .flatten()
+                .is_some_and(|producer| {
+                    producer
+                        .source_view()
+                        .is_ok_and(|view| view.validate_original_generation(task).is_ok())
+                })
+    }
+    pub(crate) fn exited(&self, agent: &str, incarnation: u64, task: &str) -> bool {
+        self.lease.target_id() == task
+            && self.lease.is_finished()
+            && self
+                .lease
+                .original_command_process_exit()
+                .is_some_and(|exit| {
+                    exit.matches_lease(&self.lease)
+                        && exit.scope().agent_id == agent
+                        && exit.scope().identity_incarnation == incarnation
+                        && exit.group_is_empty()
+                })
+    }
+}
+
+pub(crate) type DeletionCommands = std::collections::BTreeMap<(String, String), DeletionCommand>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveExecutionSnapshot {
@@ -27,9 +77,40 @@ pub(crate) struct LiveExecutionGateBlocked {
 }
 
 impl RuntimeHandle {
+    fn deletion_command(
+        &self,
+        agent: &str,
+        task: &str,
+        handle: &ManagedTaskHandle,
+    ) -> Option<DeletionCommand> {
+        let ManagedTaskHandle::Command(handle) = handle else {
+            return None;
+        };
+        let lease = handle.control_lease.clone()?;
+        let producer = lease.original_command().ok()??;
+        let view = producer.source_view().ok()?;
+        let address = view.address();
+        if address.scope.agent_id != agent
+            || address.scope.identity_incarnation != self.inner.identity_incarnation
+            || address.owner_epoch != self.inner.mutation_owner.owner_epoch()
+            || lease.target_id() != task
+            || lease.is_finished()
+            || lease.process_group.get()?.observe()
+                != crate::system::process::RegisteredProcessGroupQuiescence::NonEmpty
+        {
+            return None;
+        }
+        Some(DeletionCommand {
+            lease,
+            incarnation: self.inner.identity_incarnation,
+        })
+    }
     /// Pure read-only inspection of live in-memory execution state on a loaded
     /// runtime. Never wakes, quiesces, closes admission, or mutates state.
-    pub(crate) async fn peek_force_delete_live_execution(&self) -> Option<LiveExecutionSnapshot> {
+    pub(crate) async fn peek_force_delete_live_execution(
+        &self,
+        durable: &mut crate::runtime_db::force_delete::DurableExecutionFacts,
+    ) -> Option<LiveExecutionSnapshot> {
         let live_task_ids;
         let mut run_id = None;
         let mut turn_id = None;
@@ -50,17 +131,42 @@ impl RuntimeHandle {
             } else if let Some(id) = &guard.state.current_run_id {
                 run_id = Some(id.clone());
             }
-            if let Some(id) = &guard.state.current_turn_id {
+            let candidate =
+                crate::runtime_db::deletion_admission::terminal_candidate(&guard.state).is_some();
+            if let Some(id) = guard.state.current_turn_id.as_ref().filter(|_| !candidate) {
                 turn_id = Some(id.clone());
             }
             if guard.state.status == AgentStatus::AwakeRunning
-                || guard.state.current_execution_binding.is_some()
+                || (!candidate && guard.state.current_execution_binding.is_some())
             {
                 if run_id.is_none() && turn_id.is_none() && exiting_or_in_flight.is_none() {
                     exiting_or_in_flight = Some("live_execution");
                 }
             }
-            let mut ids: Vec<String> = tasks.keys().cloned().collect();
+            let mut ids = Vec::new();
+            for (id, handle) in tasks.iter() {
+                if durable
+                    .active_command_tasks
+                    .iter()
+                    .any(|(task, _)| task == id)
+                    && self
+                        .deletion_command(&durable.agent_id, id, handle)
+                        .is_some_and(|command| {
+                            self.storage()
+                                .latest_task_record(id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|row| {
+                                    row.agent_id == durable.agent_id
+                                        && command.matches(&row, durable.incarnation)
+                                })
+                        })
+                {
+                    durable.active_command_tasks.retain(|(task, _)| task != id);
+                } else {
+                    ids.push(id.clone());
+                }
+            }
             ids.sort();
             live_task_ids = ids;
         }
@@ -97,24 +203,25 @@ impl RuntimeHandle {
         admit: F,
     ) -> Result<T>
     where
-        F: FnOnce() -> Result<T> + Send,
+        F: FnOnce(DeletionCommands) -> Result<T> + Send,
         T: Send,
     {
-        admit_force_delete_recursive(runtimes, admit).await
+        admit_force_delete_recursive(runtimes, DeletionCommands::new(), admit).await
     }
 }
 
 fn admit_force_delete_recursive<'a, T, F>(
     runtimes: &'a [(String, RuntimeHandle)],
+    mut commands: DeletionCommands,
     admit: F,
 ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
 where
-    F: FnOnce() -> Result<T> + Send + 'a,
+    F: FnOnce(DeletionCommands) -> Result<T> + Send + 'a,
     T: Send + 'a,
 {
     Box::pin(async move {
         let Some(((agent_id, runtime), rest)) = runtimes.split_first() else {
-            return admit();
+            return admit(commands);
         };
         let _resources = runtime.quiesce_resource_refresh().map_err(|_| {
             anyhow::Error::new(LiveExecutionGateBlocked {
@@ -138,11 +245,20 @@ where
             .as_ref()
             .map(|abort| abort.run_id.clone())
             .or_else(|| guard.state.current_run_id.clone());
-        let turn_id = guard.state.current_turn_id.clone();
-        let mut live_task_ids: Vec<String> = tasks.keys().cloned().collect();
+        let candidate =
+            crate::runtime_db::deletion_admission::terminal_candidate(&guard.state).is_some();
+        let turn_id = guard.state.current_turn_id.clone().filter(|_| !candidate);
+        let mut live_task_ids = Vec::new();
+        for (task, handle) in tasks.iter() {
+            if let Some(command) = runtime.deletion_command(agent_id, task, handle) {
+                commands.insert((agent_id.clone(), task.clone()), command);
+            } else {
+                live_task_ids.push(task.clone());
+            }
+        }
         live_task_ids.sort();
         let running_state = guard.state.status == AgentStatus::AwakeRunning
-            || guard.state.current_execution_binding.is_some();
+            || (!candidate && guard.state.current_execution_binding.is_some());
         if shutdown
             || run_id.is_some()
             || turn_id.is_some()
@@ -175,7 +291,7 @@ where
         drop(tasks);
         drop(guard);
 
-        let result = admit_force_delete_recursive(rest, admit).await?;
+        let result = admit_force_delete_recursive(rest, commands, admit).await?;
         closing.commit();
         runtime.close_mutation_admission();
         runtime

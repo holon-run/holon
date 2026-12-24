@@ -422,6 +422,8 @@ async fn force_delete_http_and_cli_obey_5203_peer_parity_zero_side_effect_previe
             .await?;
         assert_eq!(st, StatusCode::OK, "{submit_resp}");
         assert_eq!(submit_resp["created"], true);
+        assert_eq!(submit_resp["outcome"], "accepted");
+        assert_eq!(submit_resp["identity"]["status"], "deleting");
         let deletion_id = submit_resp["job"]["deletion_id"]
             .as_str()
             .expect("deletion_id")
@@ -529,6 +531,8 @@ async fn force_delete_http_and_cli_obey_5203_peer_parity_zero_side_effect_previe
             String::from_utf8_lossy(&out.stderr)
         );
         let resp_val: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(resp_val["outcome"], "accepted");
+        assert_eq!(resp_val["identity"]["status"], "deleting");
         let deletion_id = resp_val["job"]["deletion_id"].as_str().unwrap().to_owned();
 
         // Inspect durable record via CLI `holon agent deletions --deletion-id <id> --json`

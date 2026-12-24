@@ -567,6 +567,8 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
                 workspace_reverify: None,
                 policy_migration: None,
                 force_delete_audit: None,
+                cleanup_deferred: Vec::new(),
+                execution_blockers: Vec::new(),
                 quarantine: None,
             },
         )?;

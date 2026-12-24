@@ -1315,7 +1315,7 @@ impl RuntimeHost {
             } else if *phase == AgentDeletionPhase::Finalize {
                 self.deletion_phase_finalize(&job).await.map(Some)
             } else {
-                self.execute_deletion_phase(&agent_id, *phase, &job)
+                self.execute_deletion_phase(&agent_id, *phase, &mut job)
                     .await
                     .map(|_| None)
             };
@@ -1474,11 +1474,18 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
         phase: AgentDeletionPhase,
-        job: &AgentDeletionJob,
+        job: &mut AgentDeletionJob,
     ) -> Result<()> {
         let policy = AgentDeletionPolicy::from(job.mode);
         match phase {
-            AgentDeletionPhase::Fence => self.deletion_phase_fence(agent_id, policy).await,
+            AgentDeletionPhase::Fence => {
+                if let Some(audit) = &job.force_delete_audit {
+                    if !audit.command_leases.is_empty() {
+                        self.verify_deletion_command_exit(audit, &mut job.execution_blockers)?;
+                    }
+                }
+                self.deletion_phase_fence(agent_id, policy).await
+            }
             AgentDeletionPhase::Quiesce => self.deletion_phase_quiesce(agent_id, job, policy).await,
             AgentDeletionPhase::Ingress => self.deletion_phase_ingress(agent_id, job).await,
             AgentDeletionPhase::Scheduler => self.deletion_phase_scheduler(agent_id).await,
@@ -1492,6 +1499,67 @@ impl RuntimeHost {
                 unreachable!("finalize uses the atomic repository path")
             }
         }
+    }
+
+    fn verify_deletion_command_exit(
+        &self,
+        audit: &crate::types::AgentForceDeleteAudit,
+        blockers: &mut Vec<crate::types::ForceDeleteExecutionBlocker>,
+    ) -> Result<()> {
+        blockers.clear();
+        let mut retained = self
+            .inner
+            .deletion_commands
+            .lock()
+            .expect("deletion commands poisoned");
+        self.runtime_db().transaction(|tx| {
+            for (task, lease) in &audit.command_leases {
+                let receipt_id = format!("command_exit:{}:{lease}", audit.deletion_id);
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM audit_events WHERE agent_id IS NULL
+                     AND kind='agent_deletion_command_exited' AND audit_event_id=?1)",
+                    [&receipt_id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    continue;
+                }
+                let blocker = match retained.get(lease) {
+                    None => Some(("unknown_execution", "original monitor unavailable")),
+                    Some(command) if !command.exited(&audit.target_agent_id, audit.target_incarnation, task) =>
+                        Some(("live_execution", "waiting for original command monitor and process group exit")),
+                    Some(_) => None,
+                };
+                if let Some((kind, message)) = blocker {
+                    blockers.push(crate::types::ForceDeleteExecutionBlocker {
+                        agent_id: audit.target_agent_id.clone(),
+                        incarnation: audit.target_incarnation,
+                        task_id: Some(task.clone()),
+                        task_status: None,
+                        turn_id: None,
+                        run_id: None,
+                        attempt_id: None,
+                        kind: kind.into(),
+                        message: message.into(),
+                        recovery_steps: vec!["Verify exit of the original command and process group before retrying.".into()],
+                    });
+                    anyhow::bail!("{kind}: {message}");
+                }
+                let mut event = crate::types::AuditEvent::legacy("agent_deletion_command_exited", serde_json::json!({
+                    "agent_id":audit.target_agent_id,"incarnation":audit.target_incarnation,
+                    "deletion_id":audit.deletion_id,"task_id":task,"lease_id":lease
+                }));
+                event.id = receipt_id;
+                crate::runtime_db::evidence::append_audit_event_tx(tx, None, &event)?;
+            }
+            Ok(())
+        })?;
+        for lease in audit.command_leases.values() {
+            if let Some(command) = retained.get(lease) {
+                command.hand_off_to_deletion()?;
+                retained.remove(lease);
+            }
+        }
+        Ok(())
     }
 
     /// Wait for the deletion admission's identity publication before draining
@@ -2162,15 +2230,19 @@ impl RuntimeHost {
                 job,
             )? {
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Completed {
+                    foreign_workspace,
                     conflict_resolution_consumed_at,
                     reverify_consumed_at,
                     policy_migration_consumed_at,
                 } => {
+                    if foreign_workspace {
+                        job.cleanup_deferred.push("foreign_workspace".into());
+                    }
                     return Ok((
                         conflict_resolution_consumed_at,
                         reverify_consumed_at,
                         policy_migration_consumed_at,
-                    ))
+                    ));
                 }
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Unversioned => {
                     anyhow::bail!("missing deletion handoff");
@@ -2231,7 +2303,11 @@ impl RuntimeHost {
         Ok((None, unversioned_reverify_consumed_at, None))
     }
 
-    async fn deletion_phase_archive(&self, agent_id: &str, job: &AgentDeletionJob) -> Result<()> {
+    async fn deletion_phase_archive(
+        &self,
+        agent_id: &str,
+        job: &mut AgentDeletionJob,
+    ) -> Result<()> {
         let Some(destination) = &job.archive_path else {
             return Ok(());
         };
@@ -2260,6 +2336,19 @@ impl RuntimeHost {
         let home = self.agent_data_dir(agent_id);
         let db = self.runtime_db().clone();
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+        // Never traverse an unsafe home, including for a read-only archive.
+        if job.force_delete_audit.is_some()
+            && ensure_agent_home_deletion_safe(
+                &home,
+                &self.config().data_dir.join("agents"),
+                AgentDeletionPolicy::DeleteAgentData,
+            )
+            .is_err()
+        {
+            job.cleanup_deferred.push("unsafe_home".into());
+            job.archive_path = None;
+            return Ok(());
+        }
         tokio::task::spawn_blocking(move || {
             let history = crate::runtime_db::agent_deletion_cleanup::export_private_history(
                 &db,
@@ -2328,7 +2417,7 @@ impl RuntimeHost {
     /// Home: rename agent home to trash then delete.
     async fn deletion_phase_home(
         &self,
-        job: &AgentDeletionJob,
+        job: &mut AgentDeletionJob,
         policy: AgentDeletionPolicy,
     ) -> Result<()> {
         let agent_id = job.agent_id.as_str();
@@ -2339,6 +2428,28 @@ impl RuntimeHost {
         // job instead of removing unintended files.
         let agents_root = self.config().data_dir.join("agents");
         // Rename to a trash name first to avoid partial-state visibility.
+        if job.force_delete_audit.is_some() {
+            if job
+                .cleanup_deferred
+                .iter()
+                .any(|reason| reason == "unsafe_home")
+            {
+                return Ok(());
+            }
+            if let Err(err) = ensure_agent_home_deletion_safe(
+                &data_dir,
+                &agents_root,
+                AgentDeletionPolicy::PreserveProtectedResources,
+            ) {
+                let reason = if err.is::<UnregisteredHomeArtifact>() {
+                    "protected_artifact"
+                } else {
+                    "unsafe_home"
+                };
+                job.cleanup_deferred.push(reason.into());
+                return Ok(());
+            }
+        }
         let trash_dir = self.resolve_agent_home_trash_dir(agent_id, policy)?;
         if self.has_resource_policy(job)? {
             for root in self

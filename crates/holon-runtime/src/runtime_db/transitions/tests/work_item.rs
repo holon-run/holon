@@ -210,6 +210,15 @@ fn agent_deletion_focus_transition_is_atomic_fenced_and_idempotent() -> Result<(
         initial.current_work_item_id = Some(work.id.clone());
         initial.current_turn_work_item_id = Some(work.id.clone());
         db.agent_states().upsert_for_fixture(&initial)?;
+        // A turn projection without turn evidence cannot be retired as idle focus.
+        let err = db
+            .agent_deletions()
+            .begin("agent-a", identity.revision, "operator", false)
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown_execution"), "{err}");
+        assert_eq!(db.agent_states().latest("agent-a")?, Some(initial.clone()));
+        initial.current_turn_work_item_id = None;
+        db.agent_states().upsert_for_fixture(&initial)?;
         let mut execution = ExecutionProtocolState::empty("agent-a");
         execution.work_items.insert(
             work.id.clone(),
@@ -224,7 +233,6 @@ fn agent_deletion_focus_transition_is_atomic_fenced_and_idempotent() -> Result<(
         db.transaction(|tx| persist_state_tx(tx, &execution))?;
         let mut released = initial.clone();
         released.current_work_item_id = None;
-        released.current_turn_work_item_id = None;
         let mut brief = BriefRecord::new("agent-a", BriefKind::Result, "agent deleted", None, None);
         brief.work_item_id = Some(work.id.clone());
         let mut completed = work.clone();

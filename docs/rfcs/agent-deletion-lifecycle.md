@@ -481,22 +481,19 @@ That registration is neither a `#5450` unowned root (`resume_workspace`) nor a
      policies, `#5450` `resume_workspace`, and `quarantine_worktree` behavior
      remain unchanged.
 
-## Explicit Control-Plane Force Delete for Supervised Children (#5575)
+## Explicit Control-Plane Force Delete (#5575, #5728)
 
-Explicit force delete provides a control-plane escape hatch for currently
-supervised private ephemeral child agents blocked by non-executing durable state
+Explicit force delete provides a control-plane escape hatch for agents
+blocked by non-executing durable state
 (such as expired or unexpired `sleeping_until`, active timers, queued wakes or
 inputs, open waits, or unfinished delegated work), while reusing the existing
 `AgentDeletionMode::Delete` deletion engine and `deletion_handoffs` pipeline.
 
-- **Narrow scope & non-relaxation**: applies only to currently supervised
-  private ephemeral child agents (`Child + Private + ParentSupervised`,
-  resolved canonical relations, `Ephemeral`, `SupervisionAttached`, supervision
-  `Active | CleanupRequired`). Promoted, independent, persistent, default, or
-  supervision-closed agents are rejected. Ordinary `DeleteAgent`,
-  `parent_cleanup`, non-force CLI/HTTP (including `--archive`), and bootstrap
-  recovery criteria remain unchanged; no new model tool or batch/scheduled
-  cleanup is added.
+- **Scope**: a direct target may be any deletable agent other than the
+  configured default/root, including independent, promoted and persistent
+  agents. This does not widen cascade, ordinary or parent authorization.
+  Ordinary, parent and force deletion share an identity revision/incarnation
+  check, projection reconciliation and audited commit barrier.
 - **Peer control-plane admission (#5203)**: uses ordinary control-plane
   authentication before inspecting target existence or state. Any principal or
   agent with valid control-plane access may invoke preview or force delete;
@@ -520,11 +517,15 @@ inputs, open waits, or unfinished delegated work), while reusing the existing
     re-preview and re-confirmation. Supervised descendants block unless
     `--cascade-supervised-children` is explicit; cascade reuses existing
     supervision-attached eligibility and never expands by creation history.
-- **Live execution & stale-state refusal (private-child-safe recovery)**:
+- **Execution evidence**:
   commit re-verifies target, incarnation, supervision, scope, and live+durable
   execution facts across every affected agent before fencing any identity. If
-  any affected agent has a live run, active command task, or unproven/stale
-  running state, commit refuses with zero partial deletion and returns
+  `stale_projection` requires matching durable terminal evidence, no open
+  turn or protocol attempt, and no conflicting live state. Preview reports
+  it without writing; commit clears only active fields and records
+  `agent_deletion_projection_reconciled` in the fence transaction.
+  A live run (`live_execution`) or unproven state (`unknown_execution`)
+  refuses the whole scope without partial deletion and returns
   execution IDs plus supported private-child recovery commands (never
   `holon agent stop`, which returns `403` on private children):
 
@@ -535,7 +536,7 @@ holon agent status <child_id>
 holon agent delete <child_id> --force --dry-run
 holon agent delete <child_id> --force --expected-incarnation <n> --yes --reason "cleanup after abort"
 
-# Active command task on a private child: stop task -> wait for exit -> re-preview
+# Manual alternative for a command task: stop task -> wait for exit -> re-preview
 holon task stop <task_id> --agent <child_id>
 holon task status <task_id> --agent <child_id>
 holon agent delete <child_id> --force --dry-run
@@ -548,6 +549,13 @@ holon debug scheduler-recovery --agent <child_id> --apply
 holon agent delete <child_id> --force --dry-run
 ```
 
+- **Accepted is not completed**: `accepted` means a durable `Deleting`
+  fence. For an owned command with an original monitor, the fence records
+  its lease before requesting cancellation. The coordinator requires exit
+  evidence from that exact monitor, agent incarnation and task before
+  advancing. Losing the monitor (including on restart) is `unknown_execution`,
+  not proof of exit. `completed` requires both a completed job and a
+  `Deleted` identity.
 - **Atomic barrier, idempotency, and policy conflict**:
   the deletion fence (`Active -> Deleting`), job(s), `deletion_handoffs`, and
   durable `agent_force_delete_requested` audit commit in one SQLite
@@ -563,7 +571,9 @@ holon agent delete <child_id> --force --dry-run
   upgraded or duplicated (`409` with original job status and recovery steps).
 - **Default deliverable archival & external resources**:
   force delete enables `Archive` by default (`--no-archive` opts out), sealing
-  private history and AgentHome before `Index`/`Home` remove private data. If
+  private history and safe AgentHome before `Index`/`Home` remove private data.
+  Unsafe homes and protected artifacts are preserved with a `cleanup_deferred`
+  disposition on the job, not treated as proof the identity must stay active. If
   archival fails, sources stay intact and can be retried on the original job
   via `holon agent delete <id> --resolve retry-archive --expected-incarnation <n> --deletion-id <job>`.
   Dirty worktrees remain on disk and are tracked via `deletion_resources`

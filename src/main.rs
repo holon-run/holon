@@ -7073,7 +7073,12 @@ async fn handle_agent_delete(
             return print_json(&serde_json::to_value(&response)?);
         }
         eprintln!(
-            "Force-deleting agent \"{agent_id}\" (job: {}, phase: {}, created: {})",
+            "Force-delete {} for agent \"{agent_id}\" (job: {}, phase: {}, created: {})",
+            match response.outcome {
+                Some(holon::types::AgentDeletionOutcome::Accepted) => "accepted/deleting",
+                Some(holon::types::AgentDeletionOutcome::Completed) => "completed",
+                None => "status",
+            },
             response.job.deletion_id,
             format_deletion_phase(&response.job.phase),
             response.created

@@ -250,6 +250,8 @@ fn deleting(f: &Fixture, parent: bool) -> Result<()> {
                     workspace_reverify: None,
                     policy_migration: None,
                     force_delete_audit: None,
+                    cleanup_deferred: Vec::new(),
+                    execution_blockers: Vec::new(),
                     quarantine: None,
                 },
             )?;

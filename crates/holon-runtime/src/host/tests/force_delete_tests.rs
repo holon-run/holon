@@ -43,6 +43,308 @@ fn force_opts(
     }
 }
 
+#[tokio::test]
+async fn force_delete_and_ordinary_race_admit_only_one_policy() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "policy-race");
+    let id = &child.agent_id;
+    let (ordinary, force) = tokio::join!(
+        host.begin_control_plane_agent_cleanup(
+            id,
+            child.incarnation,
+            "authenticated_operator_control",
+            None
+        ),
+        host.begin_force_delete_agent(
+            id,
+            force_opts(child.incarnation, "policy race", false, None)
+        )
+    );
+    let job = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(ordinary.is_ok(), force.is_ok(), "{ordinary:?} / {force:?}");
+    assert_eq!(job.force_delete_audit.is_some(), force.is_ok());
+    assert_eq!(
+        host.agent_identity_record(id).unwrap().unwrap().revision,
+        child.revision + 1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn force_delete_defers_protected_and_unsafe_home_without_following_links() {
+    for unsafe_home in [false, true] {
+        let (_home, host) = test_host();
+        let child = seed_supervised_child(&host, &host.config().default_agent_id, "defer-home");
+        let id = &child.agent_id;
+        let home = host.agent_data_dir(id);
+        let external = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        if unsafe_home {
+            std::os::unix::fs::symlink(external.path(), &home).unwrap();
+        } else {
+            fs::create_dir_all(&home).unwrap();
+        }
+        fs::write(home.join("keep.txt"), "deliverable").unwrap();
+        let (_, job, _) = host
+            .begin_force_delete_agent(id, force_opts(child.incarnation, "defer home", false, None))
+            .await
+            .unwrap();
+        host.execute_deletion_job(job).await.unwrap();
+        let done = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            done.cleanup_deferred,
+            [if unsafe_home {
+                "unsafe_home"
+            } else {
+                "protected_artifact"
+            }]
+        );
+        assert_eq!(
+            host.agent_identity_record(id).unwrap().unwrap().status,
+            AgentRegistryStatus::Deleted
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("keep.txt")).unwrap(),
+            "deliverable"
+        );
+    }
+}
+
+async fn seed_force_delete_terminal_projection(host: &RuntimeHost, id: &str) {
+    let runtime = host.get_operator_agent(id).await.unwrap();
+    runtime.wait_for_bootstrap().await.unwrap();
+    runtime
+        .enqueue(MessageEnvelope::new(
+            id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "finish this turn".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    wait_for_brief_count(&runtime, 1).await;
+    let db = host.runtime_db();
+    let mut state = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let state = db.agent_states().latest(id).unwrap().unwrap();
+            if state.last_turn_terminal.is_some()
+                && state.current_turn_id.is_none()
+                && state.status != AgentStatus::AwakeRunning
+            {
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.unload_runtime(id).await;
+    // Simulate the legacy residual active projection, retaining the real terminal.
+    state.current_turn_id = Some(state.last_turn_terminal.as_ref().unwrap().turn_id.clone());
+    db.agent_states().upsert_for_fixture(&state).unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_cascade_unknown_execution_with_stale_projection() {
+    let (_home, host) = test_host();
+    let target = retained_cleanup_fixture(&host, "cascade-stale");
+    seed_force_delete_terminal_projection(&host, &target.agent_id).await;
+    let child = seed_supervised_child(&host, &target.agent_id, "cascade-unknown");
+    let states = host.runtime_db().agent_states();
+    let mut state = states.latest(&child.agent_id).unwrap().unwrap();
+    state.status = AgentStatus::AwakeRunning;
+    state.current_run_id = Some("run-without-exit".into());
+    states.upsert_for_fixture(&state).unwrap();
+
+    let preview = host
+        .preview_force_delete_agent(&target.agent_id, Some(target.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(!preview.eligible);
+    assert!(preview.confirmation_token.is_none());
+    assert!(preview
+        .execution_blockers
+        .iter()
+        .any(|b| b.agent_id == target.agent_id && b.kind == "stale_projection"));
+    assert!(preview
+        .execution_blockers
+        .iter()
+        .any(|b| b.agent_id == child.agent_id && b.kind == "unknown_execution"));
+    assert_eq!(preview.verdict, "blocked_unknown_execution");
+}
+
+#[tokio::test]
+async fn force_delete_and_ordinary_after_terminal_runtime_reload() {
+    for force in [false, true] {
+        let (_home, host) = test_host();
+        let child = retained_cleanup_fixture(&host, "terminal-reload");
+        let id = &child.agent_id;
+        seed_force_delete_terminal_projection(&host, id).await;
+        let db = host.runtime_db();
+        let reloaded = host.get_operator_agent(id).await.unwrap();
+        reloaded.wait_for_bootstrap().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while reloaded.resource_refresh_pending() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let job = if force {
+            let preview = host
+                .preview_force_delete_agent(id, Some(child.incarnation), false, true)
+                .await
+                .unwrap();
+            assert!(preview.eligible, "{preview:?}");
+            host.begin_force_delete_agent(
+                id,
+                force_opts(
+                    child.incarnation,
+                    "after terminal",
+                    false,
+                    preview.confirmation_token,
+                ),
+            )
+            .await
+            .unwrap()
+            .1
+        } else {
+            host.begin_control_plane_agent_cleanup(
+                id,
+                child.incarnation,
+                "authenticated_operator_control",
+                None,
+            )
+            .await
+            .unwrap()
+            .1
+        };
+        assert!(db
+            .agent_states()
+            .latest(id)
+            .unwrap()
+            .unwrap()
+            .current_turn_id
+            .is_none());
+        assert!(db.with_read(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_events WHERE kind='agent_deletion_projection_reconciled' AND agent_id IS NULL)",
+            [],|r|r.get::<_,bool>(0))?)).unwrap());
+        host.execute_deletion_job(job).await.unwrap();
+        assert_eq!(
+            host.agent_identity_record(id).unwrap().unwrap().status,
+            AgentRegistryStatus::Deleted
+        );
+    }
+}
+
+#[tokio::test]
+async fn force_delete_owned_command_requires_original_exit() {
+    for lose_monitor in [false, true] {
+        let (_home, host) = test_host();
+        let child = retained_cleanup_fixture(&host, "owned-command");
+        let id = &child.agent_id;
+        let runtime = host.get_operator_agent(id).await.unwrap();
+        runtime.wait_for_bootstrap().await.unwrap();
+        let task = runtime
+            .schedule_command_task(
+                "command to stop".into(),
+                crate::types::CommandTaskSpec {
+                    cmd: "exec sleep 30".into(),
+                    workdir: None,
+                    shell: Some("sh".into()),
+                    login: false,
+                    tty: false,
+                    yield_time_ms: 10,
+                    max_output_tokens: None,
+                    accepts_input: false,
+                    terminal_reentry: false,
+                },
+                crate::types::AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap();
+        let preview = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let preview = host
+                    .preview_force_delete_agent(id, Some(child.incarnation), false, true)
+                    .await
+                    .unwrap();
+                if !preview.message.contains("resource_refresh_exit_pending") {
+                    break preview;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(preview.eligible, "{preview:?}");
+        let (identity, job, created) = host
+            .begin_force_delete_agent(
+                id,
+                force_opts(
+                    child.incarnation,
+                    "retire command",
+                    false,
+                    preview.confirmation_token,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(identity.status, AgentRegistryStatus::Deleting);
+        let lease = &job.force_delete_audit.as_ref().unwrap().command_leases[&task.id];
+        if lose_monitor {
+            host.inner.deletion_commands.lock().unwrap().clear();
+            let err = host.execute_deletion_job(job).await.unwrap_err();
+            assert!(err.to_string().contains("unknown_execution"), "{err}");
+            let blocked = host.operator_agent_deletion_status(id).unwrap().1.unwrap();
+            assert_eq!(blocked.execution_blockers[0].kind, "unknown_execution");
+            assert_eq!(
+                blocked.execution_blockers[0].task_id.as_ref(),
+                Some(&task.id)
+            );
+            assert_eq!(
+                host.agent_identity_record(id).unwrap().unwrap().status,
+                AgentRegistryStatus::Deleting
+            );
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !host.inner.deletion_commands.lock().unwrap()[lease].exited(
+                    id,
+                    child.incarnation,
+                    &task.id,
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            host.execute_deletion_job(job).await.unwrap();
+            assert_eq!(
+                host.agent_identity_record(id).unwrap().unwrap().status,
+                AgentRegistryStatus::Deleted
+            );
+        }
+    }
+}
+
 fn seed_supervised_child(
     host: &RuntimeHost,
     parent_id: &str,
@@ -424,6 +726,13 @@ async fn force_delete_cascade_scope_binding_and_promoted_isolation() {
         })
         .unwrap();
     host.cache_agent_identity(&promoted).unwrap();
+    // Independent persistent identities are directly deletable, but never
+    // inherit cascade membership through historical lineage.
+    let independent = host
+        .preview_force_delete_agent(&promoted.agent_id, Some(promoted.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(independent.eligible, "{independent:?}");
 
     // 1. Without --cascade-supervised-children: blocked by supervised grandchild (not promoted).
     let preview_no_cascade = host
@@ -532,13 +841,98 @@ async fn force_delete_cascade_scope_binding_and_promoted_isolation() {
         "promoted independent agent with creation lineage must never be cascaded"
     );
 
-    // Also verify force-delete rejects promoted/independent agent directly.
+    // Independent agents require their own explicit deletion request.
     let promoted_preview = host
         .preview_force_delete_agent(&promoted.agent_id, Some(promoted.incarnation), false, true)
         .await
         .unwrap();
-    assert!(!promoted_preview.eligible);
-    assert_eq!(promoted_preview.verdict, "not_applicable");
+    assert!(promoted_preview.eligible);
+    let (_, direct_job, _) = host
+        .begin_force_delete_agent(
+            &promoted.agent_id,
+            force_opts(
+                promoted.incarnation,
+                "direct independent request",
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(direct_job).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(&promoted.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_defers_foreign_workspace_and_preserves_occupancy() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "shared-owner");
+    let peer = retained_cleanup_fixture(&host, "shared-peer");
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let checkout = dir.path().join("shared");
+    git(dir.path(), &["init", "-q", "repo"]);
+    git(&repo, &["commit", "--allow-empty", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "shared",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let mut root = register_deletion_worktree_fixture(&host, &child, &repo, &checkout);
+    root.worktree
+        .as_mut()
+        .unwrap()
+        .authorized_agent_ids
+        .push(peer.agent_id.clone());
+    host.runtime_db()
+        .execution_root_entries()
+        .upsert(&root)
+        .unwrap();
+    let occupancy = crate::types::WorkspaceOccupancyRecord {
+        occupancy_id: "peer-occupancy".into(),
+        execution_root_id: root.execution_root_id.clone(),
+        workspace_id: root.workspace_id.clone(),
+        holder_agent_id: peer.agent_id,
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        acquired_at: Utc::now(),
+        released_at: None,
+    };
+    host.runtime_db()
+        .workspace_occupancies()
+        .upsert(&occupancy)
+        .unwrap();
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "preserve foreign occupancy", false, None),
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(job).await.unwrap();
+    let (identity, completed) = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap();
+    assert_eq!(identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(completed.unwrap().cleanup_deferred, ["foreign_workspace"]);
+    assert!(host
+        .runtime_db()
+        .workspace_occupancies()
+        .latest_all()
+        .unwrap()
+        .contains(&occupancy));
+    assert!(checkout.join(".git").exists());
     host.shutdown().await.unwrap();
 }
 
@@ -660,9 +1054,14 @@ async fn force_delete_default_archive_failure_recovery_and_dirty_worktree_preser
     );
     host.execute_deletion_job(retried).await.unwrap();
 
-    // Sealed archive now exists and AgentHome is removed; dirty worktree stays on disk!
+    // An archive is not permission to remove protected user artifacts.
     assert!(archive_path.is_file());
-    assert!(!deliverable.exists());
+    assert!(deliverable.exists());
+    let (identity, completed) = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap();
+    assert_eq!(identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(completed.unwrap().cleanup_deferred, ["protected_artifact"]);
     assert!(
         checkout.join("uncommitted.txt").is_file(),
         "dirty worktree must remain on disk and never be deleted with private home"
@@ -967,15 +1366,15 @@ async fn force_delete_abandon_rejected_after_irreversible_home_phase() {
         .await
         .unwrap();
 
-    // Place a non-directory file at AgentHome so Index purge completes cleanly
-    // and Home fails deterministically on all platforms, exhausting the retry
-    // budget and quarantining at phase Home (> Index).
+    // An unsafe home is deferred. Obstruct the trash rename instead so Home
+    // still fails after the irreversible Index purge.
     let home_dir = host.agent_data_dir(&child.agent_id);
-    if home_dir.exists() {
-        fs::remove_dir_all(&home_dir).unwrap();
-    }
-    fs::create_dir_all(home_dir.parent().unwrap()).unwrap();
-    fs::write(&home_dir, b"not-a-directory").unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::write(
+        home_dir.with_file_name(format!("{}.deleting_trash", child.agent_id)),
+        b"not-a-directory",
+    )
+    .unwrap();
 
     let mut budgeted = job.clone();
     budgeted.attempts = DELETION_MAX_ATTEMPTS - 1;
@@ -1247,7 +1646,11 @@ async fn force_delete_refuses_active_command_and_stale_run_without_partial_delet
         .await
         .unwrap();
     assert!(!preview_stale.eligible);
-    assert_eq!(preview_stale.verdict, "blocked_stale_or_unproven_execution");
+    assert_eq!(preview_stale.verdict, "blocked_unknown_execution");
+    assert_eq!(
+        preview_stale.execution_blockers[0].kind,
+        "unknown_execution"
+    );
     assert_eq!(
         preview_stale.execution_blockers[0].run_id.as_deref(),
         Some("run-stale-42")

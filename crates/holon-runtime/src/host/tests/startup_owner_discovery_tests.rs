@@ -2205,6 +2205,8 @@ fn seed_legally_deleted_historical_identities(
                 workspace_reverify: None,
                 policy_migration: None,
                 force_delete_audit: None,
+                cleanup_deferred: Vec::new(),
+                execution_blockers: Vec::new(),
             quarantine: None,
             };
             let payload = serde_json::to_string(&job).unwrap();

@@ -134,7 +134,7 @@ pub(crate) mod resident_state;
 pub mod resident_task;
 #[doc(hidden)]
 pub mod resident_work;
-mod scheduler;
+pub(crate) mod scheduler;
 mod scheduler_acceptance;
 mod scheduler_audit;
 mod scheduler_continuation;

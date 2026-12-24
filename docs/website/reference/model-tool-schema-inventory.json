@@ -1138,6 +1138,13 @@
                   "default": false,
                   "type": "boolean"
                 },
+                "cleanup_deferred": {
+                  "description": "Resource dispositions, independent of the identity's deletion status.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "completed_at": {
                   "format": "date-time",
                   "type": [
@@ -1151,6 +1158,72 @@
                 },
                 "deletion_id": {
                   "type": "string"
+                },
+                "execution_blockers": {
+                  "items": {
+                    "properties": {
+                      "agent_id": {
+                        "type": "string"
+                      },
+                      "attempt_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "description": "`live_execution`, `stale_projection`, or `unknown_execution`.",
+                        "type": "string"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "recovery_steps": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "run_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "task_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "task_status": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "turn_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "agent_id",
+                      "incarnation",
+                      "kind",
+                      "message"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
                 },
                 "expected_identity_revision": {
                   "format": "uint64",
@@ -1205,6 +1278,15 @@
                     },
                     "cascade_supervised_children": {
                       "type": "boolean"
+                    },
+                    "command_leases": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "Original command monitor leases that must prove exit before advancing Fence.",
+                      "properties": {},
+                      "required": [],
+                      "type": "object"
                     },
                     "control_principal": {
                       "description": "Trusted control-plane principal derived strictly from control admission.",
@@ -1931,6 +2013,13 @@
                       "default": false,
                       "type": "boolean"
                     },
+                    "cleanup_deferred": {
+                      "description": "Resource dispositions, independent of the identity's deletion status.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
                     "completed_at": {
                       "format": "date-time",
                       "type": [
@@ -1944,6 +2033,72 @@
                     },
                     "deletion_id": {
                       "type": "string"
+                    },
+                    "execution_blockers": {
+                      "items": {
+                        "properties": {
+                          "agent_id": {
+                            "type": "string"
+                          },
+                          "attempt_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "incarnation": {
+                            "format": "uint64",
+                            "minimum": 0.0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "description": "`live_execution`, `stale_projection`, or `unknown_execution`.",
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "recovery_steps": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "run_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "task_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "task_status": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "turn_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "agent_id",
+                          "incarnation",
+                          "kind",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     },
                     "expected_identity_revision": {
                       "format": "uint64",
@@ -1998,6 +2153,15 @@
                         },
                         "cascade_supervised_children": {
                           "type": "boolean"
+                        },
+                        "command_leases": {
+                          "additionalProperties": {
+                            "type": "string"
+                          },
+                          "description": "Original command monitor leases that must prove exit before advancing Fence.",
+                          "properties": {},
+                          "required": [],
+                          "type": "object"
                         },
                         "control_principal": {
                           "description": "Trusted control-plane principal derived strictly from control admission.",

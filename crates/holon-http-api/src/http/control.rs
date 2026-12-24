@@ -1375,6 +1375,7 @@ pub async fn delete_agent(
             .await
             .map_err(agent_access_error)?;
         return Ok(Json(AgentDeletionResponse {
+            outcome: holon_domain::AgentDeletionOutcome::from_records(&identity, &job),
             resources: state
                 .host
                 .runtime_db()
@@ -1420,6 +1421,7 @@ pub async fn delete_agent(
             .await
             .map_err(agent_access_error)?;
         return Ok(Json(AgentDeletionResponse {
+            outcome: holon_domain::AgentDeletionOutcome::from_records(&identity, &job),
             resources: state
                 .host
                 .runtime_db()
@@ -1447,6 +1449,7 @@ pub async fn delete_agent(
         .await
         .map_err(agent_access_error)?;
     Ok(Json(AgentDeletionResponse {
+        outcome: holon_domain::AgentDeletionOutcome::from_records(&identity, &job),
         resources: state
             .host
             .runtime_db()
@@ -1497,6 +1500,9 @@ pub async fn agent_deletion_status(
         .operator_agent_deletion_status(&agent_id)
         .map_err(agent_access_error)?;
     Ok(Json(AgentDeletionStatusResponse {
+        outcome: job
+            .as_ref()
+            .and_then(|job| holon_domain::AgentDeletionOutcome::from_records(&identity, job)),
         resources: job
             .as_ref()
             .map(|job| {

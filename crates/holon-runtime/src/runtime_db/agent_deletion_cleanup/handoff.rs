@@ -31,6 +31,7 @@ pub(crate) enum HandoffOutcome {
     Unversioned,
     /// Versioned handoff completed (or was already handed off).
     Completed {
+        foreign_workspace: bool,
         conflict_resolution_consumed_at: Option<DateTime<Utc>>,
         reverify_consumed_at: Option<DateTime<Utc>>,
         policy_migration_consumed_at: Option<DateTime<Utc>>,
@@ -1220,9 +1221,24 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             "workspace handoff requires current settled incarnation"
         );
         assert_execution_settled_tx(tx, agent)?;
+        let mut foreign_workspace = false;
+        if let Some(audit) = &job.force_delete_audit {
+            for root in &audit.disposition_summary.external_root_ids {
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
+                     WHERE execution_root_id=?1 AND holder_agent_id<>?2 AND released_at IS NULL)",
+                    params![root, agent],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    foreign_workspace = true;
+                    break;
+                }
+            }
+        }
         if policy.handed_off {
             validate_post_commit_handoff_tx(tx, job, policy)?;
             return Ok(HandoffOutcome::Completed {
+                foreign_workspace,
                 conflict_resolution_consumed_at: job
                     .workspace_conflict_resolution
                     .as_ref()
@@ -1536,6 +1552,7 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
         );
 
         Ok(HandoffOutcome::Completed {
+            foreign_workspace,
             conflict_resolution_consumed_at,
             reverify_consumed_at,
             policy_migration_consumed_at,

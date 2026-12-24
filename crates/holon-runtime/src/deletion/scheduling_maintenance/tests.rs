@@ -318,7 +318,8 @@ async fn deletion_job_finishes_when_admitted_cleanup_prepares_before_ingress() -
     for phase in [AgentDeletionPhase::Fence, AgentDeletionPhase::Quiesce] {
         job.phase = phase;
         host.runtime_db().agent_deletions().update(&job)?;
-        host.execute_deletion_phase(agent, phase, &job).await?;
+        host.execute_deletion_phase(agent, phase, &mut job.clone())
+            .await?;
     }
     job.phase = AgentDeletionPhase::Ingress;
     host.runtime_db().agent_deletions().update(&job)?;

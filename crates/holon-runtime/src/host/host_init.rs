@@ -477,6 +477,7 @@ impl RuntimeHost {
                 daemon_deletion_notify: Arc::new(Notify::new()),
                 daemon_deletion_handle: Mutex::new(None),
                 agent_home_cleanup_lock: AsyncMutex::new(()),
+                deletion_commands: Default::default(),
                 runtime_db_maintenance_lock: Mutex::new(runtime_db_maintenance_lock),
                 startup_recovery_report: Mutex::new(Default::default()),
                 startup_dispatch: Default::default(),
