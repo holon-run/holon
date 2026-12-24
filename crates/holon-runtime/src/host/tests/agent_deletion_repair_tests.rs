@@ -81,6 +81,8 @@ fn insert_deletion_job(
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     };
     let status_s = format!("{status:?}").to_lowercase();
@@ -201,6 +203,8 @@ async fn inspect_repair_is_zero_side_effect_and_apply_is_idempotent_audited() {
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     };
     host.runtime_db().transaction(|tx| {

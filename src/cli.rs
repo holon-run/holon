@@ -2605,7 +2605,7 @@ pub enum AgentCommands {
         /// Explicitly force-delete a currently supervised private ephemeral child via
         /// control-plane admission: cancels unexpired sleep, timers, queued wakes/inputs,
         /// and waits, archives user deliverables by default, and writes a durable
-        /// agent_force_delete_requested audit record. Refuses active runs/commands.
+        /// agent_force_delete_requested audit record. Owned commands stop after the fence.
         #[arg(long, conflicts_with = "resolve")]
         force: bool,
         /// Explicit reason required when executing --force delete or --resolve migrate-handoff-policy

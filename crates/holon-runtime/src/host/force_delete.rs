@@ -221,9 +221,9 @@ impl RuntimeHost {
                 next_steps,
             }),
             ForceDeleteTargetEvaluation::Evaluated {
-                target,
+                mut target,
                 direct_supervised_children,
-                affected_descendants,
+                mut affected_descendants,
                 scope_token,
             } => {
                 let mut execution_blockers = Vec::new();
@@ -231,19 +231,19 @@ impl RuntimeHost {
                     .loaded_runtime_for_force_delete(&target.identity.agent_id)
                     .await
                 {
-                    Some(rt) => rt.peek_force_delete_live_execution().await,
+                    Some(rt) => rt.peek_force_delete_live_execution(&mut target.execution).await,
                     None => None,
                 };
                 execution_blockers.extend(build_execution_blockers(
                     &target.execution,
                     target_live.as_ref(),
                 ));
-                for desc in &affected_descendants {
+                for desc in &mut affected_descendants {
                     let desc_live = match self
                         .loaded_runtime_for_force_delete(&desc.identity.agent_id)
                         .await
                     {
-                        Some(rt) => rt.peek_force_delete_live_execution().await,
+                        Some(rt) => rt.peek_force_delete_live_execution(&mut desc.execution).await,
                         None => None,
                     };
                     execution_blockers.extend(build_execution_blockers(
@@ -300,12 +300,12 @@ impl RuntimeHost {
                             None,
                             vec![descendants_scope.next_step.clone().unwrap_or_default()],
                         )
-                    } else if !execution_blockers.is_empty() {
-                        let is_stale_only = execution_blockers
+                    } else if execution_blockers.iter().any(|b| b.kind != "stale_projection") {
+                        let is_unknown_only = execution_blockers
                             .iter()
-                            .all(|b| b.kind == "stale_or_unproven_execution");
-                        let verdict = if is_stale_only {
-                            "blocked_stale_or_unproven_execution"
+                            .all(|b| b.kind == "unknown_execution");
+                        let verdict = if is_unknown_only {
+                            "blocked_unknown_execution"
                         } else {
                             "blocked_active_execution"
                         };
@@ -559,12 +559,13 @@ impl RuntimeHost {
             .external_identity_facts(&reservations)
             .map_err(PublicAgentError::Runtime)?;
 
-        let commit_result = RuntimeHandle::admit_force_delete_reserved_many(&loaded_runtimes, || {
+        let commit_result = RuntimeHandle::admit_force_delete_reserved_many(&loaded_runtimes, |commands| {
             let run_sql = || -> Result<(AgentIdentityRecord, AgentDeletionJob, bool, Vec<AgentIdentityRecord>)> {
                 self.runtime_db().transaction(|tx| {
                     let outcome = commit_force_delete_tx(
                         tx,
                         &CommitForceDeleteParams {
+                            commands: &commands,
                             agent_id,
                             default_agent_id: &default_agent_id,
                             expected_incarnation: options.expected_incarnation,
@@ -604,7 +605,7 @@ impl RuntimeHost {
                 })
             };
 
-            if reservations.is_empty() {
+            let committed = if reservations.is_empty() {
                 run_sql()
             } else {
                 self.acknowledge_external_metadata(&mut reservations, ids::audit_event_id(), || {
@@ -622,11 +623,20 @@ impl RuntimeHost {
                     }
                     Ok((committed, facts))
                 })
+            }?;
+            if committed.2 && !commands.is_empty() {
+                // Only signal the original monitor after the entire scope committed.
+                let mut retained = self.inner.deletion_commands.lock().expect("deletion commands poisoned");
+                for command in commands.into_values() {
+                    command.stop();
+                    retained.insert(command.lease_id().to_owned(),command);
+                }
             }
+            Ok(committed)
         })
         .await;
 
-        let (target_identity, target_job, created, fenced_identities) = match commit_result {
+        let (target_identity, target_job, created, _) = match commit_result {
             Ok(committed) => {
                 self.runtime_db()
                     .evidence_cache()
@@ -663,6 +673,7 @@ impl RuntimeHost {
                     .find_map(|cause| cause.downcast_ref::<LiveExecutionGateBlocked>())
                 {
                     let durable = crate::runtime_db::force_delete::DurableExecutionFacts {
+                        stale_projection: false,
                         agent_id: blocked.agent_id.clone(),
                         incarnation: scope_ids
                             .iter()
@@ -703,11 +714,7 @@ impl RuntimeHost {
         drop(bootstrap_guards);
 
         if created {
-            for identity in &fenced_identities {
-                self.drain_retired_runtime(&identity.agent_id, identity.incarnation)
-                    .await
-                    .map_err(PublicAgentError::Runtime)?;
-            }
+            // Only the coordinator may turn accepted fencing into completed deletion.
             self.notify_deletion_coordinator();
         }
         Ok((target_identity, target_job, created))

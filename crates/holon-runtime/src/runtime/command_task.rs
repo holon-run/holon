@@ -1289,6 +1289,12 @@ impl RuntimeHandle {
             }
         };
         control_lease.install_original_command(producer.clone())?;
+        if let Some(probe) = original_process
+            .as_ref()
+            .and_then(|running| running.process.registered_group_probe())
+        {
+            let _ = control_lease.process_group.set(probe);
+        }
         // Hold map lock until the monitor JoinHandle is attached.
         let mut registered_handles = self.inner.task_handles.lock().await;
         registered_handles.insert(

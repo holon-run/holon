@@ -176,6 +176,21 @@ impl OriginalCommandTaskProducer {
             ack.original == self.address,
             "Command terminal ACK crossed original producer"
         );
+        self.finish_source()
+    }
+
+    // The durable deletion job now owns cold Task cancellation. Never try to
+    // publish a TaskResult into the fenced incarnation, or discard an unknown commit.
+    pub(in crate::runtime) fn hand_off_to_deletion(&self) -> Result<()> {
+        let pending = self.prepared.try_lock()?;
+        ensure!(
+            pending.is_none(),
+            "unknown_execution: unresolved Command commit"
+        );
+        self.finish_source()
+    }
+
+    fn finish_source(&self) -> Result<()> {
         let mut source = self
             .source
             .lock()

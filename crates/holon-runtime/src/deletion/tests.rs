@@ -939,6 +939,8 @@ fn retry_job(attempts: u32) -> AgentDeletionJob {
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     }
 }
@@ -964,6 +966,7 @@ async fn index_purge_interrupted_recovery_preserves_irreversible_guidance() {
         job.status = AgentDeletionStatus::RetryableFailed;
         if force_delete {
             job.force_delete_audit = Some(AgentForceDeleteAudit {
+                command_leases: Default::default(),
                 event_kind: "agent_force_delete_requested".into(),
                 deletion_id: job.deletion_id.clone(),
                 control_principal: "test".into(),

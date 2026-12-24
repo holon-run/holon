@@ -8,7 +8,7 @@ async fn agent_deletion_purges_only_owned_current_run_abort_intents() -> Result<
     let agent_id = "delete-after-abort";
     let agent = AgentIdentityRecord::new(
         agent_id,
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -110,7 +110,7 @@ async fn agent_deletion_purges_only_owned_acp_model_requests() -> Result<()> {
     ] {
         let agent = AgentIdentityRecord::new(
             agent_id,
-            AgentKind::Default,
+            AgentKind::Named,
             AgentVisibility::Public,
             AgentOwnership::SelfOwned,
             AgentProfilePreset::PublicNamed,
@@ -1710,7 +1710,7 @@ fn pending_artifact_count(db: &crate::runtime_db::RuntimeDb, agent_id: &str) -> 
 fn owned_deletion_test_agent(host: &RuntimeHost, agent_id: &str) -> Result<()> {
     let agent = AgentIdentityRecord::new(
         agent_id,
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,

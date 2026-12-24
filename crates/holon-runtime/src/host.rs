@@ -514,6 +514,9 @@ pub(crate) struct HostInner {
     pub(crate) daemon_deletion_notify: Arc<Notify>,
     pub(crate) daemon_deletion_handle: Mutex<Option<JoinHandle<()>>>,
     pub(crate) agent_home_cleanup_lock: AsyncMutex<()>,
+    pub(crate) deletion_commands: std::sync::Mutex<
+        std::collections::BTreeMap<String, crate::runtime::force_delete_gate::DeletionCommand>,
+    >,
     runtime_db_maintenance_lock: Mutex<Option<crate::runtime_db::RuntimeDbLock>>,
     startup_recovery_report: Mutex<startup_dispatch_memory::RetainedStartupRecoveryReport>,
     startup_dispatch: startup_dispatch::StartupDispatch,

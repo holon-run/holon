@@ -561,6 +561,8 @@ async fn irreversible_abandon_and_deletion_repair_http_contracts() {
             workspace_reverify: None,
             policy_migration: None,
             force_delete_audit: None,
+            cleanup_deferred: Vec::new(),
+            execution_blockers: Vec::new(),
             quarantine: None,
         };
         db.transaction(|tx| {
@@ -693,6 +695,8 @@ async fn irreversible_abandon_and_deletion_repair_http_contracts() {
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     };
     db.transaction(|tx| {

@@ -1102,6 +1102,9 @@ pub struct ForceDeleteDispositionSummary {
 /// removal and runtime-history GC, and queryable by `deletion_id`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentForceDeleteAudit {
+    /// Original command monitor leases that must prove exit before advancing Fence.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub command_leases: std::collections::BTreeMap<String, String>,
     pub event_kind: String,
     pub deletion_id: String,
     /// Trusted control-plane principal derived strictly from control admission.
@@ -1122,6 +1125,25 @@ pub struct AgentForceDeleteAudit {
     pub disposition_summary: ForceDeleteDispositionSummary,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDeletionOutcome {
+    Accepted,
+    Completed,
+}
+
+impl AgentDeletionOutcome {
+    pub fn from_records(identity: &AgentIdentityRecord, job: &AgentDeletionJob) -> Option<Self> {
+        match identity.status {
+            AgentRegistryStatus::Deleting => Some(Self::Accepted),
+            AgentRegistryStatus::Deleted if job.status == AgentDeletionStatus::Completed => {
+                Some(Self::Completed)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ForceDeleteRecoveryDecisionSummary {
     pub decision: String,
@@ -1135,7 +1157,7 @@ pub struct ForceDeleteRecoveryDecisionSummary {
 pub struct ForceDeleteExecutionBlocker {
     pub agent_id: String,
     pub incarnation: u64,
-    /// `live_run`, `live_command_task`, `stale_or_unproven_execution`, or `runtime_exiting`.
+    /// `live_execution`, `stale_projection`, or `unknown_execution`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -1292,6 +1314,11 @@ pub struct AgentDeletionJob {
     pub workspace_reverify: Option<WorkspaceReverifyDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_migration: Option<DeletionPolicyMigrationDecision>,
+    /// Resource dispositions, independent of the identity's deletion status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_deferred: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_blockers: Vec<ForceDeleteExecutionBlocker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_delete_audit: Option<AgentForceDeleteAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1340,6 +1367,10 @@ struct AgentDeletionJobSer<'a> {
     workspace_reverify: &'a Option<WorkspaceReverifyDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_migration: &'a Option<DeletionPolicyMigrationDecision>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cleanup_deferred: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    execution_blockers: &'a Vec<ForceDeleteExecutionBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_delete_audit: &'a Option<AgentForceDeleteAudit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1390,6 +1421,10 @@ struct AgentDeletionJobDe {
     #[serde(default)]
     policy_migration: Option<DeletionPolicyMigrationDecision>,
     #[serde(default)]
+    cleanup_deferred: Vec<String>,
+    #[serde(default)]
+    execution_blockers: Vec<ForceDeleteExecutionBlocker>,
+    #[serde(default)]
     force_delete_audit: Option<AgentForceDeleteAudit>,
     #[serde(default)]
     quarantine: Option<AgentDeletionQuarantineEvidence>,
@@ -1424,6 +1459,8 @@ impl Serialize for AgentDeletionJob {
             workspace_reverify: &self.workspace_reverify,
             policy_migration: &self.policy_migration,
             force_delete_audit: &self.force_delete_audit,
+            cleanup_deferred: &self.cleanup_deferred,
+            execution_blockers: &self.execution_blockers,
             quarantine: &self.quarantine,
         }
         .serialize(serializer)
@@ -1471,6 +1508,8 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             workspace_reverify: raw.workspace_reverify,
             policy_migration: raw.policy_migration,
             force_delete_audit: raw.force_delete_audit,
+            cleanup_deferred: raw.cleanup_deferred,
+            execution_blockers: raw.execution_blockers,
             quarantine: raw.quarantine,
         })
     }

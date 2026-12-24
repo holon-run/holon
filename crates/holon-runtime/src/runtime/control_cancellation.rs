@@ -81,6 +81,8 @@ pub(super) struct ControlJoinLease {
     signal: CancellationSignal,
     monitor: StdMutex<Option<AbortHandle>>,
     process_exit: StdMutex<Option<Arc<super::command_task::OriginalCommandProcessExit>>>,
+    pub(super) process_group:
+        std::sync::OnceLock<Arc<dyn crate::system::process::RegisteredProcessGroupProbe>>,
     original_command: StdMutex<Option<Arc<super::OriginalCommandTaskProducer>>>,
     original_child: StdMutex<Option<Arc<super::OriginalChildTaskProducer>>>,
     join: Mutex<JoinSlot>,
@@ -172,6 +174,7 @@ impl ControlJoinLease {
             signal,
             monitor: StdMutex::new(None),
             process_exit: StdMutex::new(None),
+            process_group: Default::default(),
             original_command: StdMutex::new(None),
             original_child: StdMutex::new(None),
             join: Mutex::new(JoinSlot::default()),

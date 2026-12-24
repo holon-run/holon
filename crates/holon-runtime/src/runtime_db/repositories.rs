@@ -2378,13 +2378,40 @@ fn ensure_agent_deletion_inner_tx(
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     };
+    commit_deletion_fence_tx(tx, &mut identity, &job)?;
+    Ok((identity, job, true))
+}
+
+/// All admission modes have validated their authority under the writer transaction.
+/// Publish the identity, job, handoff, ingress barrier and audit as one unit.
+pub(super) fn commit_deletion_fence_tx(
+    tx: &Transaction<'_>,
+    identity: &mut AgentIdentityRecord,
+    job: &AgentDeletionJob,
+) -> Result<()> {
+    let agent_id = job.agent_id.as_str();
+    anyhow::ensure!(agent_id == identity.agent_id, "delete_target_mismatch");
     if identity.status == AgentRegistryStatus::Active {
+        anyhow::ensure!(
+            identity.kind != AgentKind::Default,
+            "delete_target_forbidden: root agent"
+        );
+        anyhow::ensure!(
+            identity.revision == job.expected_identity_revision,
+            "identity_revision_changed"
+        );
+        super::deletion_admission::reconcile_tx(tx, identity)?;
         identity.status = AgentRegistryStatus::Deleting;
-        identity.revision = identity.revision.saturating_add(1);
-        identity.updated_at = now;
-        upsert_agent_identity_tx(tx, &identity)?;
+        identity.revision = identity
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("identity_revision_exhausted"))?;
+        identity.updated_at = job.created_at;
+        upsert_agent_identity_tx(tx, identity)?;
     }
     let keep_closed_supervision = identity.status == AgentRegistryStatus::Deleting
         && super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
@@ -2403,7 +2430,7 @@ fn ensure_agent_deletion_inner_tx(
             identity.updated_at,
         )?;
     }
-    insert_agent_deletion_job_tx(tx, &job)?;
+    insert_agent_deletion_job_tx(tx, job)?;
     if job.mode != AgentDeletionMode::CleanupRepair {
         tx.execute(
             "INSERT INTO deletion_handoffs(
@@ -2422,7 +2449,19 @@ fn ensure_agent_deletion_inner_tx(
     crate::runtime_db::agent_message_delivery::cancel_active_deliveries_for_target_tx(
         tx, agent_id,
     )?;
-    Ok((identity, job, true))
+    super::evidence::append_audit_event_tx(
+        tx,
+        None,
+        &crate::types::AuditEvent::legacy(
+            "agent_deletion_admitted",
+            serde_json::json!({
+                "agent_id":agent_id,"incarnation":identity.incarnation,"revision":identity.revision,
+                "expected_revision":job.expected_identity_revision,"deletion_id":job.deletion_id,
+                "mode":job.mode,"requested_by":job.requested_by,"force":job.force_delete_audit.is_some()
+            }),
+        ),
+    )?;
+    Ok(())
 }
 
 /// A caller-visible state conflict while resolving a stopped deletion.

@@ -1,6 +1,5 @@
 //! Durable validation, preview-scope binding, and atomic admission for
-//! explicit control-plane force delete of currently supervised private
-//! ephemeral child agents (#5575).
+//! explicit control-plane force delete of deletable non-root identities.
 //!
 //! Reuses the existing `AgentDeletionMode::Delete` deletion engine and
 //! `deletion_handoffs` policy (`policy_version = 1`). Never relaxes
@@ -17,16 +16,15 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    agent_relations::{canonical_relations_from_connection, transition_supervision_state_tx},
-    evidence::{append_audit_event_tx, insert_agent_deletion_job_tx, upsert_agent_identity_tx},
+    agent_relations::canonical_relations_from_connection,
+    evidence::append_audit_event_tx,
     repositories::{decode_agent_identity_payload, enum_string, timestamp},
 };
 use crate::types::{
     AgentCanonicalDurability, AgentCanonicalResolution, AgentDeletionJob, AgentDeletionMode,
-    AgentDeletionPhase, AgentDeletionStatus, AgentDurability, AgentForceDeleteAudit,
-    AgentIdentityRecord, AgentKind, AgentLifecycleAttachment, AgentOwnership, AgentProfilePreset,
-    AgentRegistryStatus, AgentState, AgentStatus, AgentSupervisionState, AgentVisibility,
-    AuditEvent, ForceDeleteDispositionSummary, ForceDeleteExecutionBlocker,
+    AgentDeletionPhase, AgentDeletionStatus, AgentForceDeleteAudit, AgentIdentityRecord, AgentKind,
+    AgentLifecycleAttachment, AgentOwnership, AgentRegistryStatus, AgentState, AgentStatus,
+    AgentSupervisionState, AuditEvent, ForceDeleteDispositionSummary, ForceDeleteExecutionBlocker,
     ForceDeletePendingWorkSummary, ForceDeleteScopeTarget,
 };
 
@@ -38,6 +36,7 @@ pub(crate) const MAX_FORCE_DELETE_REASON_CHARS: usize = 1024;
 pub(crate) struct ForceDeleteScopeToken {
     pub(crate) target_agent_id: String,
     pub(crate) target_incarnation: u64,
+    revisions: BTreeMap<String, u64>,
     pub(crate) cascade_supervised_children: bool,
     pub(crate) archive_enabled: bool,
     pub(crate) descendants: Vec<ForceDeleteScopeTarget>,
@@ -82,11 +81,12 @@ impl ForceDeleteScopeToken {
                 current.target_incarnation
             );
         }
-        if self.cascade_supervised_children != current.cascade_supervised_children
+        if self.revisions != current.revisions
+            || self.cascade_supervised_children != current.cascade_supervised_children
             || self.archive_enabled != current.archive_enabled
         {
             anyhow::bail!(
-                "force_delete_scope_changed: cascade or archive option changed since preview; re-run --force --dry-run and confirm again"
+                "force_delete_scope_changed: identity revision, cascade or archive option changed since preview; re-run --force --dry-run and confirm again"
             );
         }
         let preview_descendants: BTreeSet<(&str, u64)> = self
@@ -149,6 +149,7 @@ pub(crate) struct DurableExecutionFacts {
     pub(crate) open_turn_ids: Vec<String>,
     pub(crate) open_attempt_ids: Vec<String>,
     pub(crate) active_command_tasks: Vec<(String, String)>,
+    pub(crate) stale_projection: bool,
 }
 
 impl DurableExecutionFacts {
@@ -225,100 +226,51 @@ pub(crate) fn validate_force_delete_reason(reason: Option<&str>) -> Result<Strin
     Ok(trimmed.to_owned())
 }
 
-/// Check whether `identity` is a currently supervised private ephemeral child.
-fn validate_currently_supervised_private_ephemeral_child_tx(
+/// Force and ordinary deletion share a target surface. Attachment and
+/// durability are independent: promotion changes cascade membership, not
+/// the ability to delete a persistent identity directly.
+fn validate_delete_target_tx(
     tx: &Transaction<'_>,
     identity: &AgentIdentityRecord,
     default_agent_id: &str,
 ) -> Result<std::result::Result<(), (&'static str, String, Vec<String>)>> {
-    if identity.agent_id == default_agent_id {
+    if identity.agent_id == default_agent_id || identity.kind == AgentKind::Default {
         return Ok(Err((
             "force_delete_target_forbidden",
             "the configured default agent cannot be force-deleted".into(),
-            vec![
-                "force delete applies only to currently supervised private ephemeral child agents"
-                    .into(),
-            ],
+            vec![],
         )));
     }
-    if !(identity.kind == AgentKind::Child
-        && identity.visibility == AgentVisibility::Private
-        && identity.ownership() == AgentOwnership::ParentSupervised
-        && identity.profile_preset != Some(AgentProfilePreset::PublicNamed))
+    let relations = canonical_relations_from_connection(tx, &identity.agent_id)?;
+    if let Some(rel) = relations
+        .as_ref()
+        .filter(|rel| rel.resolution == AgentCanonicalResolution::Resolved)
     {
-        return Ok(Err((
-            "force_delete_not_supervised_child",
-            format!(
-                "agent {} is not a currently supervised private ephemeral child (kind={:?}, visibility={:?}, ownership={:?})",
-                identity.agent_id,
-                identity.kind,
-                identity.visibility,
-                identity.ownership()
-            ),
-            vec![
-                "force delete applies only to currently supervised private ephemeral child agents"
-                    .into(),
-                format!(
-                    "for public/independent agents use ordinary operator deletion (`holon agent delete {}`)",
-                    identity.agent_id
-                ),
-            ],
-        )));
-    }
-    let Some(relations) = canonical_relations_from_connection(tx, &identity.agent_id)? else {
-        return Ok(Err((
-            "force_delete_supervision_unproven",
-            format!(
-                "agent {} is missing canonical supervision/durability relations",
-                identity.agent_id
-            ),
-            vec![format!(
-                "inspect `holon agent status {}` read-only before taking action",
-                identity.agent_id
-            )],
-        )));
-    };
-    let is_ephemeral = identity.durability != Some(AgentDurability::Persistent)
-        && relations
+        let attached = rel
+            .lifecycle_attachment
+            .as_ref()
+            .is_some_and(|a| a.attachment == AgentLifecycleAttachment::SupervisionAttached);
+        let persistent = rel
             .durability
             .as_ref()
-            .is_some_and(|d| d.durability == AgentCanonicalDurability::Ephemeral);
-    let is_supervision_attached = relations
-        .lifecycle_attachment
-        .as_ref()
-        .is_some_and(|a| a.attachment == AgentLifecycleAttachment::SupervisionAttached);
-    let supervision_active = relations.supervision.as_ref().is_some_and(|s| {
-        matches!(
-            s.state,
-            AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
-        )
-    });
-    if relations.resolution != AgentCanonicalResolution::Resolved
-        || !is_ephemeral
-        || !is_supervision_attached
-        || !supervision_active
-    {
-        return Ok(Err((
-            "force_delete_not_currently_supervised_ephemeral_child",
-            format!(
-                "agent {} is no longer a currently supervised ephemeral child (resolution={:?}, ephemeral={}, attached={}, supervision_active={})",
-                identity.agent_id,
-                relations.resolution,
-                is_ephemeral,
-                is_supervision_attached,
-                supervision_active
-            ),
-            vec![
-                "promoted, detached, persistent, or supervision-closed agents are not eligible for force delete"
-                    .into(),
-                format!(
-                    "inspect `holon agent status {}` to confirm current lifecycle and supervision state",
-                    identity.agent_id
-                ),
-            ],
-        )));
+            .is_some_and(|d| d.durability == AgentCanonicalDurability::Persistent);
+        if (attached
+            && rel.supervision.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state,
+                    AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
+                )
+            }))
+            || (!attached && persistent && rel.lifecycle_attachment.is_some())
+        {
+            return Ok(Ok(()));
+        }
     }
-    Ok(Ok(()))
+    Ok(Err((
+        "force_delete_target_forbidden",
+        "agent does not have a resolved operator deletion surface".into(),
+        vec![],
+    )))
 }
 
 /// Reuse the exact cascade eligibility rule from `should_cascade_supervised_child`
@@ -537,6 +489,13 @@ fn collect_agent_facts_tx(
     }
 
     let execution = DurableExecutionFacts {
+        stale_projection: match &state {
+            Some(state) if state.id == agent_id => {
+                super::deletion_admission::stale_projection_tx(tx, state)?
+            }
+            Some(_) => anyhow::bail!("unknown_execution: state owner mismatch"),
+            None => false,
+        },
         agent_id: agent_id.clone(),
         incarnation: identity.incarnation,
         status_running: state
@@ -544,9 +503,9 @@ fn collect_agent_facts_tx(
             .is_some_and(|s| s.status == AgentStatus::AwakeRunning),
         current_run_id: state.as_ref().and_then(|s| s.current_run_id.clone()),
         current_turn_id: state.as_ref().and_then(|s| s.current_turn_id.clone()),
-        has_execution_binding: state
-            .as_ref()
-            .is_some_and(|s| s.current_execution_binding.is_some()),
+        has_execution_binding: state.as_ref().is_some_and(|s| {
+            s.current_execution_binding.is_some() || s.current_turn_work_item_id.is_some()
+        }),
         open_turn_ids,
         open_attempt_ids,
         active_command_tasks,
@@ -710,7 +669,7 @@ pub(crate) fn evaluate_force_delete_target_tx(
     }
 
     if let Err((reason_code, message, next_steps)) =
-        validate_currently_supervised_private_ephemeral_child_tx(tx, &identity, default_agent_id)?
+        validate_delete_target_tx(tx, &identity, default_agent_id)?
     {
         return Ok(ForceDeleteTargetEvaluation::NotApplicable {
             identity: Some(identity),
@@ -740,6 +699,14 @@ pub(crate) fn evaluate_force_delete_target_tx(
         while let Some(desc) = queue.pop_front() {
             if !visited.insert(desc.agent_id.clone()) {
                 continue;
+            }
+            if desc.agent_id == default_agent_id || desc.kind == AgentKind::Default {
+                return Ok(ForceDeleteTargetEvaluation::NotApplicable {
+                    identity: Some(identity),
+                    reason_code: "force_delete_target_forbidden",
+                    message: "cannot cascade into a root identity".into(),
+                    next_steps: vec![],
+                });
             }
             // If any descendant already has a conflicting non-force/parked job,
             // reject before partial deletion.
@@ -812,6 +779,10 @@ pub(crate) fn evaluate_force_delete_target_tx(
     let scope_token = ForceDeleteScopeToken {
         target_agent_id: target_facts.identity.agent_id.clone(),
         target_incarnation: target_facts.identity.incarnation,
+        revisions: std::iter::once(&target_facts)
+            .chain(&affected_descendants)
+            .map(|facts| (facts.identity.agent_id.clone(), facts.identity.revision))
+            .collect(),
         cascade_supervised_children,
         archive_enabled,
         descendants: affected_descendants
@@ -858,7 +829,7 @@ pub(crate) fn build_execution_blockers(
         blockers.push(ForceDeleteExecutionBlocker {
             agent_id: agent_id.clone(),
             incarnation,
-            kind: "live_command_task".into(),
+            kind: "live_execution".into(),
             run_id: None,
             turn_id: None,
             attempt_id: None,
@@ -880,7 +851,7 @@ pub(crate) fn build_execution_blockers(
                 blockers.push(ForceDeleteExecutionBlocker {
                     agent_id: agent_id.clone(),
                     incarnation,
-                    kind: "live_command_task".into(),
+                    kind: "live_execution".into(),
                     run_id: None,
                     turn_id: None,
                     attempt_id: None,
@@ -914,7 +885,7 @@ pub(crate) fn build_execution_blockers(
         blockers.push(ForceDeleteExecutionBlocker {
             agent_id: agent_id.clone(),
             incarnation,
-            kind: "live_run".into(),
+            kind: "live_execution".into(),
             run_id: run_id.clone(),
             turn_id: turn_id.clone(),
             attempt_id,
@@ -933,7 +904,7 @@ pub(crate) fn build_execution_blockers(
         blockers.push(ForceDeleteExecutionBlocker {
             agent_id: agent_id.clone(),
             incarnation,
-            kind: "runtime_exiting".into(),
+            kind: "live_execution".into(),
             run_id: durable.current_run_id.clone(),
             turn_id: durable.current_turn_id.clone(),
             attempt_id: durable.open_attempt_ids.first().cloned(),
@@ -958,20 +929,26 @@ pub(crate) fn build_execution_blockers(
         blockers.push(ForceDeleteExecutionBlocker {
             agent_id: agent_id.clone(),
             incarnation,
-            kind: "stale_or_unproven_execution".into(),
+            kind: if durable.stale_projection {
+                "stale_projection"
+            } else {
+                "unknown_execution"
+            }.into(),
             run_id,
             turn_id,
             attempt_id,
             task_id: None,
             task_status: None,
-            message: format!(
+            message: if durable.stale_projection {
+                format!("agent {agent_id} has a terminal projection that will be reconciled at admission")
+            } else { format!(
                 "agent {agent_id} has persisted running/open execution state without a proven live exit; cannot clear running markers by time alone"
-            ),
-            recovery_steps: vec![
+            ) },
+            recovery_steps: if durable.stale_projection { Vec::new() } else { vec![
                 format!("inspect persisted state read-only: holon agent status {agent_id}"),
                 format!("audit exit evidence read-only: holon debug scheduler-recovery --agent {agent_id} (or `holon debug runtime-db turn-settlement` for started dispatch checkpoints)"),
                 format!("after confirming exit evidence, apply evidence-based reconciliation (`--apply`) and re-preview: holon agent delete {agent_id} --force --dry-run"),
-            ],
+            ] },
         });
     }
 
@@ -979,6 +956,7 @@ pub(crate) fn build_execution_blockers(
 }
 
 pub(crate) struct CommitForceDeleteParams<'a> {
+    pub(crate) commands: &'a crate::runtime::force_delete_gate::DeletionCommands,
     pub(crate) agent_id: &'a str,
     pub(crate) default_agent_id: &'a str,
     pub(crate) expected_incarnation: u64,
@@ -1137,6 +1115,32 @@ pub(crate) fn commit_force_delete_tx(
             for desc in &affected_descendants {
                 blockers.extend(build_execution_blockers(&desc.execution, None));
             }
+            for ((agent, task), command) in params.commands {
+                let blocker = blockers
+                    .iter()
+                    .find(|b| &b.agent_id == agent && b.task_id.as_ref() == Some(task))
+                    .context("unknown_execution: original command has no durable active task")?;
+                let raw: String = tx.query_row(
+                    "SELECT payload_json FROM tasks WHERE owner_agent_id=?1 AND task_id=?2",
+                    [agent, task],
+                    |r| r.get(0),
+                )?;
+                let row: crate::types::TaskRecord = serde_json::from_str(&raw)?;
+                anyhow::ensure!(
+                    row.agent_id == *agent
+                        && row.id == *task
+                        && command.matches(&row, blocker.incarnation),
+                    "unknown_execution: original command generation changed"
+                );
+            }
+            blockers.retain(|b| {
+                b.kind != "stale_projection"
+                    && !b.task_id.as_ref().is_some_and(|id| {
+                        params
+                            .commands
+                            .contains_key(&(b.agent_id.clone(), id.clone()))
+                    })
+            });
             if !blockers.is_empty() {
                 let summary = blockers
                     .iter()
@@ -1251,6 +1255,12 @@ fn fence_single_force_delete_tx(
         .then(|| params.archive_root.join(format!("{deletion_id}.tar.gz")));
 
     let audit = AgentForceDeleteAudit {
+        command_leases: params
+            .commands
+            .iter()
+            .filter(|((id, _), _)| id == &agent_id)
+            .map(|((_, task), command)| (task.clone(), command.lease_id().to_owned()))
+            .collect(),
         event_kind: FORCE_DELETE_AUDIT_EVENT_KIND.to_owned(),
         deletion_id: deletion_id.clone(),
         control_principal: params.control_principal.to_owned(),
@@ -1304,37 +1314,12 @@ fn fence_single_force_delete_tx(
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: Some(audit.clone()),
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     };
 
-    identity.status = AgentRegistryStatus::Deleting;
-    identity.revision = identity.revision.saturating_add(1);
-    identity.updated_at = commit_at;
-    upsert_agent_identity_tx(tx, &identity)?;
-    transition_supervision_state_tx(
-        tx,
-        &agent_id,
-        AgentSupervisionState::CleanupRequired,
-        identity.revision,
-        identity.updated_at,
-    )?;
-    insert_agent_deletion_job_tx(tx, &job)?;
-    tx.execute(
-        "INSERT INTO deletion_handoffs(
-            deletion_id, agent_id, incarnation, policy_version, identity_status, identity_phase
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            deletion_id,
-            agent_id,
-            identity.incarnation,
-            crate::runtime_db::agent_deletion_cleanup::handoff::CURRENT_DELETION_HANDOFF_POLICY_VERSION,
-            enum_string(&job.status)?,
-            enum_string(&job.phase)?,
-        ],
-    )?;
-    crate::runtime_db::agent_message_delivery::cancel_active_deliveries_for_target_tx(
-        tx, &agent_id,
-    )?;
+    super::repositories::commit_deletion_fence_tx(tx, &mut identity, &job)?;
 
     #[cfg(any(test, feature = "http-test-support"))]
     if params.fail_audit_persistence {

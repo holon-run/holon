@@ -32,6 +32,7 @@ pub(crate) mod current_read_writes;
 pub(crate) mod current_run_abort;
 pub(crate) mod dispatch_memory;
 pub(crate) use dispatch_memory::offline_repair as offline_dispatch_repair;
+pub(crate) mod deletion_admission;
 pub(crate) mod episode_memory;
 pub(crate) mod episode_snapshot;
 pub mod evidence;

@@ -318,6 +318,8 @@ fn supervision_anomaly_rejects_missing_task_conflicts_interrupted_and_active_wor
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
         quarantine: None,
     };
     db.transaction(|tx| {
