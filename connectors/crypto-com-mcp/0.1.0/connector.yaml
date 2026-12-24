@@ -1,0 +1,17 @@
+formatVersion: 1
+id: crypto-com-mcp
+version: 0.1.0
+name: Crypto.com Exchange MCP
+summary: Real-time crypto exchange market data widgets, order books, trades and candles through the official Crypto.com MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp.crypto.com/market-data/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

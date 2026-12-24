@@ -1,0 +1,381 @@
+{
+  "openrpc": "1.2.6",
+  "info": {
+    "title": "Ethereum JSON-RPC",
+    "version": "1.0.0",
+    "description": "Read-only JSON-RPC methods verified against the locked endpoint."
+  },
+  "servers": [
+    {
+      "name": "default",
+      "url": "https://ethereum-rpc.publicnode.com"
+    }
+  ],
+  "methods": [
+    {
+      "name": "web3_clientVersion",
+      "summary": "Client version string",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "net_version",
+      "summary": "Network ID string",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_chainId",
+      "summary": "Chain ID hex",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_blockNumber",
+      "summary": "Latest block number hex",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_gasPrice",
+      "summary": "Current gas price hex",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_maxPriorityFeePerGas",
+      "summary": "Suggested priority fee hex",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_syncing",
+      "summary": "Sync status",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getBalance",
+      "summary": "Balance in wei hex",
+      "params": [
+        {
+          "name": "address",
+          "description": "20-byte address hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getCode",
+      "summary": "Account code hex",
+      "params": [
+        {
+          "name": "address",
+          "description": "20-byte address hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getStorageAt",
+      "summary": "Storage value hex",
+      "params": [
+        {
+          "name": "address",
+          "description": "20-byte address hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "position",
+          "description": "Storage slot hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getTransactionCount",
+      "summary": "Account nonce hex",
+      "params": [
+        {
+          "name": "address",
+          "description": "20-byte address hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getBlockByNumber",
+      "summary": "Block object or null",
+      "params": [
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "fullTransactions",
+          "description": "Include full transactions",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getBlockTransactionCountByNumber",
+      "summary": "Transaction count hex",
+      "params": [
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getTransactionByHash",
+      "summary": "Transaction object or null",
+      "params": [
+        {
+          "name": "hash",
+          "description": "32-byte transaction hash hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getTransactionReceipt",
+      "summary": "Receipt object or null",
+      "params": [
+        {
+          "name": "hash",
+          "description": "32-byte transaction hash hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_call",
+      "summary": "Return data hex",
+      "params": [
+        {
+          "name": "to",
+          "description": "20-byte address hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "data",
+          "description": "Call data hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "block",
+          "description": "Block number or tag hex",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_feeHistory",
+      "summary": "Fee history object",
+      "params": [
+        {
+          "name": "blockCount",
+          "description": "Number of blocks",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "newestBlock",
+          "description": "Newest block tag hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "rewardPercentiles",
+          "description": "Percentile list",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    },
+    {
+      "name": "eth_getLogs",
+      "summary": "Log entry list",
+      "params": [
+        {
+          "name": "fromBlock",
+          "description": "Start block tag hex",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "toBlock",
+          "description": "End block tag hex",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "address",
+          "description": "Log address filter hex",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "topics",
+          "description": "Topic filter list",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      }
+    }
+  ]
+}

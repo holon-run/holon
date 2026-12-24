@@ -1,0 +1,17 @@
+formatVersion: 1
+id: deepwiki-mcp
+version: 0.1.0
+name: DeepWiki MCP
+summary: Repository wiki structure, contents and question answering through the official DeepWiki MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp.deepwiki.com/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

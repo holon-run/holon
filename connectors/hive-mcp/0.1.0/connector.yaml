@@ -1,0 +1,17 @@
+formatVersion: 1
+id: hive-mcp
+version: 0.1.0
+name: Hive Intelligence MCP
+summary: Crypto token discovery, pricing, safety checks, wallet analysis and market research through the official Hive Intelligence MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://hiveintelligence.xyz/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

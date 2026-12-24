@@ -1,0 +1,17 @@
+formatVersion: 1
+id: etherscan-mcp
+version: 0.1.0
+name: Etherscan MCP
+summary: Address balances, token holders, transaction inspection and contract lookup through the official Etherscan MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp.etherscan.io/mcp
+auth:
+  type: bearer
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

@@ -1,0 +1,15 @@
+formatVersion: 1
+id: near-jsonrpc
+version: 0.1.0
+name: NEAR JSON-RPC
+summary: Read-only NEAR mainnet chain queries through the official free NEAR JSON-RPC endpoint.
+description: README.md
+protocol: jsonrpc
+baseUrl: https://free.rpc.fastnear.com
+apiSchema: openrpc.json
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - jsonrpc
