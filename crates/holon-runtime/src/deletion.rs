@@ -634,29 +634,46 @@ impl RuntimeHost {
             let existing_job = self
                 .runtime_db()
                 .agent_deletions()
-                .latest_for_agent(&identity.agent_id)?;
-            if identity.status == AgentRegistryStatus::Deleted {
-                if let Some(job) = existing_job.as_ref() {
-                    if job.status == AgentDeletionStatus::Completed
-                        && job.residue_verified_at.is_none()
-                    {
-                        unverified_completed_ids.push(identity.agent_id.clone());
-                    }
+                .latest_for_agent(&identity.agent_id);
+            match &existing_job {
+                Ok(Some(job))
+                    if identity.status == AgentRegistryStatus::Deleted
+                        && job.status == AgentDeletionStatus::Completed
+                        && job.residue_verified_at.is_none() =>
+                {
+                    unverified_completed_ids.push(identity.agent_id.clone());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // Defer returning this decode/read error until the ordered
+                    // admission pass reaches this identity, so earlier valid
+                    // entries in the batch still persist their side effects.
+                    existing_jobs.insert(identity.agent_id.clone(), existing_job);
+                    break;
                 }
             }
             existing_jobs.insert(identity.agent_id.clone(), existing_job);
         }
-        let mut batch_verifications =
+        let mut batch_verifications = if unverified_completed_ids.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
             crate::runtime_db::agent_deletion_cleanup::verify_private_history_cleared_batch(
                 self.runtime_db(),
                 &unverified_completed_ids,
-            )?;
+            )?
+        };
 
         for identity in &batch.identities {
             if identity.agent_id == self.config().default_agent_id {
                 continue;
             }
-            let existing_job = existing_jobs.remove(&identity.agent_id).unwrap_or(None);
+            let existing_job = match existing_jobs.remove(&identity.agent_id) {
+                Some(result) => result?,
+                None => self
+                    .runtime_db()
+                    .agent_deletions()
+                    .latest_for_agent(&identity.agent_id)?,
+            };
             if existing_job.as_ref().is_some_and(|job| {
                 matches!(
                     job.status,
