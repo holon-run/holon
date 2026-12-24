@@ -22,7 +22,7 @@ Lookups of non-public agents answer not-found without the writer on both paths.
   the writer path's UPDATE affects zero rows, so returned states are identical.
 - `runtime_db/unread_fast_path_tests.rs` asserts zero writer-channel
   admissions (write-queue ticket deltas) for covered repeats, and unchanged
-  first-touch/advance behavior; `http/unread_benchmark.rs::mark_brief_read_repeat_benchmark`
+  first-touch/advance behavior; `http/unread_benchmark_tests.rs::mark_brief_read_repeat_benchmark`
   reports the covered repeat latency with zero admissions.
 
 ## Boundary

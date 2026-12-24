@@ -2837,3 +2837,21 @@ fn latency_diagnostics_groups_turn_phase_events() {
         Some("anthropic/claude-sonnet-4-6")
     );
 }
+
+#[test]
+fn workspace_list_requires_an_explicit_view_without_a_caller() {
+    let error = workspace_list_view(None, false, None).unwrap_err();
+    assert!(error.to_string().contains("choose --agent <ID> or --all"));
+    assert!(matches!(
+        workspace_list_view(None, false, Some("a")).unwrap(),
+        WorkspaceListView::Caller
+    ));
+    assert!(matches!(
+        workspace_list_view(Some("b"), false, Some("a")).unwrap(),
+        WorkspaceListView::Agent("b")
+    ));
+    assert!(matches!(
+        workspace_list_view(None, true, None).unwrap(),
+        WorkspaceListView::All
+    ));
+}

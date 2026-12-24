@@ -9,7 +9,7 @@ use std::time::Instant;
 mod tests;
 
 #[cfg(test)]
-#[path = "unread_benchmark.rs"]
+#[path = "unread_benchmark_tests.rs"]
 mod benchmark;
 
 #[derive(Debug, Deserialize, JsonSchema)]
