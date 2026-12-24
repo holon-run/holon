@@ -112,6 +112,11 @@ impl AuthorityClass {
 }
 
 pub const TOOL_ENQUEUE_SUBSYSTEM: &str = "tool_enqueue";
+pub const ENQUEUE_SURFACE_METADATA_KEY: &str = "enqueue_surface";
+pub const ENQUEUE_SURFACE_IN_PROCESS_TOOL: &str = "in_process_tool";
+pub const ENQUEUE_SURFACE_CONTROL_PLANE: &str = "control_plane";
+pub const ENQUEUE_DECLARED_CALLER_AGENT_ID_METADATA_KEY: &str = "declared_caller_agent_id";
+pub const ENQUEUE_SOURCE_TURN_ID_METADATA_KEY: &str = "source_turn_id";
 
 pub(crate) fn is_self_enqueued_followup(kind: &MessageKind, origin: &MessageOrigin) -> bool {
     *kind == MessageKind::InternalFollowup

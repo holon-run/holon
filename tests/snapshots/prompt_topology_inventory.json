@@ -15,8 +15,8 @@
   },
   "embedded_docs": [
     {
-      "chars": 25926,
-      "estimated_tokens": 6704,
+      "chars": 26352,
+      "estimated_tokens": 6814,
       "slug": "cli",
       "title": "Holon CLI Control-Plane Contract"
     },
@@ -352,11 +352,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25079,
-      "rendered_system_estimated_tokens": 6418,
-      "shared_prefix_chars": 21612,
-      "shared_prefix_estimated_tokens": 5540,
-      "shared_prefix_fingerprint": "0dc98195530f09367a74e1a7e29a4fe7c8ccdf55906f4abdf0230a5b27dc5ba6",
+      "rendered_system_chars": 25385,
+      "rendered_system_estimated_tokens": 6499,
+      "shared_prefix_chars": 21918,
+      "shared_prefix_estimated_tokens": 5621,
+      "shared_prefix_fingerprint": "d6d1316c314408f13cb4a0ee8ce2c5e05839f5df2a275aaacf68f8ffef83bd2d",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -448,8 +448,8 @@
           "stability": "stable"
         },
         {
-          "chars": 3438,
-          "estimated_tokens": 894,
+          "chars": 3744,
+          "estimated_tokens": 974,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -528,11 +528,11 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 24918,
-      "rendered_system_estimated_tokens": 6376,
-      "shared_prefix_chars": 21451,
-      "shared_prefix_estimated_tokens": 5498,
-      "shared_prefix_fingerprint": "fc6105f610bd9a4bb6a8e1921c56f9ac27f5cae420e076de5537a506e0e4836f",
+      "rendered_system_chars": 25224,
+      "rendered_system_estimated_tokens": 6457,
+      "shared_prefix_chars": 21757,
+      "shared_prefix_estimated_tokens": 5579,
+      "shared_prefix_fingerprint": "e5a284bc81dc21ec36f512e1557fe69ecfe3a4c3fea7e4c25d6eec0ef114d271",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -624,8 +624,8 @@
           "stability": "stable"
         },
         {
-          "chars": 3438,
-          "estimated_tokens": 894,
+          "chars": 3744,
+          "estimated_tokens": 974,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -704,11 +704,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 24263,
-      "rendered_system_estimated_tokens": 6205,
-      "shared_prefix_chars": 20574,
-      "shared_prefix_estimated_tokens": 5272,
-      "shared_prefix_fingerprint": "289582c74891d30844bd3da80ecc8a026fc81b00eac863bacb0d236751d623bd",
+      "rendered_system_chars": 24569,
+      "rendered_system_estimated_tokens": 6286,
+      "shared_prefix_chars": 20880,
+      "shared_prefix_estimated_tokens": 5353,
+      "shared_prefix_fingerprint": "912213226c00b8d9c1961f50c4600b05da4bbbe3126ae3b4f17806aadf374620",
       "shared_prefix_sections": 12,
       "system_sections": [
         {
@@ -792,8 +792,8 @@
           "stability": "stable"
         },
         {
-          "chars": 3438,
-          "estimated_tokens": 894,
+          "chars": 3744,
+          "estimated_tokens": 974,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -853,11 +853,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 29392,
-      "rendered_system_estimated_tokens": 7519,
-      "shared_prefix_chars": 24774,
-      "shared_prefix_estimated_tokens": 6345,
-      "shared_prefix_fingerprint": "7f1f12ba96224d51e8c3eda8fe128de4e608c16b5e8bc210e041970366cdc54c",
+      "rendered_system_chars": 29698,
+      "rendered_system_estimated_tokens": 7599,
+      "shared_prefix_chars": 25080,
+      "shared_prefix_estimated_tokens": 6425,
+      "shared_prefix_fingerprint": "748db26233a68888bccc0091e804db0c22dab4c083aaeb3f0dee8c8a49bb874b",
       "shared_prefix_sections": 15,
       "system_sections": [
         {
@@ -957,8 +957,8 @@
           "stability": "stable"
         },
         {
-          "chars": 3438,
-          "estimated_tokens": 894,
+          "chars": 3744,
+          "estimated_tokens": 974,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",

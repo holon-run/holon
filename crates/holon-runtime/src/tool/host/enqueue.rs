@@ -11,7 +11,10 @@ use crate::types::MessageKind;
 use crate::types::MessageOrigin;
 use crate::types::Priority;
 use anyhow::Result;
-use holon_domain::TOOL_ENQUEUE_SUBSYSTEM;
+use holon_domain::{
+    ENQUEUE_SOURCE_TURN_ID_METADATA_KEY, ENQUEUE_SURFACE_IN_PROCESS_TOOL,
+    ENQUEUE_SURFACE_METADATA_KEY, TOOL_ENQUEUE_SUBSYSTEM,
+};
 use serde_json::Value;
 
 pub(crate) use holon_tools::builtins::enqueue::*;
@@ -51,6 +54,18 @@ pub(crate) async fn execute(
         crate::types::AdmissionContext::RuntimeOwned,
     );
     message.work_item_id = work_item_id;
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        ENQUEUE_SURFACE_METADATA_KEY.into(),
+        Value::String(ENQUEUE_SURFACE_IN_PROCESS_TOOL.into()),
+    );
+    if let Some(source_turn_id) = state.current_turn_id {
+        metadata.insert(
+            ENQUEUE_SOURCE_TURN_ID_METADATA_KEY.into(),
+            Value::String(source_turn_id),
+        );
+    }
+    message.metadata = Some(Value::Object(metadata));
     runtime.enqueue(message).await?;
     serialize_success(
         NAME,

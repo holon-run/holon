@@ -323,4 +323,24 @@ fn agent_list_filters_and_tree_parse_and_help_distinguish_lineage_from_supervisi
         tree_help.contains("operator mode only") && tree_help.contains("lineage"),
         "unexpected tree help: {tree_help}"
     );
+    let send_help = agent
+        .find_subcommand_mut("send")
+        .expect("agent send subcommand")
+        .render_long_help()
+        .to_string();
+    assert!(
+        send_help.contains("required outside agent mode")
+            && !send_help.contains("configured default agent in operator mode"),
+        "unexpected send help: {send_help}"
+    );
+    let invoke_help = agent
+        .find_subcommand_mut("invoke")
+        .expect("agent invoke subcommand")
+        .render_long_help()
+        .to_string();
+    assert!(
+        invoke_help.contains("required outside agent mode")
+            && !invoke_help.contains("configured default agent in operator mode"),
+        "unexpected invoke help: {invoke_help}"
+    );
 }

@@ -5816,6 +5816,29 @@ async fn control_target(
     Ok(agent_id)
 }
 
+fn resolve_required_control_caller(
+    command: &str,
+    explicit_from: Option<&str>,
+    caller: Option<&str>,
+) -> Result<String> {
+    let agent_id = match explicit_from.or(caller) {
+        Some(agent) => agent.to_owned(),
+        None => {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                format!(
+                    "{command} requires an agent caller context ({}) or explicit --from <agent_id>; \
+                     to send an operator instruction from a terminal, use `holon prompt [--agent <target>]`",
+                    holon::types::HOLON_CALLER_AGENT_ID_ENV
+                ),
+            )
+            .into());
+        }
+    };
+    holon::types::ids::validate_agent_id_format(&agent_id)?;
+    Ok(agent_id)
+}
+
 fn control_caller_context() -> Result<(Option<AgentInvocationContext>, AuthorityClass)> {
     use holon::types::{
         ids::validate_agent_id_format, HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV,
@@ -6715,10 +6738,11 @@ async fn handle_agent_send(
     let caller_id = invocation_context
         .as_ref()
         .map(|ctx| ctx.caller_agent_id.clone());
+    let sender_agent_id =
+        resolve_required_control_caller("holon agent send", from.as_deref(), caller_id.as_deref())?;
     let message = read_cli_text_input(message, stdin, "message")?;
     holon::types::ids::validate_agent_id_format(&target_agent_id)?;
     let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
-    let sender_agent_id = control_target(&client, from.as_deref(), caller_id.as_deref()).await?;
     let receipt = client
         .send_agent_message(
             &sender_agent_id,
@@ -6792,6 +6816,11 @@ async fn handle_agent_invoke(
         )
         .into());
     }
+    let caller_agent_id = resolve_required_control_caller(
+        "holon agent invoke",
+        from.as_deref(),
+        caller_id.as_deref(),
+    )?;
     let initial_message = read_cli_text_input(message, stdin, "message")?;
     let target = if new_subagent {
         let model = model.as_deref().map(parse_invoke_model_spec).transpose()?;
@@ -6836,7 +6865,6 @@ async fn handle_agent_invoke(
         }
     };
     let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
-    let caller_agent_id = control_target(&client, from.as_deref(), caller_id.as_deref()).await?;
     let receipt = client
         .invoke_agent(
             &caller_agent_id,
