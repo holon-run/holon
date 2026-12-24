@@ -260,6 +260,74 @@ fn validate_active_builder(connection: &Connection, state: Option<&AgentState>) 
     Ok(())
 }
 
+/// Fast canonical freshness check for an already-resident `ResidentEpisodes`
+/// snapshot during same-owner `CoverageMiss` preparation (#5810). Avoids
+/// scanning and decoding `context_episode_anchors.payload_json` when the
+/// resident window still covers `recent_limit`, all resident anchor IDs remain
+/// present (no out-of-band turn-deletion removal), and no newer finalized
+/// episode exists outside the resident set.
+pub(crate) fn verify_resident_episodes_current_in(
+    connection: &Connection,
+    scope: &EpisodeMemoryLoadScope,
+    state: &AgentState,
+    episodes: &crate::runtime::resident_state::ResidentEpisodes,
+    recent_limit: usize,
+) -> Result<Option<crate::runtime::resident_state::ResidentEpisodes>> {
+    if !episodes.belongs_to(&scope.agent_id, scope.identity_incarnation) {
+        return Ok(None);
+    }
+    if episodes.selected(recent_limit).is_err() && !episodes.is_exhaustive() {
+        return Ok(None);
+    }
+    validate_active_builder(connection, Some(state))?;
+    let _continuity = load_continuity_binding(connection, scope)?;
+    let ids: Vec<&String> = episodes.resident_ids().collect();
+    if !ids.is_empty() {
+        let placeholders = (2..=ids.len() + 1)
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT COUNT(*) FROM context_episode_anchors
+             WHERE agent_id = ?1 AND episode_id IN ({placeholders})"
+        );
+        let mut params_vec = Vec::with_capacity(ids.len() + 1);
+        params_vec.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+        for id in &ids {
+            params_vec.push(rusqlite::types::Value::Text((*id).clone()));
+        }
+        let surviving: usize =
+            connection.query_row(&sql, rusqlite::params_from_iter(params_vec), |row| {
+                row.get::<_, usize>(0)
+            })?;
+        if surviving != ids.len() {
+            return Ok(None);
+        }
+    }
+    let latest_finalized: Option<String> = connection
+        .query_row(
+            "SELECT r.finalized_episode_id
+             FROM episode_memory_results r
+             JOIN context_episode_anchors e
+               ON e.agent_id = r.agent_id AND e.episode_id = r.finalized_episode_id
+             WHERE r.agent_id = ?1
+               AND r.identity_incarnation = ?2
+               AND r.phase_version = 'post_dispatch_memory/v1'
+               AND r.finalized_episode_id IS NOT NULL
+             ORDER BY r.rowid DESC
+             LIMIT 1",
+            params![scope.agent_id, i64::try_from(scope.identity_incarnation)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(latest_id) = latest_finalized {
+        if episodes.get(&latest_id).is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(episodes.with_expanded_exhaustive_limit(recent_limit)))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct EpisodeContinuityRoots {
     work_item_ids: BTreeSet<String>,

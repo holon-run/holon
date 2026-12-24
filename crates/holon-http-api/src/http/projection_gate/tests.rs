@@ -758,3 +758,101 @@ async fn waiters_receive_stale_bytes_when_leader_fails_retryably() {
         }
     }
 }
+
+#[tokio::test]
+async fn agent_state_and_runtime_status_serve_bounded_stale_without_caching_ready_or_masking_reconciliation(
+) {
+    tokio::time::pause();
+    let gate = ProjectionGate::new_with_stale_max_age(
+        4,
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+    );
+    for key in [
+        ProjectionKey::AgentStateEpoch {
+            agent_id: "agent-1".into(),
+            incarnation: 1,
+            identity_revision: 1,
+        },
+        ProjectionKey::RuntimeStatus,
+    ] {
+        let builds = AtomicUsize::new(0);
+        let first = gate
+            .run(key.clone(), || async {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Bytes::from_static(b"cut-1"))
+            })
+            .await
+            .unwrap();
+        let second = gate
+            .run(key.clone(), || async {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Bytes::from_static(b"cut-2"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(first, Bytes::from_static(b"cut-1"));
+        assert_eq!(
+            second,
+            Bytes::from_static(b"cut-2"),
+            "{key:?} must not TTL-cache Ready entries across healthy calls"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Transient runtime_db_busy falls back to bounded stale bytes.
+        let busy = ProjectionFailure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: json!({
+                "error": "runtime db busy",
+                "code": "runtime_db_busy",
+                "retryable": true,
+            }),
+        };
+        match gate.run(key.clone(), || async { Err(busy) }).await {
+            Err(ProjectionGateError::StaleServed(bytes)) => {
+                assert_eq!(bytes, Bytes::from_static(b"cut-2"));
+            }
+            other => panic!("expected StaleServed for {key:?}, got {other:?}"),
+        }
+
+        // Identity-change/rename reconciliation must never be masked by stale bytes.
+        let reconciling = ProjectionFailure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: json!({
+                "error": "reconciling",
+                "code": "agent_reconciliation_pending",
+                "retryable": true,
+            }),
+        };
+        match gate.run(key.clone(), || async { Err(reconciling) }).await {
+            Err(ProjectionGateError::Build(actual)) => {
+                assert_eq!(actual.error_code(), Some("agent_reconciliation_pending"));
+            }
+            other => panic!("reconciliation must surface directly, got {other:?}"),
+        }
+    }
+
+    // Bumping identity_revision or incarnation must not reuse the prior epoch's stale cut.
+    let next_revision_key = ProjectionKey::AgentStateEpoch {
+        agent_id: "agent-1".into(),
+        incarnation: 1,
+        identity_revision: 2,
+    };
+    assert!(matches!(
+        gate.run(next_revision_key, || async {
+            Err(service_unavailable_failure())
+        })
+        .await,
+        Err(ProjectionGateError::Build(_))
+    ));
+
+    // Sustained saturation beyond stale_max_age expires the fallback and surfaces 503 honestly.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert!(matches!(
+        gate.run(ProjectionKey::RuntimeStatus, || async {
+            Err(service_unavailable_failure())
+        })
+        .await,
+        Err(ProjectionGateError::Build(_))
+    ));
+}

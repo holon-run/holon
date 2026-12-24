@@ -36,14 +36,36 @@ pub(crate) enum ProjectionKey {
     Subagents(String, String),
     AgentProjectionSnapshot(String, String),
     AgentState(String),
+    AgentStateEpoch {
+        agent_id: String,
+        incarnation: u64,
+        identity_revision: u64,
+    },
+    RuntimeStatus,
 }
 
 impl ProjectionKey {
     fn allows_stale_fallback(&self) -> bool {
         matches!(
             self,
-            Self::AgentsRosterSnapshot(_) | Self::AgentProjectionSnapshot(_, _)
+            Self::AgentsRosterSnapshot(_)
+                | Self::AgentProjectionSnapshot(_, _)
+                | Self::AgentStateEpoch { .. }
+                | Self::RuntimeStatus
         )
+    }
+
+    fn caches_ready_entry(&self) -> bool {
+        !matches!(
+            self,
+            Self::AgentState(_) | Self::AgentStateEpoch { .. } | Self::RuntimeStatus
+        )
+    }
+
+    fn allows_stale_fallback_for(&self, failure: &ProjectionFailure) -> bool {
+        self.allows_stale_fallback()
+            && is_retryable_service_unavailable(failure)
+            && failure.error_code() != Some("agent_reconciliation_pending")
     }
 }
 
@@ -282,12 +304,13 @@ impl ProjectionGate {
     /// Model controls must not be overwritten by a cached pre-mutation snapshot.
     pub(crate) fn invalidate_agent(&self, agent_id: &str) {
         let affected = |key: &ProjectionKey| match key {
-            ProjectionKey::AgentState(id) | ProjectionKey::AgentProjectionSnapshot(id, _) => {
-                id == agent_id
-            }
+            ProjectionKey::AgentState(id)
+            | ProjectionKey::AgentStateEpoch { agent_id: id, .. }
+            | ProjectionKey::AgentProjectionSnapshot(id, _) => id == agent_id,
             ProjectionKey::AgentsList(_)
             | ProjectionKey::AgentsRosterSnapshot(_)
-            | ProjectionKey::Subagents(_, _) => true,
+            | ProjectionKey::Subagents(_, _)
+            | ProjectionKey::RuntimeStatus => true,
         };
         let mut state = self.state.lock().expect("projection gate lock poisoned");
         state.stale.retain(|key, _| !affected(key));
@@ -407,8 +430,9 @@ impl<'a> LeaderGuard<'a> {
                     diagnostics::record_projection_gate_stale_expired_by(
                         (before - state.stale.len()) as u64,
                     );
-                    // State shares only in-flight results: each later request
-                    // captures a new cut or returns the typed unavailable failure.
+                    // State and RuntimeStatus share only in-flight results:
+                    // each later healthy request builds a fresh cut while
+                    // retaining a bounded stale fallback for transient bursts.
                     if self.key.allows_stale_fallback() {
                         state.stale.insert(
                             self.key.clone(),
@@ -418,7 +442,7 @@ impl<'a> LeaderGuard<'a> {
                             },
                         );
                     }
-                    if !matches!(self.key, ProjectionKey::AgentState(_)) {
+                    if self.key.caches_ready_entry() {
                         state.entries.insert(
                             self.key.clone(),
                             Entry::Ready {
@@ -435,10 +459,11 @@ impl<'a> LeaderGuard<'a> {
                     state.entries.remove(&self.key);
                     // Bind fallback to this terminal decision, never to a
                     // later cache generation observed by an awakened waiter.
-                    match (self.key.allows_stale_fallback()
-                        && is_retryable_service_unavailable(&failure))
-                    .then(|| state.fresh_stale_bytes(&self.key, self.gate.stale_max_age))
-                    .flatten()
+                    match self
+                        .key
+                        .allows_stale_fallback_for(&failure)
+                        .then(|| state.fresh_stale_bytes(&self.key, self.gate.stale_max_age))
+                        .flatten()
                     {
                         Some(bytes) => Err(ProjectionGateError::StaleServed(bytes)),
                         None => Err(ProjectionGateError::Build(failure)),

@@ -183,45 +183,88 @@ pub async fn runtime_decision_local_onnx_preset_cancel(
 pub async fn runtime_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let runtime_service = state
-        .runtime_service
-        .as_ref()
-        .ok_or_else(|| service_unavailable("runtime service metadata is unavailable"))?;
-    let agents = state
-        .host
-        .public_agent_activity_snapshots()
-        .await
-        .map_err(error_response)?;
-    let mut activity = crate::daemon::activity_from_snapshots(&agents);
-    // Live per-boot counters next to the snapshot-derived activity (#4711).
-    let (quarantined_agents, quarantined_omitted) = state.host.quarantined_agent_activity().await;
-    activity.quarantined_agent_count = quarantined_agents.len();
-    activity.quarantined_agents = quarantined_agents;
-    activity.quarantined_agents_omitted = quarantined_omitted;
-    activity.needs_attention_deletion_count = state
-        .host
-        .runtime_db()
-        .agent_deletions()
-        .count_needs_attention()
-        .map_err(error_response)?;
-    let last_failure = agents
-        .into_iter()
-        .filter_map(|agent| agent.last_runtime_failure)
-        .max_by(|left, right| left.occurred_at.cmp(&right.occurred_at));
-    let (startup_surface, runtime_surface) = runtime_surfaces(&state);
-    let protection = state.host.runtime_db().protection_status();
-    let mut response = apply_runtime_db_protection(
-        runtime_service.status_response(activity, last_failure, startup_surface, runtime_surface),
-        protection,
-    );
-    if let Ok(exclusive) = state.host.mcp_exclusive_source_diagnostics().await {
-        if !exclusive.is_empty() {
-            response.exclusive_event_sources = Some(exclusive);
-        }
+) -> AxumResponse {
+    let started_at = std::time::Instant::now();
+    if let Err(error) = authorize_control(&headers, &state) {
+        return authentication_error_response(error).into_response();
     }
-    Ok(Json(response))
+    if state.runtime_service.is_none() {
+        return service_unavailable("runtime service metadata is unavailable").into_response();
+    }
+    let budget = super::projection_gate::DEFAULT_BUILD_BUDGET;
+    let deadline = tokio::time::Instant::now() + budget;
+    let gate = state.projection_gate.clone();
+    let build_state = Arc::clone(&state);
+    let result = gate
+        .run_owned(
+            super::projection_gate::ProjectionKey::RuntimeStatus,
+            deadline,
+            budget,
+            move |context| async move {
+                let runtime_service = build_state.runtime_service.as_ref().ok_or_else(|| {
+                    super::projection_gate::ProjectionFailure::from(service_unavailable(
+                        "runtime service metadata is unavailable",
+                    ))
+                })?;
+                let agents = build_state
+                    .host
+                    .public_agent_activity_snapshots()
+                    .await
+                    .map_err(error_response)
+                    .map_err(super::projection_gate::ProjectionFailure::from)?;
+                let mut activity = crate::daemon::activity_from_snapshots(&agents);
+                // Live per-boot counters next to the snapshot-derived activity (#4711).
+                let (quarantined_agents, quarantined_omitted) =
+                    build_state.host.quarantined_agent_activity().await;
+                activity.quarantined_agent_count = quarantined_agents.len();
+                activity.quarantined_agents = quarantined_agents;
+                activity.quarantined_agents_omitted = quarantined_omitted;
+                let count_state = Arc::clone(&build_state);
+                let needs_attention_deletion_count = context
+                    .blocking(move |scope| {
+                        let db = count_state.host.runtime_db().with_read_scope(scope);
+                        db.agent_deletions()
+                            .count_needs_attention()
+                            .map_err(error_response)
+                            .map_err(super::projection_gate::ProjectionFailure::from)
+                    })
+                    .await??;
+                activity.needs_attention_deletion_count = needs_attention_deletion_count;
+                let last_failure = agents
+                    .into_iter()
+                    .filter_map(|agent| agent.last_runtime_failure)
+                    .max_by(|left, right| left.occurred_at.cmp(&right.occurred_at));
+                let (startup_surface, runtime_surface) = runtime_surfaces(&build_state);
+                let protection = build_state.host.runtime_db().protection_status();
+                let mut response = apply_runtime_db_protection(
+                    runtime_service.status_response(
+                        activity,
+                        last_failure,
+                        startup_surface,
+                        runtime_surface,
+                    ),
+                    protection,
+                );
+                if let Ok(exclusive) = build_state.host.mcp_exclusive_source_diagnostics().await {
+                    if !exclusive.is_empty() {
+                        response.exclusive_event_sources = Some(exclusive);
+                    }
+                }
+                let bytes = serde_json::to_vec(&response)
+                    .map(axum::body::Bytes::from)
+                    .map_err(|error| error_response(anyhow::Error::from(error)))
+                    .map_err(super::projection_gate::ProjectionFailure::from)?;
+                Ok(bytes)
+            },
+        )
+        .await;
+    match result {
+        Ok(bytes) => super::traced_json_bytes("/control/runtime/status", started_at, bytes),
+        Err(super::projection_gate::ProjectionGateError::StaleServed(bytes)) => {
+            super::traced_json_bytes_with_stale_marker("/control/runtime/status", started_at, bytes)
+        }
+        Err(error) => super::projection_gate_error_response("/control/runtime/status", error),
+    }
 }
 
 /// Unauthenticated liveness/readiness probe for the listen-first startup

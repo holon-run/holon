@@ -168,6 +168,57 @@ pub(super) fn load_tx(
     Ok(result)
 }
 
+/// Incremental `CoverageMiss` Work observation: reads `work_item_id` from
+/// resident `Message` records when present and reuses existing Work
+/// observations from `base`, querying SQLite only for newly referenced IDs.
+pub(super) fn load_incremental_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    base: &ResidentInputEvidence,
+    mandatory: &BTreeSet<Key>,
+    sources: &BTreeSet<String>,
+) -> Result<BTreeMap<String, ExecutionWorkObservation>> {
+    let base_records = base.records_map();
+    let base_work = &base.coverage().execution.work_items;
+    let mut ids = mandatory
+        .iter()
+        .filter(|x| x.family == Family::WorkExecution)
+        .map(|x| x.id.clone())
+        .collect::<BTreeSet<_>>();
+    for id in sources {
+        if let Some(record) = base_records.get(&Key::new(Family::Message, id)) {
+            if let PreparedInputEvidence::Message(message) = &record.record {
+                if let Some(work) = &message.work_item_id {
+                    ids.insert(work.clone());
+                }
+            }
+            continue;
+        }
+        let work: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(payload_json,'$.work_item_id') FROM messages
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3
+               AND input_evidence_revision IS NOT NULL",
+                params![scope.agent_id, scope.identity_incarnation, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(work) = work {
+            ids.insert(work);
+        }
+    }
+    let mut result = BTreeMap::new();
+    for id in ids {
+        if let Some(existing) = base_work.get(&id) {
+            result.insert(id, existing.clone());
+        } else if let Some(value) = canonical_observation(tx, scope, &id)? {
+            result.insert(id, value);
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn register_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

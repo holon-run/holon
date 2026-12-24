@@ -230,6 +230,9 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             None
         };
         delta.query_advance = Some(Arc::new(CommittedInputQueryAdvance {
+            write_seq_advance: crate::runtime_db::evidence_cache::take_tx_write_seq_advance(
+                &self.scope.agent_id,
+            ),
             scope: self.scope,
             base_cursor: self.base_cursor,
             cursor,
@@ -248,6 +251,7 @@ pub(crate) struct CommittedInputQueryAdvance {
     cursor: u64,
     born: BTreeMap<Key, Option<NativeInputBirth>>,
     publication: Option<CommittedInputQueryPublication>,
+    write_seq_advance: Option<((u64, u64), (u64, u64))>,
 }
 
 #[derive(Debug)]
@@ -259,6 +263,18 @@ struct CommittedInputQueryPublication {
 impl CommittedInputQueryAdvance {
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
         &self.scope
+    }
+
+    pub(crate) fn base_cursor(&self) -> u64 {
+        self.base_cursor
+    }
+
+    pub(crate) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    pub(crate) fn write_seq_advance(&self) -> Option<((u64, u64), (u64, u64))> {
+        self.write_seq_advance
     }
 
     #[cfg(test)]

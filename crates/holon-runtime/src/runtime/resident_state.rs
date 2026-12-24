@@ -139,6 +139,26 @@ impl ResidentEpisodes {
         limit <= self.limit
     }
 
+    pub(crate) fn is_exhaustive(&self) -> bool {
+        self.is_exhaustive
+    }
+
+    pub(crate) fn resident_ids(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.by_id.keys()
+    }
+
+    /// When `is_exhaustive` is true (`!has_more`), all canonical episodes in
+    /// the scope are already resident, so expanding `limit` requires no SQL
+    /// scan once canonical existence is verified.
+    pub(crate) fn with_expanded_exhaustive_limit(&self, limit: usize) -> Self {
+        let mut next = self.clone();
+        if next.is_exhaustive && limit > next.limit {
+            next.limit = limit;
+            next.order_and_bound();
+        }
+        next
+    }
+
     pub(crate) fn selected(&self, limit: usize) -> Result<Vec<Arc<ContextEpisodeRecord>>> {
         ensure!(
             self.covers(limit),

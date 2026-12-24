@@ -20,6 +20,40 @@ impl RuntimeHost {
         db: &RuntimeDb,
         handle: &Handle,
     ) -> std::result::Result<AgentStateReadProjection, PublicAgentError> {
+        for attempt in 0..2 {
+            match self.operator_agent_state_projection_scoped_once(
+                agent_id,
+                task_limit,
+                timer_limit,
+                db,
+                handle,
+            ) {
+                Ok(projection) => return Ok(projection),
+                Err(PublicAgentError::Runtime(error))
+                    if attempt == 0
+                        && error
+                            .downcast_ref::<crate::runtime_db::RuntimeDbRetryableError>()
+                            .is_some_and(|retry| {
+                                retry.operation() == "cold observer publication"
+                            }) =>
+                {
+                    db.check_read_scope().map_err(PublicAgentError::Runtime)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("bounded cold-to-loaded state projection retry loop")
+    }
+
+    fn operator_agent_state_projection_scoped_once(
+        &self,
+        agent_id: &str,
+        task_limit: usize,
+        timer_limit: usize,
+        db: &RuntimeDb,
+        handle: &Handle,
+    ) -> std::result::Result<AgentStateReadProjection, PublicAgentError> {
         db.check_read_scope().map_err(PublicAgentError::Runtime)?;
         let runtime = handle
             .block_on(self.try_get_loaded_runtime_scoped(agent_id, db))

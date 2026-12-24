@@ -250,12 +250,32 @@ impl RuntimeHandle {
         db: &RuntimeDb,
         _handle: &Handle,
     ) -> Result<crate::host::AgentStateReadProjection> {
+        const STATE_PUBLICATION_CONVERGE_WAIT: std::time::Duration =
+            std::time::Duration::from_millis(120);
+        const STATE_PUBLICATION_CONVERGE_STEP: std::time::Duration =
+            std::time::Duration::from_millis(15);
+
         db.check_read_scope()?;
         anyhow::ensure!(
             timer_limit <= resident_scheduling::SCHEDULING_HISTORY_WINDOW,
             resident_scheduling::SchedulingReadError::NeedsHistory
         );
-        let projection = self.operator_state_observation(db, task_limit, timer_limit)?;
+        let deadline = std::time::Instant::now() + STATE_PUBLICATION_CONVERGE_WAIT;
+        let projection = loop {
+            match self.operator_state_observation(db, task_limit, timer_limit) {
+                Ok(projection) => break projection,
+                Err(error) => {
+                    if self.inner.mutation_owner.has_published_identity_mismatch()
+                        || !Self::observer_publication_window(&error)
+                        || std::time::Instant::now() + STATE_PUBLICATION_CONVERGE_STEP > deadline
+                    {
+                        return Err(error);
+                    }
+                    db.check_read_scope()?;
+                    std::thread::sleep(STATE_PUBLICATION_CONVERGE_STEP);
+                }
+            }
+        };
         db.check_read_scope()?;
         Ok(projection)
     }

@@ -410,6 +410,205 @@ pub(crate) fn load_input_with_scheduling_for_source_tx(
     )
 }
 
+/// Incremental `CoverageMiss` read (#5810): reuses verified resident
+/// `Episodes`, `Scheduling`, and `ResidentInputEvidence` metadata/records for
+/// the same `(agent_id, identity_incarnation, owner_epoch)` while loading only
+/// uncovered window/root deltas from `VersionedEvidenceCache` and SQLite.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_incremental_input_with_scheduling_for_source_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    state: &AgentState,
+    base_inputs: Option<&ResidentInputEvidence>,
+    base_episodes: Option<&ResidentEpisodes>,
+    base_scheduling: Option<
+        &std::sync::Arc<crate::runtime::resident_scheduling::ResidentSchedulingDomain>,
+    >,
+    request: &InputEvidenceLoadRequest,
+    recent_episode_limit: usize,
+    budget: &InputEvidenceBudgetLedger,
+    scheduling_capture: &crate::runtime::resident_scheduling::SchedulingCaptureRequest,
+    liveness: ScopeLiveness,
+    source: super::input_evidence_snapshot::InputPreparationSource,
+) -> Result<PreparedInputRead> {
+    use rusqlite::OptionalExtension as _;
+
+    let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+    let facts = scope_read.facts();
+    validate_preparation_scope(facts, scope, state, liveness)?;
+    let scheduling_request = scheduling_capture::PreparedSchedulingRequest::new(
+        scope,
+        Some(scheduling_capture),
+        request.record_limit,
+        request.byte_limit,
+        budget,
+    )?;
+    let queue_timer = attribution::INPUT_PREPARE_QUEUE.start();
+    let pending_read = prepare_pending_queue_read_tx(tx, scope, budget)?;
+    ensure!(
+        pending_read.count == state.pending,
+        "input preparation canonical pending queue differs from State: canonical={}, published={}",
+        pending_read.count,
+        state.pending
+    );
+    drop(queue_timer);
+
+    let episode_scope = EpisodeMemoryLoadScope {
+        agent_id: scope.agent_id.clone(),
+        identity_incarnation: scope.identity_incarnation,
+    };
+    let episode_timer = attribution::INPUT_PREPARE_EPISODES.start();
+    let reused_episodes = if !liveness.allows_deleting_recovery() {
+        base_episodes
+            .map(|episodes| {
+                super::episode_snapshot::verify_resident_episodes_current_in(
+                    tx,
+                    &episode_scope,
+                    state,
+                    episodes,
+                    recent_episode_limit,
+                )
+            })
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let episodes = match reused_episodes {
+        Some(episodes) => episodes,
+        None => {
+            let current = if liveness.allows_deleting_recovery() {
+                super::episode_snapshot::load_episode_memory_for_input_recovery_in(
+                    tx,
+                    &episode_scope,
+                    recent_episode_limit,
+                )?
+            } else {
+                load_episode_memory_snapshot_in(tx, &episode_scope, recent_episode_limit, None)?
+            }
+            .require_current()?;
+            ensure!(
+                facts.identity.as_ref() == Some(&current.identity)
+                    && facts.state.as_deref() == current.state.as_ref()
+                    && facts.control_revision == current.control_revision,
+                "prepared Episode domain does not share canonical read view"
+            );
+            ResidentEpisodes::bootstrap(
+                &scope.agent_id,
+                scope.identity_incarnation,
+                recent_episode_limit,
+                !current.has_more,
+                current.episodes,
+            )?
+        }
+    };
+    drop(episode_timer);
+
+    let queue_posture = pending_read.posture;
+    let queue = Some(pending_read.read_queue()?);
+    let mut request = request.borrowed();
+
+    let scheduling_timer = attribution::INPUT_PREPARE_SCHEDULING.start();
+    let reused_scheduling = match base_scheduling {
+        Some(sched) if sched.scope() == scope => {
+            let current_cov_json: Option<String> = tx
+                .query_row(
+                    "SELECT coverage_json FROM scheduling_domain_current WHERE agent_id = ?1",
+                    [&scope.agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match current_cov_json {
+                Some(raw)
+                    if serde_json::from_str::<
+                        crate::runtime::resident_scheduling::SchedulingCoverage,
+                    >(&raw)
+                    .ok()
+                    .as_ref()
+                        == Some(sched.coverage()) =>
+                {
+                    sched
+                        .pending_wake_input_roots(scheduling_capture)
+                        .ok()
+                        .map(|roots| (std::sync::Arc::clone(sched), roots))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let scheduling = match reused_scheduling {
+        Some((sched, input_roots)) => {
+            for key in &input_roots {
+                request.insert_admitted_root(key.family, &key.id)?;
+            }
+            sched
+        }
+        None => {
+            let loaded = super::scheduling_snapshot::load_scheduling_with_context_scope_tx(
+                tx,
+                scope,
+                &scheduling_request.request,
+                budget,
+                liveness,
+                &scope_read,
+            )?
+            .require_current()?;
+            ensure!(
+                loaded.facts.identity == facts.identity
+                    && loaded.facts.state == facts.state
+                    && loaded.facts.control_revision == facts.control_revision,
+                "Scheduling preparation canonical view differs"
+            );
+            for key in &loaded.input_roots {
+                request.insert_admitted_root(key.family, &key.id)?;
+            }
+            std::sync::Arc::new(loaded.resident)
+        }
+    };
+    drop(scheduling_timer);
+
+    let prepared =
+        super::input_evidence_snapshot::load_input_evidence_incremental_with_scope_read_tx(
+            tx,
+            scope,
+            base_inputs,
+            request,
+            liveness,
+            scope_read,
+            Some(source),
+        )?;
+    let input = match prepared {
+        InputEvidenceBootstrapSnapshot::Current(input) => input,
+        InputEvidenceBootstrapSnapshot::Retired {
+            requested_scope,
+            current_identity,
+        } => {
+            return Err(
+                anyhow::Error::from(InputEvidenceSnapshotError::RetiredScope).context(format!(
+                    "input preparation scope {:?} retired; current identity {:?}",
+                    requested_scope, current_identity
+                )),
+            );
+        }
+    };
+    Ok(PreparedInputRead {
+        facts: input.facts,
+        episodes,
+        inputs: input.resident,
+        pending: Vec::new(),
+        queue,
+        queue_posture,
+        scheduler_events: liveness
+            .allows_deleting_recovery()
+            .then(|| super::current_query::SchedulerEventFacts::read(tx, &scope.agent_id))
+            .transpose()?,
+        work: None,
+        tasks: None,
+        scheduling,
+    })
+}
+
 pub(crate) fn prepare_scheduling_for_input_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

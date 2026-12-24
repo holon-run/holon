@@ -378,7 +378,19 @@ pub async fn agent_state(
     if let Err(error) = authorize_remote_access(&headers, &state) {
         return authentication_error_response(error).into_response();
     }
-    let key = ProjectionKey::AgentState(agent_id.clone());
+    let key = match state.host.agent_identity_record(&agent_id) {
+        Ok(Some(identity))
+            if identity.status == crate::types::AgentRegistryStatus::Active
+                && identity.incarnation > 0 =>
+        {
+            ProjectionKey::AgentStateEpoch {
+                agent_id: agent_id.clone(),
+                incarnation: identity.incarnation,
+                identity_revision: identity.revision,
+            }
+        }
+        _ => ProjectionKey::AgentState(agent_id.clone()),
+    };
     let budget = super::projection_gate::DEFAULT_BUILD_BUDGET;
     let deadline = tokio::time::Instant::now() + budget;
     let gate = state.projection_gate.clone();
@@ -395,6 +407,13 @@ pub async fn agent_state(
         .await;
     match result {
         Ok(bytes) => traced_json_bytes("/agents/{agent_id}/state", started_at, bytes),
+        Err(super::projection_gate::ProjectionGateError::StaleServed(bytes)) => {
+            super::traced_json_bytes_with_stale_marker(
+                "/agents/{agent_id}/state",
+                started_at,
+                bytes,
+            )
+        }
         Err(error) => projection_gate_error_response("/agents/{agent_id}/state", error),
     }
 }

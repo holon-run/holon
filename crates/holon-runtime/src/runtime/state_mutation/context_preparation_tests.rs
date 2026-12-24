@@ -291,3 +291,56 @@ async fn ordinary_scheduler_capture_excludes_prepared_context_history() -> Resul
     assert!(mutation.capture_input_evidence()?.lookup(&key)?.is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn same_owner_window_expansion_attributes_coverage_miss_not_owner_change() -> Result<()> {
+    fn stage_count(name: &str) -> u64 {
+        crate::diagnostics::attribution::snapshot()
+            .into_iter()
+            .find(|stage| stage.name == name)
+            .map(|stage| stage.count)
+            .unwrap_or(0)
+    }
+
+    let (_home, runtime) = fixture();
+    let mut mutation = runtime.begin_mutation().await?;
+    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
+    let mut expanded = InputEvidenceLoadRequest {
+        query: None,
+        windows: vec![InputWindowRequest {
+            selector: InputWindowSelector::GlobalTurns,
+            limit: 8,
+        }],
+        mandatory_roots: Default::default(),
+        interrupted_sources: Default::default(),
+        selected_completion_brief_ids: Default::default(),
+        record_limit,
+        byte_limit,
+    };
+    super::super::scheduler::include_scheduler_brief_window(&mut expanded.windows);
+
+    let coverage_before = stage_count("db.input.prepare.source.coverage_miss");
+    mutation.prepare_owner_input_request(&expanded, 2).await?;
+    assert!(
+        stage_count("db.input.prepare.source.coverage_miss") >= coverage_before + 1,
+        "same-owner window expansion must record coverage_miss"
+    );
+
+    // Simulating an inherited input_evidence prepared under an older owner_epoch
+    // must record owner_change when a new request misses coverage.
+    let current_epoch = mutation.reservations[mutation.primary_index].owner_epoch();
+    let inherited = Arc::new(
+        (**mutation.input_evidence.as_ref().unwrap())
+            .clone()
+            .with_owner_epoch(current_epoch.saturating_add(99)),
+    );
+    mutation.input_evidence = Some(inherited);
+    expanded.windows[0].limit = 10;
+    let owner_before = stage_count("db.input.prepare.source.owner_change");
+    mutation.prepare_owner_input_request(&expanded, 2).await?;
+    assert!(
+        stage_count("db.input.prepare.source.owner_change") >= owner_before + 1,
+        "mismatched owner_epoch must record owner_change"
+    );
+    Ok(())
+}
