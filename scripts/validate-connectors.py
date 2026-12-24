@@ -46,11 +46,14 @@ CATALOG = ROOT / "connectors"
 FORMAT_VERSION = 1
 CONNECTOR_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-ALLOWED_ROOT_FILES = {"connector.schema.json", "index.schema.json", "README.md"}
+ALLOWED_ROOT_FILES = {"connector.schema.json", "index.schema.json", "categories.json", "README.md"}
 COMMON_MANIFEST_KEYS = {
-    "formatVersion", "id", "version", "name", "summary", "description",
+    "formatVersion", "id", "version", "name", "summary", "categories", "description",
     "protocol", "icon", "requires",
 }
+CATEGORY_SLUG = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+MAX_CATEGORIES = 3
+MAX_CATEGORY_LEN = 32
 OPENAPI_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "apiSchema", "auth"}
 MCP_STDIO_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {
     "transport", "command", "args", "config", "credentials", "permissions",
@@ -462,7 +465,118 @@ def validate_permissions(permissions, location: str, *, allowed=KNOWN_PERMISSION
         fail(location, f"permissions must equal {sorted(exact)}")
 
 
-def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
+def validate_category_slug(value, location: str, field: str) -> str:
+    if not isinstance(value, str) or isinstance(value, bool):
+        fail(location, f"{field} must be a string")
+    if (not value or len(value) > MAX_CATEGORY_LEN
+            or not value.isascii() or not CATEGORY_SLUG.fullmatch(value)):
+        fail(
+            location,
+            f"invalid category slug {value!r} (expected 1-{MAX_CATEGORY_LEN} ASCII chars "
+            f"matching {CATEGORY_SLUG.pattern})",
+        )
+    return value
+
+
+def validate_categories_list(
+    raw,
+    location: str,
+    *,
+    field: str = "categories",
+    allowed_slugs: set[str] | None = None,
+) -> list[str]:
+    if not isinstance(raw, list):
+        fail(location, f"{field} must be a non-empty list of 1 to {MAX_CATEGORIES} distinct category slugs")
+    if not 1 <= len(raw) <= MAX_CATEGORIES:
+        fail(location, f"{field} must contain 1 to {MAX_CATEGORIES} category slugs")
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw):
+        slug = validate_category_slug(item, location, f"{field}[{index}]")
+        if slug in seen:
+            fail(location, f"duplicate category slug in {field}: {slug}")
+        if allowed_slugs is not None and slug not in allowed_slugs:
+            fail(
+                location,
+                f"unregistered category slug {slug!r} in {field} "
+                f"(must be defined in connectors/categories.json)",
+            )
+        seen.add(slug)
+        result.append(slug)
+    return result
+
+
+def load_and_validate_categories_registry(
+    catalog: Path = CATALOG,
+    connector_ids: set[str] | None = None,
+) -> dict:
+    path = catalog / "categories.json"
+    location = "connectors/categories.json"
+    if path.is_symlink() or not path.is_file():
+        fail(str(path), "categories.json is required")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        fail(location, f"categories.json must be valid UTF-8 JSON: {error}")
+    if not isinstance(document, dict):
+        fail(location, "categories.json must be a JSON object")
+    if set(document) != {"schema", "categories", "defaults"}:
+        fail(location, "categories.json must contain only schema, categories, and defaults")
+    if type(document["schema"]) is not int or document["schema"] != 1:
+        fail(location, "categories.json schema must be integer 1")
+    raw_categories = document["categories"]
+    if not isinstance(raw_categories, list) or not raw_categories:
+        fail(location, "categories must be a non-empty array")
+    categories: list[dict] = []
+    slug_set: set[str] = set()
+    labels_by_slug: dict[str, dict[str, str]] = {}
+    for index, entry in enumerate(raw_categories):
+        entry_loc = f"{location}: categories[{index}]"
+        if not isinstance(entry, dict) or set(entry) != {"slug", "labels"}:
+            fail(entry_loc, "category entry must contain only slug and labels")
+        slug = validate_category_slug(entry["slug"], entry_loc, "slug")
+        if slug in slug_set:
+            fail(entry_loc, f"duplicate category slug: {slug}")
+        raw_labels = entry["labels"]
+        if not isinstance(raw_labels, dict) or set(raw_labels) != {"en", "zh-CN"}:
+            fail(entry_loc, "labels must contain only 'en' and 'zh-CN'")
+        en_label = require_text(raw_labels["en"], entry_loc, "labels.en")
+        zh_label = require_text(raw_labels["zh-CN"], entry_loc, "labels.zh-CN")
+        slug_set.add(slug)
+        labels = {"en": en_label, "zh-CN": zh_label}
+        labels_by_slug[slug] = labels
+        categories.append({"slug": slug, "labels": labels})
+    raw_defaults = document["defaults"]
+    if not isinstance(raw_defaults, dict):
+        fail(location, "defaults must be an object mapping connector ids to category slug lists")
+    defaults: dict[str, list[str]] = {}
+    for connector_id, raw_list in raw_defaults.items():
+        if not isinstance(connector_id, str) or not CONNECTOR_ID.fullmatch(connector_id):
+            fail(location, f"invalid connector id in defaults: {connector_id!r}")
+        if connector_ids is not None and connector_id not in connector_ids:
+            fail(location, f"dangling connector id in defaults: {connector_id!r}")
+        defaults[connector_id] = validate_categories_list(
+            raw_list,
+            location,
+            field=f"defaults.{connector_id}",
+            allowed_slugs=slug_set,
+        )
+    return {
+        "schema": 1,
+        "categories": categories,
+        "slug_set": slug_set,
+        "labels_by_slug": labels_by_slug,
+        "defaults": defaults,
+    }
+
+
+def validate_manifest(
+    manifest: dict,
+    connector_id: str,
+    version: str,
+    *,
+    allowed_categories: set[str] | None = None,
+) -> None:
     location = f"connectors/{connector_id}/{version}/connector.yaml"
     if not isinstance(manifest, dict):
         fail(location, "manifest must be a mapping")
@@ -524,6 +638,13 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
         fail(location, "version must be a stable three-part number")
     require_text(manifest["name"], location, "name")
     require_text(manifest["summary"], location, "summary")
+    if "categories" in manifest:
+        validate_categories_list(
+            manifest["categories"],
+            location,
+            field="categories",
+            allowed_slugs=allowed_categories,
+        )
     if protocol == "openapi3":
         require_text(manifest["baseUrl"], location, "baseUrl")
         if not BASE_URL.match(manifest["baseUrl"]):
@@ -781,7 +902,13 @@ def validate_openrpc_schema(raw_bytes: bytes, base_url: str, location: str) -> d
     return document
 
 
-def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> dict:
+def validate_version_dir(
+    version_dir: Path,
+    connector_id: str,
+    version: str,
+    *,
+    allowed_categories: set[str] | None = None,
+) -> dict:
     location = f"connectors/{connector_id}/{version}"
     if not VERSION.match(version):
         fail(location, "directory name must be a stable three-part version")
@@ -789,7 +916,12 @@ def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> 
     if manifest_path.is_symlink() or not manifest_path.is_file():
         fail(location, "missing non-symlink connector.yaml")
     manifest = YAML.parse_file(manifest_path)
-    validate_manifest(manifest, connector_id, version)
+    validate_manifest(
+        manifest,
+        connector_id,
+        version,
+        allowed_categories=allowed_categories,
+    )
     description = manifest.get("description", "README.md")
     api_schema = manifest["apiSchema"] if manifest["protocol"] in {"openapi3", "jsonrpc"} else None
     declared = {"connector.yaml", str(description)}
@@ -824,6 +956,8 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
     schema_path = catalog / "connector.schema.json"
     if not schema_path.is_file():
         fail(str(schema_path), "connector.schema.json is required")
+    categories_registry = load_and_validate_categories_registry(catalog)
+    allowed_categories = categories_registry["slug_set"]
     connectors = {}
     for entry in sorted(catalog.iterdir()):
         if entry.name in ALLOWED_ROOT_FILES:
@@ -834,12 +968,19 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
             fail(str(entry), "invalid connector directory id")
         versions = {}
         for version_dir in sorted(entry.iterdir()):
-            versions[version_dir.name] = validate_version_dir(version_dir, entry.name, version_dir.name)
+            versions[version_dir.name] = validate_version_dir(
+                version_dir,
+                entry.name,
+                version_dir.name,
+                allowed_categories=allowed_categories,
+            )
         if not versions:
             fail(str(entry), "connector declares no versions")
         connectors[entry.name] = versions
     if not connectors:
         fail(str(catalog), "connector catalog is empty")
+    # Re-validate defaults against the actual connector id set so dangling ids fail.
+    load_and_validate_categories_registry(catalog, set(connectors))
     for connector_id, versions in connectors.items():
         protocols = {manifest["protocol"] for manifest in versions.values()}
         if len(protocols) > 1:

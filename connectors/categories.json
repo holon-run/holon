@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "categories": [
+    {
+      "slug": "finance",
+      "labels": {
+        "en": "Finance & Markets",
+        "zh-CN": "金融行情"
+      }
+    },
+    {
+      "slug": "blockchain",
+      "labels": {
+        "en": "Blockchain",
+        "zh-CN": "区块链"
+      }
+    },
+    {
+      "slug": "developer-tools",
+      "labels": {
+        "en": "Developer Tools",
+        "zh-CN": "开发工具"
+      }
+    },
+    {
+      "slug": "communication",
+      "labels": {
+        "en": "Communication",
+        "zh-CN": "通讯协作"
+      }
+    },
+    {
+      "slug": "productivity",
+      "labels": {
+        "en": "Productivity",
+        "zh-CN": "办公效率"
+      }
+    },
+    {
+      "slug": "business",
+      "labels": {
+        "en": "Business",
+        "zh-CN": "商业服务"
+      }
+    }
+  ],
+  "defaults": {
+    "agentinbox-email-mcp": ["communication"],
+    "agentinbox-feishu-mcp": ["communication", "productivity"],
+    "agentinbox-github-mcp": ["developer-tools"],
+    "agentinbox-telegram-mcp": ["communication"],
+    "billing": ["business"],
+    "bitget-public": ["finance"],
+    "blockscout": ["blockchain"],
+    "bybit-public": ["finance"],
+    "chainbase": ["blockchain"],
+    "chrome-devtools-mcp": ["developer-tools"],
+    "coinapi": ["finance"],
+    "coingecko": ["finance"],
+    "context7-mcp": ["developer-tools"],
+    "defillama": ["finance", "blockchain"],
+    "defillama-prices": ["finance"],
+    "defillama-yields": ["finance", "blockchain"],
+    "dexscreener": ["finance", "blockchain"],
+    "goldrush-mcp": ["blockchain"],
+    "helius": ["blockchain"],
+    "kraken-public": ["finance"],
+    "kucoin-public": ["finance"],
+    "matrix": ["communication"],
+    "mempool-space": ["blockchain"],
+    "moralis": ["blockchain"],
+    "nodit": ["blockchain"],
+    "playwright-mcp": ["developer-tools"],
+    "slack": ["communication", "productivity"],
+    "upbit-public": ["finance"]
+  }
+}

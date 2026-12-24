@@ -15465,6 +15465,12 @@
           "connectors": {
             "items": {
               "properties": {
+                "categories": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "id": {
                   "type": "string"
                 },

@@ -60,3 +60,49 @@ fn ensure_sync_succeeded_fails_and_names_every_failed_connector() {
     assert!(text.contains("was not found"), "{text}");
     assert!(!text.contains("good"), "{text}");
 }
+
+#[test]
+fn catalog_category_compat_backfills_official_only_and_filters_exact_slug() {
+    let mut official_old_daemon = json!({
+        "origin": "https://holon.run",
+        "connectors": [
+            { "id": "coingecko", "name": "CoinGecko", "protocol": "openapi3", "latest_version": "0.1.0", "summary": "Prices" },
+            { "id": "playwright-mcp", "name": "Playwright MCP", "protocol": "mcp", "latest_version": "0.1.0", "summary": "Browser" },
+            { "id": "uncat", "name": "Uncat", "protocol": "openapi3", "latest_version": "1.0.0", "summary": "Plain" }
+        ]
+    });
+    apply_catalog_category_compat_and_filter(&mut official_old_daemon, None);
+    assert_eq!(
+        official_old_daemon["connectors"][0]["categories"],
+        json!(["finance"])
+    );
+    assert_eq!(
+        official_old_daemon["connectors"][1]["categories"],
+        json!(["developer-tools"])
+    );
+    assert!(official_old_daemon["connectors"][2]
+        .get("categories")
+        .is_none());
+
+    // Exact filter on already-fetched data selects matching row only.
+    let mut filtered = official_old_daemon.clone();
+    apply_catalog_category_compat_and_filter(&mut filtered, Some("developer-tools"));
+    assert_eq!(filtered["connectors"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["connectors"][0]["id"], "playwright-mcp");
+
+    // Human-readable text output displays categories cleanly.
+    let text = render_catalog_text(&filtered);
+    assert!(text.contains("playwright-mcp"), "{text}");
+    assert!(text.contains("[categories: developer-tools]"), "{text}");
+
+    // Third-party origin with colliding official id (`coingecko`) is never backfilled.
+    let mut third_party = json!({
+        "origin": "https://third-party.example",
+        "connectors": [
+            { "id": "coingecko", "name": "Mirror", "protocol": "openapi3", "latest_version": "1.0.0", "summary": "Mirror" }
+        ]
+    });
+    apply_catalog_category_compat_and_filter(&mut third_party, Some("finance"));
+    assert_eq!(third_party["connectors"], json!([]));
+    assert!(render_catalog_text(&third_party).contains("No matching connector packages."));
+}

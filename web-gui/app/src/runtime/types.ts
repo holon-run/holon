@@ -951,6 +951,7 @@ export interface ConnectorCatalogEntry {
   id: string;
   name: string;
   summary: string;
+  categories?: string[];
   latestVersion: string;
   versions: ConnectorCatalogVersion[];
 }

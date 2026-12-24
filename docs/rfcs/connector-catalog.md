@@ -1,7 +1,7 @@
 ---
 title: RFC: Connector Catalog (Definitions, Validation, Website Publication)
 date: 2026-12-15
-status: accepted (stage 1 of #5351; extended in #5460 for MCP stdio and in #5790 for Remote MCP, GraphQL, and JSON-RPC)
+status: accepted (stage 1 of #5351; extended in #5460 for MCP stdio, #5790 for Remote MCP, GraphQL, and JSON-RPC, and #5806 for business categories and filtering)
 ---
 
 # RFC: Connector Catalog
@@ -167,10 +167,53 @@ keeping the existing index URL and structure (no dual index):
   When every entry in an index is unknown, listing returns an empty list with an
   upgrade notice; requesting or installing an unsupported `id` fails explicitly
   with zero downloads, launches, credential sends, or protocol fallbacks.
-  Malformed top-level/common structure, missing/invalid discriminators,
-  duplicate ids, mixed transports on one `id`, and invalid known branches still
-  fail. The validator, website generator, manifests, locks, and install checks
-  do not relax validation.
+  malformed known branches still fail. The validator, website generator,
+  manifests, locks, and install checks do not relax validation.
+
+## Business categories and filtering (#5806)
+
+Issue [#5806](https://github.com/holon-run/holon/issues/5806) (Option A) adds
+use-case classification and filtering across the catalog contract, bilingual
+website, runtime/HTTP/CLI, and Web GUI without introducing a second index,
+hierarchy, database, or user-managed tag store:
+
+- **Open string array with controlled official vocabulary**: `formatVersion: 1`
+  manifests across all five protocol branches and `schema: 1` index
+  `connectors[]` entries gain an optional `categories` array (1–3 distinct
+  strings, 1–32 ASCII chars matching `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`;
+  `null`, empty arrays, duplicates, invalid items, and implicit coercions are
+  rejected). `categories` is never repeated on `versions[]` entries, never
+  written into `package-lock.json`, and never used for permissions, trust, or
+  execution decisions. Manifest integrity remains pinned by raw-byte SHA-256.
+- **Vocabulary maintenance and extension**: `connectors/categories.json` is the
+  single checked-in source of truth for stable category slugs, bilingual
+  (`en` / `zh-CN`) labels, and default official-id mappings, shared at build time
+  by the validator, website generator, Rust runtime, and Web GUI. Expanding the
+  vocabulary requires only adding an entry to `connectors/categories.json`
+  during package review without modifying JSON Schemas. Official validation
+  enforces registered references, unique slugs, and no dangling `defaults` ids;
+  consumers accept any syntactically valid unknown slug as plain text and allow
+  filtering on it without rejecting the package or catalog.
+- **Precedence and official-only fallback**: index generation takes explicit
+  `categories` only from the highest semantic version manifest (matching
+  `name`/`summary`), omitting the field when undeclared and never merging older
+  versions. Installing a pinned older version never requires its manifest
+  categories to match the latest catalog listing. Display consumers prefer
+  explicit `categories`; only when an official-origin (`https://holon.run`)
+  entry omits `categories` do they fall back by `id` to `defaults` in the
+  display model. Third-party catalog origins and custom packages with colliding
+  ids are never backfilled; unmatched entries remain uncategorized and visible
+  under "All". Fallbacks never mutate `/connectors/index.json`, package files,
+  locks, or cached raw payloads.
+- **Publication compatibility boundary**: pre-#5806 clients strictly reject
+  unknown keys on `/connectors/index.json` connector entries (unknown-protocol
+  skipping does not ignore new common keys). Therefore existing published
+  versions remain immutable, the current official `/connectors/index.json`
+  retains its original key set, and the single index URL is preserved. New
+  manifests carrying explicit `categories` are verified in isolated fixtures;
+  maintainers independently choose when to begin publishing explicit
+  `categories` in official manifests once the older-client support window has
+  passed, without temporary CI publication bans.
 
 
 ## Trust boundary

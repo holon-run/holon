@@ -3,13 +3,18 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import i18n from "i18next";
 import "../../../i18n";
 import type {
+  ConnectorCatalog,
   CredentialMutationResult,
   CredentialStoreState,
   RuntimeConnection,
 } from "../../../runtime/types";
-import { clearConnectorCatalogCache } from "./connector-catalog-cache";
+import {
+  clearConnectorCatalogCache,
+  writeCachedConnectorCatalog,
+} from "./connector-catalog-cache";
 import { ConnectorCatalogPanel } from "./ConnectorCatalogPanel";
 
 const connection: RuntimeConnection = {
@@ -1312,5 +1317,302 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.container.textContent).toContain(
       "All connectors in this catalog require a newer Holon release.",
     );
+  });
+
+  it("filters by single-select category intersecting search/protocol, deduplicates multi-tag items, preserves order, and supports unknown valid slugs and zh-CN", async () => {
+    const previousLanguage = i18n.language;
+    onTestFinished(async () => {
+      await i18n.changeLanguage(previousLanguage);
+    });
+    await i18n.changeLanguage("en");
+
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://holon.run",
+        connectors: [
+          {
+            id: "coingecko",
+            name: "CoinGecko",
+            summary: "Market prices",
+            protocol: "openapi3",
+            categories: ["finance"],
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://api.coingecko.com",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+          {
+            id: "defillama",
+            name: "DefiLlama",
+            summary: "TVL and DeFi metrics",
+            protocol: "openapi3",
+            categories: ["finance", "blockchain"],
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://api.llama.fi",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+          {
+            id: "playwright-mcp",
+            name: "Playwright MCP",
+            summary: "Browser automation",
+            protocol: "mcp",
+            categories: ["developer-tools"],
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "mcp",
+                transport: "stdio",
+                base_url: "",
+                auth_type: "",
+                capabilities: ["mcp", "mcp-stdio"],
+                operations: [],
+                command: "npx",
+                args: ["-y", "@playwright/mcp@0.1.0"],
+                permissions: ["tools"],
+              },
+            ],
+          },
+          {
+            id: "future-ai",
+            name: "Future AI",
+            summary: "New future category connector",
+            protocol: "openapi3",
+            categories: ["ai-agents"],
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://ai.example.com",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+          {
+            id: "uncategorized-feed",
+            name: "Uncategorized Feed",
+            summary: "No categories assigned",
+            protocol: "openapi3",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://feed.example.com",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const initialCatalogRequests = panel.requests.filter(
+      (request) => request.url === `${control}/connector-packages/catalog`,
+    ).length;
+    expect(initialCatalogRequests).toBe(1);
+
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    const filterButtons = Array.from(
+      catalogCard.querySelectorAll<HTMLButtonElement>("[data-category-filter]"),
+    );
+    // Only All + categories present in current catalog (business/communication/productivity omitted).
+    expect(filterButtons.map((button) => button.dataset.categoryFilter)).toEqual([
+      "all",
+      "finance",
+      "blockchain",
+      "developer-tools",
+      "ai-agents",
+    ]);
+    expect(filterButtons.map((button) => button.textContent?.trim())).toEqual([
+      "All",
+      "Finance & Markets",
+      "Blockchain",
+      "Developer Tools",
+      "ai-agents",
+    ]);
+
+    const visibleIds = () =>
+      Array.from(catalogCard.querySelectorAll(".connector-catalog-card")).map(
+        (card) => card.querySelector("code")?.textContent,
+      );
+
+    // Default order preserved, no duplicates, uncategorized visible under All.
+    expect(visibleIds()).toEqual([
+      "coingecko",
+      "defillama",
+      "playwright-mcp",
+      "future-ai",
+      "uncategorized-feed",
+    ]);
+
+    // Filter by finance: matches coingecko and defillama once in original order.
+    await act(async () => {
+      catalogCard
+        .querySelector<HTMLButtonElement>('[data-category-filter="finance"]')!
+        .click();
+    });
+    expect(visibleIds()).toEqual(["coingecko", "defillama"]);
+
+    // Filter by blockchain: matches multi-tag defillama too.
+    await act(async () => {
+      catalogCard
+        .querySelector<HTMLButtonElement>('[data-category-filter="blockchain"]')!
+        .click();
+    });
+    expect(visibleIds()).toEqual(["defillama"]);
+
+    // Unknown valid future slug displays raw slug text and filters cleanly.
+    await act(async () => {
+      catalogCard
+        .querySelector<HTMLButtonElement>('[data-category-filter="ai-agents"]')!
+        .click();
+    });
+    expect(visibleIds()).toEqual(["future-ai"]);
+
+    // Intersection with protocol filter producing empty state + Clear filters restores All.
+    await act(async () => {
+      catalogCard
+        .querySelector<HTMLButtonElement>('[data-category-filter="finance"]')!
+        .click();
+    });
+    await panel.select("mcp", catalogCard);
+    expect(visibleIds()).toEqual([]);
+    expect(catalogCard.textContent).toContain("No catalog connectors match the current filter.");
+    await panel.click("Clear filters", catalogCard);
+    expect(visibleIds()).toEqual([
+      "coingecko",
+      "defillama",
+      "playwright-mcp",
+      "future-ai",
+      "uncategorized-feed",
+    ]);
+
+    // Switching language to zh-CN updates category labels without re-fetching.
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+    const zhLabels = Array.from(
+      catalogCard.querySelectorAll<HTMLButtonElement>("[data-category-filter]"),
+    ).map((button) => button.textContent?.trim());
+    expect(zhLabels).toEqual(["全部", "金融行情", "区块链", "开发工具", "ai-agents"]);
+
+    // Filtering and language switch never triggered any additional catalog fetch.
+    expect(
+      panel.requests.filter((request) => request.url === `${control}/connector-packages/catalog`),
+    ).toHaveLength(1);
+  });
+
+  it("backfills official-origin defaults for old servers and old caches without mutating cache or labeling third-party origins", async () => {
+    // Seed an old cached catalog from official origin WITHOUT `categories`.
+    const oldCached: ConnectorCatalog = {
+      origin: "https://holon.run",
+      connectors: [
+        {
+          id: "coingecko",
+          name: "CoinGecko",
+          summary: "Prices",
+          latestVersion: "1.0.0",
+          versions: [
+            {
+              version: "1.0.0",
+              protocol: "openapi3",
+              baseUrl: "https://api.coingecko.com",
+              authType: "none",
+              capabilities: ["http", "openapi3"],
+              operations: [],
+            },
+          ],
+        },
+        {
+          id: "playwright-mcp",
+          name: "Playwright MCP",
+          summary: "Browser",
+          latestVersion: "1.0.0",
+          versions: [
+            {
+              version: "1.0.0",
+              protocol: "mcp",
+              transport: "stdio",
+              baseUrl: "",
+              authType: "",
+              capabilities: ["mcp", "mcp-stdio"],
+              operations: [],
+              command: "npx",
+              args: ["-y", "@playwright/mcp@0.1.0"],
+              permissions: ["tools"],
+            },
+          ],
+        },
+      ],
+    };
+    writeCachedConnectorCatalog(connection.baseUrl, oldCached);
+    const rawBefore = window.localStorage.getItem(
+      `holon.webGui.connectorCatalogCache.v1:${connection.baseUrl}`,
+    );
+
+    const officialPanel = await mountPanel();
+    const officialCard = officialPanel.container.querySelectorAll(".settings-card")[0];
+    expect(
+      officialCard.querySelector('[data-category-filter="finance"]')?.textContent?.trim(),
+    ).toBe("Finance & Markets");
+    expect(
+      officialCard.querySelector('[data-category-filter="developer-tools"]')?.textContent?.trim(),
+    ).toBe("Developer Tools");
+    // Raw cached payload in localStorage must remain untouched (display-only fallback).
+    expect(
+      window.localStorage.getItem(`holon.webGui.connectorCatalogCache.v1:${connection.baseUrl}`),
+    ).toBe(rawBefore);
+
+    // Third-party origin with colliding official id (`coingecko`) must NOT be backfilled.
+    clearConnectorCatalogCache();
+    const thirdPartyPanel = await mountPanel({
+      catalog: {
+        origin: "https://third-party.example",
+        connectors: [
+          {
+            id: "coingecko",
+            name: "Third-Party CoinGecko",
+            summary: "Private mirror",
+            protocol: "openapi3",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://third-party.example/api",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const thirdPartyCard = thirdPartyPanel.container.querySelectorAll(".settings-card")[0];
+    expect(thirdPartyCard.querySelector('[data-category-filter="finance"]')).toBeNull();
+    expect(thirdPartyCard.querySelector(".connector-card-categories")).toBeNull();
+    expect(thirdPartyCard.textContent).toContain("Third-Party CoinGecko");
   });
 });

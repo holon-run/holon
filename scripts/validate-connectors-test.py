@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for the connector catalog validator and YAML subset parser."""
 
+import json
 import runpy
 import shutil
 import subprocess
@@ -20,6 +21,23 @@ YAML = runpy.run_path(str(HERE / "yaml_subset.py"))
 def copy_catalog(target: Path) -> Path:
     shutil.copytree(REPO / "connectors", target / "connectors")
     return target / "connectors"
+
+
+TEST_CATEGORIES_JSON = json.dumps(
+    {
+        "schema": 1,
+        "categories": [
+            {"slug": "finance", "labels": {"en": "Finance & Markets", "zh-CN": "金融行情"}},
+            {"slug": "blockchain", "labels": {"en": "Blockchain", "zh-CN": "区块链"}},
+            {"slug": "developer-tools", "labels": {"en": "Developer Tools", "zh-CN": "开发工具"}},
+            {"slug": "communication", "labels": {"en": "Communication", "zh-CN": "通讯协作"}},
+            {"slug": "productivity", "labels": {"en": "Productivity", "zh-CN": "办公效率"}},
+            {"slug": "business", "labels": {"en": "Business", "zh-CN": "商业服务"}},
+        ],
+        "defaults": {},
+    },
+    indent=2,
+) + "\n"
 
 
 def write(path: Path, text: str) -> Path:
@@ -265,6 +283,7 @@ class CatalogValidationTests(unittest.TestCase):
     def test_accepts_a_minimal_catalog(self) -> None:
         catalog = self.root / "connectors"
         write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "categories.json", TEST_CATEGORIES_JSON)
         write(catalog / "billing/1.0.0/connector.yaml", MANIFEST)
         write(catalog / "billing/1.0.0/README.md", DESCRIPTION)
         write(catalog / "billing/1.0.0/openapi.yaml", OPENAPI)
@@ -314,6 +333,7 @@ class CatalogValidationTests(unittest.TestCase):
         if catalog.exists():
             shutil.rmtree(catalog)
         write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "categories.json", TEST_CATEGORIES_JSON)
         write(catalog / "billing/1.0.0/connector.yaml", MANIFEST)
         write(catalog / "billing/1.0.0/README.md", DESCRIPTION)
         write(catalog / "billing/1.0.0/openapi.yaml", OPENAPI)
@@ -407,6 +427,7 @@ class CatalogValidationTests(unittest.TestCase):
     def test_rejects_empty_catalog_and_root_files(self) -> None:
         catalog = self.root / "connectors"
         write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "categories.json", TEST_CATEGORIES_JSON)
         self.assert_rejected(catalog, "catalog is empty")
         catalog = self.prepare()
         write(catalog / "loose.yaml", "a: b\n")
@@ -433,6 +454,7 @@ class McpCatalogValidationTests(unittest.TestCase):
         if catalog.exists():
             shutil.rmtree(catalog)
         write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "categories.json", TEST_CATEGORIES_JSON)
         write(catalog / "demo-mcp/1.0.0/connector.yaml", manifest)
         write(catalog / "demo-mcp/1.0.0/README.md", DESCRIPTION)
         return catalog
@@ -867,6 +889,7 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
     def make_five_protocol_catalog(self) -> Path:
         catalog = self.root / "catalog"
         write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "categories.json", TEST_CATEGORIES_JSON)
         write(catalog / "billing/1.0.0/connector.yaml", MANIFEST)
         write(catalog / "billing/1.0.0/README.md", DESCRIPTION)
         write(catalog / "billing/1.0.0/openapi.yaml", OPENAPI)
@@ -996,6 +1019,100 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
         )
         write(catalog / "future-mcp/1.0.0/README.md", DESCRIPTION)
         self.assert_rejected(catalog, "unsupported transport 'future_transport'")
+
+    def test_official_catalog_categories_cover_every_checked_in_connector(self) -> None:
+        connectors = VALIDATOR["validate_catalog"](REPO / "connectors")
+        registry = VALIDATOR["load_and_validate_categories_registry"](
+            REPO / "connectors", set(connectors)
+        )
+        self.assertEqual(
+            [item["slug"] for item in registry["categories"]],
+            [
+                "finance",
+                "blockchain",
+                "developer-tools",
+                "communication",
+                "productivity",
+                "business",
+            ],
+        )
+        self.assertEqual(set(registry["defaults"]), set(connectors))
+        self.assertEqual(registry["defaults"]["coingecko"], ["finance"])
+        self.assertEqual(registry["defaults"]["playwright-mcp"], ["developer-tools"])
+        self.assertEqual(registry["defaults"]["agentinbox-email-mcp"], ["communication"])
+
+    def test_validates_explicit_categories_across_all_five_protocols_and_rejects_invalid(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        # Add explicit categories across all 5 protocol branches (single and multi-category).
+        branch_categories = {
+            "billing/1.0.0/connector.yaml": "categories:\n  - business\n  - finance\n",
+            "demo-mcp/1.0.0/connector.yaml": "categories:\n  - developer-tools\n",
+            "demo-remote-mcp/1.0.0/connector.yaml": "categories:\n  - communication\n  - productivity\n",
+            "demo-graphql/1.0.0/connector.yaml": "categories:\n  - blockchain\n  - finance\n",
+            "demo-jsonrpc/1.0.0/connector.yaml": "categories:\n  - blockchain\n  - developer-tools\n  - finance\n",
+        }
+        for rel, cat_block in branch_categories.items():
+            path = catalog / rel
+            path.write_text(path.read_text(encoding="utf-8") + cat_block, encoding="utf-8")
+        VALIDATOR["validate_catalog"](catalog)
+
+        # Unregistered slug in official catalog must fail build/validation.
+        billing_path = catalog / "billing/1.0.0/connector.yaml"
+        write(billing_path, MANIFEST + "categories:\n  - ai-agents\n")
+        self.assert_rejected(catalog, "unregistered category slug 'ai-agents'")
+
+        # Invalid category shapes and values must be rejected.
+        invalid_cases = [
+            ("categories: null\n", "non-empty list"),
+            ("categories: []\n", "non-empty list"),
+            ("categories:\n", "non-empty list"),
+            ("categories: finance\n", "non-empty list"),
+            ("categories:\n  - finance\n  - finance\n", "duplicate category slug"),
+            ("categories:\n  - finance\n  - blockchain\n  - business\n  - productivity\n", "1 to 3"),
+            ("categories:\n  - Finance\n", "invalid category slug"),
+            ("categories:\n  - dev_tools\n", "invalid category slug"),
+            ("categories:\n  - 1finance\n", "invalid category slug"),
+            ("categories:\n  - a--b\n", "invalid category slug"),
+            ("categories:\n  - " + ("a" * 33) + "\n", "invalid category slug"),
+        ]
+        for cat_block, pattern in invalid_cases:
+            with self.subTest(cat_block=cat_block):
+                write(billing_path, MANIFEST + cat_block)
+                self.assert_rejected(catalog, pattern)
+
+        # Forbidden manifest fields are still rejected alongside valid categories.
+        write(billing_path, MANIFEST + "categories:\n  - finance\nscript: evil.sh\n")
+        self.assert_rejected(catalog, "must not declare command, script")
+
+    def test_validates_categories_registry_integrity_and_dangling_ids(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        registry_path = catalog / "categories.json"
+
+        # Dangling default id must fail.
+        bad = json.loads(TEST_CATEGORIES_JSON)
+        bad["defaults"]["nonexistent-connector"] = ["finance"]
+        write(registry_path, json.dumps(bad) + "\n")
+        self.assert_rejected(catalog, "dangling connector id")
+
+        # Unregistered slug in defaults must fail.
+        bad = json.loads(TEST_CATEGORIES_JSON)
+        bad["defaults"]["billing"] = ["unregistered-slug"]
+        write(registry_path, json.dumps(bad) + "\n")
+        self.assert_rejected(catalog, "unregistered category slug")
+
+        # Duplicate slug in vocabulary must fail.
+        bad = json.loads(TEST_CATEGORIES_JSON)
+        bad["categories"].append({"slug": "finance", "labels": {"en": "Dup", "zh-CN": "重复"}})
+        write(registry_path, json.dumps(bad) + "\n")
+        self.assert_rejected(catalog, "duplicate category slug")
+
+        # Non-string / implicit coercion / null / duplicate in defaults must fail.
+        for invalid_value in (None, [], [123], [True], ["finance", "finance"], ["finance", "blockchain", "business", "productivity"]):
+            with self.subTest(invalid_value=invalid_value):
+                bad = json.loads(TEST_CATEGORIES_JSON)
+                bad["defaults"]["billing"] = invalid_value
+                write(registry_path, json.dumps(bad) + "\n")
+                self.assert_rejected(catalog, "categories|slug|1 to 3|string")
 
 
 if __name__ == "__main__":

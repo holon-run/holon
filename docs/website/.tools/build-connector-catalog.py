@@ -222,13 +222,16 @@ def read_catalog(repo: Path, sha: str) -> dict:
             entry["sourcePath"] = f"connectors/{connector_id}/{version}"
             versions.append(entry)
         latest = manifests[versions[-1]["version"]]
-        connectors.append({
+        connector_entry = {
             "id": connector_id,
             "name": latest["name"],
             "summary": latest["summary"],
             "protocol": protocol,
             "versions": versions,
-        })
+        }
+        if "categories" in latest:
+            connector_entry["categories"] = list(latest["categories"])
+        connectors.append(connector_entry)
     if not connectors:
         raise ValueError("official connector catalog is empty")
     if not any(connector["protocol"] == "openapi3" for connector in connectors):
@@ -249,7 +252,51 @@ def _connector_branch_key(connector: dict) -> str:
     return protocol
 
 
-def render_directory(catalog: dict, locale: str) -> str:
+def effective_categories(connector: dict, registry: dict | None) -> list[str]:
+    """Resolve display categories: explicit latest manifest wins over official default."""
+    explicit = connector.get("categories")
+    if isinstance(explicit, list) and explicit:
+        return list(explicit)
+    if registry is None:
+        return []
+    return list(registry["defaults"].get(connector["id"], []))
+
+
+def category_label(slug: str, registry: dict | None, locale: str) -> str:
+    if registry is not None:
+        labels = registry["labels_by_slug"].get(slug)
+        if labels:
+            return labels["zh-CN" if locale == "zh-CN" else "en"]
+    return slug
+
+
+def available_categories(connectors: list[dict], registry: dict | None) -> list[str]:
+    present: set[str] = set()
+    for connector in connectors:
+        present.update(effective_categories(connector, registry))
+    ordered: list[str] = []
+    if registry is not None:
+        for item in registry["categories"]:
+            slug = item["slug"]
+            if slug in present:
+                ordered.append(slug)
+                present.remove(slug)
+    ordered.extend(sorted(present))
+    return ordered
+
+
+def render_category_badges(categories: list[str], registry: dict | None, locale: str) -> str:
+    if not categories:
+        return ""
+    tags = "".join(
+        f'<span class="connector-category" data-category-slug="{escape(slug)}">'
+        f'{escape(category_label(slug, registry, locale))}</span>'
+        for slug in categories
+    )
+    return f'<div class="connector-categories">{tags}</div>'
+
+
+def render_directory(catalog: dict, locale: str, registry: dict | None = None) -> str:
     zh = locale == "zh-CN"
     base = "/zh-CN" if zh else ""
     title = "连接器目录" if zh else "Connector Catalog"
@@ -257,13 +304,6 @@ def render_directory(catalog: dict, locale: str) -> str:
                "Discover installable service connectors and fetch versioned, fixed resources.")
     notice = ("这是构建快照，不是实时注册表。安装前请检查目标地址、认证方式与所需客户端能力；目录只分发声明式数据，不含可执行代码或凭据。" if zh else
               "This is a build snapshot, not a live registry. Review the target, authentication, and required client capabilities before installing. The catalog distributes declarative data only: no executable code, no credentials.")
-    result = [
-        "---\n"
-        f'title: {json.dumps(title, ensure_ascii=False)}\n'
-        f'summary: {json.dumps(summary, ensure_ascii=False)}\n---\n',
-        '<div class="connector-directory">',
-        f'<h1>{title}</h1><p>{escape(summary)}</p>',
-    ]
     connectors = catalog["connectors"]
     branch_labels = [
         ("openapi3", "OpenAPI", "OpenAPI"),
@@ -273,11 +313,58 @@ def render_directory(catalog: dict, locale: str) -> str:
         ("jsonrpc", "JSON-RPC", "JSON-RPC"),
     ]
     sections = [
-        (en_label, zh_label, [c for c in connectors if _connector_branch_key(c) == branch_key])
+        (branch_key, en_label, zh_label, [c for c in connectors if _connector_branch_key(c) == branch_key])
         for branch_key, en_label, zh_label in branch_labels
     ]
-    sections = [(en_label, zh_label, entries) for en_label, zh_label, entries in sections if entries]
-    for en_label, zh_label, entries in sections:
+    sections = [(bk, en_label, zh_label, entries) for bk, en_label, zh_label, entries in sections if entries]
+    categories_present = available_categories(connectors, registry)
+    category_buttons = [
+        f'<button type="button" class="connector-filter-btn" data-connector-category="all" aria-pressed="true">'
+        f'{"全部" if zh else "All"} <span>{len(connectors)}</span></button>'
+    ]
+    for slug in categories_present:
+        count = sum(1 for c in connectors if slug in effective_categories(c, registry))
+        label = category_label(slug, registry, locale)
+        category_buttons.append(
+            f'<button type="button" class="connector-filter-btn" data-connector-category="{escape(slug)}" aria-pressed="false">'
+            f'{escape(label)} <span>{count}</span></button>'
+        )
+    protocol_select = ""
+    if len(sections) > 1:
+        options = [f'<option value="all">{"全部协议" if zh else "All protocols"}</option>']
+        for branch_key, en_label, zh_label, _entries in sections:
+            options.append(
+                f'<option value="{escape(branch_key)}">{escape(zh_label if zh else en_label)}</option>'
+            )
+        protocol_select = (
+            '<div class="connector-branch-filter" data-branch-wrap hidden>'
+            f'<label for="connector-branch-select">{"协议" if zh else "Protocol"}</label>'
+            '<select id="connector-branch-select" data-branch-filter>'
+            + "".join(options)
+            + '</select></div>'
+        )
+    result = [
+        "---\n"
+        f'title: {json.dumps(title, ensure_ascii=False)}\n'
+        f'summary: {json.dumps(summary, ensure_ascii=False)}\n---\n',
+        '<div class="connector-directory">',
+        f'<h1>{title}</h1><p>{escape(summary)}</p>',
+        '<div class="connector-toolbar">'
+        '<div class="connector-controls">'
+        '<div class="connector-search" data-connector-search hidden>'
+        f'<label for="connector-query">{"搜索连接器" if zh else "Search connectors"}</label>'
+        f'<input id="connector-query" type="search" placeholder="{"搜索名称、ID、简介或分类…" if zh else "Search names, IDs, summaries, or categories…"}" '
+        'autocomplete="off" aria-controls="connector-catalog"></div>'
+        f'{protocol_select}'
+        '</div>'
+        f'<div class="connector-filters" role="group" aria-label="{"连接器分类" if zh else "Connector categories"}" data-connector-category-filters>'
+        + "".join(category_buttons)
+        + '</div></div>',
+        '<p class="connector-results" role="status" data-connector-results hidden></p>',
+        '<div class="connector-catalog" id="connector-catalog">',
+    ]
+    for branch_key, en_label, zh_label, entries in sections:
+        result.append(f'<section class="connector-section" data-connector-section="{escape(branch_key)}">')
         if len(sections) > 1:
             heading = f'{zh_label} 连接器' if zh else f'{en_label} connectors'
             result.append(f'<h2 class="connector-protocol">{escape(heading)}</h2>')
@@ -285,28 +372,55 @@ def render_directory(catalog: dict, locale: str) -> str:
         for connector in entries:
             href = f'{base}/connectors/{connector["id"]}/'
             versions = ", ".join(version["version"] for version in connector["versions"])
+            cats = effective_categories(connector, registry)
+            cat_attr = " ".join(cats)
+            cat_labels = " ".join(category_label(slug, registry, locale) for slug in cats)
+            search_blob = " ".join(
+                part for part in (
+                    connector["id"],
+                    connector["name"],
+                    connector["summary"],
+                    connector["protocol"],
+                    branch_key,
+                    cat_attr,
+                    cat_labels,
+                ) if part
+            )
+            badges_html = render_category_badges(cats, registry, locale)
             result.append(
-                '<li class="connector-entry">'
+                f'<li class="connector-entry" data-connector-id="{escape(connector["id"])}" '
+                f'data-branch="{escape(branch_key)}" '
+                f'data-connector-categories="{escape(cat_attr)}" '
+                f'data-connector-search="{escape(search_blob)}">'
                 f'<h2><a href="{href}">{escape(connector["name"])}</a></h2>'
+                f'{badges_html}'
                 f'<p>{escape(connector["summary"])}</p>'
                 f'<p class="connector-meta"><code>{escape(connector["id"])}</code> · '
                 f'{"版本" if zh else "versions"}: {escape(versions)}</p></li>'
             )
         result.append('</ul>')
+        result.append('</section>')
     result.extend([
+        '</div>',
+        '<div class="connector-empty" data-connector-empty hidden>'
+        f'<p>{"没有符合当前筛选条件的连接器。" if zh else "No connectors match the current filters."}</p>'
+        f'<button type="button" class="connector-clear-btn" data-connector-clear>'
+        f'{"清除筛选" if zh else "Clear filters"}</button></div>',
         '<p><a href="/connectors/index.json">/connectors/index.json</a> · '
         f'<a href="{GITHUB}/tree/{catalog["source"]["sha"]}/connectors">{"目录源码" if zh else "Catalog source"}</a> · '
         f'<code>{catalog["source"]["sha"]}</code></p>',
         f'<p class="connector-note">{escape(notice)}</p>',
-        '</div>\n',
+        '</div>\n<script src="/assets/connector-catalog.js" defer></script>\n',
     ])
     return "\n\n".join(result)
 
 
-def render_detail(catalog: dict, connector: dict, locale: str) -> str:
+def render_detail(catalog: dict, connector: dict, locale: str, registry: dict | None = None) -> str:
     zh = locale == "zh-CN"
     base = "/zh-CN" if zh else ""
     title = f'{connector["name"]} · {"连接器" if zh else "Connector"}'
+    cats = effective_categories(connector, registry)
+    badges_html = render_category_badges(cats, registry, locale)
     result = [
         "---\n"
         f'title: {json.dumps(title, ensure_ascii=False)}\n'
@@ -317,6 +431,8 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
         f'<p>{escape(connector["summary"])}</p>',
         f'<p class="connector-meta"><code>{escape(connector["id"])}</code></p>',
     ]
+    if badges_html:
+        result.append(badges_html)
     for version in connector["versions"]:
         capabilities = '</code> <code>'.join(
             escape(capability) for capability in version["requires"]["capabilities"]
@@ -479,16 +595,24 @@ def build(repo: Path, output: Path, sha: str):
     if output == connectors_source or connectors_source in output.parents:
         raise ValueError("output must not replace connector sources")
     catalog = read_catalog(repo, sha)
+    categories_registry = VALIDATOR.load_and_validate_categories_registry(
+        repo / "connectors",
+        {entry["id"] for entry in catalog["connectors"]},
+    )
     content = output
     for locale in ("en", "zh-CN"):
         prefix = content / "zh-CN" if locale == "zh-CN" else content
         directory = prefix / "connectors"
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "README.md").write_text(render_directory(catalog, locale), encoding="utf-8")
+        (directory / "README.md").write_text(
+            render_directory(catalog, locale, categories_registry), encoding="utf-8"
+        )
         for connector in display_connectors(catalog):
             detail = directory / connector["id"]
             detail.mkdir(exist_ok=True)
-            (detail / "README.md").write_text(render_detail(catalog, connector, locale), encoding="utf-8")
+            (detail / "README.md").write_text(
+                render_detail(catalog, connector, locale, categories_registry), encoding="utf-8"
+            )
     data = content / "connectors"
     (data / "index.json").write_text(
         json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

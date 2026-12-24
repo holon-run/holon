@@ -224,7 +224,7 @@ async fn run(
                 json || output == holon::cli::DocsOutputFormat::Json,
             )
         }
-        Commands::Config { command } => handle_config_command(command).await,
+        Commands::Config { command } => handle_config_command(command, json).await,
         Commands::Run {
             text,
             authority_class,
@@ -8197,7 +8197,7 @@ async fn get_json(config: &AppConfig, path: &str) -> Result<serde_json::Value> {
     client.get_json(path).await
 }
 
-async fn handle_config_command(command: ConfigCommands) -> Result<()> {
+async fn handle_config_command(command: ConfigCommands, json: bool) -> Result<()> {
     warn_legacy_acp_config(&config_file_path());
     match command {
         ConfigCommands::Get { key } => config_get_command(key).await,
@@ -8220,7 +8220,7 @@ async fn handle_config_command(command: ConfigCommands) -> Result<()> {
         ConfigCommands::Credentials { offline, command } => {
             config_credentials::handle(offline, command).await
         }
-        ConfigCommands::Connector { command } => config_mcp::handle(command).await,
+        ConfigCommands::Connector { command } => config_mcp::handle(command, json).await,
         ConfigCommands::Models { command } => handle_config_models_command(command).await,
         ConfigCommands::ModelProviders { command } => {
             handle_config_model_providers_command(command).await

@@ -66,6 +66,9 @@ for (const prefix of ["", "/zh-CN"]) {
   const directory = await fetchRoute(`${prefix}/connectors/`);
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
+  assert.ok(directoryText.includes("data-connector-category-filters"), `${prefix}: directory page renders category filters`);
+  assert.ok(directoryText.includes('data-connector-category="all"'), `${prefix}: directory page includes All category filter`);
+  assert.ok(directoryText.includes("connector-catalog.js"), `${prefix}: directory page loads catalog filter script`);
   assert.ok(!directoryText.includes("connector-detail"), `${prefix}: directory must not render detail markup`);
   for (const connector of index.connectors) {
     const detail = await fetchRoute(`${prefix}/connectors/${connector.id}/`);
@@ -73,6 +76,7 @@ for (const prefix of ["", "/zh-CN"]) {
     // Strong detail-page assertions: the routing must not degrade to the
     // directory page (which also lists ids and versions).
     assert.ok(detailText.includes('class="connector-detail"'), `${prefix}: detail page renders detail markup`);
+    assert.ok(detailText.includes("connector-categories"), `${prefix}: ${connector.id} detail renders category tags`);
     assert.ok(detailText.includes("connector-facts"), `${prefix}: detail page lists connector facts`);
     for (const version of connector.versions) {
       assert.ok(detailText.includes(version.version),

@@ -835,6 +835,7 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
       id: connector.id,
       name: connector.name,
       summary: connector.summary,
+      ...(connector.categories?.length ? { categories: connector.categories } : {}),
       latestVersion: connector.latest_version,
       versions: (connector.versions ?? []).map((version) => ({
         version: version.version,

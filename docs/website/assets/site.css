@@ -3179,3 +3179,132 @@ article:has(.blog-article-layout) {
 .home-page .home-mobile h2 {
   font-size: 0.88rem;
 }
+
+/* Connector catalog categories and filtering */
+.connector-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  margin: 1.25rem 0;
+}
+
+.connector-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.85rem;
+}
+
+.connector-search {
+  flex: 1 1 18rem;
+  max-width: 32rem;
+}
+
+.connector-search label,
+.connector-branch-filter label {
+  display: block;
+  margin-bottom: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 650;
+}
+
+.connector-search input,
+.connector-branch-filter select {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.68rem 0.9rem;
+  border: 1px solid rgba(16, 35, 63, 0.12);
+  border-radius: 10px;
+  background: #f4f7fc;
+  color: inherit;
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.connector-branch-filter {
+  min-width: 11rem;
+}
+
+.connector-search input:focus,
+.connector-branch-filter select:focus {
+  background: #fff;
+}
+
+.connector-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.connector-filter-btn {
+  padding: 0.45rem 0.8rem;
+  border: 1px solid rgba(16, 35, 63, 0.12);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted, #5a6a7b);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.connector-filter-btn:hover {
+  background: var(--surface-alt, #f7fafc);
+}
+
+.connector-filter-btn[aria-pressed="true"] {
+  border-color: rgba(36, 79, 146, 0.25);
+  background: #edf3ff;
+  color: #244f92;
+  font-weight: 650;
+}
+
+.connector-filter-btn span {
+  margin-left: 0.2rem;
+  font-size: 0.72rem;
+  opacity: 0.8;
+}
+
+.connector-results {
+  margin: 0.75rem 0 1rem;
+  color: var(--muted, #5a6a7b);
+  font-size: 0.82rem;
+}
+
+.connector-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.35rem 0 0.6rem;
+}
+
+.connector-category {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: #edf3ff;
+  color: #244f92;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.connector-empty {
+  padding: 1.5rem 1rem;
+  border: 1px dashed rgba(16, 35, 63, 0.16);
+  border-radius: 12px;
+  text-align: center;
+  margin: 1.25rem 0;
+}
+
+.connector-clear-btn {
+  margin-top: 0.5rem;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid rgba(36, 79, 146, 0.28);
+  border-radius: 8px;
+  background: #fff;
+  color: #244f92;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}

@@ -10,24 +10,69 @@
 use anyhow::{bail, Result};
 use holon::{
     cli::{
-        ConfigConnectorCommands, ConnectorBindingTarget, ConnectorPackageSourceArg,
-        ConnectorSessionScope,
+        resolve_json_output, ConfigConnectorCommands, ConnectorBindingTarget,
+        ConnectorCatalogOutputFormat, ConnectorPackageSourceArg, ConnectorSessionScope,
     },
     client::LocalClient,
     config::{
         AppConfig, ConnectorInstanceConfigFile, ConnectorPackageSource,
         ConnectorTransportConfigFile, McpEventBindingConfigFile, McpSessionScope,
     },
+    mcp::packages::{
+        is_official_catalog_origin, official_default_categories, validate_category_slug,
+    },
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use url::Url;
 
-pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
+pub(super) async fn handle(command: ConfigConnectorCommands, json: bool) -> Result<()> {
     // Fail closed on a malformed ambient caller context before any request
     // leaves this process; the declaration itself never authorizes.
     let caller = super::control_caller()?;
-    let client = LocalClient::new(AppConfig::load()?)?.with_caller_agent_id(caller)?;
+    let client = LocalClient::new(AppConfig::load()?)?.with_caller_agent_id(caller.clone())?;
+    if let ConfigConnectorCommands::Catalog {
+        id,
+        category,
+        output,
+    } = command
+    {
+        let resolved_output = resolve_json_output(json, output)?;
+        if let Some(id) = id.as_deref() {
+            super::mcp::validate_segment(id, "connector package id")?;
+        }
+        if let Some(category) = category.as_deref() {
+            validate_category_slug(category)?;
+        }
+        let mut path = "/control/connector-packages/catalog".to_owned();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(id) = id.as_deref() {
+            query.append_pair("id", id);
+        }
+        if let Some(category) = category.as_deref() {
+            query.append_pair("category", category);
+        }
+        let encoded = query.finish();
+        if !encoded.is_empty() {
+            path = format!("{path}?{encoded}");
+        }
+        let mut response = client.get_control_json(&path).await?;
+        apply_catalog_category_compat_and_filter(&mut response, category.as_deref());
+        let use_json = match resolved_output {
+            ConnectorCatalogOutputFormat::Json => true,
+            ConnectorCatalogOutputFormat::Text => false,
+            ConnectorCatalogOutputFormat::Auto => {
+                caller.is_some() || !std::io::stdout().is_terminal()
+            }
+        };
+        if use_json {
+            super::print_json(&response)?;
+        } else {
+            print!("{}", render_catalog_text(&response));
+        }
+        return Ok(());
+    }
     let is_sync = matches!(command, ConfigConnectorCommands::Sync { .. });
     let response = forward(&client, command).await?;
     super::print_json(&response)?;
@@ -35,6 +80,88 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
         ensure_sync_succeeded(&response)?;
     }
     Ok(())
+}
+
+/// Apply display-only official fallback categories when talking to an older
+/// daemon that omits `categories`, and apply exact `--category` filtering on
+/// the already-fetched list without issuing any extra network request.
+fn apply_catalog_category_compat_and_filter(response: &mut Value, category: Option<&str>) {
+    let official_origin = response
+        .get("origin")
+        .and_then(Value::as_str)
+        .is_some_and(is_official_catalog_origin);
+    let Some(connectors) = response.get_mut("connectors").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if official_origin {
+        for row in connectors.iter_mut() {
+            let Some(obj) = row.as_object_mut() else {
+                continue;
+            };
+            let has_categories = obj
+                .get("categories")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+            if !has_categories {
+                if let Some(id) = obj.get("id").and_then(Value::as_str) {
+                    let fallback = official_default_categories(id);
+                    if !fallback.is_empty() {
+                        obj.insert("categories".to_owned(), json!(fallback));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(slug) = category {
+        connectors.retain(|row| {
+            row.get("categories")
+                .and_then(Value::as_array)
+                .is_some_and(|cats| cats.iter().any(|c| c.as_str() == Some(slug)))
+        });
+    }
+}
+
+fn render_catalog_text(response: &Value) -> String {
+    let mut out = String::new();
+    if let Some(origin) = response.get("origin").and_then(Value::as_str) {
+        out.push_str(&format!("Origin: {origin}\n"));
+    }
+    if let Some(notice) = response.get("upgrade_notice").and_then(Value::as_str) {
+        out.push_str(&format!("Notice: {notice}\n"));
+    }
+    let connectors = response
+        .get("connectors")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if connectors.is_empty() {
+        out.push_str("No matching connector packages.\n");
+        return out;
+    }
+    for row in connectors {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = row.get("name").and_then(Value::as_str).unwrap_or(id);
+        let protocol = row.get("protocol").and_then(Value::as_str).unwrap_or("");
+        let latest = row
+            .get("latest_version")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let summary = row.get("summary").and_then(Value::as_str).unwrap_or("");
+        let categories: Vec<&str> = row
+            .get("categories")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        out.push_str(&format!("{id}  {name} ({protocol}, latest {latest})"));
+        if !categories.is_empty() {
+            out.push_str(&format!("  [categories: {}]", categories.join(", ")));
+        }
+        out.push('\n');
+        if !summary.is_empty() {
+            out.push_str(&format!("  {summary}\n"));
+        }
+    }
+    out
 }
 
 fn ensure_sync_succeeded(response: &Value) -> Result<()> {
@@ -258,16 +385,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 .post_control_json("/control/connectors/normalize", &json!({}))
                 .await
         }
-        ConfigConnectorCommands::Catalog { id } => {
-            let mut path = "/control/connector-packages/catalog".to_owned();
-            if let Some(id) = id.as_deref() {
-                super::mcp::validate_segment(id, "connector package id")?;
-                let query = url::form_urlencoded::Serializer::new(String::new())
-                    .append_pair("id", id)
-                    .finish();
-                path = format!("{path}?{query}");
-            }
-            client.get_control_json(&path).await
+        ConfigConnectorCommands::Catalog { .. } => {
+            unreachable!("catalog command is handled directly in handle()")
         }
         ConfigConnectorCommands::Install { id, version } => {
             super::mcp::validate_segment(&id, "connector package id")?;
