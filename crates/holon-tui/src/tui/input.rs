@@ -820,6 +820,9 @@ impl TuiApp {
                     ),
                     Err(err) => {
                         self.fail_optimistic_operator_message(&local_message_id, err.to_string());
+                        if crate::client::profile_auth::is_terminal_auth_error(&err) {
+                            self.halt_for_auth_expiry(err.to_string());
+                        }
                         return Err(err);
                     }
                 }

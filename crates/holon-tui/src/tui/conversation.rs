@@ -881,6 +881,13 @@ pub(super) async fn observe(
             Ok(false) => return,
             Err(error) => error,
         };
+        if crate::client::profile_auth::is_terminal_auth_error(&error) {
+            let _ = tx.send(super::runtime::TuiRuntimeMessage::ConversationAuthExpired {
+                generation,
+                detail: error.to_string(),
+            });
+            return;
+        }
         if error.is::<ReadModelReset>()
             || error
                 .downcast_ref::<crate::client::LocalHttpError>()

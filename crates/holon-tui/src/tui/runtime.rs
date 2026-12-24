@@ -41,6 +41,13 @@ pub(super) enum TuiRuntimeMessage {
         generation: u64,
         agent_id: String,
     },
+    ConversationAuthExpired {
+        generation: u64,
+        detail: String,
+    },
+    AuthExpired {
+        detail: String,
+    },
     Event {
         generation: u64,
         agent_id: String,
@@ -169,6 +176,10 @@ impl TuiApp {
             }
         }
 
+        if self.auth_halted {
+            return Ok(());
+        }
+
         if self
             .agent_list_refresh_deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -189,7 +200,7 @@ impl TuiApp {
     }
 
     pub(super) fn begin_load_agents(&mut self) {
-        if self.agent_list_refresh_in_flight {
+        if self.auth_halted || self.agent_list_refresh_in_flight {
             return;
         }
         self.agent_list_refresh_in_flight = true;
@@ -201,11 +212,19 @@ impl TuiApp {
         let client = self.client.clone();
         let tx = self.runtime_tx.clone();
         tokio::spawn(async move {
-            let result = client
-                .public_agent_roster()
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx.send(TuiRuntimeMessage::AgentListLoaded(result));
+            match client.public_agent_roster().await {
+                Ok(entries) => {
+                    let _ = tx.send(TuiRuntimeMessage::AgentListLoaded(Ok(entries)));
+                }
+                Err(err) if crate::client::profile_auth::is_terminal_auth_error(&err) => {
+                    let _ = tx.send(TuiRuntimeMessage::AuthExpired {
+                        detail: err.to_string(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(TuiRuntimeMessage::AgentListLoaded(Err(err.to_string())));
+                }
+            }
         });
     }
 
@@ -504,6 +523,9 @@ impl TuiApp {
     }
 
     pub(super) fn begin_bootstrap_agent_index(&mut self, target_index: usize) {
+        if self.auth_halted {
+            return;
+        }
         let Some(agent_id) = self
             .agents
             .get(target_index)
@@ -545,17 +567,31 @@ impl TuiApp {
         tokio::spawn({
             let agent_id = agent_id.clone();
             async move {
-                let result = client
-                    .agent_state_snapshot(&agent_id)
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = tx.send(TuiRuntimeMessage::SnapshotLoaded {
-                    request_id,
-                    target_index,
-                    agent_id,
-                    checkpoint,
-                    result,
-                });
+                match client.agent_state_snapshot(&agent_id).await {
+                    Ok(snapshot) => {
+                        let _ = tx.send(TuiRuntimeMessage::SnapshotLoaded {
+                            request_id,
+                            target_index,
+                            agent_id,
+                            checkpoint,
+                            result: Ok(snapshot),
+                        });
+                    }
+                    Err(err) if crate::client::profile_auth::is_terminal_auth_error(&err) => {
+                        let _ = tx.send(TuiRuntimeMessage::AuthExpired {
+                            detail: err.to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(TuiRuntimeMessage::SnapshotLoaded {
+                            request_id,
+                            target_index,
+                            agent_id,
+                            checkpoint,
+                            result: Err(err.to_string()),
+                        });
+                    }
+                }
             }
         });
     }
@@ -679,18 +715,30 @@ impl TuiApp {
         tokio::spawn({
             let agent_id = agent_id.clone();
             async move {
-                let result = client
-                    .stream_agent_events(&agent_id, request)
-                    .await
-                    .map_err(|err| EventStreamOpenError {
-                        cursor_not_found: is_cursor_not_found_error(&err),
-                        message: err.to_string(),
-                    });
-                let _ = tx.send(TuiRuntimeMessage::EventStreamOpened {
-                    request_id,
-                    agent_id,
-                    result,
-                });
+                match client.stream_agent_events(&agent_id, request).await {
+                    Ok(stream) => {
+                        let _ = tx.send(TuiRuntimeMessage::EventStreamOpened {
+                            request_id,
+                            agent_id,
+                            result: Ok(stream),
+                        });
+                    }
+                    Err(err) if crate::client::profile_auth::is_terminal_auth_error(&err) => {
+                        let _ = tx.send(TuiRuntimeMessage::AuthExpired {
+                            detail: err.to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(TuiRuntimeMessage::EventStreamOpened {
+                            request_id,
+                            agent_id,
+                            result: Err(EventStreamOpenError {
+                                cursor_not_found: is_cursor_not_found_error(&err),
+                                message: err.to_string(),
+                            }),
+                        });
+                    }
+                }
             }
         });
     }
@@ -814,6 +862,13 @@ impl TuiApp {
     }
 
     fn sync_diagnostic_stream(&mut self) {
+        if self.auth_halted {
+            if self.stream_task.is_some() || self.stream_connect_in_flight {
+                self.stop_stream_task();
+            }
+            self.reconnect_deadline = None;
+            return;
+        }
         if !matches!(self.overlay, OverlayState::Events { .. }) {
             if self.stream_task.is_some() || self.stream_connect_in_flight {
                 self.stop_stream_task();
@@ -901,12 +956,21 @@ impl TuiApp {
                     generation,
                     agent_id,
                 } => {
-                    if generation == self.conversation_generation
+                    if !self.auth_halted
+                        && generation == self.conversation_generation
                         && self.selected_agent_id() == Some(agent_id.as_str())
                     {
                         self.connection_state = TuiConnectionState::Streaming;
                         self.state_refresh.hint(Instant::now());
                     }
+                }
+                TuiRuntimeMessage::ConversationAuthExpired { generation, detail } => {
+                    if generation == self.conversation_generation {
+                        self.halt_for_auth_expiry(detail);
+                    }
+                }
+                TuiRuntimeMessage::AuthExpired { detail } => {
+                    self.halt_for_auth_expiry(detail);
                 }
                 TuiRuntimeMessage::ConversationLoaded {
                     generation,
@@ -1068,6 +1132,26 @@ impl TuiApp {
 
     fn schedule_agent_list_refresh_after(&mut self, delay: Duration) {
         self.agent_list_refresh_deadline = Some(Instant::now() + delay);
+    }
+
+    pub(super) fn halt_for_auth_expiry(&mut self, detail: String) {
+        self.auth_halted = true;
+        if let Some(task) = self.conversation_task.take() {
+            task.abort();
+        }
+        self.conversation_generation = self.conversation_generation.saturating_add(1);
+        self.conversation_history_tx = None;
+        self.agent_list_refresh_deadline = None;
+        self.agent_list_refresh_in_flight = false;
+        let reason = match self.client.profile_name() {
+            Some(profile) => format!(
+                "authentication expired or revoked for profile `{profile}` ({detail}); re-authenticate (e.g. `holon profile pair {profile}`) — auto-reconnect stopped"
+            ),
+            None => format!(
+                "authentication expired or rejected ({detail}); re-authenticate — auto-reconnect stopped"
+            ),
+        };
+        self.set_disconnected(reason);
     }
 
     pub(super) fn set_disconnected(&mut self, reason: String) {

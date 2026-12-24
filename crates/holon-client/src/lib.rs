@@ -2,9 +2,13 @@
 
 pub mod http_dto;
 pub mod local_config;
+pub mod profile_auth;
+pub mod session_store;
+pub mod transport_security;
 pub mod wire;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -81,10 +85,82 @@ pub struct LocalClient {
     caller_agent_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RemoteConnection {
+    profile_name: Option<String>,
+    origin: holon_config::NormalizedOrigin,
     base_url: String,
-    token: String,
+    auth: RemoteAuthMode,
+    lan_http_confirmed: bool,
+    resolver: Arc<dyn transport_security::HostResolver>,
+}
+
+#[derive(Clone)]
+enum RemoteAuthMode {
+    Anonymous,
+    LegacyBearer(String),
+    ProfileToken(String),
+    ProfileSession {
+        store: session_store::ProfileSessionStore,
+        key: session_store::SessionLookupKey,
+        credential: String,
+    },
+}
+
+impl std::fmt::Debug for RemoteConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConnection")
+            .field("profile_name", &self.profile_name)
+            .field("base_url", &self.base_url)
+            .field("auth_label", &self.auth_label())
+            .field("lan_http_confirmed", &self.lan_http_confirmed)
+            .finish()
+    }
+}
+
+impl RemoteConnection {
+    fn auth_label(&self) -> &'static str {
+        match &self.auth {
+            RemoteAuthMode::Anonymous => "none",
+            RemoteAuthMode::LegacyBearer(_) => "bearer",
+            RemoteAuthMode::ProfileToken(_) => "token",
+            RemoteAuthMode::ProfileSession { .. } => "session",
+        }
+    }
+
+    fn bearer_secret_after_session_check(&self) -> Result<Option<&str>> {
+        match &self.auth {
+            RemoteAuthMode::Anonymous => Ok(None),
+            RemoteAuthMode::LegacyBearer(token) | RemoteAuthMode::ProfileToken(token) => {
+                Ok(Some(token.as_str()))
+            }
+            RemoteAuthMode::ProfileSession {
+                store,
+                key,
+                credential,
+            } => {
+                let current = store.load_matching(key)?;
+                match current {
+                    Some(record) if record.credential == *credential => {
+                        Ok(Some(credential.as_str()))
+                    }
+                    Some(_) => Err(profile_auth::SessionRevokedError {
+                        profile: key.profile.clone(),
+                        reason: "local session was replaced; re-open with the active session"
+                            .to_string(),
+                    }
+                    .into()),
+                    None => Err(profile_auth::SessionRevokedError {
+                        profile: key.profile.clone(),
+                        reason:
+                            "local session was cleared (logged out); re-authentication required"
+                                .to_string(),
+                    }
+                    .into()),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,29 +518,121 @@ impl LocalClient {
         base_url: impl Into<String>,
         token: impl Into<String>,
     ) -> Result<Self> {
+        Self::remote_with_policy(
+            config,
+            base_url,
+            token,
+            false,
+            Arc::new(transport_security::SystemHostResolver),
+        )
+    }
+
+    pub fn remote_with_policy(
+        config: impl Into<ConnectionConfig>,
+        base_url: impl Into<String>,
+        token: impl Into<String>,
+        lan_http_confirmed: bool,
+        resolver: Arc<dyn transport_security::HostResolver>,
+    ) -> Result<Self> {
         let base_url = normalize_remote_base_url(base_url.into())?;
+        let origin = holon_config::normalize_profile_origin(&base_url)?;
         let token = token.into();
         if token.trim().is_empty() {
             return Err(anyhow!("remote TUI token must not be empty"));
         }
         let http = reqwest::Client::builder()
             .connect_timeout(TUI_REMOTE_NETWORK_POLICY.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build remote control client")?;
         Ok(Self {
             config: config.into(),
             http,
-            remote: Some(RemoteConnection { base_url, token }),
+            remote: Some(RemoteConnection {
+                profile_name: None,
+                origin,
+                base_url,
+                auth: RemoteAuthMode::LegacyBearer(token),
+                lan_http_confirmed,
+                resolver,
+            }),
             network: TUI_REMOTE_NETWORK_POLICY,
+            caller_agent_id: None,
+        })
+    }
+
+    pub fn remote_profile(
+        config: impl Into<ConnectionConfig>,
+        profile_cfg: profile_auth::RemoteProfileClientConfig,
+    ) -> Result<Self> {
+        let auth = match profile_cfg.auth {
+            profile_auth::RemoteProfileAuthConfig::Anonymous => RemoteAuthMode::Anonymous,
+            profile_auth::RemoteProfileAuthConfig::StaticToken(token) => {
+                if token.trim().is_empty() {
+                    return Err(anyhow!("remote profile token must not be empty"));
+                }
+                RemoteAuthMode::ProfileToken(token)
+            }
+            profile_auth::RemoteProfileAuthConfig::Session {
+                home_dir,
+                mode,
+                store,
+                key,
+                credential,
+            } => {
+                if credential.trim().is_empty() {
+                    return Err(anyhow!("remote profile session must not be empty"));
+                }
+                let store = store
+                    .unwrap_or_else(|| session_store::ProfileSessionStore::open(home_dir, mode));
+                RemoteAuthMode::ProfileSession {
+                    store,
+                    key,
+                    credential,
+                }
+            }
+        };
+        let http = reqwest::Client::builder()
+            .connect_timeout(profile_cfg.network.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("failed to build remote profile control client")?;
+        let base_url = profile_cfg.origin.canonical.clone();
+        Ok(Self {
+            config: config.into(),
+            http,
+            remote: Some(RemoteConnection {
+                profile_name: Some(profile_cfg.profile_name),
+                origin: profile_cfg.origin,
+                base_url,
+                auth,
+                lan_http_confirmed: profile_cfg.lan_http_confirmed,
+                resolver: profile_cfg.resolver,
+            }),
+            network: profile_cfg.network,
             caller_agent_id: None,
         })
     }
 
     pub fn connection_summary(&self) -> String {
         match &self.remote {
-            Some(remote) => format!("remote {} auth=bearer", remote.base_url),
+            Some(remote) => match &remote.profile_name {
+                Some(name) => format!(
+                    "profile {} ({}) auth={}",
+                    name,
+                    remote.base_url,
+                    remote.auth_label()
+                ),
+                None => format!("remote {} auth={}", remote.base_url, remote.auth_label()),
+            },
             None => "local runtime".into(),
         }
+    }
+
+    pub fn profile_name(&self) -> Option<&str> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.profile_name.as_deref())
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -545,6 +713,24 @@ impl LocalClient {
 
     pub async fn handshake(&self) -> Result<Value> {
         self.get_json("/handshake").await
+    }
+
+    pub async fn health(&self) -> Result<()> {
+        let _ = self.send(RequestSpec::get("/health"), false).await?;
+        Ok(())
+    }
+
+    pub async fn auth_method(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Resp {
+            mode: String,
+        }
+        let response: Resp = self.get_json("/auth/method").await?;
+        Ok(response.mode)
+    }
+
+    pub async fn current_user(&self) -> Result<profile_auth::CurrentUserResponse> {
+        self.get_control_json("/auth/session/me").await
     }
 
     pub async fn configured_default_agent_id(&self) -> Result<Option<String>> {
@@ -1977,21 +2163,76 @@ impl LocalClient {
         self.send_http(request, include_control_auth).await
     }
 
-    async fn send_http(&self, request: RequestSpec, include_control_auth: bool) -> Result<Vec<u8>> {
-        let response = tokio::time::timeout(
-            self.network.read_idle_timeout,
-            self.build_http_request(&request, include_control_auth)
-                .send(),
-        )
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "timed out waiting for response headers for {}",
-                request.path
+    async fn prepare_http_request(
+        &self,
+        request: &RequestSpec,
+        include_control_auth: bool,
+    ) -> Result<(
+        reqwest::RequestBuilder,
+        Option<holon_config::NormalizedOrigin>,
+    )> {
+        let (client, remote_origin, bearer) = if let Some(remote) = &self.remote {
+            // 1. Re-verify active session for profile-session clients BEFORE touching the network.
+            let bearer = remote
+                .bearer_secret_after_session_check()?
+                .map(ToOwned::to_owned);
+            // 2. Re-validate DNS and transport policy on every request and reconnect.
+            let target = transport_security::evaluate_origin_transport(
+                &remote.origin,
+                remote.resolver.as_ref(),
             )
-        })?
-        .with_context(|| format!("failed to send {}", request.path))?;
+            .await?;
+            transport_security::enforce_lan_http_confirmation(&target, remote.lan_http_confirmed)?;
+            let pinned = transport_security::build_pinned_http_client(&target, self.network)?;
+            (pinned, Some(remote.origin.clone()), bearer)
+        } else {
+            let bearer = if include_control_auth {
+                self.config.control_token.clone()
+            } else {
+                None
+            };
+            (self.http.clone(), None, bearer)
+        };
+
+        let url = self.http_url_for(&request.path);
+        let mut builder = match request.method {
+            HttpMethod::Get => client.get(url),
+            HttpMethod::Post => client.post(url),
+            HttpMethod::Put => client.put(url),
+            HttpMethod::Delete => client.delete(url),
+            HttpMethod::Patch => client.patch(url),
+        };
+        if let Some(token) = bearer {
+            builder = builder.bearer_auth(token);
+        }
+        if let Some(caller) = &self.caller_agent_id {
+            builder = builder.header(HOLON_CALLER_AGENT_ID_HEADER, caller);
+        }
+        if let Some(body) = request.body.clone() {
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        Ok((builder, remote_origin))
+    }
+
+    async fn send_http(&self, request: RequestSpec, include_control_auth: bool) -> Result<Vec<u8>> {
+        let (builder, remote_origin) = self
+            .prepare_http_request(&request, include_control_auth)
+            .await?;
+        let response = tokio::time::timeout(self.network.read_idle_timeout, builder.send())
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "timed out waiting for response headers for {}",
+                    request.path
+                )
+            })?
+            .with_context(|| format!("failed to send {}", request.path))?;
         let status = response.status();
+        if let Some(origin) = remote_origin.as_ref() {
+            transport_security::reject_redirect_if_present(origin, status, response.headers())?;
+        }
         let bytes = read_http_response_body(response, &request.path, self.network).await?;
         decode_or_error(status.as_u16(), bytes, &request.path)
     }
@@ -2003,14 +2244,18 @@ impl LocalClient {
         runtime_contract: bool,
     ) -> Result<LocalEventStream> {
         let request = RequestSpec::get(path);
-        let builder = self
-            .build_http_request(&request, include_control_auth)
-            .header(reqwest::header::ACCEPT, "text/event-stream");
+        let (builder, remote_origin) = self
+            .prepare_http_request(&request, include_control_auth)
+            .await?;
+        let builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
         let response = tokio::time::timeout(self.network.read_idle_timeout, builder.send())
             .await
             .map_err(|_| anyhow!("timed out opening event stream {}", path))?
             .with_context(|| format!("failed to open event stream {}", path))?;
         let status = response.status();
+        if let Some(origin) = remote_origin.as_ref() {
+            transport_security::reject_redirect_if_present(origin, status, response.headers())?;
+        }
         if !status.is_success() {
             let bytes = read_http_response_body(response, path, self.network).await?;
             decode_or_error(status.as_u16(), bytes, path)?;
@@ -2026,36 +2271,6 @@ impl LocalClient {
             frame_buffer: Vec::new(),
             idle_timeout: self.network.stream_idle_timeout,
         })
-    }
-
-    fn build_http_request(
-        &self,
-        request: &RequestSpec,
-        include_control_auth: bool,
-    ) -> reqwest::RequestBuilder {
-        let mut builder = match request.method {
-            HttpMethod::Get => self.http.get(self.http_url_for(&request.path)),
-            HttpMethod::Post => self.http.post(self.http_url_for(&request.path)),
-            HttpMethod::Put => self.http.put(self.http_url_for(&request.path)),
-            HttpMethod::Delete => self.http.delete(self.http_url_for(&request.path)),
-            HttpMethod::Patch => self.http.patch(self.http_url_for(&request.path)),
-        };
-        if let Some(remote) = &self.remote {
-            builder = builder.bearer_auth(&remote.token);
-        } else if include_control_auth {
-            if let Some(token) = &self.config.control_token {
-                builder = builder.bearer_auth(token);
-            }
-        }
-        if let Some(caller) = &self.caller_agent_id {
-            builder = builder.header(HOLON_CALLER_AGENT_ID_HEADER, caller);
-        }
-        if let Some(body) = request.body.clone() {
-            builder = builder
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
-        }
-        builder
     }
 
     fn http_url_for(&self, path: &str) -> String {
@@ -2293,7 +2508,9 @@ impl LocalClient {
 }
 
 pub fn normalize_remote_base_url(value: String) -> Result<String> {
-    normalize_http_base_url(value, "remote connect URL")
+    holon_config::normalize_profile_origin(&value)
+        .map(|origin| origin.canonical)
+        .with_context(|| "invalid remote connect URL".to_string())
 }
 
 pub fn normalize_control_base_url(value: String, label: &str) -> Result<String> {

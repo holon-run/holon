@@ -42,8 +42,8 @@ use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
 
+mod profile_auth;
 mod startup;
-
 mod sync;
 
 pub(super) fn test_config() -> ConnectionConfig {

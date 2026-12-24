@@ -8,5 +8,6 @@ pub mod avatar;
 pub mod cli;
 pub mod daemon_cli;
 pub mod onboarding_tui;
+pub mod profile_cli;
 pub mod tail;
 pub mod tui;
