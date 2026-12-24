@@ -162,6 +162,10 @@ impl SessionSecretBackend for FailingSaveBackend {
 }
 
 fn test_app_config(home_dir: &Path) -> AppConfig {
+    let config_path = home_dir.join("config.json");
+    if !config_path.exists() {
+        std::fs::write(&config_path, r#"{"model":{"default":"openai/gpt-5.4"}}"#).unwrap();
+    }
     let mut cfg = AppConfig::load_with_home(Some(home_dir.to_path_buf())).unwrap();
     cfg.home_dir = home_dir.to_path_buf();
     cfg.socket_path = home_dir.join("run").join("holon.sock");
