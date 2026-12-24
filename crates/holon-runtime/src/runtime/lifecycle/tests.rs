@@ -418,6 +418,14 @@ async fn stop_retired_identity_only_closes_local_instance_without_publishing() {
         );
         if reincarnated {
             identity.incarnation = runtime.instance_incarnation() + 1;
+            runtime
+                .runtime_db()
+                .transaction(|tx| {
+                    crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                        tx, "default",
+                    )
+                })
+                .unwrap();
         } else {
             identity.status = crate::types::AgentRegistryStatus::Deleted;
         }
@@ -546,6 +554,14 @@ async fn stop_retired_identity_with_unknown_commit_preserves_original_fence() {
         );
         if reincarnated {
             identity.incarnation = runtime.instance_incarnation() + 1;
+            runtime
+                .runtime_db()
+                .transaction(|tx| {
+                    crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                        tx, "default",
+                    )
+                })
+                .unwrap();
         } else {
             identity.status = crate::types::AgentRegistryStatus::Deleted;
         }

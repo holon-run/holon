@@ -66,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_storage_domains_import_status
 // Older backfills read the owner tag even for empty tables. Restore it on
 // fixtures rewound from v152, without changing already historical schemas.
 #[cfg(test)]
-fn rewind_private_projection_columns_for_test(connection: &Connection) -> Result<()> {
+pub(crate) fn rewind_private_projection_columns_for_test(connection: &Connection) -> Result<()> {
     let mut rewound = false;
     for table in [
         "task_domain_current",
@@ -298,7 +298,7 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
 }
 
 /// Build the actual predecessor schema, including the runtime backfills.
-#[cfg(feature = "migration-test-support")]
+#[cfg(any(test, feature = "migration-test-support"))]
 #[doc(hidden)]
 pub fn create_previous_schema_fixture(connection: &mut Connection) -> Result<()> {
     holon_storage::connection::configure_persistent_database(connection)?;

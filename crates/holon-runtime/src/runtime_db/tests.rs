@@ -7361,11 +7361,15 @@ CREATE TABLE storage_domains (
         let (_, legacy_job, _) =
             db.agent_deletions()
                 .begin("legacy", old.revision, "original", true)?;
-        db.connection()?.execute_batch(
-            "DROP TABLE deletion_resources;
-             DROP TABLE deletion_handoffs;
-             DELETE FROM schema_migrations WHERE version>=142;",
-        )?;
+        {
+            let conn = db.connection()?;
+            crate::runtime_db::migrations::rewind_private_projection_columns_for_test(&conn)?;
+            conn.execute_batch(
+                "DROP TABLE deletion_resources;
+                 DROP TABLE deletion_handoffs;
+                 DELETE FROM schema_migrations WHERE version>=142;",
+            )?;
+        }
         drop(db);
 
         let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;

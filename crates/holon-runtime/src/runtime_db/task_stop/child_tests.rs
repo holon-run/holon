@@ -201,6 +201,7 @@ fn original_parent_generation_gate_rejects_successor_and_reused_task_without_sta
     db.transaction(|tx| {
         tx.execute("ALTER TABLE agent_states RENAME TO hidden_successor_states",[])?;
         validate_current_parent_generation_tx(tx,&original)?;
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(tx,&parent.agent_id)?;
         parent.incarnation=2;upsert_agent_identity_tx(tx,&parent)?;
         let error=validate_current_parent_generation_tx(tx,&original).err().context("successor parent accepted")?;
         assert!(error.to_string().contains("parent identity generation changed"));

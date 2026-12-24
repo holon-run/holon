@@ -594,6 +594,9 @@ fn fixed_upgrade_skips_deleted_and_reincarnation_never_inherits_deleting_seed() 
     let fixture = Fixture::legacy(Some(identity(AgentRegistryStatus::Deleting, 7)), true)?;
     fixture.prepare_cleanup(7)?;
     let original = fixture.cleanup(7, "old-incarnation-cleanup")?;
+    fixture.db.transaction(|tx| {
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(tx, AGENT)
+    })?;
     fixture
         .db
         .agent_identities()

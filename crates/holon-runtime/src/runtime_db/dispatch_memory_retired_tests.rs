@@ -102,6 +102,10 @@ impl StoppedFixture {
         identity.incarnation = incarnation;
         self.f.db.transaction(|tx| {
             if incarnation > previous {
+                crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+                    tx,
+                    &identity.agent_id,
+                )?;
                 crate::runtime_db::evidence::release_agent_identity_reservation_tx(
                     tx,
                     &identity.agent_id,

@@ -636,7 +636,13 @@ fn original_task_raw_cleanup_and_new_incarnation_collision_never_adopt() -> Resu
     let mut identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
     identity.incarnation = 2;
     identity.updated_at += chrono::Duration::seconds(1);
-    f.db.transaction(|tx| upsert_agent_identity_tx(tx, &identity))?;
+    f.db.transaction(|tx| {
+        crate::runtime_db::projection_fixture::clear_private_projection_fixture_tx(
+            tx,
+            &identity.agent_id,
+        )?;
+        upsert_agent_identity_tx(tx, &identity)
+    })?;
     let successor = InputEvidenceScope {
         agent_id: f.scope.agent_id.clone(),
         identity_incarnation: 2,
