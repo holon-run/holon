@@ -779,8 +779,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     }
 
     /// Observability hook for the run-loop idle poll: a queue head stuck in
-    /// queued/interrupted without dequeue progress starves every later wake
-    /// (#3607). Rate limiting happens in the advisory itself.
+    /// queued/interrupted without dequeue progress stays unclaimed; the
+    /// advisory scopes itself to that entry (#3607, #5858). Rate limiting
+    /// happens in the advisory itself.
     pub(super) fn pending_queue_head_starved_advisory_if_due(
         &self,
         entry: &super::input_consumption::read::QualifiedQueueRead,
@@ -3272,6 +3273,28 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }))
     }
 
+    /// True when `message` is the recorded explicit reply outcome of the
+    /// AgentMessageWait task identified by `wait_task_id` (#5858). This
+    /// correlates a queued peer reply with the durable wait it settled
+    /// without trusting the wait's trigger message id, which points at the
+    /// settlement task result rather than the reply.
+    fn message_wait_reply_correlates(
+        &self,
+        wait_task_id: Option<&str>,
+        message: &MessageEnvelope,
+    ) -> Result<bool> {
+        let Some(wait_task_id) = wait_task_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .runtime
+            .inner
+            .runtime_db
+            .agent_message_deliveries()
+            .message_wait_reply_message_id(wait_task_id)?
+            .is_some_and(|reply_message_id| reply_message_id == message.id))
+    }
+
     fn canonical_activation_plan(
         &self,
         projection: &scheduler::SchedulerProjection,
@@ -3508,6 +3531,71 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 "canonical_activation_scenario_unresolved",
             ));
         };
+
+        // #5858: a plain peer reply can complete an AgentMessageWait task via
+        // reply reconciliation while its own queue entry stays unclaimed. The
+        // wait's recorded trigger then points at the settlement task result,
+        // and the reply itself carries no WorkItem binding, so the resolver
+        // classifies it as InternalFollowup. Upgrade it to the exact wait
+        // resume when the WorkItem's execution record still fences on that
+        // wait and the reply is the recorded outcome of the wait's subject
+        // task: the durable wait state authorizes the resume, and without the
+        // upgrade the claim defers forever behind a Waiting record that no
+        // later wake replans.
+        if let scheduler::CanonicalActivationScenario::InternalFollowup { work_item_id } = &scenario
+        {
+            if let super::resident_input_evidence::ObservedWorkExecution::Present(record) =
+                inputs.execution_work_item(work_item_id)?
+            {
+                if let crate::domain::execution_protocol::WorkItemExecutionState::Waiting {
+                    wait,
+                    ..
+                } = &record.state
+                {
+                    if let Some(condition) = self
+                        .runtime
+                        .inner
+                        .runtime_db
+                        .wait_conditions()
+                        .latest_for_agent(&message.agent_id)?
+                        .into_iter()
+                        .find(|condition| condition.id == wait.wait_id)
+                    {
+                        let wait_task_id = condition
+                            .wake_sources
+                            .iter()
+                            .find_map(|source| match source {
+                                crate::types::WakeSource::TaskResult { task_id } => {
+                                    Some(task_id.clone())
+                                }
+                                _ => None,
+                            })
+                            .or_else(|| condition.subject_ref.clone());
+                        if condition.kind == crate::types::WaitConditionKind::Task
+                            && matches!(
+                                condition.status,
+                                WaitConditionStatus::Triggered | WaitConditionStatus::Resolved
+                            )
+                        {
+                            let correlates = self
+                                .message_wait_reply_correlates(wait_task_id.as_deref(), message)?;
+                            if correlates {
+                                {
+                                    scenario =
+                                        scheduler::CanonicalActivationScenario::ExactWaitResume {
+                                            owner:
+                                                crate::domain::scheduler::SchedulerOwner::WorkItem {
+                                                    work_item_id: work_item_id.clone(),
+                                                },
+                                            wait_id: condition.id.clone(),
+                                        };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         observation.scenario = Some(scenario.clone());
         if let Some(id) = scenario.work_item_id() {
@@ -6022,6 +6110,11 @@ mod tests;
 #[cfg(test)]
 #[path = "task_dispatch_tests.rs"]
 mod task_dispatch_tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+#[path = "message_wait_reply_claim_tests.rs"]
+mod message_wait_reply_claim_tests;
 
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]

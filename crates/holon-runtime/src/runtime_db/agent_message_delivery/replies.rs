@@ -187,6 +187,31 @@ impl AgentMessageDeliveryRepository<'_> {
         self.db
             .transaction(|tx| resolve_message_wait_tx(tx, task_id))
     }
+
+    /// The immutable reply outcome recorded for an AgentMessageWait task,
+    /// independent of the task's current terminal status (#5858). A settled
+    /// wait no longer reports through `resolve_message_wait`, but the queue
+    /// claim path still needs to correlate the queued peer reply that
+    /// completed the wait with the wait condition it settled.
+    pub(crate) fn message_wait_outcome(&self, task_id: &str) -> Result<Option<MessageWaitOutcome>> {
+        self.db.transaction(|tx| {
+            let Some(task) = task_tx(tx, task_id)? else {
+                return Ok(None);
+            };
+            outcome_tx(tx, &task)
+        })
+    }
+
+    /// The explicit reply message id recorded as the outcome of an
+    /// AgentMessageWait task, if one was committed.
+    pub(crate) fn message_wait_reply_message_id(&self, task_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .message_wait_outcome(task_id)?
+            .and_then(|outcome| match outcome.reply {
+                MessageWaitReply::Explicit { message_id, .. } => Some(message_id),
+                MessageWaitReply::FinalBrief { .. } | MessageWaitReply::ReplyTimeout { .. } => None,
+            }))
+    }
 }
 
 pub(crate) struct PreparedFinalBriefReply {

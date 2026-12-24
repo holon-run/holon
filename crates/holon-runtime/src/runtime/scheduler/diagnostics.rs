@@ -1,7 +1,7 @@
 use super::*;
 
-/// A queue head older than this without dequeue progress is starving every
-/// wake behind it (#3607).
+/// A queue head older than this without dequeue progress has been left
+/// unclaimed and needs an operator-visible advisory (#3607, #5858).
 pub(crate) const QUEUE_HEAD_STARVATION_AFTER_MS: i64 = 10 * 60 * 1000;
 const QUEUE_HEAD_STARVED_ADVISORY_INTERVAL_MS: i64 = 10 * 60 * 1000;
 
@@ -278,8 +278,8 @@ pub(crate) fn pending_interrupted_replay_source_advisory(
 }
 
 /// Rate-limited advisory for a queue head that has waited too long without
-/// dequeue progress. While it stays first, every later wake starves, and the
-/// incident class can otherwise stay silent for days (#3607).
+/// dequeue progress. The advisory scopes itself to the head entry: a single
+/// long-unpicked entry is not evidence that the whole queue is stalled (#5858).
 pub(crate) fn pending_queue_head_starved_advisory(
     storage: &AppStorage,
     agent_id: &str,
@@ -291,13 +291,14 @@ pub(crate) fn pending_queue_head_starved_advisory(
 ) -> Result<Option<AuditEvent>> {
     let diagnostic = SchedulingAdvisory::warning(
         "queue_head_starved",
-        "queue head has waited without dequeue progress and blocks every later wake",
+        "queue head has waited without dequeue progress; whole-queue stall is not established",
     )
     .evidence(format!("agent_id={agent_id}"))
     .evidence(format!("message_id={message_id}"))
     .evidence(format!("queue_status={queue_status}"))
     .evidence(format!("waiting_ms={waiting_ms}"))
-    .evidence(format!("queue_len={queue_len}"));
+    .evidence(format!("queue_len={queue_len}"))
+    .evidence("starvation_scope=head_entry");
     let event = scheduling_advisory_event(&diagnostic);
     let message_evidence = format!("message_id={message_id}");
     let duplicate = storage.event_log().has_recent_scheduling_advisory(
