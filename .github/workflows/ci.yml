@@ -1345,17 +1345,13 @@ jobs:
           test -x "${bin_path}"
           echo "HOLON_TEST_FEISHU_MCP_BIN=${bin_path}" >> "${GITHUB_ENV}"
 
-      - name: Build pinned exclusive Push MCP plugins from agentinbox
+      - name: Build pinned candidate MCP plugins from agentinbox
         if: matrix.shard == 'misc'
         run: |
           set -euo pipefail
           pin_file="tests/mcp_event_plugin/fixtures/exclusive-push/plugin-pin.json"
           repo_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceRepository"])' "${pin_file}")"
           commit_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceCommit"])' "${pin_file}")"
-          tg_dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["telegram"]["directory"])' "${pin_file}")"
-          tg_entry="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["telegram"]["distEntry"])' "${pin_file}")"
-          fs_dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["feishu"]["directory"])' "${pin_file}")"
-          fs_entry="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["feishu"]["distEntry"])' "${pin_file}")"
           build_dir="${RUNNER_TEMP}/agentinbox-exclusive-push"
           rm -rf "${build_dir}"
           mkdir -p "${build_dir}"
@@ -1367,15 +1363,18 @@ jobs:
           (
             cd "${build_dir}"
             npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
-            npm --prefix "${tg_dir}" run build
-            npm --prefix "${fs_dir}" run build
+            for key in telegram feishu github email ntfy; do
+              dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][sys.argv[2]]["directory"])' "${GITHUB_WORKSPACE}/${pin_file}" "${key}")"
+              npm --prefix "${dir}" run build
+            done
           )
-          tg_js="${build_dir}/${tg_entry}"
-          fs_js="${build_dir}/${fs_entry}"
-          test -f "${tg_js}"
-          test -f "${fs_js}"
-          echo "HOLON_TEST_TELEGRAM_PUSH_MCP_JS=${tg_js}" >> "${GITHUB_ENV}"
-          echo "HOLON_TEST_FEISHU_PUSH_MCP_JS=${fs_js}" >> "${GITHUB_ENV}"
+          for key in telegram feishu github email ntfy; do
+            entry="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][sys.argv[2]]["distEntry"])' "${pin_file}" "${key}")"
+            env_name="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][sys.argv[2]]["env"])' "${pin_file}" "${key}")"
+            js_path="${build_dir}/${entry}"
+            test -f "${js_path}"
+            echo "${env_name}=${js_path}" >> "${GITHUB_ENV}"
+          done
 
       - name: Run test shard
         env:

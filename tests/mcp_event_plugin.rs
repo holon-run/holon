@@ -1,8 +1,3 @@
-#[path = "mcp_event_plugin/exclusive_dispatch.rs"]
-mod exclusive_dispatch;
-#[cfg(unix)]
-#[path = "mcp_event_plugin/feishu_exclusive.rs"]
-mod feishu_exclusive;
 #[cfg(unix)]
 #[path = "mcp_event_plugin/feishu_exclusive_push.rs"]
 mod feishu_exclusive_push;
@@ -17,14 +12,14 @@ mod session_lifecycle;
 #[cfg(unix)]
 #[path = "mcp_event_plugin/shared_poll.rs"]
 mod shared_poll;
+#[cfg(unix)]
+#[path = "mcp_event_plugin/standard_poll_regression.rs"]
+mod standard_poll_regression;
 #[path = "mcp_event_plugin/stdio_temp_dir.rs"]
 mod stdio_temp_dir;
 #[path = "mcp_event_plugin/subscription_diagnosis.rs"]
 mod subscription_diagnosis;
 mod support;
-#[cfg(unix)]
-#[path = "mcp_event_plugin/telegram_exclusive.rs"]
-mod telegram_exclusive;
 #[cfg(unix)]
 #[path = "mcp_event_plugin/telegram_exclusive_push.rs"]
 mod telegram_exclusive_push;
@@ -3047,11 +3042,11 @@ for raw in sys.stdin:
             .mcp_subscription_status("default", &persisted_id)
             .await?;
         if status.status == holon_inbox::BindingStatus::Degraded {
-            assert!(status
-                .last_error
-                .as_deref()
-                .unwrap_or("")
-                .contains("known exclusive"));
+            let err = status.last_error.as_deref().unwrap_or("");
+            assert!(
+                err.contains("explicit migration") || err.contains("known exclusive"),
+                "unexpected degraded error for persisted known-exclusive binding: {err}"
+            );
             break;
         }
         assert!(
@@ -3228,11 +3223,11 @@ async fn connector_reload_fails_closed_when_plugin_declares_exclusive_contract()
             .mcp_subscription_status("default", &added.binding_id)
             .await?;
         if status.status == holon_inbox::BindingStatus::Degraded {
-            assert!(status
-                .last_error
-                .as_deref()
-                .unwrap_or("")
-                .contains("exclusive single-consumer"));
+            let err = status.last_error.as_deref().unwrap_or("");
+            assert!(
+                err.contains("exclusive_single_consumer") && err.contains("migrate"),
+                "unexpected degraded error on exclusive contract reload: {err}"
+            );
             break;
         }
         assert!(

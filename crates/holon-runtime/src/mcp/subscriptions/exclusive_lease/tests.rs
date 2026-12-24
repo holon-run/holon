@@ -17,63 +17,43 @@ fn instance_key(connector_id: &str, tag: u8) -> ServerInstanceKey {
 }
 
 #[test]
-fn default_admission_policy_denies_all_exclusive_sources() {
+fn default_admission_policy_admits_known_exclusive_standard_push_sources() {
     let policy = ExclusivePushAdmissionPolicy::default();
-    assert!(!policy.allows_telegram());
-    assert!(!policy.allows_feishu());
-    assert_eq!(policy, ExclusivePushAdmissionPolicy::deny_all());
+    assert!(policy.allows_telegram());
+    assert!(policy.allows_feishu());
+    assert_eq!(policy, ExclusivePushAdmissionPolicy::allow_all());
+
+    let denied = ExclusivePushAdmissionPolicy::deny_all();
+    assert!(!denied.allows_telegram());
+    assert!(!denied.allows_feishu());
 }
 
 #[test]
-fn shared_lease_enforces_collect_push_mutual_exclusion_and_monotonic_generations() {
+fn shared_lease_enforces_boundary_exclusivity_fencing_and_monotonic_generations() {
     let coord = ExclusiveCollectorCoordinator::new();
     let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "123456");
     let k1 = instance_key("tg-ops", 1);
     let k2 = instance_key("tg-alias", 1);
 
-    // 1. Legacy Collect holds generation 1.
-    let collect_guard = coord.acquire_legacy_collect(&bot).unwrap();
-    assert_eq!(collect_guard.generation(), 1);
-    assert!(coord.is_lease_live(&bot, 1, collect_guard.lease_token()));
-
-    // Push cannot acquire while Legacy Collect is active.
-    assert!(matches!(
-        coord.acquire_standard_push(&bot, &k1),
-        Err(ExclusiveLeaseError::Conflict(_))
-    ));
-    assert!(matches!(
-        coord.check_standard_push_compatibility(&bot, &k1),
-        Err(ExclusiveLeaseError::Conflict(_))
-    ));
-    // A second Legacy Collect cannot acquire either.
-    assert!(matches!(
-        coord.acquire_legacy_collect(&bot),
-        Err(ExclusiveLeaseError::Conflict(_))
-    ));
-
-    // 2. Confirmed release frees slot; Push acquires generation 2.
-    let old_token = collect_guard.lease_token().to_owned();
-    collect_guard.release_confirmed();
-    assert!(!coord.is_lease_live(&bot, 1, &old_token));
-
+    // 1. Standard Push holds generation 1.
     let push1 = coord.acquire_standard_push(&bot, &k1).unwrap();
-    assert_eq!(push1.generation(), 2);
+    assert_eq!(push1.generation(), 1);
     assert!(push1.fence().is_live());
+    assert!(coord.is_lease_live(&bot, 1, push1.lease_token()));
 
-    // Identical #5582 ServerInstanceKey shares generation 2.
+    // Identical #5582 ServerInstanceKey shares generation 1.
+    assert!(coord.check_standard_push_compatibility(&bot, &k1).is_ok());
     let push2 = coord.acquire_standard_push(&bot, &k1).unwrap();
-    assert_eq!(push2.generation(), 2);
+    assert_eq!(push2.generation(), 1);
     assert_eq!(push1.lease_token(), push2.lease_token());
 
     // Different alias / security boundary on same bot is REFUSED.
     assert!(matches!(
-        coord.acquire_standard_push(&bot, &k2),
+        coord.check_standard_push_compatibility(&bot, &k2),
         Err(ExclusiveLeaseError::Conflict(_))
     ));
-
-    // Legacy Collect is REFUSED while Push is active.
     assert!(matches!(
-        coord.acquire_legacy_collect(&bot),
+        coord.acquire_standard_push(&bot, &k2),
         Err(ExclusiveLeaseError::Conflict(_))
     ));
 
@@ -81,7 +61,7 @@ fn shared_lease_enforces_collect_push_mutual_exclusion_and_monotonic_generations
     assert!(!push1.release_confirmed());
     assert!(push2.fence().is_live());
     assert!(matches!(
-        coord.acquire_legacy_collect(&bot),
+        coord.acquire_standard_push(&bot, &k2),
         Err(ExclusiveLeaseError::Conflict(_))
     ));
 
@@ -90,94 +70,68 @@ fn shared_lease_enforces_collect_push_mutual_exclusion_and_monotonic_generations
     push2.fence_now();
     assert!(!late_fence.is_live());
 
-    // Last holder release frees slot; rollback Collect acquires generation 3.
+    // Last holder release frees slot; next collector acquires monotonic generation 2.
     assert!(push2.release_confirmed());
-    let collect_rollback = coord.acquire_legacy_collect(&bot).unwrap();
-    assert_eq!(collect_rollback.generation(), 3);
-    collect_rollback.release_confirmed();
+    let next = coord.acquire_standard_push(&bot, &k2).unwrap();
+    assert_eq!(next.generation(), 2);
+    assert!(next.release_confirmed());
 }
 
 #[test]
-fn unconfirmed_stop_blocks_both_collect_and_push_until_confirmed() {
+fn unconfirmed_stop_blocks_new_collectors_until_confirmed() {
     let coord = ExclusiveCollectorCoordinator::new();
     let app = host_key("feishu-mcp", "open.feishu.cn", "feishu_app", "cli_a1b2c3");
     let k1 = instance_key("feishu-main", 7);
+    let k2 = instance_key("feishu-alt", 8);
 
-    // Legacy Collect fails stop confirmation -> blocks Push AND Collect.
-    let collect = coord.acquire_legacy_collect(&app).unwrap();
-    collect.mark_stop_unconfirmed();
+    let push1 = coord.acquire_standard_push(&app, &k1).unwrap();
+    assert_eq!(push1.generation(), 1);
+    push1.mark_stop_unconfirmed();
     assert!(coord.is_stop_unconfirmed(&app));
     assert!(matches!(
         coord.acquire_standard_push(&app, &k1),
         Err(ExclusiveLeaseError::StopUnconfirmed)
     ));
     assert!(matches!(
-        coord.acquire_legacy_collect(&app),
+        coord.acquire_standard_push(&app, &k2),
         Err(ExclusiveLeaseError::StopUnconfirmed)
     ));
 
-    // Once stop is confirmed for generation 1, Push can acquire monotonic generation 2.
+    // Wrong generation is rejected; exact generation clears cleanly.
     assert!(!coord.confirm_unconfirmed_stop(&app, 999));
     assert!(coord.is_stop_unconfirmed(&app));
     assert!(coord.confirm_unconfirmed_stop(&app, 1));
     assert!(!coord.is_stop_unconfirmed(&app));
-    let push = coord.acquire_standard_push(&app, &k1).unwrap();
-    assert_eq!(push.generation(), 2);
 
-    // Push fails stop confirmation -> blocks rollback Collect AND Push.
-    push.mark_stop_unconfirmed();
-    assert!(coord.is_stop_unconfirmed(&app));
-    assert!(matches!(
-        coord.acquire_legacy_collect(&app),
-        Err(ExclusiveLeaseError::StopUnconfirmed)
-    ));
-    assert!(matches!(
-        coord.acquire_standard_push(&app, &k1),
-        Err(ExclusiveLeaseError::StopUnconfirmed)
-    ));
+    let push2 = coord.acquire_standard_push(&app, &k1).unwrap();
+    assert_eq!(push2.generation(), 2);
+    assert!(push2.release_confirmed());
 }
 
 #[test]
-fn unsettled_drop_of_collect_and_push_guards_marks_stop_unconfirmed_fail_closed() {
+fn unsettled_drop_of_push_guard_marks_stop_unconfirmed_fail_closed() {
     let coord = ExclusiveCollectorCoordinator::new();
     let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "777777");
     let k1 = instance_key("tg-drop", 1);
 
-    // Unsettled Drop of ExclusiveCollectLeaseGuard MUST transition to StopUnconfirmed.
-    {
-        let collect = coord.acquire_legacy_collect(&bot).unwrap();
-        assert_eq!(collect.generation(), 1);
-        // intentionally dropped without calling release_confirmed()
-    }
-    assert!(coord.is_stop_unconfirmed(&bot));
-    assert!(matches!(
-        coord.acquire_legacy_collect(&bot),
-        Err(ExclusiveLeaseError::StopUnconfirmed)
-    ));
-    assert!(matches!(
-        coord.acquire_standard_push(&bot, &k1),
-        Err(ExclusiveLeaseError::StopUnconfirmed)
-    ));
-    assert!(coord.confirm_unconfirmed_stop(&bot, 1));
-
     // Unsettled Drop of ExclusivePushLeaseGuard MUST transition to StopUnconfirmed.
     {
         let push = coord.acquire_standard_push(&bot, &k1).unwrap();
-        assert_eq!(push.generation(), 2);
+        assert_eq!(push.generation(), 1);
         // intentionally dropped without calling release_confirmed()
     }
     assert!(coord.is_stop_unconfirmed(&bot));
     assert!(matches!(
         coord.acquire_standard_push(&bot, &k1),
-        Err(ExclusiveLeaseError::StopUnconfirmed)
-    ));
-    assert!(matches!(
-        coord.acquire_legacy_collect(&bot),
         Err(ExclusiveLeaseError::StopUnconfirmed)
     ));
     // Automatic instance-exit confirmation clears StopUnconfirmed once all holders exited.
     assert_eq!(coord.confirm_unconfirmed_stop_for_instance(&k1), 1);
     assert!(!coord.is_stop_unconfirmed(&bot));
+
+    let next = coord.acquire_standard_push(&bot, &k1).unwrap();
+    assert_eq!(next.generation(), 2);
+    assert!(next.release_confirmed());
 }
 
 #[test]
@@ -191,11 +145,6 @@ fn stop_unconfirmed_preserves_multi_holder_count_and_requires_all_holders_to_exi
     let fence2 = h2.fence();
     assert!(fence2.is_live());
 
-    // Holder 1 exits with unconfirmed stop while holder 2 is still alive:
-    // - slot reports stop_unconfirmed and blocks new acquisitions
-    // - holder 2's commit fence is immediately invalidated
-    // - holder count is preserved (active_holders == 1), NOT erased!
-    // - confirm_unconfirmed_stop cannot clear while holder 2 still exists!
     h1.mark_stop_unconfirmed();
     assert!(coord.is_stop_unconfirmed(&bot));
     assert!(!fence2.is_live());
@@ -210,13 +159,10 @@ fn stop_unconfirmed_preserves_multi_holder_count_and_requires_all_holders_to_exi
     assert!(!coord.confirm_unconfirmed_stop(&bot, 1));
     assert_eq!(coord.confirm_unconfirmed_stop_for_instance(&k1), 0);
 
-    // Once holder 2 exits (even with release_confirmed), slot transitions to
-    // StopUnconfirmed (0 holders) because holder 1's exit was unconfirmed!
     assert!(!h2.release_confirmed());
     assert!(coord.is_stop_unconfirmed(&bot));
     let snap2 = coord.snapshot();
     assert_eq!(snap2[0].active_holders, 0);
-    // Wrong generation is rejected; exact generation clears cleanly.
     assert!(!coord.confirm_unconfirmed_stop(&bot, 2));
     assert!(coord.confirm_unconfirmed_stop(&bot, 1));
     assert!(!coord.is_stop_unconfirmed(&bot));
@@ -241,8 +187,6 @@ fn commit_fence_linearizes_lock_live_against_fence_active_lease() {
         coord_clone.fence_active_lease(&bot_clone, gen);
         done_tx.send(()).unwrap();
     });
-    // Wait deterministically until the worker thread is about to enter fence_active_lease;
-    // while commit_guard is held, fence_active_lease cannot complete.
     started_rx.recv().unwrap();
     assert!(matches!(
         done_rx.recv_timeout(std::time::Duration::from_millis(25)),
@@ -253,7 +197,6 @@ fn commit_fence_linearizes_lock_live_against_fence_active_lease() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("fence_active_lease completes once commit_guard drops");
     handle.join().unwrap();
-    // Once fence_active_lease returned, lock_live must reject immediately.
     assert!(fence.lock_live().is_none());
     assert!(guard.release_confirmed());
 }
@@ -264,8 +207,6 @@ fn mark_stop_unconfirmed_does_not_resurrect_vacant_slot() {
     let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "666666");
     let k1 = instance_key("tg-vacant", 4);
 
-    // Calling mark_stop_unconfirmed on a Vacant slot (e.g., after the lease
-    // already released cleanly) MUST NOT poison the slot into StopUnconfirmed.
     assert!(!coord.mark_stop_unconfirmed(
         &bot,
         1,
@@ -277,16 +218,16 @@ fn mark_stop_unconfirmed_does_not_resurrect_vacant_slot() {
     assert_eq!(guard.generation(), 1);
     assert!(guard.release_confirmed());
 
-    // Even after a real lease has cleanly released back to Vacant, a stale
-    // mark_stop_unconfirmed must NOT resurrect StopUnconfirmed.
-    assert!(!coord.mark_stop_unconfirmed(&bot, 1, ExclusiveCollectorMode::StandardPush, Some(k1)));
+    assert!(!coord.mark_stop_unconfirmed(
+        &bot,
+        1,
+        ExclusiveCollectorMode::StandardPush,
+        Some(k1.clone())
+    ));
     assert!(!coord.is_stop_unconfirmed(&bot));
-    let next = coord.acquire_legacy_collect(&bot).unwrap();
+    let next = coord.acquire_standard_push(&bot, &k1).unwrap();
     assert_eq!(next.generation(), 2);
-    assert!(coord.mark_stop_unconfirmed(&bot, 2, ExclusiveCollectorMode::LegacyCollect, None));
-    assert!(coord.is_stop_unconfirmed(&bot));
-    assert!(coord.confirm_unconfirmed_stop(&bot, 2));
-    next.release_confirmed();
+    assert!(next.release_confirmed());
 }
 
 #[test]
@@ -321,8 +262,6 @@ async fn wait_until_confirmable_and_confirm_waits_for_surviving_push_holders_bef
     let h2 = coord.acquire_standard_push(&bot, &k1).unwrap();
     assert_eq!(h1.generation(), 1);
 
-    // Marking StopUnconfirmed while 2 holders are active increments
-    // `unconfirmed_exits` without clearing holders.
     assert!(coord.mark_stop_unconfirmed(&bot, 1, ExclusiveCollectorMode::StandardPush, None));
     assert!(coord.is_stop_unconfirmed(&bot));
 
@@ -336,17 +275,13 @@ async fn wait_until_confirmable_and_confirm_waits_for_surviving_push_holders_bef
             .await
     });
 
-    // While h1 and h2 are still alive, waiter MUST NOT resolve prematurely.
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     assert!(!waiter.is_finished());
 
-    // Dropping h1 leaves h2 alive -> waiter STILL waits.
     assert!(!h1.release_confirmed());
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     assert!(!waiter.is_finished());
 
-    // Dropping final holder h2 transitions StandardPush -> StopUnconfirmed ->
-    // wakes waiter -> atomically confirms and clears to Vacant!
     assert!(!h2.release_confirmed());
     let confirmed = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
         .await
@@ -355,7 +290,7 @@ async fn wait_until_confirmable_and_confirm_waits_for_surviving_push_holders_bef
     assert!(confirmed);
     assert!(!coord.is_stop_unconfirmed(&bot));
 
-    let next = coord.acquire_legacy_collect(&bot).unwrap();
+    let next = coord.acquire_standard_push(&bot, &k1).unwrap();
     assert_eq!(next.generation(), 2);
-    next.release_confirmed();
+    assert!(next.release_confirmed());
 }

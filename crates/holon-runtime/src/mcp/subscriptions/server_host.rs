@@ -316,7 +316,7 @@ impl Default for ServerHostTuning {
             auth_recheck_interval: STREAM_AUTHORIZATION_INTERVAL,
             stop_confirm_timeout: DEFAULT_STOP_CONFIRM_TIMEOUT,
             isolation_context: DEFAULT_ISOLATION_CONTEXT.to_owned(),
-            exclusive_push_admission: ExclusivePushAdmissionPolicy::deny_all(),
+            exclusive_push_admission: ExclusivePushAdmissionPolicy::allow_all(),
             delivery_hook: None,
             gap_persist_hook: None,
         }
@@ -1776,7 +1776,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     &owner_agent_id,
                     &binding_id,
                     generation,
-                    "known exclusive source cannot bypass exclusive push admission",
+                    super::LEGACY_EXCLUSIVE_MIGRATION_REQUIRED,
                     Some(McpSubscriptionFailureKind::InvalidConfiguration),
                 )
                 .await;
@@ -3151,7 +3151,7 @@ fn verify_hosted_descriptor(
         }
         if let Ok(Some(decl)) = descriptor.consumption_declaration() {
             return Err(format!(
-                "exclusive push event '{}' unexpectedly declared legacy consumption mode ({:?}); keep on legacy Collect or upgrade plugin",
+                "exclusive push event '{}' declared removed legacy mode ({:?}); upgrade to a standard Push plugin and run explicit migration",
                 sub_cfg.event_name, decl.mode
             ));
         }
@@ -3287,6 +3287,25 @@ pub(super) async fn run_hosted_poll_worker(
         };
         let transport_kind = installation.transport.kind_str().to_string();
         let min_poll_ms = installation.min_poll_interval_ms();
+
+        // Fail closed before connecting or launching any plugin subprocess if a
+        // persisted legacy exclusive binding or known exclusive provider ever
+        // reaches the hosted poll worker.
+        let trusted_provider = super::source_host::derive_trusted_provider_id(&installation);
+        if sub_cfg.exclusive.is_some()
+            || super::source_host::is_known_exclusive_provider(trusted_provider.as_deref())
+        {
+            record_health_degraded(
+                &host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                super::LEGACY_EXCLUSIVE_MIGRATION_REQUIRED,
+                Some(McpSubscriptionFailureKind::InvalidConfiguration),
+            )
+            .await;
+            break 'host_loop;
+        }
 
         let connector_cfg = match load_effective_mcp_config(&host) {
             Ok(cfg) => cfg,

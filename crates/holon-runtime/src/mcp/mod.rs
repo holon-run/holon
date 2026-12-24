@@ -361,9 +361,14 @@ pub(crate) struct PersistedExclusiveSubscriptionMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_path: Option<ExclusiveCollectionPath>,
     /// Preserves any Telegram `pollIntervalSecs` stripped during Collect -> Push
-    /// migration so an explicit Push -> Collect rollback restores it cleanly.
+    /// migration (retained for backward-compatible config deserialization).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_migration_poll_interval_secs: Option<Value>,
+    /// Preserves the historical `inbox_source_streams.stream_key` across
+    /// explicit migration so already-committed rows in
+    /// `inbox_source_pending_deliveries` finish draining into agent inboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_migration_stream_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,15 +435,16 @@ pub(crate) struct McpHostState {
 impl Default for McpHostState {
     fn default() -> Self {
         Self::with_admission(
-            subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all(),
+            subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::allow_all(),
         )
     }
 }
 
 impl McpHostState {
     pub(crate) fn for_home(home_dir: &std::path::Path) -> Self {
-        let admission = load_persisted_exclusive_push_admission(home_dir)
-            .unwrap_or_else(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all);
+        let admission = load_persisted_exclusive_push_admission(home_dir).unwrap_or_else(
+            subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::allow_all,
+        );
         Self::with_admission(admission)
     }
 
@@ -799,7 +805,7 @@ impl RuntimeHost {
     }
 
     /// Explicitly migrate legacy Resolve/Collect bindings for `connector_id`
-    /// to standard Push with confirmed stop, preserved pending deliveries,
+    /// to standard Push with preserved committed/pending deliveries,
     /// identity/authorization recheck, and poll-parameter cleanup.
     pub async fn mcp_migrate_exclusive_connector_to_push(
         &self,
@@ -807,19 +813,6 @@ impl RuntimeHost {
     ) -> Result<subscriptions::exclusive_migration::ExclusiveMigrationReport, McpHostError> {
         subscriptions::exclusive_migration::migrate_exclusive_connector_to_push(self, connector_id)
             .await
-    }
-
-    /// Explicitly roll back standard Push bindings for `connector_id` to a
-    /// matching legacy Resolve/Collect version after confirming Push stop.
-    pub async fn mcp_rollback_exclusive_connector_to_collect(
-        &self,
-        connector_id: &str,
-    ) -> Result<subscriptions::exclusive_migration::ExclusiveRollbackReport, McpHostError> {
-        subscriptions::exclusive_migration::rollback_exclusive_connector_to_collect(
-            self,
-            connector_id,
-        )
-        .await
     }
 
     /// Resume persisted non-revoked MCP subscriptions after host startup.
@@ -916,6 +909,3 @@ impl RuntimeHost {
         self.inner.mcp_host.session_pool.shutdown().await;
     }
 }
-
-#[cfg(all(test, holon_lib_test_shard = "d"))]
-mod exclusive_transport_tests;
