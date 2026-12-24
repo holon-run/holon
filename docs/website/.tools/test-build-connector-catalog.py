@@ -461,7 +461,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         for locale in ("", "zh-CN/"):
             directory = (out / locale / "connectors/README.md").read_text(encoding="utf-8")
             self.assertIn("data-connector-category-filters", directory)
-            self.assertIn('data-connector-category="all"', directory)
+            self.assertIn('data-connector-category=""', directory)
             if locale == "zh-CN/":
                 self.assertIn("金融行情", directory)
                 self.assertIn("开发工具", directory)
@@ -734,7 +734,7 @@ requires:
             ("zh-CN/", "金融行情", "商业服务", "开发工具", "全部"),
         ):
             directory = (self.output / locale / "connectors/README.md").read_text(encoding="utf-8")
-            self.assertIn(f'data-connector-category="all" aria-pressed="true">{all_label}', directory)
+            self.assertIn(f'data-connector-category="" aria-pressed="true">{all_label}', directory)
             # Only categories present in current catalog appear in filter bar (communication & productivity absent).
             self.assertIn('data-connector-category="finance"', directory)
             self.assertIn('data-connector-category="blockchain"', directory)
@@ -771,6 +771,29 @@ requires:
         )
         with self.assertRaisesRegex(ValueError, "unregistered category slug 'future-unregistered'"):
             self.build()
+
+    def test_literal_all_category_slug_stays_distinct_from_unfiltered_reset_button(self):
+        categories_doc = json.loads(TEST_CATEGORIES_JSON)
+        categories_doc["categories"].append(
+            {"slug": "all", "labels": {"en": "Literal All", "zh-CN": "字面量 All"}}
+        )
+        self.write(self.connectors / "categories.json", json.dumps(categories_doc, indent=2) + "\n")
+        self.write(
+            self.connectors / "billing/10.0.0/connector.yaml",
+            MANIFEST.replace("version: 1.0.0", "version: 10.0.0")
+            .replace("https://api.billing.example.com", "https://api.billing-v10.example.com")
+            + "categories:\n  - all\n",
+        )
+        self.build()
+        for locale, all_label, literal_label in (
+            ("", "All", "Literal All"),
+            ("zh-CN/", "全部", "字面量 All"),
+        ):
+            directory = (self.output / locale / "connectors/README.md").read_text(encoding="utf-8")
+            self.assertIn(f'data-connector-category="" aria-pressed="true">{all_label}', directory)
+            self.assertIn(f'data-connector-category="all" aria-pressed="false">{literal_label}', directory)
+            self.assertIn('data-connector-id="billing" data-branch="openapi3" data-connector-categories="all"', directory)
+            self.assertIn('data-connector-id="demo-mcp" data-branch="mcp:stdio" data-connector-categories=""', directory)
 
 
 if __name__ == "__main__":

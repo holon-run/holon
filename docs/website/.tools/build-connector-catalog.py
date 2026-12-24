@@ -319,7 +319,7 @@ def render_directory(catalog: dict, locale: str, registry: dict | None = None) -
     sections = [(bk, en_label, zh_label, entries) for bk, en_label, zh_label, entries in sections if entries]
     categories_present = available_categories(connectors, registry)
     category_buttons = [
-        f'<button type="button" class="connector-filter-btn" data-connector-category="all" aria-pressed="true">'
+        f'<button type="button" class="connector-filter-btn" data-connector-category="" aria-pressed="true">'
         f'{"全部" if zh else "All"} <span>{len(connectors)}</span></button>'
     ]
     for slug in categories_present:

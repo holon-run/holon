@@ -67,7 +67,7 @@ for (const prefix of ["", "/zh-CN"]) {
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
   assert.ok(directoryText.includes("data-connector-category-filters"), `${prefix}: directory page renders category filters`);
-  assert.ok(directoryText.includes('data-connector-category="all"'), `${prefix}: directory page includes All category filter`);
+  assert.ok(directoryText.includes('data-connector-category=""'), `${prefix}: directory page includes All category filter`);
   assert.ok(directoryText.includes("connector-catalog.js"), `${prefix}: directory page loads catalog filter script`);
   assert.ok(!directoryText.includes("connector-detail"), `${prefix}: directory must not render detail markup`);
   for (const connector of index.connectors) {

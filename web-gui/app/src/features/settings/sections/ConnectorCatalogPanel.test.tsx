@@ -1436,9 +1436,9 @@ describe("ConnectorCatalogPanel", () => {
     const filterButtons = Array.from(
       catalogCard.querySelectorAll<HTMLButtonElement>("[data-category-filter]"),
     );
-    // Only All + categories present in current catalog (business/communication/productivity omitted).
+    // Only All (empty sentinel) + categories present in current catalog.
     expect(filterButtons.map((button) => button.dataset.categoryFilter)).toEqual([
-      "all",
+      "",
       "finance",
       "blockchain",
       "developer-tools",
@@ -1614,5 +1614,149 @@ describe("ConnectorCatalogPanel", () => {
     expect(thirdPartyCard.querySelector('[data-category-filter="finance"]')).toBeNull();
     expect(thirdPartyCard.querySelector(".connector-card-categories")).toBeNull();
     expect(thirdPartyCard.textContent).toContain("Third-Party CoinGecko");
+  });
+
+  it("distinguishes the valid unknown category slug 'all' from the unfiltered All state", async () => {
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://third-party.example",
+        connectors: [
+          {
+            id: "tagged-all",
+            name: "Tagged All",
+            summary: "Declares literal category slug 'all'",
+            protocol: "openapi3",
+            categories: ["all"],
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://third-party.example/a",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+          {
+            id: "plain-uncat",
+            name: "Plain Uncategorized",
+            summary: "Has no categories",
+            protocol: "openapi3",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://third-party.example/b",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    const resetButton = catalogCard.querySelector<HTMLButtonElement>('[data-category-filter=""]')!;
+    const literalAllButton = catalogCard.querySelector<HTMLButtonElement>(
+      '[data-category-filter="all"]',
+    )!;
+    expect(resetButton).toBeTruthy();
+    expect(literalAllButton).toBeTruthy();
+
+    const visibleIds = () =>
+      Array.from(catalogCard.querySelectorAll(".connector-catalog-card")).map(
+        (card) => card.querySelector("code")?.textContent,
+      );
+
+    // Initially unfiltered: both entries visible, only the reset button is active.
+    expect(visibleIds()).toEqual(["tagged-all", "plain-uncat"]);
+    expect(resetButton.getAttribute("aria-pressed")).toBe("true");
+    expect(literalAllButton.getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking the literal "all" category filters to tagged-all only, and only that pill is pressed.
+    await act(async () => {
+      literalAllButton.click();
+    });
+    expect(visibleIds()).toEqual(["tagged-all"]);
+    expect(resetButton.getAttribute("aria-pressed")).toBe("false");
+    expect(literalAllButton.getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking the unfiltered All reset button restores both entries.
+    await act(async () => {
+      resetButton.click();
+    });
+    expect(visibleIds()).toEqual(["tagged-all", "plain-uncat"]);
+    expect(resetButton.getAttribute("aria-pressed")).toBe("true");
+    expect(literalAllButton.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("renders official-origin entries whose id collides with Object.prototype keys as uncategorized", async () => {
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://holon.run",
+        connectors: [
+          {
+            id: "constructor",
+            name: "Constructor Service",
+            summary: "Valid id colliding with Object.prototype.constructor",
+            protocol: "openapi3",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://api.constructor.example",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+          {
+            id: "coingecko",
+            name: "CoinGecko",
+            summary: "Prices",
+            protocol: "openapi3",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "openapi3",
+                base_url: "https://api.coingecko.com",
+                auth_type: "none",
+                capabilities: ["http", "openapi3"],
+                operations: [],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    const visibleIds = () =>
+      Array.from(catalogCard.querySelectorAll(".connector-catalog-card")).map(
+        (card) => card.querySelector("code")?.textContent,
+      );
+
+    // Panel renders cleanly; `constructor` is visible as uncategorized under All.
+    expect(visibleIds()).toEqual(["constructor", "coingecko"]);
+    const constructorCard = Array.from(
+      catalogCard.querySelectorAll(".connector-catalog-card"),
+    ).find((card) => card.querySelector("code")?.textContent === "constructor")!;
+    expect(constructorCard.querySelector(".connector-card-categories")).toBeNull();
+
+    // Selecting finance hides uncategorized `constructor` and shows only `coingecko`.
+    await act(async () => {
+      catalogCard
+        .querySelector<HTMLButtonElement>('[data-category-filter="finance"]')!
+        .click();
+    });
+    expect(visibleIds()).toEqual(["coingecko"]);
   });
 });

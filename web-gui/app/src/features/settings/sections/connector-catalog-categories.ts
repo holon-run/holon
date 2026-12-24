@@ -25,6 +25,10 @@ const labelsBySlug = new Map<string, { en: string; "zh-CN": string }>(
   registry.categories.map((item) => [item.slug, item.labels]),
 );
 
+const defaultsById = new Map<string, readonly string[]>(
+  Object.entries(registry.defaults),
+);
+
 const OFFICIAL_ORIGIN_HOST = "holon.run";
 
 /**
@@ -66,7 +70,7 @@ export function resolveEntryCategories(
     return entry.categories;
   }
   if (isOfficialCatalogOrigin(origin)) {
-    return registry.defaults[entry.id] ?? [];
+    return defaultsById.get(entry.id) ?? [];
   }
   return [];
 }

@@ -157,7 +157,7 @@ export function ConnectorCatalogPanel({
   const [uninstallError, setUninstallError] = useState<string | undefined>();
   const [importOpen, setImportOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
   const [protocolFilter, setProtocolFilter] = useState<
     "all" | "openapi" | "mcp" | "mcp_remote" | "graphql" | "jsonrpc"
   >("all");
@@ -273,8 +273,8 @@ export function ConnectorCatalogPanel({
   );
 
   useEffect(() => {
-    if (categoryFilter !== "all" && !availableCategories.includes(categoryFilter)) {
-      setCategoryFilter("all");
+    if (categoryFilter !== null && !availableCategories.includes(categoryFilter)) {
+      setCategoryFilter(null);
     }
   }, [availableCategories, categoryFilter]);
 
@@ -283,7 +283,7 @@ export function ConnectorCatalogPanel({
     const normalizedQuery = searchQuery.trim().toLowerCase();
     return entries.filter((entry) => {
       const entryCategories = resolveEntryCategories(entry, catalog?.origin);
-      if (categoryFilter !== "all" && !entryCategories.includes(categoryFilter)) return false;
+      if (categoryFilter !== null && !entryCategories.includes(categoryFilter)) return false;
       const hasInstalledVersion = entry.versions.some((version) =>
         installedKeys.has(`official/${entry.id}@${version.version}`),
       );
@@ -342,7 +342,7 @@ export function ConnectorCatalogPanel({
 
   const hasActiveFilter =
     searchQuery.trim().length > 0
-    || categoryFilter !== "all"
+    || categoryFilter !== null
     || protocolFilter !== "all"
     || statusFilter !== "all";
 
@@ -898,10 +898,10 @@ export function ConnectorCatalogPanel({
             >
               <button
                 type="button"
-                className={`connector-category-pill${categoryFilter === "all" ? " is-active" : ""}`}
-                aria-pressed={categoryFilter === "all"}
-                data-category-filter="all"
-                onClick={() => setCategoryFilter("all")}
+                className={`connector-category-pill${categoryFilter === null ? " is-active" : ""}`}
+                aria-pressed={categoryFilter === null}
+                data-category-filter=""
+                onClick={() => setCategoryFilter(null)}
               >
                 {t("settings.connectors.catalog.categoryAll")}
               </button>
@@ -962,7 +962,7 @@ export function ConnectorCatalogPanel({
                   size="sm"
                   onClick={() => {
                     setSearchQuery("");
-                    setCategoryFilter("all");
+                    setCategoryFilter(null);
                     setProtocolFilter("all");
                     setStatusFilter("all");
                   }}

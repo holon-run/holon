@@ -26,7 +26,7 @@
       .toLocaleLowerCase(),
   }));
 
-  let selectedCategory = "all";
+  let selectedCategory = "";
   let selectedProtocol = "all";
 
   function applyFilters() {
@@ -39,7 +39,7 @@
 
     for (const entry of entries) {
       const categoryOk =
-        selectedCategory === "all" || entry.categories.includes(selectedCategory);
+        selectedCategory === "" || entry.categories.includes(selectedCategory);
       const protocolOk =
         selectedProtocol === "all" || entry.protocol === selectedProtocol;
       const textOk = terms.every((term) => entry.searchText.includes(term));
@@ -53,7 +53,7 @@
     }
 
     for (const button of categoryButtons) {
-      const isActive = button.dataset.connectorCategory === selectedCategory;
+      const isActive = (button.dataset.connectorCategory ?? "") === selectedCategory;
       button.setAttribute("aria-pressed", isActive ? "true" : "false");
     }
 
@@ -69,7 +69,7 @@
   }
 
   function clearFilters() {
-    selectedCategory = "all";
+    selectedCategory = "";
     selectedProtocol = "all";
     if (searchInput) searchInput.value = "";
     if (protocolSelect) protocolSelect.value = "all";
@@ -86,7 +86,7 @@
   });
   for (const button of categoryButtons) {
     button.addEventListener("click", () => {
-      selectedCategory = button.dataset.connectorCategory || "all";
+      selectedCategory = button.dataset.connectorCategory ?? "";
       applyFilters();
     });
   }
