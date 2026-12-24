@@ -321,7 +321,7 @@ impl RuntimeDb {
         let (committed, next_cursors) = self.transaction_with_context(
             RuntimeDbWriteContext::sync("runtime_db.retention", "retained_evidence"),
             |tx| {
-                build_retention_commit_with_cursors(
+                let (committed, next_cursors) = build_retention_commit_with_cursors(
                     tx,
                     &policy,
                     now,
@@ -329,7 +329,20 @@ impl RuntimeDb {
                     Some(tx),
                     &cursors,
                     None,
-                )
+                )?;
+                let mut touched_agents = BTreeSet::new();
+                for row in &committed.removed_transcript_entries {
+                    touched_agents.insert(row.agent_id.as_str());
+                }
+                for row in &committed.removed_tool_executions {
+                    touched_agents.insert(row.agent_id.as_str());
+                }
+                for agent_id in touched_agents {
+                    let _ = super::input_evidence_snapshot::bump_input_evidence_mutation_tx(
+                        tx, agent_id, 1,
+                    )?;
+                }
+                Ok((committed, next_cursors))
             },
         )?;
         self.install_committed_retention_cursors(next_cursors);

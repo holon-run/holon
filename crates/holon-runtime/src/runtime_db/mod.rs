@@ -1219,25 +1219,17 @@ impl RuntimeDb {
     /// it may run more than once. Failure certainty is available through
     /// [`persistence_certainty`]; an indeterminate result must be reconciled before replay.
     #[track_caller]
-    pub fn transaction<T>(&self, mut f: impl FnMut(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
-        self.writer.append_wait(move |tx| {
-            let _guard = evidence_cache::enter_db_cache_scope(&cache);
-            f(tx)
-        })
+    pub fn transaction<T>(&self, f: impl FnMut(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.writer.append_wait(f)
     }
 
     #[track_caller]
     pub(crate) fn transaction_with_context<T>(
         &self,
         context: RuntimeDbWriteContext,
-        mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
+        f: impl FnMut(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
-        self.writer.append_wait_with_context(context, move |tx| {
-            let _guard = evidence_cache::enter_db_cache_scope(&cache);
-            f(tx)
-        })
+        self.writer.append_wait_with_context(context, f)
     }
 
     #[track_caller]
@@ -1245,14 +1237,10 @@ impl RuntimeDb {
         &self,
         context: RuntimeDbWriteContext,
         phases: &WriteCallbackPhases,
-        mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
+        f: impl FnMut(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
         self.writer
-            .append_wait_with_callback_phases(context, Some(phases), move |tx| {
-                let _guard = evidence_cache::enter_db_cache_scope(&cache);
-                f(tx)
-            })
+            .append_wait_with_callback_phases(context, Some(phases), f)
     }
 
     #[track_caller]
@@ -1260,11 +1248,7 @@ impl RuntimeDb {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
-        self.writer.append_wait_once(move |tx| {
-            let _guard = evidence_cache::enter_db_cache_scope(&cache);
-            f(tx)
-        })
+        self.writer.append_wait_once(f)
     }
 
     #[track_caller]
@@ -1273,12 +1257,7 @@ impl RuntimeDb {
         context: RuntimeDbWriteContext,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
-        self.writer
-            .append_wait_once_with_context(context, move |tx| {
-                let _guard = evidence_cache::enter_db_cache_scope(&cache);
-                f(tx)
-            })
+        self.writer.append_wait_once_with_context(context, f)
     }
 
     /// Run one DEFERRED write-channel transaction. Reads inside the body
@@ -1292,12 +1271,8 @@ impl RuntimeDb {
         context: RuntimeDbWriteContext,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
         self.writer
-            .append_wait_deferred_once_with_context(context, move |tx| {
-                let _guard = evidence_cache::enter_db_cache_scope(&cache);
-                f(tx)
-            })
+            .append_wait_deferred_once_with_context(context, f)
     }
 
     /// Same DEFERRED one-shot attempt as
@@ -1310,15 +1285,8 @@ impl RuntimeDb {
         phases: &WriteCallbackPhases,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let cache = std::sync::Arc::clone(&self.evidence_cache);
-        self.writer.append_wait_deferred_once_with_callback_phases(
-            context,
-            Some(phases),
-            move |tx| {
-                let _guard = evidence_cache::enter_db_cache_scope(&cache);
-                f(tx)
-            },
-        )
+        self.writer
+            .append_wait_deferred_once_with_callback_phases(context, Some(phases), f)
     }
 
     /// Run a DEFERRED attempt first when phase attribution is requested, then

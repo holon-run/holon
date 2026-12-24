@@ -47,6 +47,7 @@ pub(in crate::runtime_db) struct NativeInputWriteProof<'tx, 'conn> {
     scope: InputEvidenceScope,
     first: BTreeMap<Key, Option<NativeInputBirth>>,
     base_cursor: u64,
+    base_mutation_cursor: Option<u64>,
     query_source: Option<&'tx OriginalInputQuerySource>,
 }
 
@@ -101,6 +102,7 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         };
         ensure!(current, InputEvidenceSnapshotError::RetiredScope);
         let base_cursor = cursor_tx(tx, scope)?.unwrap_or(0);
+        let base_mutation_cursor = super::mutation_cursor_tx(tx, &scope.agent_id)?;
         let mut first = BTreeMap::new();
         visit(&mut |family, id| {
             ensure!(!id.is_empty(), "Input birth original address is empty");
@@ -114,6 +116,7 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             scope: scope.clone(),
             first,
             base_cursor,
+            base_mutation_cursor,
             query_source: None,
         }))
     }
@@ -229,10 +232,11 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         } else {
             None
         };
+        let mutation_advance = self
+            .base_mutation_cursor
+            .zip(super::mutation_cursor_tx(tx, &self.scope.agent_id)?);
         delta.query_advance = Some(Arc::new(CommittedInputQueryAdvance {
-            write_seq_advance: crate::runtime_db::evidence_cache::take_tx_write_seq_advance(
-                &self.scope.agent_id,
-            ),
+            mutation_advance,
             scope: self.scope,
             base_cursor: self.base_cursor,
             cursor,
@@ -251,7 +255,7 @@ pub(crate) struct CommittedInputQueryAdvance {
     cursor: u64,
     born: BTreeMap<Key, Option<NativeInputBirth>>,
     publication: Option<CommittedInputQueryPublication>,
-    write_seq_advance: Option<((u64, u64), (u64, u64))>,
+    mutation_advance: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -273,8 +277,8 @@ impl CommittedInputQueryAdvance {
         self.cursor
     }
 
-    pub(crate) fn write_seq_advance(&self) -> Option<((u64, u64), (u64, u64))> {
-        self.write_seq_advance
+    pub(crate) fn mutation_advance(&self) -> Option<(u64, u64)> {
+        self.mutation_advance
     }
 
     #[cfg(test)]

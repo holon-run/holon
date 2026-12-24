@@ -373,10 +373,6 @@ pub(crate) struct VersionedEvidenceCache {
     max_entry_bytes: usize,
     shard_max_bytes: usize,
     shards: Box<[Mutex<EvidenceCacheShard>]>,
-    /// Per-agent monotonic write/invalidation sequence, active regardless of
-    /// `max_bytes` so same-owner incremental `CoverageMiss` loads can detect
-    /// any out-of-band canonical write, prune, or turn redaction in O(1).
-    agent_write_seqs: Box<[Mutex<HashMap<String, u64>>]>,
     generation: AtomicU64,
     global_clear_gen: AtomicU64,
     hits: AtomicU64,
@@ -417,16 +413,11 @@ impl VersionedEvidenceCache {
             .map(|_| Mutex::new(EvidenceCacheShard::default()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let agent_write_seqs = (0..SHARD_COUNT)
-            .map(|_| Mutex::new(HashMap::new()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         Self {
             max_bytes,
             max_entry_bytes,
             shard_max_bytes,
             shards,
-            agent_write_seqs,
             generation: AtomicU64::new(1),
             global_clear_gen: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -461,40 +452,6 @@ impl VersionedEvidenceCache {
         family.as_str().hash(&mut hasher);
         record_id.hash(&mut hasher);
         (hasher.finish() as usize) % SHARD_COUNT
-    }
-
-    fn agent_shard_index_for(agent_id: &str) -> usize {
-        let mut hasher = DefaultHasher::new();
-        agent_id.hash(&mut hasher);
-        (hasher.finish() as usize) % SHARD_COUNT
-    }
-
-    /// Current `(global_clear_gen, agent_write_seq)` fence for `agent_id`.
-    pub(crate) fn agent_write_seq(&self, agent_id: &str) -> (u64, u64) {
-        let clear_gen = self.global_clear_gen.load(Ordering::Acquire);
-        let idx = Self::agent_shard_index_for(agent_id);
-        let seq = self.agent_write_seqs[idx]
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(agent_id)
-            .copied()
-            .unwrap_or(0);
-        (clear_gen, seq)
-    }
-
-    /// Advances `agent_id`'s write/invalidation sequence by 1, returning
-    /// `((clear_gen, prev_seq), (clear_gen, next_seq))`.
-    pub(crate) fn bump_agent_write_seq(&self, agent_id: &str) -> ((u64, u64), (u64, u64)) {
-        let clear_gen = self.global_clear_gen.load(Ordering::Acquire);
-        let idx = Self::agent_shard_index_for(agent_id);
-        let mut map = self.agent_write_seqs[idx]
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let entry = map.entry(agent_id.to_owned()).or_insert(0);
-        let prev = *entry;
-        let next = prev.saturating_add(1);
-        *entry = next;
-        ((clear_gen, prev), (clear_gen, next))
     }
 
     pub(crate) fn get(&self, key: &VersionedEvidenceKey) -> Option<CachedEvidenceEntry> {
@@ -565,7 +522,6 @@ impl VersionedEvidenceCache {
 
     /// Evict all cached versions/incarnations of one `(agent_id, family, record_id)`.
     pub(crate) fn evict_record(&self, agent_id: &str, family: Family, record_id: &str) {
-        let _ = self.bump_agent_write_seq(agent_id);
         if self.force_evict_fallback_for_tests.load(Ordering::Relaxed) {
             self.clear_all();
             return;
@@ -601,7 +557,6 @@ impl VersionedEvidenceCache {
 
     /// Evict all cached entries for one `(agent_id, identity_incarnation)` scope.
     pub(crate) fn evict_scope(&self, agent_id: &str, identity_incarnation: u64) {
-        let _ = self.bump_agent_write_seq(agent_id);
         if self.force_evict_fallback_for_tests.load(Ordering::Relaxed) {
             self.clear_all();
             return;
@@ -631,7 +586,6 @@ impl VersionedEvidenceCache {
     /// Evict all cached entries across all incarnations of `agent_id` (used on
     /// turn content deletion and agent deletion).
     pub(crate) fn evict_agent(&self, agent_id: &str) {
-        let _ = self.bump_agent_write_seq(agent_id);
         if self.force_evict_fallback_for_tests.load(Ordering::Relaxed) {
             self.clear_all();
             return;
@@ -756,68 +710,10 @@ pub(crate) struct ActiveEvidenceCacheContext {
 thread_local! {
     static ACTIVE_EVIDENCE_CACHE: RefCell<Option<ActiveEvidenceCacheContext>> =
         const { RefCell::new(None) };
-    static ACTIVE_DB_CACHE: RefCell<Option<Arc<VersionedEvidenceCache>>> =
-        const { RefCell::new(None) };
-    static PENDING_TX_WRITE_SEQS: RefCell<HashMap<String, ((u64, u64), (u64, u64))>> =
-        RefCell::new(HashMap::new());
-}
-
-pub(crate) struct ActiveDbCacheGuard {
-    previous: Option<Arc<VersionedEvidenceCache>>,
-    previous_pending: HashMap<String, ((u64, u64), (u64, u64))>,
-}
-
-impl Drop for ActiveDbCacheGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        let previous_pending = std::mem::take(&mut self.previous_pending);
-        ACTIVE_DB_CACHE.with(|slot| {
-            *slot.borrow_mut() = previous;
-        });
-        PENDING_TX_WRITE_SEQS.with(|slot| {
-            *slot.borrow_mut() = previous_pending;
-        });
-    }
-}
-
-pub(crate) fn enter_db_cache_scope(cache: &Arc<VersionedEvidenceCache>) -> ActiveDbCacheGuard {
-    let previous = ACTIVE_DB_CACHE
-        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), Some(Arc::clone(cache))));
-    let previous_pending =
-        PENDING_TX_WRITE_SEQS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    ActiveDbCacheGuard {
-        previous,
-        previous_pending,
-    }
-}
-
-pub(crate) fn active_db_cache() -> Option<Arc<VersionedEvidenceCache>> {
-    ACTIVE_DB_CACHE.with(|slot| slot.borrow().clone())
-}
-
-/// Bumps `agent_id`'s write sequence on the active `RuntimeDb` cache (when one
-/// is bound to this thread) and coalesces multiple writes within the same
-/// transaction into `(first_prev_seq, latest_next_seq)`.
-pub(crate) fn record_tx_agent_write(agent_id: &str) {
-    let Some(cache) = active_db_cache() else {
-        return;
-    };
-    let (prev, next) = cache.bump_agent_write_seq(agent_id);
-    PENDING_TX_WRITE_SEQS.with(|slot| {
-        let mut map = slot.borrow_mut();
-        map.entry(agent_id.to_owned())
-            .and_modify(|existing| existing.1 = next)
-            .or_insert((prev, next));
-    });
-}
-
-pub(crate) fn take_tx_write_seq_advance(agent_id: &str) -> Option<((u64, u64), (u64, u64))> {
-    PENDING_TX_WRITE_SEQS.with(|slot| slot.borrow_mut().remove(agent_id))
 }
 
 pub(crate) struct ActiveEvidenceCacheGuard {
     previous: Option<ActiveEvidenceCacheContext>,
-    _db_guard: Option<ActiveDbCacheGuard>,
 }
 
 impl Drop for ActiveEvidenceCacheGuard {
@@ -833,7 +729,6 @@ pub(crate) fn enter_active_cache_before_tx(
     cache: &Arc<VersionedEvidenceCache>,
     connection: &rusqlite::Connection,
 ) -> ActiveEvidenceCacheGuard {
-    let db_guard = enter_db_cache_scope(cache);
     let next = if cache.is_enabled() && connection.is_autocommit() {
         let read_gen = cache.current_generation();
         Some(ActiveEvidenceCacheContext {
@@ -846,10 +741,7 @@ pub(crate) fn enter_active_cache_before_tx(
     };
     let previous =
         ACTIVE_EVIDENCE_CACHE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next));
-    ActiveEvidenceCacheGuard {
-        previous,
-        _db_guard: Some(db_guard),
-    }
+    ActiveEvidenceCacheGuard { previous }
 }
 
 /// Temporarily disables active cache consultation/population for finite,
@@ -857,10 +749,7 @@ pub(crate) fn enter_active_cache_before_tx(
 /// must drop strictly with their caller-owned handle.
 pub(crate) fn suspend_active_cache() -> ActiveEvidenceCacheGuard {
     let previous = ACTIVE_EVIDENCE_CACHE.with(|slot| slot.borrow_mut().take());
-    ActiveEvidenceCacheGuard {
-        previous,
-        _db_guard: None,
-    }
+    ActiveEvidenceCacheGuard { previous }
 }
 
 /// Returns the active snapshot-bound `RuntimeDb` cache context ONLY when `tx`

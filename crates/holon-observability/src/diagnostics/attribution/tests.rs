@@ -50,6 +50,7 @@ fn input_prepare_attribution_stages_are_fixed_and_unique() {
             "db.input.prepare.records",
             "db.input.prepare.current",
             "db.input.prepare.source.owner_change",
+            "db.input.prepare.source.coverage_miss",
             "db.input.prepare.source.validated_recovery",
             "db.input.prepare.source.context",
             "db.input.prepare.source.generic",

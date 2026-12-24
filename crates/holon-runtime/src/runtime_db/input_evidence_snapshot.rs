@@ -1182,7 +1182,7 @@ fn register_committed_input_evidence_inner_tx(
         }
     }
     if !replay_append && !final_records.is_empty() {
-        super::evidence_cache::record_tx_agent_write(&scope.agent_id);
+        bump_input_evidence_mutation_tx(tx, &scope.agent_id, u64::try_from(final_records.len())?)?;
     }
     Ok(CommittedInputEvidenceDelta {
         query_advance: None,
@@ -1742,19 +1742,17 @@ fn prepare_input_records_inner_tx(
     let mut timer = crate::diagnostics::attribution::INPUT_PREPARE_RECORDS.start();
     let mut source_timer = source.stage().start();
     prepare_attribution::begin_run(source.label());
-    let write_seq_before = super::evidence_cache::active_db_cache()
-        .map(|cache| cache.agent_write_seq(&scope.agent_id));
+    let mutation_cursor = mutation_cursor_tx(tx, &scope.agent_id)?;
     let birth_cursor = native_birth::installed(tx)?
-        .then(|| native_birth::cursor_tx(tx, scope))
-        .transpose()?
-        .flatten()
-        .unwrap_or(0);
+        .then(|| Ok::<u64, anyhow::Error>(native_birth::cursor_tx(tx, scope)?.unwrap_or(0)))
+        .transpose()?;
     let verified_base = base_inputs.filter(|base| {
-        let (fence_seq, fence_cursor) = base.incremental_fence();
+        let (fence_mutation, fence_birth) = base.incremental_fence();
         base.belongs_to(scope)
-            && fence_seq.is_some()
-            && fence_seq == write_seq_before
-            && fence_cursor == Some(birth_cursor)
+            && mutation_cursor.is_some()
+            && birth_cursor.is_some()
+            && fence_mutation == mutation_cursor
+            && fence_birth == birth_cursor
     });
     // At bootstrap an unverifiable required source prevents safe construction.
     // For a running agent the scheduler can reject the individual input
@@ -2500,12 +2498,74 @@ fn prepare_input_records_inner_tx(
         },
         query,
     )?;
-    let write_seq_after = super::evidence_cache::active_db_cache()
-        .map(|cache| cache.agent_write_seq(&scope.agent_id));
-    if write_seq_before.is_some() && write_seq_before == write_seq_after {
-        resident = resident.with_incremental_fence(write_seq_before, Some(birth_cursor));
+    if mutation_cursor.is_some() && birth_cursor.is_some() {
+        resident = resident.with_incremental_fence(mutation_cursor, birth_cursor);
     }
     Ok(resident)
+}
+
+const INPUT_EVIDENCE_MUTATION_SEQUENCE: &str = "input_evidence_mutation";
+
+fn runtime_sequences_installed_tx(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sequences')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Reads the durable per-agent `InputEvidence` mutation cursor from `tx`'s own
+/// SQLite WAL snapshot so incremental `CoverageMiss` fences are strictly
+/// MVCC-consistent with every row read in `tx` (#5810).
+pub(in crate::runtime_db) fn mutation_cursor_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<Option<u64>> {
+    if !runtime_sequences_installed_tx(tx)? {
+        return Ok(None);
+    }
+    let scope_key = holon_storage::sequences::agent_sequence_scope(agent_id);
+    let cursor: i64 = tx.query_row(
+        "SELECT COALESCE(
+            (SELECT last_value FROM runtime_sequences WHERE domain = ?1 AND scope_key = ?2),
+            0
+         )",
+        params![INPUT_EVIDENCE_MUTATION_SEQUENCE, scope_key],
+        |row| row.get(0),
+    )?;
+    Ok(Some(
+        u64::try_from(cursor).context("negative input_evidence_mutation sequence")?,
+    ))
+}
+
+/// Advances `agent_id`'s durable `InputEvidence` mutation cursor inside the
+/// active SQLite writer transaction `tx`, covering in-place updates of existing
+/// records (which do not allocate a new `input_evidence_birth` sequence),
+/// prunes, retention passes, and turn content deletions.
+pub(in crate::runtime_db) fn bump_input_evidence_mutation_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    step: u64,
+) -> Result<Option<(u64, u64)>> {
+    if step == 0 || !runtime_sequences_installed_tx(tx)? {
+        return Ok(None);
+    }
+    let scope_key = holon_storage::sequences::agent_sequence_scope(agent_id);
+    let step_i64 = i64::try_from(step).context("input_evidence_mutation step overflow")?;
+    let next_i64: i64 = tx.query_row(
+        "INSERT INTO runtime_sequences(domain, scope_key, last_value)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(domain, scope_key) DO UPDATE SET
+           last_value = runtime_sequences.last_value + excluded.last_value
+         RETURNING last_value",
+        params![INPUT_EVIDENCE_MUTATION_SEQUENCE, scope_key, step_i64],
+        |row| row.get(0),
+    )?;
+    let next = u64::try_from(next_i64).context("negative input_evidence_mutation sequence")?;
+    let prev = next
+        .checked_sub(step)
+        .context("input_evidence_mutation sequence underflow")?;
+    Ok(Some((prev, next)))
 }
 fn replay_source_absence_tx(
     tx: &Transaction<'_>,
@@ -5121,7 +5181,7 @@ pub(super) fn publish_pruned_input_evidence_tx(
         keys.push(removal.key.clone());
     }
     if !removals.is_empty() {
-        super::evidence_cache::record_tx_agent_write(&scope.agent_id);
+        bump_input_evidence_mutation_tx(tx, &scope.agent_id, u64::try_from(removals.len())?)?;
     }
     Ok(CommittedInputEvidenceDelta {
         output_recall_invalidation,

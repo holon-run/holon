@@ -284,6 +284,7 @@ pub fn delete_turn_content(
         .collect();
 
         mark_input_evidence_pruned(tx, agent_id, &target)?;
+        let _ = super::input_evidence_snapshot::bump_input_evidence_mutation_tx(tx, agent_id, 1)?;
         let removed_evidence = remove_exclusive_evidence(tx, agent_id, &target, &evidence, now)?;
         scrub_retained_payloads(tx, agent_id, &target)?;
         let invalidated_episodes = invalidate_episodes(tx, agent_id, &target, now)?;

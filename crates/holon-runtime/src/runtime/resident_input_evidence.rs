@@ -604,10 +604,11 @@ pub(crate) struct ResidentInputEvidence {
     /// recovered, distinguishing genuine `OwnerChange` transitions from
     /// same-owner window/mandatory-root `CoverageMiss` expansions (#5810).
     prepared_owner_epoch: Option<u64>,
-    /// Monotonic `(global_clear_gen, agent_write_seq)` fence proving no
-    /// canonical InputEvidence write, prune, or turn redaction occurred
-    /// outside this resident snapshot's `with_committed` chain.
-    verified_write_seq: Option<(u64, u64)>,
+    /// Durable SQLite `runtime_sequences(domain='input_evidence_mutation')`
+    /// cursor observed inside the preparation transaction's WAL snapshot or
+    /// advanced via `CommittedInputQueryAdvance`, keeping the incremental
+    /// fence strictly MVCC-aligned with `tx` (#5810).
+    verified_mutation_cursor: Option<u64>,
     /// Canonical `input_evidence_birth` sequence observed when this snapshot
     /// was prepared or advanced via `CommittedInputQueryAdvance`.
     verified_birth_cursor: Option<u64>,
@@ -852,7 +853,7 @@ impl ResidentInputEvidence {
             budget: None,
             validated_keys: None,
             prepared_owner_epoch: None,
-            verified_write_seq: None,
+            verified_mutation_cursor: None,
             verified_birth_cursor: None,
         };
         result.trim_and_validate()?;
@@ -871,15 +872,15 @@ impl ResidentInputEvidence {
     }
     pub(crate) fn with_incremental_fence(
         mut self,
-        write_seq: Option<(u64, u64)>,
+        mutation_cursor: Option<u64>,
         birth_cursor: Option<u64>,
     ) -> Self {
-        self.verified_write_seq = write_seq;
+        self.verified_mutation_cursor = mutation_cursor;
         self.verified_birth_cursor = birth_cursor;
         self
     }
-    pub(crate) fn incremental_fence(&self) -> (Option<(u64, u64)>, Option<u64>) {
-        (self.verified_write_seq, self.verified_birth_cursor)
+    pub(crate) fn incremental_fence(&self) -> (Option<u64>, Option<u64>) {
+        (self.verified_mutation_cursor, self.verified_birth_cursor)
     }
     pub(crate) fn optional_query_coverage(&self) -> Option<&Arc<InputQueryCoverage>> {
         self.query.as_ref()
@@ -1715,19 +1716,20 @@ impl ResidentInputEvidence {
                 next.verified_birth_cursor = (self.verified_birth_cursor
                     == Some(advance.base_cursor()))
                 .then_some(advance.cursor());
-                match advance.write_seq_advance() {
-                    Some((prev_seq, next_seq)) => {
-                        next.verified_write_seq =
-                            (self.verified_write_seq == Some(prev_seq)).then_some(next_seq);
+                match advance.mutation_advance() {
+                    Some((prev_mutation, next_mutation)) => {
+                        next.verified_mutation_cursor = (self.verified_mutation_cursor
+                            == Some(prev_mutation))
+                        .then_some(next_mutation);
                     }
                     None if !delta.records.is_empty() || !delta.removals.is_empty() => {
-                        next.verified_write_seq = None;
+                        next.verified_mutation_cursor = None;
                     }
                     None => {}
                 }
             }
             None if !delta.records.is_empty() || !delta.removals.is_empty() => {
-                next.verified_write_seq = None;
+                next.verified_mutation_cursor = None;
                 next.verified_birth_cursor = None;
             }
             None => {}
