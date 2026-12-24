@@ -607,6 +607,7 @@ fn app_config_applies_provider_overrides_before_materializing_openai_codex_profi
             providers: BTreeMap::from([(
                 ProviderId::openai_codex(),
                 ProviderConfigFile {
+                    timeouts: Default::default(),
                     discovery: None,
                     headers: Default::default(),
                     cache_capabilities: None,
@@ -755,6 +756,7 @@ fn app_config_rejects_bad_credential_store_permissions_when_store_exists() {
     config.providers.insert(
         ProviderId::parse("openrouter").unwrap(),
         ProviderConfigFile {
+            timeouts: Default::default(),
             discovery: None,
             headers: Default::default(),
             cache_capabilities: None,
@@ -846,6 +848,7 @@ fn config_inspection_loads_provider_state_without_resolved_model() {
             providers: BTreeMap::from([(
                 provider_id.clone(),
                 ProviderConfigFile {
+                    timeouts: Default::default(),
                     discovery: None,
                     headers: Default::default(),
                     cache_capabilities: None,
@@ -1287,6 +1290,7 @@ fn load_persisted_config_uses_default_endpoint_override_for_runtime_provider() {
             providers: BTreeMap::from([(
                 provider_id.clone(),
                 ProviderConfigFile {
+                    timeouts: Default::default(),
                     discovery: None,
                     headers: Default::default(),
                     cache_capabilities: None,
@@ -1298,6 +1302,7 @@ fn load_persisted_config_uses_default_endpoint_override_for_runtime_provider() {
                     endpoints: BTreeMap::from([(
                         ProviderEndpointId::default_endpoint(),
                         ProviderEndpointConfigFile {
+                            timeouts: Default::default(),
                             discovery: None,
                             headers: Default::default(),
                             transport: Some(ProviderTransportKind::OpenAiChatCompletions),
@@ -1344,6 +1349,7 @@ fn load_persisted_config_materializes_plan_endpoint_alias() {
             providers: BTreeMap::from([(
                 provider_id.clone(),
                 ProviderConfigFile {
+                    timeouts: Default::default(),
                     discovery: None,
                     headers: Default::default(),
                     cache_capabilities: None,
@@ -1355,6 +1361,7 @@ fn load_persisted_config_materializes_plan_endpoint_alias() {
                     endpoints: BTreeMap::from([(
                         endpoint_id.clone(),
                         ProviderEndpointConfigFile {
+                            timeouts: Default::default(),
                             discovery: None,
                             headers: Default::default(),
                             transport: Some(ProviderTransportKind::OpenAiChatCompletions),

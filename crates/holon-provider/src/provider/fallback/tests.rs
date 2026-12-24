@@ -76,6 +76,7 @@ fn http_candidate_with_context_window(
         _ => ProviderId::openai(),
     };
     let config = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: id.clone(),
         route_provider: id.clone(),

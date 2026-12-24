@@ -170,6 +170,7 @@ async fn generate_image_shared_quota_releases_permit_on_cancellation() {
 fn image_contract_endpoint_and_transport_intersection() {
     let route = ModelRouteRef::parse("openai@default/gpt-image-2").unwrap();
     let mut runtime = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: route.provider.clone(),
         route_provider: route.provider.clone(),

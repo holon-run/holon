@@ -1816,6 +1816,7 @@ async fn openai_codex_streaming_body_read_failure_counts_sse_events_and_writes_f
         url,
         &json!({ "model": "gpt-5.4", "stream": true }),
         vec![("authorization", "Bearer must-not-leak".into())],
+        crate::provider::transports::test_http_timeouts(),
         Some(&trace),
         Some("agent-stream-diag"),
         "openai-codex",

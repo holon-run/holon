@@ -617,6 +617,7 @@ fn build_provider_from_config_uses_custom_openai_responses_provider() {
     fixture.providers.insert(
         provider_id.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: provider_id.clone(),
             route_provider: provider_id,
@@ -666,6 +667,7 @@ fn build_candidate_accepts_openai_responses_without_auth() {
     fixture.providers.insert(
         provider_id.clone(),
         ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: provider_id.clone(),
             route_provider: provider_id,

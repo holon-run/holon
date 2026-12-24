@@ -45,7 +45,7 @@ async fn phase_timeout_error_body_trace_does_not_claim_body_completed() {
                 .unwrap();
             let response = build_http_client().unwrap().get(url).send().await.unwrap();
             trace.write_response_headers(response.status(), response.headers());
-            assert!(read_error_response_body(response, Some(&trace))
+            assert!(read_error_response_body(response, timeouts, Some(&trace))
                 .await
                 .unwrap()
                 .is_empty());

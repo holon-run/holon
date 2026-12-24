@@ -113,6 +113,7 @@ fn anthropic_runtime_config(base_url: String) -> ProviderRuntimeConfig {
             ..Default::default()
         },
         headers: Default::default(),
+        timeouts: Default::default(),
         credential: Some("test-anthropic-key".into()),
         credential_store_path: None,
         codex_home: None,
@@ -162,6 +163,7 @@ fn codex_runtime_config(base_url: String, home: &std::path::Path) -> ProviderRun
             ..Default::default()
         },
         headers: Default::default(),
+        timeouts: Default::default(),
         credential: None,
         credential_store_path: None,
         codex_home: Some(codex_home),

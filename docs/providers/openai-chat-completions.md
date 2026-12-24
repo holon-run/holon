@@ -230,12 +230,40 @@ cargo test --test live_openai_chat_completions
 
 ### Safety Limits
 
-- **Request send timeout**: 300 seconds default for request send/header phase; override with
-  `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`
-- **Streaming idle timeout**: 300 seconds default between streamed chunks; override with
-  `HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS`
+Inference HTTP timeouts resolve per field in precedence order:
+**environment variables > endpoint `timeouts` > provider `timeouts` > built-in provider defaults > global defaults**.
+
+- **Connect timeout (`connect_secs`)**: 30 seconds default for TCP/TLS connection setup
+- **Request timeout (`request_secs`)**: 300 seconds default for non-streaming `FullRequest` operations (including Chat Completions); effective `FullRequest` total deadline is `min(request_secs, total_secs)` when `total_secs` is set, otherwise `request_secs`
+- **Text stream headers timeout (`text_headers_secs`)**: 90 seconds global default (600 seconds built-in for `llamacpp`) for streaming text send-to-headers
+- **Response body timeout (`body_secs`)**: 300 seconds default for non-streaming response body read and parse; override globally with `HOLON_PROVIDER_RESPONSE_BODY_TIMEOUT_SECS` (or fallback via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`)
+- **Streaming idle timeout (`idle_ms`)**: 300000 milliseconds (300 seconds) default between streamed chunks, including the first chunk; override globally with `HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS` (never derived from `HOLON_PROVIDER_HTTP_TIMEOUT_SECS`)
+- **Total request cap (`total_secs`)**: unset by default (no implicit 300-second streaming total cap); set explicitly in config or globally via `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` (which also overrides `request`, `text_headers`, and acts as the environment fallback for `body`)
 - **Token limits**: Configurable via `max_tokens`
 - **Response size**: Maximum output tokens enforced by model
+
+File configuration accepts only representable positive integers (zero, invalid types, unknown fields, and overflowing values fail validation with the field path). Omitted fields inherit from the next lower layer:
+
+```json
+{
+  "providers": {
+    "openai": {
+      "timeouts": {
+        "connect_secs": 15,
+        "request_secs": 180,
+        "body_secs": 180
+      },
+      "endpoints": {
+        "slow": {
+          "timeouts": {
+            "request_secs": 600
+          }
+        }
+      }
+    }
+  }
+}
+```
 
 ### Token Usage
 
@@ -342,8 +370,9 @@ Model references: `deepseek/deepseek-v4-flash`
    - Consider higher-tier API plan
 
 4. **Streaming timeout**
-   - Increase `HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS` for long gaps between stream chunks
-   - Increase `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` only if request send/header setup is slow
+   - Configure per-provider or per-endpoint `timeouts` (`text_headers_secs`, `idle_ms`, `request_secs`, `body_secs`, `connect_secs`, `total_secs`) instead of relaxing global budgets for all providers
+   - Increase `HOLON_PROVIDER_STREAM_IDLE_TIMEOUT_MS` only if you intentionally want a global idle override across all providers
+   - Increase `HOLON_PROVIDER_HTTP_TIMEOUT_SECS` only as a global escape hatch (note that it also sets a client-wide total request cap)
    - Check network connectivity
    - Verify server load/status
 

@@ -607,6 +607,8 @@ impl RuntimeModelCatalog {
                 runtime_config.headers =
                     effective_provider_headers(stored, &runtime_config.route_endpoint)
                         .expect("provider header budgets were validated during config load");
+                runtime_config.timeouts =
+                    effective_provider_timeouts(stored, &runtime_config.route_endpoint);
             }
             provider_endpoints.push(ResolvedProviderEndpointConfig {
                 provider: default.provider.clone(),
@@ -1477,6 +1479,7 @@ fn deepseek_responses_runtime_config(default: &ProviderRuntimeConfig) -> Provide
         .flatten();
     ProviderRuntimeConfig {
         headers: Default::default(),
+        timeouts: Default::default(),
         id: default.id.clone(),
         route_provider: default.route_provider.clone(),
         route_endpoint: ProviderEndpointId::parse("responses").expect("valid built-in endpoint"),

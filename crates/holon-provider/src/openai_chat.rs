@@ -175,8 +175,19 @@ impl OpenAiChatCompletionsProvider {
         headers: Vec<(&str, String)>,
         transport: &T,
     ) -> Result<T::Output> {
+        self.complete_with_client(&self.client, body, headers, transport)
+            .await
+    }
+
+    pub async fn complete_with_client<T: ChatCompletionsTransport>(
+        &self,
+        client: &Client,
+        body: Value,
+        headers: Vec<(&str, String)>,
+        transport: &T,
+    ) -> Result<T::Output> {
         let url = self.chat_completions_url();
-        complete_chat_request(&self.client, &url, body, headers, transport).await
+        complete_chat_request(client, &url, body, headers, transport).await
     }
 
     /// Resolve the chat-completions endpoint for this provider.

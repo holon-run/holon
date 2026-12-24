@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -24,7 +23,7 @@ use crate::{
     },
 };
 
-use super::{build_http_client, response_body_timeout, send_provider_request, RequestDeadline};
+use super::{send_provider_request, ProviderHttpClient, RequestDeadline};
 use crate::provider::budget::{
     effective_output_tokens, estimate_context_budget, preview_context_retry, ContextBudget,
 };
@@ -42,7 +41,7 @@ const OUTPUT_FIELDS: &[&str] = &["generationConfig.maxOutputTokens"];
 
 #[derive(Clone)]
 pub struct GeminiProvider {
-    client: Client,
+    http: ProviderHttpClient,
     request_headers: crate::provider::request_headers::ProviderRequestHeaders,
     base_url: String,
     api_key: String,
@@ -223,7 +222,7 @@ impl GeminiProvider {
         trace_home_dir: &Path,
         holon_version: &'static str,
     ) -> Result<Self> {
-        let client = build_http_client()?;
+        let http = ProviderHttpClient::from_runtime_config(provider_config)?;
         let api_key = provider_config
             .credential
             .clone()
@@ -238,7 +237,7 @@ impl GeminiProvider {
                 anyhow!("missing {credential_name}")
             })?;
         Ok(Self {
-            client,
+            http,
             base_url: provider_config.base_url.trim_end_matches('/').to_string(),
             request_headers: crate::provider::request_headers::ProviderRequestHeaders::new(
                 provider_config,
@@ -315,8 +314,9 @@ impl GeminiProvider {
                 &request_payload,
             )
         });
+        let (client, timeouts) = self.http.for_request()?;
         let body_bytes = serde_json::to_vec(&request_payload)?;
-        let mut request_builder = self.client.post(&url).body(body_bytes);
+        let mut request_builder = client.post(&url).body(body_bytes);
         for (name, value) in &headers {
             request_builder = request_builder.header(*name, value);
         }
@@ -328,6 +328,7 @@ impl GeminiProvider {
             Some(&self.model_ref),
             Some(url.as_str()),
             RequestDeadline::FullRequest,
+            timeouts,
             request_trace.as_ref(),
             request.dispatch_guard.as_deref(),
         )
@@ -338,7 +339,8 @@ impl GeminiProvider {
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
+            let body =
+                super::read_error_response_body(response, timeouts, request_trace.as_ref()).await?;
             return Err(set_provider_transport_streaming(
                 classify_status_error_with_trace(
                     "Gemini request failed",
@@ -354,7 +356,7 @@ impl GeminiProvider {
                 false,
             ));
         }
-        let text = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+        let text = match tokio::time::timeout(timeouts.body, response.text()).await {
             Ok(Ok(text)) => text,
             Ok(Err(error)) => {
                 return Err(classify_reqwest_transport_error_with_trace(
@@ -374,7 +376,7 @@ impl GeminiProvider {
                     "gemini",
                     Some(&self.model_ref),
                     Some(url.as_str()),
-                    format!("timed out after {:?}", response_body_timeout()),
+                    format!("timed out after {:?}", timeouts.body),
                     request_trace.as_ref(),
                 ));
             }
@@ -496,9 +498,9 @@ impl AgentProvider for GeminiProvider {
                         &request_payload,
                     )
                 });
+                let (client, timeouts) = self.http.for_request()?;
                 let request_started_at = chrono::Utc::now();
-                let mut request_builder = self
-                    .client
+                let mut request_builder = client
                     .post(&url)
                     .body(serde_json::to_vec(&request_payload)?);
                 for (name, value) in &headers {
@@ -512,6 +514,7 @@ impl AgentProvider for GeminiProvider {
                     Some(&model_ref),
                     Some(url.as_str()),
                     RequestDeadline::FullRequest,
+                    timeouts,
                     request_trace.as_ref(),
                     request.dispatch_guard.as_deref(),
                 )
@@ -523,7 +526,9 @@ impl AgentProvider for GeminiProvider {
                 if !response.status().is_success() {
                     let status = response.status();
                     let retry_after = parse_retry_after(response.headers());
-                    let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
+                    let body =
+                        super::read_error_response_body(response, timeouts, request_trace.as_ref())
+                            .await?;
                     return Err(set_provider_transport_streaming(
                         classify_status_error_with_trace(
                             "Gemini request failed",
@@ -541,7 +546,7 @@ impl AgentProvider for GeminiProvider {
                 }
 
                 let response_body =
-                    match tokio::time::timeout(response_body_timeout(), response.text()).await {
+                    match tokio::time::timeout(timeouts.body, response.text()).await {
                         Ok(Ok(text)) => text,
                         Ok(Err(error)) => {
                             return Err(classify_reqwest_transport_error_with_trace(
@@ -561,7 +566,7 @@ impl AgentProvider for GeminiProvider {
                                 "gemini",
                                 Some(&model_ref),
                                 Some(url.as_str()),
-                                format!("timed out after {:?}", response_body_timeout()),
+                                format!("timed out after {:?}", timeouts.body),
                                 request_trace.as_ref(),
                             ));
                         }

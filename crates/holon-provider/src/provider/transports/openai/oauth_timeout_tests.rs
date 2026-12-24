@@ -39,9 +39,9 @@ async fn phase_timeout_oauth_clients_do_not_inherit_inference_connect_budget() {
                 )
                 .unwrap();
                 for (client, inference) in [
-                    (codex.client.clone(), true),
+                    (codex.http.initial_client(), true),
                     (codex.oauth_client.clone(), false),
-                    (oauth.client.clone(), true),
+                    (oauth.http.initial_client(), true),
                     (oauth.auth.client.clone(), false),
                 ] {
                     let result =
@@ -64,4 +64,43 @@ async fn phase_timeout_oauth_clients_do_not_inherit_inference_connect_budget() {
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn provider_file_timeouts_do_not_bleed_into_oauth_refresh_client() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut connections = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            connections.push(socket); // Accept TCP, never finish TLS.
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = test_xai_oauth_config(json!({"access_token": "test"}).to_string());
+    cfg.timeouts = holon_domain::model_values::ProviderTimeoutsConfig {
+        connect_secs: Some(1),
+        total_secs: Some(1),
+        ..Default::default()
+    };
+    let oauth = OpenAiProvider::from_runtime_config(
+        &cfg,
+        "grok-test",
+        1024,
+        home.path(),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .unwrap();
+    // OAuth refresh client must ignore provider file connect_secs/total_secs.
+    let oauth_result = tokio::time::timeout(
+        Duration::from_millis(1200),
+        oauth.auth.client.get(&url).send(),
+    )
+    .await;
+    assert!(
+        oauth_result.is_err(),
+        "OAuth client must not inherit provider file connect/total budgets"
+    );
+    server.abort();
 }

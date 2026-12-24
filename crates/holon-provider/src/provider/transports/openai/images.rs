@@ -159,6 +159,7 @@ pub async fn send_openai_images_request(
     body: &Value,
     headers: Vec<(&str, String)>,
     provider_id: &str,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
 ) -> Result<Vec<ProviderGeneratedImage>> {
@@ -186,6 +187,7 @@ pub async fn send_openai_images_request(
         Some(&model_ref),
         Some(url.as_str()),
         RequestDeadline::HeadersOnly,
+        timeouts,
         request_trace.as_ref(),
         None,
     )
@@ -198,7 +200,7 @@ pub async fn send_openai_images_request(
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
-        let body = read_error_response_body(response, request_trace.as_ref()).await?;
+        let body = read_error_response_body(response, timeouts, request_trace.as_ref()).await?;
         return Err(classify_status_error_with_trace(
             "Images request failed",
             "response_status",
@@ -233,7 +235,7 @@ pub async fn send_openai_images_request(
         String::from_utf8(bytes)
             .map_err(|error| invalid_response_error("invalid image response encoding", error))
     };
-    let body = match tokio::time::timeout(response_body_timeout(), read_body).await {
+    let body = match tokio::time::timeout(timeouts.body, read_body).await {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => return Err(error),
         Err(_elapsed) => {
@@ -243,7 +245,7 @@ pub async fn send_openai_images_request(
                 provider_id,
                 Some(&model_ref),
                 Some(url.as_str()),
-                format!("timed out after {:?}", response_body_timeout()),
+                format!("timed out after {:?}", timeouts.body),
                 request_trace.as_ref(),
             ));
         }
@@ -349,6 +351,7 @@ pub async fn send_openai_codex_image_generation_request(
     url: String,
     body: &Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
 ) -> Result<Vec<ProviderGeneratedImage>> {
@@ -358,6 +361,7 @@ pub async fn send_openai_codex_image_generation_request(
         url,
         body,
         headers,
+        timeouts,
         trace,
         agent_id,
         "openai-codex",

@@ -2,7 +2,7 @@ use crate::provider::ProviderNativeWebSearchKind;
 use anyhow::{anyhow, Result};
 use holon_domain::model_values::{
     built_in_provider_allows_anonymous_access, ProviderEndpointId, ProviderId,
-    ProviderTransportKind,
+    ProviderTimeoutsConfig, ProviderTransportKind,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -47,6 +47,7 @@ pub struct ProviderRuntimeConfig {
     pub base_url: String,
     pub auth: ProviderAuthConfig,
     pub headers: ProviderHeaders,
+    pub timeouts: ProviderTimeoutsConfig,
     pub credential: Option<String>,
     pub credential_store_path: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,

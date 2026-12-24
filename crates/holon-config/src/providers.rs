@@ -20,7 +20,7 @@ pub enum ControlTransportKind {
 
 pub use holon_domain::model_values::{
     ModelDiscoveryDecoder, ProviderDiscoveryConfig, ProviderDiscoveryKind, ProviderId,
-    ProviderTransportKind, TransportCapabilities,
+    ProviderTimeoutsConfig, ProviderTransportKind, TransportCapabilities,
 };
 
 pub const DEFAULT_LOCAL_AGENT_ID: &str = "main";

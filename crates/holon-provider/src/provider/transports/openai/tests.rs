@@ -264,6 +264,7 @@ fn make_token(payload: serde_json::Value) -> String {
 
 fn test_openai_codex_config(credential: Option<String>) -> ProviderRuntimeConfig {
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: ProviderId::openai_codex(),
         route_provider: ProviderId::openai_codex(),
@@ -291,6 +292,7 @@ fn test_openai_codex_config(credential: Option<String>) -> ProviderRuntimeConfig
 fn test_xai_oauth_config(credential: String) -> ProviderRuntimeConfig {
     let xai = ProviderId::parse("xai").unwrap();
     ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: xai.clone(),
         route_provider: xai,
@@ -1981,6 +1983,7 @@ async fn run_openai_compaction_final_admission(skip: bool) {
         &client,
         url.clone(),
         vec![],
+        super::super::test_http_timeouts(),
         None,
         None,
         "openai",
@@ -2027,6 +2030,7 @@ async fn run_openai_compaction_final_admission(skip: bool) {
         &client,
         url,
         vec![],
+        super::super::test_http_timeouts(),
         None,
         None,
         "openai",

@@ -19,11 +19,13 @@ pub async fn send_chat_completion_request(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<ParsedOpenAiResponse> {
     let transport = RuntimeChatTransport {
+        timeouts,
         trace,
         agent_id,
         dispatch_guard,
@@ -33,21 +35,29 @@ pub async fn send_chat_completion_request(
 
 pub async fn send_chat_completion_request_with_provider(
     provider: &ChatProvider,
+    client: &Client,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
 ) -> Result<ParsedOpenAiResponse> {
     let transport = RuntimeChatTransport {
+        timeouts,
         trace,
         agent_id,
         dispatch_guard,
     };
-    transport.settle(provider.complete(body, headers, &transport).await)
+    transport.settle(
+        provider
+            .complete_with_client(client, body, headers, &transport)
+            .await,
+    )
 }
 
 struct RuntimeChatTransport<'a> {
+    timeouts: HttpTimeouts,
     trace: Option<&'a ProviderHttpTrace>,
     agent_id: Option<&'a str>,
     dispatch_guard: Option<&'a dyn ProviderDispatchGuard>,
@@ -106,6 +116,7 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
             Some(target.model_ref),
             Some(target.url),
             RequestDeadline::FullRequest,
+            self.timeouts,
             request_trace,
             self.dispatch_guard,
         )
@@ -117,7 +128,7 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace).await?;
+            let body = read_error_response_body(response, self.timeouts, request_trace).await?;
             return Err(classify_chat_completion_status_error(
                 "OpenAI Chat Completions request failed",
                 status,
@@ -130,7 +141,7 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
             ));
         }
 
-        let body = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+        let body = match tokio::time::timeout(self.timeouts.body, response.text()).await {
             Ok(Ok(text)) => text,
             Ok(Err(error)) => {
                 return Err(classify_reqwest_transport_error_with_trace(
@@ -150,7 +161,7 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
                     "openai",
                     Some(target.model_ref),
                     Some(target.url),
-                    format!("timed out after {:?}", response_body_timeout()),
+                    format!("timed out after {:?}", self.timeouts.body),
                     request_trace,
                 ));
             }
@@ -357,6 +368,7 @@ pub async fn send_chat_completion_stream_request(
         request = request.header(name, value);
     }
 
+    let timeouts = super::super::super::http_timeouts();
     let response = send_openai_request(
         request.json(&body),
         "OpenAI Chat Completions streaming request failed",
@@ -365,6 +377,7 @@ pub async fn send_chat_completion_stream_request(
         Some(&provider_model_ref("openai", &body)),
         Some(url.as_str()),
         RequestDeadline::FullRequest,
+        timeouts,
         None,
         None,
     )
@@ -373,7 +386,7 @@ pub async fn send_chat_completion_stream_request(
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
-        let body = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+        let body = match tokio::time::timeout(timeouts.body, response.text()).await {
             Ok(Ok(text)) => text,
             _ => String::new(),
         };

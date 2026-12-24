@@ -386,6 +386,8 @@ pub struct ProviderConfigFile {
     pub auth: ProviderAuthConfig,
     #[serde(default, skip_serializing_if = "ProviderHeaders::is_empty")]
     pub headers: ProviderHeaders,
+    #[serde(default, skip_serializing_if = "ProviderTimeoutsConfig::is_empty")]
+    pub timeouts: ProviderTimeoutsConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +418,8 @@ pub struct ProviderEndpointConfigFile {
     pub auth: Option<ProviderAuthConfig>,
     #[serde(default, skip_serializing_if = "ProviderHeaders::is_empty")]
     pub headers: ProviderHeaders,
+    #[serde(default, skip_serializing_if = "ProviderTimeoutsConfig::is_empty")]
+    pub timeouts: ProviderTimeoutsConfig,
     /// Endpoint-level discovery override. Wins over the provider-level default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<ProviderDiscoveryConfig>,
@@ -432,6 +436,7 @@ impl ProviderEndpointConfigFile {
                 .as_ref()
                 .is_none_or(ProviderAuthConfig::is_effectively_empty)
             && self.headers.is_empty()
+            && self.timeouts.is_empty()
             && self.discovery.is_none()
     }
 }

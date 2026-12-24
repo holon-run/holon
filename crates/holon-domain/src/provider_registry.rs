@@ -1,4 +1,4 @@
-use super::{ProviderEndpointId, ProviderId, ProviderTransportKind};
+use super::{ProviderEndpointId, ProviderId, ProviderTimeoutsConfig, ProviderTransportKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderMaterializer {
@@ -218,7 +218,13 @@ pub struct ProviderDefinition {
     pub discovery: Option<ModelDiscoveryDefinition>,
     pub catalog_policy: ProviderCatalogPolicy,
     pub catalog_registration: Option<ProviderCatalogRegistration>,
+    pub timeouts: Option<ProviderTimeoutsConfig>,
 }
+
+const LLAMACPP_TIMEOUT_DEFAULTS: ProviderTimeoutsConfig = ProviderTimeoutsConfig {
+    text_headers_secs: Some(600),
+    ..ProviderTimeoutsConfig::EMPTY
+};
 
 macro_rules! discovery {
     ($auth:ident, $route:expr, $decoder:ident) => {
@@ -246,6 +252,7 @@ macro_rules! provider_definition {
         $transport:ident, $base_url:literal, [$($env:literal),* $(,)?],
         $materializer:ident, $context:ident, $web_search:ident,
         $reasoning:expr, $discovery:expr, $catalog:ident $(, $registration:ident)?
+        $(; timeouts = $timeouts:expr)?
     ) => {
         ProviderDefinition {
             legacy_provider: $legacy,
@@ -262,7 +269,17 @@ macro_rules! provider_definition {
             discovery: $discovery,
             catalog_policy: ProviderCatalogPolicy::$catalog,
             catalog_registration: catalog_registration!($($registration)?),
+            timeouts: optional_timeouts!($($timeouts)?),
         }
+    };
+}
+
+macro_rules! optional_timeouts {
+    () => {
+        None
+    };
+    ($timeouts:expr) => {
+        Some($timeouts)
     };
 }
 
@@ -414,7 +431,8 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         AnthropicMessages, "http://127.0.0.1:9931", [],
         Generic, AnthropicCompatibleImplicitCache, None, None,
         discovery!(Optional, ModelDiscoveryRoute::OpenAiV1, LlamaCpp),
-        DiscoveryOnly
+        DiscoveryOnly;
+        timeouts = LLAMACPP_TIMEOUT_DEFAULTS
     ),
     provider!(
         "magpie" => "magpie" @ "default",
@@ -643,6 +661,32 @@ pub fn provider_definition(legacy_provider: &str) -> Option<&'static ProviderDef
     PROVIDER_DEFINITIONS
         .iter()
         .find(|definition| definition.legacy_provider == legacy_provider)
+}
+
+/// Built-in optional HTTP timeout defaults for an inference route.
+///
+/// Looks up the exact `(route_provider, route_endpoint)` definition first. If
+/// no built-in definition exists for a custom user endpoint on a built-in
+/// provider, inherits that provider's built-in `default` endpoint defaults.
+pub fn built_in_provider_timeouts(
+    route_provider: &str,
+    route_endpoint: &str,
+) -> Option<ProviderTimeoutsConfig> {
+    if let Some(definition) = PROVIDER_DEFINITIONS.iter().find(|definition| {
+        definition.route_provider == route_provider && definition.route_endpoint == route_endpoint
+    }) {
+        return definition.timeouts;
+    }
+    if route_endpoint != ProviderEndpointId::DEFAULT {
+        return PROVIDER_DEFINITIONS
+            .iter()
+            .find(|definition| {
+                definition.route_provider == route_provider
+                    && definition.route_endpoint == ProviderEndpointId::DEFAULT
+            })
+            .and_then(|definition| definition.timeouts);
+    }
+    None
 }
 
 /// Built-in providers that serve anonymous (credential-free) requests even

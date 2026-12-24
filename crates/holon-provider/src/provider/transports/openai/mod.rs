@@ -46,9 +46,12 @@ use crate::{
 };
 
 use super::super::budget::{effective_output_tokens, preview_context_retry};
+#[cfg(test)]
+use super::build_http_client;
 use super::{
-    build_http_client, build_oauth_http_client, read_error_response_body, response_body_timeout,
-    send_provider_request as send_openai_request, stream_idle_timeout, RequestDeadline,
+    build_oauth_http_client, read_error_response_body,
+    send_provider_request as send_openai_request, HttpTimeouts, ProviderHttpClient,
+    RequestDeadline,
 };
 use crate::provider::retry::{
     classify_reqwest_transport_error_with_trace, classify_status_error_with_trace,
@@ -137,7 +140,7 @@ use http::{
 
 #[derive(Clone)]
 pub struct OpenAiProvider {
-    client: Client,
+    http: ProviderHttpClient,
     request_headers: ProviderRequestHeaders,
     provider_id: String,
     route_provider: String,
@@ -172,7 +175,7 @@ pub struct OpenAiBearerAuth {
 
 #[derive(Clone)]
 pub struct OpenAiCodexProvider {
-    client: Client,
+    http: ProviderHttpClient,
     request_headers: ProviderRequestHeaders,
     oauth_client: Client,
     provider_id: String,
@@ -200,6 +203,7 @@ pub struct OpenAiCodexProvider {
 /// Runtime integration for the Chat Completions adapter in holon-provider.
 #[derive(Clone)]
 pub struct OpenAiChatCompletionsProvider {
+    http: ProviderHttpClient,
     transport: ChatProvider,
     request_headers: ProviderRequestHeaders,
     provider_id: String,
@@ -321,6 +325,7 @@ async fn send_openai_responses_for_contract(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -334,6 +339,7 @@ async fn send_openai_responses_for_contract(
                 url,
                 body,
                 headers,
+                timeouts,
                 trace,
                 agent_id,
                 provider,
@@ -349,6 +355,7 @@ async fn send_openai_responses_for_contract(
                 url,
                 &body,
                 headers,
+                timeouts,
                 trace,
                 agent_id,
                 provider,
@@ -380,11 +387,11 @@ impl OpenAiProvider {
         compaction_policy: OpenAiCompactionPolicy,
         holon_version: &'static str,
     ) -> Result<Self> {
-        let client = build_http_client()?;
+        let http = ProviderHttpClient::from_runtime_config(provider_config)?;
         let auth =
             OpenAiBearerAuth::from_runtime_config(provider_config, build_oauth_http_client()?)?;
         Ok(Self {
-            client,
+            http,
             provider_id: provider_config.id.as_str().to_string(),
             route_provider: provider_config.route_provider.as_str().to_string(),
             route_endpoint: provider_config.route_endpoint.as_str().to_string(),
@@ -487,7 +494,8 @@ impl OpenAiChatCompletionsProvider {
         trace_home_dir: &Path,
         holon_version: &'static str,
     ) -> Result<Self> {
-        let client = build_http_client()?;
+        let http = ProviderHttpClient::from_runtime_config(provider_config)?;
+        let client = http.initial_client();
         let oauth_profile = matches!(
             (provider_config.auth.source, provider_config.auth.kind),
             (CredentialSource::AuthProfile, CredentialKind::OAuth)
@@ -538,6 +546,7 @@ impl OpenAiChatCompletionsProvider {
             None
         };
         Ok(Self {
+            http,
             transport: ChatProvider::new(
                 client,
                 ChatCompletionsConfig {
@@ -744,6 +753,7 @@ impl AgentProvider for OpenAiProvider {
                 .resolve_auth_headers(request.provider_session_id.as_ref())
                 .await?;
             let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+            let (client, timeouts) = self.http.for_request()?;
             let account_scope = self
                 .quota_identity
                 .as_ref()
@@ -756,9 +766,10 @@ impl AgentProvider for OpenAiProvider {
                     &self.continuation,
                     &mut plan,
                     self.compaction_policy,
-                    &self.client,
+                    &client,
                     openai_responses_compact_url(&self.base_url),
                     headers.clone(),
+                    timeouts,
                     trace.as_ref(),
                     request_agent_id(&request),
                     &self.route_provider,
@@ -807,10 +818,11 @@ impl AgentProvider for OpenAiProvider {
             }
             let parsed = match send_openai_responses_for_contract(
                 self.endpoint_contract.transport,
-                &self.client,
+                &client,
                 openai_responses_url(&self.base_url),
                 plan.body.clone(),
                 headers.clone(),
+                timeouts,
                 trace.as_ref(),
                 request_agent_id(&request),
                 &self.route_provider,
@@ -831,10 +843,11 @@ impl AgentProvider for OpenAiProvider {
                         headers = refreshed_headers;
                         send_openai_responses_for_contract(
                             self.endpoint_contract.transport,
-                            &self.client,
+                            &client,
                             openai_responses_url(&self.base_url),
                             plan.body.clone(),
                             headers.clone(),
+                            timeouts,
                             trace.as_ref(),
                             request_agent_id(&request),
                             &self.route_provider,
@@ -852,10 +865,11 @@ impl AgentProvider for OpenAiProvider {
                                 == OpenAiResponsesTransportContract::StandardJson =>
                         {
                             match retry_openai_responses_with_lossless_replay(
-                                &self.client,
+                                &client,
                                 openai_responses_url(&self.base_url),
                                 &plan,
                                 headers.clone(),
+                                timeouts,
                                 trace.as_ref(),
                                 request_agent_id(&request),
                                 error,
@@ -925,9 +939,10 @@ impl AgentProvider for OpenAiProvider {
                     plan_scope.as_ref(),
                     &plan_request_shape,
                     self.compaction_policy,
-                    &self.client,
+                    &client,
                     openai_responses_compact_url(&self.base_url),
                     headers,
+                    timeouts,
                     trace.as_ref(),
                     request_agent_id(&request),
                     &self.route_provider,
@@ -970,12 +985,14 @@ impl AgentProvider for OpenAiProvider {
         let body = build_images_request(dialect, &self.model, &request)?;
         let mut headers = self.resolve_auth_headers(None).await?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self.http.for_request()?;
         let images = match send_openai_images_request(
-            &self.client,
+            &client,
             openai_images_generations_url(&self.base_url),
             &body,
             headers.clone(),
             &self.provider_id,
+            timeouts,
             trace.as_ref(),
             None,
         )
@@ -991,11 +1008,12 @@ impl AgentProvider for OpenAiProvider {
                 };
                 headers = refreshed_headers;
                 send_openai_images_request(
-                    &self.client,
+                    &client,
                     openai_images_generations_url(&self.base_url),
                     &body,
                     headers,
                     &self.provider_id,
+                    timeouts,
                     trace.as_ref(),
                     None,
                 )
@@ -1056,15 +1074,17 @@ impl AgentProvider for OpenAiProvider {
         )?;
         let mut headers = self.resolve_auth_headers(None).await?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self.http.for_request()?;
         let model_ref = format!(
             "{}@{}/{}",
             self.route_provider, self.route_endpoint, self.model
         );
         match send_openai_responses_request(
-            &self.client,
+            &client,
             openai_responses_url(&self.base_url),
             body.clone(),
             headers.clone(),
+            timeouts,
             trace.as_ref(),
             None,
             &self.route_provider,
@@ -1083,10 +1103,11 @@ impl AgentProvider for OpenAiProvider {
                 };
                 headers = refreshed_headers;
                 send_openai_responses_request(
-                    &self.client,
+                    &client,
                     openai_responses_url(&self.base_url),
                     body,
                     headers,
+                    timeouts,
                     trace.as_ref(),
                     None,
                     &self.route_provider,
@@ -1122,15 +1143,20 @@ impl AgentProvider for OpenAiProvider {
             .await
             .map_err(native_search_transport_failure)?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self
+            .http
+            .for_request()
+            .map_err(native_search_transport_failure)?;
         let model_ref = format!(
             "{}@{}/{}",
             self.route_provider, self.route_endpoint, self.model
         );
         let parsed = match send_native_web_search_request(
-            &self.client,
+            &client,
             openai_responses_url(&self.base_url),
             body.clone(),
             headers.clone(),
+            timeouts,
             trace.as_ref(),
             None,
             &self.route_provider,
@@ -1150,10 +1176,11 @@ impl AgentProvider for OpenAiProvider {
                 };
                 headers = refreshed_headers;
                 send_native_web_search_request(
-                    &self.client,
+                    &client,
                     openai_responses_url(&self.base_url),
                     body,
                     headers,
+                    timeouts,
                     trace.as_ref(),
                     None,
                     &self.route_provider,
@@ -1340,13 +1367,15 @@ impl AgentProvider for OpenAiCodexProvider {
         )?;
         headers.extend(openai_codex_routing_hint(&self.model, self.service_tier));
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self.http.for_request()?;
         if let Some(remote_compaction) = maybe_compact_openai_request_plan(
             &self.continuation,
             &mut plan,
             self.compaction_policy,
-            &self.client,
+            &client,
             openai_codex_responses_compact_url(&self.base_url),
             headers.clone(),
+            timeouts,
             trace.as_ref(),
             request_agent_id(&request),
             "openai-codex",
@@ -1367,10 +1396,11 @@ impl AgentProvider for OpenAiCodexProvider {
             &sent_diagnostics,
         ));
         let parsed = match send_openai_responses_streaming_request_ref(
-            &self.client,
+            &client,
             openai_codex_responses_url(&self.base_url),
             &plan.body,
             headers.clone(),
+            timeouts,
             trace.as_ref(),
             request_agent_id(&request),
             "openai-codex",
@@ -1403,10 +1433,11 @@ impl AgentProvider for OpenAiCodexProvider {
                         ), request.provider_session_id.as_ref())?;
                         headers.extend(openai_codex_routing_hint(&self.model, self.service_tier));
                         match send_openai_responses_streaming_request_ref(
-                            &self.client,
+                            &client,
                             openai_codex_responses_url(&self.base_url),
                             &plan.body,
                             headers.clone(),
+                            timeouts,
                             trace.as_ref(),
                             request_agent_id(&request),
                             "openai-codex",
@@ -1469,9 +1500,10 @@ impl AgentProvider for OpenAiCodexProvider {
                 plan_scope.as_ref(),
                 &plan_request_shape,
                 self.compaction_policy,
-                &self.client,
+                &client,
                 openai_codex_responses_compact_url(&self.base_url),
                 headers,
+                timeouts,
                 trace.as_ref(),
                 request_agent_id(&request),
                 "openai-codex",
@@ -1541,11 +1573,13 @@ impl AgentProvider for OpenAiCodexProvider {
             ),
             None,
         )?;
+        let (client, timeouts) = self.http.for_request()?;
         let images = match send_openai_codex_image_generation_request(
-            &self.client,
+            &client,
             openai_codex_responses_url(&self.base_url),
             &body,
             headers.clone(),
+            timeouts,
             trace.as_ref(),
             None,
         )
@@ -1561,10 +1595,11 @@ impl AgentProvider for OpenAiCodexProvider {
                         credential = refreshed;
                         headers = self.request_headers.compose(openai_codex_headers(&credential, &self.originator, self.request_headers.holon_version), None)?;
                         send_openai_codex_image_generation_request(
-                            &self.client,
+                            &client,
                             openai_codex_responses_url(&self.base_url),
                             &body,
                             headers,
+                            timeouts,
                             trace.as_ref(),
                             None,
                         )
@@ -1644,12 +1679,14 @@ impl AgentProvider for OpenAiCodexProvider {
             None,
         )?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self.http.for_request()?;
         let model_ref = format!("openai-codex@default/{}", self.model);
         send_openai_responses_streaming_request(
-            &self.client,
+            &client,
             openai_codex_responses_url(&self.base_url),
             body,
             headers,
+            timeouts,
             trace.as_ref(),
             None,
             "openai-codex",
@@ -1698,12 +1735,17 @@ impl AgentProvider for OpenAiCodexProvider {
             )
             .map_err(native_search_transport_failure)?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self
+            .http
+            .for_request()
+            .map_err(native_search_transport_failure)?;
         let model_ref = format!("openai-codex@default/{}", self.model);
         let parsed = send_native_web_search_streaming_request(
-            &self.client,
+            &client,
             openai_codex_responses_url(&self.base_url),
             body,
             headers,
+            timeouts,
             trace.as_ref(),
             None,
             "openai-codex",
@@ -1750,12 +1792,15 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
             .resolve_auth_headers(request.provider_session_id.as_ref())
             .await?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self.http.for_request()?;
 
         // Send to /v1/chat/completions endpoint
         let result = match send_chat_completion_request_with_provider(
             &self.transport,
+            &client,
             body.clone(),
             headers.clone(),
+            timeouts,
             trace.as_ref(),
             request_agent_id(&request),
             request.dispatch_guard.as_deref(),
@@ -1776,8 +1821,10 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
                     headers = refreshed;
                     send_chat_completion_request_with_provider(
                         &self.transport,
+                        &client,
                         body.clone(),
                         headers.clone(),
+                        timeouts,
                         trace.as_ref(),
                         request_agent_id(&request),
                         request.dispatch_guard.as_deref(),
@@ -1837,12 +1884,14 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
             .request_headers
             .compose(self.transport.authorization_headers(), None)?;
         let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+        let (client, timeouts) = self.http.for_request()?;
         let images = send_openai_images_request(
-            self.transport.client(),
+            &client,
             openai_images_generations_url(self.transport.base_url()),
             &body,
             headers,
             &self.provider_id,
+            timeouts,
             trace.as_ref(),
             None,
         )

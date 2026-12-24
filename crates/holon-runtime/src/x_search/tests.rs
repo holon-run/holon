@@ -10,6 +10,7 @@ fn xai_oauth_config(base_url: String, credential: String) -> XSearchRuntimeConfi
     let xai = ProviderId::parse("xai").unwrap();
     XSearchRuntimeConfig {
         provider: ProviderRuntimeConfig {
+            timeouts: Default::default(),
             headers: Default::default(),
             id: xai.clone(),
             route_provider: xai,

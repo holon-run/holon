@@ -12,6 +12,7 @@ pub async fn send_openai_responses_request(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -23,6 +24,7 @@ pub async fn send_openai_responses_request(
         url,
         body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -42,6 +44,7 @@ pub(in super::super) async fn send_native_web_search_request(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -53,6 +56,7 @@ pub(in super::super) async fn send_native_web_search_request(
         url,
         body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -68,6 +72,7 @@ async fn send_openai_responses_request_and_parse(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -101,6 +106,7 @@ async fn send_openai_responses_request_and_parse(
             Some(model_ref),
             Some(url.as_str()),
             RequestDeadline::FullRequest,
+            timeouts,
             request_trace.as_ref(),
             dispatch_guard,
         )
@@ -116,7 +122,7 @@ async fn send_openai_responses_request_and_parse(
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref()).await?;
+            let body = read_error_response_body(response, timeouts, request_trace.as_ref()).await?;
             return Err(crate::provider::retry::set_provider_transport_streaming(
                 classify_status_error_with_trace(
                     "OpenAI-style request failed",
@@ -133,7 +139,7 @@ async fn send_openai_responses_request_and_parse(
             ));
         }
 
-        let body = match tokio::time::timeout(response_body_timeout(), response.text()).await {
+        let body = match tokio::time::timeout(timeouts.body, response.text()).await {
             Ok(Ok(text)) => text,
             Ok(Err(error)) => {
                 return Err(classify_reqwest_transport_error_with_trace(
@@ -153,7 +159,7 @@ async fn send_openai_responses_request_and_parse(
                     provider,
                     Some(model_ref),
                     Some(url.as_str()),
-                    format!("timed out after {:?}", response_body_timeout()),
+                    format!("timed out after {:?}", timeouts.body),
                     request_trace.as_ref(),
                 ));
             }
@@ -186,6 +192,7 @@ pub(in super::super) async fn retry_openai_responses_with_lossless_replay(
     url: String,
     plan: &OpenAiRequestPlan,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     error: anyhow::Error,
@@ -235,6 +242,7 @@ pub(in super::super) async fn retry_openai_responses_with_lossless_replay(
         url,
         fallback_body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -249,6 +257,7 @@ pub(in super::super) async fn send_openai_responses_streaming_request(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -260,6 +269,7 @@ pub(in super::super) async fn send_openai_responses_streaming_request(
         url,
         &body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -274,6 +284,7 @@ pub async fn send_openai_responses_streaming_request_ref(
     url: String,
     body: &Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -285,6 +296,7 @@ pub async fn send_openai_responses_streaming_request_ref(
         url,
         body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -305,6 +317,7 @@ pub(in super::super) async fn send_native_web_search_streaming_request(
     url: String,
     body: Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -316,6 +329,7 @@ pub(in super::super) async fn send_native_web_search_streaming_request(
         url,
         &body,
         headers,
+        timeouts,
         trace,
         agent_id,
         provider,
@@ -331,6 +345,7 @@ async fn send_openai_responses_streaming_request_and_parse(
     url: String,
     body: &Value,
     headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
     trace: Option<&ProviderHttpTrace>,
     agent_id: Option<&str>,
     provider: &str,
@@ -376,6 +391,7 @@ async fn send_openai_responses_streaming_request_and_parse(
             Some(model_ref),
             Some(url.as_str()),
             deadline,
+            timeouts,
             request_trace.as_ref(),
             dispatch_guard,
         )
@@ -391,7 +407,7 @@ async fn send_openai_responses_streaming_request_and_parse(
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref()).await?;
+            let body = read_error_response_body(response, timeouts, request_trace.as_ref()).await?;
             return Err(crate::provider::retry::set_provider_transport_streaming(
                 classify_status_error_with_trace(
                     if provider == "openai-codex" {
@@ -416,6 +432,7 @@ async fn send_openai_responses_streaming_request_and_parse(
         let image_stream_limit = generates_image.then_some(96 * 1024 * 1024);
         let terminal_response = read_openai_streaming_response_with_context(
             response,
+            timeouts,
             request_trace.as_ref(),
             image_stream_limit,
             provider,

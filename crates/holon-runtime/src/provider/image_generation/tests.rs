@@ -7,6 +7,7 @@ fn image_contract_exact_selection_never_falls_back_or_changes_defaults() {
     };
     let default = ModelRouteRef::parse("openai@default/gpt-image-2").unwrap();
     let runtime = ProviderRuntimeConfig {
+        timeouts: Default::default(),
         headers: Default::default(),
         id: default.provider.clone(),
         route_provider: default.provider.clone(),
