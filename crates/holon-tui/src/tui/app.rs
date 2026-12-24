@@ -28,6 +28,9 @@ pub(super) struct TuiApp {
     pub(super) conversation_history_tx:
         Option<mpsc::Sender<super::conversation::ConversationRequest>>,
     pub(super) connection_state: TuiConnectionState,
+    /// Set when authentication expires, is revoked, or the local profile session is logged out.
+    /// Halts all background polling and stream reconnects until the user exits and re-authenticates.
+    pub(super) auth_halted: bool,
     pub(super) runtime_tx: UnboundedSender<TuiRuntimeMessage>,
     pub(super) runtime_messages: UnboundedReceiver<TuiRuntimeMessage>,
     pub(super) stream_task: Option<JoinHandle<()>>,
@@ -91,6 +94,7 @@ impl TuiApp {
             tasks: Vec::new(),
             projection: None,
             connection_state: TuiConnectionState::Bootstrapping,
+            auth_halted: false,
             runtime_tx,
             runtime_messages,
             stream_task: None,

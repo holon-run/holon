@@ -673,10 +673,20 @@ pub struct LegacyTimerCreateArgs {
 #[command(name = "holon")]
 #[command(about = "A headless, event-driven runtime for long-lived agents")]
 #[command(version = env!("HOLON_VERSION"))]
+#[command(after_help = "\
+Connection profiles:
+  Use `--profile NAME` before a subcommand to target a configured profile or built-in `local`.
+  Manage profiles with `holon profile add|list|show|check|remove|pair`.
+  Profiles are stored in `$HOLON_HOME/profiles.toml` (connection metadata and optional `credentials.json` references only; no secrets).
+  Shared Holon Sessions prefer system secure storage by default; opt in to the restricted 0600 file store explicitly (`--session-store file` during `pair`, `[session_store] backend = \"file\"`, or `HOLON_SESSION_STORE=file`).
+  Same-user operators and agents with access to the session store share login per profile without copying secrets to env, AgentHome, or workspace.")]
 pub struct Cli {
     /// Request machine-readable JSON output for the selected command
     #[arg(long, global = true)]
     pub json: bool,
+    /// Target connection profile from $HOLON_HOME/profiles.toml (or built-in `local`). Must appear before the subcommand.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -727,6 +737,8 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
         ("config", ["connector", "catalog"]) => OutputFormat,
         // Established local `--json` envelopes and JSON-versus-human contracts.
         ("daemon" | "onboard" | "run" | "solve", _) => Contract,
+        ("profile", ["add" | "list" | "show" | "check" | "remove" | "pair"]) => Contract,
+        ("whoami" | "logout", []) => Contract,
         ("agent", ["delete" | "deletions"]) => Contract,
         ("inbox", ["sub", "doctor"]) => Contract,
         ("debug", ["runtime-db", ..]) => Contract,
@@ -869,6 +881,32 @@ pub enum Commands {
     Context,
     #[command(about = "Show machine-readable CLI command metadata")]
     Commands,
+    #[command(
+        about = "Manage local connection profiles and device pairing for CLI and TUI",
+        after_help = "\
+Examples:
+  holon profile add server https://server.example.com --credential server-token
+  holon profile pair lab
+  holon profile check lab
+  holon profile list
+  holon profile show lab
+  holon profile remove lab
+
+Shared session permissions:
+  Pairing and OIDC sessions share one user-scoped session store isolated by profile and normalized origin.
+  System secure storage is used by default (no silent fallback). Explicit restricted 0600 file fallback is enabled via `--session-store file` on `pair`, `[session_store] backend = \"file\"` in profiles.toml, or `HOLON_SESSION_STORE=file`.
+  Same-user operators and agents able to read that session store share login for each profile; credentials are never copied into env vars, AgentHome, or workspace."
+    )]
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommands,
+    },
+    #[command(about = "Query the real server identity for the selected profile (default: local)")]
+    Whoami,
+    #[command(
+        about = "Revoke the selected profile's Holon Session remotely and clear its local copy (does not modify static tokens)"
+    )]
+    Logout,
     #[command(about = "Read versioned embedded Holon operational manuals offline")]
     Docs {
         /// Topic slug (cli, skills, apps, agents, workspace, agent-home, models). Omit to list topics.
@@ -1049,6 +1087,19 @@ pub enum Commands {
         #[command(subcommand)]
         command: WorkspaceCommands,
     },
+    #[command(
+        about = "Launch the terminal operator console for local or remote Holon runtimes",
+        after_help = "\
+Examples:
+  holon tui
+  holon --profile local tui
+  holon --profile lab tui
+  holon tui --connect http://127.0.0.1:7878 --token-file ~/.config/holon/remote.token   # SSH tunnel / legacy direct
+
+Compatibility:
+  Explicit `--profile NAME` (including `local`) is mutually exclusive with `--connect`, `--token`, `--token-file`, and `--token-profile`.
+  Legacy direct mode (`--connect`) accepts exactly one of `--token`, `--token-file`, or `--token-profile`."
+    )]
     Tui {
         /// Select an agent for this session only (including later switches); do not update remembered selection.
         #[arg(long, value_name = "AGENT_ID")]
@@ -1081,6 +1132,53 @@ pub enum Commands {
 // ---------------------------------------------------------------------------
 // Shared enums / args structs
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SessionStoreArg {
+    /// System secure storage (macOS Keychain / Linux Secret Service; default).
+    System,
+    /// Explicitly opt in to restricted 0600 file storage (`$HOLON_HOME/sessions.json`).
+    File,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommands {
+    /// Add a named remote connection profile (stores connection metadata and optional credential reference only)
+    Add {
+        /// Profile name (built-in `local` cannot be overwritten)
+        name: String,
+        /// Target origin URL (`https://host[:port]` or `http://host[:port]`; no path prefix, userinfo, query, or fragment)
+        url: String,
+        /// Optional static token credential profile name in `$HOLON_HOME/credentials.json`
+        #[arg(long, value_name = "CREDENTIAL_PROFILE")]
+        credential: Option<String>,
+    },
+    /// List built-in `local` and configured connection profiles offline
+    List,
+    /// Show metadata for one connection profile offline (never prints secrets)
+    Show {
+        /// Profile name (including built-in `local`)
+        name: String,
+    },
+    /// Probe the selected target's connectivity, authentication, and capabilities without starting a local daemon
+    Check {
+        /// Profile name (including built-in `local`)
+        name: String,
+    },
+    /// Remove a configured connection profile and clear its local session (never deletes shared credentials)
+    Remove {
+        /// Profile name (built-in `local` cannot be removed)
+        name: String,
+    },
+    /// Pair a new connection profile from a hidden pairing link (`<origin>/login#pair=<ticket>`)
+    Pair {
+        /// New profile name (must not already exist; built-in `local` is reserved)
+        name: String,
+        /// Explicitly select session storage backend (`system` default; `file` enables restricted 0600 file fallback)
+        #[arg(long, value_enum)]
+        session_store: Option<SessionStoreArg>,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DocsOutputFormat {

@@ -4451,6 +4451,12 @@
     "aliases": []
   },
   {
+    "path": "logout",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "memory",
     "positionals": [],
     "flags": [],
@@ -4691,6 +4697,108 @@
   {
     "path": "onboard",
     "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.add",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "url",
+        "value_name": "URL",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "profile.check",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.pair",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "session-store",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "system",
+          "file"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "profile.remove",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "profile.show",
+    "positionals": [
+      {
+        "name": "name",
+        "value_name": "NAME",
+        "index": null,
+        "required": true
+      }
+    ],
     "flags": [],
     "aliases": []
   },
@@ -6002,6 +6110,12 @@
         "required": false
       }
     ],
+    "aliases": []
+  },
+  {
+    "path": "whoami",
+    "positionals": [],
+    "flags": [],
     "aliases": []
   },
   {

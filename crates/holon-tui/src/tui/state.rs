@@ -52,9 +52,15 @@ impl TuiClientState {
 }
 
 pub(super) fn tui_state_path(client: &LocalClient) -> PathBuf {
-    let filename = match client.remote_base_url() {
-        Some(base_url) => format!("remote-{}.json", short_sha256_hex(base_url)),
-        None => "local.json".to_string(),
+    let filename = match (client.profile_name(), client.remote_base_url()) {
+        (Some(profile), Some(base_url)) => {
+            format!(
+                "profile-{}.json",
+                short_sha256_hex(&format!("{profile}\0{base_url}"))
+            )
+        }
+        (None, Some(base_url)) => format!("remote-{}.json", short_sha256_hex(base_url)),
+        _ => "local.json".to_string(),
     };
     client.home_dir().join("state").join("tui").join(filename)
 }

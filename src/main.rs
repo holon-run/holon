@@ -213,8 +213,31 @@ async fn run(
     output_explicit: bool,
     logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
 ) -> Result<()> {
-    let Cli { json, command } = cli;
+    let Cli {
+        json,
+        profile,
+        command,
+    } = cli;
+    // Reject `--profile` incompatibilities, dual credentials, and unadapted remote
+    // commands BEFORE reading any secrets, loading runtime state, or touching the network.
+    holon::profile_cli::validate_cli_profile_matrix(profile.as_deref(), &command)?;
     match command {
+        Commands::Profile { command } => {
+            let config = AppConfig::load_for_config_inspection()?;
+            let ok = holon::profile_cli::handle_profile_command(&config, json, command).await?;
+            if !ok {
+                return Err(CliDiagnosticReported.into());
+            }
+            Ok(())
+        }
+        Commands::Whoami => {
+            let config = AppConfig::load_for_config_inspection()?;
+            holon::profile_cli::handle_whoami_command(&config, profile.as_deref(), json).await
+        }
+        Commands::Logout => {
+            let config = AppConfig::load_for_config_inspection()?;
+            holon::profile_cli::handle_logout_command(&config, profile.as_deref(), json).await
+        }
         Commands::Docs { topic, output } => {
             if json && output_explicit && output == holon::cli::DocsOutputFormat::Text {
                 return Err(holon::cli::json_output_conflict_error().into());
@@ -292,12 +315,13 @@ async fn run(
             )
             .await
         }
-        command => run_runtime_command(json, command, logs).await,
+        command => run_runtime_command(json, profile, command, logs).await,
     }
 }
 
 async fn run_runtime_command(
     json: bool,
+    profile: Option<String>,
     command: Commands,
     logs: Option<&holon::daemon::logging::ManagedDaemonLog>,
 ) -> Result<()> {
@@ -337,9 +361,27 @@ async fn run_runtime_command(
             token_file.clone(),
             token_profile.clone(),
         )?;
-        let client = LocalClient::remote(config.clone(), connect.clone(), token)?;
-        client.handshake().await?;
+        let client =
+            holon::profile_cli::build_legacy_remote_tui_client(&config, connect, token).await?;
         return run_tui(config, *no_alt_screen, Some(client), agent.clone()).await;
+    }
+
+    if let Commands::Tui {
+        agent,
+        no_alt_screen,
+        connect: None,
+        ..
+    } = &command
+    {
+        if let Some(profile_name) = profile
+            .as_deref()
+            .filter(|name| !name.eq_ignore_ascii_case(holon::config::LOCAL_PROFILE_NAME))
+        {
+            let config = AppConfig::load_for_config_inspection()?;
+            let client =
+                holon::profile_cli::build_remote_profile_client(&config, profile_name).await?;
+            return run_tui(config, *no_alt_screen, Some(client), agent.clone()).await;
+        }
     }
 
     // Take ownership before the initial credential snapshot, not just before binding.
@@ -475,6 +517,9 @@ async fn run_runtime_command(
         Commands::Solve { .. } => unreachable!("solve command is handled separately"),
         Commands::Debug { command } => handle_debug_command(config, json, command).await,
         Commands::ModelsDev { command } => handle_models_dev_command(json, command).await,
+        Commands::Profile { .. } | Commands::Whoami | Commands::Logout => {
+            unreachable!("profile/whoami/logout are handled before runtime load")
+        }
         Commands::Onboard { .. } => unreachable!("onboard command is handled before runtime load"),
         Commands::Config { .. } => unreachable!("config commands are handled separately"),
         Commands::Docs { .. } => unreachable!("docs command is handled before runtime load"),
