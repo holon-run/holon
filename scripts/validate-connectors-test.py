@@ -275,11 +275,20 @@ class CatalogValidationTests(unittest.TestCase):
         path = catalog / "billing/1.0.0/connector.yaml"
         combo = HEADER_AUTH.replace("X-Client-Id", "Authorization").replace(
             "{{clientId}}", "Bearer {{clientId}}")
-        for auth in ["type: none", "type: basic", HEADER_AUTH, combo]:
+        literal = "\n    - name: X-Revision\n      template: '2026-03-11'"
+        for auth in ["type: none", "type: basic", HEADER_AUTH, combo,
+                     HEADER_AUTH + literal, combo + literal.replace("X-Revision", "Notion-Version")]:
             with self.subTest(auth=auth):
                 write(path, MANIFEST.replace("type: bearer", auth))
                 self.validate(catalog)
         for auth in [
+                *[combo + literal.replace("X-Revision", name) for name in
+                  ("x-client-secret", "Host", "X-Forwarded-Host", "X_Auth_Token", "X-ApiKey",
+                   "X-Signature", "X-Client-Secret", "Authorization")],
+                *[combo + literal.replace("2026-03-11", value) for value in
+                  (" ", " leading", "tail ", "{{bad}}", "{bad}", "${VAR}", "env:KEY", "Bearer fixture",
+                   "sk-fixture", "ghp_fixture", "Basic abc", "bad\x7fvalue")],
+                combo + "".join(literal.replace("Revision", f"Revision{i}") for i in range(15)),
                 "type: arbitrary", "type: basic\n  password: bad",
                 HEADER_AUTH.replace("true", "false"),
                 HEADER_AUTH.replace("clientId", "refresh_token"),

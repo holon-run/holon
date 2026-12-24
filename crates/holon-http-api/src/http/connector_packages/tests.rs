@@ -554,6 +554,58 @@ async fn package_switch_requires_replacement_when_header_fields_change() {
 }
 
 #[tokio::test]
+async fn package_public_header_change_needs_a_confirmed_switch_in_both_directions() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let (mut index, mut files) = header_catalog(home.path(), "key");
+    let mut manifest: Value = serde_json::from_slice(&files[0].1).unwrap();
+    let auth = manifest["auth"].clone();
+    for (i, version) in ["1.0.0", "2.0.0"].into_iter().enumerate() {
+        manifest["version"] = json!(version);
+        manifest["auth"]["headers"] =
+            json!([auth["headers"][0],{"name":"X-Revision","template":version}]);
+        let range = &mut files[i * 3..i * 3 + 3];
+        range[0].1 = serde_json::to_vec(&manifest).unwrap();
+        range[1].1 = V1_SCHEMA.as_bytes().to_vec();
+        let mut entry = version_entry(version, range);
+        entry["auth"] = auth.clone();
+        entry["baseUrl"] = manifest["baseUrl"].clone();
+        entry["operations"] = index["connectors"][0]["versions"][0]["operations"].clone();
+        index["connectors"][0]["versions"][i] = entry;
+    }
+    let (origin, _, _server) = serve_catalog(index, files).await;
+    let _env = OriginGuard::new(&origin);
+    let app = router(test_state(home.path()));
+    install_billing(&app, "1.0.0").await;
+    put_package_definition(&app, "billing", "1.0.0", Some("old")).await;
+    for (action, from, to) in [
+        ("upgrade", "1.0.0", "2.0.0"),
+        ("rollback", "2.0.0", "1.0.0"),
+    ] {
+        let url = format!("/api/control/connectors/billing/{action}");
+        let mut request = json!({"to":to,"confirm":false});
+        let (status, plan) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(
+            plan["auth_change"],
+            json!({"from":"headers","to":"headers"})
+        );
+        assert_eq!(plan["from_http"]["headers"][1]["template"], from);
+        assert_eq!(plan["to_http"]["headers"][1]["template"], to);
+        assert_eq!(persisted_version(home.path()), from);
+        request["confirm"] = json!(true);
+        request["confirm_auth"] = json!("bearer");
+        let (status, _) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(persisted_version(home.path()), from);
+        request["confirm_auth"] = json!("headers");
+        let (status, body) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(persisted_version(home.path()), to);
+    }
+}
+
+#[tokio::test]
 async fn package_header_switch_reuses_explicit_id_and_displays_both_mappings() {
     let _lock = lock_origin().await;
     let home = tempdir().unwrap();

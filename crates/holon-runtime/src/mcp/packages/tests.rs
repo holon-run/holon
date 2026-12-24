@@ -136,6 +136,112 @@ async fn install_billing_v1(home: &Path, origin: &str) -> PackageLock {
 }
 
 #[tokio::test]
+async fn mixed_manifest_headers_are_locked_and_sent_once_only_to_checked_operations() -> Result<()>
+{
+    use axum::{http::HeaderMap, response::Redirect, Json};
+    use std::fs;
+    use tokio::net::TcpListener;
+
+    let (home, host) = crate::runtime::http_test_support::test_host();
+    let home = home.path();
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", socket.local_addr()?);
+    let sink = TcpListener::bind("127.0.0.1:0").await?;
+    let redirect = format!("http://{}/leak", sink.local_addr()?);
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let capture = get(move |headers: HeaderMap| async move {
+        sent.send(headers).unwrap();
+        Json(json!({"ok":true}))
+    });
+    let other = Router::new().route("/leak", capture.clone());
+    let app = Router::new()
+        .route(
+            "/move",
+            get(move || async move { Redirect::temporary(&redirect) }),
+        )
+        .fallback_service(capture);
+    let server = tokio::spawn(async move { axum::serve(socket, app).await });
+    let second = tokio::spawn(async move { axum::serve(sink, other).await });
+
+    let dynamic = json!({"type":"headers","fields":[{"name":"notionKey","sensitive":true}],
+        "headers":[{"name":"Authorization","template":"Bearer {{notionKey}}"}]});
+    let mut auth = dynamic.clone();
+    auth["headers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Notion-Version","template":"2026-03-11"}));
+    let mut files = billing_files();
+    files[0].1 = serde_json::to_vec(&json!({"formatVersion":1,"id":"billing","version":"1.0.0",
+        "protocol":"openapi3","baseUrl":endpoint,"apiSchema":"openapi.yaml","auth":auth}))?;
+    let param = json!([{"name":"noTION-VERSION","in":"header","required":true,
+        "schema":{"type":"string","default":"bad"}}]);
+    let op = json!({"responses":{"200":{"description":"OK"}}});
+    let mut conflict = op.clone();
+    conflict["parameters"] = param.clone();
+    files[1].1 = serde_json::to_vec(
+        &json!({"openapi":"3.0.3","info":{"title":"Fixture","version":"1"},
+        "servers":[{"url":endpoint}],"paths":{"/users/me":{"get":op},"/read":{"get":op},
+        "/path":{"parameters":param,"get":op},"/operation":{"get":conflict},"/move":{"get":op}}}),
+    )?;
+    let mut index = billing_index();
+    let mut entry = version_entry("1.0.0", &files[..3]);
+    entry["auth"] = dynamic;
+    entry["baseUrl"] = json!(endpoint);
+    entry["operations"] = json!([]);
+    index["connectors"][0]["versions"][0] = entry;
+    let (origin, count) = serve_catalog(index, files).await;
+    let lock = install_billing_v1(home, &origin).await;
+    assert_eq!(lock.http_auth().unwrap().headers[1].template, "2026-03-11");
+    let before = count.load(Ordering::SeqCst);
+    let store = holon_config::credential_store_path(home);
+    holon_config::write_credential_profile_at(
+        &store,
+        "demo",
+        serde_json::from_value(json!({"kind":"api_key","fields":{"notionKey":"fixture"}}))?,
+    )?;
+    assert!(!fs::read_to_string(&store)?.contains("2026-03-11"));
+    let instance = serde_json::from_value(json!({"transport":"package","source":"official",
+        "id":"billing","version":"1.0.0","credential_profile":"demo"}))?;
+    let call = |tool, args| {
+        crate::mcp::http_catalog::invoke(
+            home,
+            "demo",
+            &instance,
+            tool,
+            args,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+    };
+    for tool in ["get:/users/me", "get:/read"] {
+        call(tool, json!({})).await?;
+        let actual = requests.try_recv()?;
+        assert_eq!(actual.get_all("notion-version").iter().count(), 1);
+        assert_eq!(actual["notion-version"], "2026-03-11");
+        assert_eq!(actual.get_all("authorization").iter().count(), 1);
+        assert_eq!(actual["authorization"], "Bearer fixture");
+    }
+    assert!(call("get:/read", json!({"NOTION-version":"bad"}))
+        .await
+        .is_err());
+    for tool in ["get:/path", "get:/operation", "get:/move"] {
+        assert!(call(tool, json!({})).await.is_err());
+    }
+    let dir = package_dir(home, ConnectorPackageSource::Official, "billing", "1.0.0");
+    let manifest = dir.join("connector.yaml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?.replace("2026-03-11", "2026-03-12"),
+    )?;
+    assert!(call("get:/read", json!({})).await.is_err());
+    assert!(requests.try_recv().is_err());
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    server.abort();
+    second.abort();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn install_verifies_and_locks_the_package() {
     let home = tempfile::tempdir().unwrap();
     let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;

@@ -21,9 +21,10 @@ use super::McpHostError;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_config::{
-    http_auth_templates, validate_http_material, ConnectorBindingConfigFile,
-    ConnectorPackageMcpTransport, ConnectorPackageProtocol, ConnectorPackageSource, CredentialKind,
-    CredentialProfileFile, HttpConnectorAuth, HttpCredentialBinding,
+    http_auth_templates, openapi_package_templates, validate_http_material,
+    ConnectorBindingConfigFile, ConnectorPackageMcpTransport, ConnectorPackageProtocol,
+    ConnectorPackageSource, CredentialKind, CredentialProfileFile, HttpConnectorAuth,
+    HttpCredentialBinding,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2069,7 +2070,7 @@ impl PackageLock {
             _ => bail!("missing or inconsistent package auth declaration"),
         };
         if self.is_openapi() {
-            http_auth_templates(auth)?;
+            openapi_package_templates(auth)?;
         } else {
             validate_simple_http_auth(auth)?;
         }
@@ -2150,14 +2151,14 @@ impl PackageLock {
                         "conflicting stored HTTP headers"
                     );
                 }
-                validate_http_material(profile, auth)
+                validate_http_material(profile, &index_auth(auth))
             }
             _ => bail!("package requires a compatible HTTP api_key profile"),
         }
     }
 
     pub(super) fn http_header_templates(&self) -> Result<BTreeMap<String, String>> {
-        http_auth_templates(self.declaration()?)
+        openapi_package_templates(self.declaration()?)
     }
 
     /// Version-local relative path of a catalog file entry.
@@ -2236,7 +2237,7 @@ pub struct PackageHttpHeader {
 
 impl PackageHttpAuth {
     pub fn from_declaration(target: &str, auth: &HttpConnectorAuth) -> Option<Self> {
-        http_auth_templates(auth).ok()?;
+        openapi_package_templates(auth).ok()?;
         let headers = match auth {
             HttpConnectorAuth::None {} => vec![],
             HttpConnectorAuth::Basic {} | HttpConnectorAuth::Bearer {} => vec![PackageHttpHeader {
@@ -2445,12 +2446,22 @@ fn read_lock(dir: &Path) -> Result<PackageLock> {
     Ok(lock)
 }
 
+/// The v1 index describes only credential inputs. After validation, braces
+/// distinguish field references from public literals unambiguously.
+fn index_auth(auth: &HttpConnectorAuth) -> HttpConnectorAuth {
+    let mut projected = auth.clone();
+    if let HttpConnectorAuth::Headers { headers, .. } = &mut projected {
+        headers.retain(|header| header.template.contains('{'));
+    }
+    projected
+}
+
 /// True when the local lock pins exactly the index entry's file set.
 fn lock_matches_entry(lock: &PackageLock, entry: &CatalogVersionEntry) -> bool {
     let protocol_match = match lock.protocol.as_str() {
         "openapi3" => {
             lock.base_url == entry.base_url
-                && lock.declaration().ok() == entry.auth.as_ref()
+                && lock.declaration().map(index_auth).ok().as_ref() == entry.auth.as_ref()
                 && lock.mcp.is_none()
                 && entry.mcp.is_none()
                 && lock.remote_mcp.is_none()
@@ -2858,11 +2869,16 @@ const DEFAULT_SCHEMA_FILE: &str = "openapi.yaml";
 
 #[derive(Debug, Clone)]
 enum CheckedManifest {
-    OpenApi { api_schema: String },
+    OpenApi {
+        api_schema: String,
+        auth: HttpConnectorAuth,
+    },
     McpStdio(McpPackageSpec),
     RemoteMcp(RemoteMcpPackageSpec),
     Graphql,
-    Jsonrpc { api_schema: String },
+    Jsonrpc {
+        api_schema: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -2982,6 +2998,14 @@ fn reject_forbidden_manifest_yaml(value: &serde_yaml::Value, is_mcp_stdio: bool)
 
 /// Never derive consent from the lock's type alone, even for an old v1 lock.
 fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<CheckedManifest> {
+    check_manifest_against(dir, lock, false)
+}
+
+fn check_manifest_against(
+    dir: &Path,
+    lock: &PackageLock,
+    staging_from_index: bool,
+) -> Result<CheckedManifest> {
     let bytes = std::fs::read(dir.join("connector.yaml")).context("missing package manifest")?;
     let raw_yaml: serde_yaml::Value =
         serde_yaml::from_slice(&bytes).map_err(|_| anyhow!("invalid package manifest YAML"))?;
@@ -2997,13 +3021,21 @@ fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<CheckedManifest> {
                 &manifest.description,
                 &manifest.icon,
             );
+            openapi_package_templates(&manifest.auth)?;
+            // Only initial staging sees a projection. Offline loads must match
+            // the entire locked declaration, including every public value.
+            let auth_matches = if staging_from_index {
+                &index_auth(&manifest.auth) == lock.declaration()?
+            } else {
+                &manifest.auth == lock.declaration()?
+            };
             if manifest.format_version != 1
                 || manifest.id != lock.id
                 || manifest.version != lock.version
                 || manifest.protocol != "openapi3"
                 || manifest.protocol != lock.protocol
                 || manifest.base_url != lock.base_url
-                || &manifest.auth != lock.declaration()?
+                || !auth_matches
             {
                 bail!("package manifest does not match the locked identity, target or auth");
             }
@@ -3022,7 +3054,10 @@ fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<CheckedManifest> {
             if schema.eq_ignore_ascii_case(PACKAGE_LOCK_FILE) {
                 bail!("manifest apiSchema collides with the local lock file name");
             }
-            Ok(CheckedManifest::OpenApi { api_schema: schema })
+            Ok(CheckedManifest::OpenApi {
+                api_schema: schema,
+                auth: manifest.auth,
+            })
         }
         "mcp" if lock.is_mcp_stdio() => {
             let locked_spec = lock.mcp_spec()?;
@@ -3477,6 +3512,7 @@ pub async fn load_package_document(package: &VerifiedPackage) -> Result<Value> {
 fn read_package_document(package: &VerifiedPackage) -> Result<Value> {
     let CheckedManifest::OpenApi {
         api_schema: schema_relative,
+        ..
     } = checked_manifest(&package.dir, &package.lock)?
     else {
         bail!(
@@ -4105,12 +4141,17 @@ pub async fn stage_version(
     entry.check_compatibility()?;
     let staging = staging_directory(&package_dir(home, source, &connector.id, &entry.version))?;
     let files = download_version_files(http, origin, entry, staging.path()).await?;
-    let lock = lock_from_entries(origin, source, connector, entry, files);
+    let mut lock = lock_from_entries(origin, source, connector, entry, files);
+    let manifest = check_manifest_against(staging.path(), &lock, true)?;
+    if let CheckedManifest::OpenApi { auth, .. } = &manifest {
+        lock.auth = Some(auth.clone());
+    }
     let lock_bytes = serde_json::to_vec_pretty(&lock).context("serialize package lock")?;
     write_package_file(staging.path(), PACKAGE_LOCK_FILE, &lock_bytes)?;
-    let (document, operations) = match checked_manifest(staging.path(), &lock)? {
+    let (document, operations) = match manifest {
         CheckedManifest::OpenApi {
             api_schema: schema_relative,
+            ..
         } => {
             let schema_path = std::fs::canonicalize(staging.path().join(&schema_relative))
                 .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;

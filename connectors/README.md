@@ -209,9 +209,32 @@ auth:
 Declare one to sixteen distinct sensitive fields and map each exactly once.
 For a single API key use just one pair (`appKey` → `X-API-Key`). For combined
 authentication use `Authorization` with `template: 'Bearer {{appToken}}'`
-and a separate `X-App-Key` with `template: '{{appKey}}'`. No other prefix,
-literal, OAuth field, file or environment lookup is supported. Never put
-values in the definition or use static request headers for credentials.
+and a separate `X-App-Key` with `template: '{{appKey}}'`. No other dynamic
+prefix, OAuth field, file or environment lookup is supported.
+
+OpenAPI v1 packages can also declare public literals alongside those mappings
+(16 headers total). For example:
+
+```yaml
+auth:
+  type: headers
+  fields:
+    - name: notionKey
+      sensitive: true
+  headers:
+    - name: Authorization
+      template: 'Bearer {{notionKey}}'
+    - name: Notion-Version
+      template: '2026-03-11'
+```
+
+Only `notionKey` goes in the profile. Quote public values; do not use empty
+strings, surrounding whitespace, control characters, braces, interpolation,
+lookups or credential-like values. Authorization, key, token and signature
+headers must use fields. Reviewers must verify the public purpose of each
+literal; pattern checks cannot prove a value is public. Names are unique
+ignoring case and must not overlap path or operation header parameters. Do
+not model these headers as tool arguments, even with a schema default.
 
 ### Configuring a local profile
 

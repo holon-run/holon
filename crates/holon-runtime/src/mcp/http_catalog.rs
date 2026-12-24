@@ -189,12 +189,17 @@ pub(super) async fn invoke(
                 "openapi3" => {
                     openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
                     let document = package_openapi_document(&package).await?;
-                    validate_openapi_operation(
-                        &document,
-                        tool,
-                        &credential_header_names(&auth, Some(&package))?,
-                    )
-                    .map_err(McpHostError::InvalidArguments)?;
+                    let protected = credential_header_names(&auth, Some(&package))?;
+                    if arguments.as_object().is_some_and(|args| {
+                        args.keys()
+                            .any(|key| protected.contains(&key.to_ascii_lowercase()))
+                    }) {
+                        return Err(McpHostError::InvalidArguments(
+                            "request argument conflicts with a package header".into(),
+                        ));
+                    }
+                    validate_openapi_operation(&document, tool, &protected)
+                        .map_err(McpHostError::InvalidArguments)?;
                     let options = UxcClientOptions::new(
                         ClientProtocol::OpenApi,
                         package.lock.base_url.as_str(),
@@ -289,11 +294,9 @@ fn credential_header_names(
     // Managed package providers resolve values only at send time. Reserve the
     // verified names now, without snapshotting or exposing those values.
     if let Some(package) = package {
-        let binding = package
+        return Ok(package
             .lock
-            .credential_binding()
-            .map_err(|_| McpError::Configuration)?;
-        return Ok(holon_config::http_auth_templates(&binding.auth)
+            .http_header_templates()
             .map_err(|_| McpError::Configuration)?
             .into_keys()
             .collect());

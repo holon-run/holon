@@ -194,12 +194,27 @@ keeping the existing index URL and structure (no dual index):
 
 The [catalog declaration](../../connectors/README.md#http-credential-declarations)
 is a request, not authorization. `headers` is a closed mapping of sensitive
-field names to request headers. It cannot supply values or select an existing
+field names to request headers. OpenAPI format v1 manifests may interleave
+public literal headers with those mappings (1–16 fields, each used once;
+16 headers total). This does not extend manual bindings or other protocols.
+The declaration cannot supply credential values or select an existing
 profile. The instance explicitly references a host profile ID. The operator or
 agent decides whether to reuse that ID across targets. There is no per-target
 consent record. Clients display the actual target and full declaration,
 including same-type mapping changes on upgrade and rollback. Installed packages
-render only the verified package declaration, never stored templates. Legacy
+render only the verified package declaration, never stored templates.
+
+The v1 index retains the dynamic subset in declaration order. On install,
+verify the manifest digest, validate the full declaration, compare its dynamic
+subset to the index and lock the complete declaration. Older clients therefore
+read the same index but reject the extended manifest before publication.
+Offline reload requires full equality. Literal changes are auth changes on
+upgrade and rollback; review the full diff before confirming the switch.
+Literal headers are not credential inputs. They cannot be supplied by callers
+or declared as OpenAPI request header parameters, and must not follow a
+redirect to a different origin.
+
+Legacy
 `http_binding` metadata still supplies the mapping for manual HTTP connectors
 but its target does not restrict HTTP reuse. It remains incompatible with
 non-HTTP consumers such as model providers, OAuth refresh and MCP.

@@ -174,6 +174,22 @@ def scan_credentials(node, location: str, allowed_containers=frozenset()) -> Non
             scan_credentials(item, location, allowed_containers)
 
 
+def validate_public_header(name: str, value: str, location: str) -> None:
+    # Mirror holon-config's OpenAPI package checks. Review must still confirm
+    # that the literal is public; no pattern can establish that in general.
+    normalized = re.sub("[^a-z0-9]", "", name)
+    if (re.search(r"auth|key|secret|token|credential|password|passwd|signature|jwt|bearer|session|cookie|hmac",
+                  normalized) or normalized.endswith(("sig", "sign"))):
+        fail(location, "sensitive auth header requires a field")
+    lower = value.lower()
+    if (value != value.strip() or re.search(r"[{}$`\x00-\x1f\x7f-\x9f]", value)
+            or any(part in lower for part in ("env:", "secret:", "vault:", "lookup(", "env(", "<%", "%>"))
+            or lower.startswith(("bearer ", "basic ", "digest ", "token ", "apikey ", "api-key ",
+                                 "ghp_", "github_pat_", "gho_", "ghs_", "xoxb-", "xoxp-", "sk-",
+                                 "sk_live_", "sk_test_", "eyj", "akia", "-----begin "))):
+        fail(location, "invalid public auth header value")
+
+
 def validate_auth(auth, location: str, *, allowed_types=AUTH_TYPES) -> None:
     if not isinstance(auth, dict) or not isinstance(auth.get("type"), str) or auth["type"] not in allowed_types:
         fail(location, f"unsupported auth type (allowed: {sorted(allowed_types)})")
@@ -185,8 +201,8 @@ def validate_auth(auth, location: str, *, allowed_types=AUTH_TYPES) -> None:
         fail(location, "expected auth fields and headers")
     fields, headers = auth["fields"], auth["headers"]
     if (not isinstance(fields, list) or not isinstance(headers, list)
-            or not 1 <= len(fields) == len(headers) <= 16):
-        fail(location, "expected one auth field per header")
+            or not 1 <= len(fields) <= len(headers) <= 16):
+        fail(location, "expected 1 to 16 auth fields and headers")
     unused = set()
     for field in fields:
         if not isinstance(field, dict) or set(field) != {"name", "sensitive"}:
@@ -208,9 +224,14 @@ def validate_auth(auth, location: str, *, allowed_types=AUTH_TYPES) -> None:
         prefix = "Bearer " if name == "authorization" else ""
         template = require_text(header["template"], location, "auth header template")
         match = re.fullmatch(prefix + r"\{\{([A-Za-z0-9_]+)\}\}", template)
-        if not match or match[1] not in unused:
+        if not match:
+            validate_public_header(name, template, location)
+            continue
+        if match[1] not in unused:
             fail(location, "invalid auth header template")
         unused.remove(match[1])
+    if unused:
+        fail(location, "unused auth field")
 
 
 def reject_forbidden_keys(keys, location: str, subject: str) -> None:

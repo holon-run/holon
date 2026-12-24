@@ -155,7 +155,14 @@
                     "type": "object", "additionalProperties": false, "required": ["name", "template"],
                     "properties": {
                       "name": { "type": "string", "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
-                      "template": { "type": "string", "pattern": "^(Bearer )?\\{\\{[A-Za-z][A-Za-z0-9_]{0,63}\\}\\}$" }
+                      "template": {
+                        "type": "string",
+                        "description": "A unique sensitive field reference (Bearer prefix only for Authorization) or a public literal. The catalog validator checks reserved names, credential patterns and field coverage.",
+                        "oneOf": [
+                          { "pattern": "^(Bearer )?\\{\\{[A-Za-z][A-Za-z0-9_]{0,63}\\}\\}$" },
+                          { "pattern": "^(?!\\s)(?!.*\\s$)[^{}$`\\u0000-\\u001F\\u007F-\\u009F]+$" }
+                        ]
+                      }
                     }
                   }
                 }

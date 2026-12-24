@@ -6,13 +6,26 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Return canonical templates, never rendered values. Only explicit named
 /// fields are allowed: the MCP renderer also understands OAuth aliases.
 pub fn http_auth_templates(auth: &HttpConnectorAuth) -> Result<BTreeMap<String, String>> {
+    validated_templates(auth, false)
+}
+
+/// The literal extension is scoped to verified OpenAPI package declarations,
+/// not credential profiles, manual bindings or catalog index entries.
+pub fn openapi_package_templates(auth: &HttpConnectorAuth) -> Result<BTreeMap<String, String>> {
+    validated_templates(auth, true)
+}
+
+fn validated_templates(
+    auth: &HttpConnectorAuth,
+    allow_literals: bool,
+) -> Result<BTreeMap<String, String>> {
     let mut templates = BTreeMap::new();
     let HttpConnectorAuth::Headers { fields, headers } = auth else {
         return Ok(templates);
     };
     ensure!(
-        (1..=16).contains(&headers.len()) && fields.len() == headers.len(),
-        "expected one sensitive field per credential header"
+        (1..=16).contains(&headers.len()) && (1..=16).contains(&fields.len()),
+        "expected 1 to 16 sensitive fields and headers"
     );
     let mut names = BTreeSet::new();
     for field in fields {
@@ -68,16 +81,80 @@ pub fn http_auth_templates(auth: &HttpConnectorAuth) -> Result<BTreeMap<String, 
         let field = template
             .strip_prefix("{{")
             .and_then(|v| v.strip_suffix("}}"));
-        ensure!(
-            field.is_some_and(|key| names.remove(key)),
-            "invalid HTTP credential template"
-        );
+        if let Some(key) = field {
+            ensure!(names.remove(key), "invalid HTTP credential template");
+        } else {
+            ensure!(
+                allow_literals && name != "authorization",
+                "invalid HTTP credential template"
+            );
+            validate_public_header(&name, template)?;
+        }
         ensure!(
             templates.insert(name, header.template.clone()).is_none(),
             "duplicate HTTP credential header"
         );
     }
+    ensure!(names.is_empty(), "unused HTTP credential field");
     Ok(templates)
+}
+
+// Keep in sync with scripts/validate-connectors.py. These checks reject common
+// credential spellings; review must still establish that a literal is public.
+fn validate_public_header(name: &str, value: &str) -> Result<()> {
+    let normalized: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    let sensitive = [
+        "auth",
+        "key",
+        "secret",
+        "token",
+        "credential",
+        "password",
+        "passwd",
+        "signature",
+        "jwt",
+        "bearer",
+        "session",
+        "cookie",
+        "hmac",
+    ];
+    ensure!(
+        !sensitive.iter().any(|part| normalized.contains(part))
+            && !normalized.ends_with("sig")
+            && !normalized.ends_with("sign"),
+        "public HTTP header must not carry credentials"
+    );
+    let lower = value.to_ascii_lowercase();
+    let prefixes = [
+        "bearer ",
+        "basic ",
+        "digest ",
+        "token ",
+        "apikey ",
+        "api-key ",
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "ghs_",
+        "xoxb-",
+        "xoxp-",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "eyj",
+        "akia",
+        "-----begin ",
+    ];
+    ensure!(
+        valid_value(value)
+            && !value.contains(['{', '}', '$', '`'])
+            && !["env:", "secret:", "vault:", "lookup(", "env(", "<%", "%>"]
+                .iter()
+                .any(|part| lower.contains(part))
+            && !prefixes.iter().any(|prefix| lower.starts_with(prefix)),
+        "invalid public HTTP header value"
+    );
+    Ok(())
 }
 
 fn valid_value(value: &str) -> bool {
