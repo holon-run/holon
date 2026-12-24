@@ -1378,6 +1378,7 @@ async fn duplicate_add_preserves_migrated_metadata_for_same_source_and_isolates_
     };
 
     let tmp = tempfile::tempdir().unwrap();
+    write_config(tmp.path(), json!({}));
     let host = build_host(tmp.path());
     let now = Utc::now();
 

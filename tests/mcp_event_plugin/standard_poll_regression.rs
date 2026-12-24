@@ -221,6 +221,7 @@ async fn probe_poll_plugin_removed_methods(
 
 async fn build_poll_host(home: &Path, connectors: ConnectorConfigFile) -> Result<RuntimeHost> {
     let mut persisted = HolonConfigFile::default();
+    persisted.model.default = Some("openai/gpt-5.4".to_owned());
     persisted.connectors = connectors;
     save_persisted_config_at(&persisted_config_path(home), &persisted)?;
     let mut app_cfg = holon::config::AppConfig::load_with_home(Some(home.to_path_buf()))?;
