@@ -510,16 +510,16 @@ holon agent promote subagent_abc123 --name "发布审查员"
 ### Agent 间消息、调用与内部入队
 
 ```bash
-holon agent send reviewer "Please check PR #42"
-holon agent invoke --agent reviewer "Audit the latest diff" --reply-timeout-ms 60000
-holon agent invoke --new-subagent "Run targeted tests" --driver acp --workspace-mode worktree
+holon agent send reviewer "Please check PR #42" --from coordinator
+holon agent invoke --agent reviewer "Audit the latest diff" --from coordinator --reply-timeout-ms 60000
+holon agent invoke --new-subagent "Run targeted tests" --from coordinator --driver acp --workspace-mode worktree
 holon agent enqueue "Verify follow-up checks" --priority next
 ```
 
 - `holon agent send <TARGET_AGENT_ID> [<MESSAGE>] [--stdin] [--from <AGENT_ID>] [--forward] [--reply-context-id <ID>] [--correlation-id <ID>] [--idempotency-key <KEY>] [--output auto|json|text]` 通过 `POST /api/control/agents/{agent_id}/send-message` 发送 Agent 间直接消息（对齐 `SendAgentMessage`），保留发送方 Agent 身份与继承权限，不伪装为 Operator 提示词。
 - `holon agent invoke` 通过 `POST /api/control/agents/{agent_id}/invoke` 发起受监管调用（对齐 `InvokeAgent`），在 `--agent <TARGET_AGENT_ID>`（可选 `--reply-timeout-ms <MS>`）与 `--new-subagent`（可选 `--template` / `--name` / `--workspace-mode inherit|worktree` / `--model` / `--driver native|acp` / `--acp-profile` / `--acp-role` / `--acp-model`）间二选一，返回含 `task_handle.task_id` 的 `AgentInvocationReceipt`，可通过 `holon task status` 观测。
-- `holon agent enqueue [<TEXT>] [--stdin] [--agent <AGENT_ID>] [--priority interject|next|normal|background] [--output auto|json|text]` 通过 `POST /api/control/agents/{agent_id}/enqueue` 入队内部 `InternalFollowup`（对齐 `Enqueue`，默认优先级 `next`），遵循 `for_self_enqueue()` 权限上限并挂接当前活跃 `work_item_id`。
-- 以上三个命令在 Agent 模式（包括无 `HOLON_CALLER_SOURCE_*` 的 ACP 环境）下默认将 `--from` / `--agent` 指向 `HOLON_CALLER_AGENT_ID`，Operator 模式下走默认 Agent 解析；对畸形 `HOLON_CALLER_*` fail-closed，且不允许通过参数或请求头提权。
+- `holon agent enqueue [<TEXT>] [--stdin] [--agent <AGENT_ID>] [--priority interject|next|normal|background] [--output auto|json|text]` 通过 `POST /api/control/agents/{agent_id}/enqueue` 入队内部 `InternalFollowup` 续办（对齐 `Enqueue`，默认优先级 `next`），遵循 `for_self_enqueue()` 权限上限、挂接当前活跃 `work_item_id` 并记录控制面入队溯源。`holon agent enqueue` 仅用于排入内部续办（在 Agent 模式下省略 `--agent` 即投递给自身），跨 Agent 消息请使用 `SendAgentMessage` / `holon agent send`。
+- 在 Agent 模式（包括无 `HOLON_CALLER_SOURCE_*` 的 ACP 环境）下，`holon agent send` / `holon agent invoke` 默认将 `--from` 指向 `HOLON_CALLER_AGENT_ID`，`holon agent enqueue` 默认将 `--agent` 指向 `HOLON_CALLER_AGENT_ID`。在非 Agent 模式下，`holon agent send` 与 `holon agent invoke` **必须**显式传入 `--from <AGENT_ID>`（不再回退到默认 Agent，缺省直接以退出码 `2` 报错；若要从终端发送人类操作员指令，请改用 `holon prompt [--agent <target>]`），而 `holon agent enqueue` 省略 `--agent` 时保持默认 Agent 解析不变。以上命令对畸形 `HOLON_CALLER_*` 均 fail-closed，且不允许通过参数或请求头提权。
 
 ```bash
 holon inbox webhook --agent reviewer list

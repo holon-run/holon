@@ -25,7 +25,9 @@ use holon_client::wire::{
 };
 use holon_domain::{
     CallbackDeliveryMode, ExternalTriggerRecord, ExternalTriggerStatus,
-    HOLON_CALLER_AGENT_ID_HEADER, TOOL_ENQUEUE_SUBSYSTEM,
+    ENQUEUE_DECLARED_CALLER_AGENT_ID_METADATA_KEY, ENQUEUE_SOURCE_TURN_ID_METADATA_KEY,
+    ENQUEUE_SURFACE_CONTROL_PLANE, ENQUEUE_SURFACE_METADATA_KEY, HOLON_CALLER_AGENT_ID_HEADER,
+    TOOL_ENQUEUE_SUBSYSTEM,
 };
 use schemars::JsonSchema;
 
@@ -4318,7 +4320,35 @@ pub async fn control_enqueue_agent(
         MessageDeliverySurface::RuntimeSystem,
         crate::types::AdmissionContext::RuntimeOwned,
     );
+    let declared_caller_agent_id = declared_caller.or_else(|| {
+        request
+            .invocation_context
+            .as_ref()
+            .map(|ctx| ctx.caller_agent_id.as_str())
+    });
+    let source_turn_id = request
+        .invocation_context
+        .as_ref()
+        .and_then(|ctx| ctx.source_turn_id.as_deref());
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        ENQUEUE_SURFACE_METADATA_KEY.into(),
+        json!(ENQUEUE_SURFACE_CONTROL_PLANE),
+    );
+    if let Some(caller_id) = declared_caller_agent_id {
+        metadata.insert(
+            ENQUEUE_DECLARED_CALLER_AGENT_ID_METADATA_KEY.into(),
+            json!(caller_id),
+        );
+    }
+    if let Some(source_turn_id) = source_turn_id {
+        metadata.insert(
+            ENQUEUE_SOURCE_TURN_ID_METADATA_KEY.into(),
+            json!(source_turn_id),
+        );
+    }
     message.work_item_id = work_item_id.clone();
+    message.metadata = Some(Value::Object(metadata));
     let enqueued = runtime.enqueue(message).await.map_err(error_response)?;
     if let Err(error) = runtime
         .append_audit_event(

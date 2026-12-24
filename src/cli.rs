@@ -2769,7 +2769,7 @@ pub enum AgentCommands {
         /// Read the message body from stdin
         #[arg(long)]
         stdin: bool,
-        /// Sender agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode or the configured default agent in operator mode
+        /// Sender agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode and is required outside agent mode
         #[arg(long, value_name = "AGENT_ID")]
         from: Option<String>,
         /// Forward the currently active admitted agent message route
@@ -2808,7 +2808,7 @@ pub enum AgentCommands {
         /// Read the initial message from stdin
         #[arg(long)]
         stdin: bool,
-        /// Invoking parent/caller agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode or the configured default agent in operator mode
+        /// Invoking parent/caller agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode and is required outside agent mode
         #[arg(long, value_name = "AGENT_ID")]
         from: Option<String>,
         /// Existing target agent ID to invoke
