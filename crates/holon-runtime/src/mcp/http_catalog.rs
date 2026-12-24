@@ -131,7 +131,7 @@ pub(super) async fn discover(
         .filter_map(|operation| {
             if let Some(document) = &openapi {
                 if let Err(reason) =
-                    validate_openapi_operation(document, &operation.operation_id, &protected)
+                    validate_openapi_operation(document, &operation.operation_id, &protected, None)
                 {
                     skipped_operations.insert(operation.operation_id, reason);
                     return None;
@@ -174,8 +174,13 @@ pub(super) async fn invoke(
         } => {
             openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
             let document = checked_openapi_document(url, schema_url.as_deref(), timeout).await?;
-            validate_openapi_operation(&document, tool, &credential_header_names(&auth, None)?)
-                .map_err(McpHostError::InvalidArguments)?;
+            validate_openapi_operation(
+                &document,
+                tool,
+                &credential_header_names(&auth, None)?,
+                None,
+            )
+            .map_err(McpHostError::InvalidArguments)?;
             let options = UxcClientOptions::new(ClientProtocol::OpenApi, url)
                 .with_timeout(timeout)
                 .with_request_headers(headers.clone().into_iter().collect())
@@ -189,12 +194,9 @@ pub(super) async fn invoke(
                 "openapi3" => {
                     openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
                     let document = package_openapi_document(&package).await?;
-                    validate_openapi_operation(
-                        &document,
-                        tool,
-                        &credential_header_names(&auth, Some(&package))?,
-                    )
-                    .map_err(McpHostError::InvalidArguments)?;
+                    let protected = credential_header_names(&auth, Some(&package))?;
+                    validate_openapi_operation(&document, tool, &protected, Some(&arguments))
+                        .map_err(McpHostError::InvalidArguments)?;
                     let options = UxcClientOptions::new(
                         ClientProtocol::OpenApi,
                         package.lock.base_url.as_str(),
@@ -289,11 +291,9 @@ fn credential_header_names(
     // Managed package providers resolve values only at send time. Reserve the
     // verified names now, without snapshotting or exposing those values.
     if let Some(package) = package {
-        let binding = package
+        return Ok(package
             .lock
-            .credential_binding()
-            .map_err(|_| McpError::Configuration)?;
-        return Ok(holon_config::http_auth_templates(&binding.auth)
+            .http_header_templates()
             .map_err(|_| McpError::Configuration)?
             .into_keys()
             .collect());
@@ -544,6 +544,7 @@ fn validate_openapi_operation(
     document: &Value,
     id: &str,
     protected: &HashSet<String>,
+    package_arguments: Option<&Value>,
 ) -> Result<(), String> {
     let (method, path) = openapi_operation_parts(id)?;
     let item = document
@@ -607,7 +608,45 @@ fn validate_openapi_operation(
             pending.extend(array);
         }
     }
+    if let Some(args) = package_arguments.and_then(Value::as_object) {
+        for key in args
+            .keys()
+            .filter(|key| protected.contains(&key.to_ascii_lowercase()))
+        {
+            // Only a declared URL parameter consumes this exact argument name.
+            // Header names, unlike path and query arguments, are case-insensitive.
+            let declared = [item, operation]
+                .into_iter()
+                .filter_map(|scope| scope.get("parameters")?.as_array())
+                .flatten()
+                .any(|parameter| is_url_parameter(document, parameter, key));
+            if !declared {
+                return Err("request argument conflicts with a package header".into());
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_url_parameter<'a>(document: &'a Value, mut parameter: &'a Value, key: &str) -> bool {
+    let mut seen = HashSet::new();
+    while let Some(reference) = parameter.get("$ref").and_then(Value::as_str) {
+        if !seen.insert(reference) {
+            return false;
+        }
+        let Some(target) = reference
+            .strip_prefix('#')
+            .and_then(|path| document.pointer(path))
+        else {
+            return false;
+        };
+        parameter = target;
+    }
+    parameter.get("name").and_then(Value::as_str) == Some(key)
+        && matches!(
+            parameter.get("in").and_then(Value::as_str),
+            Some("query" | "path")
+        )
 }
 
 fn validate_openrpc_snapshot_origin(endpoint: &str, schema: &Value) -> Result<(), McpHostError> {

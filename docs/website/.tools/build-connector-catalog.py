@@ -149,7 +149,12 @@ def read_catalog(repo: Path, sha: str) -> dict:
                     field["sensitive"] = field["sensitive"] == "true"
                 schema = YAML.parse_file(version_dir / str(manifest["apiSchema"]))
                 entry["baseUrl"] = manifest["baseUrl"]
-                entry["auth"] = manifest["auth"]
+                # The v1 index remains readable by dynamic-only clients. The
+                # complete declaration lives in the digest-pinned manifest.
+                auth = manifest["auth"].copy()
+                if auth["type"] == "headers":
+                    auth["headers"] = [h for h in auth["headers"] if "{" in h["template"]]
+                entry["auth"] = auth
             elif protocol == "mcp" and manifest["transport"] == "stdio":
                 entry["transport"] = manifest["transport"]
                 entry["command"] = manifest["command"]

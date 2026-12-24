@@ -2,6 +2,61 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn openapi_literals_are_public_only_and_scoped_to_packages() {
+    let mixed = json!({"type":"headers","fields":[{"name":"key","sensitive":true}],
+        "headers":[{"name":"Authorization","template":"Bearer {{key}}"},
+                   {"name":"X-Revision","template":"2026-03-11"}]});
+    let parse = |value| serde_json::from_value::<HttpConnectorAuth>(value).unwrap();
+    let valid = parse(mixed.clone());
+    assert!(crate::http_auth_templates(&valid).is_err());
+    assert_eq!(crate::openapi_package_templates(&valid).unwrap().len(), 2);
+    for (field, invalid) in [
+        ("name", "AUTHORIZATION"),
+        ("name", "x-apI_Key"),
+        ("name", "X-AuthToken"),
+        ("name", "X-Signature"),
+        ("name", "X-Forwarded-For"),
+        ("name", "Cookie"),
+        ("template", "{{key}}"),
+        ("template", "{{other}}"),
+        ("template", "Bearer {{key}}"),
+        ("template", "{invalid}"),
+        ("template", "${env.KEY}"),
+        ("template", "env:KEY"),
+        ("template", "Basic fixture"),
+        ("template", "ghp_fixture"),
+        ("template", "sk-fixture"),
+        ("template", "bad\r\nvalue"),
+        ("template", "bad\u{7f}"),
+        ("template", " leading"),
+        ("template", "trailing "),
+        ("template", ""),
+    ] {
+        let mut auth = mixed.clone();
+        auth["headers"][1][field] = json!(invalid);
+        let err = crate::openapi_package_templates(&parse(auth)).unwrap_err();
+        assert!(!err.to_string().contains("fixture"));
+    }
+    let mut unused = mixed.clone();
+    unused["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"extra","sensitive":true}));
+    assert!(crate::openapi_package_templates(&parse(unused)).is_err());
+    let mut many = mixed;
+    for i in 3..=17 {
+        many["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":format!("X-Revision-{i}"),"template":"alpha"}));
+        assert_eq!(
+            crate::openapi_package_templates(&parse(many.clone())).is_ok(),
+            i <= 16
+        );
+    }
+}
+
+#[test]
 fn legacy_connector_config_reads_toml_and_json_and_projects_legacy_migrated_access() {
     let legacy_toml = r#"
 [mcp.installations.demo]

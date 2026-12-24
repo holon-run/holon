@@ -141,7 +141,7 @@ class ConnectorCatalogTests(unittest.TestCase):
     def build(self):
         return BUILDER.build(self.repo, self.output, SHA)
 
-    def test_publishes_full_header_mapping(self):
+    def test_publishes_only_dynamic_mapping_in_index_and_full_manifest(self):
         manifest = self.connectors / "billing/1.0.0/connector.yaml"
         self.write(manifest, MANIFEST.replace("type: bearer", """type: headers
   fields:
@@ -149,8 +149,12 @@ class ConnectorCatalogTests(unittest.TestCase):
       sensitive: true
   headers:
     - name: X-App-Key
-      template: '{{appKey}}'"""))
+      template: '{{appKey}}'
+    - name: X-Protocol-Version
+      template: '2026-03-11'"""))
         version = self.build()["connectors"][0]["versions"][0]
+        published = self.output / "connectors/billing/1.0.0/connector.yaml"
+        self.assertEqual(published.read_bytes(), manifest.read_bytes())
         self.assertEqual(version["auth"], {
             "type": "headers",
             "fields": [{"name": "appKey", "sensitive": True}],
