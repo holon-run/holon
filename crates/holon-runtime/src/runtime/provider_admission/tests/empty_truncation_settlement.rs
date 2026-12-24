@@ -559,8 +559,8 @@ fn operator_always_empty_exhausts_two_output_continuations() {
 }
 
 #[test]
-fn independent_network_empty_length_does_not_start_output_recovery() {
-    spawn_runtime("independent-network-empty-length", || async {
+fn network_empty_length_settles_as_other_failure_and_recovers_boundedly() {
+    spawn_runtime("network-empty-length-bounded-recovery", || async {
         let server = TruncationServer::start(Case::AlwaysEmpty).await;
         let home = tempfile::tempdir().unwrap();
         let runtime = live_turn_runtime(home.path(), &server.url);
@@ -589,16 +589,56 @@ fn independent_network_empty_length_does_not_start_output_recovery() {
         run_claimed_turn(&runtime, scheduled).await;
 
         let rows = charges(&runtime);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].outcome.as_deref(), Some("other_failure"));
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| row.outcome.as_deref() == Some("other_failure")),
+            "network empty truncation must keep other_failure settlement: {rows:?}"
+        );
         let observed = server.observed.lock().unwrap();
-        assert_eq!(observed.len(), 1, "{observed:?}");
+        assert_eq!(observed.len(), 3, "{observed:?}");
         assert_eq!(observed[0].continuations, 0);
+        assert_eq!(observed[1].continuations, 1);
+        assert_eq!(observed[2].continuations, 2);
+
+        let turns = runtime.storage().read_recent_turns(8).unwrap();
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(
+            turn.terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Aborted
+        );
+
         let events = runtime.storage().read_recent_events(200).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "max_output_tokens_recovery")
+                .count(),
+            2
+        );
+        let exhaustion: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
+            .collect();
+        assert_eq!(exhaustion.len(), 1);
+        assert_eq!(exhaustion[0].data["attempts"], 2);
+        assert_eq!(exhaustion[0].data["stop_reason"], "length");
         assert!(!events.iter().any(|event| matches!(
             event.kind.as_str(),
-            "max_output_tokens_recovery" | "max_output_tokens_recovery_exhausted"
+            "terminal_missing_brief_settlement"
+                | "turn_terminal_brief_settlement_failed"
+                | "runtime_error"
         )));
+
+        let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+        let brief = briefs
+            .iter()
+            .find(|brief| brief.turn_id.as_deref() == Some(turn.turn_id.as_str()))
+            .expect("exhausted network empty truncation must emit a failure brief");
+        assert_eq!(brief.kind, BriefKind::Failure);
+        assert!(brief.text.contains("truncated (length)"));
+        assert!(brief.text.contains("output recovery was exhausted"));
     });
 }
 
@@ -816,5 +856,601 @@ fn operator_rate_limit_keeps_the_existing_scope_and_cooldown_rules() {
             .provider_admission_blocked(&admission.candidate.scopes, runtime.now())
             .unwrap()
             .is_some());
+    });
+}
+
+struct ScriptedChatServer {
+    url: String,
+    observed: Arc<Mutex<Vec<ObservedRequest>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ScriptedChatServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ScriptedChatServer {
+    async fn start(responses: Vec<serde_json::Value>) -> Self {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let responses = Arc::new(responses);
+        let call_counter = calls.clone();
+        let received = observed.clone();
+        let app = Router::new().fallback(post(
+            move |uri: axum::http::Uri, Json(body): Json<serde_json::Value>| {
+                let calls = call_counter.clone();
+                let received = received.clone();
+                let responses = responses.clone();
+                async move {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    let continuations = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|message| {
+                            message["role"] == "user"
+                                && message["content"]
+                                    .to_string()
+                                    .contains("Output token limit hit")
+                        })
+                        .count();
+                    received.lock().unwrap().push(ObservedRequest {
+                        path: uri.path().to_owned(),
+                        model: body["model"].as_str().unwrap().to_owned(),
+                        continuations,
+                    });
+                    let payload = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .expect("scripted server requires at least one response")
+                        .clone();
+                    Json(payload)
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            url,
+            observed,
+            task,
+        }
+    }
+}
+
+fn live_turn_runtime_with_context(
+    home: &std::path::Path,
+    url: &str,
+    context: ContextConfig,
+) -> RuntimeHandle {
+    let mut config = admission_config(home, url);
+    config.fallback_models.clear();
+    config
+        .providers
+        .get_mut(&ProviderId::openai())
+        .unwrap()
+        .transport = ProviderTransportKind::OpenAiChatCompletions;
+    config.validated_model_overrides.insert(
+        crate::config::ModelRef::parse("openai/gpt-5.4").unwrap(),
+        crate::model_catalog::ModelRuntimeOverride {
+            prompt_budget_estimated_tokens: Some(context.prompt_budget_estimated_tokens),
+            compaction_trigger_estimated_tokens: Some(context.compaction_trigger_estimated_tokens),
+            compaction_keep_recent_estimated_tokens: Some(
+                context.compaction_keep_recent_estimated_tokens,
+            ),
+            ..Default::default()
+        },
+    );
+    open_runtime_with_context(
+        home,
+        config,
+        Arc::new(crate::runtime::clock::SystemClock),
+        context,
+    )
+}
+
+fn issue_5833_empty_length_response() -> serde_json::Value {
+    serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "content": ""
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 60855,
+            "completion_tokens": 4681,
+            "total_tokens": 65536
+        }
+    })
+}
+
+fn list_work_items_tool_call_response(
+    content: Option<&str>,
+    finish_reason: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "finish_reason": finish_reason,
+            "message": {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [{
+                    "id": "call_list_work_items_1",
+                    "type": "function",
+                    "function": {
+                        "name": crate::tool::names::LIST_WORK_ITEMS,
+                        "arguments": "{}"
+                    }
+                }]
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 200,
+            "completion_tokens": 30,
+            "total_tokens": 230
+        }
+    })
+}
+
+fn text_chat_response(text: &str, finish_reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "chatcmpl-text",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "finish_reason": finish_reason,
+            "message": {
+                "role": "assistant",
+                "content": text
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 24,
+            "total_tokens": 144
+        }
+    })
+}
+
+#[test]
+fn multi_round_tool_then_empty_length_truncation_recovers_without_rerunning_tool() {
+    spawn_runtime("multi-round-tool-then-empty-length", || async {
+        let server = ScriptedChatServer::start(vec![
+            list_work_items_tool_call_response(None, "tool_calls"),
+            issue_5833_empty_length_response(),
+            text_chat_response("Final deliverable report after recovery", "stop"),
+        ])
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let mut context = crate::runtime::tests::support::context_config();
+        context.prompt_budget_estimated_tokens = 62_259;
+        context.compaction_trigger_estimated_tokens = 52_920;
+        context.compaction_keep_recent_estimated_tokens = 20_000;
+        let runtime = live_turn_runtime_with_context(home.path(), &server.url, context);
+        let (input, scheduled) = claim_operator_turn(&runtime).await;
+
+        run_claimed_turn(&runtime, scheduled).await;
+
+        let observed = server.observed.lock().unwrap();
+        assert_eq!(observed.len(), 3, "{observed:?}");
+        assert_eq!(observed[0].continuations, 0);
+        assert_eq!(observed[1].continuations, 0);
+        assert_eq!(observed[2].continuations, 1);
+
+        let events = runtime.storage().read_recent_events(300).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "tool_executed")
+                .count(),
+            1,
+            "completed tool call must not be rerun during empty-truncation recovery"
+        );
+        let rounds: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "provider_round_completed")
+            .collect();
+        assert_eq!(rounds.len(), 3);
+        assert_eq!(rounds[1].data["stop_reason"], "length");
+        assert_eq!(rounds[1].data["input_tokens"], 60855);
+        assert_eq!(rounds[1].data["output_tokens"], 4681);
+        assert_eq!(rounds[1].data["text_char_count"], 0);
+        assert_eq!(rounds[1].data["tool_call_count"], 0);
+
+        let text_only: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "text_only_round_observed")
+            .collect();
+        assert!(text_only.iter().any(|event| {
+            event.data["stop_reason"] == "length"
+                && event.data["has_text"] == false
+                && event.data["triggered_recovery"] == true
+        }));
+
+        let recoveries: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "max_output_tokens_recovery")
+            .collect();
+        assert_eq!(recoveries.len(), 1);
+        assert_eq!(recoveries[0].data["stop_reason"], "length");
+        assert_eq!(recoveries[0].data["input_tokens"], 60855);
+        assert_eq!(recoveries[0].data["output_tokens"], 4681);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "turn_local_compaction_applied"),
+            "calibrated 60855 prompt usage should engage existing turn-local compaction before retry"
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event.kind.as_str(),
+            "terminal_missing_brief_settlement"
+                | "turn_terminal_brief_settlement_failed"
+                | "max_output_tokens_recovery_exhausted"
+                | "runtime_error"
+        )));
+
+        let transcript = runtime.storage().read_recent_transcript(50).unwrap();
+        assert!(transcript.iter().any(|entry| {
+            entry.kind == crate::types::TranscriptEntryKind::AssistantRound
+                && entry.stop_reason.as_deref() == Some("length")
+                && entry.input_tokens == Some(60855)
+                && entry.output_tokens == Some(4681)
+        }));
+
+        let turns = runtime.storage().read_recent_turns(8).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Completed
+        );
+        let briefs: Vec<_> = runtime
+            .storage()
+            .read_recent_briefs(10)
+            .unwrap()
+            .into_iter()
+            .filter(|brief| brief.turn_id.as_deref() == Some(turns[0].turn_id.as_str()))
+            .collect();
+        assert_eq!(briefs.len(), 1, "recovery must deliver exactly one brief");
+        assert_eq!(briefs[0].text, "Final deliverable report after recovery");
+
+        let settlements: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.kind == "queue_entry_settled" && event.data["message_id"] == input.id
+            })
+            .collect();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(settlements[0].data["status"], "processed");
+    });
+}
+
+#[test]
+fn multi_round_tool_then_consecutive_empty_length_exhausts_with_truncation_reason() {
+    spawn_runtime("multi-round-tool-consecutive-empty-length", || async {
+        let server = ScriptedChatServer::start(vec![
+            list_work_items_tool_call_response(Some("Checking work items first."), "tool_calls"),
+            issue_5833_empty_length_response(),
+            issue_5833_empty_length_response(),
+            issue_5833_empty_length_response(),
+        ])
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let runtime = live_turn_runtime(home.path(), &server.url);
+        let (_input, scheduled) = claim_operator_turn(&runtime).await;
+
+        run_claimed_turn(&runtime, scheduled).await;
+
+        let observed = server.observed.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            4,
+            "1 tool round + 1 empty length + 2 bounded continuations: {observed:?}"
+        );
+        let events = runtime.storage().read_recent_events(300).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "tool_executed")
+                .count(),
+            1,
+            "completed tool must not be rerun across exhausted retries"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "max_output_tokens_recovery")
+                .count(),
+            2
+        );
+        let exhaustion: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
+            .collect();
+        assert_eq!(exhaustion.len(), 1);
+        assert_eq!(exhaustion[0].data["attempts"], 2);
+        assert_eq!(exhaustion[0].data["stop_reason"], "length");
+        assert_eq!(exhaustion[0].data["input_tokens"], 60855);
+        assert_eq!(exhaustion[0].data["output_tokens"], 4681);
+        assert!(!events.iter().any(|event| matches!(
+            event.kind.as_str(),
+            "terminal_missing_brief_settlement"
+                | "turn_terminal_brief_settlement_failed"
+                | "runtime_error"
+        )));
+
+        let turns = runtime.storage().read_recent_turns(8).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Aborted
+        );
+        let briefs: Vec<_> = runtime
+            .storage()
+            .read_recent_briefs(10)
+            .unwrap()
+            .into_iter()
+            .filter(|brief| brief.turn_id.as_deref() == Some(turns[0].turn_id.as_str()))
+            .collect();
+        assert_eq!(briefs.len(), 1);
+        assert_eq!(briefs[0].kind, BriefKind::Failure);
+        assert!(briefs[0].text.contains("truncated (length)"));
+        assert!(briefs[0].text.contains("output recovery was exhausted"));
+        assert!(
+            !briefs[0].text.contains("Checking work items first."),
+            "pre-tool narration must not be delivered as a completed report"
+        );
+    });
+}
+
+#[test]
+fn reasoning_only_length_truncation_is_not_treated_as_report() {
+    spawn_runtime("reasoning-only-length-truncation", || async {
+        // Case A: reasoning_content with empty content recovers to visible text.
+        {
+            let secret_reasoning = "Private reasoning trace that must never become the brief";
+            let server = ScriptedChatServer::start(vec![
+                serde_json::json!({
+                    "id": "chatcmpl-reasoning-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "test",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": secret_reasoning
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 60855,
+                        "completion_tokens": 4681,
+                        "total_tokens": 65536
+                    }
+                }),
+                text_chat_response("Visible final answer", "stop"),
+            ])
+            .await;
+            let home = tempfile::tempdir().unwrap();
+            let runtime = live_turn_runtime(home.path(), &server.url);
+            let input = MessageEnvelope::new(
+                "default",
+                MessageKind::InternalFollowup,
+                MessageOrigin::System {
+                    subsystem: "test_reasoning".into(),
+                },
+                AuthorityClass::RuntimeInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "produce final report".into(),
+                },
+            )
+            .with_admission(
+                MessageDeliverySurface::RuntimeSystem,
+                AdmissionContext::RuntimeOwned,
+            );
+            let scheduled = claim_turn(&runtime, input).await;
+            run_claimed_turn(&runtime, scheduled).await;
+
+            assert_eq!(server.observed.lock().unwrap().len(), 2);
+            let turns = runtime.storage().read_recent_turns(8).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                turns[0].terminal.as_ref().unwrap().kind,
+                TurnTerminalKind::Completed
+            );
+            let briefs: Vec<_> = runtime
+                .storage()
+                .read_recent_briefs(10)
+                .unwrap()
+                .into_iter()
+                .filter(|brief| brief.turn_id.as_deref() == Some(turns[0].turn_id.as_str()))
+                .collect();
+            assert_eq!(briefs.len(), 1);
+            assert_eq!(briefs[0].text, "Visible final answer");
+            assert!(!briefs[0].text.contains(secret_reasoning));
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "max_output_tokens_recovery")
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event.kind.as_str(),
+                "terminal_missing_brief_settlement" | "turn_terminal_brief_settlement_failed"
+            )));
+        }
+
+        // Case B: consecutive reasoning-only (content: null, reasoning: "...") exhausts cleanly.
+        {
+            let secret_reasoning = "Repeated reasoning only without visible answer";
+            let reasoning_only = serde_json::json!({
+                "id": "chatcmpl-reasoning-exhaust",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "length",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning": secret_reasoning
+                    }
+                }],
+                "usage": {
+                    "prompt_tokens": 60855,
+                    "completion_tokens": 4681,
+                    "total_tokens": 65536
+                }
+            });
+            let server = ScriptedChatServer::start(vec![reasoning_only]).await;
+            let home = tempfile::tempdir().unwrap();
+            let runtime = live_turn_runtime(home.path(), &server.url);
+            let (_input, scheduled) = claim_operator_turn(&runtime).await;
+            run_claimed_turn(&runtime, scheduled).await;
+
+            assert_eq!(server.observed.lock().unwrap().len(), 3);
+            let turns = runtime.storage().read_recent_turns(8).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(
+                turns[0].terminal.as_ref().unwrap().kind,
+                TurnTerminalKind::Aborted
+            );
+            let briefs: Vec<_> = runtime
+                .storage()
+                .read_recent_briefs(10)
+                .unwrap()
+                .into_iter()
+                .filter(|brief| brief.turn_id.as_deref() == Some(turns[0].turn_id.as_str()))
+                .collect();
+            assert_eq!(briefs.len(), 1);
+            assert_eq!(briefs[0].kind, BriefKind::Failure);
+            assert!(briefs[0].text.contains("truncated (length)"));
+            assert!(!briefs[0].text.contains(secret_reasoning));
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event.kind.as_str(),
+                "terminal_missing_brief_settlement" | "turn_terminal_brief_settlement_failed"
+            )));
+        }
+    });
+}
+
+#[test]
+fn normal_text_length_with_visible_text_and_valid_tool_calls_are_not_empty_truncations() {
+    spawn_runtime("length-control-cases", || async {
+        // Control A: ordinary finish_reason=stop with visible text.
+        {
+            let server =
+                ScriptedChatServer::start(vec![text_chat_response("Ordinary report", "stop")])
+                    .await;
+            let home = tempfile::tempdir().unwrap();
+            let runtime = live_turn_runtime(home.path(), &server.url);
+            let (_input, scheduled) = claim_operator_turn(&runtime).await;
+            run_claimed_turn(&runtime, scheduled).await;
+
+            assert_eq!(server.observed.lock().unwrap().len(), 1);
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert!(!events
+                .iter()
+                .any(|event| event.kind == "max_output_tokens_recovery"));
+            let turns = runtime.storage().read_recent_turns(8).unwrap();
+            assert_eq!(
+                turns[0].terminal.as_ref().unwrap().kind,
+                TurnTerminalKind::Completed
+            );
+            let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+            assert_eq!(briefs[0].text, "Ordinary report");
+        }
+
+        // Control B: finish_reason=length WITH visible text keeps normal length handling.
+        {
+            let server = ScriptedChatServer::start(vec![text_chat_response(
+                "Visible text at length boundary",
+                "length",
+            )])
+            .await;
+            let home = tempfile::tempdir().unwrap();
+            let runtime = live_turn_runtime(home.path(), &server.url);
+            let (_input, scheduled) = claim_operator_turn(&runtime).await;
+            run_claimed_turn(&runtime, scheduled).await;
+
+            assert_eq!(server.observed.lock().unwrap().len(), 1);
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert!(!events
+                .iter()
+                .any(|event| event.kind == "max_output_tokens_recovery"));
+            let turns = runtime.storage().read_recent_turns(8).unwrap();
+            assert_eq!(
+                turns[0].terminal.as_ref().unwrap().kind,
+                TurnTerminalKind::Completed
+            );
+            let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+            assert_eq!(briefs[0].text, "Visible text at length boundary");
+        }
+
+        // Control C: finish_reason=length WITH valid tool call executes the tool normally.
+        {
+            let server = ScriptedChatServer::start(vec![
+                list_work_items_tool_call_response(Some(""), "length"),
+                text_chat_response("Report after valid length tool call", "stop"),
+            ])
+            .await;
+            let home = tempfile::tempdir().unwrap();
+            let runtime = live_turn_runtime(home.path(), &server.url);
+            let (_input, scheduled) = claim_operator_turn(&runtime).await;
+            run_claimed_turn(&runtime, scheduled).await;
+
+            assert_eq!(server.observed.lock().unwrap().len(), 2);
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert!(!events
+                .iter()
+                .any(|event| event.kind == "max_output_tokens_recovery"));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "tool_executed")
+                    .count(),
+                1
+            );
+            let turns = runtime.storage().read_recent_turns(8).unwrap();
+            assert_eq!(
+                turns[0].terminal.as_ref().unwrap().kind,
+                TurnTerminalKind::Completed
+            );
+            let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+            assert_eq!(briefs[0].text, "Report after valid length tool call");
+        }
     });
 }
