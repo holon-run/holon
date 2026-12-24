@@ -418,15 +418,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             let (head, wait_obligation) =
                 select_queue_message_excluding(&guard.queue, waits, parked);
             let Some(head) = head else {
-                eprintln!(
-                    "DBG5858: no queue head; len={} ids={:?}",
-                    guard.queue.len(),
-                    guard
-                        .queue
-                        .selections()
-                        .map(|s| s.id.clone())
-                        .collect::<Vec<_>>()
-                );
                 return Ok((None, wait_obligation));
             };
             use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
@@ -2109,10 +2100,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 scenario_class,
                 reason,
             }) => {
-                #[cfg(test)]
-                eprintln!(
-                    "DBG5858: RejectQueued scenario_class={scenario_class:?} reason={reason}"
-                );
                 drop(planning_guard.take());
                 if !self
                     .terminalize_rejected_queue_head(
@@ -3574,10 +3561,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         .into_iter()
                         .find(|condition| condition.id == wait.wait_id)
                     {
-                        eprintln!(
-                            "DBG5858: condition id={} kind={:?} status={:?} sources={:?} subject={:?}",
-                            condition.id, condition.kind, condition.status, condition.wake_sources, condition.subject_ref
-                        );
                         let wait_task_id = condition
                             .wake_sources
                             .iter()
@@ -3596,9 +3579,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         {
                             let correlates = self
                                 .message_wait_reply_correlates(wait_task_id.as_deref(), message)?;
-                            eprintln!(
-                                "DBG5858: wait_task_id={wait_task_id:?} correlates={correlates}"
-                            );
                             if correlates {
                                 {
                                     scenario =
