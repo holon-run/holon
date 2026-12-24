@@ -940,10 +940,12 @@ async fn approved_child_purges_whole_terminal_receipt_and_parent_task_survives()
     );
     let parent_task_before = parent_task_row(db, &f.task.id)?;
     // Parent-first cleanup stays fail-closed on the whole-receipt gate.
-    let parent_identity = db
+    let mut parent_identity = db
         .agent_identities()
         .latest(&f.parent_id)?
         .context("parent identity absent")?;
+    parent_identity.kind = AgentKind::Named;
+    db.agent_identities().upsert(&parent_identity)?;
     let _ = db.agent_deletions().begin(
         &f.parent_id,
         parent_identity.revision,

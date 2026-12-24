@@ -400,7 +400,7 @@ async fn deletion_coordinator_terminalizes_open_work_items() {
     let (_home, host) = test_host();
     let agent = AgentIdentityRecord::new(
         "delete-work",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -776,7 +776,7 @@ async fn deletion_coordinator_resumes_from_persisted_phase() {
     // Create a public self-owned agent.
     let agent = AgentIdentityRecord::new(
         "resume-me",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -850,7 +850,7 @@ async fn deletion_cascade_supervised_children_respects_canonical_supervision_and
     // Create parent agent with canonical independent relations.
     let parent = AgentIdentityRecord::new(
         parent_id,
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,

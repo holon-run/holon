@@ -6,7 +6,7 @@ async fn deletion_coordinator_drives_job_to_completed() {
     // Create a public self-owned agent to delete.
     let agent = AgentIdentityRecord::new(
         "delete-me",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -60,7 +60,7 @@ async fn deletion_job_removes_leftover_trash_when_home_already_renamed() {
 
     let agent = AgentIdentityRecord::new(
         "trash-leftover",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -243,7 +243,7 @@ async fn deletion_phase_home_refuses_live_home_colliding_with_trash_name() {
 
     let customer = AgentIdentityRecord::new(
         "customer",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -310,7 +310,7 @@ async fn daemon_deletion_coordinator_is_singleton_and_admission_wakes_it() {
 
     let agent = AgentIdentityRecord::new(
         "delete-daemon-wake",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -359,7 +359,7 @@ async fn deletion_retry_deadline_bounds_real_index_lock_retries() {
 
     let agent = AgentIdentityRecord::new(
         "delete-locked",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -444,7 +444,7 @@ async fn data_condition_invariant_stops_deletion_in_needs_attention() {
     let (_home, host) = test_host();
     let agent = AgentIdentityRecord::new(
         "delete-needs-attention",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -546,7 +546,7 @@ async fn retry_budget_exhaustion_turns_deletion_terminal() {
 
     let agent = AgentIdentityRecord::new(
         "delete-exhausted",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -610,7 +610,7 @@ async fn operator_abandon_resolves_needs_attention_and_admits_fresh_delete() {
     let (_home, host) = test_host();
     let agent = AgentIdentityRecord::new(
         "delete-abandon",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
@@ -703,7 +703,7 @@ async fn transient_sqlite_busy_stays_retryable_and_completes_on_retry() {
 
     let agent = AgentIdentityRecord::new(
         "delete-transient-busy",
-        AgentKind::Default,
+        AgentKind::Named,
         AgentVisibility::Public,
         AgentOwnership::SelfOwned,
         AgentProfilePreset::PublicNamed,
