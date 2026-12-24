@@ -682,6 +682,34 @@ impl ResidentSchedulingDomain {
             Ok(())
         })
     }
+    /// Derives the `Message` input roots owned by `Pending` `TimerWake`s within
+    /// `request`'s selected closure, matching `scheduling_snapshot::loader`.
+    pub(crate) fn pending_wake_input_roots(
+        &self,
+        request: &SchedulingCaptureRequest,
+    ) -> Result<BTreeSet<super::resident_input_evidence::InputEvidenceKey>> {
+        use super::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
+        self.validate_capture_request(request)?;
+        let selected = self.required_closure(self.coverage().roots(
+            request.include_live,
+            request.history_limit,
+            &request.required_keys,
+        )?)?;
+        let mut inputs = BTreeSet::new();
+        for key in &selected {
+            if let Some(record) = self.domain.records().get(key) {
+                if let CanonicalSchedulingFact::TimerWake(wake) = &record.fact {
+                    if wake.status == SchedulingWakeStatus::Pending {
+                        inputs.insert(InputEvidenceKey::new(
+                            InputEvidenceFamily::Message,
+                            &wake.message_id,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(inputs)
+    }
     pub(crate) fn capture(&self, request: &SchedulingCaptureRequest) -> Result<CapturedScheduling> {
         for key in &request.required_keys {
             self.lookup(key)?;

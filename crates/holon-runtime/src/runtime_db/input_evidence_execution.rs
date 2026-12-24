@@ -504,6 +504,45 @@ pub(super) fn load_coverage_tx(
     Ok(result)
 }
 
+/// Incremental `CoverageMiss` extension: reuses `base`'s already-verified
+/// `initialized`, `open_attempt_ids`, `nonterminal_work_item_ids`, and
+/// previously observed `sources`, querying SQLite only for newly requested
+/// `sources` that were absent from `base`.
+pub(super) fn load_incremental_coverage_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    base: &ExecutionInputCoverage,
+    sources: &BTreeSet<String>,
+    limit: usize,
+    bytes: usize,
+) -> Result<ExecutionInputCoverage> {
+    let mut result = ExecutionInputCoverage {
+        initialized: base.initialized,
+        open_attempt_ids: base.open_attempt_ids.clone(),
+        nonterminal_work_item_ids: base.nonterminal_work_item_ids.clone(),
+        sources: BTreeMap::new(),
+        work_items: BTreeMap::new(),
+    };
+    for source in sources {
+        if let Some(existing) = base.sources.get(source) {
+            result.sources.insert(source.clone(), existing.clone());
+        } else if let Some(record) = canonical_source_on(tx, scope, source)? {
+            result.sources.insert(source.clone(), record);
+        }
+    }
+    observe_metadata(
+        result.metadata_count(),
+        result.metadata_bytes()?,
+        limit,
+        bytes,
+    )?;
+    ensure!(
+        result.open_attempt_ids.len() <= 1,
+        "multiple qualified Open attempts"
+    );
+    Ok(result)
+}
+
 /// Canonical scope/revision registration must happen for the entire write set
 /// before deriving these ephemeral replacements from the same transaction.
 pub(super) fn register_tx(

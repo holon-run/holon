@@ -1008,6 +1008,25 @@ impl MutationOwner {
         Ok(Some((root, observation)))
     }
 
+    /// True when the published root carries an identity record that no longer
+    /// matches the host identity source (revision, incarnation, or status), so
+    /// observer reads must reject immediately instead of waiting for convergence.
+    pub(crate) fn has_published_identity_mismatch(&self) -> bool {
+        let Some(root) = self.slot.root.load_full() else {
+            return false;
+        };
+        let Some(identity) = root.identity.as_deref() else {
+            return false;
+        };
+        identity.agent_id != self.agent_id
+            || identity.incarnation != self.incarnation
+            || identity.status != AgentRegistryStatus::Active
+            || self
+                .list_publisher
+                .as_ref()
+                .is_some_and(|publisher| !publisher.source.matches_identity(identity))
+    }
+
     #[cfg(test)]
     pub(super) fn state_for_fixture_rollback(&self) -> Option<Arc<AgentState>> {
         let publication = self.slot.publication.lock().expect("publication poisoned");

@@ -442,6 +442,11 @@ impl RuntimeMutationFacts {
             .filter(|original| original.owner_epoch == owner_epoch)
             .and_then(|original| original.current_run_abort.clone())
             .filter(|handle| state.current_run_id.as_ref() == Some(&handle.run_id));
+        let inputs = if inputs.prepared_owner_epoch() == Some(owner_epoch) {
+            inputs
+        } else {
+            Arc::new((*inputs).clone().with_owner_epoch(owner_epoch))
+        };
         Ok(Self {
             owner_epoch,
             state,
@@ -565,11 +570,16 @@ impl RuntimeMutationFacts {
             original_run.filter(|handle| state.current_run_id.as_ref() == Some(&handle.run_id));
         let mut effects = *facts.transition.effects;
         strip_input_evidence_payloads(&mut effects);
+        let inputs = if domains.inputs.prepared_owner_epoch() == Some(owner_epoch) {
+            domains.inputs
+        } else {
+            Arc::new((*domains.inputs).clone().with_owner_epoch(owner_epoch))
+        };
         Ok(Self {
             owner_epoch,
             state,
             episodes: Some(episodes),
-            input_evidence: Some(domains.inputs),
+            input_evidence: Some(inputs),
             work: Some(domains.work),
             tasks: Some(domains.tasks),
             scheduling: Some(domains.scheduling),
@@ -896,6 +906,7 @@ impl RuntimeMutation {
             std::borrow::Cow::Owned(request)
         };
         let scope = self.input_evidence_scope();
+        let current_owner_epoch = self.reservations[self.primary_index].owner_epoch();
         let resolve_cause = || {
             let deleting = self
                 .runtime
@@ -909,10 +920,14 @@ impl RuntimeMutation {
                 });
             Ok(if deleting {
                 InputPreparationCause::ExistingAdmissionCleanup
-            } else if self.input_evidence.is_none() {
-                InputPreparationCause::ValidatedRecovery
             } else {
-                InputPreparationCause::OwnerChange
+                match self.input_evidence.as_deref() {
+                    None => InputPreparationCause::ValidatedRecovery,
+                    Some(inputs) if inputs.prepared_owner_epoch() == Some(current_owner_epoch) => {
+                        InputPreparationCause::CoverageMiss
+                    }
+                    Some(_) => InputPreparationCause::OwnerChange,
+                }
             })
         };
         let default_scheduling = super::resident_scheduling::SchedulingCaptureRequest::current();

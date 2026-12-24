@@ -121,6 +121,7 @@ stages! {
     INPUT_PREPARE_RECORDS => "db.input.prepare.records",
     INPUT_PREPARE_CURRENT => "db.input.prepare.current",
     INPUT_PREPARE_SOURCE_OWNER_CHANGE => "db.input.prepare.source.owner_change",
+    INPUT_PREPARE_SOURCE_COVERAGE_MISS => "db.input.prepare.source.coverage_miss",
     INPUT_PREPARE_SOURCE_VALIDATED_RECOVERY => "db.input.prepare.source.validated_recovery",
     INPUT_PREPARE_SOURCE_CONTEXT => "db.input.prepare.source.context",
     INPUT_PREPARE_SOURCE_GENERIC => "db.input.prepare.source.generic",

@@ -25,6 +25,7 @@ use crate::{
 pub(crate) enum InputPreparationCause {
     ValidatedRecovery,
     OwnerChange,
+    CoverageMiss,
     ExistingAdmissionCleanup,
 }
 
@@ -33,6 +34,7 @@ impl InputPreparationCause {
         match self {
             Self::ValidatedRecovery => "input_preparation.validated_recovery",
             Self::OwnerChange => "input_preparation.owner_change",
+            Self::CoverageMiss => "input_preparation.coverage_miss",
             Self::ExistingAdmissionCleanup => "input_preparation.existing_admission_cleanup",
         }
     }
@@ -46,6 +48,9 @@ impl InputPreparationCause {
             }
             Self::OwnerChange => {
                 crate::runtime_db::input_evidence_snapshot::InputPreparationSource::OwnerChange
+            }
+            Self::CoverageMiss => {
+                crate::runtime_db::input_evidence_snapshot::InputPreparationSource::CoverageMiss
             }
             Self::ExistingAdmissionCleanup => {
                 crate::runtime_db::input_evidence_snapshot::InputPreparationSource::Generic
@@ -231,13 +236,34 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
     } else {
         super::versioned_domain::ScopeLiveness::ActiveOnly
     };
+    let can_use_incremental_base = cause == InputPreparationCause::CoverageMiss
+        && published.token.owner_epoch == reservation.owner_epoch()
+        && published
+            .input_evidence
+            .as_ref()
+            .is_some_and(|inputs| inputs.belongs_to(&scope));
     let read = || {
         let _span = tracing::info_span!("input_preparation_read", agent_id=%scope.agent_id,
             identity_incarnation=scope.identity_incarnation, ?cause)
         .entered();
         let started = std::time::Instant::now();
         let result = db.read_for_preparation_labelled(cause.read_label(), |tx| {
-            let prepared =
+            let prepared = if can_use_incremental_base {
+                crate::runtime_db::input_preparation::load_incremental_input_with_scheduling_for_source_tx(
+                    tx,
+                    &scope,
+                    &published.state,
+                    published.input_evidence.as_deref(),
+                    published.episodes.as_deref(),
+                    scheduling_ready.then_some(()).and(published.scheduling.as_ref()),
+                    request,
+                    recent_episode_limit,
+                    budget,
+                    scheduling,
+                    liveness,
+                    cause.attribution_source(),
+                )?
+            } else {
                 crate::runtime_db::input_preparation::load_input_with_scheduling_for_source_tx(
                     tx,
                     &scope,
@@ -248,7 +274,8 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                     scheduling,
                     liveness,
                     cause.attribution_source(),
-                )?;
+                )?
+            };
             Ok((prepared, current_query(tx)?))
         });
         tracing::trace!(
@@ -289,7 +316,12 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
     // A failed/indeterminate transaction leaves the old published root intact;
     // it does not resolve a business family's unknown ticket.
     validate_ready_root(reservation, published, &scope)?;
-    let inputs = Arc::new(prepared.inputs.with_budget(budget.clone())?);
+    let inputs = Arc::new(
+        prepared
+            .inputs
+            .with_budget(budget.clone())?
+            .with_owner_epoch(reservation.owner_epoch()),
+    );
     let queue = prepared
         .queue
         .ok_or_else(|| anyhow::anyhow!("owner input read did not return queue membership"))?;

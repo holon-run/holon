@@ -600,6 +600,18 @@ pub(crate) struct ResidentInputEvidence {
     /// instance is immutable until `with_committed` clones it, so the cache is
     /// exact evidence of prior validation, never a substitute for it.
     validated_keys: Option<Arc<BTreeSet<InputEvidenceKey>>>,
+    /// `MutationOwner` epoch under which this resident domain was prepared or
+    /// recovered, distinguishing genuine `OwnerChange` transitions from
+    /// same-owner window/mandatory-root `CoverageMiss` expansions (#5810).
+    prepared_owner_epoch: Option<u64>,
+    /// Durable SQLite `runtime_sequences(domain='input_evidence_mutation')`
+    /// cursor observed inside the preparation transaction's WAL snapshot or
+    /// advanced via `CommittedInputQueryAdvance`, keeping the incremental
+    /// fence strictly MVCC-aligned with `tx` (#5810).
+    verified_mutation_cursor: Option<u64>,
+    /// Canonical `input_evidence_birth` sequence observed when this snapshot
+    /// was prepared or advanced via `CommittedInputQueryAdvance`.
+    verified_birth_cursor: Option<u64>,
 }
 /// This object retains selected allocations, not the domain map or published root.
 #[derive(Debug)]
@@ -840,6 +852,9 @@ impl ResidentInputEvidence {
             window_projection: None,
             budget: None,
             validated_keys: None,
+            prepared_owner_epoch: None,
+            verified_mutation_cursor: None,
+            verified_birth_cursor: None,
         };
         result.trim_and_validate()?;
         Ok(result)
@@ -847,6 +862,31 @@ impl ResidentInputEvidence {
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
         self.budget = Some(budget);
         Ok(self)
+    }
+    pub(crate) fn with_owner_epoch(mut self, owner_epoch: u64) -> Self {
+        self.prepared_owner_epoch = Some(owner_epoch);
+        self
+    }
+    pub(crate) fn prepared_owner_epoch(&self) -> Option<u64> {
+        self.prepared_owner_epoch
+    }
+    pub(crate) fn with_incremental_fence(
+        mut self,
+        mutation_cursor: Option<u64>,
+        birth_cursor: Option<u64>,
+    ) -> Self {
+        self.verified_mutation_cursor = mutation_cursor;
+        self.verified_birth_cursor = birth_cursor;
+        self
+    }
+    pub(crate) fn incremental_fence(&self) -> (Option<u64>, Option<u64>) {
+        (self.verified_mutation_cursor, self.verified_birth_cursor)
+    }
+    pub(crate) fn optional_query_coverage(&self) -> Option<&Arc<InputQueryCoverage>> {
+        self.query.as_ref()
+    }
+    pub(crate) fn records_map(&self) -> &BTreeMap<InputEvidenceKey, Arc<QualifiedInputEvidence>> {
+        self.domain.records()
     }
 
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
@@ -1670,6 +1710,29 @@ impl ResidentInputEvidence {
         // The new frontier becomes selectable only after every D3 body merges.
         if let Some(query) = query_publication {
             next.query = Some(query);
+        }
+        match &delta.query_advance {
+            Some(advance) => {
+                next.verified_birth_cursor = (self.verified_birth_cursor
+                    == Some(advance.base_cursor()))
+                .then_some(advance.cursor());
+                match advance.mutation_advance() {
+                    Some((prev_mutation, next_mutation)) => {
+                        next.verified_mutation_cursor = (self.verified_mutation_cursor
+                            == Some(prev_mutation))
+                        .then_some(next_mutation);
+                    }
+                    None if !delta.records.is_empty() || !delta.removals.is_empty() => {
+                        next.verified_mutation_cursor = None;
+                    }
+                    None => {}
+                }
+            }
+            None if !delta.records.is_empty() || !delta.removals.is_empty() => {
+                next.verified_mutation_cursor = None;
+                next.verified_birth_cursor = None;
+            }
+            None => {}
         }
         if let Err(error) = next.trim_and_validate() {
             #[cfg(test)]

@@ -156,3 +156,128 @@ async fn state_http_rejects_a_published_cut_after_identity_revision_or_incarnati
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn state_and_runtime_status_http_serve_stale_on_transient_busy_without_crossing_identity_bump(
+) -> Result<()> {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let (_home, host, runtime) =
+        crate::runtime::http_test_support::host_backed_test_runtime().await;
+    runtime.await_initial_resources().await;
+    let run_loop = runtime.pause_run_loop_for_monitor_test().await;
+    let refresh = runtime.hold_resource_refresh_for_test().await?;
+    let mut app_state = crate::http::AppState::for_unix(host.clone());
+    app_state.runtime_service = Some(crate::daemon::RuntimeServiceHandle::new(
+        host.config().as_ref(),
+    )?);
+    let app = crate::http::router(app_state);
+    let agent_id = runtime.instance_agent_id().to_owned();
+    let state_uri = format!("/api/agents/{agent_id}/state");
+
+    // 1. Prime both /api/agents/{id}/state and /api/control/runtime/status with fresh 200 builds.
+    let warm_state = app
+        .clone()
+        .oneshot(Request::builder().uri(&state_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(warm_state.status(), StatusCode::OK);
+    assert!(!warm_state
+        .headers()
+        .contains_key("x-holon-projection-stale"));
+    let warm_state_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(warm_state.into_body(), usize::MAX).await?)?;
+
+    let warm_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/control/runtime/status")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(warm_status.status(), StatusCode::OK);
+    assert!(!warm_status
+        .headers()
+        .contains_key("x-holon-projection-stale"));
+    let warm_status_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(warm_status.into_body(), usize::MAX).await?)?;
+
+    // 2. Open a >500ms commit window so public_agent_activity_snapshots hits transient
+    // observer-publication busy: /api/control/runtime/status serves bounded stale 200.
+    let stale_before = crate::diagnostics::performance_snapshot()
+        .projection_gate
+        .stale_served;
+    let owner = crate::runtime::http_test_support::mutation_owner(&runtime).clone();
+    let mut reservation = owner.reserve().await?;
+    reservation.begin("runtime-status-transient-busy-window".into())?;
+    let status_during = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/control/runtime/status")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(status_during.status(), StatusCode::OK);
+    assert_eq!(
+        status_during
+            .headers()
+            .get("x-holon-projection-stale")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let status_during_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(status_during.into_body(), usize::MAX).await?)?;
+    assert_eq!(status_during_json["healthy"], warm_status_json["healthy"]);
+    reservation.definitely_not_committed()?;
+    drop(reservation);
+
+    // 3. Publish an incomplete domain cut (unprepared scheduler domains, as during recovery):
+    // /api/agents/{id}/state serves bounded stale 200 with x-holon-projection-stale: true.
+    let root = owner.capture()?.unwrap();
+    fixture::publish_unprepared_scheduler_frontier(&runtime).await?;
+
+    let state_during = app
+        .clone()
+        .oneshot(Request::builder().uri(&state_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(state_during.status(), StatusCode::OK);
+    assert_eq!(
+        state_during
+            .headers()
+            .get("x-holon-projection-stale")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let state_during_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(state_during.into_body(), usize::MAX).await?)?;
+    assert_eq!(state_during_json["agent"], warm_state_json["agent"]);
+    let stale_after = crate::diagnostics::performance_snapshot()
+        .projection_gate
+        .stale_served;
+    assert!(
+        stale_after >= stale_before + 2,
+        "expected stale_served to increment for both routes (before={stale_before}, after={stale_after})"
+    );
+
+    // 4. Bumping identity.revision invalidates the prior AgentStateEpoch key so stale
+    // pre-revision bytes are never served across an identity change.
+    let mut bumped_identity = root.identity.as_deref().unwrap().clone();
+    bumped_identity.revision += 1;
+    host.append_agent_identity(&bumped_identity)?;
+    let rejected = app
+        .oneshot(Request::builder().uri(&state_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let rejected_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(rejected.into_body(), usize::MAX).await?)?;
+    assert_eq!(rejected_body["code"], "runtime_db_busy", "{rejected_body}");
+
+    drop((refresh, run_loop));
+    host.shutdown().await?;
+    Ok(())
+}

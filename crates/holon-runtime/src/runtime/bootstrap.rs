@@ -3316,6 +3316,9 @@ fn prepare_runtime_storage_owned(
     storage.enable_audit_event_index(runtime_db.clone(), Some(state.id.clone()))?;
 
     let recent_episode_candidates = context_config.recent_episode_candidates;
+    let bootstrap_owner_epoch = reservation
+        .as_deref()
+        .map(super::mutation_owner::MutationReservation::owner_epoch);
     let derived_body = |tx: &rusqlite::Transaction<'_>| {
         let current = crate::runtime_db::episode_snapshot::load_episode_memory_snapshot_in(
             tx,
@@ -3470,7 +3473,11 @@ fn prepare_runtime_storage_owned(
             !current.has_more,
             current.episodes,
         )?);
-        let inputs = Arc::new(inputs.resident.with_budget(input_budget.clone())?);
+        let mut inputs = inputs.resident.with_budget(input_budget.clone())?;
+        if let Some(epoch) = bootstrap_owner_epoch {
+            inputs = inputs.with_owner_epoch(epoch);
+        }
+        let inputs = Arc::new(inputs);
         Ok((
             episodes,
             inputs,

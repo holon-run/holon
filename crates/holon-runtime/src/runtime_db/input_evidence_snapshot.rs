@@ -1181,6 +1181,9 @@ fn register_committed_input_evidence_inner_tx(
             replay_source_absences.insert(record.locator.key.id.clone(), proof);
         }
     }
+    if !replay_append && !final_records.is_empty() {
+        bump_input_evidence_mutation_tx(tx, &scope.agent_id, u64::try_from(final_records.len())?)?;
+    }
     Ok(CommittedInputEvidenceDelta {
         query_advance: None,
         output_recall_invalidation: None,
@@ -1493,6 +1496,26 @@ pub(crate) fn load_input_evidence_with_scope_read_for_source_tx(
     read: ContextScopeRead<'_>,
     source_override: Option<InputPreparationSource>,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
+    load_input_evidence_incremental_with_scope_read_tx(
+        tx,
+        scope,
+        None,
+        request,
+        liveness,
+        read,
+        source_override,
+    )
+}
+
+pub(crate) fn load_input_evidence_incremental_with_scope_read_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    base_inputs: Option<&ResidentInputEvidence>,
+    request: InputEvidenceLoadRequestView<'_>,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
+    read: ContextScopeRead<'_>,
+    source_override: Option<InputPreparationSource>,
+) -> Result<InputEvidenceBootstrapSnapshot> {
     let source = source_override.unwrap_or_else(|| {
         if liveness.allows_deleting_recovery() {
             prepare_attribution::Source::ValidatedRecovery
@@ -1500,7 +1523,15 @@ pub(crate) fn load_input_evidence_with_scope_read_for_source_tx(
             prepare_attribution::Source::Generic
         }
     });
-    snapshot_request_tx(tx, scope, request, liveness, Some(read), source)
+    snapshot_inner_with_base_tx(
+        tx,
+        scope,
+        base_inputs,
+        request,
+        liveness,
+        Some(read),
+        source,
+    )
 }
 
 fn snapshot_tx(
@@ -1521,11 +1552,12 @@ fn snapshot_request_tx(
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    snapshot_inner_tx(tx, scope, request, liveness, scope_read, source)
+    snapshot_inner_with_base_tx(tx, scope, None, request, liveness, scope_read, source)
 }
-fn snapshot_inner_tx(
+fn snapshot_inner_with_base_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
+    base_inputs: Option<&ResidentInputEvidence>,
     request: InputEvidenceLoadRequestView<'_>,
     liveness: crate::runtime::versioned_domain::ScopeLiveness,
     scope_read: Option<ContextScopeRead<'_>>,
@@ -1555,7 +1587,15 @@ fn snapshot_inner_tx(
             },
         });
     }
-    let resident = prepare_input_records_tx(tx, scope, request, scope_read.as_ref(), true, source)?;
+    let resident = prepare_input_records_inner_tx(
+        tx,
+        scope,
+        base_inputs,
+        request,
+        scope_read.as_ref(),
+        true,
+        source,
+    )?;
     let facts = match scope_read {
         Some(read) => read.into_facts(tx, scope)?,
         None => decoded.expect("original scope decode"),
@@ -1679,31 +1719,78 @@ fn prepare_input_records_tx(
     include_live_protocol: bool,
     source: prepare_attribution::Source,
 ) -> Result<ResidentInputEvidence> {
+    prepare_input_records_inner_tx(
+        tx,
+        scope,
+        None,
+        request,
+        scope_read,
+        include_live_protocol,
+        source,
+    )
+}
+
+fn prepare_input_records_inner_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    base_inputs: Option<&ResidentInputEvidence>,
+    request: InputEvidenceLoadRequestView<'_>,
+    scope_read: Option<&ContextScopeRead<'_>>,
+    include_live_protocol: bool,
+    source: prepare_attribution::Source,
+) -> Result<ResidentInputEvidence> {
     let mut timer = crate::diagnostics::attribution::INPUT_PREPARE_RECORDS.start();
     let mut source_timer = source.stage().start();
     prepare_attribution::begin_run(source.label());
+    let mutation_cursor = mutation_cursor_tx(tx, &scope.agent_id)?;
+    let birth_cursor = native_birth::installed(tx)?
+        .then(|| Ok::<u64, anyhow::Error>(native_birth::cursor_tx(tx, scope)?.unwrap_or(0)))
+        .transpose()?;
+    let verified_base = base_inputs.filter(|base| {
+        let (fence_mutation, fence_birth) = base.incremental_fence();
+        base.belongs_to(scope)
+            && mutation_cursor.is_some()
+            && birth_cursor.is_some()
+            && fence_mutation == mutation_cursor
+            && fence_birth == birth_cursor
+    });
     // At bootstrap an unverifiable required source prevents safe construction.
     // For a running agent the scheduler can reject the individual input
     // against this same fenced negative observation.
     let fail_unproven_current = matches!(source, prepare_attribution::Source::Bootstrap);
     let binding = binding_on(tx, scope)?;
-    let query = request
-        .query
-        .as_ref()
-        .map(|query| query_source::prepare_tx(tx, scope, &query.selection))
-        .transpose()?;
+    let query = match request.query.as_ref() {
+        None => None,
+        Some(req_query) => {
+            if let Some(reused) = verified_base
+                .and_then(|base| base.optional_query_coverage())
+                .and_then(|cov| cov.for_selection(&req_query.selection).ok())
+            {
+                Some(query_source::PreparedInputQuery { coverage: reused })
+            } else {
+                Some(query_source::prepare_tx(tx, scope, &req_query.selection)?)
+            }
+        }
+    };
     let mut windows = Vec::new();
     // Keep the loader's existing owning snapshot admission. An expanded
     // preparation set can move into that snapshot without another copy.
     let mut mandatory_roots = request.mandatory_roots.into_owned();
 
     if include_live_protocol {
-        mandatory_roots.extend(qualified_live_protocol_keys(
-            tx,
-            scope,
-            &binding,
-            request.record_limit.min(MAX_RECORDS),
-        )?);
+        if let Some(base) = verified_base {
+            mandatory_roots.extend(
+                base.scheduler_execution_roots()
+                    .map(|(family, id)| Key::new(family, id)),
+            );
+        } else {
+            mandatory_roots.extend(qualified_live_protocol_keys(
+                tx,
+                scope,
+                &binding,
+                request.record_limit.min(MAX_RECORDS),
+            )?);
+        }
     }
     let mut selected = mandatory_roots.clone();
     if let Some(query) = &query {
@@ -1723,6 +1810,29 @@ fn prepare_input_records_tx(
                 maximum: requested.selector.maximum_candidates(),
             }
             .into());
+        }
+        if let Some(prepared) = verified_base.and_then(|base| {
+            base.coverage().windows.iter().find(|window| {
+                window.selector == requested.selector
+                    && (requested.limit <= window.limit || window.is_exhaustive)
+            })
+        }) {
+            let keys: Vec<Key> = prepared
+                .keys
+                .iter()
+                .take(requested.limit)
+                .cloned()
+                .collect();
+            let exhaustive = prepared.is_exhaustive
+                && (requested.limit >= prepared.limit || keys.len() == prepared.keys.len());
+            selected.extend(keys.iter().cloned());
+            windows.push(InputWindowCoverage {
+                selector: requested.selector.clone(),
+                limit: requested.limit,
+                keys,
+                is_exhaustive: exhaustive,
+            });
+            continue;
         }
         let mut keys = qualified_window_keys(
             tx,
@@ -1751,22 +1861,50 @@ fn prepare_input_records_tx(
         .iter()
         .filter(|key| key.family == Family::Attempt)
     {
+        if let Some(record) = verified_base.and_then(|base| base.records_map().get(key)) {
+            if let PreparedInputEvidence::Attempt(attempt) = &record.record {
+                if let Some(source) = &attempt.source_message_id {
+                    execution_sources.insert(source.clone());
+                }
+            }
+            continue;
+        }
         let source:Option<String> = tx.query_row("SELECT json_extract(payload_json,'$.source_message_id') FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2",params![scope.agent_id,key.id],|r|r.get(0)).optional()?.flatten();
         if let Some(source) = source {
             execution_sources.insert(source);
         }
     }
     let provider_lineage_roots = execution_sources.clone();
-    let mut execution_coverage = execution::load_coverage_tx(
-        tx,
-        scope,
-        &binding,
-        &execution_sources,
-        request.record_limit,
-        request.byte_limit,
-    )?;
-    execution_coverage.work_items =
-        execution_work::load_tx(tx, scope, &binding, &mandatory_roots, &execution_sources)?;
+    let mut execution_coverage = if let Some(base) = verified_base {
+        let mut cov = execution::load_incremental_coverage_tx(
+            tx,
+            scope,
+            &base.coverage().execution,
+            &execution_sources,
+            request.record_limit,
+            request.byte_limit,
+        )?;
+        cov.work_items = execution_work::load_incremental_tx(
+            tx,
+            scope,
+            base,
+            &mandatory_roots,
+            &execution_sources,
+        )?;
+        cov
+    } else {
+        let mut cov = execution::load_coverage_tx(
+            tx,
+            scope,
+            &binding,
+            &execution_sources,
+            request.record_limit,
+            request.byte_limit,
+        )?;
+        cov.work_items =
+            execution_work::load_tx(tx, scope, &binding, &mandatory_roots, &execution_sources)?;
+        cov
+    };
     let mut execution_bodies = execution_coverage.required_body_keys(&mandatory_roots);
     execution_bodies
         .extend(execution_coverage.required_interrupted_body_keys(&request.interrupted_sources)?);
@@ -1854,13 +1992,19 @@ fn prepare_input_records_tx(
                 if !records.contains_key(&key) || turn_transcript_keys.contains_key(&key.id) {
                     continue;
                 }
-                let keys = qualified_turn_transcript_keys(
-                    tx,
-                    scope,
-                    &binding,
-                    &key.id,
-                    request.record_limit.min(MAX_RECORDS),
-                )?;
+                let keys = if let Some(existing) =
+                    verified_base.and_then(|base| base.coverage().turn_transcript_keys.get(&key.id))
+                {
+                    existing.clone()
+                } else {
+                    qualified_turn_transcript_keys(
+                        tx,
+                        scope,
+                        &binding,
+                        &key.id,
+                        request.record_limit.min(MAX_RECORDS),
+                    )?
+                };
                 pending.extend(
                     keys.iter()
                         .cloned()
@@ -1915,150 +2059,189 @@ fn prepare_input_records_tx(
         if unavailable.contains(&key) {
             continue;
         }
-
-        if !prefetched.contains_key(&key) {
-            let batch_ids =
-                collect_prefetch_ids(&key, &pending, &records, &unavailable, &prefetched);
-            prefetch_family_batch_tx(
-                tx,
-                scope,
-                key.family,
-                &batch_ids,
-                active_cache.as_ref(),
-                &mut prefetched,
-            )?;
+        if verified_base.is_some_and(|base| base.coverage().unavailable.contains(&key)) {
+            unavailable.insert(key);
+            continue;
         }
-        let prefetched_record = prefetched
-            .remove(&key)
-            .context("prefetched input evidence entry missing")?;
-        let (qualified, message_related_turn_id) = match prefetched_record {
-            PrefetchedRecord::Tombstoned => {
-                // A retained, unbound canonical row is not evidence that a
-                // generation-scoped tombstone has reappeared.
-                ensure!(
-                    canonical_input::revision_on(tx, scope, &key)?.is_none(),
-                    "pruned evidence reappeared without committed writer"
+
+        let (qualified, prevalidated_assigned_turn, message_related_turn_id) = if let Some((
+            base,
+            base_qualified,
+        )) = verified_base
+            .and_then(|base| base.records_map().get(&key).map(|r| (base, Arc::clone(r))))
+        {
+            let prevalidated_turn = match &base_qualified.record {
+                PreparedInputEvidence::Message(message) => {
+                    base.coverage().message_turn_keys.get(&message.id).cloned()
+                }
+                _ => None,
+            };
+            (base_qualified, prevalidated_turn, None)
+        } else {
+            if !prefetched.contains_key(&key) {
+                let batch_ids = collect_prefetch_ids(
+                    &key,
+                    &pending,
+                    &records,
+                    &unavailable,
+                    &prefetched,
+                    verified_base,
                 );
-                unavailable.insert(key);
-                continue;
+                prefetch_family_batch_tx(
+                    tx,
+                    scope,
+                    key.family,
+                    &batch_ids,
+                    active_cache.as_ref(),
+                    &mut prefetched,
+                )?;
             }
-            PrefetchedRecord::Missing => {
-                if key.family == Family::WorkExecution
-                    && execution_coverage.work_items.get(&key.id).is_some_and(|x| {
-                        x.presence
-                            == crate::runtime::resident_input_evidence::ExecutionWorkPresence::Absent
-                    })
-                {
+            let prefetched_record = prefetched
+                .remove(&key)
+                .context("prefetched input evidence entry missing")?;
+            let (qualified, related_turn_id) = match prefetched_record {
+                PrefetchedRecord::Tombstoned => {
+                    // A retained, unbound canonical row is not evidence that a
+                    // generation-scoped tombstone has reappeared.
+                    ensure!(
+                        canonical_input::revision_on(tx, scope, &key)?.is_none(),
+                        "pruned evidence reappeared without committed writer"
+                    );
                     unavailable.insert(key);
                     continue;
                 }
-                // A strictly referenced record that is neither retained,
-                // tombstoned, nor covered by an explicit work-item absence is a
-                // persistent agent-local inconsistency. At bootstrap the same
-                // transaction has confirmed this scope's incarnation, so the
-                // error carries the typed proof the constructor needs to
-                // isolate this one agent (#4976); every other reader keeps the
-                // ordinary preparation requirement.
-                return Err(if fail_unproven_current {
-                    InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
-                        agent_id: scope.agent_id.clone(),
-                        incarnation: scope.identity_incarnation,
-                        evidence_id: format!("{}:{}", key.family.as_str(), key.id),
-                    }
-                } else {
-                    InputEvidenceSnapshotError::NeedsPreparation(format!(
-                        "{}:{} unavailable without tombstone",
-                        key.family.as_str(),
-                        key.id
-                    ))
-                }
-                .into());
-            }
-            PrefetchedRecord::NeedsPreparation => {
-                return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
-            }
-            PrefetchedRecord::CachedHit {
-                entry,
-                related_turn_id,
-            } => {
-                prepare_attribution::count(
-                    &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_HIT,
-                    1,
-                );
-                prepare_attribution::count(
-                    prepare_attribution::family_stage(key.family),
-                    entry.payload_bytes as u64,
-                );
-                prepare_attribution::record_family_load(key.family, entry.payload_bytes as u64);
-                let qualified = match &entry.qualified.record {
-                    PreparedInputEvidence::Attempt(attempt) => {
-                        let proof = attempt_turn::for_load(tx, scope, &binding, attempt)?;
-                        if entry.qualified.attempt_turn_keys.as_ref() == Some(&proof.turn_keys) {
-                            entry.qualified
-                        } else {
-                            let mut updated = (*entry.qualified).clone();
-                            let attempt_keys_bytes = json_encoded_len(&proof.turn_keys)?;
-                            updated.resident_bytes = entry
-                                .payload_bytes
-                                .saturating_add(16)
-                                .saturating_add(attempt_keys_bytes);
-                            updated.attempt_turn_keys = Some(proof.turn_keys);
-                            Arc::new(updated)
+                PrefetchedRecord::Missing => {
+                    if key.family == Family::WorkExecution
+                            && execution_coverage.work_items.get(&key.id).is_some_and(|x| {
+                                x.presence
+                                    == crate::runtime::resident_input_evidence::ExecutionWorkPresence::Absent
+                            })
+                        {
+                            unavailable.insert(key);
+                            continue;
                         }
+                    // A strictly referenced record that is neither retained,
+                    // tombstoned, nor covered by an explicit work-item absence is a
+                    // persistent agent-local inconsistency. At bootstrap the same
+                    // transaction has confirmed this scope's incarnation, so the
+                    // error carries the typed proof the constructor needs to
+                    // isolate this one agent (#4976); every other reader keeps the
+                    // ordinary preparation requirement.
+                    return Err(if fail_unproven_current {
+                        InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                            agent_id: scope.agent_id.clone(),
+                            incarnation: scope.identity_incarnation,
+                            evidence_id: format!("{}:{}", key.family.as_str(), key.id),
+                        }
+                    } else {
+                        InputEvidenceSnapshotError::NeedsPreparation(format!(
+                            "{}:{} unavailable without tombstone",
+                            key.family.as_str(),
+                            key.id
+                        ))
                     }
-                    _ => entry.qualified,
-                };
-                (qualified, related_turn_id)
-            }
-            PrefetchedRecord::Row(mut row) => {
-                if active_cache.is_some() {
+                    .into());
+                }
+                PrefetchedRecord::NeedsPreparation => {
+                    return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+                }
+                PrefetchedRecord::CachedHit {
+                    entry,
+                    related_turn_id,
+                } => {
                     prepare_attribution::count(
-                        &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_MISS,
+                        &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_HIT,
                         1,
                     );
-                }
-                let cache_put = row.cache_put.take();
-                let raw_payload_bytes = if key.family == Family::ToolExecution {
-                    0
-                } else {
-                    row.fingerprint.payload_bytes
-                };
-                let (observed, record) =
-                    observe_prefetched_qualification_tx(tx, scope, &binding, &key, row)?;
-                let message_related_turn_id = observed.fingerprint.related_turn_id.clone();
-                let qualified = Arc::new(qualified(
-                    scope,
-                    key.clone(),
-                    observed.revision,
-                    observed.digest,
-                    observed.fingerprint,
-                    record,
-                    observed.attempt_turn_proof,
-                )?);
-                if let (Some(ctx), Some((cache_key, read_gen))) = (active_cache.as_ref(), cache_put)
-                {
-                    ctx.cache.put_if_uninvalidated(
-                        cache_key,
-                        super::evidence_cache::CachedEvidenceEntry {
-                            qualified: Arc::clone(&qualified),
-                            payload_bytes: raw_payload_bytes,
-                        },
-                        read_gen,
+                    prepare_attribution::count(
+                        prepare_attribution::family_stage(key.family),
+                        entry.payload_bytes as u64,
                     );
+                    prepare_attribution::record_family_load(key.family, entry.payload_bytes as u64);
+                    let qualified = match &entry.qualified.record {
+                        PreparedInputEvidence::Attempt(attempt) => {
+                            let proof = attempt_turn::for_load(tx, scope, &binding, attempt)?;
+                            if entry.qualified.attempt_turn_keys.as_ref() == Some(&proof.turn_keys)
+                            {
+                                entry.qualified
+                            } else {
+                                let mut updated = (*entry.qualified).clone();
+                                let attempt_keys_bytes = json_encoded_len(&proof.turn_keys)?;
+                                updated.resident_bytes = entry
+                                    .payload_bytes
+                                    .saturating_add(16)
+                                    .saturating_add(attempt_keys_bytes);
+                                updated.attempt_turn_keys = Some(proof.turn_keys);
+                                Arc::new(updated)
+                            }
+                        }
+                        _ => entry.qualified,
+                    };
+                    (qualified, related_turn_id)
                 }
-                (qualified, message_related_turn_id)
-            }
+                PrefetchedRecord::Row(mut row) => {
+                    if active_cache.is_some() {
+                        prepare_attribution::count(
+                            &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_MISS,
+                            1,
+                        );
+                    }
+                    let cache_put = row.cache_put.take();
+                    let raw_payload_bytes = if key.family == Family::ToolExecution {
+                        0
+                    } else {
+                        row.fingerprint.payload_bytes
+                    };
+                    let (observed, record) =
+                        observe_prefetched_qualification_tx(tx, scope, &binding, &key, row)?;
+                    let message_related_turn_id = observed.fingerprint.related_turn_id.clone();
+                    let qualified = Arc::new(qualified(
+                        scope,
+                        key.clone(),
+                        observed.revision,
+                        observed.digest,
+                        observed.fingerprint,
+                        record,
+                        observed.attempt_turn_proof,
+                    )?);
+                    if let (Some(ctx), Some((cache_key, read_gen))) =
+                        (active_cache.as_ref(), cache_put)
+                    {
+                        ctx.cache.put_if_uninvalidated(
+                            cache_key,
+                            super::evidence_cache::CachedEvidenceEntry {
+                                qualified: Arc::clone(&qualified),
+                                payload_bytes: raw_payload_bytes,
+                            },
+                            read_gen,
+                        );
+                    }
+                    (qualified, message_related_turn_id)
+                }
+            };
+            (qualified, None, related_turn_id)
         };
         bytes = bytes.saturating_add(qualified.resident_bytes);
 
-        if let Some(proof) = replay_source_absence_tx(tx, scope, &qualified)? {
+        if let Some(existing_proof) =
+            verified_base.and_then(|base| base.coverage().replay_source_absences.get(&key.id))
+        {
+            if existing_proof.matches(&qualified) {
+                replay_source_absences.insert(key.id.clone(), existing_proof.clone());
+            }
+        } else if let Some(proof) = replay_source_absence_tx(tx, scope, &qualified)? {
             replay_source_absences.insert(key.id.clone(), proof);
         }
         let mut refs = replay_references(&qualified, &replay_source_absences)?;
         if let PreparedInputEvidence::Message(message) = &qualified.record {
-            let assigned = match message_related_turn_id.as_deref() {
-                Some(turn) if optional_turn_present_tx(tx, scope, turn)? => Some(turn.to_owned()),
-                _ => None,
+            let assigned = match prevalidated_assigned_turn {
+                Some(already_observed) => already_observed,
+                None => match message_related_turn_id.as_deref() {
+                    Some(turn) if optional_turn_present_tx(tx, scope, turn)? => {
+                        Some(turn.to_owned())
+                    }
+                    _ => None,
+                },
             };
             if let Some(turn) = assigned.as_ref() {
                 refs.insert(Key::new(Family::Turn, turn));
@@ -2295,7 +2478,7 @@ fn prepare_input_records_tx(
         ..Default::default()
     });
     let query = query.map(|query| query.coverage);
-    let resident = ResidentInputEvidence::bootstrap_with_query(
+    let mut resident = ResidentInputEvidence::bootstrap_with_query(
         scope.clone(),
         records.into_values().collect(),
         InputEvidenceCoverage {
@@ -2315,7 +2498,74 @@ fn prepare_input_records_tx(
         },
         query,
     )?;
+    if mutation_cursor.is_some() && birth_cursor.is_some() {
+        resident = resident.with_incremental_fence(mutation_cursor, birth_cursor);
+    }
     Ok(resident)
+}
+
+const INPUT_EVIDENCE_MUTATION_SEQUENCE: &str = "input_evidence_mutation";
+
+fn runtime_sequences_installed_tx(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sequences')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Reads the durable per-agent `InputEvidence` mutation cursor from `tx`'s own
+/// SQLite WAL snapshot so incremental `CoverageMiss` fences are strictly
+/// MVCC-consistent with every row read in `tx` (#5810).
+pub(in crate::runtime_db) fn mutation_cursor_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<Option<u64>> {
+    if !runtime_sequences_installed_tx(tx)? {
+        return Ok(None);
+    }
+    let scope_key = holon_storage::sequences::agent_sequence_scope(agent_id);
+    let cursor: i64 = tx.query_row(
+        "SELECT COALESCE(
+            (SELECT last_value FROM runtime_sequences WHERE domain = ?1 AND scope_key = ?2),
+            0
+         )",
+        params![INPUT_EVIDENCE_MUTATION_SEQUENCE, scope_key],
+        |row| row.get(0),
+    )?;
+    Ok(Some(
+        u64::try_from(cursor).context("negative input_evidence_mutation sequence")?,
+    ))
+}
+
+/// Advances `agent_id`'s durable `InputEvidence` mutation cursor inside the
+/// active SQLite writer transaction `tx`, covering in-place updates of existing
+/// records (which do not allocate a new `input_evidence_birth` sequence),
+/// prunes, retention passes, and turn content deletions.
+pub(in crate::runtime_db) fn bump_input_evidence_mutation_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    step: u64,
+) -> Result<Option<(u64, u64)>> {
+    if step == 0 || !runtime_sequences_installed_tx(tx)? {
+        return Ok(None);
+    }
+    let scope_key = holon_storage::sequences::agent_sequence_scope(agent_id);
+    let step_i64 = i64::try_from(step).context("input_evidence_mutation step overflow")?;
+    let next_i64: i64 = tx.query_row(
+        "INSERT INTO runtime_sequences(domain, scope_key, last_value)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(domain, scope_key) DO UPDATE SET
+           last_value = runtime_sequences.last_value + excluded.last_value
+         RETURNING last_value",
+        params![INPUT_EVIDENCE_MUTATION_SEQUENCE, scope_key, step_i64],
+        |row| row.get(0),
+    )?;
+    let next = u64::try_from(next_i64).context("negative input_evidence_mutation sequence")?;
+    let prev = next
+        .checked_sub(step)
+        .context("input_evidence_mutation sequence underflow")?;
+    Ok(Some((prev, next)))
 }
 fn replay_source_absence_tx(
     tx: &Transaction<'_>,
@@ -2601,6 +2851,7 @@ mod prepare_attribution {
     pub(crate) enum Source {
         Bootstrap,
         OwnerChange,
+        CoverageMiss,
         ValidatedRecovery,
         Context,
         Generic,
@@ -2612,6 +2863,7 @@ mod prepare_attribution {
                 Source::Bootstrap | Source::OwnerChange => {
                     &attribution::INPUT_PREPARE_SOURCE_OWNER_CHANGE
                 }
+                Source::CoverageMiss => &attribution::INPUT_PREPARE_SOURCE_COVERAGE_MISS,
                 Source::ValidatedRecovery => &attribution::INPUT_PREPARE_SOURCE_VALIDATED_RECOVERY,
                 Source::Context => &attribution::INPUT_PREPARE_SOURCE_CONTEXT,
                 Source::Generic => &attribution::INPUT_PREPARE_SOURCE_GENERIC,
@@ -2692,6 +2944,7 @@ mod prepare_attribution {
         pub(super) fn label(self) -> &'static str {
             match self {
                 Source::Bootstrap | Source::OwnerChange => "owner_change",
+                Source::CoverageMiss => "coverage_miss",
                 Source::ValidatedRecovery => "validated_recovery",
                 Source::Context => "context",
                 Source::Generic => "generic",
@@ -3902,6 +4155,7 @@ fn collect_prefetch_ids(
     records: &BTreeMap<Key, Arc<QualifiedInputEvidence>>,
     unavailable: &BTreeSet<Key>,
     prefetched: &BTreeMap<Key, PrefetchedRecord>,
+    verified_base: Option<&ResidentInputEvidence>,
 ) -> Vec<String> {
     let mut ids = Vec::with_capacity(INPUT_PREPARE_PREFETCH_BATCH_SIZE.min(pending.len() + 1));
     let mut seen = BTreeSet::new();
@@ -3917,6 +4171,10 @@ fn collect_prefetch_ids(
         if records.contains_key(candidate)
             || unavailable.contains(candidate)
             || prefetched.contains_key(candidate)
+            || verified_base.is_some_and(|base| {
+                base.records_map().contains_key(candidate)
+                    || base.coverage().unavailable.contains(candidate)
+            })
         {
             continue;
         }
@@ -4921,6 +5179,9 @@ pub(super) fn publish_pruned_input_evidence_tx(
             output_recall_invalidation = Some(invalidation);
         }
         keys.push(removal.key.clone());
+    }
+    if !removals.is_empty() {
+        bump_input_evidence_mutation_tx(tx, &scope.agent_id, u64::try_from(removals.len())?)?;
     }
     Ok(CommittedInputEvidenceDelta {
         output_recall_invalidation,
