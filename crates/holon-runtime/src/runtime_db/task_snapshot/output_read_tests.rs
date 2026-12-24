@@ -238,18 +238,20 @@ fn recall(
     let fact = capture
         .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
         .unwrap();
-    let source = capture.output_source(TASK)?.unwrap();
-    assert_eq!(source.place, TaskOutputSourcePlace::HistoricalResult);
     let original_publication = task_publication(tx)?;
-    let recall = prepare_task_output_input_recall_tx(
+    let (source, recall) = prepare_task_output_input_recall_tx(
         tx,
         current.facts.state.as_ref().unwrap(),
         current.resident.coverage().revision,
         fact,
-        Some(source),
+        None,
         &request(&ledger)?.load,
         ledger,
     )?;
+    assert_eq!(
+        source.unwrap().place,
+        TaskOutputSourcePlace::HistoricalResult
+    );
     assert_eq!(
         task_publication(tx)?,
         original_publication,
@@ -588,7 +590,15 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
             let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&request(&ledger)?.load,&ledger)?.require_current()?;
             let capture=current.resident.capture_query(&request(&ledger)?.query)?;
             let fact=capture.lookup(&TaskKey::new(TaskFamily::Task,TASK))?.unwrap();
-            let source=capture.output_source(TASK)?;
+            let observed=observe_authorized_task_output_heads_tx(
+                tx,
+                current.facts.state.as_ref().unwrap(),
+                &capture,
+                &[TASK],
+                &request(&ledger)?.load,
+                &ledger,
+            )?;
+            let source=observed.head(&fact.locator)?.cloned();
             assert!(source.is_some(), "the test must select the accepted Message");
             match mode {
                 "foreign"|"late" => {
@@ -621,7 +631,7 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
                 current.facts.state.as_ref().unwrap(),
                 current.resident.coverage().revision,
                 fact,
-                source,
+                Some(source.as_ref()),
                 &request(&ledger)?.load,
                 &ledger,
             );
@@ -660,18 +670,27 @@ fn selected_output_raw_material_is_budgeted_before_decode_and_failure_releases_a
         let fact = capture
             .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
             .context("missing accepted Task")?;
-        let source = capture
-            .output_source(TASK)?
-            .context("missing accepted Source")?;
-        assert_eq!(source.message.key.id, SOURCE);
         let state = current.facts.state.as_ref().context("missing State")?;
         let revision = current.resident.coverage().revision;
+        let observed = observe_authorized_task_output_heads_tx(
+            tx,
+            state,
+            &capture,
+            &[TASK],
+            &request.load,
+            &ledger,
+        )?;
+        let source = observed
+            .head(&fact.locator)?
+            .context("missing accepted Source")?
+            .clone();
+        assert_eq!(source.message.key.id, SOURCE);
         drop(prepare_task_output_input_recall_tx(
             tx,
             state,
             revision,
             fact,
-            Some(source),
+            Some(Some(&source)),
             &request.load,
             &ledger,
         )?);
@@ -690,7 +709,7 @@ fn selected_output_raw_material_is_budgeted_before_decode_and_failure_releases_a
             state,
             revision,
             fact,
-            Some(source),
+            Some(Some(&source)),
             &request.load,
             &ledger,
         )
@@ -756,7 +775,7 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
             &state,
             tasks.coverage().revision,
             fact,
-            capture.output_source(TASK)?,
+            None,
             &request(&ledger)?.load,
             &ledger,
         );
@@ -828,7 +847,7 @@ fn output_read_retired_scope_and_no_state_never_hydrate_successor_or_ready() -> 
                 current.facts.state.as_ref().unwrap(),
                 current.resident.coverage().revision,
                 fact,
-                capture.output_source(TASK)?,
+                None,
                 &request(&ledger)?.load,
                 &ledger,
             )
@@ -890,10 +909,21 @@ fn accepted_output_rejects_canonical_message_and_brief_tombstones() -> Result<()
             let fact = capture
                 .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
                 .context("missing accepted Task")?;
-            let source = capture.output_source(TASK)?.context("missing accepted Source")?;
             let state = current.facts.state.as_ref().context("missing State")?;
             let revision = current.resident.coverage().revision;
-            prepare_task_output_input_recall_tx(tx, state, revision, fact, Some(source), &request.load, &ledger)?;
+            let observed = observe_authorized_task_output_heads_tx(
+                tx,
+                state,
+                &capture,
+                &[TASK],
+                &request.load,
+                &ledger,
+            )?;
+            let source = observed
+                .head(&fact.locator)?
+                .context("missing accepted Source")?
+                .clone();
+            prepare_task_output_input_recall_tx(tx, state, revision, fact, Some(Some(&source)), &request.load, &ledger)?;
             tx.execute(
                 &format!("CREATE TEMP TABLE erased_output_input AS SELECT * FROM {table} WHERE evidence_id=?1"),
                 [id],
@@ -904,12 +934,24 @@ fn accepted_output_rejects_canonical_message_and_brief_tombstones() -> Result<()
                 if restore {
                     tx.execute(&format!("INSERT INTO {table} SELECT * FROM erased_output_input"), [])?;
                 }
-                let single = prepare_task_output_input_recall_tx(tx, state, revision, fact, Some(source), &request.load, &ledger)
+                let single = prepare_task_output_input_recall_tx(tx, state, revision, fact, Some(Some(&source)), &request.load, &ledger)
                     .err().context("accepted single Output reentered pruned InputEvidence")?;
                 assert!(single.to_string().contains(diagnostic), "{single:#}");
-                let batch = prepare_task_output_input_batch_tx(tx, state, &capture, &[TASK], &request.load, &ledger)
-                    .err().context("accepted batch Output reentered pruned InputEvidence")?;
-                assert!(batch.to_string().contains(diagnostic), "{batch:#}");
+                if family == InputEvidenceFamily::Brief {
+                    let batch = prepare_task_output_input_batch_tx(tx, state, &capture, &[TASK], &request.load, &ledger)
+                        .err().context("accepted batch Output reentered pruned InputEvidence")?;
+                    assert!(batch.to_string().contains(diagnostic), "{batch:#}");
+                } else {
+                    let mut batch = prepare_task_output_input_batch_tx(tx, state, &capture, &[TASK], &request.load, &ledger)?
+                        .context("batch missing")?;
+                    let (batch_head, batch_inputs) = batch.capture(&fact.locator, &ledger)?;
+                    assert!(batch_head.is_none(), "pruned sole Message head must never be reselected");
+                    assert!(batch_inputs.records.is_empty());
+                    assert!(matches!(
+                        batch_inputs.lookup(&InputEvidenceKey::new(family, id)),
+                        Err(InputEvidenceReadError::NeedsPreparation(_))
+                    ));
+                }
             }
             Ok(())
         })?;
@@ -926,17 +968,17 @@ fn fixed_source_actual_prune_removes_output_head_and_excludes_raw_restore() -> R
         let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&request(&ledger)?.load,&ledger)?.require_current()?;
         let capture=current.resident.capture_query(&request(&ledger)?.query)?;
         let fact=capture.lookup(&TaskKey::new(TaskFamily::Task,TASK))?.unwrap();
-        assert!(current.resident.coverage().output.heads[TASK].source.is_some());
+        let initial_head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator])?;
+        assert!(initial_head.heads[TASK].source.is_some());
         tx.execute_batch("CREATE TEMP TABLE original_readonly_source AS SELECT * FROM messages WHERE evidence_id='focused-output-source'")?;
         let delta=prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,SOURCE)])?;
         assert!(delta.output_recall_invalidation.is_some());
         assert_eq!(delta.removals.len(),1,"the original owned row has one removal receipt");
-        let task_delta=register_task_source_metadata_tx(tx,&scope(),&delta,&request(&ledger)?.load,&ledger,None)?.context("actual focused prune did not refresh the same Task domain")?;
-        assert_eq!(task_delta.base_revision,current.resident.coverage().revision);
-        assert_eq!(task_delta.revision,task_delta.base_revision+1);
-        assert!(task_delta.coverage.output.heads[TASK].source.is_none());
-        let installed=current.resident.with_committed(&task_delta)?;
-        assert_eq!(installed.coverage().revision,task_delta.revision);
+        assert_eq!(
+            loader::current_coverage(tx, &scope())?.unwrap().revision,
+            current.resident.coverage().revision,
+            "Message prune no longer bumps Task domain revision"
+        );
         tx.execute("INSERT INTO messages SELECT * FROM original_readonly_source",[])?;
         let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator])?;
         assert!(head.heads[TASK].source.is_none(),"a raw restore must not put a pruned Message back in output ordering");
@@ -983,12 +1025,12 @@ fn output_recall_merge_preserves_original_selected_records() -> Result<()> {
             [],
             |row| row.get::<_, String>(0),
         )?)?;
-        let selected = prepare_task_output_input_recall_tx(
+        let (_, selected) = prepare_task_output_input_recall_tx(
             tx,
             &state,
             tasks.coverage().revision,
             fact,
-            capture.output_source(TASK)?,
+            None,
             &request(&ledger)?.load,
             &ledger,
         )?;
@@ -1054,12 +1096,12 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             original_publication,
             "original preflight does not mutate canonical Task publication"
         );
-        let recall = prepare_task_output_input_recall_tx(
+        let (_, recall) = prepare_task_output_input_recall_tx(
             tx,
             preflight.facts.state.as_ref().unwrap(),
             preflight.resident.coverage().revision,
             fact,
-            captured.output_source(TASK)?,
+            None,
             &load.load,
             &ledger,
         )?;

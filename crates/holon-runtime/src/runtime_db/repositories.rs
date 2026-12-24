@@ -2526,12 +2526,29 @@ impl AgentDeletionRepository<'_> {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn history_limbo_diagnostic(
         &self,
         agent_id: &str,
         runtime_present: bool,
     ) -> Result<Option<crate::types::AgentHistoryLimboDiagnostic>> {
         super::agent_deletion_repair::history_limbo_diagnostic(self.db, agent_id, runtime_present)
+    }
+
+    pub(crate) fn detail_deletion_and_limbo_snapshot(
+        &self,
+        agent_id: &str,
+        runtime_present: bool,
+    ) -> Result<(
+        Option<AgentDeletionJob>,
+        Option<crate::types::AgentHistoryLimboDiagnostic>,
+        Option<crate::types::AgentCanonicalRelationsProjection>,
+    )> {
+        super::agent_deletion_repair::detail_deletion_and_limbo_snapshot(
+            self.db,
+            agent_id,
+            runtime_present,
+        )
     }
 
     pub(crate) fn inspect_deletion_repair(
@@ -6022,16 +6039,7 @@ impl TimerRepository<'_> {
                     .delta,
                 );
             }
-            if let Some(delta) = super::task_snapshot::register_task_source_metadata_tx(
-                tx,
-                scope,
-                &acknowledgement.input_delta,
-                task_request,
-                ledger,
-                memory.as_deref_mut(),
-            )? {
-                acknowledgement.task_delta = Some(delta);
-            }
+            let _ = (task_request, ledger, &mut memory);
             acknowledgement.agent_state = Some(super::transitions::AgentStateMutation {
                 expected: Some(Box::new(clone_timer_body(&command.agent_state.0)?)),
                 record: Box::new(actual),

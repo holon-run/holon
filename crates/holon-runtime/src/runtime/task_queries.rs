@@ -615,9 +615,18 @@ mod birth_session_tests {
         assert_eq!(first_ids, vec!["first-session-task", "later-session-task"]);
         assert_eq!(later_ids, vec!["later-session-task"]);
         assert_eq!(
-            first_hold.task_output_status("later-session-task")?,
+            super::super::task_reads::task_record(&first_hold.tasks, "later-session-task")?
+                .unwrap()
+                .status,
             TaskStatus::Queued
         );
+        assert!(matches!(
+            first_hold
+                .task_output_status("later-session-task")
+                .unwrap_err()
+                .downcast_ref::<crate::runtime::resident_task::TaskReadError>(),
+            Some(crate::runtime::resident_task::TaskReadError::IncompleteOutput)
+        ));
         let (_, empty) = runtime.begin_task_birth_session().await?;
         assert!(runtime
             .capture_run_once(&empty)?
@@ -678,11 +687,10 @@ mod birth_session_tests {
         runtime
             .persist_task_transition_with_message(&task, "task_queued", &source)
             .await?;
+        let statuses = runtime.capture_run_once_statuses(&session)?;
         runtime.runtime_db().transaction(|tx| {tx.execute_batch("ALTER TABLE messages RENAME TO messages_status_body_forbidden;ALTER TABLE tasks RENAME TO tasks_status_body_forbidden;")?;Ok(())})?;
         assert_eq!(
-            runtime
-                .capture_run_once_statuses(&session)?
-                .task_output_status(&task.id)?,
+            statuses.task_output_status(&task.id)?,
             TaskStatus::Completed
         );
         Ok(())

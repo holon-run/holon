@@ -112,7 +112,14 @@ async fn runtime_constructor_cancellation_retains_activation_guards() {
     activation.abort();
     assert!(activation.await.err().unwrap().is_cancelled());
     assert!(host.inner.bootstrap_handoff_lock.try_lock().is_err());
-    assert!(host.inner.runtimes.try_write().is_err());
+    assert!(host.inner.runtimes.try_read().is_ok());
+    assert!(host
+        .inner
+        .runtimes
+        .read()
+        .await
+        .constructing
+        .contains_key("source-bound-child"));
     let next_host = host.clone();
     let next =
         tokio::spawn(async move { next_host.get_or_create_agent("source-bound-child").await });
@@ -151,7 +158,14 @@ async fn temporary_runtime_constructor_cancellation_archives_unclaimed_identity(
     creation.abort();
     assert!(creation.await.err().unwrap().is_cancelled());
     assert!(host.inner.bootstrap_handoff_lock.try_lock().is_err());
-    assert!(host.inner.runtimes.try_write().is_err());
+    assert!(host.inner.runtimes.try_read().is_ok());
+    assert!(host
+        .inner
+        .runtimes
+        .read()
+        .await
+        .constructing
+        .contains_key(&agent_id));
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -322,7 +336,14 @@ async fn shutdown_drains_cancelled_cold_runtime_construction() {
     .unwrap();
     assert!(host.inner.runtime_operations_token.is_cancelled());
     assert!(host.inner.bootstrap_handoff_lock.try_lock().is_err());
-    assert!(host.inner.runtimes.try_write().is_err());
+    assert!(host.inner.runtimes.try_read().is_ok());
+    assert!(host
+        .inner
+        .runtimes
+        .read()
+        .await
+        .constructing
+        .contains_key("source-bound-child"));
     release.send(()).unwrap();
     tokio::time::timeout_at(shutdown_deadline, &mut shutdown)
         .await
@@ -368,7 +389,14 @@ async fn shutdown_drains_cancelled_temporary_runtime_construction() {
     .unwrap();
     assert!(host.inner.runtime_operations_token.is_cancelled());
     assert!(host.inner.bootstrap_handoff_lock.try_lock().is_err());
-    assert!(host.inner.runtimes.try_write().is_err());
+    assert!(host.inner.runtimes.try_read().is_ok());
+    assert!(host
+        .inner
+        .runtimes
+        .read()
+        .await
+        .constructing
+        .contains_key(&agent_id));
     release.send(()).unwrap();
     tokio::time::timeout_at(shutdown_deadline, &mut shutdown)
         .await
@@ -767,4 +795,166 @@ async fn invocation_activation_reader_pressure_and_target_deletion_preserve_canc
         assert!(host.try_get_loaded_runtime(child_id).await.is_none());
         host.shutdown_runtime_recovery_coordinator().await;
     }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn blocked_cold_construction_does_not_block_peer_state_projection_or_agent_list() {
+    let (_home, host, _task) = source_bound_invocation_fixture();
+    let peer_id = "peer-loaded";
+    host.create_public_named_agent(peer_id, None, None, None)
+        .await
+        .unwrap();
+    let _peer_runtime = host.get_or_create_agent(peer_id).await.unwrap();
+
+    let (started, constructed) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *host.inner.runtime_constructor_gate.lock().unwrap() = Some((started, released));
+
+    let activation_host = host.clone();
+    let activation = tokio::spawn(async move {
+        activation_host
+            .get_or_create_agent("source-bound-child")
+            .await
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), constructed)
+            .await
+            .unwrap()
+            .unwrap(),
+        "source-bound-child"
+    );
+
+    // While cold construction of `source-bound-child` is blocked, `runtimes.read()`
+    // remains uncontended so peer `/state` projections and `/list` complete immediately.
+    assert!(host.inner.runtimes.try_read().is_ok());
+    let peer_state = tokio::time::timeout(
+        Duration::from_secs(2),
+        host.operator_agent_state_projection(peer_id, 10, 10),
+    )
+    .await
+    .expect("peer state projection must not stall behind another agent's construction")
+    .unwrap();
+    assert_eq!(peer_state.agent.agent.id, peer_id);
+
+    let listed = tokio::time::timeout(Duration::from_secs(2), host.list_agent_entries())
+        .await
+        .expect("agent list must not stall behind another agent's construction")
+        .unwrap();
+    assert!(listed
+        .iter()
+        .any(|entry| entry.identity.agent_id == peer_id));
+
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), activation)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn deletion_during_cold_construction_fences_runtime_start_and_allows_clean_recreation() {
+    let (_home, host) = test_host();
+    let agent_id = "delete-during-cold-construct";
+    let created = host
+        .create_public_named_agent(agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(created.identity.incarnation, 1);
+
+    // Unload the initial runtime so activation enters the cold construction path.
+    host.unload_runtime(agent_id).await;
+    assert!(host.try_get_loaded_runtime(agent_id).await.is_none());
+
+    let (started, constructed) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *host.inner.runtime_constructor_gate.lock().unwrap() = Some((started, released));
+
+    let activation_host = host.clone();
+    let activation =
+        tokio::spawn(async move { activation_host.get_or_create_agent(agent_id).await });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), constructed)
+            .await
+            .unwrap()
+            .unwrap(),
+        agent_id
+    );
+    assert!(
+        !host.deletion_runtime_absent(agent_id).await,
+        "constructing slot must count as runtime-present for deletion phase fences"
+    );
+
+    // Launch public deletion while construction is blocked: `begin_public_agent_deletion`
+    // transitions the identity to `Deleting` and then waits in `drain_retired_runtime`
+    // on the `constructing` slot before advancing deletion cleanup.
+    let begin_host = host.clone();
+    let mut begin_delete_task = tokio::spawn(async move {
+        begin_host
+            .begin_public_agent_deletion(agent_id, false, "operator")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if host
+                .agent_identity_record(agent_id)
+                .unwrap()
+                .unwrap()
+                .status
+                == AgentRegistryStatus::Deleting
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("identity must enter Deleting while construction is still in flight");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !begin_delete_task.is_finished(),
+        "deletion drain must wait for in-flight construction to exit before returning"
+    );
+
+    // Release construction: post-construct short write lock sees Deleting / closed slot,
+    // aborts before starting the runtime loop, and unblocks deletion to Deleted.
+    release.send(()).unwrap();
+    let activation_res = tokio::time::timeout(Duration::from_secs(3), activation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        activation_res.is_err(),
+        "constructed runtime must not start or register after identity entered Deleting"
+    );
+    assert!(host.try_get_loaded_runtime(agent_id).await.is_none());
+
+    let (_deleting_identity, job, _) =
+        tokio::time::timeout(Duration::from_secs(3), &mut begin_delete_task)
+            .await
+            .expect("begin_public_agent_deletion must unblock once constructing slot drains")
+            .unwrap()
+            .unwrap();
+    host.execute_deletion_job(job).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+
+    // Same-name recreation succeeds cleanly at incarnation 2.
+    let recreated = host
+        .create_public_named_agent(agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recreated.identity.incarnation, 2);
+    assert_eq!(recreated.identity.status, AgentRegistryStatus::Active);
+    let _runtime_inc2 = host.get_or_create_agent(agent_id).await.unwrap();
+    assert!(host.try_get_loaded_runtime(agent_id).await.is_some());
+    host.shutdown().await.unwrap();
 }

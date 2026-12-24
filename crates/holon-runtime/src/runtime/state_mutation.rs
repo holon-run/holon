@@ -33,8 +33,6 @@ mod work_preparation;
 
 #[path = "state_mutation/scheduling_preparation.rs"]
 mod scheduling_preparation;
-#[path = "state_mutation/task_output.rs"]
-mod task_output;
 #[path = "state_mutation/task_preparation.rs"]
 mod task_preparation;
 #[path = "state_mutation/timer_preparation.rs"]

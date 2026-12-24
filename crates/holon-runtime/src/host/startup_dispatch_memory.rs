@@ -169,6 +169,7 @@ impl RuntimeHost {
                             || (registry.phase == HostRuntimePhase::Closing
                                 && admission.is_some_and(|a| a.permits_closing(self))))
                         && registry.agents.is_empty()
+                        && registry.constructing.is_empty()
                         && registry.temporary_runtimes.is_empty()
                         && registry.unloading_mutations.is_empty(),
                     "startup phase recovery requires a never-activated Host"

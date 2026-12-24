@@ -410,7 +410,6 @@ fn load_selected_with_scope(
     let mut coverage = TaskCoverage {
         revision,
         stop: TaskStopCoverage::default(),
-        output: TaskOutputCoverage::default(),
         status: Default::default(),
         query: query_coverage,
         running: Default::default(),
@@ -544,12 +543,6 @@ fn load_selected_with_scope(
     let (stop_coverage, stop_records) =
         stop_observation::observe_with_result(tx, scope, &records, inserted, result)?;
     coverage.stop = stop_coverage;
-    let task_locators = records
-        .iter()
-        .filter(|record| record.locator.key.family == TaskFamily::Task)
-        .map(|record| &record.locator)
-        .collect::<Vec<_>>();
-    coverage.output = query_sources::observe_output_heads_tx(tx, scope, &task_locators)?;
     coverage.running = running_sources::observe_tx(tx, scope, seed.as_deref(), &[])?;
     coverage.status = status_observation::observe_with_reused_heads_tx(
         tx,

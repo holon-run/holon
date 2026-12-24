@@ -118,7 +118,9 @@ impl TaskOutputCoverage {
 }
 
 impl TaskOutputCoverage {
-    pub(super) fn validate(
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn validate(
         &self,
         scope: &InputEvidenceScope,
         records: &BTreeMap<TaskKey, Arc<QualifiedTaskFact>>,

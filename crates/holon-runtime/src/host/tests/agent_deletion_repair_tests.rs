@@ -1239,3 +1239,177 @@ async fn tombstone_blocks_same_name_creation_and_post_repair_reincarnation_does_
 
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn detail_limbo_and_repair_inspection_bypass_blocked_writer_and_preserve_canonical_predicates(
+) {
+    let (_home, host) = test_host();
+    let db = host.runtime_db().clone();
+
+    // 1. Derived-only relation sources (zero `Canonical` rows in `agent_relation_records`):
+    //    `canonical_relations_from_connection` returns `Some(projection)` with inferred/defaulted
+    //    sources, which must NOT falsely short-circuit `history_limbo_diagnostic`.
+    let derived_only = "limbo-derived-only";
+    seed_ephemeral_limbo_child(&host, derived_only, 1);
+    let projection = db.agent_canonical_relations().latest(derived_only).unwrap();
+    assert!(
+        projection.is_some(),
+        "legacy child identity yields a derived projection even without canonical relation rows"
+    );
+    assert!(
+        db.agent_deletions()
+            .history_limbo_diagnostic(derived_only, false)
+            .unwrap()
+            .is_some_and(|diag| diag.canonical_relations_status == "missing"),
+        "derived-only relation sources must still report canonical_relations_status=missing limbo"
+    );
+
+    // 2. Healthy Active agent WITH Canonical relation rows + Abandoned job before vs across
+    //    the irreversible cleanup boundary, plus Deleting / stopped dry-run distinction.
+    let canonical_agent = "limbo-canonical-boundary";
+    host.create_public_named_agent(canonical_agent, None, None, None)
+        .await
+        .unwrap();
+    host.unload_runtime(canonical_agent).await;
+    let identity = host
+        .agent_identity_record(canonical_agent)
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.agent_deletions()
+            .history_limbo_diagnostic(canonical_agent, false)
+            .unwrap()
+            .is_none(),
+        "healthy Active agent with Canonical relations must short-circuit to None"
+    );
+
+    // Abandoned job BEFORE irreversible boundary (Quiesce): history_limbo is None,
+    // while dry-run inspect_deletion_repair still surfaces the stopped job.
+    insert_deletion_job(
+        &host,
+        canonical_agent,
+        "del-before-boundary",
+        AgentDeletionStatus::Abandoned,
+        AgentDeletionPhase::Quiesce,
+        identity.revision,
+        1,
+    );
+    assert!(
+        db.agent_deletions()
+            .history_limbo_diagnostic(canonical_agent, false)
+            .unwrap()
+            .is_none(),
+        "Active + Canonical + Abandoned before irreversible cleanup must not be history_limbo"
+    );
+    let stopped_before = host
+        .inspect_deletion_repair(canonical_agent)
+        .await
+        .expect("dry-run inspect must still show stopped Abandoned job before boundary");
+    assert!(!stopped_before.diagnostic.irreversible_cleanup_started);
+
+    // Advance phase across irreversible boundary (Home) while identity remains Active:
+    // both history_limbo_diagnostic and inspect_deletion_repair now return Some/Ok.
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_deletion_jobs WHERE agent_id = ?1",
+            [canonical_agent],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    insert_deletion_job(
+        &host,
+        canonical_agent,
+        "del-across-boundary",
+        AgentDeletionStatus::Abandoned,
+        AgentDeletionPhase::Home,
+        identity.revision,
+        1,
+    );
+    assert!(
+        db.agent_deletions()
+            .history_limbo_diagnostic(canonical_agent, false)
+            .unwrap()
+            .is_some_and(|diag| diag.irreversible_cleanup_started),
+        "Active + Canonical + Abandoned across irreversible boundary must report history_limbo"
+    );
+
+    // Deleting identity: history_limbo_diagnostic is None (not Active),
+    // while dry-run inspect_deletion_repair still returns Ok.
+    let deleting_agent = "limbo-deleting-status";
+    host.create_public_named_agent(deleting_agent, None, None, None)
+        .await
+        .unwrap();
+    host.unload_runtime(deleting_agent).await;
+    host.begin_public_agent_deletion(deleting_agent, false, "operator")
+        .await
+        .unwrap();
+    assert!(db
+        .agent_deletions()
+        .history_limbo_diagnostic(deleting_agent, false)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        host.inspect_deletion_repair(deleting_agent)
+            .await
+            .unwrap()
+            .diagnostic
+            .identity_status,
+        AgentRegistryStatus::Deleting
+    );
+
+    // 3. Writer queue occupied: hold an uncommitted writer transaction on a separate thread
+    //    and verify GET /detail (`operator_agent_detail`), `history_limbo_diagnostic`, and
+    //    `inspect_deletion_repair` all complete on the reader pool without blocking on writer.
+    let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::channel();
+    let (writer_release_tx, writer_release_rx) = std::sync::mpsc::channel();
+    let writer_db = db.clone();
+    let held_writer = std::thread::spawn(move || {
+        writer_db
+            .transaction(|tx| {
+                tx.execute_batch("SELECT 1")?;
+                writer_ready_tx.send(()).unwrap();
+                writer_release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    writer_ready_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("writer transaction did not acquire write lock");
+
+    let detail_host = host.clone();
+    let detail = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            (
+                detail_host.operator_agent_detail(derived_only).unwrap(),
+                detail_host.operator_agent_detail(canonical_agent).unwrap(),
+                detail_host
+                    .runtime_db()
+                    .agent_deletions()
+                    .history_limbo_diagnostic(canonical_agent, false)
+                    .unwrap(),
+            )
+        }),
+    )
+    .await
+    .expect("operator_agent_detail and history_limbo_diagnostic must not wait for writer queue")
+    .unwrap();
+    assert!(detail.0.history_limbo.is_some());
+    assert!(detail.1.history_limbo.is_some());
+    assert!(detail.2.is_some());
+
+    let inspected = tokio::time::timeout(
+        Duration::from_secs(2),
+        host.inspect_deletion_repair(deleting_agent),
+    )
+    .await
+    .expect("inspect_deletion_repair dry-run must not wait for writer queue")
+    .unwrap();
+    assert!(inspected.dry_run);
+
+    writer_release_tx.send(()).unwrap();
+    held_writer.join().unwrap();
+    host.shutdown().await.unwrap();
+}

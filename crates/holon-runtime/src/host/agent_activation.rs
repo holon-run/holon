@@ -273,13 +273,6 @@ impl RuntimeHost {
                     self.inner.bootstrap_handoff_lock.lock(),
                 )
                 .await?;
-            let mut failed_runtime_phase = None;
-            let mut registry = self
-                .wait_for_runtime_operation(request_cancelled, self.inner.runtimes.write())
-                .await?;
-            if registry.phase != HostRuntimePhase::Open {
-                return Err(anyhow::Error::new(RuntimeAdmissionClosed));
-            }
             let identity = self.active_agent_identity_async(agent_id).await?;
             if expected_incarnation.is_some_and(|expected| expected != identity.incarnation) {
                 return Err(RuntimeError::policy(
@@ -293,194 +286,432 @@ impl RuntimeHost {
                 self.ensure_task_worktree_activation_open(agent_id, identity.incarnation),
             )
             .await??;
-            if let Some(entry) = registry.agents.get(agent_id) {
-                if entry.accepts_activation(reason) {
-                    if expected_incarnation
-                        .is_some_and(|expected| expected != entry.runtime.instance_incarnation())
-                    {
-                        return Err(RuntimeError::policy(
-                            "agent_incarnation_mismatch",
-                            "invocation target instance changed before activation",
-                        )
-                        .into());
-                    }
-                    return Ok(entry.runtime.clone());
-                }
-                if !entry.task.is_finished()
-                    && *entry.phase.borrow() != AgentRuntimePhase::Terminated
-                    && (*entry.phase.borrow() == AgentRuntimePhase::FailedCleaning
-                        || entry.runtime.bootstrap_failed()
-                        || !entry.runtime.accepts_execution_admission())
+            enum PreConstruct {
+                Existing(RuntimeHandle),
+                WaitFailed(watch::Receiver<AgentRuntimePhase>),
+                WaitConstructing(watch::Receiver<bool>),
+                IdentityChanged,
+                Admitted {
+                    generation: u64,
+                    admission_closed: Arc<AtomicBool>,
+                    signal: ConstructingSlotSignal,
+                },
+            }
+            let pre_construct = {
+                let mut registry = self
+                    .wait_for_runtime_operation(request_cancelled, self.inner.runtimes.write())
+                    .await?;
+                if registry.phase != HostRuntimePhase::Open
+                    || self.inner.runtime_operations.lock().unwrap().closing
+                    || self.inner.runtime_operations_token.is_cancelled()
                 {
-                    failed_runtime_phase = Some(entry.phase.clone());
+                    return Err(anyhow::Error::new(RuntimeAdmissionClosed));
                 }
-            }
-            if let Some(mut phase) = failed_runtime_phase {
-                drop(registry);
-                drop(bootstrap_handoff_guard);
-                while *phase.borrow_and_update() != AgentRuntimePhase::Terminated {
-                    if self
-                        .wait_for_runtime_operation(request_cancelled, phase.changed())
-                        .await?
-                        .is_err()
-                    {
-                        break;
+                if !self.inner.registry.matches_agent_identity(&identity) {
+                    PreConstruct::IdentityChanged
+                } else if let Some(slot) = registry
+                    .constructing
+                    .get(agent_id)
+                    .filter(|slot| !*slot.completed.borrow())
+                {
+                    PreConstruct::WaitConstructing(slot.completed.clone())
+                } else {
+                    let mut failed_runtime_phase = None;
+                    let mut existing_runtime = None;
+                    if let Some(entry) = registry.agents.get(agent_id) {
+                        if entry.accepts_activation(reason) {
+                            if expected_incarnation.is_some_and(|expected| {
+                                expected != entry.runtime.instance_incarnation()
+                            }) {
+                                return Err(RuntimeError::policy(
+                                    "agent_incarnation_mismatch",
+                                    "invocation target instance changed before activation",
+                                )
+                                .into());
+                            }
+                            existing_runtime = Some(entry.runtime.clone());
+                        } else if !entry.task.is_finished()
+                            && *entry.phase.borrow() != AgentRuntimePhase::Terminated
+                            && (*entry.phase.borrow() == AgentRuntimePhase::FailedCleaning
+                                || entry.runtime.bootstrap_failed()
+                                || !entry.runtime.accepts_execution_admission())
+                        {
+                            failed_runtime_phase = Some(entry.phase.clone());
+                        }
+                    }
+                    if let Some(runtime) = existing_runtime {
+                        PreConstruct::Existing(runtime)
+                    } else if let Some(phase) = failed_runtime_phase {
+                        PreConstruct::WaitFailed(phase)
+                    } else {
+                        registry.validate_retiring_process_instance_budget(
+                            agent_id,
+                            identity.incarnation,
+                            &self.inner.input_evidence_budget,
+                        )?;
+                        if registry.quarantines.blocks_activation(
+                            agent_id,
+                            identity.incarnation,
+                            reason,
+                            tokio::time::Instant::now(),
+                        ) {
+                            let (stage, entry_reason) = registry
+                                .quarantines
+                                .entry(agent_id, identity.incarnation)
+                                .unwrap_or((
+                                    crate::daemon::QuarantineStage::StorageConstructor,
+                                    crate::daemon::QuarantineReason::ProjectionChanged,
+                                ));
+                            return Err(AgentQuarantined {
+                                agent_id: agent_id.to_owned(),
+                                incarnation: identity.incarnation,
+                                stage,
+                                reason: entry_reason,
+                            }
+                            .into());
+                        }
+                        if request_cancelled.is_cancelled() {
+                            return Err(anyhow::Error::new(RuntimeAdmissionClosed));
+                        }
+                        registry.ever_activated = true;
+                        let generation = registry.next_generation;
+                        let admission_closed = Arc::new(AtomicBool::new(false));
+                        let (signal, completed) = ConstructingSlotSignal::new();
+                        registry.constructing.insert(
+                            agent_id.to_string(),
+                            ConstructingRuntimeSlot {
+                                incarnation: identity.incarnation,
+                                generation,
+                                admission_closed: admission_closed.clone(),
+                                completed,
+                            },
+                        );
+                        PreConstruct::Admitted {
+                            generation,
+                            admission_closed,
+                            signal,
+                        }
                     }
                 }
-                continue;
-            }
-            registry.validate_retiring_process_instance_budget(
-                agent_id,
-                identity.incarnation,
-                &self.inner.input_evidence_budget,
-            )?;
-            if registry.quarantines.blocks_activation(
-                agent_id,
-                identity.incarnation,
-                reason,
-                tokio::time::Instant::now(),
-            ) {
-                let (stage, entry_reason) = registry
-                    .quarantines
-                    .entry(agent_id, identity.incarnation)
-                    .unwrap_or((
-                        crate::daemon::QuarantineStage::StorageConstructor,
-                        crate::daemon::QuarantineReason::ProjectionChanged,
-                    ));
-                return Err(AgentQuarantined {
-                    agent_id: agent_id.to_owned(),
-                    incarnation: identity.incarnation,
-                    stage,
-                    reason: entry_reason,
-                }
-                .into());
-            }
-            if request_cancelled.is_cancelled() {
-                return Err(anyhow::Error::new(RuntimeAdmissionClosed));
-            }
-            registry.ever_activated = true;
-            let generation = registry.next_generation;
-            let (runtime, runtime_task, phase) = match self
-                .spawn_runtime(agent_id, Some((reason, generation)), observation.clone())
-                .await
-            {
-                Ok(spawned) => spawned,
-                Err(error)
-                    if error
-                        .downcast_ref::<MutationOwnerError>()
-                        .is_some_and(|error| {
-                            matches!(
-                                error,
-                                MutationOwnerError::Busy
-                                    | MutationOwnerError::Replaced
-                                    | MutationOwnerError::NeedsReconcile(_)
-                            )
-                        }) =>
-                {
-                    drop(registry);
+            };
+            let (generation, admission_closed, signal) = match pre_construct {
+                PreConstruct::Existing(runtime) => return Ok(runtime),
+                PreConstruct::IdentityChanged => {
                     drop(bootstrap_handoff_guard);
                     continue;
                 }
-                Err(error) => {
-                    let local_reason = crate::runtime::AgentRecoveryConstructorQuarantine::from_error(&error)
-                        .filter(|failure| {
-                            failure.agent_id == agent_id
-                                && failure.incarnation == identity.incarnation
-                        })
-                        .map(|failure| {
-                            use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
-                            match failure.kind {
-                                ConstructorQuarantineSource::ProviderRecoverySourceUnproven => (
-                                    crate::daemon::QuarantineReason::CurrentProviderRecoveryEvidenceUnproven,
-                                    None,
-                                ),
-                                ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing => (
-                                    crate::daemon::QuarantineReason::BootstrapStateInconsistent,
-                                    Some(
-                                        holon_daemon::quarantine::QuarantineDetailCode::InputEvidenceReferenceMissing,
-                                    ),
-                                ),
-                                ConstructorQuarantineSource::WorkProjectionConflict
-                                | ConstructorQuarantineSource::TaskProjectionConflict => (
-                                    crate::daemon::QuarantineReason::BootstrapStateInconsistent,
-                                    None,
-                                ),
-                            }
+                PreConstruct::WaitFailed(mut phase) => {
+                    drop(bootstrap_handoff_guard);
+                    while *phase.borrow_and_update() != AgentRuntimePhase::Terminated {
+                        if self
+                            .wait_for_runtime_operation(request_cancelled, phase.changed())
+                            .await?
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                PreConstruct::WaitConstructing(mut completed) => {
+                    drop(bootstrap_handoff_guard);
+                    while !*completed.borrow_and_update() {
+                        if self
+                            .wait_for_runtime_operation(request_cancelled, completed.changed())
+                            .await?
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                PreConstruct::Admitted {
+                    generation,
+                    admission_closed,
+                    signal,
+                } => (generation, admission_closed, signal),
+            };
+
+            let constructed = self
+                .construct_runtime_blocking(
+                    agent_id,
+                    Some((reason, generation)),
+                    observation.clone(),
+                )
+                .await;
+            let worktree_check = if constructed.is_ok() {
+                self.ensure_task_worktree_activation_open(agent_id, identity.incarnation)
+                    .await
+            } else {
+                Ok(())
+            };
+
+            enum PostConstruct {
+                RetryOwner,
+                Quarantined {
+                    failure: AgentQuarantined,
+                    snapshot: Option<(String, crate::daemon::QuarantineBoot)>,
+                },
+                Failed(anyhow::Error),
+                AbortBeforeStart {
+                    runtime: RuntimeHandle,
+                    error: anyhow::Error,
+                },
+                StartFailed {
+                    task: JoinHandle<()>,
+                    error: anyhow::Error,
+                },
+                Installed {
+                    runtime: RuntimeHandle,
+                    stale_entry: Option<AgentEntry>,
+                    quarantine_snapshot: Option<(String, crate::daemon::QuarantineBoot)>,
+                },
+            }
+
+            let post_construct = {
+                let mut registry = self.inner.runtimes.write().await;
+                registry.constructing.remove(agent_id);
+                drop(signal);
+                match constructed {
+                    Err(error)
+                        if error
+                            .downcast_ref::<MutationOwnerError>()
+                            .is_some_and(|error| {
+                                matches!(
+                                    error,
+                                    MutationOwnerError::Busy
+                                        | MutationOwnerError::Replaced
+                                        | MutationOwnerError::NeedsReconcile(_)
+                                )
+                            }) =>
+                    {
+                        PostConstruct::RetryOwner
+                    }
+                    Err(error) => {
+                        let local_reason =
+                            crate::runtime::AgentRecoveryConstructorQuarantine::from_error(&error)
+                                .filter(|failure| {
+                                    failure.agent_id == agent_id
+                                        && failure.incarnation == identity.incarnation
+                                })
+                                .map(|failure| {
+                                    use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
+                                    match failure.kind {
+                                        ConstructorQuarantineSource::ProviderRecoverySourceUnproven => (
+                                            crate::daemon::QuarantineReason::CurrentProviderRecoveryEvidenceUnproven,
+                                            None,
+                                        ),
+                                        ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing => (
+                                            crate::daemon::QuarantineReason::BootstrapStateInconsistent,
+                                            Some(
+                                                holon_daemon::quarantine::QuarantineDetailCode::InputEvidenceReferenceMissing,
+                                            ),
+                                        ),
+                                        ConstructorQuarantineSource::WorkProjectionConflict
+                                        | ConstructorQuarantineSource::TaskProjectionConflict => (
+                                            crate::daemon::QuarantineReason::BootstrapStateInconsistent,
+                                            None,
+                                        ),
+                                    }
+                                });
+                        #[cfg(any(
+                            all(
+                                test,
+                                any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")
+                            ),
+                            feature = "http-test-support"
+                        ))]
+                        let local_reason = local_reason.or_else(|| {
+                            error
+                                .downcast_ref::<crate::runtime::AgentConstructorQuarantine>()
+                                .filter(|failure| {
+                                    failure.agent_id == agent_id
+                                        && failure.incarnation == identity.incarnation
+                                })
+                                .map(|_| (crate::daemon::QuarantineReason::ProjectionChanged, None))
                         });
-                    #[cfg(any(
-                        all(
-                            test,
-                            any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")
-                        ),
-                        feature = "http-test-support"
-                    ))]
-                    let local_reason = local_reason.or_else(|| {
-                        error
-                            .downcast_ref::<crate::runtime::AgentConstructorQuarantine>()
-                            .filter(|failure| {
-                                failure.agent_id == agent_id
-                                    && failure.incarnation == identity.incarnation
-                            })
-                            .map(|_| (crate::daemon::QuarantineReason::ProjectionChanged, None))
-                    });
-                    if let Some((local_reason, detail_code)) = local_reason {
-                        registry.next_generation = registry.next_generation.saturating_add(1);
-                        let failure = registry.quarantines.record(
+                        if let Some((local_reason, detail_code)) = local_reason {
+                            registry.next_generation = registry.next_generation.saturating_add(1);
+                            let failure = registry.quarantines.record(
+                                agent_id,
+                                identity.incarnation,
+                                generation,
+                                crate::daemon::QuarantineStage::StorageConstructor,
+                                local_reason,
+                                detail_code,
+                                tokio::time::Instant::now(),
+                            );
+                            tracing::warn!(
+                                agent_id,
+                                incarnation = failure.incarnation,
+                                generation,
+                                reason = ?local_reason,
+                                "isolated agent during runtime construction"
+                            );
+                            let snapshot = registry.quarantines.snapshot_boot();
+                            PostConstruct::Quarantined { failure, snapshot }
+                        } else {
+                            PostConstruct::Failed(error)
+                        }
+                    }
+                    Ok((runtime, agent_observation)) => {
+                        let abort_reason = if let Err(error) = worktree_check {
+                            Some(error)
+                        } else if registry.phase != HostRuntimePhase::Open {
+                            Some(anyhow::Error::new(RuntimeAdmissionClosed))
+                        } else if admission_closed.load(Ordering::Acquire)
+                            || !self.inner.registry.matches_agent_identity(&identity)
+                        {
+                            Some(
+                                self.active_agent_identity(agent_id)
+                                    .err()
+                                    .map(anyhow::Error::new)
+                                    .unwrap_or_else(|| {
+                                        RuntimeError::policy(
+                                            "agent_incarnation_mismatch",
+                                            "invocation target identity changed during construction",
+                                        )
+                                        .into()
+                                    }),
+                            )
+                        } else if registry.next_generation != generation {
+                            Some(anyhow!(
+                                "runtime generation advanced unexpectedly during construction"
+                            ))
+                        } else if let Err(error) = registry
+                            .validate_retiring_process_instance_budget(
+                                agent_id,
+                                identity.incarnation,
+                                &self.inner.input_evidence_budget,
+                            )
+                        {
+                            Some(error)
+                        } else if registry.quarantines.blocks_activation(
                             agent_id,
                             identity.incarnation,
-                            generation,
-                            crate::daemon::QuarantineStage::StorageConstructor,
-                            local_reason,
-                            detail_code,
+                            reason,
                             tokio::time::Instant::now(),
-                        );
-                        tracing::warn!(
-                            agent_id,
-                            incarnation = failure.incarnation,
-                            generation,
-                            reason = ?local_reason,
-                            "isolated agent during runtime construction"
-                        );
-                        registry.quarantines.persist(self).await;
-                        return Err(failure.into());
+                        ) {
+                            let (stage, entry_reason) = registry
+                                .quarantines
+                                .entry(agent_id, identity.incarnation)
+                                .unwrap_or((
+                                    crate::daemon::QuarantineStage::StorageConstructor,
+                                    crate::daemon::QuarantineReason::ProjectionChanged,
+                                ));
+                            Some(
+                                AgentQuarantined {
+                                    agent_id: agent_id.to_owned(),
+                                    incarnation: identity.incarnation,
+                                    stage,
+                                    reason: entry_reason,
+                                }
+                                .into(),
+                            )
+                        } else if registry
+                            .agents
+                            .get(agent_id)
+                            .is_some_and(|entry| entry.accepts_activation(reason))
+                        {
+                            Some(anyhow!(
+                                "agent {agent_id} already installed an active runtime during construction"
+                            ))
+                        } else {
+                            None
+                        };
+
+                        if let Some(error) = abort_reason {
+                            PostConstruct::AbortBeforeStart { runtime, error }
+                        } else {
+                            match self.start_constructed_runtime(
+                                agent_id,
+                                runtime,
+                                Some((reason, generation)),
+                                agent_observation,
+                            ) {
+                                Err((error, task)) => PostConstruct::StartFailed { task, error },
+                                Ok((runtime, runtime_task, phase)) => {
+                                    registry.next_generation =
+                                        registry.next_generation.saturating_add(1);
+                                    let stale_entry = registry.agents.remove(agent_id);
+                                    if let Some(entry) = &stale_entry {
+                                        entry.runtime.close_execution_admission();
+                                        registry.retain_unproved_original_processes(entry);
+                                    }
+                                    tracing::debug!(
+                                        agent_id,
+                                        activation_reason = reason.as_str(),
+                                        "activating agent runtime"
+                                    );
+                                    registry.agents.insert(
+                                        agent_id.to_string(),
+                                        AgentEntry {
+                                            runtime: runtime.clone(),
+                                            task: runtime_task,
+                                            phase,
+                                            generation,
+                                            quarantine_retry_pending: reason
+                                                == RuntimeActivationReason::OperatorQuarantineRetry,
+                                            idle_observation: None,
+                                        },
+                                    );
+                                    let quarantine_snapshot = registry
+                                        .quarantines
+                                        .clear_on_install(agent_id)
+                                        .then(|| registry.quarantines.snapshot_boot())
+                                        .flatten();
+                                    PostConstruct::Installed {
+                                        runtime,
+                                        stale_entry,
+                                        quarantine_snapshot,
+                                    }
+                                }
+                            }
+                        }
                     }
-                    return Err(error);
                 }
             };
-            registry.next_generation = registry.next_generation.saturating_add(1);
-            let stale_entry = registry.agents.remove(agent_id);
-            if let Some(entry) = &stale_entry {
-                entry.runtime.close_execution_admission();
-                registry.retain_unproved_original_processes(entry);
+
+            match post_construct {
+                PostConstruct::RetryOwner => {
+                    drop(bootstrap_handoff_guard);
+                    continue;
+                }
+                PostConstruct::Quarantined { failure, snapshot } => {
+                    quarantine::persist_quarantine_snapshot(self, snapshot).await;
+                    return Err(failure.into());
+                }
+                PostConstruct::Failed(error) => return Err(error),
+                PostConstruct::AbortBeforeStart { runtime, error } => {
+                    drop(bootstrap_handoff_guard);
+                    runtime
+                        .retire_instance_locally("activation_aborted_before_start")
+                        .await;
+                    let _ = runtime.join_retiring_resources().await;
+                    return Err(error);
+                }
+                PostConstruct::StartFailed { task, error } => {
+                    let _ = task.await;
+                    return Err(error);
+                }
+                PostConstruct::Installed {
+                    runtime,
+                    stale_entry,
+                    quarantine_snapshot,
+                } => {
+                    if quarantine_snapshot.is_some() {
+                        quarantine::persist_quarantine_snapshot(self, quarantine_snapshot).await;
+                    }
+                    drop(bootstrap_handoff_guard);
+                    drop(activation_guard);
+                    if let Some(entry) = stale_entry {
+                        let _ = entry.task.await;
+                    }
+                    self.ensure_task_result_wake_coordinator(&tokio::runtime::Handle::current());
+                    return Ok(runtime);
+                }
             }
-            tracing::debug!(
-                agent_id,
-                activation_reason = reason.as_str(),
-                "activating agent runtime"
-            );
-            registry.agents.insert(
-                agent_id.to_string(),
-                AgentEntry {
-                    runtime: runtime.clone(),
-                    task: runtime_task,
-                    phase,
-                    generation,
-                    quarantine_retry_pending: reason
-                        == RuntimeActivationReason::OperatorQuarantineRetry,
-                    idle_observation: None,
-                },
-            );
-            if registry.quarantines.clear_on_install(agent_id) {
-                registry.quarantines.persist(self).await;
-            }
-            drop(registry);
-            drop(bootstrap_handoff_guard);
-            drop(activation_guard);
-            if let Some(entry) = stale_entry {
-                let _ = entry.task.await;
-            }
-            self.ensure_task_result_wake_coordinator(&tokio::runtime::Handle::current());
-            return Ok(runtime);
         }
     }
 
@@ -548,16 +779,12 @@ impl RuntimeHost {
         runtime_result
     }
 
-    pub(super) async fn spawn_runtime(
+    pub(super) async fn construct_runtime_blocking(
         &self,
         agent_id: &str,
         owner_activation: Option<(RuntimeActivationReason, u64)>,
         observation: Option<crate::startup::StartupObservation>,
-    ) -> Result<(
-        RuntimeHandle,
-        JoinHandle<()>,
-        watch::Receiver<AgentRuntimePhase>,
-    )> {
+    ) -> Result<(RuntimeHandle, Option<crate::startup::StartupObservation>)> {
         let recovery_generation = owner_activation.map(|(_, generation)| generation);
         let observation =
             observation.map(|observation| observation.for_agent(agent_id, recovery_generation));
@@ -585,6 +812,24 @@ impl RuntimeHost {
             )
         })
         .await??;
+        Ok((runtime, observation))
+    }
+
+    pub(super) fn start_constructed_runtime(
+        &self,
+        agent_id: &str,
+        runtime: RuntimeHandle,
+        owner_activation: Option<(RuntimeActivationReason, u64)>,
+        observation: Option<crate::startup::StartupObservation>,
+    ) -> std::result::Result<
+        (
+            RuntimeHandle,
+            JoinHandle<()>,
+            watch::Receiver<AgentRuntimePhase>,
+        ),
+        (anyhow::Error, JoinHandle<()>),
+    > {
+        let recovery_generation = owner_activation.map(|(_, generation)| generation);
         // The owning host task keeps the activation guards through registration
         // or temporary-runtime handoff, even if its requester is cancelled.
         #[cfg(test)]
@@ -678,8 +923,7 @@ impl RuntimeHost {
         );
         if let Err(error) = runtime.register_original_loop_monitor(runtime_task.abort_handle()) {
             runtime_task.abort();
-            let _ = runtime_task.await;
-            return Err(error);
+            return Err((error, runtime_task));
         }
         Ok((runtime, runtime_task, phase_rx))
     }

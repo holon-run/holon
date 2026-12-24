@@ -257,14 +257,30 @@ async fn host_normal_first_phase_ack_keeps_actual_live_query_roles_without_recov
         Some(&Default::default())
     );
     let selected = tasks.capture_query(role.selection())?;
-    assert!(selected.lookup(&source.intent.task.key)?.is_some());
+    let fact = selected
+        .lookup(&source.intent.task.key)?
+        .context("selected stop task missing")?;
+    let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
+        crate::config::StateMemoryLimits::default(),
+    )?;
+    let observed = host.runtime_db().read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &root.state,
+            &selected,
+            &[source.intent.task.key.id.as_str()],
+            &crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
+                recovery_at: None,
+                query: role.selection().clone(),
+                capture: Default::default(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            },
+            &ledger,
+        )
+    })?;
     assert_eq!(
-        selected
-            .output_source(&source.intent.task.key.id)?
-            .unwrap()
-            .message
-            .key
-            .id,
+        observed.head(&fact.locator)?.unwrap().message.key.id,
         "frozen-stop-feedback"
     );
     drop((selected, root, read, role));

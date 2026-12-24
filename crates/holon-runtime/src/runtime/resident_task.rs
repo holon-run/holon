@@ -234,8 +234,6 @@ pub(crate) struct TaskCoverage {
     #[serde(default)]
     pub stop: TaskStopCoverage,
     #[serde(default)]
-    pub output: TaskOutputCoverage,
-    #[serde(default)]
     pub status: TaskStatusProjectionCoverage,
     #[serde(default)]
     pub query: TaskQueryCoverage,
@@ -299,7 +297,6 @@ impl TaskCoverage {
         Self {
             revision: self.revision,
             stop: TaskStopCoverage::default(),
-            output: self.output.clone(),
             status: self.status.clone(),
             query: self.query.clone(),
             running: self.running.clone(),
@@ -426,7 +423,7 @@ impl TaskCoverage {
             .collect()
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TaskCaptureRequest {
     pub include_active: bool,
     pub include_unsettled: bool,
@@ -704,7 +701,6 @@ impl ResidentTaskDomain {
         let coverage = self.domain.coverage();
         let records = self.domain.records();
         coverage.stop.validate(scope, records, &self.stop_records)?;
-        coverage.output.validate(scope, records)?;
         coverage.status.validate(scope, records)?;
         validate_coverage(coverage, records)?;
         Ok(())
@@ -805,10 +801,6 @@ impl ResidentTaskDomain {
                 .collect(),
         };
         coverage
-            .output
-            .heads
-            .retain(|id, _| selected.contains(&TaskKey::new(TaskFamily::Task, id)));
-        coverage
             .status
             .heads
             .retain(|id, _| selected.contains(&TaskKey::new(TaskFamily::Task, id)));
@@ -834,17 +826,6 @@ impl ResidentTaskDomain {
     }
 }
 impl CapturedTasks {
-    pub(crate) fn output_source(&self, task_id: &str) -> Result<Option<&TaskOutputSourceHead>> {
-        let key = TaskKey::new(TaskFamily::Task, task_id);
-        let record = self
-            .lookup(&key)?
-            .ok_or_else(|| TaskReadError::NeedsPreparation(key))?;
-        ensure!(
-            matches!(record.fact, CanonicalTaskFact::Task(_)),
-            "Task output has another family"
-        );
-        self.coverage.output.head(&record.locator)
-    }
     pub(crate) fn result_dependency(
         &self,
         result_id: &str,

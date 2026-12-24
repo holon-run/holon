@@ -521,6 +521,7 @@ impl RuntimeHost {
                     phase: HostRuntimePhase::Open,
                     ever_activated: false,
                     agents: BTreeMap::new(),
+                    constructing: BTreeMap::new(),
                     unloading_mutations: BTreeMap::new(),
                     unloading_exits: BTreeMap::new(),
                     temporary_runtimes: BTreeMap::new(),

@@ -727,7 +727,6 @@ pub(super) fn empty_coverage(revision: u64) -> TaskCoverage {
     TaskCoverage {
         revision,
         stop: TaskStopCoverage::default(),
-        output: TaskOutputCoverage::default(),
         status: Default::default(),
         query: Default::default(),
         running: Default::default(),

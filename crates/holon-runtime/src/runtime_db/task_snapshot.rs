@@ -54,7 +54,8 @@ mod output_read;
 mod output_read_tests;
 pub(in crate::runtime_db) use output_read::TaskOutputReadAuthorization;
 pub(crate) use output_read::{
-    prepare_task_output_input_batch_tx, prepare_task_output_input_recall_tx,
+    observe_authorized_task_output_heads_tx, prepare_task_output_input_batch_tx,
+    prepare_task_output_input_recall_tx, validate_run_once_input_cut_tx,
 };
 pub(in crate::runtime_db) mod monitor_relations;
 #[cfg(holon_lib_test_shard = "b")]
@@ -66,14 +67,12 @@ mod monitor_relations_tests;
 #[path = "task_snapshot/query_relations_tests.rs"]
 mod query_relation_tests;
 mod query_relations;
-mod source_writes;
 mod status_control_source;
 mod status_delegation_source;
 pub(in crate::runtime_db) mod status_metadata;
 mod status_metadata_recovery;
 mod status_observation;
 mod status_upgrade;
-pub(crate) use source_writes::register_task_source_metadata_tx;
 pub(in crate::runtime_db) use status_control_source::register_control_worktree_completion_tx;
 pub(in crate::runtime_db) use status_delegation_source::register_delegation_write_tx;
 pub(in crate::runtime_db) use status_metadata::refresh_task_status_metadata_tx;

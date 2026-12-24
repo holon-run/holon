@@ -240,12 +240,13 @@ impl AgentQuarantines {
         ))
     }
 
+    #[allow(dead_code)]
     pub(super) async fn persist(&self, host: &RuntimeHost) {
         persist_quarantine_snapshot(host, self.snapshot_boot()).await;
     }
 }
 
-async fn persist_quarantine_snapshot(
+pub(super) async fn persist_quarantine_snapshot(
     host: &RuntimeHost,
     snapshot: Option<(String, QuarantineBoot)>,
 ) {
@@ -391,8 +392,8 @@ impl RuntimeHost {
     }
 
     pub async fn publish_quarantine_report(&self) {
-        let registry = self.inner.runtimes.write().await;
-        registry.quarantines.persist(self).await;
+        let snapshot = self.inner.runtimes.read().await.quarantines.snapshot_boot();
+        persist_quarantine_snapshot(self, snapshot).await;
     }
 
     /// Bind the primary serve listener (#4713 listen-first).

@@ -209,6 +209,27 @@ impl RuntimeHost {
                 runtime.instance_agent_id() == scope.agent_id
                     && runtime.instance_incarnation() == scope.identity_incarnation
             };
+            loop {
+                let constructing = {
+                    let registry = self.inner.runtimes.read().await;
+                    registry
+                        .constructing
+                        .get(&scope.agent_id)
+                        .filter(|slot| {
+                            !*slot.completed.borrow()
+                                && slot.incarnation == scope.identity_incarnation
+                        })
+                        .map(|slot| slot.completed.clone())
+                };
+                let Some(mut completed) = constructing else {
+                    break;
+                };
+                while !*completed.borrow_and_update() {
+                    if completed.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
             let (expected, instances) = {
                 let mut registry = self.inner.runtimes.write().await;
                 let count = registry

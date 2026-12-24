@@ -21,7 +21,7 @@ pub(in crate::runtime_db) struct TaskOutputReadAuthorization<'a, 'read, 'tx, 'co
 /// facets and never enters the generic D3 domain or grants writer authority.
 pub(crate) struct TaskOutputInputBatch {
     domain: ResidentInputEvidence,
-    facets: BTreeMap<TaskKey, (TaskFactLocator, BTreeSet<Key>)>,
+    facets: BTreeMap<TaskKey, (TaskFactLocator, Option<TaskOutputSourceHead>, BTreeSet<Key>)>,
     ledger: InputEvidenceBudgetLedger,
     record_limit: usize,
     byte_limit: usize,
@@ -57,8 +57,8 @@ impl TaskOutputInputBatch {
         &mut self,
         task: &TaskFactLocator,
         ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<CapturedInputEvidence> {
-        let (accepted, roots) = self
+    ) -> Result<(Option<TaskOutputSourceHead>, CapturedInputEvidence)> {
+        let (accepted, source_head, roots) = self
             .facets
             .get(&task.key)
             .context("Output batch Task not selected")?;
@@ -67,7 +67,7 @@ impl TaskOutputInputBatch {
             self.ledger.same_ledger(ledger),
             "Output batch crossed its actual SQL ledger"
         );
-        self.domain.capture_for_request(&InputEvidenceLoadRequest {
+        let inputs = self.domain.capture_for_request(&InputEvidenceLoadRequest {
             query: None,
             windows: Vec::new(),
             mandatory_roots: roots.clone(),
@@ -75,12 +75,103 @@ impl TaskOutputInputBatch {
             selected_completion_brief_ids: Default::default(),
             record_limit: self.record_limit,
             byte_limit: self.byte_limit,
-        })
+        })?;
+        Ok((source_head.clone(), inputs))
     }
 }
 
-/// Every target and Source comes from one captured Task publication. The shared
-/// scope and closure are read once in this original transaction.
+/// Ensures a `RunOnceRead` cut cannot stitch an older `CapturedBirthInputs` /
+/// `CapturedTasks` publication with a newer message ACK or prune committed on
+/// another connection after message writes stopped advancing `TaskCoverage.revision`.
+pub(crate) fn validate_run_once_input_cut_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    inputs: &crate::runtime::resident_input_evidence::CapturedBirthInputs,
+) -> Result<()> {
+    if let Some(actual_birth_cursor) =
+        crate::runtime_db::input_evidence_snapshot::native_birth::installed_cursor_tx(tx, scope)?
+    {
+        ensure!(
+            actual_birth_cursor == inputs.query.birth_cursor,
+            "RunOnce Input birth frontier advanced from its original publication (expected {}, actual {})",
+            inputs.query.birth_cursor,
+            actual_birth_cursor
+        );
+    }
+    for record in &inputs.records {
+        ensure!(
+            record.locator.scope == *scope
+                && crate::runtime_db::input_evidence_snapshot::canonical_input::prune_revision_on(
+                    tx,
+                    scope,
+                    &record.locator.key,
+                )?
+                .is_none()
+                && crate::runtime_db::input_evidence_snapshot::canonical_input::revision_on(
+                    tx,
+                    scope,
+                    &record.locator.key,
+                )? == Some(record.locator.revision),
+            "RunOnce Input record changed or was pruned after its original publication"
+        );
+    }
+    Ok(())
+}
+
+/// Read-time metadata-only output-head observation in the same snapshot as the
+/// validated Task records.
+pub(crate) fn observe_authorized_task_output_heads_tx(
+    tx: &Transaction<'_>,
+    expected_state: &AgentState,
+    tasks: &CapturedTasks,
+    ids: &[&str],
+    request: &TaskDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+) -> Result<TaskOutputCoverage> {
+    let Some(first) = ids.first() else {
+        return Ok(TaskOutputCoverage {
+            window: Some(crate::runtime::resident_task::TaskOutputWindowObservation {
+                message_ids: Vec::new(),
+                is_exhaustive: true,
+            }),
+            heads: BTreeMap::new(),
+        });
+    };
+    let first_key = TaskKey::new(TaskFamily::Task, *first);
+    let first_task = tasks
+        .lookup(&first_key)?
+        .context("Output head Task absent")?;
+    let mut read = super::qualified_input_read::prepare_task_input_read_base_tx(
+        tx,
+        &tasks.scope,
+        expected_state,
+        tasks.revision,
+        &first_key,
+        Some(first_task),
+        None,
+        request,
+        ledger,
+    )?;
+    let mut locators = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        let key = TaskKey::new(TaskFamily::Task, *id);
+        let task = tasks.lookup(&key)?.context("Output head Task absent")?;
+        if index != 0 {
+            read.validate_target(tx, &key, Some(task))?;
+        }
+        locators.push(&task.locator);
+    }
+    let actual = query_sources::observe_output_heads_tx(tx, &tasks.scope, &locators)?;
+    for locator in &locators {
+        if let Some(source) = actual.head(locator)? {
+            require_output_source(tx, &tasks.scope, source)?;
+        }
+    }
+    Ok(actual)
+}
+
+/// Every target, Source head, and Input body comes from one consistent read
+/// snapshot. The shared scope and closure are read once in this transaction.
 pub(crate) fn prepare_task_output_input_batch_tx(
     tx: &Transaction<'_>,
     expected_state: &AgentState,
@@ -103,25 +194,32 @@ pub(crate) fn prepare_task_output_input_batch_tx(
         tasks.revision,
         &first_key,
         Some(first_task),
-        tasks.output_source(first)?,
+        None,
         request,
         ledger,
     )?;
+    let mut validated_tasks = Vec::with_capacity(ids.len());
     let mut locators = Vec::with_capacity(ids.len());
-    let mut facets = BTreeMap::new();
-    let mut roots = BTreeSet::new();
-    let mut sources = Vec::new();
     for (index, id) in ids.iter().enumerate() {
         let key = TaskKey::new(TaskFamily::Task, *id);
         let task = tasks.lookup(&key)?.context("Output batch Task absent")?;
         if index != 0 {
             read.validate_target(tx, &key, Some(task))?;
         }
+        locators.push(&task.locator);
+        validated_tasks.push((key, task));
+    }
+    let actual = query_sources::observe_output_heads_tx(tx, &tasks.scope, &locators)?;
+    let mut facets = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    let mut source_locators = Vec::new();
+    for (key, task) in validated_tasks {
         let mut selected = BTreeSet::new();
-        if let Some(source) = tasks.output_source(id)? {
+        let observed_source = actual.head(&task.locator)?.cloned();
+        if let Some(source) = &observed_source {
             require_output_source(tx, &tasks.scope, source)?;
             selected.insert(source.message.key.clone());
-            sources.push(&source.message);
+            source_locators.push(source.message.clone());
         }
         let CanonicalTaskFact::Task(body) = &task.fact else {
             anyhow::bail!("Output batch target is not a Task");
@@ -136,17 +234,9 @@ pub(crate) fn prepare_task_output_input_batch_tx(
             );
         }
         roots.extend(selected.iter().cloned());
-        facets.insert(key, (task.locator.clone(), selected));
-        locators.push(&task.locator);
+        facets.insert(key, (task.locator.clone(), observed_source, selected));
     }
-    let actual = query_sources::observe_output_heads_tx(tx, &tasks.scope, &locators)?;
-    for id in ids {
-        ensure!(
-            actual.heads.get(*id).and_then(|head| head.source.as_ref())
-                == tasks.output_source(id)?,
-            "Task output Source advanced from its original observation"
-        );
-    }
+    let sources = source_locators.iter().collect();
     let mut authorization = TaskOutputReadAuthorization {
         read: &mut read,
         task: None,
@@ -213,16 +303,16 @@ impl<'a, 'tx, 'conn> TaskOutputReadAuthorization<'a, '_, 'tx, 'conn> {
     }
 }
 
-/// Called with the held owner and the exact captured Task + Source observation.
+/// Read-time single-task output recall in one snapshot transaction.
 pub(crate) fn prepare_task_output_input_recall_tx(
     tx: &Transaction<'_>,
     expected_state: &AgentState,
     revision: u64,
     task: &QualifiedTaskFact,
-    source: Option<&TaskOutputSourceHead>,
+    expected_source: Option<Option<&TaskOutputSourceHead>>,
     request: &TaskDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-) -> Result<TaskOutputInputRecall> {
+) -> Result<(Option<TaskOutputSourceHead>, TaskOutputInputRecall)> {
     let scope = &task.locator.scope;
     ensure!(
         task.locator.key.family == TaskFamily::Task && expected_state.id == scope.agent_id,
@@ -235,24 +325,30 @@ pub(crate) fn prepare_task_output_input_recall_tx(
         revision,
         &task.locator.key,
         Some(task),
-        source,
+        None,
         request,
         ledger,
     )?;
-    if let Some(source) = source {
+    let actual_output = query_sources::observe_output_heads_tx(tx, scope, &[&task.locator])?;
+    let observed_source = actual_output.head(&task.locator)?.cloned();
+    if let Some(expected) = expected_source {
+        if let Some(expected) = expected {
+            require_output_source(tx, scope, expected)?;
+        }
+        ensure!(
+            observed_source.as_ref() == expected,
+            "Task output Source advanced from its original observation"
+        );
+    }
+    if let Some(source) = &observed_source {
         require_output_source(tx, scope, source)?;
     }
-    let actual_output = query_sources::observe_output_heads_tx(tx, scope, &[&task.locator])?;
-    ensure!(
-        actual_output
-            .heads
-            .get(&task.locator.key.id)
-            .and_then(|head| head.source.as_ref())
-            == source,
-        "Task output Source advanced from its original observation"
-    );
     let mut roots = BTreeSet::new();
-    roots.extend(source.map(|head| head.message.key.clone()));
+    roots.extend(
+        observed_source
+            .as_ref()
+            .map(|head| head.message.key.clone()),
+    );
     let CanonicalTaskFact::Task(current) = &task.fact else {
         unreachable!()
     };
@@ -266,11 +362,16 @@ pub(crate) fn prepare_task_output_input_recall_tx(
                 .map(|id| Key::new(Family::Message, id)),
         );
     }
+    let sources = observed_source
+        .as_ref()
+        .map(|head| &head.message)
+        .into_iter()
+        .collect();
     let mut authorization = TaskOutputReadAuthorization {
         read: &mut read,
         task: Some(&task.locator),
         roots,
-        sources: source.map(|head| &head.message).into_iter().collect(),
+        sources,
     };
     let recall = super::super::input_evidence_snapshot::prepare_authorized_task_output_inputs_tx(
         tx,
@@ -278,5 +379,5 @@ pub(crate) fn prepare_task_output_input_recall_tx(
         request.record_limit,
         request.byte_limit,
     )?;
-    Ok(recall.with_ledger(ledger.clone()))
+    Ok((observed_source, recall.with_ledger(ledger.clone())))
 }

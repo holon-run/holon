@@ -289,26 +289,12 @@ async fn prepare_history_request(
     mutation.prepare_owner_task_request(request).await?;
     let captured = mutation.capture_tasks(request)?;
     assert_eq!(captured.coverage.terminal.limit, OUTPUT_TASKS);
-    assert_eq!(captured.coverage.output.heads.len(), OUTPUT_TASKS + 1);
-    for index in 0..OUTPUT_TASKS {
-        assert!(captured
-            .coverage
-            .output
-            .heads
-            .contains_key(&format!("fixture-output-{index:03}")));
-    }
-    assert!(captured.coverage.output.heads[HISTORY_COMMAND_TASK]
-        .source
-        .is_none());
-    let source = captured.coverage.output.heads["fixture-output-000"]
-        .source
-        .as_ref()
-        .context("fixture output source missing")?;
-    assert_eq!(source.message.key.id, "history-00000000");
-    assert_eq!(
-        source.availability,
-        crate::runtime::resident_task::TaskOutputSourceAvailability::MissingVersion
-    );
+    assert!(captured
+        .lookup(&crate::runtime::resident_task::TaskKey::new(
+            crate::runtime::resident_task::TaskFamily::Task,
+            HISTORY_COMMAND_TASK,
+        ))?
+        .is_some());
     Ok(())
 }
 

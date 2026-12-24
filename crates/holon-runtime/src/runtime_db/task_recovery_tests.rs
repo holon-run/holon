@@ -826,7 +826,25 @@ fn joint_current_recovery_keeps_all_live_births_and_reply_roles_without_old_inpu
                 .get("explicit-empty-reply"),
             Some(&BTreeSet::new())
         );
-        assert!(captured.output_source("recovery-born-129")?.is_none());
+        let fact_129 = captured
+            .lookup(&TaskKey::new(TaskFamily::Task, "recovery-born-129"))?
+            .unwrap();
+        let output_heads =
+            crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+                tx,
+                &state,
+                &captured,
+                &["recovery-born-129"],
+                &crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
+                    recovery_at: None,
+                    query: query.clone(),
+                    capture: TaskCaptureRequest::current(),
+                    record_limit: 4096,
+                    byte_limit: 4 * 1024 * 1024,
+                },
+                &budget,
+            )?;
+        assert!(output_heads.head(&fact_129.locator)?.is_none());
         drop((captured, prepared));
         let cold =
             crate::runtime_db::input_preparation::prepare_original_input_recovery_with_work_tx(

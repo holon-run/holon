@@ -44,9 +44,15 @@ runtime storage on a blocking worker. Retained-claims bootstrap loads its initia
 execution-protocol snapshot through asynchronous reader admission with the same
 acquisition deadline. A read failure propagates before recovery mutations or
 ACKs; subsequent preparation and recovery ordering remain unchanged.
-A host-owned cold-activation task retains
-the handoff and registry guards through construction and registration, even when
-the requester is cancelled: construction can write storage. Temporary runtime
+A host-owned cold-activation task retains the per-agent activation gate,
+the bootstrap handoff guard, and an explicit per-agent `constructing` registry
+slot through construction and registration, even when the requester is
+cancelled: construction can write storage, while the global `runtimes` write
+lock is held only for short synchronous pre-admission and post-construction
+registration checks (revalidating open admission, active incarnation, slot,
+quarantine, and retiring-process budget before starting the runtime loop) so
+peer read projections never stall behind blocking storage construction, and
+drain/deletion fences await any matching `constructing` slot. Temporary runtime
 handoff owns a cleanup guard, so cancellation also stops the unclaimed runtime
 and archives its ephemeral identity.
 A delivery monitor validates identity once, then retains that identity

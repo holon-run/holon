@@ -356,6 +356,16 @@ impl CommittedInputQueryAdvance {
     }
 }
 
+pub(in crate::runtime_db) fn installed_cursor_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<Option<u64>> {
+    if !installed(tx)? {
+        return Ok(None);
+    }
+    Ok(Some(cursor_tx(tx, scope)?.unwrap_or(0)))
+}
+
 pub(super) fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
     Ok(tx
         .query_row(

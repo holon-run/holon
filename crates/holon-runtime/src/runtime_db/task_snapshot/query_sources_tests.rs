@@ -211,16 +211,37 @@ fn output_window_orders_201_canonical_message_acks_and_ignores_unpublished_tail(
             }
         }
 
-        let capture = || -> Result<CapturedTasks> {
-            super::super::loader::prepare_task_output_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
-                .require_current()?.resident.capture(&request().capture)
+        let observe_authorized = || -> Result<(CapturedTasks, TaskOutputCoverage)> {
+            let current = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
+                tx,
+                &scope(),
+                &request(),
+                &ledger,
+            )?
+            .require_current()?;
+            let captured = current.resident.capture(&request().capture)?;
+            let heads = super::super::observe_authorized_task_output_heads_tx(
+                tx,
+                current.facts.state.as_ref().unwrap(),
+                &captured,
+                &["output-task"],
+                &request(),
+                &ledger,
+            )?;
+            Ok((captured, heads))
         };
-        let before = capture()?;
+        let (_, before_heads) = observe_authorized()?;
         let raw = message_envelope("unpublished-tail", MessageKind::TaskResult, task_origin(), Some("output-task"));
         append_message_tx(tx, &raw)?;
-        let after = capture()?;
-        assert_eq!(after.coverage.output, before.coverage.output);
-        assert_eq!(after.output_source("output-task")?.unwrap().message.key.id, "recent-other");
+        let (after, after_heads) = observe_authorized()?;
+        assert_eq!(after_heads, before_heads);
+        let fact = after
+            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+            .unwrap();
+        assert_eq!(
+            after_heads.head(&fact.locator)?.unwrap().message.key.id,
+            "recent-other"
+        );
         assert_eq!(after.records.len(), 1, "Output selection does not retain Message bodies in Task capture");
         let (published_count, raw_revision): (u64, Option<u64>) = tx.query_row(
             "SELECT (SELECT count(*) FROM messages WHERE agent_id=?1 AND identity_incarnation=?2 AND input_evidence_revision>0),
@@ -273,305 +294,93 @@ fn output_source_scalar_budget_precedes_corrupt_locator_decode_and_releases_guar
     })
 }
 
-fn actual_message_delta(
-    tx: &Transaction<'_>,
-    id: &str,
-) -> Result<crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta> {
-    let actual = crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope().agent_id)
-        .message_by_id(id)?
-        .context("actual source Message missing")?;
-    register_committed_input_evidence_tx(tx, &scope(), &[CanonicalInputEvidence::Message(actual)])
-}
-
 #[test]
-fn prepared_output_heads_metadata_only_source_ack_preserves_task_arc_and_exact_capture(
-) -> Result<()> {
+fn historical_output_source_explain_uses_v131_partial_expression_index() -> Result<()> {
     let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let initial = db
-        .transaction(|tx| {
-            task_locator(tx)?;
-            super::super::loader::prepare_task_output_snapshot_with_budget_tx(
-                tx,
-                &scope(),
-                &request(),
-                &ledger,
-            )?
-            .require_current()
-        })?
-        .resident;
-    let selected = initial.capture(&request().capture)?;
-    assert!(selected.output_source("output-task")?.is_none());
-    let original = selected
-        .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
-        .unwrap()
-        .clone();
-    drop(selected);
-    let delta = db.transaction(|tx| {
-        message(
-            tx,
-            "actual-result-head",
-            MessageKind::TaskResult,
-            MessageOrigin::Task {
-                task_id: "original-origin".into(),
-            },
-            Some("output-task"),
-            None,
-        )?;
-        let input = actual_message_delta(tx, "actual-result-head")?;
-        super::super::register_task_source_metadata_tx(
-            tx,
-            &scope(),
-            &input,
-            &request(),
-            &ledger,
-            None,
-        )?
-        .context("metadata advance missing")
-    })?;
-    assert!(delta.records.is_empty() && delta.stop_records.is_empty());
-    assert_eq!(delta.revision, delta.base_revision + 1);
-    let next = initial.with_committed(&delta)?;
-    let capture = next.capture(&request().capture)?;
-    assert_eq!(
-        capture
-            .output_source("output-task")?
-            .unwrap()
-            .message
-            .key
-            .id,
-        "actual-result-head"
-    );
-    assert!(Arc::ptr_eq(
-        &original,
-        capture
-            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
-            .unwrap()
-    ));
-    assert_eq!(
-        capture.records.len(),
-        1,
-        "source Message body is not held by Task capture"
-    );
-    let empty = next.capture(&TaskCaptureRequest {
-        include_active: false,
-        include_unsettled: false,
-        terminal_limit: 0,
-        recovery_source_ids: BTreeSet::new(),
-        required_keys: BTreeSet::new(),
-    })?;
-    assert!(empty.records.is_empty() && empty.coverage.output.heads.is_empty());
-    assert!(
-        empty.output_source("output-task").is_err(),
-        "unselected head cannot claim a body"
-    );
-    let weak = Arc::downgrade(&original);
-    drop((original, initial, next, capture, delta));
-    assert!(
-        weak.upgrade().is_none(),
-        "metadata-only empty capture has no Task/root backref"
-    );
-    drop(empty);
-    Ok(())
-}
-
-#[test]
-fn task_writer_refreshes_observed_output_head_at_one_revision_without_reloading_message(
-) -> Result<()> {
-    let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
-        task_locator(tx)?;
-        message(
-            tx,
-            "writer-source",
-            MessageKind::TaskResult,
-            MessageOrigin::Task {
-                task_id: "original".into(),
-            },
-            Some("output-task"),
-            None,
-        )?;
-        let before = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
-            tx,
-            &scope(),
-            &request(),
-            &ledger,
-        )?
-        .require_current()?
-        .resident;
-        let mut completed = task("output-task", crate::types::TaskStatus::Completed);
-        completed.updated_at += chrono::Duration::seconds(1);
-        let keys = BTreeSet::from([TaskKey::new(TaskFamily::Task, &completed.id)]);
-        let proof = prepare_task_write_tx(tx, &scope(), &keys)?;
-        repositories::upsert_task_tx(tx, &completed)?;
-        let final_state =
-            crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope().agent_id)
-                .scope_facts()?
-                .state
-                .unwrap();
-        let ack = register_task_writes_with_budget_tx(
-            tx,
-            &proof,
-            &keys,
-            &final_state,
-            &request(),
-            &ledger,
-        )?;
-        assert_eq!(ack.delta.revision, before.coverage().revision + 1);
-        let next = before.with_committed(&ack.delta)?;
-        let capture = next.capture(&request().capture)?;
-        let record = capture
-            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
-            .unwrap();
-        assert_eq!(
-            capture.coverage.output.heads["output-task"].task,
-            record.locator
-        );
-        assert_eq!(
-            capture
-                .output_source("output-task")?
-                .unwrap()
-                .message
-                .key
-                .id,
-            "writer-source"
+        let mut stmt = tx.prepare(&format!(
+            "EXPLAIN QUERY PLAN
+             SELECT m.evidence_id FROM messages m
+             WHERE {OWNED_MESSAGE} AND ({TASK_SOURCE_ID}) IS NOT NULL
+               AND ({TASK_SOURCE_ID})=?3 AND (m.kind='task_result')=?4
+             ORDER BY m.message_seq DESC,m.created_at DESC,m.message_id DESC,m.evidence_id ASC
+             LIMIT 1"
+        ))?;
+        let details = stmt
+            .query_map(
+                params![
+                    scope().agent_id,
+                    scope().identity_incarnation,
+                    "output-task",
+                    true
+                ],
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join(" | ");
+        assert!(
+            details.contains("idx_messages_task_output_source"),
+            "expected v131 partial expression index in EXPLAIN QUERY PLAN, got: {details}"
         );
         Ok(())
     })
 }
 
 #[test]
-fn ordinary_task_preparation_maintains_output_metadata_without_adopting_raw_tail() -> Result<()> {
+fn task_coverage_wire_format_is_forward_and_rollback_compatible_without_output_field() -> Result<()>
+{
+    #[derive(serde::Deserialize)]
+    struct LegacyRollbackTaskCoverage {
+        revision: u64,
+        #[serde(default)]
+        output: TaskOutputCoverage,
+    }
+
     let (_dir, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
         task_locator(tx)?;
-        let raw = MessageEnvelope::new(
-            &scope().agent_id,
-            MessageKind::SystemTick,
-            MessageOrigin::System {
-                subsystem: "unreceived".into(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Normal,
-            MessageBody::Text { text: "raw".into() },
-        );
-        append_message_tx(tx, &raw)?;
-        let ordinary =
+        let current =
             prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
                 .require_current()?;
-        let ordinary_capture = ordinary.resident.capture(&request().capture)?;
-        assert!(ordinary_capture.output_source("output-task")?.is_none());
-        assert!(ordinary_capture
-            .coverage
-            .output
-            .window
-            .as_ref()
-            .unwrap()
-            .message_ids
-            .is_empty());
-        let output = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
-            tx,
-            &scope(),
-            &request(),
-            &ledger,
-        )?
-        .require_current()?
-        .resident;
-        let selected = output.capture(&request().capture)?;
-        assert!(selected.output_source("output-task")?.is_none());
-        assert!(
-            selected
-                .coverage
-                .output
-                .window
-                .unwrap()
-                .message_ids
-                .is_empty(),
-            "raw unreceived canonical history cannot enter the accepted window"
-        );
-        let revision: Option<u64> = tx.query_row(
-            "SELECT input_evidence_revision FROM messages WHERE evidence_id=?1",
-            [&raw.id],
+        let new_json: String = tx.query_row(
+            "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1",
+            [scope().agent_id],
             |row| row.get(0),
         )?;
-        assert_eq!(revision, None, "named Output never publishes a raw tail");
+        assert!(
+            !serde_json::from_str::<serde_json::Value>(&new_json)?
+                .as_object()
+                .unwrap()
+                .contains_key("output"),
+            "new TaskCoverage stops persisting eager output heads"
+        );
+        // Rollback check: pre-#5837 binary had `#[serde(default)] pub output: TaskOutputCoverage`.
+        let rolled_back: LegacyRollbackTaskCoverage = serde_json::from_str(&new_json)?;
+        assert_eq!(rolled_back.revision, current.resident.coverage().revision);
+        assert!(rolled_back.output.window.is_none() && rolled_back.output.heads.is_empty());
+        let records_map = current
+            .resident
+            .selected_install_records()
+            .into_iter()
+            .map(|r| (r.locator.key.clone(), r))
+            .collect();
+        rolled_back.output.validate(&scope(), &records_map)?;
+
+        // Forward upgrade check: old `coverage_json` with `"output": {...}` decodes cleanly.
+        let mut with_legacy_output: serde_json::Value = serde_json::from_str(&new_json)?;
+        with_legacy_output["output"] = serde_json::json!({
+            "window": {"message_ids": ["legacy-msg"], "is_exhaustive": true},
+            "heads": {}
+        });
+        tx.execute(
+            "UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2",
+            params![with_legacy_output.to_string(), scope().agent_id],
+        )?;
+        let reloaded = super::super::loader::current_coverage(tx, &scope())?.unwrap();
+        assert_eq!(&reloaded, current.resident.coverage());
         Ok(())
     })
-}
-
-#[test]
-fn source_metadata_budget_precedes_corrupt_coverage_decode_and_original_transaction_rolls_back(
-) -> Result<()> {
-    let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let before = db.transaction(|tx| {
-        task_locator(tx)?;
-        let before = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
-            tx,
-            &scope(),
-            &request(),
-            &ledger,
-        )?
-        .require_current()?
-        .resident
-        .coverage()
-        .clone();
-        Ok(before)
-    })?;
-    let error = db
-        .transaction(|tx| {
-            message(
-                tx,
-                "rolled-back-source",
-                MessageKind::TaskResult,
-                MessageOrigin::Task {
-                    task_id: "original".into(),
-                },
-                Some("output-task"),
-                None,
-            )?;
-            let input = actual_message_delta(tx, "rolled-back-source")?;
-            tx.execute(
-                "UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2",
-                params!["x".repeat(16384), scope().agent_id],
-            )?;
-            let mut limited = request();
-            limited.byte_limit = 1024;
-            super::super::register_task_source_metadata_tx(
-                tx,
-                &scope(),
-                &input,
-                &limited,
-                &ledger,
-                None,
-            )?;
-            Ok(())
-        })
-        .err()
-        .context("corrupt oversized metadata accepted")?;
-    assert!(!matches!(
-        error.downcast_ref::<TaskSnapshotError>(),
-        Some(TaskSnapshotError::ResourceExhausted(_))
-    ));
-    db.transaction(|tx| {
-        assert_eq!(
-            super::super::loader::current_coverage(tx, &scope())?.unwrap(),
-            before
-        );
-        let body: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM messages WHERE evidence_id='rolled-back-source'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            body, 0,
-            "rollback must remove the canonical Message and its publication"
-        );
-        Ok(())
-    })?;
-    Ok(())
 }
 
 fn source_ack_work_request() -> crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
@@ -619,149 +428,31 @@ fn prepared_source_for_task(
 }
 
 #[test]
-fn original_source_ack_invalidates_reader_candidate_even_for_an_unselected_task() -> Result<()> {
+fn standalone_source_ack_does_not_advance_task_revision_or_invalidate_task_reader_candidate(
+) -> Result<()> {
     use crate::runtime_db::transitions::InputMutationExecution;
 
-    for selected in [true, false] {
-        let (_dir, db) = fresh()?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let mut task_request = request();
-        task_request.capture.terminal_limit = 0;
-        let source_task = if selected {
-            "output-task"
-        } else {
-            "unselected-terminal-task"
-        };
-        let source_key = TaskKey::new(TaskFamily::Task, source_task);
-        let before = db.transaction(|tx| {
-            task_locator(tx)?;
-            if !selected {
-                let keys = BTreeSet::from([source_key.clone()]);
-                let proof = prepare_task_write_tx(tx, &scope(), &keys)?;
-                repositories::upsert_task_tx(
-                    tx,
-                    &task(source_task, crate::types::TaskStatus::Completed),
-                )?;
-                register_task_writes_tx(
-                    tx,
-                    &proof,
-                    &keys,
-                    &crate::types::AgentState::new(&scope().agent_id),
-                    &task_request,
-                )?;
-            }
-            Ok(
-                super::super::loader::prepare_task_output_snapshot_with_budget_tx(
-                    tx,
-                    &scope(),
-                    &task_request,
-                    &ledger,
-                )?
-                .require_current()?
-                .resident,
-            )
-        })?;
-        assert_eq!(
-            before.coverage().observations.contains_key(&source_key),
-            selected
-        );
-        let candidate = db
-            .read_for_preparation(|tx| {
-                prepare_task_candidate_tx(
-                    tx,
-                    &scope(),
-                    &crate::types::AgentState::new(&scope().agent_id),
-                    &task_request,
-                    &ledger,
-                )
-            })?
-            .context("reader candidate missing")?;
-        let prepared = prepared_source_for_task(
-            "candidate-racing-source",
-            "candidate-source-ack",
-            source_task,
-        )?;
-        let InputMutationExecution::Committed { value: ack, .. } = db
-            .evidence()
-            .commit_prepared_input_evidence_with_task_budget(
-                &prepared,
-                &source_ack_work_request(),
-                &task_request,
-                &ledger,
-                None,
-                None,
-            )?
-        else {
-            panic!("original Source ACK must commit")
-        };
-        let delta = ack.task_delta.as_ref().context("metadata delta missing")?;
-        assert!(delta.records.is_empty() && delta.stop_records.is_empty());
-        assert_eq!(delta.base_revision, before.coverage().revision);
-        assert_eq!(delta.revision, before.coverage().revision + 1);
-        assert_ne!(
-            delta.coverage.output.window,
-            before.coverage().output.window
-        );
-        assert_eq!(
-            delta.coverage.output.heads.contains_key(source_task),
-            selected,
-            "an unselected Task changes the scope window without acquiring a head"
-        );
-        let error = db
-            .transaction_once(|tx| commit_task_candidate_tx(tx, &scope(), candidate))
-            .unwrap_err();
-        assert_eq!(
-            error
-                .downcast_ref::<TaskPreparationCandidateStale>()
-                .map(|stale| stale.0),
-            Some("base revision"),
-            "original Source ACK must invalidate the old reader: {error:#}"
-        );
-        let candidate = db
-            .read_for_preparation(|tx| {
-                prepare_task_candidate_tx(
-                    tx,
-                    &scope(),
-                    &crate::types::AgentState::new(&scope().agent_id),
-                    &task_request,
-                    &ledger,
-                )
-            })?
-            .context("refreshed candidate missing")?;
-        let refreshed =
-            db.transaction_once(|tx| commit_task_candidate_tx(tx, &scope(), candidate))?;
-        assert_eq!(
-            refreshed.coverage().output.window,
-            delta.coverage.output.window
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_replay() -> Result<()>
-{
-    use crate::runtime_db::transitions::InputMutationExecution;
     let (_dir, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let before = db.transaction(|tx| {
         task_locator(tx)?;
         Ok(
-            super::super::loader::prepare_task_output_snapshot_with_budget_tx(
-                tx,
-                &scope(),
-                &request(),
-                &ledger,
-            )?
-            .require_current()?
-            .resident,
+            prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
+                .require_current()?
+                .resident,
         )
     })?;
-    let original_capture = before.capture(&request().capture)?;
-    let original = original_capture
-        .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
-        .unwrap()
-        .clone();
+    let candidate = db
+        .read_for_preparation(|tx| {
+            prepare_task_candidate_tx(
+                tx,
+                &scope(),
+                &crate::types::AgentState::new(&scope().agent_id),
+                &request(),
+                &ledger,
+            )
+        })?
+        .context("reader candidate missing")?;
     let prepared = prepared_source("standalone-source", "original-source-command")?;
     let InputMutationExecution::Committed {
         value: ack,
@@ -779,30 +470,46 @@ fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_re
     else {
         panic!("first actual Source ACK must commit")
     };
-    let delta = ack
-        .task_delta
-        .as_ref()
-        .context("Source ACK omitted observed Task heads")?;
-    assert!(delta.records.is_empty() && delta.stop_records.is_empty());
-    assert_eq!(delta.revision, before.coverage().revision + 1);
-    let after = before.with_committed(delta)?;
-    let captured = after.capture(&request().capture)?;
-    assert!(Arc::ptr_eq(
-        &original,
-        captured
-            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
-            .unwrap()
-    ));
+    assert!(
+        ack.task_delta.is_none(),
+        "Message-only ACK no longer rewrites TaskCoverage inside the writer lock"
+    );
     assert_eq!(
-        captured
-            .output_source("output-task")?
-            .unwrap()
-            .message
-            .key
-            .id,
+        db.transaction(
+            |tx| Ok(super::super::loader::current_coverage(tx, &scope())?
+                .unwrap()
+                .revision)
+        )?,
+        before.coverage().revision
+    );
+    // Candidate prepared before Message-only ACK commits without wasted retry.
+    let committed_candidate =
+        db.transaction_once(|tx| commit_task_candidate_tx(tx, &scope(), candidate))?;
+    assert_eq!(
+        committed_candidate.coverage().revision,
+        before.coverage().revision
+    );
+    // Read-time output observation sees the newly ACKed source immediately in one snapshot.
+    let captured = committed_candidate.capture(&request().capture)?;
+    let fact = captured
+        .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+        .unwrap();
+    let observed = db.read_for_preparation(|tx| {
+        super::super::observe_authorized_task_output_heads_tx(
+            tx,
+            &crate::types::AgentState::new(&scope().agent_id),
+            &captured,
+            &["output-task"],
+            &request(),
+            &ledger,
+        )
+    })?;
+    assert_eq!(
+        observed.head(&fact.locator)?.unwrap().message.key.id,
         "standalone-source"
     );
-    let revision = delta.revision;
+
+    // Idempotent replay also leaves TaskCoverage untouched.
     let InputMutationExecution::Committed {
         value: replay,
         receipt: replay_receipt,
@@ -821,31 +528,7 @@ fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_re
     };
     assert!(!replay_receipt.outcome.applied);
     assert_eq!(replay_receipt.outcome.result, receipt.outcome.result);
-    assert_eq!(
-        db.transaction(|tx| Ok(tx.query_row(
-            "SELECT COUNT(*) FROM input_mutation_receipts",
-            [],
-            |row| row.get::<_, u64>(0),
-        )?))?,
-        0
-    );
-    // Receiptless re-acknowledgement advances the canonical Message evidence
-    // revision, so Task coverage refreshes without publishing new Task records.
-    let replayed_delta = replay
-        .task_delta
-        .as_ref()
-        .context("receiptless Source ACK re-commit omitted Task coverage delta")?;
-    assert!(replayed_delta.records.is_empty() && replayed_delta.stop_records.is_empty());
-    assert_eq!(replayed_delta.revision, revision + 1);
-    assert_eq!(
-        db.transaction(
-            |tx| Ok(super::super::loader::current_coverage(tx, &scope())?
-                .unwrap()
-                .revision)
-        )?,
-        revision + 1
-    );
-    drop((ack, before, after, captured, original, original_capture));
+    assert!(replay.task_delta.is_none());
     Ok(())
 }
 
@@ -962,27 +645,35 @@ fn first_non_task_ack_only_uses_the_canonical_readback_before_or_after_output_pr
                 Some("output-task"),
             );
             let (mut draft, _) = append_message_tx(tx, &draft)?;
-            let capture = || -> Result<CapturedTasks> {
-                super::super::loader::prepare_task_output_snapshot_with_budget_tx(
+            let observe_current = || -> Result<(CapturedTasks, TaskOutputCoverage)> {
+                let current = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
                     tx,
                     &scope(),
                     &request(),
                     &ledger,
                 )?
-                .require_current()?
-                .resident
-                .capture(&request().capture)
+                .require_current()?;
+                let captured = current.resident.capture(&request().capture)?;
+                let heads = super::super::observe_authorized_task_output_heads_tx(
+                    tx,
+                    current.facts.state.as_ref().unwrap(),
+                    &captured,
+                    &["output-task"],
+                    &request(),
+                    &ledger,
+                )?;
+                Ok((captured, heads))
             };
             if prepare_first {
-                let before = capture()?;
+                let (before, before_heads) = observe_current()?;
+                let fact = before
+                    .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+                    .unwrap();
                 assert_eq!(
-                    before.output_source("output-task")?.unwrap().message.key.id,
+                    before_heads.head(&fact.locator)?.unwrap().message.key.id,
                     "accepted-other"
                 );
-                assert_eq!(
-                    before.coverage.output.window.unwrap().message_ids,
-                    ["accepted-other"]
-                );
+                assert_eq!(before_heads.window.unwrap().message_ids, ["accepted-other"]);
             }
             // The first ACK can only publish the final readback of an unpublished draft.
             draft.kind = MessageKind::SystemTick;
@@ -998,12 +689,15 @@ fn first_non_task_ack_only_uses_the_canonical_readback_before_or_after_output_pr
                 &[CanonicalInputEvidence::Message(committed)],
             )?;
             for _ in 0..2 {
-                let current = capture()?;
-                let head = current.output_source("output-task")?.unwrap();
+                let (current, current_heads) = observe_current()?;
+                let fact = current
+                    .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+                    .unwrap();
+                let head = current_heads.head(&fact.locator)?.unwrap();
                 assert_eq!(head.message.key.id, "accepted-other");
                 assert_eq!(head.availability, TaskOutputSourceAvailability::Present);
                 assert_eq!(
-                    current.coverage.output.window.unwrap().message_ids,
+                    current_heads.window.unwrap().message_ids,
                     ["not-yet-published", "accepted-other"]
                 );
             }
@@ -1014,120 +708,29 @@ fn first_non_task_ack_only_uses_the_canonical_readback_before_or_after_output_pr
 }
 
 #[test]
-fn current_policy_keeps_task_output_heads_through_original_task_and_source_acks_without_body_sql(
-) -> Result<()> {
-    use crate::runtime_db::transitions::InputMutationExecution;
-    let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let before = db.transaction(|tx| {
-        task_locator(tx)?;
-        Ok(
-            prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
-                .require_current()?
-                .resident,
-        )
-    })?;
-    assert!(before
-        .capture(&request().capture)?
-        .output_source("output-task")?
-        .is_none());
-    let prepared = prepared_source("current-output-source", "current-output-source-ack")?;
-    let InputMutationExecution::Committed { value: ack, .. } = db
-        .evidence()
-        .commit_prepared_input_evidence_with_task_budget(
-            &prepared,
-            &source_ack_work_request(),
-            &request(),
-            &ledger,
-            None,
-            None,
-        )?
-    else {
-        panic!("actual source ACK must commit")
-    };
-    let after_source = before.with_committed(
-        ack.task_delta
-            .as_ref()
-            .context("current Source ACK omitted Task metadata")?,
-    )?;
-    assert_eq!(
-        after_source
-            .capture(&request().capture)?
-            .output_source("output-task")?
-            .unwrap()
-            .message
-            .key
-            .id,
-        "current-output-source"
-    );
-    let task_ack = db.transaction(|tx| {
-        let keys = BTreeSet::from([TaskKey::new(TaskFamily::Task, "output-task")]);
-        let proof = prepare_task_write_tx(tx, &scope(), &keys)?;
-        let mut changed = repositories::decode_task_payload(&tx.query_row(
-            "SELECT payload_json FROM tasks WHERE task_id='output-task'",
-            [],
-            |row| row.get::<_, String>(0),
-        )?)?;
-        changed.status = crate::types::TaskStatus::Completed;
-        changed.updated_at += chrono::Duration::seconds(1);
-        repositories::upsert_task_tx(tx, &changed)?;
-        let state =
-            crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope().agent_id)
-                .scope_facts()?
-                .state
-                .context("actual final State missing")?;
-        register_task_writes_with_budget_tx(tx, &proof, &keys, &state, &request(), &ledger)
-    })?;
-    let current = after_source.with_committed(&task_ack.delta)?;
-    assert_eq!(
-        task_ack.delta.revision,
-        after_source.coverage().revision + 1
-    );
-    db.transaction(|tx| {
-        tx.execute_batch(
-            "DROP TABLE task_result_settlements; DROP TABLE tasks; DROP TABLE messages;",
-        )?;
-        Ok(())
-    })?;
-    let selected = current.capture(&request().capture)?;
-    assert_eq!(
-        selected
-            .output_source("output-task")?
-            .unwrap()
-            .message
-            .key
-            .id,
-        "current-output-source"
-    );
-    let task = selected
-        .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
-        .unwrap();
-    assert!(
-        matches!(&task.fact,CanonicalTaskFact::Task(task) if task.status == crate::types::TaskStatus::Completed)
-    );
-    assert_eq!(
-        selected
-            .coverage
-            .output
-            .window
-            .as_ref()
-            .unwrap()
-            .message_ids,
-        vec!["current-output-source"]
-    );
-    drop((selected, current, task_ack, after_source, ack, before));
-    Ok(())
-}
-
-#[test]
 fn published_failed_status_rejects_rewrite_and_only_a_new_ack_changes_output() -> Result<()> {
     let (_dir, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
         task_locator(tx)?;
-        let capture = || -> Result<CapturedTasks> {
-            super::super::loader::prepare_task_output_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
-                .require_current()?.resident.capture(&request().capture)
+        let observe_current = || -> Result<(CapturedTasks, TaskOutputCoverage)> {
+            let current = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
+                tx,
+                &scope(),
+                &request(),
+                &ledger,
+            )?
+            .require_current()?;
+            let captured = current.resident.capture(&request().capture)?;
+            let heads = super::super::observe_authorized_task_output_heads_tx(
+                tx,
+                current.facts.state.as_ref().unwrap(),
+                &captured,
+                &["output-task"],
+                &request(),
+                &ledger,
+            )?;
+            Ok((captured, heads))
         };
         let append_status = |id, status| -> Result<MessageEnvelope> {
             let mut message = message_envelope(id, MessageKind::TaskStatus,
@@ -1144,13 +747,16 @@ fn published_failed_status_rejects_rewrite_and_only_a_new_ack_changes_output() -
             ("failed-source", Some("failed".to_owned()), TaskStatus::Failed),
         ] {
             ack(append_status(id, metadata)?)?;
-            let current = capture()?;
-            let head = current.output_source("output-task")?.unwrap();
+            let (current, current_heads) = observe_current()?;
+            let fact = current
+                .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+                .unwrap();
+            let head = current_heads.head(&fact.locator)?.unwrap();
             assert_eq!(head.message.key.id, id);
             assert_eq!(head.message_status, expected);
             assert_eq!(current.records.len(), 1, "Output metadata does not retain the Message body in Task capture");
         }
-        let failed = capture()?;
+        let (_, failed_heads) = observe_current()?;
         let canonical_row = || -> Result<(String, Option<u64>, String, String, String, String, u64)> {
             Ok(tx.query_row(
                 "SELECT message_id, message_seq, created_at, kind, payload_json, content_hash, input_evidence_revision
@@ -1168,15 +774,21 @@ fn published_failed_status_rejects_rewrite_and_only_a_new_ack_changes_output() -
         assert_eq!(canonical_row()?, row_before, "rejected writer must leave the canonical row byte-for-byte unchanged");
         let committed = committed_message_tx(tx, &scope().agent_id, "failed-source")?;
         assert_eq!(committed.metadata.unwrap()["task_status"], serde_json::json!("failed"));
-        let observed = capture()?;
-        assert_eq!(observed.coverage.output, failed.coverage.output);
-        assert_eq!(observed.output_source("output-task")?.unwrap().message_status, TaskStatus::Failed);
+        let (observed, observed_heads) = observe_current()?;
+        let fact = observed
+            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+            .unwrap();
+        assert_eq!(observed_heads, failed_heads);
+        assert_eq!(observed_heads.head(&fact.locator)?.unwrap().message_status, TaskStatus::Failed);
 
         let completed = append_status("completed-source", Some("completed".to_owned()))?;
-        assert_eq!(capture()?.coverage.output, failed.coverage.output, "new ID is not a new Output until ACK");
+        assert_eq!(observe_current()?.1, failed_heads, "new ID is not a new Output until ACK");
         ack(completed)?;
-        let observed = capture()?;
-        let head = observed.output_source("output-task")?.unwrap();
+        let (observed, observed_heads) = observe_current()?;
+        let fact = observed
+            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+            .unwrap();
+        let head = observed_heads.head(&fact.locator)?.unwrap();
         assert_eq!(head.message.key.id, "completed-source");
         assert_eq!(head.message_status, TaskStatus::Completed);
         assert_eq!(canonical_row()?, row_before);
@@ -1205,25 +817,181 @@ fn repeated_output_preparation_is_stable_without_retired_tables() -> Result<()> 
             Some("output-task"),
             None,
         )?;
-        let capture = || {
-            prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
-                .require_current()?
-                .resident
-                .capture(&request().capture)
+        let observe_current = || -> Result<(CapturedTasks, TaskOutputCoverage)> {
+            let current =
+                prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
+                    .require_current()?;
+            let captured = current.resident.capture(&request().capture)?;
+            let heads = super::super::observe_authorized_task_output_heads_tx(
+                tx,
+                current.facts.state.as_ref().unwrap(),
+                &captured,
+                &["output-task"],
+                &request(),
+                &ledger,
+            )?;
+            Ok((captured, heads))
         };
-        let initial = capture()?;
+        let (initial, initial_heads) = observe_current()?;
+        let fact = initial
+            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+            .unwrap();
         assert_eq!(
-            initial
-                .output_source("output-task")?
-                .unwrap()
-                .message
-                .key
-                .id,
+            initial_heads.head(&fact.locator)?.unwrap().message.key.id,
             "accepted-source"
         );
-        let repeated = capture()?;
-        assert_eq!(repeated.coverage.output, initial.coverage.output);
+        let (_, repeated_heads) = observe_current()?;
+        assert_eq!(repeated_heads, initial_heads);
         ensure_retired_task_tables_absent(tx)
     })?;
     Ok(())
+}
+
+#[test]
+fn output_priority_covers_all_four_places_newer_status_vs_older_result_prune_and_reincarnation(
+) -> Result<()> {
+    let (_dir, db) = fresh()?;
+    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+    db.transaction(|tx| {
+        let task = task_locator(tx)?;
+        let origin = || MessageOrigin::Task {
+            task_id: "output-task".into(),
+        };
+        let noise_origin = || MessageOrigin::System {
+            subsystem: "window-shift".into(),
+        };
+
+        // 1. Older TaskResult + newer TaskStatus inside the 200-message window -> RecentResult wins.
+        message(
+            tx,
+            "older-result",
+            MessageKind::TaskResult,
+            origin(),
+            Some("output-task"),
+            None,
+        )?;
+        message(
+            tx,
+            "newer-status",
+            MessageKind::TaskStatus,
+            origin(),
+            Some("output-task"),
+            None,
+        )?;
+        let observed = observe(tx, &task)?;
+        let head = observed.head(&task)?.unwrap();
+        assert_eq!(
+            (head.message.key.id.as_str(), head.place),
+            ("older-result", TaskOutputSourcePlace::RecentResult)
+        );
+
+        // 2. Push `older-result` across the 200-message boundary while `newer-status`
+        //    is still the 200th ACKed message -> RecentOther (`newer-status`) wins over HistoricalResult.
+        for idx in 0..199 {
+            message(
+                tx,
+                &format!("shift-a-{idx:03}"),
+                MessageKind::SystemTick,
+                noise_origin(),
+                None,
+                None,
+            )?;
+        }
+        let observed = observe(tx, &task)?;
+        let head = observed.head(&task)?.unwrap();
+        assert_eq!(
+            (head.message.key.id.as_str(), head.place),
+            ("newer-status", TaskOutputSourcePlace::RecentOther)
+        );
+
+        // 3. Push `newer-status` across the 200-message boundary too (both historical)
+        //    -> HistoricalResult (`older-result`) wins over HistoricalOther (`newer-status`).
+        message(
+            tx,
+            "shift-b-000",
+            MessageKind::SystemTick,
+            noise_origin(),
+            None,
+            None,
+        )?;
+        let observed = observe(tx, &task)?;
+        let head = observed.head(&task)?.unwrap();
+        assert_eq!(
+            (head.message.key.id.as_str(), head.place),
+            ("older-result", TaskOutputSourcePlace::HistoricalResult)
+        );
+
+        // 4. Prune `older-result` -> tombstone excludes it and HistoricalOther (`newer-status`) wins;
+        //    single-task recall with the stale `older-result` head fails tombstone recheck.
+        let current =
+            prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
+                .require_current()?;
+        let captured = current.resident.capture(&request().capture)?;
+        let fact = captured
+            .lookup(&TaskKey::new(TaskFamily::Task, "output-task"))?
+            .unwrap();
+        let stale_head = head.clone();
+        crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(
+            tx,
+            &scope(),
+            &[crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                "older-result",
+            )],
+        )?;
+        assert!(super::super::prepare_task_output_input_recall_tx(
+            tx,
+            current.facts.state.as_ref().unwrap(),
+            current.resident.coverage().revision,
+            fact,
+            Some(Some(&stale_head)),
+            &request(),
+            &ledger,
+        )
+        .is_err());
+        let observed = observe(tx, &task)?;
+        let head = observed.head(&task)?.unwrap();
+        assert_eq!(
+            (head.message.key.id.as_str(), head.place),
+            ("newer-status", TaskOutputSourcePlace::HistoricalOther)
+        );
+
+        // 5. Same-name reincarnation (`incarnation = 2`): old incarnation-1 and unversioned
+        //    messages are invisible to incarnation 2, and incarnation-1 CapturedTasks fails RetiredScope.
+        let mut inc2_identity = super::super::tests::identity();
+        inc2_identity.incarnation = 2;
+        inc2_identity.revision += 1;
+        tx.execute(
+            "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
+            params![serde_json::to_string(&inc2_identity)?, scope().agent_id],
+        )?;
+        let stale_err = super::super::observe_authorized_task_output_heads_tx(
+            tx,
+            current.facts.state.as_ref().unwrap(),
+            &captured,
+            &["output-task"],
+            &request(),
+            &ledger,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                stale_err.downcast_ref::<TaskSnapshotError>(),
+                Some(TaskSnapshotError::RetiredScope)
+            ),
+            "expected RetiredScope for incarnation-1 CapturedTasks after reincarnation, got: {stale_err:#}"
+        );
+        let inc2_scope = InputEvidenceScope {
+            agent_id: scope().agent_id,
+            identity_incarnation: 2,
+        };
+        let mut inc2_locator = task.clone();
+        inc2_locator.scope = inc2_scope.clone();
+        let inc2_observed = observe_output_heads_tx(tx, &inc2_scope, &[&inc2_locator])?;
+        assert!(
+            inc2_observed.head(&inc2_locator)?.is_none(),
+            "incarnation 2 must never observe incarnation 1 task messages"
+        );
+        Ok(())
+    })
 }
