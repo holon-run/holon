@@ -1,11 +1,11 @@
 use super::*;
 
 #[test]
-fn actual_foundation_verifier_persists_all_five_sql_error_branches_as_false() -> Result<()> {
+fn foundation_verifier_persists_sql_error_branches_and_leaves_proof_row_alone() -> Result<()> {
     for (alter, capabilities) in [
         (
             "ALTER TABLE audit_events RENAME COLUMN data_json TO saved_data_json",
-            vec![EVENT_PROJECTION_EFFECT_COMPLETE, BRIEF_ATOMIC_LINKAGE_VERIFIED],
+            vec![BRIEF_ATOMIC_LINKAGE_VERIFIED],
         ),
         (
             "ALTER TABLE briefs RENAME COLUMN preview TO saved_preview",
@@ -35,12 +35,8 @@ fn actual_foundation_verifier_persists_all_five_sql_error_branches_as_false() ->
             assert!(!verified, "{capability}");
             let detail: serde_json::Value = serde_json::from_str(&detail)?;
             assert!(detail["error"].as_str().is_some_and(|error| !error.is_empty()), "{capability}: {detail}");
-            if capability == EVENT_PROJECTION_EFFECT_COMPLETE {
-                assert_eq!(detail["source"], "full_inventory");
-                assert_eq!(detail.as_object().unwrap().len(), 2);
-            } else {
-                assert_eq!(detail.as_object().unwrap().len(), 1);
-            }
+            assert_eq!(detail.as_object().unwrap().len(), 1);
+            let _ = capability;
         }
     }
     Ok(())

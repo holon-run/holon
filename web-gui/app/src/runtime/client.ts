@@ -4300,6 +4300,17 @@ export function isProjectionBusyError(error: unknown): boolean {
   return error instanceof RuntimeHttpError && error.status === 429 && error.code === "projection_busy";
 }
 
+/**
+ * True when an event page or per-Agent stream stopped because an event the
+ * daemon cannot safely classify belongs to this agent (#5808). This is a
+ * distinct non-success contract: it is not cursor expiry, and it must not be
+ * treated as a global connection failure. Consumers keep the last safe
+ * cursor, surface a per-agent diagnostic, and retry from the same position.
+ */
+export function isUnsafeEventGapError(error: unknown): boolean {
+  return error instanceof RuntimeHttpError && error.code === "unsafe_event_gap";
+}
+
 /** True when the request failed with HTTP 404 (resource missing or removed). */
 export function isHttpNotFoundError(error: unknown): boolean {
   return error instanceof RuntimeHttpError && error.status === 404;

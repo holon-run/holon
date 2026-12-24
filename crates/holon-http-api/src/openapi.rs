@@ -1111,7 +1111,7 @@ fn component_schemas() -> Map<String, Value> {
         json!({
             "type": "string",
             "enum": ["none", "display_invalidation"],
-            "description": "Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; legacy or otherwise unclassified events default conservatively to display_invalidation. Emitted only while events.projection-effect.v1 is advertised; introducing the field increments the envelope contract version."
+            "description": "Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; recognizable legacy events classify conservatively as display_invalidation. Every delivered envelope carries the field while events.projection-effect.v1 is advertised; events the daemon cannot safely classify are never delivered (422 unsafe_event_gap blocks only the owning Agent; see #5808)."
         }),
     );
     schemas.insert(
@@ -1133,6 +1133,25 @@ fn component_schemas() -> Map<String, Value> {
                 "event_head_seq": { "type": "integer", "minimum": 0 }
             },
             "required": ["ok", "error", "code", "after_seq", "event_log_epoch", "oldest_retained_seq", "event_head_seq"],
+            "additionalProperties": true
+        }),
+    );
+    schemas.insert(
+        "UnsafeEventGapError".into(),
+        json!({
+            "type": "object",
+            "description": "Per-Agent unsafe_event_gap body for event pages and per-Agent SSE. Emitted when a page or replay position reaches an event the daemon cannot safely classify (unknown typed kind, schema mismatch, future version, or corrupt row). Carries no event bodies. Distinct from cursor_not_found: the owning Agent stays blocked at this gap until an authoritative snapshot or a compatible runtime version resolves it; other Agents are unaffected.",
+            "properties": {
+                "ok": { "type": "boolean", "const": false },
+                "error": { "type": "string" },
+                "code": { "type": "string", "const": "unsafe_event_gap" },
+                "agent_id": { "type": "string" },
+                "event_seq": { "type": "integer", "minimum": 0 },
+                "kind": { "type": "string" },
+                "reason": { "type": "string" },
+                "event_log_epoch": { "type": "string" }
+            },
+            "required": ["ok", "error", "code", "agent_id", "event_seq", "kind", "reason", "event_log_epoch"],
             "additionalProperties": true
         }),
     );

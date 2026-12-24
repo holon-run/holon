@@ -310,7 +310,7 @@ export interface paths {
         };
         /**
          * Agent event page
-         * @description Return a bounded page of versioned runtime event envelopes. Query parameters: before_seq, after_seq, limit, order, event_kind. Display-level filtering is client-side only. Identity is (event_log_epoch, agent_id, event_seq); unknown kinds retain their opaque payload. While events.projection-effect.v1 is advertised every envelope carries the additive projection_effect classification derived from the runtime event registry (envelope contract version 3); an event_kind-filtered page changes event inclusion only and is never proof of raw continuity. The page declares the envelope contract version once as a top-level contract_version field; envelopes carry payload_schema only for typed events and no longer repeat contract_version, payload_schema_version, or provenance.
+         * @description Return a bounded page of versioned runtime event envelopes. Query parameters: before_seq, after_seq, limit, order, event_kind. Display-level filtering is client-side only. Identity is (event_log_epoch, agent_id, event_seq); unknown kinds retain their opaque payload. Every delivered envelope carries the additive projection_effect classification (envelope contract version 3): registry kinds by exact kind/schema/version, recognizable legacy events as display_invalidation; an event_kind-filtered page changes event inclusion only and is never proof of raw continuity. A page containing an event the daemon cannot safely classify (unknown typed kind, schema mismatch, future version, or corrupt row) fails with HTTP 422 code unsafe_event_gap carrying agent_id, event_seq, kind, reason, and event_log_epoch and no event bodies: this blocks only the owning Agent, is distinct from cursor_not_found, and resolves only via an authoritative snapshot or a compatible runtime version. The page declares the envelope contract version once as a top-level contract_version field; envelopes carry payload_schema only for typed events and no longer repeat contract_version, payload_schema_version, or provenance.
          */
         get: operations["agentEvents"];
         put?: never;
@@ -330,7 +330,7 @@ export interface paths {
         };
         /**
          * Agent event stream
-         * @description Return Server-Sent Events carrying raw StreamEventEnvelope JSON data. Query parameters: after_seq, limit. SSE id is event_seq; SSE event is the audit event kind; missing replay cursors return cursor_not_found before the stream opens, carrying event_log_epoch, oldest_retained_seq, and event_head_seq from one committed read view so clients can distinguish a retained-prefix gap from an epoch change. Envelopes carry the additive projection_effect field while events.projection-effect.v1 is advertised. If the receiver lags, the server closes the stream so clients can backfill after the last contiguous SSE id before reconnecting. Breaking change: the projection query parameter, StreamEventEnvelope.projection, StreamEventEnvelope.contract_version, and StreamEventEnvelope.provenance have been removed; the envelope contract version is declared once by the x-holon-event-contract-version response header, and payload_schema is present only on typed events.
+         * @description Return Server-Sent Events carrying raw StreamEventEnvelope JSON data. Query parameters: after_seq, limit. SSE id is event_seq; SSE event is the audit event kind; missing replay cursors return cursor_not_found before the stream opens, carrying event_log_epoch, oldest_retained_seq, and event_head_seq from one committed read view so clients can distinguish a retained-prefix gap from an epoch change. Every delivered envelope carries the projection_effect classification per the event page contract; an event the daemon cannot safely classify is never sent or crossed: the stream stops before it, and reconnects from the last safe position stay blocked with 422 unsafe_event_gap until an authoritative snapshot or a compatible runtime version resolves the gap (only the owning Agent is blocked). If the receiver lags, the server closes the stream so clients can backfill after the last contiguous SSE id before reconnecting. Breaking change: the projection query parameter, StreamEventEnvelope.projection, StreamEventEnvelope.contract_version, and StreamEventEnvelope.provenance have been removed; the envelope contract version is declared once by the x-holon-event-contract-version response header, and payload_schema is present only on typed events.
          */
         get: operations["agentEventsStream"];
         put?: never;
@@ -13926,7 +13926,7 @@ export interface components {
             };
         };
         /**
-         * @description Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; legacy or otherwise unclassified events default conservatively to display_invalidation. Emitted only while events.projection-effect.v1 is advertised; introducing the field increments the envelope contract version.
+         * @description Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; recognizable legacy events classify conservatively as display_invalidation. Every delivered envelope carries the field while events.projection-effect.v1 is advertised; events the daemon cannot safely classify are never delivered (422 unsafe_event_gap blocks only the owning Agent; see #5808).
          * @enum {string}
          */
         ProjectionEffect: "none" | "display_invalidation";
@@ -16780,6 +16780,21 @@ export interface components {
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         UninstallSkillRequest: {
+            [key: string]: unknown;
+        };
+        /** @description Per-Agent unsafe_event_gap body for event pages and per-Agent SSE. Emitted when a page or replay position reaches an event the daemon cannot safely classify (unknown typed kind, schema mismatch, future version, or corrupt row). Carries no event bodies. Distinct from cursor_not_found: the owning Agent stays blocked at this gap until an authoritative snapshot or a compatible runtime version resolves it; other Agents are unaffected. */
+        UnsafeEventGapError: {
+            agent_id: string;
+            /** @constant */
+            code: "unsafe_event_gap";
+            error: string;
+            event_log_epoch: string;
+            event_seq: number;
+            kind: string;
+            /** @constant */
+            ok: false;
+            reason: string;
+        } & {
             [key: string]: unknown;
         };
         /** ReconcileSkillRequest */

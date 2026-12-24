@@ -47,7 +47,10 @@ fn evaluator_advertises_capabilities_by_verification_state() {
         (
             "default_only_conversation",
             ObserverSyncCapabilityVerification::default(),
-            vec![],
+            // The projection-effect contract is guaranteed per delivered
+            // event by construction (#5808), so it is advertised regardless
+            // of the legacy whole-inventory proof state.
+            vec![PROJECTION_EFFECT_CAPABILITY],
         ),
         (
             "missing_identity_prerequisites_blocks_snapshots",
@@ -72,7 +75,7 @@ fn evaluator_advertises_capabilities_by_verification_state() {
                 roster_snapshot_verified: true,
                 ..Default::default()
             },
-            vec![ROSTER_SNAPSHOT_CAPABILITY],
+            vec![ROSTER_SNAPSHOT_CAPABILITY, PROJECTION_EFFECT_CAPABILITY],
         ),
         (
             "projection_snapshot_independent",
@@ -82,7 +85,7 @@ fn evaluator_advertises_capabilities_by_verification_state() {
                 projection_snapshot_verified: true,
                 ..Default::default()
             },
-            vec![PROJECTION_SNAPSHOT_CAPABILITY],
+            vec![PROJECTION_SNAPSHOT_CAPABILITY, PROJECTION_EFFECT_CAPABILITY],
         ),
         (
             "all_verified_without_conversation_diagnostic",

@@ -7,6 +7,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
+use holon_domain::AuditEvent;
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
@@ -359,16 +360,18 @@ fn planned_after(
     }
 }
 
+/// Audits the repair through the standard transactional event append path
+/// (#5808): the audit shares the repair transaction and replays through the
+/// same idempotency scan, while both the trusted payload format and the
+/// historical direct format stay replayable.
 fn write_audit_tx(tx: &Transaction<'_>, audit: &AgentDeletionRepairAudit) -> Result<()> {
-    tx.execute(
-        "INSERT INTO audit_events (audit_event_id, agent_id, kind, created_at, data_json) VALUES (?1, ?2, 'agent_deletion_repair', ?3, ?4)",
-        params![
-            audit.audit_id,
-            audit.agent_id,
-            audit.created_at.to_rfc3339(),
-            serde_json::to_string(audit)?,
-        ],
-    )?;
+    let mut event = AuditEvent::legacy(
+        "agent_deletion_repair",
+        serde_json::to_value(audit).context("serializing deletion repair audit")?,
+    );
+    event.id = audit.audit_id.clone();
+    event.created_at = audit.created_at;
+    super::evidence::append_audit_event_tx(tx, Some(&audit.agent_id), &event)?;
     Ok(())
 }
 
@@ -595,9 +598,20 @@ fn find_applied_replay_tx(
     let rows = statement.query_map([agent_id], |row| row.get::<_, String>(0))?;
     for raw in rows {
         let raw = raw?;
-        let Ok(audit) = serde_json::from_str::<AgentDeletionRepairAudit>(&raw) else {
-            continue;
-        };
+        // Trusted-path rows carry the audit in the event payload; rows written
+        // before that path stored the audit directly at the top level. A
+        // lenient `AuditEvent` parse must never make a direct-format row
+        // silently unskippable, so always fall back to a direct parse.
+        let audit = serde_json::from_str::<AgentDeletionRepairAudit>(&raw)
+            .ok()
+            .or_else(|| {
+                serde_json::from_str::<AuditEvent>(&raw)
+                    .ok()
+                    .and_then(|event| {
+                        serde_json::from_value::<AgentDeletionRepairAudit>(event.data).ok()
+                    })
+            });
+        let Some(audit) = audit else { continue };
         if audit.evidence_hash == request.evidence_hash && audit.result == "applied" {
             if let Some(mut response) = audit.repair_response {
                 if response.diagnostic.runtime_presence

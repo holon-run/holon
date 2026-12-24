@@ -1,3 +1,6 @@
+use holon_domain::runtime_event::{
+    classify_projection_effect, ProjectionEffectClassification, UnsupportedProjectionEvent,
+};
 use holon_server::events::borrowed_event_envelope;
 
 use super::*;
@@ -14,7 +17,10 @@ pub async fn events(
         .clamp(1, MAX_EVENT_STREAM_WINDOW);
     let order = query.order.unwrap_or(EventPageOrder::Desc);
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
-    let emit_projection_effect = projection_effect_emission_enabled(&state);
+    // The projection_effect field is now emitted by construction for every
+    // delivered event (#5808); delivery blocks before unsafe events instead
+    // of gating on the whole-inventory proof.
+    let emit_projection_effect = true;
     let event_kind = query.event_kind;
     let (storage, target) = state
         .host
@@ -52,6 +58,9 @@ pub async fn events(
         .await
         .map_err(error_response)?
         .map_err(|error| agent_read_access_error(&agent_id, AgentReadSurface::EventPage, error))?;
+    if let Some(error) = unsafe_projection_effect_gap(&agent_id, &page) {
+        return Err(error);
+    }
     let first = page.events().next().map(|event| event.event_seq);
     let last = page.events().next_back().map(|event| event.event_seq);
     let (oldest_seq, newest_seq) = match order {
@@ -204,11 +213,10 @@ pub async fn events_stream(
     // Subscribe before the committed replay cut so concurrent ACKs are either
     // replayed or received live; sequence de-duplication resolves the overlap.
     let mut live_rx = state.host.subscribe_events();
-    // Capability advertisement is captured once at stream open and applies
-    // to every event in the stream: the underlying verification only
-    // changes on migration/restart, and a lagging stream is closed instead
-    // of being resumed with different emission semantics mid-stream.
-    let emit_projection_effect = projection_effect_emission_enabled(&state);
+    // Emission semantics are fixed for the whole stream: the field is
+    // delivered by construction, and an unsafe event stops the stream
+    // instead of changing emission mid-stream.
+    let emit_projection_effect = true;
     let storage = state
         .host
         .operator_agent_read_storage(&agent_id)
@@ -249,19 +257,38 @@ pub async fn events_stream(
     tokio::spawn(async move {
         let mut last_sent_seq = after_seq.unwrap_or(0);
         for offset in start_index..page.events().len() {
-            let frame = scope
-                .history_frame(&page, page.events().len() - 1 - offset)
-                .and_then(|read| {
-                    let event = read.event();
-                    let seq = event.event_seq;
-                    let envelope = borrowed_event_envelope(
-                        &runtime_id,
-                        &page.recovery.event_log_epoch,
-                        event,
-                        emit_projection_effect,
+            let index = page.events().len() - 1 - offset;
+            // An unsafe event stops the stream before it is sent; the client
+            // reconnects from the last safe position and never skips the gap.
+            if let Some(event) = page.events().nth(index) {
+                if let ProjectionEffectClassification::Unsupported(reason) =
+                    classify_projection_effect(
+                        &event.kind,
+                        event.contract_version,
+                        &event.payload_schema,
+                        event.payload_schema_version,
+                    )
+                {
+                    warn!(
+                        agent_id = %runtime_id,
+                        event_seq = event.event_seq,
+                        reason = ?reason,
+                        "event stream stopped before an unsafe projection event"
                     );
-                    Ok((seq, read.sse_bytes(&envelope)?))
-                });
+                    return;
+                }
+            }
+            let frame = scope.history_frame(&page, index).and_then(|read| {
+                let event = read.event();
+                let seq = event.event_seq;
+                let envelope = borrowed_event_envelope(
+                    &runtime_id,
+                    &page.recovery.event_log_epoch,
+                    event,
+                    emit_projection_effect,
+                );
+                Ok((seq, read.sse_bytes(&envelope)?))
+            });
             let Ok((seq, bytes)) = frame else {
                 warn!(agent_id = %runtime_id, "qualified Event replay encoding failed");
                 return;
@@ -281,6 +308,22 @@ pub async fn events_stream(
                 Ok(published) if published.agent_id.as_deref() == Some(runtime_id.as_str()) => {
                     if published.event.event_seq <= last_sent_seq {
                         continue;
+                    }
+                    if let ProjectionEffectClassification::Unsupported(reason) =
+                        classify_projection_effect(
+                            &published.event.kind,
+                            published.event.contract_version,
+                            &published.event.payload_schema,
+                            published.event.payload_schema_version,
+                        )
+                    {
+                        warn!(
+                            agent_id = %runtime_id,
+                            event_seq = published.event.event_seq,
+                            reason = ?reason,
+                            "event stream stopped before an unsafe projection event"
+                        );
+                        break;
                     }
                     let frame = scope.live_frame(&published).and_then(|read| {
                         let event = read.event();
@@ -423,12 +466,53 @@ fn initial_buffered_events(
     Ok(start_index)
 }
 
-/// Whether event pages and SSE should emit the additive `projection_effect`
-/// field: only while the durable `event_projection_effect_complete`
-/// verification advertises `events.projection-effect.v1`.
-fn projection_effect_emission_enabled(state: &AppState) -> bool {
-    let verification = load_observer_sync_verification(state);
-    advertised_observer_sync_capabilities(&verification).contains(&PROJECTION_EFFECT_CAPABILITY)
+/// Returns an identifiable error when the page contains an event that cannot
+/// be safely interpreted (unknown typed kind, schema mismatch, future
+/// version, or corrupt metadata). The page must fail instead of silently
+/// skipping the gap; only the affected Agent is blocked (#5808).
+fn unsafe_projection_effect_gap(
+    agent_id: &str,
+    page: &crate::host::OwnedEventPageRead,
+) -> Option<(StatusCode, Json<Value>)> {
+    for event in page.events() {
+        if let ProjectionEffectClassification::Unsupported(reason) = classify_projection_effect(
+            &event.kind,
+            event.contract_version,
+            &event.payload_schema,
+            event.payload_schema_version,
+        ) {
+            return Some(unsafe_event_gap_error(
+                agent_id,
+                event,
+                reason,
+                &page.recovery,
+            ));
+        }
+    }
+    None
+}
+
+fn unsafe_event_gap_error(
+    agent_id: &str,
+    event: &AuditEvent,
+    reason: UnsupportedProjectionEvent,
+    recovery_window: &crate::runtime_db::AgentEventRecoveryWindow,
+) -> (StatusCode, Json<Value>) {
+    http_error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        HttpErrorEnvelope::new(
+            "unsafe_event_gap",
+            format!(
+                "Agent {agent_id} event {} cannot be safely interpreted;                  the affected Agent is blocked until an authoritative snapshot or a                  compatible runtime version is available",
+                event.event_seq
+            ),
+        )
+        .extension("agent_id", agent_id)
+        .extension("event_seq", event.event_seq)
+        .extension("kind", event.kind.clone())
+        .extension("reason", format!("{reason:?}"))
+        .extension("event_log_epoch", recovery_window.event_log_epoch.clone()),
+    )
 }
 
 fn event_seq_not_found(
@@ -448,3 +532,6 @@ fn event_seq_not_found(
         .extension("event_head_seq", recovery_window.event_head_seq),
     )
 }
+
+#[cfg(test)]
+mod events_tests;

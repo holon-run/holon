@@ -1,6 +1,7 @@
-//! Regression and acceptance tests for preserving `events.projection-effect.v1`
-//! proof integrity across turn-content deletion and verifying Option A reopen
-//! recovery against real migrated runtime databases.
+//! Turn-content deletion keeps the redaction boundary (#5587) while the legacy
+//! `events.projection-effect.v1` inventory proof is no longer maintained (#5808
+//! scheme C): deletion never touches the proof row, reopen never rescans, and
+//! unsafe events are handled per Agent at delivery instead.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -8,7 +9,7 @@ use holon_domain::AuditEvent;
 use holon_storage::observer_sync::{
     EVENT_PROJECTION_EFFECT_COMPLETE, EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::turn_content_deletion::delete_turn_content;
@@ -177,8 +178,8 @@ fn append_scrubbable_turn_events(
 }
 
 #[test]
-fn turn_content_deletion_preserves_projection_effect_proof_for_multi_row_redaction_and_subsequent_appends(
-) -> Result<()> {
+fn turn_content_deletion_redacts_multi_row_payloads_and_keeps_classification_inputs() -> Result<()>
+{
     let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
     seed_settled_turn(&db, "agent-a", "turn-target", 1)?;
     seed_settled_turn(&db, "agent-a", "turn-other", 2)?;
@@ -203,14 +204,15 @@ fn turn_content_deletion_preserves_projection_effect_proof_for_multi_row_redacti
         })
         .collect::<Result<Vec<_>>>()?;
 
+    // The legacy proof row is never maintained by redaction or appends.
     let before = proof_row(&db)?;
-    assert!(before.0);
-    assert_eq!(before.1, EVENT_PROJECTION_EFFECT_VERIFIER_VERSION);
-    let base_gen = before.3;
-    assert_eq!(before.4, base_gen);
-    assert!(
-        db.observer_sync_foundations()?
-            .event_projection_effect_complete
+    assert!(!before.0);
+    let legacy_before = (
+        before.0,
+        before.1.clone(),
+        before.2.clone(),
+        before.4,
+        before.5.clone(),
     );
 
     let outcome = delete_turn_content(&db, "agent-a", "turn-target", Some(1), fixture_time())??;
@@ -247,68 +249,102 @@ fn turn_content_deletion_preserves_projection_effect_proof_for_multi_row_redacti
     let (_, other_body) = audit_event_row(&db, &other_id)?;
     assert_eq!(other_body["data"]["input"], "keep-other-turn-body");
 
-    // 5 redaction UPDATEs + 1 `turn_content_deleted` audit event append = +6.
+    // Retained triggers still record inventory activity, but the legacy
+    // verified fields stay exactly as persisted.
     let after = proof_row(&db)?;
-    assert!(after.0);
-    assert_eq!(after.3, base_gen + 6);
-    assert_eq!(after.4, base_gen + 6);
-    assert!(
-        db.observer_sync_foundations()?
-            .event_projection_effect_complete
+    assert!(after.3 >= before.3, "redaction activity is observable");
+    assert_eq!(
+        (
+            after.0,
+            after.1.clone(),
+            after.2.clone(),
+            after.4,
+            after.5.clone()
+        ),
+        legacy_before
     );
 
-    // Subsequent trusted appends keep advancing both generations in lockstep.
+    // Subsequent trusted appends keep working without proof maintenance.
     for idx in 1..=2 {
         let followup = AuditEvent::legacy("agent_heartbeat", json!({ "idx": idx }));
         db.audit_events().append(Some("agent-a"), &followup)?;
     }
     let after_followup = proof_row(&db)?;
-    assert!(after_followup.0);
-    assert_eq!(after_followup.3, base_gen + 8);
-    assert_eq!(after_followup.4, base_gen + 8);
-    assert!(
-        db.observer_sync_foundations()?
-            .event_projection_effect_complete
+    assert_eq!(
+        (
+            after_followup.0,
+            after_followup.1,
+            after_followup.2,
+            after_followup.4,
+            after_followup.5
+        ),
+        legacy_before
     );
+    assert!(after_followup.3 > after.3);
     Ok(())
 }
 
 #[test]
-fn turn_content_deletion_zero_hits_and_idempotent_retry_keep_proof_aligned() -> Result<()> {
+fn turn_content_deletion_zero_hits_and_idempotent_retry_leave_proof_alone() -> Result<()> {
     let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
     seed_settled_turn(&db, "agent-a", "turn-empty", 1)?;
     seed_settled_turn(&db, "agent-a", "turn-no-body-fields", 2)?;
 
     let before = proof_row(&db)?;
-    assert!(before.0);
-    let base_gen = before.3;
-    assert_eq!(before.4, base_gen);
+    assert!(!before.0);
+    let legacy_before = (
+        before.0,
+        before.1.clone(),
+        before.2.clone(),
+        before.4,
+        before.5.clone(),
+    );
 
-    // Zero matching scrubbable audit rows: only the appended `turn_content_deleted`
-    // event advances generation by +1.
+    // Zero matching scrubbable audit rows still records the deletion.
     let first = delete_turn_content(&db, "agent-a", "turn-empty", Some(1), fixture_time())??;
     assert!(!first.already_deleted);
     let after_zero_hit = proof_row(&db)?;
-    assert!(after_zero_hit.0);
-    assert_eq!(after_zero_hit.3, base_gen + 1);
-    assert_eq!(after_zero_hit.4, base_gen + 1);
+    assert_eq!(
+        (
+            after_zero_hit.0,
+            after_zero_hit.1.clone(),
+            after_zero_hit.2.clone(),
+            after_zero_hit.4,
+            after_zero_hit.5.clone()
+        ),
+        legacy_before
+    );
+    let zero_hit_row = (
+        after_zero_hit.0,
+        after_zero_hit.1.clone(),
+        after_zero_hit.2.clone(),
+        after_zero_hit.3,
+        after_zero_hit.4,
+        after_zero_hit.5.clone(),
+    );
 
-    // Idempotent retry touches neither audit_events nor proof generations.
+    // Idempotent retry touches neither audit_events nor the proof row.
     let retry = delete_turn_content(&db, "agent-a", "turn-empty", None, fixture_time())??;
     assert!(retry.already_deleted);
-    assert_eq!(proof_row(&db)?, after_zero_hit);
+    let after_retry = proof_row(&db)?;
+    assert_eq!(
+        (
+            after_retry.0,
+            after_retry.1,
+            after_retry.2,
+            after_retry.3,
+            after_retry.4,
+            after_retry.5
+        ),
+        zero_hit_row
+    );
 
-    // Matching audit row whose body keys are already absent still fires the SQLite
-    // UPDATE trigger; verified_event_generation must still advance cleanly.
+    // Matching audit row whose body keys are already absent still redacts cleanly.
     let sparse_tool = AuditEvent::legacy(
         "tool_executed",
         json!({ "turn_id": "turn-no-body-fields", "tool_name": "noop" }),
     );
     db.audit_events().append(Some("agent-a"), &sparse_tool)?;
-    let before_sparse = proof_row(&db)?;
-    assert_eq!(before_sparse.3, base_gen + 2);
-    assert_eq!(before_sparse.4, base_gen + 2);
-
     let sparse_delete = delete_turn_content(
         &db,
         "agent-a",
@@ -318,24 +354,25 @@ fn turn_content_deletion_zero_hits_and_idempotent_retry_keep_proof_aligned() -> 
     )??;
     assert!(!sparse_delete.already_deleted);
     let after_sparse = proof_row(&db)?;
-    assert!(after_sparse.0);
-    assert_eq!(after_sparse.3, base_gen + 4);
-    assert_eq!(after_sparse.4, base_gen + 4);
-    assert!(
-        db.observer_sync_foundations()?
-            .event_projection_effect_complete
+    assert_eq!(
+        (
+            after_sparse.0,
+            after_sparse.1,
+            after_sparse.2,
+            after_sparse.4,
+            after_sparse.5
+        ),
+        legacy_before
     );
     Ok(())
 }
 
 #[test]
-fn turn_content_deletion_sql_error_rolls_back_redaction_and_proof() -> Result<()> {
+fn turn_content_deletion_sql_error_rolls_back_redaction() -> Result<()> {
     let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
     seed_settled_turn(&db, "agent-a", "turn-rollback", 1)?;
     let ids = append_scrubbable_turn_events(&db, "agent-a", "turn-rollback")?;
     let before = proof_row(&db)?;
-    assert!(before.0);
-    assert_eq!(before.3, before.4);
 
     // Inject a failure AFTER `scrub_retained_payloads` runs inside the same
     // transaction (`UPDATE turn_records` happens after redaction).
@@ -356,277 +393,97 @@ fn turn_content_deletion_sql_error_rolls_back_redaction_and_proof() -> Result<()
         "unexpected error: {err}"
     );
 
-    // Both audit redaction and proof advancement rolled back completely.
+    // Both audit redaction and any proof change rolled back completely.
     assert_eq!(proof_row(&db)?, before);
     let (_, body) = audit_event_row(&db, &ids[0])?;
     assert_eq!(body["data"]["text_preview"], "secret-preview-1");
-    assert!(
-        db.observer_sync_foundations()?
-            .event_projection_effect_complete
-    );
     Ok(())
 }
 
 #[test]
-fn turn_content_deletion_does_not_repair_stale_or_invalid_proofs() -> Result<()> {
-    // 1. Pre-existing drift: redaction must not mask prior drift, and read-side
-    //    self-heal (Option A) must not trigger a full inventory scan.
-    {
+fn turn_content_deletion_never_touches_the_legacy_proof_row() -> Result<()> {
+    // Redaction must never mask, repair, or flip prior proof drift (#5808
+    // scheme C): the row stays exactly as persisted.
+    for mutation in [
+        "UPDATE observer_sync_capability_verifications
+         SET event_generation = event_generation + 2
+         WHERE capability = 'event_projection_effect_complete'",
+        "UPDATE observer_sync_capability_verifications
+         SET verification_version = verification_version + 99
+         WHERE capability = 'event_projection_effect_complete'",
+        "UPDATE observer_sync_capability_verifications
+         SET event_log_epoch = 'stale-epoch'
+         WHERE capability = 'event_projection_effect_complete'",
+        "UPDATE observer_sync_capability_verifications
+         SET verified = 0
+         WHERE capability = 'event_projection_effect_complete'",
+    ] {
         let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
         seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
         append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let before_drift = proof_row(&db)?;
-        let g = before_drift.3;
-        db.connection()?.execute(
-            "UPDATE observer_sync_capability_verifications
-             SET event_generation = ?2
-             WHERE capability = ?1",
-            params![EVENT_PROJECTION_EFFECT_COMPLETE, g + 2],
-        )?;
-        assert!(
-            !db.observer_sync_foundations_with_self_heal()?
-                .event_projection_effect_complete
+        db.connection()?.execute_batch(mutation)?;
+        let before = proof_row(&db)?;
+        let legacy_before = (
+            before.0,
+            before.1.clone(),
+            before.2.clone(),
+            before.4,
+            before.5.clone(),
         );
 
         delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
         let after = proof_row(&db)?;
         assert_eq!(
-            after.4, g,
-            "verified_event_generation must not advance over old drift"
+            (after.0, after.1, after.2, after.4, after.5),
+            legacy_before,
+            "redaction must not touch the legacy proof row: {mutation}"
         );
-        assert_eq!(after.3, g + 2 + 5 + 1);
-        assert!(
-            !db.observer_sync_foundations_with_self_heal()?
-                .event_projection_effect_complete
-        );
+        // The redaction itself still happened.
+        let rows = db.with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE agent_id = 'agent-a' AND kind = 'turn_content_deleted'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })?;
+        assert_eq!(rows, 1, "deletion audit event appended: {mutation}");
     }
-
-    // 2. Classifier version mismatch: redaction must not advance or overwrite version.
-    {
-        let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
-        seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
-        append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let g = proof_row(&db)?.3;
-        db.connection()?.execute(
-            "UPDATE observer_sync_capability_verifications
-             SET verification_version = ?2
-             WHERE capability = ?1",
-            params![
-                EVENT_PROJECTION_EFFECT_COMPLETE,
-                EVENT_PROJECTION_EFFECT_VERIFIER_VERSION + 99
-            ],
-        )?;
-
-        delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
-        let after = proof_row(&db)?;
-        assert_eq!(after.1, EVENT_PROJECTION_EFFECT_VERIFIER_VERSION + 99);
-        assert_eq!(after.4, g);
-        assert_eq!(after.3, g + 6);
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-    }
-
-    // 3. Epoch mismatch: redaction must not advance or overwrite epoch.
-    {
-        let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
-        seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
-        append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let g = proof_row(&db)?.3;
-        db.connection()?.execute(
-            "UPDATE observer_sync_capability_verifications
-             SET event_log_epoch = 'stale-epoch'
-             WHERE capability = ?1",
-            [EVENT_PROJECTION_EFFECT_COMPLETE],
-        )?;
-
-        delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
-        let after = proof_row(&db)?;
-        assert_eq!(after.2, "stale-epoch");
-        assert_eq!(after.4, g);
-        assert_eq!(after.3, g + 6);
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-    }
-
-    // 4. Negative proof (`verified = 0`, aligned generations): redaction must not
-    //    flip `verified = 1` or advance `verified_event_generation`.
-    {
-        let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
-        seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
-        append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let g = proof_row(&db)?.3;
-        db.connection()?.execute(
-            "UPDATE observer_sync_capability_verifications
-             SET verified = 0
-             WHERE capability = ?1",
-            [EVENT_PROJECTION_EFFECT_COMPLETE],
-        )?;
-
-        delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
-        let after = proof_row(&db)?;
-        assert!(
-            !after.0,
-            "negative proof must never be flipped to verified=true"
-        );
-        assert_eq!(
-            after.4, g,
-            "negative proof must not advance during redaction"
-        );
-        assert_eq!(after.3, g + 6);
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-    }
-
-    // 5. Extra generation increment during redaction: `event_generation != G + N`
-    //    must prevent advancing `verified_event_generation`.
-    {
-        let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
-        seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
-        append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let g = proof_row(&db)?.3;
-        db.connection()?.execute_batch(
-            "CREATE TRIGGER test_extra_generation_bump
-             AFTER UPDATE OF data_json ON audit_events
-             WHEN NEW.kind = 'deferred_to_fallback'
-             BEGIN
-               UPDATE observer_sync_capability_verifications
-               SET event_generation = event_generation + 1
-               WHERE capability = 'event_projection_effect_complete';
-             END;",
-        )?;
-
-        delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
-        let after = proof_row(&db)?;
-        assert_eq!(
-            after.4, g,
-            "extra generation increment must block verified_event_generation advancement"
-        );
-        assert_eq!(after.3, g + 5 + 1 + 1);
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-    }
-
-    // 6a. Illegal classification change outside redaction (arbitrary UPDATE on
-    //     audit_events) causes drift that subsequent turn deletion must not repair.
-    {
-        let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
-        seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
-        let ids = append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let g = proof_row(&db)?.3;
-        db.connection()?.execute(
-            "UPDATE audit_events
-             SET data_json = json_set(data_json, '$.payload_schema', 'illegal.schema')
-             WHERE audit_event_id = ?1",
-            [&ids[0]],
-        )?;
-        assert_eq!(proof_row(&db)?.3, g + 1);
-        assert_eq!(proof_row(&db)?.4, g);
-
-        delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
-        let after = proof_row(&db)?;
-        assert_eq!(after.4, g);
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-    }
-
-    // 6b. Illegal classification change during redaction (trigger mutates `kind`)
-    //     must block advancing `verified_event_generation`.
-    {
-        let (_dir, _db_path, _lock_path, db) = open_temp_db()?;
-        seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
-        append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        let g = proof_row(&db)?.3;
-        db.connection()?.execute_batch(
-            "CREATE TRIGGER test_illegal_classification_change
-             AFTER UPDATE OF data_json ON audit_events
-             WHEN NEW.kind = 'deferred_to_fallback'
-             BEGIN
-               UPDATE audit_events
-               SET kind = 'mutated_illegal_kind'
-               WHERE audit_event_id = NEW.audit_event_id;
-             END;",
-        )?;
-
-        delete_turn_content(&db, "agent-a", "turn-1", Some(1), fixture_time())??;
-        let after = proof_row(&db)?;
-        assert_eq!(
-            after.4, g,
-            "classification mutation during redaction must block proof advancement"
-        );
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-    }
-
     Ok(())
 }
 
 #[test]
-fn reopen_recovers_classifiable_drift_and_rejects_unsupported_events() -> Result<()> {
-    // Case A: drifted DB whose historical events are all classifiable recovers on
-    // reopen, and a second reopen reuses the valid proof without re-scanning.
+fn reopen_leaves_drifted_and_unsupported_rows_for_delivery_classification() -> Result<()> {
+    // Case A: drifted DB whose historical events are all classifiable: reopen
+    // performs no scan, leaves the proof row untouched, and trusted appends
+    // keep working.
     {
         let (_dir, db_path, lock_path, db) = open_temp_db()?;
         seed_settled_turn(&db, "agent-a", "turn-1", 1)?;
         let ids = append_scrubbable_turn_events(&db, "agent-a", "turn-1")?;
-        // Simulate pre-fix drift from an out-of-band body redaction.
         db.connection()?.execute(
             "UPDATE audit_events
              SET data_json = json_remove(data_json, '$.data.text_preview')
              WHERE audit_event_id = ?1",
             [&ids[0]],
         )?;
-        assert!(
-            !db.observer_sync_foundations_with_self_heal()?
-                .event_projection_effect_complete
-        );
+        let before = proof_row(&db)?;
         drop(db);
 
         let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        assert!(
-            reopened
-                .observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
-        let recovered = proof_row(&reopened)?;
-        assert!(recovered.0);
-        assert_eq!(recovered.3, recovered.4);
-
-        // Stamp a distinct `verified_at` and reopen again: valid proof must be reused.
-        reopened.connection()?.execute(
-            "UPDATE observer_sync_capability_verifications
-             SET verified_at = '2026-01-01T00:00:00.000Z'
-             WHERE capability = ?1",
-            [EVENT_PROJECTION_EFFECT_COMPLETE],
-        )?;
-        drop(reopened);
-
-        let reopened_twice = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        assert!(
-            reopened_twice
-                .observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
+        let after = proof_row(&reopened)?;
         assert_eq!(
-            proof_row(&reopened_twice)?.5,
-            "2026-01-01T00:00:00.000Z",
-            "healthy proof should be reused across reopen without rescanning"
+            (after.0, after.1, after.2, after.3, after.4, after.5),
+            (before.0, before.1, before.2, before.3, before.4, before.5),
+            "reopen must not rescan or rewrite the proof row"
         );
+        let followup = AuditEvent::legacy("agent_heartbeat", json!({ "idx": 1 }));
+        reopened.audit_events().append(Some("agent-a"), &followup)?;
     }
 
-    // Case B: drifted DB containing an unsupported typed event stays unadvertised
-    // even after reopen full inventory verification.
+    // Case B: a database containing an unsupported typed event opens normally;
+    // the row stays in place for per-Agent delivery classification instead of
+    // being rejected or rewritten at startup.
     {
         let (_dir, db_path, lock_path, db) = open_temp_db()?;
         let unsupported = json!({
@@ -646,20 +503,27 @@ fn reopen_recovers_classifiable_drift_and_rejects_unsupported_events() -> Result
              VALUES ('evt-unsupported', 1, 'agent-a', 'future_unknown_typed_event', ?1, ?2)",
             params![TIME, unsupported],
         )?;
-        assert!(
-            !db.observer_sync_foundations()?
-                .event_projection_effect_complete
-        );
+        let before = proof_row(&db)?;
         drop(db);
 
         let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let proof = proof_row(&reopened)?;
-        assert!(!proof.0, "unsupported event must persist verified=false");
-        assert_eq!(proof.3, proof.4);
+        let after = proof_row(&reopened)?;
+        assert_eq!(
+            after, before,
+            "reopen must not rescan or rewrite the proof row"
+        );
+        let kept: Option<String> = reopened.with_read(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT data_json FROM audit_events WHERE audit_event_id = 'evt-unsupported'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
         assert!(
-            !reopened
-                .observer_sync_foundations()?
-                .event_projection_effect_complete
+            kept.is_some_and(|raw| raw.contains("future_unknown_typed_event")),
+            "unsupported rows stay stored for delivery classification"
         );
     }
 

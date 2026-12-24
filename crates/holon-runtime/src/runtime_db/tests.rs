@@ -9484,7 +9484,11 @@ CREATE TABLE storage_domains (
         let foundations = reopened.observer_sync_foundations()?;
         assert!(foundations.runtime_identity_stable);
         assert!(foundations.agent_identity_reserved);
-        assert!(foundations.event_projection_effect_complete);
+        // Scheme C (#5808): reopen no longer scans the whole inventory, so a
+        // fresh database never forges the legacy proof row; the
+        // `events.projection-effect.v1` field is delivered per event by
+        // construction instead of gating on this flag.
+        assert!(!foundations.event_projection_effect_complete);
         Ok(())
     }
 
@@ -9569,24 +9573,28 @@ CREATE TABLE storage_domains (
                 data: serde_json::from_str(descriptor.fixture_json)?,
             };
             db.audit_events().append(Some("default"), &typed)?;
-            let proof: (i64, i64, i64) = db.connection()?.query_row(
-                "SELECT verified, event_generation, verified_event_generation
+            // Scheme C (#5808): trusted appends keep the retained insert
+            // trigger advancing the inventory generation, but they no longer
+            // maintain the legacy verified flag, and delivery no longer gates
+            // on it.
+            let proof: (i64, i64) = db.connection()?.query_row(
+                "SELECT event_generation, verified_event_generation
                  FROM observer_sync_capability_verifications
                  WHERE capability = 'event_projection_effect_complete'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(proof.0, 1);
-            assert_eq!(proof.1, 5);
-            assert_eq!(proof.2, proof.1);
-            assert!(
-                db.observer_sync_foundations()?
-                    .event_projection_effect_complete
-            );
+            assert_eq!(proof.0, 5);
         }
         let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
         let foundations = reopened.observer_sync_foundations()?;
-        assert!(foundations.event_projection_effect_complete);
+        assert!(!foundations.event_projection_effect_complete);
+        // Trusted appends keep working across reopen without any scan.
+        let legacy = crate::types::AuditEvent::legacy(
+            "agent_state_changed",
+            serde_json::json!({ "agent_id": "default" }),
+        );
+        reopened.audit_events().append(Some("default"), &legacy)?;
         Ok(())
     }
 
@@ -9632,7 +9640,7 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
-    fn observer_sync_event_projection_effect_reuses_current_proof_on_reopen() -> Result<()> {
+    fn observer_sync_reopen_performs_no_full_inventory_rescan() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         {
             let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
@@ -9644,27 +9652,18 @@ CREATE TABLE storage_domains (
             )?;
         }
 
+        // Scheme C (#5808): reopen must not scan the whole inventory or
+        // rewrite the legacy proof row; drift is handled per event at
+        // delivery instead.
         let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let proof: (i64, String, i64, i64, i64) = reopened.connection()?.query_row(
-            "SELECT verified, detail, verification_version,
-                    event_generation, verified_event_generation
+        let detail: String = reopened.connection()?.query_row(
+            "SELECT detail
              FROM observer_sync_capability_verifications
              WHERE capability = 'event_projection_effect_complete'",
             [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            |row| row.get(0),
         )?;
-        assert_eq!(proof.0, 1);
-        assert_eq!(proof.1, "proof-reuse-sentinel");
-        assert_eq!(proof.2, EVENT_PROJECTION_EFFECT_VERIFIER_VERSION);
-        assert_eq!(proof.3, proof.4);
+        assert_eq!(detail, "proof-reuse-sentinel");
         Ok(())
     }
 
@@ -9685,7 +9684,7 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
-    fn observer_sync_event_projection_effect_reverifies_stale_version_or_epoch() -> Result<()> {
+    fn observer_sync_reopen_leaves_stale_legacy_proof_rows_alone() -> Result<()> {
         for stale_column in ["verification_version", "event_log_epoch"] {
             let (_temp_dir, db_path, lock_path) = temp_paths()?;
             {
@@ -9704,23 +9703,32 @@ CREATE TABLE storage_domains (
             }
 
             let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-            let (version, epoch, detail): (i64, String, String) =
-                reopened.connection()?.query_row(
-                    "SELECT verification_version, event_log_epoch, detail
-                     FROM observer_sync_capability_verifications
-                     WHERE capability = 'event_projection_effect_complete'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?;
-            assert_eq!(version, EVENT_PROJECTION_EFFECT_VERIFIER_VERSION);
-            assert_eq!(epoch, reopened.event_log_epoch()?);
-            assert!(detail.contains("full_inventory"));
+            let read_sql = format!(
+                "SELECT {stale_column}, detail
+                 FROM observer_sync_capability_verifications
+                 WHERE capability = 'event_projection_effect_complete'"
+            );
+            let (value, detail): (rusqlite::types::Value, String) = reopened
+                .connection()?
+                .query_row(&read_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let expected = if stale_column == "verification_version" {
+                "0".to_string()
+            } else {
+                "epoch_stale".to_string()
+            };
+            let observed = match value {
+                rusqlite::types::Value::Text(text) => text,
+                rusqlite::types::Value::Integer(int) => int.to_string(),
+                other => panic!("unexpected stale proof value: {other:?}"),
+            };
+            assert_eq!(observed, expected);
+            assert_eq!(detail, "stale-proof-sentinel");
         }
         Ok(())
     }
 
     #[test]
-    fn observer_sync_event_projection_effect_direct_write_invalidates_proof() -> Result<()> {
+    fn observer_sync_direct_write_leaves_the_legacy_proof_stale_without_rescan() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         {
             let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
@@ -9736,6 +9744,9 @@ CREATE TABLE storage_domains (
                 payload_schema_version: 1,
                 data: serde_json::json!({ "opaque": true }),
             };
+            // An out-of-band insert no longer self-heals on read and no
+            // longer fences the whole database; the unsafe event blocks only
+            // its own Agent at delivery (#5808).
             db.connection()?.execute(
                 "INSERT INTO audit_events (
                    audit_event_id, event_seq, agent_id, kind, created_at, data_json
@@ -9748,24 +9759,35 @@ CREATE TABLE storage_domains (
                     serde_json::to_string(&event)?,
                 ],
             )?;
-            assert!(
-                !db.observer_sync_foundations()?
-                    .event_projection_effect_complete,
-                "the insert trigger must make an untrusted write fail closed"
-            );
+            // Mirror the historical drift shape: the sequence allocator was
+            // advanced but the row bypassed the trusted append path.
+            db.connection()?.execute(
+                "INSERT INTO runtime_sequences (domain, scope_key, last_value)
+                 VALUES ('audit_event', 'agent:default', 1)
+                 ON CONFLICT (domain, scope_key)
+                 DO UPDATE SET last_value = MAX(last_value, 1)",
+                [],
+            )?;
         }
 
         let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
-        let proof: (i64, i64, i64, String) = reopened.connection()?.query_row(
-            "SELECT verified, event_generation, verified_event_generation, detail
+        let detail: String = reopened.connection()?.query_row(
+            "SELECT detail
              FROM observer_sync_capability_verifications
              WHERE capability = 'event_projection_effect_complete'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| row.get(0),
         )?;
-        assert_eq!(proof.0, 0);
-        assert_eq!(proof.1, proof.2);
-        assert!(proof.3.contains("full_inventory"));
+        assert!(
+            !detail.contains("full_inventory"),
+            "reopen must not run a full-history scan: {detail}"
+        );
+        // Trusted appends keep working next to the drifted row.
+        let legacy = crate::types::AuditEvent::legacy(
+            "agent_state_changed",
+            serde_json::json!({ "agent_id": "default" }),
+        );
+        reopened.audit_events().append(Some("default"), &legacy)?;
         Ok(())
     }
 
