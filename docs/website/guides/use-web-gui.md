@@ -423,7 +423,12 @@ Connector Catalog — showing the installed-package count), and **Advanced**
     **Settings → Library → Connector Catalog** (also available from the sidebar
     footer menu, the Quick Switcher, or `/connector-catalog`). The page has
     **Official catalog** and **Local packages** segmented views plus
-    **Import custom package**. In **Official catalog**, clicking **Add instance**
+    **Import custom package**. The catalog view filters entries with a
+    single-select business category filter, a protocol filter (OpenAPI, MCP
+    stdio, Remote MCP, GraphQL, JSON-RPC), and a text search; filters intersect,
+    and a clear action resets them. An additional status filter narrows entries
+    to installed or not installed. Each catalog entry carries 1-3 business
+    categories. In **Official catalog**, clicking **Add instance**
     (or **Use vX.Y.Z** under collapsible **Older versions**) automatically
     verifies and locks that exact version locally (reusing an existing local
     lock immediately) and opens package configuration directly, with no separate

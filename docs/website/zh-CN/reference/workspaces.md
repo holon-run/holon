@@ -114,6 +114,15 @@ Agent Home 工作区。
 移除当前活动根目录时必须提供 `return_to`。`branch_policy` 可设为 `keep` 或 `delete_if_merged`；选择后者时可通过 `merged_into` 指定用于比对的合并分支引用。
 安全清理流程请参阅 [Workspace 操作指南](/zh-CN/guides/work-with-workspaces.md)。
 
+### Worktree 可用性与 Agent 生命周期
+
+在 Workspace 状态检查时，处于存活检查范围内的 Worktree 会按可用性分类为 `available`、`removed` 或 `unavailable`；未经过存活检查的持久化注册不会报告可用性取值。
+
+Agent 生命周期与所链接 Worktree 的可用性是解耦的：所链接 Worktree 处于 `removed` 或 `unavailable` 并不会停止或删除 Agent，唤醒、会话与控制面访问仍然可用。不存在唤醒时透明重新挂载的行为；重新附加 Worktree 需要显式操作。
+
+即使存在过期的 Workspace 占用引用，空闲 Agent 仍可被停止，后台清理不会被其阻塞。
+
+
 ## Agent Home 与项目 Workspace
 
 角色定位请参阅 [Workspace](/zh-CN/concepts/workspaces.md)，指引文件的配置位置请参阅[定制 Agent](/zh-CN/guides/customize-agent.md)。Agent Home 通常位于 `~/.holon/agents/<agent-id>/`；当配置了自定义 `HOLON_HOME` 或处于特定活动投影时，请以运行时实际报告的路径为准。

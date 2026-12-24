@@ -510,6 +510,26 @@ Settings, you can also create a custom provider by declaring
 `providers.<id>.transport` together with a valid `providers.<id>.base_url` in
 the same update batch for a new provider ID.
 
+### Provider HTTP Timeouts
+
+Custom and persisted providers accept an optional `timeouts` object with keys
+`connect_secs`, `request_secs`, `text_headers_secs`, `body_secs`, `idle_ms`,
+and `total_secs`. All fields are optional positive integers; `0`, unknown
+fields, and out-of-range values are configuration errors.
+
+| Key | Setting | Global default |
+|-----|---------|----------------|
+| `connect_secs` | Connect timeout (seconds) | `30` |
+| `request_secs` | Request timeout (seconds) | `300` |
+| `text_headers_secs` | Text headers timeout (seconds) | `90` |
+| `body_secs` | Body timeout (seconds) | `300` |
+| `idle_ms` | Stream idle timeout (ms) | `300000` |
+| `total_secs` | Total deadline (seconds) | unset (no total deadline) |
+
+Resolution precedence is environment > endpoint > provider > built-in > global
+default, with absent fields inheriting from the next lower layer. Only the
+built-in `llamacpp` provider overrides a default (`text_headers_secs`: `600`).
+
 ### Provider Endpoints and Plans
 
 Provider configuration separates a provider account from its concrete endpoints.
