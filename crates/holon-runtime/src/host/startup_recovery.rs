@@ -659,6 +659,7 @@ impl RuntimeHost {
                         || (registry.phase == HostRuntimePhase::Closing
                             && admission.is_some_and(|admission| admission.permits_closing(self))))
                     && registry.agents.is_empty()
+                    && registry.constructing.is_empty()
                     && registry.temporary_runtimes.is_empty()
                     && registry.unloading_mutations.is_empty(),
                 "Control startup recovery requires a never-activated Host"
@@ -737,6 +738,7 @@ impl RuntimeHost {
                                 && admission
                                     .is_some_and(|admission| admission.permits_closing(self))))
                         && registry.agents.is_empty()
+                        && registry.constructing.is_empty()
                         && registry.unloading_mutations.is_empty()
                         && registry.temporary_runtimes.is_empty(),
                     "startup recovery requires no loaded, temporary, or draining runtimes before activation"
@@ -754,7 +756,8 @@ impl RuntimeHost {
                     && (registry.phase == HostRuntimePhase::Open
                         || (registry.phase == HostRuntimePhase::Closing
                             && admission.is_some_and(|admission| admission.permits_closing(self))))
-                        && registry.agents.is_empty()
+                    && registry.agents.is_empty()
+                    && registry.constructing.is_empty()
                     && registry.unloading_mutations.is_empty()
                     && registry.temporary_runtimes.is_empty(),
                 "startup recovery requires no loaded, temporary, or draining runtimes before activation"

@@ -173,49 +173,67 @@ struct RepairFacts {
     evidence_hash: String,
 }
 
-fn collect_facts_tx(
+fn has_canonical_relation_source(
+    projection: &crate::types::AgentCanonicalRelationsProjection,
+) -> bool {
+    use crate::types::AgentCanonicalValueSource as Source;
+    [
+        projection.sources.lineage,
+        projection.sources.supervision,
+        projection.sources.durability,
+        projection.sources.lifecycle_attachment,
+        projection.sources.capability_policy,
+        projection.sources.message_policy,
+    ]
+    .iter()
+    .flatten()
+    .any(|source| matches!(source, Source::Canonical))
+}
+
+fn is_stopped_deletion_job(job: Option<&AgentDeletionJob>) -> bool {
+    job.is_some_and(|job| {
+        matches!(
+            job.status,
+            AgentDeletionStatus::Abandoned
+                | AgentDeletionStatus::NeedsAttention
+                | AgentDeletionStatus::Quarantined
+        )
+    })
+}
+
+fn is_irreversible_cleanup_started_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
-    runtime_present: bool,
-) -> Result<Option<RepairFacts>> {
-    let Some(identity) = identity_tx(tx, agent_id)? else {
-        return Ok(None);
-    };
-    let job = latest_job_tx(tx, agent_id)?;
-    let projection_present = scalar_tx(
-        tx,
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id = ?1)",
-        agent_id,
-    )? != 0;
-    let relations_present = super::agent_relations::canonical_relations_from_connection(
-        tx, agent_id,
-    )?
-    .is_some_and(|projection| {
-        use crate::types::AgentCanonicalValueSource as Source;
-        [
-            projection.sources.lineage,
-            projection.sources.supervision,
-            projection.sources.durability,
-            projection.sources.lifecycle_attachment,
-            projection.sources.capability_policy,
-            projection.sources.message_policy,
-        ]
-        .iter()
-        .flatten()
-        .any(|source| matches!(source, Source::Canonical))
-    });
-    let cleanup_started = match job.as_ref() {
+    job: Option<&AgentDeletionJob>,
+) -> Result<bool> {
+    let cleanup_started = match job {
         Some(_) => private_history_cleanup_started_tx(tx, agent_id)?,
         None => false,
     };
-    let irreversible = cleanup_started
-        || job.as_ref().is_some_and(|job| {
+    Ok(cleanup_started
+        || job.is_some_and(|job| {
             job.phase.is_irreversible_cleanup_started()
                 || job
                     .quarantine
                     .as_ref()
                     .is_some_and(|q| q.phase.is_irreversible_cleanup_started())
-        });
+        }))
+}
+
+fn finish_facts_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    identity: AgentIdentityRecord,
+    job: Option<AgentDeletionJob>,
+    relations_present: bool,
+    irreversible: bool,
+    runtime_present: bool,
+) -> Result<RepairFacts> {
+    let projection_present = scalar_tx(
+        tx,
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id = ?1)",
+        agent_id,
+    )? != 0;
     let job_revision = job.as_ref().map(job_revision).unwrap_or(0);
     let hash = evidence_hash(
         agent_id,
@@ -226,7 +244,7 @@ fn collect_facts_tx(
         irreversible,
         runtime_present,
     );
-    Ok(Some(RepairFacts {
+    Ok(RepairFacts {
         identity,
         job,
         projection_present,
@@ -235,7 +253,32 @@ fn collect_facts_tx(
         job_revision,
         evidence_revision: stable_u64(&hash),
         evidence_hash: hash,
-    }))
+    })
+}
+
+fn collect_facts_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    runtime_present: bool,
+) -> Result<Option<RepairFacts>> {
+    let Some(identity) = identity_tx(tx, agent_id)? else {
+        return Ok(None);
+    };
+    let job = latest_job_tx(tx, agent_id)?;
+    let relations_present =
+        super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
+            .as_ref()
+            .is_some_and(has_canonical_relation_source);
+    let irreversible = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
+    Ok(Some(finish_facts_tx(
+        tx,
+        agent_id,
+        identity,
+        job,
+        relations_present,
+        irreversible,
+        runtime_present,
+    )?))
 }
 
 fn workspace_handoff_unsettled_tx(
@@ -387,14 +430,16 @@ fn build_diagnostic_tx(
     let Some(facts) = collect_facts_tx(tx, agent_id, runtime_present)? else {
         return Ok(None);
     };
-    let stopped_job = facts.job.as_ref().is_some_and(|job| {
-        matches!(
-            job.status,
-            AgentDeletionStatus::Abandoned
-                | AgentDeletionStatus::NeedsAttention
-                | AgentDeletionStatus::Quarantined
-        )
-    });
+    build_diagnostic_from_facts_tx(tx, agent_id, runtime_present, facts)
+}
+
+fn build_diagnostic_from_facts_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    runtime_present: bool,
+    facts: RepairFacts,
+) -> Result<Option<(AgentHistoryLimboDiagnostic, RepairFacts)>> {
+    let stopped_job = is_stopped_deletion_job(facts.job.as_ref());
     let abandoned_after_boundary = facts
         .job
         .as_ref()
@@ -543,23 +588,116 @@ fn audit_record(
     }
 }
 
+fn read_deferred_tx<T>(db: &RuntimeDb, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    db.with_read(|connection| {
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    })
+}
+
+fn evaluate_history_limbo_with_preloaded_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    runtime_present: bool,
+    identity: AgentIdentityRecord,
+    job: Option<AgentDeletionJob>,
+    relations_present: bool,
+) -> Result<Option<AgentHistoryLimboDiagnostic>> {
+    if identity.status != AgentRegistryStatus::Active {
+        return Ok(None);
+    }
+    let abandoned_job = job
+        .as_ref()
+        .is_some_and(|job| job.status == AgentDeletionStatus::Abandoned);
+    if relations_present && !abandoned_job {
+        return Ok(None);
+    }
+    let irreversible = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
+    if relations_present && !(abandoned_job && irreversible) {
+        return Ok(None);
+    }
+    let facts = finish_facts_tx(
+        tx,
+        agent_id,
+        identity,
+        job,
+        relations_present,
+        irreversible,
+        runtime_present,
+    )?;
+    let Some((diagnostic, facts)) =
+        build_diagnostic_from_facts_tx(tx, agent_id, runtime_present, facts)?
+    else {
+        return Ok(None);
+    };
+    let is_active_limbo = facts.identity.status == AgentRegistryStatus::Active
+        && (!facts.relations_present
+            || facts
+                .job
+                .as_ref()
+                .is_some_and(|job| job.status == AgentDeletionStatus::Abandoned)
+                && facts.irreversible);
+    Ok(is_active_limbo.then_some(diagnostic))
+}
+
+pub(crate) fn detail_deletion_and_limbo_snapshot(
+    db: &RuntimeDb,
+    agent_id: &str,
+    runtime_present: bool,
+) -> Result<(
+    Option<AgentDeletionJob>,
+    Option<AgentHistoryLimboDiagnostic>,
+    Option<crate::types::AgentCanonicalRelationsProjection>,
+)> {
+    read_deferred_tx(db, |tx| {
+        let identity = identity_tx(tx, agent_id)?;
+        let job = latest_job_tx(tx, agent_id)?;
+        let relations = super::agent_relations::canonical_relations_from_connection(tx, agent_id)?;
+        let relations_present = relations
+            .as_ref()
+            .is_some_and(has_canonical_relation_source);
+        let history_limbo = match identity {
+            Some(identity) => evaluate_history_limbo_with_preloaded_tx(
+                tx,
+                agent_id,
+                runtime_present,
+                identity,
+                job.clone(),
+                relations_present,
+            )?,
+            None => None,
+        };
+        Ok((job, history_limbo, relations))
+    })
+}
+
 pub(crate) fn history_limbo_diagnostic(
     db: &RuntimeDb,
     agent_id: &str,
     runtime_present: bool,
 ) -> Result<Option<AgentHistoryLimboDiagnostic>> {
-    db.transaction(|tx| {
-        let Some((diagnostic, facts)) = build_diagnostic_tx(tx, agent_id, runtime_present)? else {
+    read_deferred_tx(db, |tx| {
+        let Some(identity) = identity_tx(tx, agent_id)? else {
             return Ok(None);
         };
-        let is_active_limbo = facts.identity.status == AgentRegistryStatus::Active
-            && (facts.relations_present == false
-                || facts
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| job.status == AgentDeletionStatus::Abandoned)
-                    && facts.irreversible);
-        Ok(is_active_limbo.then_some(diagnostic))
+        if identity.status != AgentRegistryStatus::Active {
+            return Ok(None);
+        }
+        let job = latest_job_tx(tx, agent_id)?;
+        let relations_present =
+            super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
+                .as_ref()
+                .is_some_and(has_canonical_relation_source);
+        evaluate_history_limbo_with_preloaded_tx(
+            tx,
+            agent_id,
+            runtime_present,
+            identity,
+            job,
+            relations_present,
+        )
     })
 }
 
@@ -568,8 +706,38 @@ pub(crate) fn inspect_deletion_repair(
     agent_id: &str,
     runtime_present: bool,
 ) -> Result<Option<AgentDeletionRepairResponse>> {
-    db.transaction(|tx| {
-        let Some((diagnostic, _)) = build_diagnostic_tx(tx, agent_id, runtime_present)? else {
+    read_deferred_tx(db, |tx| {
+        let Some(identity) = identity_tx(tx, agent_id)? else {
+            return Ok(None);
+        };
+        if identity.status == AgentRegistryStatus::Deleted {
+            return Ok(None);
+        }
+        let job = latest_job_tx(tx, agent_id)?;
+        let stopped_job = is_stopped_deletion_job(job.as_ref());
+        let relations_present =
+            super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
+                .as_ref()
+                .is_some_and(has_canonical_relation_source);
+        if identity.status != AgentRegistryStatus::Deleting
+            && !stopped_job
+            && !(identity.status == AgentRegistryStatus::Active && !relations_present)
+        {
+            return Ok(None);
+        }
+        let irreversible = is_irreversible_cleanup_started_tx(tx, agent_id, job.as_ref())?;
+        let facts = finish_facts_tx(
+            tx,
+            agent_id,
+            identity,
+            job,
+            relations_present,
+            irreversible,
+            runtime_present,
+        )?;
+        let Some((diagnostic, _)) =
+            build_diagnostic_from_facts_tx(tx, agent_id, runtime_present, facts)?
+        else {
             return Ok(None);
         };
         let response = AgentDeletionRepairResponse {

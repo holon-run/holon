@@ -1,4 +1,5 @@
-//! Exact Task output reads. Metadata polling is pure; body acquisition is named.
+//! Exact Task output reads. Output head selection and authorized body recall
+//! execute in one consistent read-only snapshot on the reader pool.
 use super::*;
 use crate::runtime::{
     resident_input_evidence::{
@@ -6,17 +7,18 @@ use crate::runtime::{
         PreparedInputEvidence,
     },
     resident_task::{
-        CanonicalTaskFact, CapturedTasks, QualifiedTaskFact, TaskFamily, TaskKey, TaskReadError,
+        CanonicalTaskFact, CapturedTasks, QualifiedTaskFact, TaskFamily, TaskKey,
+        TaskOutputSourceHead, TaskReadError,
     },
     task_queries::{TaskQueryLease, TaskQuerySpec},
 };
-use crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest;
 
 /// Only selected Arcs/Pins; no root/domain/Runtime backref.
 #[derive(Debug)]
 struct TaskOutputRead {
     tasks: Arc<CapturedTasks>,
     fact_index: usize,
+    source_head: Option<TaskOutputSourceHead>,
     inputs: Option<CapturedInputEvidence>,
 }
 
@@ -57,7 +59,11 @@ impl TaskOutputRead {
         task
     }
     fn status(&self) -> Result<TaskStatus> {
-        super::super::task_reads::task_output_status(&self.tasks, &self.task().id)
+        super::super::task_reads::task_output_status_with_head(
+            &self.tasks,
+            &self.task().id,
+            self.source_head.as_ref(),
+        )
     }
     fn message(&self, id: &str) -> Result<&MessageEnvelope> {
         let key = InputEvidenceKey::new(InputEvidenceFamily::Message, id);
@@ -81,7 +87,7 @@ impl TaskOutputRead {
         Ok(message)
     }
     fn source(&self) -> Result<Option<&MessageEnvelope>> {
-        let Some(head) = self.tasks.output_source(&self.task().id)? else {
+        let Some(head) = self.source_head.as_ref() else {
             return Ok(None);
         };
         let key = &head.message.key;
@@ -146,64 +152,94 @@ impl RuntimeHandle {
             .iter()
             .position(|row| row.locator.key == key)
             .context("Task output body is missing")?;
-        let CanonicalTaskFact::Task(task) = &tasks.records[fact_index].fact else {
+        let CanonicalTaskFact::Task(_) = &tasks.records[fact_index].fact else {
             anyhow::bail!("Task output family differs")
         };
-        let source = tasks.output_source(id)?;
-        let reply =
-            if task.kind == TaskKind::AgentMessageWait && task.status == TaskStatus::Completed {
-                task.detail
-                    .as_ref()
-                    .and_then(|value| value.get("message_id"))
-                    .and_then(Value::as_str)
-            } else {
-                None
-            };
         let limits = self.inner.input_evidence_budget.limits();
         let remaining_bytes = limits
             .history_per_agent_bytes
             .checked_add(limits.pending_per_agent_bytes)
             .context("Task Output combined limit overflow")?;
         let remaining_records = usize::try_from(limits.record_limit)?;
-        let mut roots = BTreeSet::new();
-        if bodies {
-            roots.extend(source.map(|head| head.message.key.clone()));
-            roots.extend(reply.map(|id| InputEvidenceKey::new(InputEvidenceFamily::Message, id)));
-        }
-
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            windows: vec![],
-            mandatory_roots: roots,
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
+        let load_request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
+            recovery_at: None,
+            query: role.selection().clone(),
+            capture: Default::default(),
             record_limit: remaining_records,
             byte_limit: usize::try_from(remaining_bytes)?,
         };
-        let inputs =
-            if request.mandatory_roots.is_empty() {
-                None
-            } else {
-                let inputs = root.input_evidence.as_ref().ok_or_else(|| {
-                    InputEvidenceReadError::NeedsPreparation(
-                        request.mandatory_roots.first().unwrap().clone(),
+        let (source_head, inputs) = if bodies {
+            let mut batch = self
+                .runtime_db()
+                .read_for_preparation(|tx| {
+                    crate::runtime_db::task_snapshot::prepare_task_output_input_batch_tx(
+                        tx,
+                        &root.state,
+                        &tasks,
+                        &[id],
+                        &load_request,
+                        &self.inner.input_evidence_budget,
                     )
-                })?;
-                anyhow::ensure!(
-                    inputs.scope() == &tasks.scope,
-                    "Task output Input publication scope differs"
-                );
-                Some(inputs.capture_task_output_for_request(
-                    &tasks.records[fact_index].locator,
-                    &request,
-                )?)
-            };
+                })?
+                .context("Single output batch missing")?;
+            let (source_head, inputs) = batch.capture(
+                &tasks.records[fact_index].locator,
+                &self.inner.input_evidence_budget,
+            )?;
+            (source_head, Some(inputs))
+        } else {
+            let observed = self.runtime_db().read_for_preparation(|tx| {
+                crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+                    tx,
+                    &root.state,
+                    &tasks,
+                    &[id],
+                    &load_request,
+                    &self.inner.input_evidence_budget,
+                )
+            })?;
+            let source_head = observed.head(&tasks.records[fact_index].locator)?.cloned();
+            (source_head, None)
+        };
         Ok(TaskOutputRead {
             tasks: Arc::new(tasks),
             fact_index,
+            source_head,
             inputs,
         })
     }
+
+    async fn capture_task_output_query_consistent(
+        &self,
+        role: &TaskQueryLease,
+        id: &str,
+        bodies: bool,
+    ) -> Result<TaskOutputRead> {
+        match self
+            .with_task_publication(|| self.capture_task_output_query(role, id, bodies))
+            .await
+        {
+            Ok(read) => Ok(read),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(),
+                    Some(
+                        crate::runtime_db::task_snapshot::TaskSnapshotError::RevisionMismatch { .. }
+                            | crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(
+                                _
+                            )
+                    )
+                ) || error
+                    .to_string()
+                    .contains("Task output State changed from its original publication") =>
+            {
+                let _reservation = self.inner.mutation_owner.reserve().await?;
+                self.capture_task_output_query(role, id, bodies)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Named final-product acquisition, never called by the polling path.
     /// The owner freezes all Task/Input/Event observations through one readonly
     /// transaction; the returned readers retain neither owner nor Root.
@@ -218,7 +254,12 @@ impl RuntimeHandle {
         let read = self.capture_run_once(session)?;
         let (request, _request_material) = owner.owner_task_load_request()?;
         let ids = read.task_ids()?.collect::<Vec<_>>();
-        let mut batch = self.runtime_db().transaction(|tx| {
+        let mut batch = self.runtime_db().read_for_preparation(|tx| {
+            crate::runtime_db::task_snapshot::validate_run_once_input_cut_tx(
+                tx,
+                &read.tasks.scope,
+                &read.inputs,
+            )?;
             crate::runtime_db::task_snapshot::prepare_task_output_input_batch_tx(
                 tx,
                 &read.state,
@@ -239,13 +280,14 @@ impl RuntimeHandle {
                         task.locator.key.family == TaskFamily::Task && task.locator.key.id == id
                     })
                     .context("Output batch Task body missing")?;
-                let inputs = batch.capture(
+                let (source_head, inputs) = batch.capture(
                     &read.tasks.records[fact_index].locator,
                     &self.inner.input_evidence_budget,
                 )?;
                 reads.push(TaskOutputRead {
                     tasks: read.tasks.clone(),
                     fact_index,
+                    source_head,
                     inputs: Some(inputs),
                 });
             }
@@ -304,7 +346,7 @@ impl RuntimeHandle {
         let mut prepared_historical_task = false;
         loop {
             let read = match self
-                .with_task_publication(|| self.capture_task_output_query(&role, task_id, false))
+                .capture_task_output_query_consistent(&role, task_id, false)
                 .await
             {
                 Ok(read) => read,
@@ -332,25 +374,9 @@ impl RuntimeHandle {
                 continue;
             }
             drop(read);
-            // Full/historical output is an explicit body acquisition cause;
-            // metadata polls and repeated prepared reads remain pure captures.
-            let read = match self
-                .with_task_publication(|| self.capture_task_output_query(&role, task_id, true))
-                .await
-            {
-                Ok(read) => read,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<InputEvidenceReadError>(),
-                        Some(InputEvidenceReadError::NeedsPreparation(_))
-                    ) =>
-                {
-                    let mut owner = self.begin_mutation().await?;
-                    owner.prepare_task_output_inputs(&role, task_id).await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            let read = self
+                .capture_task_output_query_consistent(&role, task_id, true)
+                .await?;
             let ready = task_output_ready(read.task(), &read.status()?);
             if !ready && block && started_at.elapsed() < timeout {
                 drop(read);

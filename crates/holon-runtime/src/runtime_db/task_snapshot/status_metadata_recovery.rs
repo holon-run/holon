@@ -72,7 +72,6 @@ pub(in crate::runtime_db) fn read_status_metadata_for_scope_tx(
         observations,
         terminal,
         stop,
-        output,
         query,
         running,
         recovery_sources,
@@ -93,7 +92,6 @@ pub(in crate::runtime_db) fn read_status_metadata_for_scope_tx(
             && observations == &current.observations
             && terminal == &current.terminal
             && stop == &current.stop
-            && output == &current.output
             && query == &current.query
             && running == &current.running
             && recovery_sources == &current.recovery_sources

@@ -214,22 +214,29 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
         .task_observation_keys
         .contains(&key));
     assert_eq!(delta.result_messages[0].message_seq, Some(1));
-    let source = facts
-        .coverage
-        .output
-        .heads
-        .get("qualified-stop-task")
-        .context("Control omitted final Task output head")?
-        .source
-        .as_ref()
+    let expected_state =
+        f.db.agent_states()
+            .latest(&scope(&f).agent_id)?
+            .context("Control test state missing")?;
+    let stop_fact = capture.lookup(&key)?.context("Task missing")?;
+    let observed_output = f.db.read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &expected_state,
+            &capture,
+            &["qualified-stop-task"],
+            &task_request(),
+            &ledger,
+        )
+    })?;
+    let source = observed_output
+        .head(&stop_fact.locator)?
         .context("Control omitted its actual Result source")?;
     assert_eq!(source.message.key.id, delta.result_messages[0].id);
     assert_eq!(source.message.scope, scope(&f));
     assert_eq!(source.message_status, TaskStatus::Interrupted);
     assert_eq!(
-        facts
-            .coverage
-            .output
+        observed_output
             .window
             .as_ref()
             .context("Control omitted its final received window")?

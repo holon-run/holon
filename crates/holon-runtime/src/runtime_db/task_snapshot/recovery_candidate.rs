@@ -35,16 +35,6 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
 ) -> Result<TaskCurrentSnapshot> {
     let selected = &candidate.qualification.records;
     let coverage = candidate.snapshot.resident.coverage();
-    let tasks = selected
-        .iter()
-        .filter(|record| record.locator.key.family == TaskFamily::Task)
-        .map(|record| &record.locator)
-        .collect::<Vec<_>>();
-    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks)?;
-    ensure!(
-        output == coverage.output,
-        TaskPreparationCandidateStale("recovery output heads")
-    );
     let status = status_observation::observe_tx(tx, scope, selected)?;
     ensure!(
         status == coverage.status,

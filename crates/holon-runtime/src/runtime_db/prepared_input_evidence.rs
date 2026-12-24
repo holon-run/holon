@@ -1235,18 +1235,7 @@ impl EvidenceRepository<'_> {
                     work_request,
                 )?;
             }
-            if let Some((task_request, ledger)) = task_budget {
-                if let Some(delta) = super::task_snapshot::register_task_source_metadata_tx(
-                    tx,
-                    scope,
-                    &value.input_delta,
-                    task_request,
-                    ledger,
-                    None,
-                )? {
-                    value.task_delta = Some(delta);
-                }
-            }
+            let _ = task_budget;
             if let Some(current) = original_current {
                 value.current_read_writes =
                     Some(current.finish_with_audit_acks(&audit_events, |visit| {
@@ -1575,22 +1564,7 @@ impl RuntimeDb {
                                 value.work_deltas.push((scope.clone(), delta));
                             }
                         }
-                        if let Some((task_request, ledger)) = task_budget {
-                            for (scope, input) in &value.input_deltas {
-                                if let Some(delta) =
-                                    super::task_snapshot::register_task_source_metadata_tx(
-                                        tx,
-                                        scope,
-                                        input,
-                                        task_request,
-                                        ledger,
-                                        None,
-                                    )?
-                                {
-                                    value.task_deltas.push((scope.clone(), delta));
-                                }
-                            }
-                        }
+                        let _ = task_budget;
                         let scopes = prepared
                             .descriptor
                             .scopes()

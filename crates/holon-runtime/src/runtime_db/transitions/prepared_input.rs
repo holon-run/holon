@@ -4427,25 +4427,7 @@ impl RuntimeTransitionRepository<'_> {
             value.applied |= memory.applied;
         }
         drop(_dispatch_memory_phase);
-        if preflight.task_transaction.is_none()
-            && preflight.unchanged_live_task.is_none()
-            && value.effects.task_delta.is_none()
-            && !matches!(prepared.command.as_ref(), InputTransitionCommand::Timer(_))
-        {
-            let _phase = WriteCallbackPhase::QueueFinalizeTask.start(phases);
-            mark_write_upgrade();
-            if let Some(delta) = crate::runtime_db::task_snapshot::register_task_source_metadata_tx(
-                tx,
-                scope,
-                &value.effects.input_evidence_delta,
-                task_request,
-                memory_ledger,
-                preflight.memory_budget.as_mut(),
-            )? {
-                value.effects.task_delta = Some(delta);
-                value.effects.task_delta_requires_prepared_domain = true;
-            }
-        }
+        let _ = task_request;
         if let Some(unchanged) = preflight.unchanged_live_task.take() {
             unchanged.finish(&mut value)?;
         }

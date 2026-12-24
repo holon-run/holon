@@ -11,6 +11,7 @@ use crate::{
 pub(crate) struct RunOnceRead {
     pub(crate) state: Arc<AgentState>,
     pub(crate) tasks: Arc<crate::runtime::resident_task::CapturedTasks>,
+    pub(crate) output_heads: Option<crate::runtime::resident_task::TaskOutputCoverage>,
     pub(crate) inputs: CapturedBirthInputs,
     pub(crate) current: crate::runtime_db::current_query::CapturedCurrent,
     cursor: u64,
@@ -101,7 +102,13 @@ impl RunOnceRead {
     }
 
     pub(crate) fn task_output_status(&self, id: &str) -> Result<crate::types::TaskStatus> {
-        super::super::task_reads::task_output_status(&self.tasks, id)
+        Ok(self.task_output_status_opt(id)?.ok_or_else(|| {
+            crate::runtime_error::RuntimeError::not_found(
+                "task_not_found",
+                format!("task {id} not found"),
+            )
+            .with_safe_context("task_id", id)
+        })?)
     }
 
     /// Like [`RunOnceRead::task_output_status`] but reports a record missing
@@ -110,7 +117,36 @@ impl RunOnceRead {
         &self,
         id: &str,
     ) -> Result<Option<crate::types::TaskStatus>> {
-        super::super::task_reads::task_output_status_opt(&self.tasks, id)
+        use crate::runtime::resident_task::{
+            CanonicalTaskFact, TaskFamily, TaskKey, TaskReadError,
+        };
+        use crate::types::TaskStatus;
+        let key = TaskKey::new(TaskFamily::Task, id);
+        let Some(fact) = self.tasks.lookup(&key)? else {
+            return Ok(None);
+        };
+        let CanonicalTaskFact::Task(task) = &fact.fact else {
+            anyhow::bail!("selected Task fact family mismatch");
+        };
+        if matches!(
+            task.status,
+            TaskStatus::Completed
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+                | TaskStatus::Interrupted
+                | TaskStatus::Cancelling
+        ) {
+            return Ok(Some(task.status.clone()));
+        }
+        let heads = self
+            .output_heads
+            .as_ref()
+            .ok_or(TaskReadError::IncompleteOutput)?;
+        let head = heads.head(&fact.locator)?;
+        Ok(Some(head.map_or_else(
+            || task.status.clone(),
+            |source| source.message_status.clone(),
+        )))
     }
 
     pub(crate) fn tools(&self) -> impl Iterator<Item = &ToolContextProjection> {
@@ -270,9 +306,73 @@ impl crate::runtime::RuntimeHandle {
         } else {
             domain.capture_query(session.lease.selection())?
         };
+        let output_heads = if statuses {
+            let active_ids: Vec<&str> = tasks
+                .records
+                .iter()
+                .filter_map(|record| match &record.fact {
+                    crate::runtime::resident_task::CanonicalTaskFact::Task(task)
+                        if !matches!(
+                            task.status,
+                            crate::types::TaskStatus::Completed
+                                | crate::types::TaskStatus::Failed
+                                | crate::types::TaskStatus::Cancelled
+                                | crate::types::TaskStatus::Interrupted
+                                | crate::types::TaskStatus::Cancelling
+                        ) =>
+                    {
+                        Some(task.id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if active_ids.is_empty() {
+                Some(crate::runtime::resident_task::TaskOutputCoverage {
+                    window: Some(crate::runtime::resident_task::TaskOutputWindowObservation {
+                        message_ids: Vec::new(),
+                        is_exhaustive: true,
+                    }),
+                    heads: std::collections::BTreeMap::new(),
+                })
+            } else {
+                let limits = self.inner.input_evidence_budget.limits();
+                let byte_limit = usize::try_from(
+                    limits
+                        .history_per_agent_bytes
+                        .checked_add(limits.pending_per_agent_bytes)
+                        .context("RunOnce status combined limit overflow")?,
+                )?;
+                let record_limit = usize::try_from(limits.record_limit)?;
+                let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
+                    recovery_at: None,
+                    query: Default::default(),
+                    capture: Default::default(),
+                    record_limit,
+                    byte_limit,
+                };
+                Some(self.runtime_db().read_for_preparation(|tx| {
+                    crate::runtime_db::task_snapshot::validate_run_once_input_cut_tx(
+                        tx,
+                        &tasks.scope,
+                        &inputs,
+                    )?;
+                    crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+                        tx,
+                        &root.state,
+                        &tasks,
+                        &active_ids,
+                        &request,
+                        &self.inner.input_evidence_budget,
+                    )
+                })?)
+            }
+        } else {
+            None
+        };
         Ok(RunOnceRead {
             state: root.state.clone(),
             tasks: Arc::new(tasks),
+            output_heads,
             inputs,
             current,
             cursor: session.cursor,

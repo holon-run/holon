@@ -132,7 +132,6 @@ async fn run_once_all_born_heads_and_old_reply_union_exceed_the_terminal_window(
     assert_eq!(poll.task_output_status(&prior.id)?, TaskStatus::Queued);
     for id in poll.task_ids()? {
         assert_eq!(poll.task_output_status(id)?, TaskStatus::Completed);
-        poll.tasks.output_source(id)?;
     }
     assert!(poll.messages().all(|message| message.id != reply.id));
     let (read, prepared) = runtime.prepare_run_once_task_outputs(&session).await?;

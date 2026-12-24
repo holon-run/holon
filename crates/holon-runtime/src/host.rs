@@ -724,10 +724,33 @@ enum HostRuntimePhase {
     Closed,
 }
 
+struct ConstructingRuntimeSlot {
+    incarnation: u64,
+    generation: u64,
+    admission_closed: Arc<AtomicBool>,
+    completed: watch::Receiver<bool>,
+}
+
+struct ConstructingSlotSignal(watch::Sender<bool>);
+
+impl ConstructingSlotSignal {
+    fn new() -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (Self(tx), rx)
+    }
+}
+
+impl Drop for ConstructingSlotSignal {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 struct HostRuntimeRegistry {
     phase: HostRuntimePhase,
     ever_activated: bool,
     agents: BTreeMap<String, AgentEntry>,
+    constructing: BTreeMap<String, ConstructingRuntimeSlot>,
     // Keep exact installation targets visible until their retirement drain ends.
     unloading_mutations: BTreeMap<u64, RuntimeHandle>,
     unloading_exits: BTreeMap<u64, (tokio::task::AbortHandle, watch::Receiver<AgentRuntimePhase>)>,
@@ -735,6 +758,12 @@ struct HostRuntimeRegistry {
     next_generation: u64,
     recovering: HashMap<String, RuntimeRecoveryClaim>,
     quarantines: quarantine::AgentQuarantines,
+}
+
+impl HostRuntimeRegistry {
+    fn has_live_or_constructing(&self, agent_id: &str) -> bool {
+        self.agents.contains_key(agent_id) || self.constructing.contains_key(agent_id)
+    }
 }
 
 type HostShutdownResult = std::result::Result<(), HostShutdownFailure>;

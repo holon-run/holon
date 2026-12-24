@@ -380,12 +380,6 @@ fn finish_companions_tx(
     let (stop, stop_records) =
         stop_observation::observe_with_result(tx, scope, &records, inserted, result)?;
     coverage.stop = stop;
-    let locators = records
-        .iter()
-        .filter(|record| record.locator.key.family == TaskFamily::Task)
-        .map(|record| &record.locator)
-        .collect::<Vec<_>>();
-    coverage.output = query_sources::observe_output_heads_tx(tx, scope, &locators)?;
     coverage.running = running_sources::observe_tx(tx, scope, binding(tx, scope)?.as_deref(), &[])?;
     coverage.status = status_observation::observe_with_reused_heads_tx(tx, scope, &records, None)?;
     coverage.recovery_sources = recovery_sources::observe_tx(tx, scope, request, &records)?;

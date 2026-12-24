@@ -16,8 +16,7 @@ fn task(id: &str) -> TaskRecord {
     }
 }
 #[tokio::test]
-async fn exact_output_source_and_status_repeat_from_one_root_with_all_body_tables_forbidden(
-) -> Result<()> {
+async fn exact_output_source_and_status_are_captured_in_one_reader_snapshot() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     let task = task("pure-output-source");
@@ -48,16 +47,29 @@ async fn exact_output_source_and_status_repeat_from_one_root_with_all_body_table
     runtime
         .persist_task_transition_with_message(&task, "task_queued", &source)
         .await?;
-    {
-        let mut owner = runtime.begin_mutation().await?;
-        owner.prepare_task_output_inputs(&role, &task.id).await?;
-    }
     let read = runtime.capture_task_output_query(&role, &task.id, true)?;
     assert_eq!(read.status()?, TaskStatus::Completed);
     assert_eq!(
         render_task_message_body(&read.source()?.unwrap().body),
         "original exact source body"
     );
+    let metadata = runtime.capture_task_output_query(&role, &task.id, false)?;
+    assert_eq!(metadata.status()?, TaskStatus::Completed);
+    assert!(matches!(
+        metadata
+            .source()
+            .unwrap_err()
+            .downcast_ref::<InputEvidenceReadError>(),
+        Some(InputEvidenceReadError::NeedsPreparation(_))
+    ));
+    let mut drift = runtime.capture_task_output_query(&role, &task.id, true)?;
+    drift.source_head.as_mut().unwrap().message.content_digest = "a".repeat(64);
+    assert!(drift
+        .source()
+        .unwrap_err()
+        .to_string()
+        .contains("accepted Source version differs"));
+    // Once captured, the self-contained TaskOutputRead needs no database access.
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE tasks RENAME TO output_task_body_forbidden;
@@ -67,36 +79,11 @@ async fn exact_output_source_and_status_repeat_from_one_root_with_all_body_table
         )?;
         Ok(())
     })?;
-    let repeated = runtime.capture_task_output_query(&role, &task.id, true)?;
-    assert_eq!(repeated.source()?.unwrap(), read.source()?.unwrap());
-    assert_eq!(repeated.status()?, TaskStatus::Completed);
-    drop(repeated);
-    let mut drift = runtime.capture_task_output_query(&role, &task.id, true)?;
-    Arc::get_mut(&mut drift.tasks)
-        .expect("single owning test capture")
-        .coverage
-        .output
-        .heads
-        .get_mut(&task.id)
-        .unwrap()
-        .source
-        .as_mut()
-        .unwrap()
-        .message
-        .content_digest = "a".repeat(64);
-    assert!(drift
-        .source()
-        .unwrap_err()
-        .to_string()
-        .contains("accepted Source version differs"));
-    let metadata = runtime.capture_task_output_query(&role, &task.id, false)?;
-    assert!(matches!(
-        metadata
-            .source()
-            .unwrap_err()
-            .downcast_ref::<InputEvidenceReadError>(),
-        Some(InputEvidenceReadError::NeedsPreparation(_))
-    ));
+    assert_eq!(
+        render_task_message_body(&read.source()?.unwrap().body),
+        "original exact source body"
+    );
+    assert_eq!(read.status()?, TaskStatus::Completed);
     Ok(())
 }
 #[tokio::test]
@@ -137,6 +124,7 @@ async fn completed_message_wait_dereferences_original_non_task_reply_from_select
         .persist_task_transition(&task, "task_completed")
         .await?;
     let original_count = runtime.storage().read_all_messages()?.len();
+    let read = runtime.capture_task_output_query(&role, &task.id, true)?;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE tasks RENAME TO reply_output_task_forbidden;
@@ -144,7 +132,6 @@ async fn completed_message_wait_dereferences_original_non_task_reply_from_select
         )?;
         Ok(())
     })?;
-    let read = runtime.capture_task_output_query(&role, &task.id, true)?;
     assert!(read.source()?.is_none());
     assert_eq!(
         render_task_message_body(&read.message(&reply.id)?.body),
@@ -244,6 +231,10 @@ async fn actual_output_result_carrier_keeps_material_until_http_serialization() 
     assert_eq!(http_wire["task"]["output_preview"], file_text);
     drop(read);
     assert!(selected.upgrade().is_none());
+    let actual_read = runtime
+        .managed_tasks()
+        .task_output_read(&task.id, false, 0)
+        .await?;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE tasks RENAME TO wire_task_body_forbidden;
@@ -253,10 +244,6 @@ async fn actual_output_result_carrier_keeps_material_until_http_serialization() 
         )?;
         Ok(())
     })?;
-    let actual_read = runtime
-        .managed_tasks()
-        .task_output_read(&task.id, false, 0)
-        .await?;
     let actual_http = axum::Json(&actual_read.result).into_response();
     let actual_body = axum::body::to_bytes(actual_http.into_body(), usize::MAX).await?;
     let actual_wire: serde_json::Value = serde_json::from_slice(&actual_body)?;
@@ -264,5 +251,109 @@ async fn actual_output_result_carrier_keeps_material_until_http_serialization() 
     assert_eq!(actual_wire["task"]["output_preview"], file_text);
     drop(actual_read);
     drop((expected_wire, http_wire, actual_wire));
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_reject_cross_view_run_once_stitch(
+) -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    let (_, session) = runtime.begin_task_birth_session().await?;
+
+    let queued = task("cross-view-guard-task");
+    runtime
+        .persist_task_transition(&queued, "task_queued")
+        .await?;
+    let initial_task_rev = runtime
+        .inner
+        .mutation_owner
+        .capture()?
+        .unwrap()
+        .tasks
+        .as_ref()
+        .unwrap()
+        .coverage()
+        .revision;
+
+    // 1. Standalone TaskResult message enqueue/ACK does not advance TaskCoverage.revision,
+    //    yet task_output_read observes Completed + body in one reader snapshot.
+    let mut completion_msg = MessageEnvelope::new(
+        "default",
+        MessageKind::TaskResult,
+        MessageOrigin::Task {
+            task_id: queued.id.clone(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "completed without task_delta".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::TaskRejoin,
+        AdmissionContext::RuntimeOwned,
+    );
+    completion_msg.task_id = Some(queued.id.clone());
+    completion_msg.metadata = Some(serde_json::json!({
+        "task_id": queued.id,
+        "task_kind": "command_task",
+        "task_status": "completed",
+    }));
+    let committed_msg = runtime.enqueue(completion_msg).await?;
+    let after_msg_task_rev = runtime
+        .inner
+        .mutation_owner
+        .capture()?
+        .unwrap()
+        .tasks
+        .as_ref()
+        .unwrap()
+        .coverage()
+        .revision;
+    assert_eq!(
+        after_msg_task_rev, initial_task_rev,
+        "Message-only ACK must not rewrite TaskCoverage"
+    );
+    let read = runtime
+        .managed_tasks()
+        .task_output_read(&queued.id, false, 0)
+        .await?;
+    assert_eq!(read.result.task.status, TaskStatus::Completed);
+    assert_eq!(
+        read.result.task.result_summary.as_deref(),
+        Some("completed without task_delta")
+    );
+    drop(read);
+
+    // 2. RunOnce cross-view protection: while `queued` is still non-terminal in `tasks`,
+    //    capture_run_once_statuses normally succeeds in one consistent cut; if another
+    //    connection advances `input_evidence_birth` or prunes a born message without
+    //    advancing `task_domain_current.revision` or updating `PublishedRootSnapshot`,
+    //    `capture_run_once_statuses` refuses to stitch the mismatched views.
+    let consistent_poll = runtime.capture_run_once_statuses(&session)?;
+    assert_eq!(
+        consistent_poll.task_output_status(&queued.id)?,
+        TaskStatus::Completed
+    );
+    drop(consistent_poll);
+
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO input_evidence_prune_tombstones
+               (agent_id, identity_incarnation, family, record_id, prune_revision)
+             VALUES ('default', 1, 'message', ?1, 1)",
+            [&committed_msg.id],
+        )?;
+        Ok(())
+    })?;
+    let stitch_err = runtime
+        .capture_run_once_statuses(&session)
+        .expect_err("pruned born message on another connection must not stitch with stale root");
+    assert!(
+        format!("{stitch_err:#}").contains("RunOnce Input record changed or was pruned"),
+        "unexpected cross-view error: {stitch_err:#}"
+    );
     Ok(())
 }

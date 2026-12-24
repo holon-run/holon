@@ -2948,45 +2948,65 @@ fn prepare_runtime_storage_owned(
         initial_workspace_entry,
     } = setup;
     // Initialization and recovery normalization retain their existing transactions.
-    // An error before the posture ACK cannot prove their combined outcome.
-    if let Some(reservation) = reservation.as_deref_mut() {
-        reservation.begin(crate::ids::audit_event_id())?;
-    }
-    // Standalone construction materializes an explicit durable namespace while
-    // its reservation is held; missing identity is never loader incarnation proof.
-    // Reject orphaned storage before normalization or workspace initialization.
-    if runtime_db
+    // Validate an already-existing durable identity before opening an unknown
+    // mutation ticket so a concurrent `Deleting` transition leaves `MutationOwner`
+    // in its committed `Deleting` state rather than `NeedsReconcile`.
+    let durable_identity = match runtime_db
         .agent_identities()
         .latest_for_mutation(&agent_id)?
-        .is_none()
     {
-        runtime_db.agent_identities().create_with_relations(
-            &crate::types::AgentIdentityRecord::new(
-                agent_id.clone(),
-                crate::types::AgentKind::Default,
-                crate::types::AgentVisibility::Public,
-                crate::types::AgentOwnership::SelfOwned,
-                crate::types::AgentProfilePreset::PublicNamed,
-                None,
-                None,
-            ),
-            &crate::types::AgentCanonicalRecordSet::default(),
-        )?;
-    }
-    let durable_identity = runtime_db
-        .agent_identities()
-        .latest_for_mutation(&agent_id)?
-        .ok_or_else(|| anyhow!("bootstrap has no durable identity"))?;
-    anyhow::ensure!(
-        durable_identity.status == crate::types::AgentRegistryStatus::Active,
-        "bootstrap identity is no longer active"
-    );
-    if let Some(reservation) = reservation.as_deref() {
-        anyhow::ensure!(
-            durable_identity.incarnation == reservation.identity_incarnation(),
-            "bootstrap identity differs from the reserved durable incarnation"
-        );
-    }
+        Some(durable_identity) => {
+            anyhow::ensure!(
+                durable_identity.status == crate::types::AgentRegistryStatus::Active,
+                "bootstrap identity is no longer active"
+            );
+            if let Some(reservation) = reservation.as_deref() {
+                anyhow::ensure!(
+                    durable_identity.incarnation == reservation.identity_incarnation(),
+                    "bootstrap identity differs from the reserved durable incarnation"
+                );
+            }
+            if let Some(reservation) = reservation.as_deref_mut() {
+                reservation.begin(crate::ids::audit_event_id())?;
+            }
+            durable_identity
+        }
+        None => {
+            // Standalone construction materializes an explicit durable namespace while
+            // its reservation is held; missing identity is never loader incarnation proof.
+            // Reject orphaned storage before normalization or workspace initialization.
+            if let Some(reservation) = reservation.as_deref_mut() {
+                reservation.begin(crate::ids::audit_event_id())?;
+            }
+            runtime_db.agent_identities().create_with_relations(
+                &crate::types::AgentIdentityRecord::new(
+                    agent_id.clone(),
+                    crate::types::AgentKind::Default,
+                    crate::types::AgentVisibility::Public,
+                    crate::types::AgentOwnership::SelfOwned,
+                    crate::types::AgentProfilePreset::PublicNamed,
+                    None,
+                    None,
+                ),
+                &crate::types::AgentCanonicalRecordSet::default(),
+            )?;
+            let durable_identity = runtime_db
+                .agent_identities()
+                .latest_for_mutation(&agent_id)?
+                .ok_or_else(|| anyhow!("bootstrap has no durable identity"))?;
+            anyhow::ensure!(
+                durable_identity.status == crate::types::AgentRegistryStatus::Active,
+                "bootstrap identity is no longer active"
+            );
+            if let Some(reservation) = reservation.as_deref() {
+                anyhow::ensure!(
+                    durable_identity.incarnation == reservation.identity_incarnation(),
+                    "bootstrap identity differs from the reserved durable incarnation"
+                );
+            }
+            durable_identity
+        }
+    };
 
     runtime_db.prepare_workspace_context()?;
     if let Some(workspace) = initial_workspace_entry.as_ref() {

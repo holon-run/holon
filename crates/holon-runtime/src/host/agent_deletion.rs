@@ -916,15 +916,14 @@ impl RuntimeHost {
             .runtimes
             .read()
             .await
-            .agents
-            .contains_key(agent_id)
+            .has_live_or_constructing(agent_id)
     }
 
     pub(crate) fn deletion_runtime_absent_try(&self, agent_id: &str) -> bool {
         self.inner
             .runtimes
             .try_read()
-            .map(|registry| !registry.agents.contains_key(agent_id))
+            .map(|registry| !registry.has_live_or_constructing(agent_id))
             .unwrap_or(false)
     }
 

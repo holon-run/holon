@@ -449,31 +449,34 @@ fn scoped_timer_fire_refreshes_observed_global_task_output_window_in_its_origina
         None,
     )?;
     assert!(ack.record.advanced && ack.record.wake_created);
-    let delta = ack
-        .task_delta
-        .as_ref()
-        .context("Timer actual Message ACK omitted Task window invalidation")?;
-    assert_eq!(delta.revision, before.coverage().revision + 1);
-    assert!(delta.records.is_empty() && delta.stop_records.is_empty());
-    let next = before.with_committed(delta)?;
-    let observed = next.capture(&request.capture)?;
+    assert!(
+        ack.task_delta.is_none(),
+        "Timer Message-only ACK no longer rewrites TaskCoverage inside the writer lock"
+    );
+    let observed = before.capture(&request.capture)?;
+    let fact = observed
+        .lookup(&TaskKey::new(TaskFamily::Task, "timer-current-task"))?
+        .unwrap();
+    let latest_state =
+        f.db.agent_states()
+            .latest(&f.scope.agent_id)?
+            .context("Timer test state missing")?;
+    let output_heads = f.db.read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &latest_state,
+            &observed,
+            &["timer-current-task"],
+            &request,
+            &ledger,
+        )
+    })?;
     assert_eq!(
-        observed
-            .coverage
-            .output
-            .window
-            .as_ref()
-            .unwrap()
-            .message_ids,
+        output_heads.window.as_ref().unwrap().message_ids,
         vec![command.message.id.clone()]
     );
-    assert!(observed.output_source("timer-current-task")?.is_none());
-    assert!(std::sync::Arc::ptr_eq(
-        &original,
-        observed
-            .lookup(&TaskKey::new(TaskFamily::Task, "timer-current-task"))?
-            .unwrap()
-    ));
+    assert!(output_heads.head(&fact.locator)?.is_none());
+    assert!(std::sync::Arc::ptr_eq(&original, fact));
     let replay = f.db.timers().fire_with_wait_in_scope_with_task_request(
         &f.scope,
         &command,
@@ -483,6 +486,6 @@ fn scoped_timer_fire_refreshes_observed_global_task_output_window_in_its_origina
         None,
     )?;
     assert!(!replay.record.advanced && replay.task_delta.is_none());
-    drop((before, initial, next, observed, original, ack, replay));
+    drop((before, initial, observed, original, ack, replay));
     Ok(())
 }

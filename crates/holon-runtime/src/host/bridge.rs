@@ -145,6 +145,13 @@ impl RuntimeHostBridge {
             // Closing admission is synchronous. Never unload/join a runtime
             // while holding the reservation its accepted mutations may need.
             let registry = host.inner.runtimes.read().await;
+            if let Some(slot) = registry
+                .constructing
+                .get(agent_id)
+                .filter(|slot| slot.incarnation == incarnation)
+            {
+                slot.admission_closed.store(true, Ordering::Release);
+            }
             for runtime in registry
                 .agents
                 .get(agent_id)

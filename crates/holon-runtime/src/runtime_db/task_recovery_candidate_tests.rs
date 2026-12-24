@@ -96,8 +96,8 @@ fn receipt_reader_candidate_closes_current_domains_without_writer_task_body_read
 }
 
 #[test]
-fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_change() -> Result<()>
-{
+fn receipt_reader_candidate_survives_message_head_ack_without_task_revision_change_and_observes_new_head_on_read(
+) -> Result<()> {
     let (_dir, db, state, budget) = fixture()?;
     db.transaction(|tx| write_task(tx, &state, &task("receipt-head", TaskStatus::Running)))?;
     let candidate = db.read_for_preparation(|tx| {
@@ -141,48 +141,6 @@ fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_cha
         )?)
     })?;
     assert_eq!(before.0, after);
-    let error = db
-        .recovery_transaction_once(|tx| {
-            commit_task_recovery_candidate_tx(
-                tx,
-                &scope(),
-                &state,
-                &TaskCaptureRequest::current(),
-                &[],
-                4096,
-                4 * 1024 * 1024,
-                &budget,
-                None,
-                candidate,
-            )
-            .map(|_| ())
-        })
-        .unwrap_err();
-    assert!(
-        error.is::<task_snapshot::TaskPreparationCandidateStale>(),
-        "{error:#}"
-    );
-    let current: String = db.read_for_preparation(|tx| {
-        Ok(tx.query_row(
-            "SELECT coverage_json FROM task_domain_current WHERE agent_id=?1",
-            [&scope().agent_id],
-            |row| row.get(0),
-        )?)
-    })?;
-    assert_eq!(current, before.1, "stale qualification must roll back");
-    let candidate = db.read_for_preparation(|tx| {
-        prepare_task_recovery_candidate_tx(
-            tx,
-            &scope(),
-            &state,
-            &TaskCaptureRequest::current(),
-            &[],
-            4096,
-            4 * 1024 * 1024,
-            &budget,
-            None,
-        )
-    })?;
     let prepared = db.recovery_transaction_once(|tx| {
         commit_task_recovery_candidate_tx(
             tx,
@@ -197,10 +155,29 @@ fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_cha
             candidate,
         )
     })?;
+    let captured = prepared.resident.capture(&TaskCaptureRequest::current())?;
+    let fact = captured
+        .lookup(&TaskKey::new(TaskFamily::Task, "receipt-head"))?
+        .unwrap();
+    let observed = db.read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &state,
+            &captured,
+            &["receipt-head"],
+            &TaskDomainLoadRequest {
+                recovery_at: None,
+                query: Default::default(),
+                capture: TaskCaptureRequest::current(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            },
+            &budget,
+        )
+    })?;
     assert_eq!(
-        prepared.resident.coverage().output.heads["receipt-head"]
-            .source
-            .as_ref()
+        observed
+            .head(&fact.locator)?
             .context("accepted Output head missing after reader retry")?
             .message
             .key
@@ -249,15 +226,28 @@ fn receipt_reader_candidate_does_not_adopt_raw_appended_output() -> Result<()> {
             candidate,
         )
     })?;
-    assert!(
-        prepared.resident.coverage().output.heads["receipt-raw-head"]
-            .source
-            .is_none()
-    );
-    assert!(!prepared
-        .resident
-        .coverage()
-        .output
+    let captured = prepared.resident.capture(&TaskCaptureRequest::current())?;
+    let fact = captured
+        .lookup(&TaskKey::new(TaskFamily::Task, "receipt-raw-head"))?
+        .unwrap();
+    let observed = db.read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &state,
+            &captured,
+            &["receipt-raw-head"],
+            &TaskDomainLoadRequest {
+                recovery_at: None,
+                query: Default::default(),
+                capture: TaskCaptureRequest::current(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            },
+            &budget,
+        )
+    })?;
+    assert!(observed.head(&fact.locator)?.is_none());
+    assert!(!observed
         .window
         .as_ref()
         .context("Output window missing")?
@@ -452,7 +442,26 @@ fn receipt_reader_candidate_closes_output_reply_parent_and_birth_selectors() -> 
         captured.reply_task_ids("receipt-query-reply")?,
         &BTreeSet::from([task.id.clone()])
     );
-    assert!(captured.output_source(&task.id)?.is_none());
+    let observed = db.read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &state,
+            &captured,
+            &[task.id.as_str()],
+            &TaskDomainLoadRequest {
+                recovery_at: None,
+                query: query.clone(),
+                capture: TaskCaptureRequest::current(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            },
+            &budget,
+        )
+    })?;
+    let fact = captured
+        .lookup(&TaskKey::new(TaskFamily::Task, &task.id))?
+        .unwrap();
+    assert!(observed.head(&fact.locator)?.is_none());
     Ok(())
 }
 
@@ -766,9 +775,25 @@ fn receipt_reader_candidate_keeps_output_query_outside_terminal_window() -> Resu
         )
     })?;
     let capture = prepared.resident.capture_query(&query)?;
-    assert!(capture
+    let fact = capture
         .lookup(&TaskKey::new(TaskFamily::Task, &task.id))?
-        .is_some());
-    assert!(capture.output_source(&task.id)?.is_none());
+        .context("captured task missing")?;
+    let observed = db.read_for_preparation(|tx| {
+        crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+            tx,
+            &state,
+            &capture,
+            &[task.id.as_str()],
+            &TaskDomainLoadRequest {
+                recovery_at: None,
+                query: query.clone(),
+                capture: TaskCaptureRequest::current(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            },
+            &budget,
+        )
+    })?;
+    assert!(observed.head(&fact.locator)?.is_none());
     Ok(())
 }

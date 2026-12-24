@@ -237,15 +237,35 @@ impl RuntimeHost {
         agent_id: &str,
         expected_generation: Option<u64>,
     ) -> Result<()> {
-        let snapshot = {
-            let registry = self.inner.runtimes.read().await;
-            registry
-                .agents
-                .get(agent_id)
-                .filter(|entry| {
-                    expected_generation.is_none_or(|generation| entry.generation == generation)
-                })
-                .map(|entry| (entry.phase.clone(), entry.generation, entry.runtime.clone()))
+        let snapshot = loop {
+            let constructing = {
+                let registry = self.inner.runtimes.read().await;
+                if let Some(slot) = registry.constructing.get(agent_id).filter(|slot| {
+                    !*slot.completed.borrow()
+                        && expected_generation
+                            .is_none_or(|generation| slot.generation == generation)
+                }) {
+                    Some(slot.completed.clone())
+                } else {
+                    break registry
+                        .agents
+                        .get(agent_id)
+                        .filter(|entry| {
+                            expected_generation
+                                .is_none_or(|generation| entry.generation == generation)
+                        })
+                        .map(|entry| {
+                            (entry.phase.clone(), entry.generation, entry.runtime.clone())
+                        });
+                }
+            };
+            if let Some(mut completed) = constructing {
+                while !*completed.borrow_and_update() {
+                    if completed.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
         };
         let Some((mut phase, generation, runtime)) = snapshot else {
             return Ok(());
@@ -488,8 +508,27 @@ impl RuntimeHost {
         incarnation: Option<u64>,
         owner_epoch: Option<u64>,
     ) -> Result<()> {
-        let (entry, draining) = {
+        let (entry, draining) = loop {
             let mut registry = self.inner.runtimes.write().await;
+            if owner_epoch.is_none() {
+                if let Some(mut completed) = registry
+                    .constructing
+                    .get(agent_id)
+                    .filter(|slot| {
+                        !*slot.completed.borrow()
+                            && incarnation.is_none_or(|inc| slot.incarnation == inc)
+                    })
+                    .map(|slot| slot.completed.clone())
+                {
+                    drop(registry);
+                    while !*completed.borrow_and_update() {
+                        if completed.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             let matches = |runtime: &RuntimeHandle| {
                 incarnation.is_none_or(|incarnation| runtime.instance_incarnation() == incarnation)
                     && owner_epoch.is_none_or(|epoch| runtime.instance_owner_epoch() == epoch)
@@ -533,7 +572,7 @@ impl RuntimeHost {
             } else {
                 Vec::new()
             };
-            (entry, draining)
+            break (entry, draining);
         };
         if let Some(entry) = entry {
             let host = self.clone();

@@ -103,22 +103,42 @@ pub(crate) fn task_record<'a>(
         .transpose()
 }
 
+#[cfg(test)]
 pub(crate) fn task_output_status(tasks: &CapturedTasks, id: &str) -> Result<TaskStatus> {
-    Ok(task_output_status_opt(tasks, id)?.ok_or_else(|| {
-        crate::runtime_error::RuntimeError::not_found(
-            "task_not_found",
-            format!("task {id} not found"),
-        )
-        .with_safe_context("task_id", id)
-    })?)
+    task_output_status_with_head(tasks, id, None)
+}
+
+pub(crate) fn task_output_status_with_head(
+    tasks: &CapturedTasks,
+    id: &str,
+    head: Option<&crate::runtime::resident_task::TaskOutputSourceHead>,
+) -> Result<TaskStatus> {
+    Ok(
+        task_output_status_with_head_opt(tasks, id, head)?.ok_or_else(|| {
+            crate::runtime_error::RuntimeError::not_found(
+                "task_not_found",
+                format!("task {id} not found"),
+            )
+            .with_safe_context("task_id", id)
+        })?,
+    )
 }
 
 /// Status read that reports a record missing from the captured view as `None`.
 /// Stop-settle callers need this: a stopped task may settle and leave the
 /// capture, which is a settled outcome rather than a read error.
+#[cfg(test)]
 pub(crate) fn task_output_status_opt(
     tasks: &CapturedTasks,
     id: &str,
+) -> Result<Option<TaskStatus>> {
+    task_output_status_with_head_opt(tasks, id, None)
+}
+
+pub(crate) fn task_output_status_with_head_opt(
+    tasks: &CapturedTasks,
+    id: &str,
+    head: Option<&crate::runtime::resident_task::TaskOutputSourceHead>,
 ) -> Result<Option<TaskStatus>> {
     let Some(task) = task_record(tasks, id)? else {
         return Ok(None);
@@ -133,7 +153,7 @@ pub(crate) fn task_output_status_opt(
     ) {
         return Ok(Some(task.status.clone()));
     }
-    Ok(Some(tasks.output_source(id)?.map_or_else(
+    Ok(Some(head.map_or_else(
         || task.status.clone(),
         |source| source.message_status.clone(),
     )))

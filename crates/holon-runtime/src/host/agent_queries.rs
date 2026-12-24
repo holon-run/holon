@@ -1184,10 +1184,14 @@ impl RuntimeHost {
         &self,
         identity: AgentIdentityRecord,
     ) -> Result<AgentDetail> {
-        let mut deletion = self
+        let runtime_present = match self.inner.runtimes.try_read() {
+            Ok(registry) => registry.has_live_or_constructing(&identity.agent_id),
+            Err(_) => true,
+        };
+        let (mut deletion, history_limbo, snapshot_relations) = self
             .runtime_db()
             .agent_deletions()
-            .latest_for_agent(&identity.agent_id)?;
+            .detail_deletion_and_limbo_snapshot(&identity.agent_id, runtime_present)?;
         if let Some(job) = deletion.as_mut() {
             crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
                 self.runtime_db(),
@@ -1199,14 +1203,6 @@ impl RuntimeHost {
             .agent_bootstraps()
             .latest(&identity.agent_id)?
             .map(AgentBootstrapRecord::into_summary);
-        let runtime_present = match self.inner.runtimes.try_read() {
-            Ok(registry) => registry.agents.contains_key(&identity.agent_id),
-            Err(_) => true,
-        };
-        let history_limbo = self
-            .runtime_db()
-            .agent_deletions()
-            .history_limbo_diagnostic(&identity.agent_id, runtime_present)?;
         let canonical_relations = if history_limbo.is_some() {
             let (identity_lifecycle, lifecycle_fence) = match identity.status {
                 AgentRegistryStatus::Active => (
@@ -1243,9 +1239,7 @@ impl RuntimeHost {
                 }],
             }
         } else {
-            self.runtime_db()
-                .agent_canonical_relations()
-                .latest(&identity.agent_id)?
+            snapshot_relations
                 .ok_or_else(|| anyhow!("missing canonical relations for {}", identity.agent_id))?
         };
         let lineage_children = self

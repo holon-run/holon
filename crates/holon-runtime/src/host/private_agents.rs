@@ -38,17 +38,36 @@ impl RuntimeHost {
         let bootstrap_handoff_guard = self
             .wait_for_runtime_operation(request_cancelled, self.inner.bootstrap_handoff_lock.lock())
             .await?;
-        let mut registry = self
-            .wait_for_runtime_operation(request_cancelled, self.inner.runtimes.write())
-            .await?;
-        if registry.phase != HostRuntimePhase::Open {
-            return Err(anyhow::Error::new(RuntimeAdmissionClosed));
-        }
         let agent_id = match category {
             "run" => ids::runtime_id(TEMP_RUN_AGENT_PREFIX.trim_end_matches('_')),
             other => ids::runtime_id(&format!("{TEMP_AGENT_PREFIX}{other}")),
         };
         self.validate_agent_id(&agent_id)?;
+        let (admission_closed, signal) = {
+            let mut registry = self
+                .wait_for_runtime_operation(request_cancelled, self.inner.runtimes.write())
+                .await?;
+            if registry.phase != HostRuntimePhase::Open
+                || self.inner.runtime_operations.lock().unwrap().closing
+                || self.inner.runtime_operations_token.is_cancelled()
+                || request_cancelled.is_cancelled()
+            {
+                return Err(anyhow::Error::new(RuntimeAdmissionClosed));
+            }
+            registry.ever_activated = true;
+            let admission_closed = Arc::new(AtomicBool::new(false));
+            let (signal, completed) = ConstructingSlotSignal::new();
+            registry.constructing.insert(
+                agent_id.clone(),
+                ConstructingRuntimeSlot {
+                    incarnation: 1,
+                    generation: 0,
+                    admission_closed: admission_closed.clone(),
+                    completed,
+                },
+            );
+            (admission_closed, signal)
+        };
         let mut identity = AgentIdentityRecord::new(
             agent_id.clone(),
             AgentKind::Named,
@@ -61,15 +80,81 @@ impl RuntimeHost {
         identity.durability = Some(AgentDurability::Ephemeral);
         let relations =
             independent_creation_records(&identity, None, AgentCanonicalDurability::Ephemeral);
-        self.runtime_db()
+        if let Err(error) = self
+            .runtime_db()
             .agent_identities()
-            .create_with_relations(&identity, &relations)?;
-        self.cache_agent_identity(&identity)?;
-        registry.ever_activated = true;
-        let (runtime, runtime_task, phase) = match self.spawn_runtime(&agent_id, None, None).await {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                drop(registry);
+            .create_with_relations(&identity, &relations)
+            .and_then(|()| self.cache_agent_identity(&identity))
+        {
+            self.inner
+                .runtimes
+                .write()
+                .await
+                .constructing
+                .remove(&agent_id);
+            drop(signal);
+            return Err(error);
+        }
+        let constructed = self.construct_runtime_blocking(&agent_id, None, None).await;
+        enum TempPostConstruct {
+            Failed(anyhow::Error),
+            AbortedBeforeStart {
+                runtime: RuntimeHandle,
+                error: anyhow::Error,
+            },
+            StartFailed {
+                task: JoinHandle<()>,
+                error: anyhow::Error,
+            },
+            Installed {
+                runtime: RuntimeHandle,
+                runtime_task: JoinHandle<()>,
+            },
+        }
+        let post_construct = {
+            let mut registry = self.inner.runtimes.write().await;
+            registry.constructing.remove(&agent_id);
+            drop(signal);
+            match constructed {
+                Err(error) => TempPostConstruct::Failed(error),
+                Ok((runtime, agent_observation)) => {
+                    if registry.phase != HostRuntimePhase::Open
+                        || admission_closed.load(Ordering::Acquire)
+                        || !self.inner.registry.matches_agent_identity(&identity)
+                    {
+                        TempPostConstruct::AbortedBeforeStart {
+                            runtime,
+                            error: anyhow::Error::new(RuntimeAdmissionClosed),
+                        }
+                    } else {
+                        match self.start_constructed_runtime(
+                            &agent_id,
+                            runtime,
+                            None,
+                            agent_observation,
+                        ) {
+                            Err((error, task)) => TempPostConstruct::StartFailed { task, error },
+                            Ok((runtime, runtime_task, phase)) => {
+                                registry.temporary_runtimes.insert(
+                                    agent_id.clone(),
+                                    TemporaryRuntimeEntry {
+                                        runtime: runtime.clone(),
+                                        abort: runtime_task.abort_handle(),
+                                        phase,
+                                    },
+                                );
+                                TempPostConstruct::Installed {
+                                    runtime,
+                                    runtime_task,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let (runtime, runtime_task) = match post_construct {
+            TempPostConstruct::Failed(error) => {
                 drop(bootstrap_handoff_guard);
                 if let Err(cleanup_error) = self
                     .archive_temporary_runtime_identity_owned(&agent_id)
@@ -79,15 +164,37 @@ impl RuntimeHost {
                 }
                 return Err(error);
             }
+            TempPostConstruct::AbortedBeforeStart { runtime, error } => {
+                drop(bootstrap_handoff_guard);
+                runtime
+                    .retire_instance_locally("temporary_activation_aborted_before_start")
+                    .await;
+                let _ = runtime.join_retiring_resources().await;
+                if let Err(cleanup_error) = self
+                    .archive_temporary_runtime_identity_owned(&agent_id)
+                    .await
+                {
+                    tracing::warn!(agent_id, error = %cleanup_error, "temporary bootstrap identity retirement failed");
+                }
+                return Err(error);
+            }
+            TempPostConstruct::StartFailed { task, error } => {
+                let _ = task.await;
+                drop(bootstrap_handoff_guard);
+                if let Err(cleanup_error) = self
+                    .archive_temporary_runtime_identity_owned(&agent_id)
+                    .await
+                {
+                    tracing::warn!(agent_id, error = %cleanup_error, "temporary bootstrap identity retirement failed");
+                }
+                return Err(error);
+            }
+            TempPostConstruct::Installed {
+                runtime,
+                runtime_task,
+            } => (runtime, runtime_task),
         };
-        registry.temporary_runtimes.insert(
-            agent_id.clone(),
-            TemporaryRuntimeEntry {
-                runtime: runtime.clone(),
-                abort: runtime_task.abort_handle(),
-                phase,
-            },
-        );
+        drop(bootstrap_handoff_guard);
         let spawned = Arc::new(Mutex::new(Some((agent_id, runtime, runtime_task))));
         let (handoff, handed_off) = tokio::sync::oneshot::channel();
         let cleanup_spawned = spawned.clone();
