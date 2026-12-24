@@ -58,7 +58,7 @@ pub async fn events(
         .await
         .map_err(error_response)?
         .map_err(|error| agent_read_access_error(&agent_id, AgentReadSurface::EventPage, error))?;
-    if let Some(error) = unsafe_projection_effect_gap(&agent_id, &page) {
+    if let Some(error) = unsafe_projection_effect_gap(&agent_id, page.events(), &page.recovery) {
         return Err(error);
     }
     let first = page.events().next().map(|event| event.event_seq);
@@ -248,6 +248,15 @@ pub async fn events_stream(
         .map_err(error_response)?
         .map_err(agent_access_error)?;
     let start_index = initial_buffered_events(&page, after_seq)?;
+    // Only the first pending event can fail the HTTP handshake. A later
+    // gap must still allow the safe prefix to reach the client.
+    if let Some(error) = unsafe_projection_effect_gap(
+        &agent_id,
+        page.events().rev().skip(start_index).take(1),
+        &page.recovery,
+    ) {
+        return Err(error);
+    }
     let scope = state
         .host
         .event_stream_scope(&page)
@@ -470,23 +479,19 @@ fn initial_buffered_events(
 /// be safely interpreted (unknown typed kind, schema mismatch, future
 /// version, or corrupt metadata). The page must fail instead of silently
 /// skipping the gap; only the affected Agent is blocked (#5808).
-fn unsafe_projection_effect_gap(
+fn unsafe_projection_effect_gap<'a>(
     agent_id: &str,
-    page: &crate::host::OwnedEventPageRead,
+    events: impl Iterator<Item = &'a AuditEvent>,
+    recovery: &crate::runtime_db::AgentEventRecoveryWindow,
 ) -> Option<(StatusCode, Json<Value>)> {
-    for event in page.events() {
+    for event in events {
         if let ProjectionEffectClassification::Unsupported(reason) = classify_projection_effect(
             &event.kind,
             event.contract_version,
             &event.payload_schema,
             event.payload_schema_version,
         ) {
-            return Some(unsafe_event_gap_error(
-                agent_id,
-                event,
-                reason,
-                &page.recovery,
-            ));
+            return Some(unsafe_event_gap_error(agent_id, event, reason, recovery));
         }
     }
     None

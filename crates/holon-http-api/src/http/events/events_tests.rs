@@ -148,7 +148,7 @@ async fn event_stream_stops_before_the_unsafe_event_and_reconnect_stays_blocked(
     host.create_named_agent("agent-a", None).await?;
     append_legacy_event(&host, "agent-a", "a-safe-1")?;
     append_legacy_event(&host, "agent-a", "a-safe-2")?;
-    insert_unsupported_event(&host, "agent-a", "evt-unsafe-a")?;
+    let gap_seq = insert_unsupported_event(&host, "agent-a", "evt-unsafe-a")?;
     append_legacy_event(&host, "agent-a", "a-after-gap")?;
 
     // History replay delivers events before the unsafe event, stops there,
@@ -166,20 +166,31 @@ async fn event_stream_stops_before_the_unsafe_event_and_reconnect_stays_blocked(
     assert!(!stream.contains("evt-unsafe-a"), "stream: {stream}");
     assert!(!stream.contains("a-after-gap"), "stream: {stream}");
 
-    // Reconnect from the last safe position: the unsafe event still blocks
-    // progress, so the replayed stream again stops before it.
+    // Resume exactly where the client stopped, not at a fixture-specific offset.
+    let last_id = stream
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("id: "))
+        .expect("last safe SSE id")
+        .parse::<i64>()?;
+    assert_eq!(last_id + 1, gap_seq);
     let (status, body) = get(
         &host,
-        "/api/agents/agent-a/events/stream?after_seq=2&limit=10",
+        &format!("/api/agents/agent-a/events/stream?after_seq={last_id}&limit=10"),
     )
     .await?;
-    assert_eq!(status, StatusCode::OK);
-    let stream = String::from_utf8_lossy(&body);
-    assert!(!stream.contains("evt-unsafe-a"), "stream: {stream}");
-    assert!(!stream.contains("a-after-gap"), "stream: {stream}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let gap: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(gap["code"], "unsafe_event_gap");
+    assert_eq!(gap["agent_id"], "agent-a");
+    assert_eq!(gap["event_seq"], gap_seq);
 
     // A page resume that would cross the gap is rejected the same way.
-    let (status, body) = get(&host, "/api/agents/agent-a/events?order=asc&after_seq=2").await?;
+    let (status, body) = get(
+        &host,
+        &format!("/api/agents/agent-a/events?order=asc&after_seq={last_id}"),
+    )
+    .await?;
     assert_eq!(
         status,
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -187,7 +198,6 @@ async fn event_stream_stops_before_the_unsafe_event_and_reconnect_stays_blocked(
         String::from_utf8_lossy(&body)
     );
     let body: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(body["code"], "unsafe_event_gap");
-    assert_eq!(body["agent_id"], "agent-a");
+    assert_eq!(body, gap);
     Ok(())
 }
