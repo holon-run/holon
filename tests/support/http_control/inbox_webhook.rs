@@ -1012,9 +1012,12 @@ pub async fn inbox_webhook_agent_deletion_purges_ledger() -> Result<()> {
         .next()
         .unwrap()
         .to_string();
+    // Keep a pending ledger entry without racing deletion against a live turn.
     expect_json(
         client
             .post(format!("{base}/api/inbox/webhooks/{token}"))
+            .header("x-holon-wake-class", "record_only")
+            .body("pending entry")
             .send()
             .await?,
         StatusCode::ACCEPTED,
