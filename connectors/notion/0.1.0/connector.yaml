@@ -1,0 +1,23 @@
+formatVersion: 1
+id: notion
+version: 0.1.0
+name: Notion
+summary: Search, page and block reads, and database / data source queries from the Notion Public API with a fixed Notion-Version header.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.notion.com/v1
+apiSchema: openapi.yaml
+auth:
+  type: headers
+  fields:
+    - name: notionToken
+      sensitive: true
+  headers:
+    - name: Authorization
+      template: "Bearer {{notionToken}}"
+    - name: Notion-Version
+      template: "2026-12-01"
+requires:
+  capabilities:
+    - http
+    - openapi3
