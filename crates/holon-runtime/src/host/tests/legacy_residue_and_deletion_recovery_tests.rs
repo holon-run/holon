@@ -345,6 +345,168 @@ async fn legacy_residue_scanner_retries_failed_batch_after_restart_without_dupli
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn legacy_residue_scanner_persists_verified_and_admitted_entries_before_corrupted_later_job()
+{
+    let (_home, host) = test_host();
+    let config = host.config().as_ref().clone();
+
+    // 1. Cleanly completed marker-less agent before the corrupted row:
+    //    batch verification should still persist `residue_verified_at`.
+    let clean_id = "legacy-batch-00";
+    let clean = AgentIdentityRecord::new(
+        clean_id,
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    host.append_agent_identity(&clean).unwrap();
+    host.runtime_db().agent_identities().upsert(&clean).unwrap();
+    let (_, clean_job, _) = host
+        .begin_public_agent_deletion(clean_id, false, "operator")
+        .await
+        .unwrap();
+    host.execute_deletion_job(clean_job).await.unwrap();
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(clean_id)
+        .unwrap()
+        .unwrap()
+        .residue_verified_at
+        .is_none());
+
+    // 2. Deleted agent with no deletion job before the corrupted row:
+    //    CleanupRepair admission must persist before the corrupted row fails.
+    let mut missing_job_agent = AgentIdentityRecord::new(
+        "legacy-batch-01",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(host.config().default_agent_id.clone()),
+        Some("task-legacy-batch-01".into()),
+    );
+    missing_job_agent.status = AgentRegistryStatus::Deleted;
+    missing_job_agent.deleted_at = Some(missing_job_agent.updated_at);
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&missing_job_agent)
+        .unwrap();
+
+    // 3. Corrupted later job in the same scan batch.
+    let mut corrupted = AgentIdentityRecord::new(
+        "legacy-batch-02",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(host.config().default_agent_id.clone()),
+        Some("task-legacy-batch-02".into()),
+    );
+    corrupted.status = AgentRegistryStatus::Deleted;
+    corrupted.deleted_at = Some(corrupted.updated_at);
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&corrupted)
+        .unwrap();
+    let (_, corrupted_job, created) = host
+        .runtime_db()
+        .agent_deletions()
+        .begin(
+            &corrupted.agent_id,
+            corrupted.revision,
+            "legacy-batch-test",
+            false,
+        )
+        .unwrap();
+    assert!(created);
+
+    let connection = host.runtime_db().connection().unwrap();
+    let saved_payload: String = connection
+        .query_row(
+            "SELECT payload_json FROM agent_deletion_jobs WHERE agent_id = ?1",
+            [&corrupted.agent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE agent_deletion_jobs SET payload_json = '{' WHERE agent_id = ?1",
+            [&corrupted.agent_id],
+        )
+        .unwrap();
+
+    let error = host
+        .scan_legacy_deletion_residue_batch()
+        .await
+        .expect_err("corrupted later job must fail the batch");
+    assert!(error.chain().any(|cause| {
+        cause
+            .to_string()
+            .contains("decoding agent deletion job payload")
+    }));
+
+    assert!(
+        host.runtime_db()
+            .agent_deletions()
+            .latest_for_agent(clean_id)
+            .unwrap()
+            .unwrap()
+            .residue_verified_at
+            .is_some(),
+        "prior clean completed job must retain its verified marker"
+    );
+    let admitted = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&missing_job_agent.agent_id)
+        .unwrap()
+        .expect("prior missing-job agent must persist CleanupRepair before later decode failure");
+    assert_eq!(admitted.mode, AgentDeletionMode::CleanupRepair);
+
+    connection
+        .execute(
+            "UPDATE agent_deletion_jobs SET payload_json = ?1 WHERE agent_id = ?2",
+            rusqlite::params![saved_payload, corrupted.agent_id],
+        )
+        .unwrap();
+    drop(connection);
+    drop(host);
+
+    let restarted =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    let outcome = restarted
+        .scan_legacy_deletion_residue_batch()
+        .await
+        .unwrap();
+    assert_eq!(outcome.created, 0);
+    assert_eq!(
+        restarted
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&missing_job_agent.agent_id)
+            .unwrap()
+            .unwrap()
+            .deletion_id,
+        admitted.deletion_id
+    );
+    assert_eq!(
+        restarted
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&corrupted.agent_id)
+            .unwrap()
+            .unwrap()
+            .deletion_id,
+        corrupted_job.deletion_id
+    );
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn legacy_residue_scanner_diagnoses_missing_relations_without_deleting() {
     let (_home, host) = test_host();
     let parent_id = host.config().default_agent_id.clone();

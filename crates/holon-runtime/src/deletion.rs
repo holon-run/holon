@@ -634,29 +634,46 @@ impl RuntimeHost {
             let existing_job = self
                 .runtime_db()
                 .agent_deletions()
-                .latest_for_agent(&identity.agent_id)?;
-            if identity.status == AgentRegistryStatus::Deleted {
-                if let Some(job) = existing_job.as_ref() {
-                    if job.status == AgentDeletionStatus::Completed
-                        && job.residue_verified_at.is_none()
-                    {
-                        unverified_completed_ids.push(identity.agent_id.clone());
-                    }
+                .latest_for_agent(&identity.agent_id);
+            match &existing_job {
+                Ok(Some(job))
+                    if identity.status == AgentRegistryStatus::Deleted
+                        && job.status == AgentDeletionStatus::Completed
+                        && job.residue_verified_at.is_none() =>
+                {
+                    unverified_completed_ids.push(identity.agent_id.clone());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // Defer returning this decode/read error until the ordered
+                    // admission pass reaches this identity, so earlier valid
+                    // entries in the batch still persist their side effects.
+                    existing_jobs.insert(identity.agent_id.clone(), existing_job);
+                    break;
                 }
             }
             existing_jobs.insert(identity.agent_id.clone(), existing_job);
         }
-        let mut batch_verifications =
+        let mut batch_verifications = if unverified_completed_ids.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
             crate::runtime_db::agent_deletion_cleanup::verify_private_history_cleared_batch(
                 self.runtime_db(),
                 &unverified_completed_ids,
-            )?;
+            )?
+        };
 
         for identity in &batch.identities {
             if identity.agent_id == self.config().default_agent_id {
                 continue;
             }
-            let existing_job = existing_jobs.remove(&identity.agent_id).unwrap_or(None);
+            let existing_job = match existing_jobs.remove(&identity.agent_id) {
+                Some(result) => result?,
+                None => self
+                    .runtime_db()
+                    .agent_deletions()
+                    .latest_for_agent(&identity.agent_id)?,
+            };
             if existing_job.as_ref().is_some_and(|job| {
                 matches!(
                     job.status,
@@ -737,11 +754,25 @@ impl RuntimeHost {
                         self.notify_deletion_coordinator();
                     } else if let Some((mut completed_repair, verify_err)) = failed_completed_repair
                     {
+                        // A same-incarnation Completed `CleanupRepair` whose proof is
+                        // missing or not yet purged (and which was not already the
+                        // one-shot explicit recreation repair) is left untouched so
+                        // explicit `create` can re-validate incarnation and ownership
+                        // in its writer transaction and admit at most one repair
+                        // (#5788, #5792). Never park, create a nested job, or fake
+                        // `residue_verified_at`.
+                        let defer_to_explicit_recreation = verify_err
+                            .downcast_ref::<crate::runtime_db::agent_deletion_cleanup::RepairableCleanupProofError>()
+                            .is_some()
+                            && completed_repair.requested_by
+                                != crate::runtime_db::repositories::RECREATION_PROOF_REPAIR_REQUESTER
+                            && completed_repair.expected_identity_revision == identity.revision
+                            && completed_repair.created_at >= identity.created_at;
                         // `ensure_agent_deletion_tx` refuses to auto-spawn a nested
                         // `CleanupRepair` on top of an already-Completed `CleanupRepair`.
                         // Park the failed repair for operator attention unless the
                         // verification read hit a transient SQLite busy/locked or I/O
-                        // error, so the residue scanner does not re-scan it forever.
+                        // error, or is deferred to explicit recreation above.
                         let is_transient_storage = verify_err.chain().any(|cause| {
                             cause.downcast_ref::<std::io::Error>().is_some()
                                 || matches!(
@@ -756,7 +787,7 @@ impl RuntimeHost {
                                     ))
                                 )
                         });
-                        if !is_transient_storage {
+                        if !defer_to_explicit_recreation && !is_transient_storage {
                             let now = Utc::now();
                             completed_repair.park_for_attention_with_cleanup_state(
                                 AgentDeletionFailureKind::TerminalInvariant,

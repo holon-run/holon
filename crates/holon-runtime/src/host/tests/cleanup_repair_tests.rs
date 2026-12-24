@@ -198,3 +198,135 @@ async fn cleanup_repair_rejects_unreadable_proof_wrong_incarnation_and_ambiguous
     assert_eq!(job(&host), old);
     tombstone(&host);
 }
+
+#[tokio::test]
+async fn cleanup_repair_scanner_defers_repairable_proof_across_repeats_and_parks_post_explicit_loss(
+) {
+    let (_home, host) = test_host();
+    let old = completed_repair(&host).await;
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE runtime_metadata SET value = json_set(value, '$.purged', json('false')) WHERE key = ?1",
+            [PROOF],
+        )
+        .unwrap();
+
+    // Repeated residue scans (wrapping the scan cursor across multiple full
+    // passes) must leave a same-incarnation incomplete-proof Completed
+    // CleanupRepair untouched (no park, no nested job, no fake verified).
+    for _ in 0..4 {
+        let outcome = host.scan_legacy_deletion_residue_batch().await.unwrap();
+        assert_eq!(outcome.created, 0);
+        let current = job(&host);
+        assert_eq!(current, old);
+        assert!(current.residue_verified_at.is_none());
+    }
+
+    // Explicit recreation validates ownership in its writer transaction and
+    // admits exactly one repair under concurrency.
+    let (a, b) = tokio::join!(rejected(&host), rejected(&host));
+    let (started, reused) = if a.kind == "deletion_cleanup_repair_started" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(started.kind, "deletion_cleanup_repair_started");
+    assert_eq!(reused.kind, "deletion_incomplete");
+    let explicit = job(&host);
+    assert_eq!(
+        explicit.requested_by,
+        crate::runtime_db::repositories::RECREATION_PROOF_REPAIR_REQUESTER
+    );
+    host.execute_deletion_job(explicit.clone()).await.unwrap();
+    let completed_explicit = job(&host);
+    assert_eq!(completed_explicit.status, AgentDeletionStatus::Completed);
+
+    // After the explicit repair succeeds with a valid proof, scanning marks
+    // `residue_verified_at` and stops without looping.
+    while host
+        .scan_legacy_deletion_residue_batch()
+        .await
+        .unwrap()
+        .cursor
+        .is_some()
+    {}
+    let verified_scan = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    assert_eq!(verified_scan.created, 0);
+    assert!(job(&host).residue_verified_at.is_some());
+
+    // If proof goes missing again AFTER an explicit recreation repair already
+    // completed, background scanning must park it in NeedsAttention instead of
+    // deferring forever.
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE agent_deletion_jobs SET payload_json = json_remove(payload_json, '$.residue_verified_at') WHERE agent_id = ?1",
+            [ID],
+        )
+        .unwrap();
+    remove_proof(&host);
+    while host
+        .scan_legacy_deletion_residue_batch()
+        .await
+        .unwrap()
+        .cursor
+        .is_some()
+    {}
+    let _ = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    let parked = job(&host);
+    assert_eq!(parked.deletion_id, completed_explicit.deletion_id);
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+}
+
+#[tokio::test]
+async fn cleanup_repair_scanner_still_parks_cross_incarnation_inconsistent_and_unreadable_proof() {
+    for (case, proof_json) in [
+        (
+            "cross_incarnation",
+            r#"{"incarnation":1,"settled":true,"purged":true}"#,
+        ),
+        (
+            "inconsistent_purged_unsettled",
+            r#"{"incarnation":2,"settled":false,"purged":true}"#,
+        ),
+        ("unreadable_json", "{"),
+    ] {
+        let (_home, host) = test_host();
+        let old = completed_repair(&host).await;
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE runtime_metadata SET value = ?1 WHERE key = ?2",
+                [proof_json, PROOF],
+            )
+            .unwrap();
+        let outcome = host.scan_legacy_deletion_residue_batch().await.unwrap();
+        assert_eq!(outcome.created, 0, "{case}");
+        let parked = job(&host);
+        assert_eq!(parked.deletion_id, old.deletion_id, "{case}");
+        assert_eq!(
+            parked.status,
+            AgentDeletionStatus::NeedsAttention,
+            "{case}: {parked:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cleanup_repair_scanner_still_parks_actual_residue_under_valid_proof() {
+    let (_home, host) = test_host();
+    let old = completed_repair(&host).await;
+    host.runtime_db()
+        .agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(ID))
+        .unwrap();
+    let outcome = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    assert_eq!(outcome.created, 0);
+    let parked = job(&host);
+    assert_eq!(parked.deletion_id, old.deletion_id);
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+}
