@@ -303,6 +303,7 @@ impl RuntimeHost {
                     } else if execution_blockers.iter().any(|b| b.kind != "stale_projection") {
                         let is_unknown_only = execution_blockers
                             .iter()
+                            .filter(|b| b.kind != "stale_projection")
                             .all(|b| b.kind == "unknown_execution");
                         let verdict = if is_unknown_only {
                             "blocked_unknown_execution"

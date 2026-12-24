@@ -120,50 +120,84 @@ async fn force_delete_defers_protected_and_unsafe_home_without_following_links()
     }
 }
 
+async fn seed_force_delete_terminal_projection(host: &RuntimeHost, id: &str) {
+    let runtime = host.get_operator_agent(id).await.unwrap();
+    runtime.wait_for_bootstrap().await.unwrap();
+    runtime
+        .enqueue(MessageEnvelope::new(
+            id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "finish this turn".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    wait_for_brief_count(&runtime, 1).await;
+    let db = host.runtime_db();
+    let mut state = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let state = db.agent_states().latest(id).unwrap().unwrap();
+            if state.last_turn_terminal.is_some()
+                && state.current_turn_id.is_none()
+                && state.status != AgentStatus::AwakeRunning
+            {
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.unload_runtime(id).await;
+    // Simulate the legacy residual active projection, retaining the real terminal.
+    state.current_turn_id = Some(state.last_turn_terminal.as_ref().unwrap().turn_id.clone());
+    db.agent_states().upsert_for_fixture(&state).unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_cascade_unknown_execution_with_stale_projection() {
+    let (_home, host) = test_host();
+    let target = retained_cleanup_fixture(&host, "cascade-stale");
+    seed_force_delete_terminal_projection(&host, &target.agent_id).await;
+    let child = seed_supervised_child(&host, &target.agent_id, "cascade-unknown");
+    let states = host.runtime_db().agent_states();
+    let mut state = states.latest(&child.agent_id).unwrap().unwrap();
+    state.status = AgentStatus::AwakeRunning;
+    state.current_run_id = Some("run-without-exit".into());
+    states.upsert_for_fixture(&state).unwrap();
+
+    let preview = host
+        .preview_force_delete_agent(&target.agent_id, Some(target.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(!preview.eligible);
+    assert!(preview.confirmation_token.is_none());
+    assert!(preview
+        .execution_blockers
+        .iter()
+        .any(|b| b.agent_id == target.agent_id && b.kind == "stale_projection"));
+    assert!(preview
+        .execution_blockers
+        .iter()
+        .any(|b| b.agent_id == child.agent_id && b.kind == "unknown_execution"));
+    assert_eq!(preview.verdict, "blocked_unknown_execution");
+}
+
 #[tokio::test]
 async fn force_delete_and_ordinary_after_terminal_runtime_reload() {
     for force in [false, true] {
         let (_home, host) = test_host();
         let child = retained_cleanup_fixture(&host, "terminal-reload");
         let id = &child.agent_id;
-        let runtime = host.get_operator_agent(id).await.unwrap();
-        runtime.wait_for_bootstrap().await.unwrap();
-        runtime
-            .enqueue(MessageEnvelope::new(
-                id,
-                MessageKind::OperatorPrompt,
-                MessageOrigin::Operator {
-                    actor_id: None,
-                    actor_display_name: None,
-                },
-                AuthorityClass::OperatorInstruction,
-                Priority::Normal,
-                MessageBody::Text {
-                    text: "finish this turn".into(),
-                },
-            ))
-            .await
-            .unwrap();
-        wait_for_brief_count(&runtime, 1).await;
+        seed_force_delete_terminal_projection(&host, id).await;
         let db = host.runtime_db();
-        let mut state = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            loop {
-                let state = db.agent_states().latest(id).unwrap().unwrap();
-                if state.last_turn_terminal.is_some()
-                    && state.current_turn_id.is_none()
-                    && state.status != AgentStatus::AwakeRunning
-                {
-                    break state;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        host.unload_runtime(id).await;
-        // Simulate the legacy residual active projection, retaining the real terminal.
-        state.current_turn_id = Some(state.last_turn_terminal.as_ref().unwrap().turn_id.clone());
-        db.agent_states().upsert_for_fixture(&state).unwrap();
         let reloaded = host.get_operator_agent(id).await.unwrap();
         reloaded.wait_for_bootstrap().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
