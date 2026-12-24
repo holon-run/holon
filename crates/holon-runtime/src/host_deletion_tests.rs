@@ -602,10 +602,71 @@ async fn deletion_terminalizes_triggered_waits() {
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+async fn wait_for_agent_deletion_idle(host: &RuntimeHost, agent_id: &str) {
+    use rusqlite::OptionalExtension;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let ready = host
+                .runtime_db()
+                .with_read(|conn| {
+                    let open_turns: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM turn_records WHERE agent_id=?1 AND terminal_kind IS NULL",
+                        [agent_id],
+                        |r| r.get(0),
+                    )?;
+                    let open_attempts: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM execution_protocol_attempts WHERE agent_id=?1 AND lifecycle_state='open'",
+                        [agent_id],
+                        |r| r.get(0),
+                    )?;
+                    if open_turns > 0 || open_attempts > 0 {
+                        return Ok(false);
+                    }
+                    let Some(raw) = conn
+                        .query_row(
+                            "SELECT payload_json FROM agent_states WHERE agent_id=?1",
+                            [agent_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    else {
+                        return Ok(true);
+                    };
+                    let state: AgentState = serde_json::from_str(&raw)?;
+                    if state.current_run_id.is_some()
+                        || state.status == AgentStatus::AwakeRunning
+                    {
+                        return Ok(false);
+                    }
+                    if state.current_turn_id.is_none()
+                        && state.current_execution_binding.is_none()
+                        && state.current_turn_work_item_id.is_none()
+                    {
+                        return Ok(true);
+                    }
+                    Ok(state.last_turn_terminal.as_ref().is_some_and(|terminal| {
+                        Some(terminal.turn_id.as_str()) == state.current_turn_id.as_deref()
+                            && terminal.turn_index == state.turn_index
+                    }))
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("agent {agent_id} did not settle before deletion admission"));
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn recreated_agent_initializes_each_incarnation_without_old_bootstrap_replay() {
     let fixture = provider_test_config(Some("dummy-token"));
-    let host = RuntimeHost::new(fixture.config).unwrap();
+    let host =
+        RuntimeHost::new_with_provider(fixture.config, Arc::new(StubProvider::new("done")))
+            .unwrap();
     let agent_id = "clean-slate-intro";
     host.default_runtime().await.unwrap();
     let mut previous: Option<AgentBootstrapRecord> = None;
@@ -657,6 +718,7 @@ async fn recreated_agent_initializes_each_incarnation_without_old_bootstrap_repl
         }
         previous = Some(bootstrap);
         if incarnation < 34 {
+            wait_for_agent_deletion_idle(&host, agent_id).await;
             let (_, job, _) = host
                 .begin_public_agent_deletion(agent_id, false, "test")
                 .await
@@ -721,6 +783,23 @@ async fn deleting_a_provider_blocked_turn_leaves_no_working_state_after_recreati
         .unwrap()
         .unwrap();
     assert_eq!(before.value.active_turns.len(), 1);
+
+    let err = host
+        .begin_public_agent_deletion(agent_id, false, "test")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unknown_execution"),
+        "live provider-blocked turn must be rejected until settled: {err:#}"
+    );
+    runtime
+        .abort_current_run(crate::runtime::CurrentRunAbortRequest {
+            run_id: None,
+            mode: crate::runtime::CurrentRunAbortMode::StopAfterAbort,
+        })
+        .await
+        .unwrap();
+    wait_for_agent_deletion_idle(&host, agent_id).await;
 
     let (_, job, _) = host
         .begin_public_agent_deletion(agent_id, false, "test")
@@ -923,7 +1002,7 @@ async fn host_restart_does_not_rebuild_bootstrap_row_for_deleted_tombstone() {
         None,
         None,
         AgentBootstrapExecution::Inline,
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -1022,7 +1101,7 @@ async fn cleanup_repair_repurges_residue_after_completed_purge() {
         None,
         None,
         AgentBootstrapExecution::Inline,
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -1109,7 +1188,7 @@ async fn legacy_residue_scan_verifies_completed_jobs_once_then_skips() {
         None,
         None,
         AgentBootstrapExecution::Inline,
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -2491,7 +2570,7 @@ async fn home_linked_checkout_and_failed_completed_cleanup_repair_park_for_atten
         None,
         None,
         AgentBootstrapExecution::Inline,
-        true,
+        false,
     )
     .await?;
     let tmp_checkout = host.agent_data_dir(home_blocked_id).join("tmp/linked");
@@ -2526,7 +2605,7 @@ async fn home_linked_checkout_and_failed_completed_cleanup_repair_park_for_atten
         None,
         None,
         AgentBootstrapExecution::Inline,
-        true,
+        false,
     )
     .await?;
     let (_, initial_job, _) = host
