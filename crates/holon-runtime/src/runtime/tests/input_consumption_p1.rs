@@ -5761,15 +5761,18 @@ async fn p1_recovery_rejects_missing_or_foreign_snapshot_admission() {
         }
         let input_integrity = match invalid_evidence {
             // No canonical Message or tombstone exists to qualify this address.
-            "message_missing" => Some(InputEvidenceSnapshotError::NeedsPreparation(
-                "message:msg_deadbeef unavailable without tombstone".into(),
-            )),
+            "message_missing" => Some("message:msg_deadbeef unavailable without tombstone"),
             _ => None,
         };
-        if let Some(expected) = input_integrity.as_ref() {
-            assert_eq!(
-                error.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(expected),
+        if let Some(expected_detail) = input_integrity {
+            assert!(
+                matches!(
+                    error.downcast_ref::<InputEvidenceSnapshotError>(),
+                    Some(InputEvidenceSnapshotError::NeedsPreparation {
+                        scope: Some(_),
+                        detail,
+                    }) if detail == expected_detail
+                ),
                 "{invalid_evidence}: {error:#}"
             );
             assert!(!error.is::<crate::runtime_error::IdleInputRecoveryRejection>());

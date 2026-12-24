@@ -747,8 +747,8 @@ async fn uncertified_constructor_preparation_failure_stays_fatal() -> anyhow::Re
     let incarnation = host.active_agent_identity("b-uncertified")?.incarnation;
     host.inner.test_constructor_outcomes.lock().unwrap().insert(
         "b-uncertified".into(),
-        crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-            "unattributed preparation requirement".into(),
+        crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::needs_preparation_unscoped(
+            "unattributed preparation requirement",
         )
         .into(),
     );

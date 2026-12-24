@@ -222,7 +222,26 @@ pub(super) fn validate_with(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate(
+    records: &BTreeMap<Key, Arc<QualifiedInputEvidence>>,
+    execution: &ExecutionInputCoverage,
+    source: &str,
+    terminal_turn: &str,
+    assigned_turn: &str,
+) -> Result<()> {
+    validate_for_scope(
+        None,
+        records,
+        execution,
+        source,
+        terminal_turn,
+        assigned_turn,
+    )
+}
+
+pub(super) fn validate_for_scope(
+    scope: Option<&super::InputEvidenceScope>,
     records: &BTreeMap<Key, Arc<QualifiedInputEvidence>>,
     execution: &ExecutionInputCoverage,
     source: &str,
@@ -232,11 +251,14 @@ pub(super) fn validate(
     validate_with(
         |key| {
             records.get(&key).cloned().ok_or_else(|| {
-                InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "provider replay {}:{} is not qualified",
-                    key.family.as_str(),
-                    key.id
-                ))
+                InputEvidenceSnapshotError::needs_preparation_optional_scope(
+                    scope,
+                    format!(
+                        "provider replay {}:{} is not qualified",
+                        key.family.as_str(),
+                        key.id
+                    ),
+                )
                 .into()
             })
         },

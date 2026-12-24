@@ -260,6 +260,9 @@ pub(in crate::runtime) fn state_domains_need_publication(error: &anyhow::Error) 
         )
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+            Some(
+                InputEvidenceSnapshotError::NeedsPreparation { .. }
+                    | InputEvidenceSnapshotError::NotPreparedYet { .. }
+            )
         )
 }

@@ -322,7 +322,7 @@ fn read_task_output_member_tx(
             )?;
             ensure!(
                 owner,
-                InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+                InputEvidenceSnapshotError::needs_preparation(scope, &key.id)
             );
         }
         unversioned
@@ -434,11 +434,10 @@ fn read_authorized_task_input_with_fingerprint_tx(
     let scope = authorization.scope().clone();
     ensure!(
         canonical_input::prune_revision_on(tx, &scope, key)?.is_none(),
-        InputEvidenceSnapshotError::NeedsPreparation(format!(
-            "pruned {}:{}",
-            key.family.as_str(),
-            key.id
-        ))
+        InputEvidenceSnapshotError::needs_preparation(
+            &scope,
+            format!("pruned {}:{}", key.family.as_str(), key.id),
+        )
     );
     let revision = canonical_input::revision_on(tx, &scope, key)?;
     ensure!(
@@ -449,7 +448,7 @@ fn read_authorized_task_input_with_fingerprint_tx(
         // Raw/foreign bodies may deny absence, but never confer ownership.
         ensure!(
             allow_global_absent && !canonical_input::known_on(tx, key)?,
-            InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+            InputEvidenceSnapshotError::needs_preparation(&scope, &key.id)
         );
         return Ok(None);
     };
@@ -469,7 +468,7 @@ fn read_authorized_task_input_with_fingerprint_tx(
                 .context("Output Tool needs its normalized canonical hash")?,
         )?,
     };
-    if validate_canonical_payload_digest(key, &fingerprint, &digest).is_err() {
+    if validate_canonical_payload_digest(&scope, key, &fingerprint, &digest).is_err() {
         ensure!(
             unversioned.is_none(),
             "Unversioned Output canonical hash differs"
@@ -585,7 +584,7 @@ fn output_assigned_turn(
     ensure!(
         canonical_input::revision_on(tx, &scope, &key)?.is_some()
             || canonical_input::prune_revision_on(tx, &scope, &key)?.is_some(),
-        InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+        InputEvidenceSnapshotError::needs_preparation(&scope, &key.id)
     );
     Ok(Some(key))
 }

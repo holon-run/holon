@@ -505,20 +505,17 @@ impl RuntimeHandle {
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
     ) -> Result<PreparedSchedulerRead> {
-        let _scope = root
+        let scope = root
             .work
             .as_ref()
             .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
             .scope();
         let read = (|| {
-            let inputs = root
-                .input_evidence
-                .as_ref()
-                .ok_or_else(|| {
-                    crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                        "State scheduler Input domain is unpublished".into(),
-                    )
-                })?;
+            let inputs = root.input_evidence.as_ref().ok_or_else(|| {
+                self.inner
+                    .runtime_db
+                    .unprepared_input_domain_error(scope, "State scheduler input domain")
+            })?;
             let input_request = self.scheduler_input_request(inputs)?;
             self.capture_scheduler_read_from_root(
                 root,
@@ -606,8 +603,13 @@ impl RuntimeHandle {
                 .coverage()
                 .recovery_sources_prepared_at(&task_request.recovery_source_ids, Some(now))?;
         }
-        let (state, work, inputs, mut tasks) =
-            root.capture_scheduler_task_domains(&scope, request, input_request, &task_request)?;
+        let (state, work, inputs, mut tasks) = root.capture_scheduler_task_domains(
+            &self.inner.runtime_db,
+            &scope,
+            request,
+            input_request,
+            &task_request,
+        )?;
         // Freeze the consumer's clock in this owned view, not the resident root.
         if !task_request.recovery_source_ids.is_empty() {
             tasks.coverage.recovery_at = Some(now);
@@ -819,7 +821,11 @@ fn preview_scheduler_needs_domains(error: &anyhow::Error) -> bool {
     ) || error.is::<InputEvidenceReadError>()
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+            Some(
+                InputEvidenceSnapshotError::NeedsPreparation { .. }
+                    | InputEvidenceSnapshotError::NotPreparedYet { .. }
+                    | InputEvidenceSnapshotError::PreparationFailed { .. }
+            )
         )
 }
 

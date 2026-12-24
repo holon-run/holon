@@ -239,7 +239,7 @@ fn native_query_rejects_duplicate_births_future_frontiers_and_unqualified_body_a
     assert!(matches!(
         error.downcast_ref::<super::super::input_evidence_snapshot::InputEvidenceSnapshotError>(),
         Some(
-            super::super::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_)
+            super::super::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation { .. }
         )
     ));
     let request = native_query_request(&ledger, Some(1));
@@ -390,8 +390,10 @@ fn native_input_birth_does_not_adopt_an_existing_unqualified_body() -> Result<()
             .expect_err("Native birth cannot qualify an existing unqualified body");
     assert!(matches!(
         error.downcast_ref::<super::super::input_evidence_snapshot::InputEvidenceSnapshotError>(),
-        Some(super::super::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(id))
-            if id == &record.id
+        Some(super::super::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation {
+            detail,
+            ..
+        }) if detail == &record.id
     ));
     let after =
         f.db.transaction(|tx| committed_transcript_tx(tx, &f.scope.agent_id, &record.id))?;

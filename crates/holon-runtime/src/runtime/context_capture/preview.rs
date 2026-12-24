@@ -366,7 +366,9 @@ pub(super) fn ready_context_requires_preparation(error: &anyhow::Error) -> bool 
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
             Some(
-                InputEvidenceSnapshotError::NeedsPreparation(_)
+                InputEvidenceSnapshotError::NeedsPreparation { .. }
+                    | InputEvidenceSnapshotError::NotPreparedYet { .. }
+                    | InputEvidenceSnapshotError::PreparationFailed { .. }
                     | InputEvidenceSnapshotError::UnprovableAttemptTurn(_)
             )
         )

@@ -4863,15 +4863,38 @@ impl RuntimeTransitionRepository<'_> {
                 queue,
             )
         };
-        let execution = if prepared.original_child_terminal().is_some()
+        let operation_name = write_context.operation();
+        let recorded_attempt_error = std::cell::Cell::new(false);
+        let tracked_commit = |tx: &Transaction<'_>| {
+            recorded_attempt_error.set(false);
+            let result = commit(tx);
+            if let Err(ref error) = result {
+                if let Some(failure) =
+                    crate::runtime_db::input_evidence_snapshot::InputPreparationFailure::from_storage_write_error(
+                        error,
+                        Some(operation_name),
+                        Utc::now(),
+                    )
+                {
+                    recorded_attempt_error.set(true);
+                    self.db.record_input_preparation_failure(scope, failure);
+                }
+            }
+            result
+        };
+        let execution_result = if prepared.original_child_terminal().is_some()
             || prepared.original_child_running().is_some()
         {
             // The original producer owns the bounded OCC retry policy. Do not
             // invisibly consume extra attempts inside the generic write queue.
-            self.db.transaction_once_with_context(write_context, commit)
-        } else if let Some(phases) = phases.filter(|_| runtime_retries_settlement) {
             self.db
-                .transaction_for_runtime_retried_settlement(write_context, phases, commit)
+                .transaction_once_with_context(write_context, tracked_commit)
+        } else if let Some(phases) = phases.filter(|_| runtime_retries_settlement) {
+            self.db.transaction_for_runtime_retried_settlement(
+                write_context,
+                phases,
+                tracked_commit,
+            )
         } else {
             // Queue admit/claim/settle callbacks start with a history-sensitive
             // read-only preflight. Run the attempt DEFERRED so those reads hold
@@ -4880,11 +4903,32 @@ impl RuntimeTransitionRepository<'_> {
             // SQLITE_BUSY (5) or SQLITE_BUSY_SNAPSHOT (517); the attempt is
             // rolled back definitely-not-committed and retried on the
             // immediate path, which owns the bounded busy retry policy.
-            self.db
-                .transaction_deferred_first_with_callback_phases(write_context, phases, |tx| {
-                    commit(tx)
-                })
-        }?;
+            self.db.transaction_deferred_first_with_callback_phases(
+                write_context,
+                phases,
+                tracked_commit,
+            )
+        };
+        let execution = match execution_result {
+            Ok(execution) => {
+                self.db.clear_input_preparation_write_failure(scope);
+                execution
+            }
+            Err(error) => {
+                if !recorded_attempt_error.get() {
+                    if let Some(failure) =
+                        crate::runtime_db::input_evidence_snapshot::InputPreparationFailure::from_storage_write_error(
+                            &error,
+                            Some(operation_name),
+                            Utc::now(),
+                        )
+                    {
+                        self.db.record_input_preparation_failure(scope, failure);
+                    }
+                }
+                return Err(error);
+            }
+        };
         if let InputMutationResult::Task {
             deletion: Some(deletion),
             ..
@@ -4893,6 +4937,8 @@ impl RuntimeTransitionRepository<'_> {
             | InputMutationExecution::Replayed { receipt } => &receipt.outcome.result,
         } {
             self.db.evidence_cache().evict_agent(&deletion.job.agent_id);
+            self.db
+                .clear_input_preparation_failures_for_agent(&deletion.job.agent_id);
         }
         Ok(execution)
     }

@@ -3053,7 +3053,7 @@ fn multihop_provider_lineage_requires_actual_assignment_and_does_not_adopt_old_b
         .context("unqualified body required by the Attempt closure")?;
     assert!(matches!(
         error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == "lineage-original"
+        Some(InputEvidenceSnapshotError::NeedsPreparation { detail, .. }) if detail == "lineage-original"
     ));
     let adopted = canonical_input::revision_on(
         &db.connection()?,
@@ -4003,7 +4003,7 @@ fn canonical_input_does_not_adopt_unowned_turn_after_upgrade() -> Result<()> {
     // projection that requires explicit writer admission.
     assert!(
         matches!(error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == "post-cutover-turn"),
+            Some(InputEvidenceSnapshotError::NeedsPreparation { detail, .. }) if detail == "post-cutover-turn"),
         "{error:#}"
     );
     Ok(())

@@ -131,8 +131,10 @@ fn turn_barrier_rejects_changed_qualified_prior_raw_body_and_lost_current_turn()
             } else {
                 matches!(
                     error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
-                    Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(id))
-                        if id == &prior.turn_id
+                    Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation {
+                        detail,
+                        ..
+                    }) if detail == &prior.turn_id
                 )
             },
             "{mode}: {message}",

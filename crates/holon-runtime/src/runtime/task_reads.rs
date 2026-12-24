@@ -318,6 +318,7 @@ impl super::resident_state::AgentSnapshot {
     /// One final token for every domain used by loaded context acquisition.
     pub(in crate::runtime) fn capture_context_with_inputs_and_work_and_tasks(
         &self,
+        runtime_db: &crate::runtime_db::RuntimeDb,
         episode_limit: usize,
         input_request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
         work_request: &super::resident_work::WorkCaptureRequest,
@@ -326,9 +327,11 @@ impl super::resident_state::AgentSnapshot {
     ) -> Result<super::resident_state::CapturedAgentContext> {
         let root = self;
         let inputs = root.input_evidence.as_ref().ok_or_else(|| {
-            crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                "resident input domain has not been prepared".into(),
-            )
+            let scope = super::resident_input_evidence::InputEvidenceScope {
+                agent_id: root.state.id.clone(),
+                identity_incarnation: root.token.identity_incarnation,
+            };
+            runtime_db.unprepared_input_domain_error(&scope, "resident input domain")
         })?;
         let work = root
             .work
@@ -573,6 +576,7 @@ mod publication_read_tests;
 impl super::resident_state::AgentSnapshot {
     pub(in crate::runtime) fn capture_scheduler_task_domains(
         &self,
+        runtime_db: &crate::runtime_db::RuntimeDb,
         scope: &super::resident_input_evidence::InputEvidenceScope,
         request: &super::resident_work::WorkCaptureRequest,
         input_request: Option<
@@ -590,9 +594,7 @@ impl super::resident_state::AgentSnapshot {
             .as_ref()
             .ok_or(super::resident_work::WorkReadError::IncompleteLive)?;
         let inputs = self.input_evidence.as_ref().ok_or_else(|| {
-            crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                "resident input domain has not been prepared".into(),
-            )
+            runtime_db.unprepared_input_domain_error(scope, "resident input domain")
         })?;
         let tasks = self.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
         anyhow::ensure!(

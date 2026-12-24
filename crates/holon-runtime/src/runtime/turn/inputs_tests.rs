@@ -168,7 +168,7 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
         .context("raw Tool was accepted")?;
     assert!(matches!(
         error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+        Some(InputEvidenceSnapshotError::NeedsPreparation { .. })
     ));
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,

@@ -3309,6 +3309,21 @@ fn is_work_command_lane_conflict(error: &anyhow::Error) -> bool {
     })
 }
 
+fn input_evidence_preparation_settlement_reason(error: &anyhow::Error) -> Option<&'static str> {
+    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
+    error.chain().find_map(
+        |source| match source.downcast_ref::<InputEvidenceSnapshotError>()? {
+            InputEvidenceSnapshotError::NotPreparedYet { .. } => {
+                Some("input_evidence_not_prepared")
+            }
+            InputEvidenceSnapshotError::PreparationFailed { failure, .. } if failure.retryable => {
+                Some("input_evidence_preparation_failed")
+            }
+            _ => None,
+        },
+    )
+}
+
 fn runtime_error_queue_settlement(
     message_kind: &MessageKind,
     runtime_recovery_input: bool,
@@ -3331,6 +3346,8 @@ fn runtime_error_queue_settlement(
             QueueEntryStatus::Interrupted,
             "context_preparation_retry_exhausted",
         )
+    } else if let Some(reason) = input_evidence_preparation_settlement_reason(error) {
+        (QueueEntryStatus::Interrupted, reason)
     } else if retry_task_result {
         (
             QueueEntryStatus::Interrupted,

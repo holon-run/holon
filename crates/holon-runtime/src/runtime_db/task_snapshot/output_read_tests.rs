@@ -391,7 +391,7 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
                     .context("unbound WorkExecution without a canonical Work owner was accepted")?;
                 assert!(matches!(
                     error.downcast_ref::<InputEvidenceSnapshotError>(),
-                    Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == WORK
+                    Some(InputEvidenceSnapshotError::NeedsPreparation { detail, .. }) if detail == WORK
                 ));
                 return Ok(());
             }
@@ -781,8 +781,8 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         );
         assert!(matches!(
             cold.err().as_ref().and_then(|error| error.downcast_ref::<InputEvidenceSnapshotError>()),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(reason))
-                if reason == &format!("pruned transcript:{TRANSCRIPT}")
+            Some(InputEvidenceSnapshotError::NeedsPreparation { detail, .. })
+                if detail == &format!("pruned transcript:{TRANSCRIPT}")
         ), "a selected pruned child cannot disappear from the owning frontier");
         Ok(delta)
     })?;
