@@ -164,6 +164,11 @@ impl ProviderRecoveryEpisode {
         &self.key
     }
 
+    /// Failed-epoch count backing the recheck backoff floor.
+    pub fn failed_epochs(&self) -> i64 {
+        self.failed_epochs
+    }
+
     pub fn epoch(&self) -> i64 {
         self.epoch
     }
@@ -1401,6 +1406,52 @@ impl RuntimeDb {
                 params![episode.key, timestamp(now)],
             )?;
             read_episode(tx, &episode.key)
+        })
+    }
+
+    /// Escalate a cooldown recheck: the in-process wait budget ran out while
+    /// the chain was still cooling. The parked episode counts one failed
+    /// epoch so repeated rechecks back off, while keeping the observed
+    /// cooldown deadline. A concurrent writer that changed the episode keeps
+    /// its own deadline; the queue still parks at the observed one.
+    pub fn escalate_provider_recovery_recheck(
+        &self,
+        expected: &ProviderRecoveryEpisode,
+        earliest_candidate: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>> {
+        self.transaction(|tx| {
+            let Some(mut episode) = read_episode(tx, &expected.key)? else {
+                return Ok(earliest_candidate);
+            };
+            if episode.epoch != expected.epoch
+                || episode.revision != expected.revision
+                || episode.state == ProviderRecoveryBudgetState::Resolved
+            {
+                return Ok(earliest_candidate.max(episode.not_before.unwrap_or(earliest_candidate)));
+            }
+            episode.failed_epochs = episode.failed_epochs.saturating_add(1);
+            let floor = match episode.state {
+                ProviderRecoveryBudgetState::Ready => episode_floor(&episode, now)?,
+                _ => episode
+                    .not_before
+                    .context("paused provider recovery requires a deadline")?
+                    .max(episode_floor(&episode, now)?),
+            };
+            let until = earliest_candidate.max(floor);
+            tx.execute(
+                "UPDATE provider_recovery_episodes SET revision = revision + 1,
+                    failed_epochs = ?3, not_before = ?4, updated_at = ?5
+                 WHERE episode_key = ?1 AND revision = ?2",
+                params![
+                    episode.key,
+                    episode.revision,
+                    episode.failed_epochs,
+                    timestamp(until),
+                    timestamp(now)
+                ],
+            )?;
+            Ok(until)
         })
     }
 }

@@ -158,6 +158,9 @@ pub(super) fn local_dispatch_rejection_user_summary(error: &anyhow::Error) -> Op
         Some(LocalDispatchDenial::CooldownPersistenceFailed) => return Some(
             "Provider recovery could not be saved. Check retained input and storage before retrying manually.".into()
         ),
+        Some(LocalDispatchDenial::CooldownRecheckScheduled) => return Some(
+            "Provider cooldown outlived the in-process wait. A recheck was parked; the queue resumes automatically at the cooled deadline without replaying completed tool results.".into()
+        ),
         Some(LocalDispatchDenial::ScopeCooling { .. }) => {
             "The model channel is cooling down. This send was blocked."
         }
@@ -386,6 +389,7 @@ enum LocalDispatchDenial {
     ScopeCooling { not_before: DateTime<Utc> },
     CooldownUnsafe,
     CooldownPersistenceFailed,
+    CooldownRecheckScheduled,
     InputChanged,
     UnknownDispatch,
     NoEligibleCandidate,
@@ -621,6 +625,78 @@ impl ProviderTurnAdmission {
             }));
         }
         Ok(pause)
+    }
+
+    /// Durable cooldown recheck for an unsent continuation request.
+    ///
+    /// Unlike `availability_pause`, prior rounds may already be completed:
+    /// their assistant and tool evidence is durable in the transcript, so the
+    /// parked resume rebuilds the conversation with the completed tool
+    /// results instead of repeating tool side effects. The in-flight request
+    /// itself must still be unsent, and the episode is parked with its
+    /// failed-epoch floor so repeated rechecks back off.
+    fn cooldown_recheck_pause(
+        &self,
+        deadline: DateTime<Utc>,
+    ) -> Result<Box<ProviderDispatchPause>> {
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("provider admission poisoned"))?;
+            ensure!(
+                state.dispatch.is_none() && !state.unknown_dispatch,
+                "cannot park a cooldown recheck with an in-flight or unknown provider request"
+            );
+        }
+        let episode = self.episode()?;
+        let now = self.clock.now();
+        // Episode deadlines are persisted at millisecond precision; ceil the
+        // observed cooldown so the stored value never wakes before it.
+        let subsec_nanos = deadline.timestamp_subsec_nanos();
+        let deadline = if subsec_nanos % 1_000_000 == 0 {
+            deadline
+        } else {
+            deadline - Duration::nanoseconds((subsec_nanos % 1_000_000) as i64)
+                + Duration::milliseconds(1)
+        };
+        // Park the episode first: its escalated failed-epoch floor paces
+        // repeated rechecks with backoff and survives restarts. A concurrent
+        // episode writer keeps its own deadline; the queue deadline below
+        // still covers the observed cooldown.
+        let not_before = self
+            .db
+            .escalate_provider_recovery_recheck(&episode, deadline, now)?;
+        ensure!(
+            not_before > now,
+            "provider cooldown recheck deadline is not in the future"
+        );
+        // Persist the deadline before releasing execution ownership. The
+        // reason stays chain_cooling so the standard pause settlement,
+        // stopped-pause acknowledgment and wake scheduling accept it.
+        let parking = ProviderQueueParking {
+            agent_id: self.attempt.agent_id.clone(),
+            message_id: self
+                .attempt
+                .source_message_id
+                .clone()
+                .context("provider source message missing")?,
+            chain_fingerprint: self.chain_fingerprint.clone(),
+            episode_key: episode.key().to_owned(),
+            not_before,
+            reason: if episode.state == ProviderRecoveryBudgetState::BudgetExhausted {
+                "recovery_budget_exhausted"
+            } else {
+                "chain_cooling"
+            }
+            .into(),
+        };
+        self.db.park_provider_queue(&parking)?;
+        Ok(Box::new(ProviderDispatchPause {
+            parking,
+            attempt_id: self.attempt.attempt_id.clone(),
+            denial: "cooldown_recheck",
+        }))
     }
 
     pub(super) fn model(&self) -> &ModelRouteRef {
@@ -1255,7 +1331,11 @@ impl RuntimeHandle {
         let disposition = if manual {
             "needs_attention"
         } else if dispatch_pause(&error).is_some() {
-            "pause_requested"
+            if matches!(denial, LocalDispatchDenial::CooldownRecheckScheduled) {
+                "cooldown_recheck_scheduled"
+            } else {
+                "pause_requested"
+            }
         } else if matches!(denial, LocalDispatchDenial::ScopeCooling { .. })
             && self
                 .active_provider_admission()
@@ -1391,7 +1471,7 @@ impl RuntimeHandle {
         .with_safe_context("predicate", category)
         .with_safe_context("recovery_disposition", disposition)
         .with_recovery_hint(if manual {
-            "No automatic replay. Review retained input, prior model requests and tool side effects before retrying manually."
+            "No automatic replay: verify with the provider whether the interrupted request was received, list completed tool side effects, and re-send the retained model requests yourself once the cooldown clears."
         } else {
             "The WorkItem re-enters the queue automatically; persistent conflicts pause it until its blocker is cleared. Run `holon debug scheduler-recovery --agent <id> --json` to inspect retained input."
         });
@@ -2149,7 +2229,59 @@ impl RuntimeHandle {
                         return Ok(CoolingContinuation::Reselect(model));
                     }
                 }
-                error.context(DispatchDeferred(LocalDispatchDenial::CooldownUnsafe, None))
+                // The in-flight request never left this process and prior
+                // completed rounds are durable in the transcript. Park a
+                // recheck instead of requiring attention: the queue wakes at
+                // the cooled deadline without a new operator message, and the
+                // parked resume carries the completed tool results instead of
+                // replaying them.
+                // Park at the observed cooldown deadline, not the budget
+                // expiry: the queue must wake only when the provider can
+                // actually serve the retried request.
+                let recheck_not_before = cooling_until.max(exhausted.0);
+                match current.cooldown_recheck_pause(recheck_not_before) {
+                    Ok(pause) => {
+                        self.append_original_audit_event(AuditEvent::legacy(
+                            "provider_cooldown_recheck",
+                            serde_json::json!({
+                                "outcome": "recheck_scheduled",
+                                "reselect_eligible": may_reselect || round == 1,
+                                "reselect_attempted": may_reselect || round == 1,
+                                "not_before": pause.parking.not_before,
+                                "episode_key": current.episode()?.key(),
+                                "model_ref": current.model().as_string(),
+                                "round": round,
+                            }),
+                        ))
+                        .await?;
+                        return Err(error.context(DispatchDeferred(
+                            LocalDispatchDenial::CooldownRecheckScheduled,
+                            Some(pause),
+                        )));
+                    }
+                    Err(cause) => {
+                        self.append_original_audit_event(AuditEvent::legacy(
+                            "provider_cooldown_recheck",
+                            serde_json::json!({
+                                "outcome": if may_reselect || round == 1 {
+                                    "no_eligible_candidate"
+                                } else {
+                                    "reselect_not_attempted"
+                                },
+                                "parking_error": cause.to_string(),
+                                "deadline": recheck_not_before,
+                                "episode_key": current.episode().ok().map(|e| e.key().to_owned()),
+                                "model_ref": current.model().as_string(),
+                                "round": round,
+                            }),
+                        ))
+                        .await
+                        .ok();
+                        error
+                            .context(cause)
+                            .context(DispatchDeferred(LocalDispatchDenial::CooldownUnsafe, None))
+                    }
+                }
             }
         };
         Err(self.local_provider_dispatch_error(failure).await)
