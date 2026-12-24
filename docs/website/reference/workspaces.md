@@ -157,6 +157,20 @@ Removing an active root requires `return_to`. `branch_policy` is `keep` or
 `delete_if_merged`; the latter can use `merged_into` to name the comparison ref.
 See the [workspace guide](/guides/work-with-workspaces.md) for safe cleanup.
 
+### Worktree availability and agent lifecycle
+
+During workspace state inspection, live worktree availability is classified as
+`available`, `removed`, or `unavailable`. Persisted registrations that have not
+been inspected live report no availability value.
+
+Agent lifecycle is decoupled from linked worktree availability: a `removed` or
+`unavailable` linked worktree does not stop or delete the agent; waking,
+conversation, and control-plane access continue. There is no transparent
+remount-on-wake; reattaching a worktree is an explicit action.
+
+Idle agents remain stoppable even when a stale workspace occupancy reference
+exists; housekeeping is not blocked by it.
+
 ## Agent Home vs Project Workspace
 
 See [Workspaces](/concepts/workspaces.md) for their roles and
