@@ -589,7 +589,7 @@ fn native_cooldown_extension_updates_status_without_dispatch() {
 }
 
 #[test]
-fn native_cooldown_over_budget_requires_review_without_replay() {
+fn native_cooldown_over_budget_parks_recheck_and_auto_resumes() {
     for seconds in [20, 30, 1_508_340] {
         run_native_tool_round(seconds, WaitAction::OverBudget);
     }
@@ -837,6 +837,15 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
             scope.clone()
         },
     ));
+    let agent_id = scheduled.message.agent_id.clone();
+    let message_id = scheduled.message.id.clone();
+    let original_message = scheduled.message.clone();
+    let original_run_id = scheduled
+        .running_state
+        .current_run_id
+        .as_deref()
+        .expect("admitted dispatch must retain its run")
+        .to_owned();
     let processing = Box::pin(runtime.process_message_with_plan_deferred(
         scheduled.message,
         scheduled.dispatch_plan,
@@ -844,21 +853,46 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
     ));
     tokio::pin!(processing);
     if action == WaitAction::OverBudget && seconds > 30 {
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut processing)
+        // The in-process wait budget ran out before the cooldown cleared: the
+        // continuation must park a durable recheck instead of stalling.
+        // Throttle policies cap the persisted cooldown (e.g. the shared
+        // throttle window), so the recheck must cover the deadline the
+        // admission layer actually observed, not the raw server hint.
+        let expected = clock.now()
+            + Duration::seconds(
+                // 15-minute shared throttle cap minus padding slack.
+                (seconds as i64).min(840),
+            );
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), &mut processing)
             .await
-            .unwrap()
-            .unwrap_err();
-        let descriptor = crate::runtime_error::describe_runtime_error(&error);
-        assert_eq!(
-            descriptor
-                .safe_context
-                .get("recovery_disposition")
-                .map(String::as_str),
-            Some("needs_attention"),
-            "{error:#}"
-        );
+            .expect("over-budget cooldown must settle, not hang or fail");
+        assert!(is_parked_dispatch_rejection(
+            result
+                .as_ref()
+                .err()
+                .expect("over-budget recheck must defer before IO")
+        ));
+        runtime
+            .finish_scheduled_message_processing(
+                &original_message,
+                &original_run_id,
+                started,
+                result,
+            )
+            .await
+            .unwrap();
+        assert_over_budget_recheck_parked_and_resumed(
+            &runtime,
+            &clock,
+            &calls,
+            &requests,
+            &agent_id,
+            &message_id,
+            expected,
+        )
+        .await;
         assert_eq!(clock.sleeps.load(Ordering::SeqCst), 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
         return;
     }
@@ -1043,27 +1077,36 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
         clock.wall.advance(std::time::Duration::from_secs(seconds));
         clock.wake.notify_one();
         if action == WaitAction::OverBudget {
-            let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut processing)
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(20), &mut processing)
                 .await
-                .unwrap()
-                .unwrap_err();
-            let descriptor = crate::runtime_error::describe_runtime_error(&error);
-            assert_eq!(
-                descriptor
-                    .safe_context
-                    .get("recovery_disposition")
-                    .map(String::as_str),
-                Some("needs_attention"),
-                "{error:#}"
-            );
+                .expect("over-budget cooldown must settle, not hang or fail");
+            assert!(is_parked_dispatch_rejection(
+                result
+                    .as_ref()
+                    .err()
+                    .expect("over-budget recheck must defer before IO")
+            ));
+            runtime
+                .finish_scheduled_message_processing(
+                    &original_message,
+                    &original_run_id,
+                    started,
+                    result,
+                )
+                .await
+                .unwrap();
+            assert_over_budget_recheck_parked_and_resumed(
+                &runtime,
+                &clock,
+                &calls,
+                &requests,
+                &agent_id,
+                &message_id,
+                extended,
+            )
+            .await;
             assert_eq!(clock.sleeps.load(Ordering::SeqCst), 1);
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert!(runtime
-                .agent_summary()
-                .await
-                .unwrap()
-                .provider_cooldown_wait
-                .is_none());
             server.abort();
             return;
         }
@@ -1179,4 +1222,135 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
         2
     );
     server.abort();
+}
+
+/// The wait budget ran out while every candidate was still cooling: the
+/// continuation must park a durable recheck (no provider IO, no tool replay),
+/// and the queue must resume the source automatically at the cooled deadline
+/// without a new operator message.
+#[allow(clippy::too_many_arguments)]
+async fn assert_over_budget_recheck_parked_and_resumed(
+    runtime: &RuntimeHandle,
+    clock: &Arc<WaitClock>,
+    calls: &Arc<AtomicUsize>,
+    requests: &Arc<Mutex<Vec<serde_json::Value>>>,
+    agent_id: &str,
+    message_id: &str,
+    expected_deadline: chrono::DateTime<Utc>,
+) {
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "parking a recheck must not dispatch"
+    );
+    let parking = runtime
+        .runtime_db()
+        .provider_queue_parking(agent_id, message_id)
+        .unwrap()
+        .expect("over-budget cooldown must persist a recheck");
+    assert_eq!(parking.reason, "chain_cooling");
+    assert!(
+        parking.not_before >= expected_deadline,
+        "recheck deadline {parking:?} must cover the observed cooldown"
+    );
+    let episode = runtime
+        .runtime_db()
+        .provider_recovery_episode(&parking.episode_key)
+        .unwrap()
+        .expect("parked episode must survive");
+    assert_eq!(episode.not_before, Some(parking.not_before));
+    assert!(
+        episode.failed_epochs() >= 1,
+        "recheck parking must escalate the episode backoff floor"
+    );
+    assert_eq!(episode.total_requests, 1);
+    let summary = runtime.agent_summary().await.unwrap();
+    let wait = summary
+        .provider_cooldown_wait
+        .as_ref()
+        .expect("parked recheck must stay visible as a queued wake");
+    assert!(
+        wait.turn_id.is_none() && wait.attempt_id.is_none() && wait.model.is_none(),
+        "projected parking must not claim an active turn: {wait:?}"
+    );
+    assert_eq!(
+        wait.cause
+            .retry_after
+            .as_ref()
+            .and_then(|retry| retry.policy.as_deref()),
+        Some("queue_parked")
+    );
+    assert_eq!(wait.not_before, parking.not_before);
+    assert_eq!(
+        runtime
+            .storage()
+            .read_recent_tool_executions(10)
+            .unwrap()
+            .iter()
+            .filter(|tool| tool.tool_name == "GetAgent")
+            .count(),
+        1,
+        "the completed tool round must stay single"
+    );
+    assert!(runtime
+        .storage()
+        .read_recent_events(256)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "provider_cooldown_recheck"
+            && event.data["outcome"] == "recheck_scheduled"));
+    // Nothing may wake the parked source before the cooled deadline.
+    assert!(matches!(
+        SchedulerDecisionExecutor::new(runtime)
+            .poll()
+            .await
+            .unwrap(),
+        RunLoopPoll::Idle
+    ));
+    clock
+        .wall
+        .advance((parking.not_before - clock.now()).to_std().unwrap());
+    clock.wake.notify_one();
+    let RunLoopPoll::Message(resumed) = SchedulerDecisionExecutor::new(runtime)
+        .poll()
+        .await
+        .unwrap()
+    else {
+        panic!("the parked recheck must re-activate the source at the deadline");
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        runtime.process_message_with_plan_deferred(
+            resumed.message,
+            resumed.dispatch_plan,
+            &resumed.scheduler_decision,
+        ),
+    )
+    .await
+    .expect("resumed continuation must finish");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the cooldown must clear with exactly one resumed dispatch"
+    );
+    let recorded = requests.lock().unwrap();
+    assert!(
+        serde_json::to_string(&recorded[1])
+            .unwrap()
+            .contains("GetAgent"),
+        "the resumed request must retain the completed tool round in its recap: {:?}",
+        recorded[1]
+    );
+    assert_eq!(
+        runtime
+            .storage()
+            .read_recent_tool_executions(10)
+            .unwrap()
+            .iter()
+            .filter(|tool| tool.tool_name == "GetAgent")
+            .count(),
+        1,
+        "the resumed continuation must not re-execute the tool"
+    );
 }
