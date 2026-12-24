@@ -1332,10 +1332,48 @@ impl EvidenceRepository<'_> {
             }
             Ok(InputMutationExecution::Committed { value, receipt })
         };
-        self.db
-            .transaction_deferred_first_with_callback_phases(context, phase_recorder, |tx| {
-                commit(tx)
-            })
+        let recorded_attempt_error = std::cell::Cell::new(false);
+        let result = self.db.transaction_deferred_first_with_callback_phases(
+            context,
+            phase_recorder,
+            |tx| {
+                recorded_attempt_error.set(false);
+                let result = commit(tx);
+                if let Err(ref error) = result {
+                    if let Some(failure) =
+                        super::input_evidence_snapshot::InputPreparationFailure::from_storage_write_error(
+                            error,
+                            Some(operation),
+                            Utc::now(),
+                        )
+                    {
+                        recorded_attempt_error.set(true);
+                        self.db.record_input_preparation_failure(scope, failure);
+                    }
+                }
+                result
+            },
+        );
+        match result {
+            Ok(execution) => {
+                self.db.clear_input_preparation_write_failure(scope);
+                Ok(execution)
+            }
+            Err(error) => {
+                if !recorded_attempt_error.get() {
+                    if let Some(failure) =
+                        super::input_evidence_snapshot::InputPreparationFailure::from_storage_write_error(
+                            &error,
+                            Some(operation),
+                            Utc::now(),
+                        )
+                    {
+                        self.db.record_input_preparation_failure(scope, failure);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 }
 

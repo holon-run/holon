@@ -633,6 +633,7 @@ impl RuntimeHandle {
             return Err(ContextNeedsPreparation::Episodes.into());
         }
         let captured = root.capture_context_with_inputs_and_work_and_tasks(
+            &self.inner.runtime_db,
             config.recent_episode_candidates,
             &input_request,
             &work_request,
@@ -673,9 +674,9 @@ impl RuntimeHandle {
         let identity =
             AgentIdentityView::from_record(identity_record, &self.inner.default_agent_id);
         let resident = captured.input_evidence.as_ref().ok_or_else(|| {
-            InputEvidenceSnapshotError::NeedsPreparation(
-                "loaded context input domain is not prepared".into(),
-            )
+            self.inner
+                .runtime_db
+                .unprepared_input_domain_error(scope, "loaded context input domain")
         })?;
 
         let tools = if admission.is_none() {

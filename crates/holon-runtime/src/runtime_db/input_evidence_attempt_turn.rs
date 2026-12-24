@@ -876,11 +876,16 @@ pub(super) fn observe(
                             && binding.turn_id == turn
                     })
             {
-                return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "closed historical claim cannot acquire an actual Turn for {}",
-                    attempt_attribution(attempt)
-                ))
-                .into());
+                return Err(
+                    InputEvidenceSnapshotError::needs_preparation_optional_scope(
+                        scope,
+                        format!(
+                            "closed historical claim cannot acquire an actual Turn for {}",
+                            attempt_attribution(attempt)
+                        ),
+                    )
+                    .into(),
+                );
             }
             turns.insert(Key::new(Family::Turn, turn));
         }
@@ -950,11 +955,16 @@ pub(super) fn observe(
     }
     let mut closed_claim = prior.and_then(|proof| proof.closed_claim.clone());
     if closed_claim.is_some() && !turns.is_empty() {
-        return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-            "closed historical claim cannot acquire an actual Turn for {}",
-            attempt_attribution(attempt)
-        ))
-        .into());
+        return Err(
+            InputEvidenceSnapshotError::needs_preparation_optional_scope(
+                scope,
+                format!(
+                    "closed historical claim cannot acquire an actual Turn for {}",
+                    attempt_attribution(attempt)
+                ),
+            )
+            .into(),
+        );
     }
     if turns.is_empty() && prior.is_none() {
         let unstarted = strict_unstarted(tx, scope, attempt, state.as_ref())?;

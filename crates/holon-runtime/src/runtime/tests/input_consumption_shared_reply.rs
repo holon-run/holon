@@ -1187,7 +1187,7 @@ async fn p1_shared_reply_recovery_scope_requires_durable_source_binding_and_cons
         .expect_err("unproven absence must not become an eligible recovery source");
     assert!(matches!(
         error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
-        Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_))
+        Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation { .. })
     ));
     unbound = binding.clone();
     unbound.work_item_id = Some(foreign.clone());

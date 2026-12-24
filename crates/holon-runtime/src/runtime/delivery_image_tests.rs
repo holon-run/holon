@@ -225,7 +225,7 @@ async fn image_inputs_refuse_raw_and_changed_tools_without_publication() -> Resu
         .context("raw Tool accepted")?;
     assert!(matches!(
         error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+        Some(InputEvidenceSnapshotError::NeedsPreparation { .. })
     ));
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,

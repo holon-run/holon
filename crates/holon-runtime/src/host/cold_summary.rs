@@ -75,7 +75,14 @@ pub(super) fn needs_query_preparation(error: &anyhow::Error) -> bool {
         || matches!(error.downcast_ref::<crate::runtime_db::work_snapshot::WorkSnapshotError>(), Some(crate::runtime_db::work_snapshot::WorkSnapshotError::NeedsPreparation(_) | crate::runtime_db::work_snapshot::WorkSnapshotError::CoverageNeedsPreparation))
         || matches!(error.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(), Some(crate::runtime_db::task_snapshot::TaskSnapshotError::NeedsPreparation(_) | crate::runtime_db::task_snapshot::TaskSnapshotError::CoverageNeedsPreparation))
         || matches!(error.downcast_ref::<TaskReadError>(), Some(TaskReadError::NeedsPreparation(_) | TaskReadError::IncompleteActive | TaskReadError::IncompleteResults | TaskReadError::IncompleteStops | TaskReadError::IncompleteQuery | TaskReadError::IncompleteStatusProjection))
-        || matches!(error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(), Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_)))
+        || matches!(
+            error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
+            Some(
+                crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation { .. }
+                    | crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NotPreparedYet { .. }
+                    | crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::PreparationFailed { .. }
+            )
+        )
         || matches!(error.downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>(), Some(crate::runtime::resident_input_evidence::InputEvidenceReadError::NeedsPreparation(_) | crate::runtime::resident_input_evidence::InputEvidenceReadError::WindowNotPrepared))
 }
 

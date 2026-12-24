@@ -1008,10 +1008,16 @@ impl RuntimeMutation {
     pub(super) fn capture_input_evidence(
         &self,
     ) -> Result<super::resident_input_evidence::CapturedInputEvidence> {
-        self.input_evidence.as_ref().ok_or_else(|| {
-            crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                "resident input domain has not been prepared".into())
-        })?.capture()
+        self.input_evidence
+            .as_ref()
+            .ok_or_else(|| {
+                let scope = self.input_evidence_scope();
+                self.runtime
+                    .inner
+                    .runtime_db
+                    .unprepared_input_domain_error(&scope, "resident input domain")
+            })?
+            .capture()
     }
 
     fn owner_input_query_roles(&self) -> Result<super::input_query_roles::InputQueryRoles> {
@@ -1220,10 +1226,18 @@ impl RuntimeMutation {
     ) -> Result<super::resident_state::CapturedAgentContext> {
         let root = self.capture_published_root()?;
         let mut captured = root.capture_context(episode_limit)?;
-        captured.input_evidence = Some(root.input_evidence.as_ref().ok_or_else(|| {
-            crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
-                "resident input domain has not been prepared".into())
-        })?.capture_for_request(request)?);
+        captured.input_evidence = Some(
+            root.input_evidence
+                .as_ref()
+                .ok_or_else(|| {
+                    let scope = self.input_evidence_scope();
+                    self.runtime
+                        .inner
+                        .runtime_db
+                        .unprepared_input_domain_error(&scope, "resident input domain")
+                })?
+                .capture_for_request(request)?,
+        );
         Ok(captured)
     }
 
@@ -3099,6 +3113,14 @@ impl RuntimeMutation {
                                         "rebuilt committed derived domains in place after post-commit publication failure"
                                     );
                                     rebuilt_in_place = true;
+                                    if failed_set.contains(
+                                        &committed_publication::CommittedPublicationDomain::InputEvidence,
+                                    ) {
+                                        self.runtime
+                                            .inner
+                                            .runtime_db
+                                            .clear_input_preparation_failure(&primary_scope);
+                                    }
                                 }
                                 Err(owner_error) => {
                                     let err = anyhow::Error::new(owner_error);
@@ -3114,6 +3136,21 @@ impl RuntimeMutation {
                             }
                         }
                         Err(rebuild_error) => {
+                            if failed_set.contains(
+                                &committed_publication::CommittedPublicationDomain::InputEvidence,
+                            ) {
+                                if let Some(failure) = crate::runtime_db::input_evidence_snapshot::InputPreparationFailure::from_preparation_error(
+                                    &rebuild_error,
+                                    crate::runtime_db::input_evidence_snapshot::InputPreparationFailureKind::StorageRead,
+                                    Some("state_mutation.derived_domain_rebuild"),
+                                    Utc::now(),
+                                ) {
+                                    self.runtime
+                                        .inner
+                                        .runtime_db
+                                        .record_input_preparation_failure(&primary_scope, failure);
+                                }
+                            }
                             rebuild_outcome =
                                 committed_publication::CommittedPublicationRebuildOutcome::Failed;
                             if let Some(reason) =

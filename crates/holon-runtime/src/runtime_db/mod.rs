@@ -315,6 +315,10 @@ pub struct RuntimeDb {
     /// Non-authoritative, rebuildable Phase 1 body cache for `InputEvidence`
     /// preparation reads (`rfc-versioned-kv-context-cache`).
     evidence_cache: std::sync::Arc<evidence_cache::VersionedEvidenceCache>,
+    /// Per-scope record of the most recent input-evidence preparation or
+    /// prepared-input storage failure so unprepared reads report root cause.
+    input_preparation_failures:
+        std::sync::Arc<input_evidence_snapshot::InputPreparationFailureTracker>,
 }
 
 pub use holon_storage::{
@@ -543,6 +547,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            input_preparation_failures: std::sync::Arc::default(),
         })
     }
 
@@ -593,6 +598,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version: i64 = db.connection()?.query_row(
@@ -646,6 +652,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version = db.current_schema_version()?;
@@ -711,6 +718,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -777,6 +785,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -955,6 +964,51 @@ impl RuntimeDb {
 
     pub(crate) fn evidence_cache(&self) -> &std::sync::Arc<evidence_cache::VersionedEvidenceCache> {
         &self.evidence_cache
+    }
+
+    pub(crate) fn record_input_preparation_failure(
+        &self,
+        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+        failure: input_evidence_snapshot::InputPreparationFailure,
+    ) {
+        self.input_preparation_failures.record(scope, failure);
+    }
+
+    pub(crate) fn last_input_preparation_failure(
+        &self,
+        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+    ) -> Option<input_evidence_snapshot::InputPreparationFailure> {
+        self.input_preparation_failures.latest(scope)
+    }
+
+    pub(crate) fn clear_input_preparation_failure(
+        &self,
+        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+    ) {
+        self.input_preparation_failures.clear(scope);
+    }
+
+    pub(crate) fn clear_input_preparation_write_failure(
+        &self,
+        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+    ) {
+        self.input_preparation_failures.clear_write_failure(scope);
+    }
+
+    pub(crate) fn clear_input_preparation_failures_for_agent(&self, agent_id: &str) {
+        self.input_preparation_failures.clear_agent(agent_id);
+    }
+
+    pub(crate) fn unprepared_input_domain_error(
+        &self,
+        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+        detail: &'static str,
+    ) -> input_evidence_snapshot::InputEvidenceSnapshotError {
+        input_evidence_snapshot::InputEvidenceSnapshotError::unprepared_domain(
+            scope.clone(),
+            detail,
+            self.last_input_preparation_failure(scope),
+        )
     }
 
     #[cfg(test)]

@@ -994,6 +994,150 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         }
     }
 
+    if let Some(input_error) = error.chain().find_map(|source| {
+        source
+            .downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(
+            )
+    }) {
+        use crate::runtime_db::input_evidence_snapshot::{
+            InputEvidenceSnapshotError, InputPreparationFailureKind,
+        };
+        match input_error {
+            InputEvidenceSnapshotError::PreparationFailed {
+                scope,
+                detail,
+                failure,
+            } => {
+                let domain = match failure.kind {
+                    InputPreparationFailureKind::Io => RuntimeErrorDomain::Io,
+                    InputPreparationFailureKind::StorageWrite
+                    | InputPreparationFailureKind::StorageRead => RuntimeErrorDomain::Storage,
+                    InputPreparationFailureKind::Other => RuntimeErrorDomain::Runtime,
+                };
+                let mut safe_context = BTreeMap::from([
+                    ("agent_id".into(), scope.agent_id.clone()),
+                    (
+                        "identity_incarnation".into(),
+                        scope.identity_incarnation.to_string(),
+                    ),
+                    ("preparation_state".into(), "failed".into()),
+                    ("failure_kind".into(), failure.kind.code_slug().into()),
+                    ("attempts".into(), failure.attempts.to_string()),
+                    (
+                        "last_failed_at".into(),
+                        failure
+                            .last_failed_at
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    ),
+                    ("detail".into(), (*detail).to_string()),
+                ]);
+                if let Some(operation) = failure.operation.as_ref() {
+                    safe_context.insert("operation".into(), operation.clone());
+                }
+                if let Some(code) = failure.sqlite_code {
+                    safe_context.insert("sqlite_code".into(), code.to_string());
+                }
+                if let Some(ext) = failure.sqlite_extended_code {
+                    safe_context.insert("sqlite_extended_code".into(), ext.to_string());
+                }
+                if let Some(io_kind) = failure.io_kind.as_ref() {
+                    safe_context.insert("io_kind".into(), io_kind.clone());
+                }
+                if let Some(os_error) = failure.os_error {
+                    safe_context.insert("os_error".into(), os_error.to_string());
+                }
+                let recovery_hint = if failure.sqlite_code == Some(rusqlite::ffi::SQLITE_FULL) {
+                    "free disk space and retry input-evidence preparation"
+                } else if failure.retryable {
+                    "resolve the underlying storage or environment fault and retry"
+                } else {
+                    "inspect the recorded input-evidence preparation failure and agent diagnostics before retrying"
+                };
+                return RuntimeErrorDescriptor {
+                    domain,
+                    code: "input_evidence_preparation_failed".into(),
+                    retryable: failure.retryable,
+                    operator_message: sanitize_runtime_error_text(&input_error.to_string()),
+                    recovery_hint: Some(recovery_hint.into()),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            InputEvidenceSnapshotError::NotPreparedYet { scope, detail } => {
+                let safe_context = BTreeMap::from([
+                    ("agent_id".into(), scope.agent_id.clone()),
+                    (
+                        "identity_incarnation".into(),
+                        scope.identity_incarnation.to_string(),
+                    ),
+                    ("preparation_state".into(), "not_prepared".into()),
+                    ("detail".into(), (*detail).to_string()),
+                ]);
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Runtime,
+                    code: "input_evidence_not_prepared".into(),
+                    retryable: true,
+                    operator_message: sanitize_runtime_error_text(&input_error.to_string()),
+                    recovery_hint: Some(
+                        "retry after input-evidence preparation completes for this agent scope"
+                            .into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            InputEvidenceSnapshotError::NeedsPreparation { scope, .. } => {
+                let mut safe_context =
+                    BTreeMap::from([("preparation_state".into(), "record_unqualified".into())]);
+                if let Some(scope) = scope {
+                    safe_context.insert("agent_id".into(), scope.agent_id.clone());
+                    safe_context.insert(
+                        "identity_incarnation".into(),
+                        scope.identity_incarnation.to_string(),
+                    );
+                }
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "input_evidence_needs_preparation".into(),
+                    retryable: false,
+                    operator_message: sanitize_runtime_error_text(&input_error.to_string()),
+                    recovery_hint: Some(
+                        "prepare or repair the unqualified input-evidence record before retrying"
+                            .into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            InputEvidenceSnapshotError::UnprovableAttemptTurn(unprovable) => {
+                let mut safe_context = BTreeMap::from([
+                    ("agent_id".into(), unprovable.agent_id.clone()),
+                    ("attempt_id".into(), unprovable.attempt_id.clone()),
+                    ("preparation_state".into(), "unprovable_attempt_turn".into()),
+                ]);
+                if let Some(turn_id) = unprovable.turn_id.as_ref() {
+                    safe_context.insert("turn_id".into(), turn_id.clone());
+                }
+                if let Some(source_message_id) = unprovable.source_message_id.as_ref() {
+                    safe_context.insert("message_id".into(), source_message_id.clone());
+                }
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "input_evidence_unprovable_attempt_turn".into(),
+                    retryable: false,
+                    operator_message: sanitize_runtime_error_text(&input_error.to_string()),
+                    recovery_hint: Some(
+                        "recover the historical attempt/turn lineage through explicit preparation before retrying"
+                            .into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            _ => {}
+        }
+    }
+
     if let Some(io_error) = error
         .chain()
         .find_map(|source| source.downcast_ref::<std::io::Error>())
@@ -1320,6 +1464,14 @@ fn is_safe_context_key(key: &str) -> bool {
             | "identity_incarnation"
             | "delivery_id"
             | "recoverable"
+            | "preparation_state"
+            | "failure_kind"
+            | "attempts"
+            | "last_failed_at"
+            | "sqlite_code"
+            | "sqlite_extended_code"
+            | "attempt_id"
+            | "detail"
     )
 }
 

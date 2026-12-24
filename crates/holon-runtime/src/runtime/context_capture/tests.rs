@@ -999,3 +999,247 @@ fn exhausted_context_retry_preserves_accepted_input_for_recovery() {
         );
     }
 }
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context_capture(
+) -> Result<()> {
+    let (_home, runtime) = fixture();
+    runtime.await_initial_resources().await;
+
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: "context-capture".into(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+
+    // Prepare once so episodes, work, tasks, and scheduling are resident, then
+    // explicitly unprepare only the resident input domain to test read-side errors.
+    {
+        let mut mutation = runtime.begin_mutation().await?;
+        mutation
+            .prepare_owner_inputs(Default::default(), Default::default())
+            .await?;
+        mutation.unprepare_input_evidence_fixture().await?;
+    }
+
+    let message = MessageEnvelope::new(
+        &scope.agent_id,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "check input evidence error reporting".into(),
+        },
+    );
+
+    // 1. Genuinely unprepared domain (no prior failure recorded) reports NotPreparedYet
+    //    with agent/scope identifiers and retryable Interrupted settlement.
+    let not_prepared_err = runtime
+        .capture_ready_turn_context(&message, None, None, None, None)
+        .await
+        .err()
+        .expect("unprepared input domain must fail ready context capture");
+    assert!(
+        matches!(
+            not_prepared_err.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(InputEvidenceSnapshotError::NotPreparedYet { .. })
+        ),
+        "expected NotPreparedYet, got: {not_prepared_err:#}"
+    );
+    let not_prepared_msg = not_prepared_err.to_string();
+    assert!(
+        not_prepared_msg.contains("agent=context-capture")
+            && not_prepared_msg
+                .contains(&format!("scope=incarnation:{}", scope.identity_incarnation))
+            && not_prepared_msg.contains("not yet prepared"),
+        "unexpected NotPreparedYet message: {not_prepared_msg}"
+    );
+    assert!(
+        !not_prepared_msg.contains("has not been prepared"),
+        "bare legacy wording must not appear: {not_prepared_msg}"
+    );
+    let not_prepared_desc = crate::runtime_error::describe_runtime_error(&not_prepared_err);
+    assert!(not_prepared_desc.retryable);
+    assert_eq!(not_prepared_desc.code, "input_evidence_not_prepared");
+    assert_eq!(
+        super::super::runtime_error_queue_settlement(
+            &MessageKind::OperatorPrompt,
+            false,
+            &not_prepared_err,
+        ),
+        (QueueEntryStatus::Interrupted, "input_evidence_not_prepared")
+    );
+
+    // 2. Inject a real SQLite storage write failure on `audit_events` so
+    //    `runtime_db.prepared_input.audit` fails across multiple attempts.
+    runtime.inner.runtime_db.transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_audit_insert_for_test
+             BEFORE INSERT ON audit_events
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected audit storage failure');
+             END;",
+        )?;
+        Ok(())
+    })?;
+
+    for idx in 0..3 {
+        let mut mutation = runtime.begin_mutation().await?;
+        let write_err = mutation
+            .append_original_audit_event(AuditEvent::legacy(
+                format!("failing_audit_{idx}"),
+                serde_json::json!({}),
+            ))
+            .await
+            .expect_err("audit write trigger must fail prepared_input.audit");
+        assert!(
+            format!("{write_err:#}").contains("injected audit storage failure"),
+            "unexpected write failure: {write_err:#}"
+        );
+    }
+
+    // Subsequent context capture and direct mutation capture must report the
+    // recorded write failure cause, SQLite error code, attempts, timestamp, and
+    // owning agent/scope identifiers instead of "has not been prepared".
+    let capture_err = runtime
+        .capture_ready_turn_context(&message, None, None, None, None)
+        .await
+        .err()
+        .expect("context capture after audit write failure must fail");
+    assert!(
+        matches!(
+            capture_err.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(InputEvidenceSnapshotError::PreparationFailed { .. })
+        ),
+        "expected PreparationFailed, got: {capture_err:#}"
+    );
+    let rendered = capture_err.to_string();
+    assert!(
+        rendered.contains("input evidence preparation failed for agent=context-capture")
+            && rendered.contains(&format!("scope=incarnation:{}", scope.identity_incarnation))
+            && rendered.contains("storage write error")
+            && rendered.contains("sqlite code 19")
+            && rendered.contains("injected audit storage failure")
+            && rendered.contains("op=runtime_db.prepared_input.audit")
+            && rendered.contains("attempts=3")
+            && rendered.contains("last at "),
+        "context capture error missing root cause or identifiers: {rendered}"
+    );
+    assert!(
+        !rendered.contains("has not been prepared"),
+        "context capture must not return bare unprepared wording: {rendered}"
+    );
+
+    {
+        let mutation = runtime.begin_mutation().await?;
+        let direct_err = mutation
+            .capture_input_evidence()
+            .expect_err("mutation capture must also carry recorded failure");
+        assert!(
+            direct_err
+                .to_string()
+                .contains("injected audit storage failure")
+                && direct_err.to_string().contains("agent=context-capture")
+                && direct_err.to_string().contains("attempts=3"),
+            "direct capture error missing failure detail: {direct_err}"
+        );
+    }
+
+    // 3. Verify environmental SQLITE_FULL (code 13) classification avoids
+    //    settling as a non-retryable terminal `runtime_error`.
+    runtime
+        .inner
+        .runtime_db
+        .clear_input_preparation_failure(&scope);
+    let sqlite_full = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+        Some("database or disk is full".into()),
+    ));
+    let full_failure =
+        crate::runtime_db::input_evidence_snapshot::InputPreparationFailure::from_storage_write_error(
+            &sqlite_full,
+            Some("runtime_db.prepared_input.audit"),
+            Utc::now(),
+        )
+        .expect("SQLITE_FULL captured");
+    runtime
+        .inner
+        .runtime_db
+        .record_input_preparation_failure(&scope, full_failure);
+    let full_capture_err = runtime
+        .capture_ready_turn_context(&message, None, None, None, None)
+        .await
+        .err()
+        .expect("context capture must surface SQLITE_FULL cause");
+    let full_rendered = full_capture_err.to_string();
+    assert!(
+        full_rendered.contains("sqlite code 13: database or disk is full")
+            && full_rendered.contains("agent=context-capture")
+            && full_rendered.contains(&format!("scope=incarnation:{}", scope.identity_incarnation)),
+        "SQLITE_FULL context capture message missing details: {full_rendered}"
+    );
+    let full_desc = crate::runtime_error::describe_runtime_error(&full_capture_err);
+    assert_eq!(
+        full_desc.domain,
+        crate::runtime_error::RuntimeErrorDomain::Storage
+    );
+    assert_eq!(full_desc.code, "input_evidence_preparation_failed");
+    assert!(full_desc.retryable);
+    assert_eq!(
+        full_desc
+            .safe_context
+            .get("sqlite_code")
+            .map(String::as_str),
+        Some("13")
+    );
+    assert_eq!(
+        super::super::runtime_error_queue_settlement(
+            &MessageKind::OperatorPrompt,
+            false,
+            &full_capture_err,
+        ),
+        (
+            QueueEntryStatus::Interrupted,
+            "input_evidence_preparation_failed"
+        )
+    );
+
+    // 4. Removing the trigger and preparing inputs clears the recorded failure.
+    runtime.inner.runtime_db.transaction(|tx| {
+        tx.execute_batch("DROP TRIGGER fail_audit_insert_for_test;")?;
+        Ok(())
+    })?;
+    {
+        let mut mutation = runtime.begin_mutation().await?;
+        mutation
+            .prepare_owner_inputs(Default::default(), Default::default())
+            .await?;
+        assert!(
+            runtime
+                .inner
+                .runtime_db
+                .last_input_preparation_failure(&scope)
+                .is_none(),
+            "successful preparation must clear recorded failure"
+        );
+        mutation.unprepare_input_evidence_fixture().await?;
+    }
+    let after_recovery_err = runtime
+        .capture_ready_turn_context(&message, None, None, None, None)
+        .await
+        .err()
+        .expect("unprepared after recovery should report NotPreparedYet");
+    assert!(
+        matches!(
+            after_recovery_err.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(InputEvidenceSnapshotError::NotPreparedYet { .. })
+        ),
+        "stale failure leaked after recovery: {after_recovery_err:#}"
+    );
+
+    Ok(())
+}

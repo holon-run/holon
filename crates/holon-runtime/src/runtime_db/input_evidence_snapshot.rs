@@ -94,18 +94,61 @@ const INPUT_PREPARE_PREFETCH_SCAN_LIMIT: usize = 2048;
 
 pub(crate) use prepare_attribution::Source as InputPreparationSource;
 
+#[path = "input_evidence_preparation_failures.rs"]
+pub(crate) mod preparation_failures;
+pub(crate) use preparation_failures::{
+    InputPreparationFailure, InputPreparationFailureKind, InputPreparationFailureTracker,
+};
+
 #[path = "input_evidence_maintenance.rs"]
 pub(crate) mod maintenance;
 
 #[path = "input_evidence_legacy_recovery.rs"]
 pub(crate) mod legacy_recovery;
 
+fn format_needs_preparation(scope: Option<&InputEvidenceScope>, detail: &str) -> String {
+    match scope {
+        Some(scope) => format!(
+            "input evidence needs qualified preparation: {detail} (agent={} scope=incarnation:{})",
+            scope.agent_id, scope.identity_incarnation
+        ),
+        None => format!("input evidence needs qualified preparation: {detail}"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum InputEvidenceSnapshotError {
     #[error("input evidence scope is retired")]
     RetiredScope,
-    #[error("input evidence needs qualified preparation: {0}")]
-    NeedsPreparation(String),
+    #[error("{}", format_needs_preparation(scope.as_ref(), detail))]
+    NeedsPreparation {
+        scope: Option<InputEvidenceScope>,
+        detail: String,
+    },
+    /// Resident input domain has not yet been prepared for this scope
+    /// (normal pre-dispatch or post-invalidation transient with no prior
+    /// recorded preparation failure).
+    #[error(
+        "input evidence not yet prepared for agent={} scope=incarnation:{}: {detail}",
+        scope.agent_id,
+        scope.identity_incarnation
+    )]
+    NotPreparedYet {
+        scope: InputEvidenceScope,
+        detail: &'static str,
+    },
+    /// Resident input domain is unprepared after one or more recorded
+    /// preparation or prepared-input storage failures for this scope.
+    #[error(
+        "input evidence preparation failed for agent={} scope=incarnation:{}: {failure}",
+        scope.agent_id,
+        scope.identity_incarnation
+    )]
+    PreparationFailed {
+        scope: InputEvidenceScope,
+        detail: &'static str,
+        failure: InputPreparationFailure,
+    },
     /// A historical Attempt cannot prove its canonical Turn closure. The v96
     /// upgrade transaction degrades the owning seed behind an auditable record
     /// instead of aborting the whole migration (#4694); online readers keep
@@ -170,6 +213,46 @@ impl ScopedConstructorFailure {
 }
 
 impl InputEvidenceSnapshotError {
+    pub(crate) fn needs_preparation(scope: &InputEvidenceScope, detail: impl Into<String>) -> Self {
+        Self::NeedsPreparation {
+            scope: Some(scope.clone()),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn needs_preparation_optional_scope(
+        scope: Option<&InputEvidenceScope>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::NeedsPreparation {
+            scope: scope.cloned(),
+            detail: detail.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_preparation_unscoped(detail: impl Into<String>) -> Self {
+        Self::NeedsPreparation {
+            scope: None,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn unprepared_domain(
+        scope: InputEvidenceScope,
+        detail: &'static str,
+        last_failure: Option<InputPreparationFailure>,
+    ) -> Self {
+        match last_failure {
+            Some(failure) => Self::PreparationFailed {
+                scope,
+                detail,
+                failure,
+            },
+            None => Self::NotPreparedYet { scope, detail },
+        }
+    }
+
     /// Typed proof that this failure is bound to one agent's current
     /// incarnation inside the transaction that confirmed it. Adapt the
     /// existing InputEvidence proofs to the constructor classifier.
@@ -555,7 +638,7 @@ pub(in crate::runtime_db) fn validate_fixed_upgrade_message_tx(
         "Current upgrade Message metadata changed"
     );
     let digest = bounded_body_digest(tx, &scope.agent_id, &key, &current)?;
-    validate_canonical_payload_digest(&key, &current, &digest)?;
+    validate_canonical_payload_digest(scope, &key, &current, &digest)?;
     if requires_frozen_body_digest(&key, &current) {
         ensure!(
             frozen.frozen_payload_digest.as_deref() == Some(digest.as_str()),
@@ -1123,7 +1206,7 @@ fn register_committed_input_evidence_inner_tx(
         let (revision, was_present) = if replay_append {
             validate_existing_input_evidence_inner_tx(tx, scope, &key)?;
             let revision = canonical_input::revision_on(tx, scope, &key)?
-                .ok_or_else(|| InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()))?;
+                .ok_or_else(|| InputEvidenceSnapshotError::needs_preparation(scope, &key.id))?;
             (revision, true)
         } else {
             canonical_input::write_tx(tx, scope, &key)?
@@ -1318,7 +1401,7 @@ fn validate_existing_input_evidence_inner_tx(
         "existing evidence ID belongs to another agent"
     );
     let Some(incarnation) = incarnation else {
-        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+        return Err(InputEvidenceSnapshotError::needs_preparation(scope, &key.id).into());
     };
     ensure!(
         incarnation == scope.identity_incarnation,
@@ -1654,7 +1737,7 @@ fn observe_input_qualification_tx(
     fingerprint: Fingerprint,
 ) -> Result<ObservedInputQualification> {
     let revision = canonical_input::revision_on(tx, scope, key)?
-        .ok_or_else(|| InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()))?;
+        .ok_or_else(|| InputEvidenceSnapshotError::needs_preparation(scope, &key.id))?;
     ensure!(
         canonical_input::prune_revision_on(tx, scope, key)?.is_none(),
         "pruned evidence reappeared without committed writer"
@@ -1680,7 +1763,7 @@ fn observe_input_qualification_tx(
         )?,
     };
     if key.family != Family::ToolExecution
-        && validate_canonical_payload_digest(key, &fingerprint, &actual_digest).is_err()
+        && validate_canonical_payload_digest(scope, key, &fingerprint, &actual_digest).is_err()
     {
         observed_projection_drift(&key.id);
     }
@@ -2134,16 +2217,21 @@ fn prepare_input_records_inner_tx(
                             evidence_id: format!("{}:{}", key.family.as_str(), key.id),
                         }
                     } else {
-                        InputEvidenceSnapshotError::NeedsPreparation(format!(
-                            "{}:{} unavailable without tombstone",
-                            key.family.as_str(),
-                            key.id
-                        ))
+                        InputEvidenceSnapshotError::needs_preparation(
+                            scope,
+                            format!(
+                                "{}:{} unavailable without tombstone",
+                                key.family.as_str(),
+                                key.id
+                            ),
+                        )
                     }
                     .into());
                 }
                 PrefetchedRecord::NeedsPreparation => {
-                    return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+                    return Err(
+                        InputEvidenceSnapshotError::needs_preparation(scope, &key.id).into(),
+                    );
                 }
                 PrefetchedRecord::CachedHit {
                     entry,
@@ -2447,7 +2535,14 @@ fn prepare_input_records_inner_tx(
             .as_deref()
             .context("provider lineage assignment disappeared")?;
         if assigned != turn {
-            provider_replay::validate(&records, &execution_coverage, source, turn, assigned)?;
+            provider_replay::validate_for_scope(
+                Some(scope),
+                &records,
+                &execution_coverage,
+                source,
+                turn,
+                assigned,
+            )?;
         }
     }
     timer.rows(records.len());
@@ -3209,6 +3304,7 @@ pub(super) fn validate_completion_payload_hash_tx(
     anyhow::bail!("completion source canonical hash differs from its body");
 }
 fn validate_canonical_payload_digest(
+    scope: &InputEvidenceScope,
     key: &Key,
     fingerprint: &Fingerprint,
     actual: &str,
@@ -3220,7 +3316,7 @@ fn validate_canonical_payload_digest(
     }
     if let Some(hash) = fingerprint.content_hash.as_deref() {
         if normalized_payload_digest(hash)? != actual {
-            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+            return Err(InputEvidenceSnapshotError::needs_preparation(scope, &key.id).into());
         }
     }
     Ok(())
@@ -3654,12 +3750,14 @@ pub(crate) fn validate_live_recovery_operator_evidence_tx<'a>(
         }
         ensure!(
             revision.is_some() && tombstone.is_none(),
-            InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+            InputEvidenceSnapshotError::needs_preparation(scope, &key.id)
         );
         let fingerprint = fingerprint_on(tx, &scope.agent_id, &key)?
-            .ok_or_else(|| InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()))?;
+            .ok_or_else(|| InputEvidenceSnapshotError::needs_preparation(scope, &key.id))?;
         if bounded_body_digest(tx, &scope.agent_id, &key, &fingerprint)
-            .and_then(|digest| validate_canonical_payload_digest(&key, &fingerprint, &digest))
+            .and_then(|digest| {
+                validate_canonical_payload_digest(scope, &key, &fingerprint, &digest)
+            })
             .is_err()
         {
             observed_projection_drift(&key.id);
@@ -5088,7 +5186,7 @@ fn observe_prefetched_qualification_tx(
 ) -> Result<(ObservedInputQualification, PreparedInputEvidence)> {
     let revision = row
         .revision
-        .ok_or_else(|| InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()))?;
+        .ok_or_else(|| InputEvidenceSnapshotError::needs_preparation(scope, &key.id))?;
     let fingerprint = row.fingerprint;
     if key.family == Family::ToolExecution {
         let actual_digest = normalized_payload_digest(
@@ -5123,7 +5221,7 @@ fn observe_prefetched_qualification_tx(
     );
     prepare_attribution::record_family_load(key.family, payload.len() as u64);
     let actual_digest = prepare_attribution::hash(payload.as_bytes());
-    if validate_canonical_payload_digest(key, &fingerprint, &actual_digest).is_err() {
+    if validate_canonical_payload_digest(scope, key, &fingerprint, &actual_digest).is_err() {
         observed_projection_drift(&key.id);
     }
     let canonical = decode_canonical_with_marker_on(

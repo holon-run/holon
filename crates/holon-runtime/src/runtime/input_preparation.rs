@@ -183,6 +183,7 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                             "published Episode scope differs"
                         );
                         if episodes.selected(recent_episode_limit).is_ok() {
+                            db.clear_input_preparation_failure(&scope);
                             return Ok(InputPreparation::AlreadyPrepared);
                         }
                     }
@@ -292,7 +293,7 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
         .err()
         .is_some_and(scheduling_coverage_missing)
     {
-        db.transaction_with_context(
+        if let Err(error) = db.transaction_with_context(
             crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
                 "runtime_db.input_preparation",
                 "scheduling_qualification",
@@ -308,14 +309,42 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
                     liveness,
                 )
             },
-        )?;
+        ) {
+            if let Some(failure) =
+                crate::runtime_db::input_evidence_snapshot::InputPreparationFailure::from_preparation_error(
+                    &error,
+                    crate::runtime_db::input_evidence_snapshot::InputPreparationFailureKind::StorageWrite,
+                    Some("runtime_db.input_preparation.scheduling_qualification"),
+                    chrono::Utc::now(),
+                )
+            {
+                db.record_input_preparation_failure(&scope, failure);
+            }
+            return Err(error);
+        }
         loaded = read();
     }
-    let (prepared, current) = loaded?;
+    let (prepared, current) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            if let Some(failure) =
+                crate::runtime_db::input_evidence_snapshot::InputPreparationFailure::from_preparation_error(
+                    &error,
+                    crate::runtime_db::input_evidence_snapshot::InputPreparationFailureKind::StorageRead,
+                    Some(cause.read_label()),
+                    chrono::Utc::now(),
+                )
+            {
+                db.record_input_preparation_failure(&scope, failure);
+            }
+            return Err(error);
+        }
+    };
     // Sidecar preparation is idempotent and cannot change canonical facts.
     // A failed/indeterminate transaction leaves the old published root intact;
     // it does not resolve a business family's unknown ticket.
     validate_ready_root(reservation, published, &scope)?;
+    db.clear_input_preparation_failure(&scope);
     let inputs = Arc::new(
         prepared
             .inputs

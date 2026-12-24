@@ -789,7 +789,7 @@ fn ensure_pending_cannot_grant_raw_task_or_raw_source_qualification() -> Result<
                 "{error:#}"
             );
         } else {
-            assert!(matches!(error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_))),"{error:#}");
+            assert!(matches!(error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation { .. })),"{error:#}");
         }
         assert_eq!(
             f.db.connection()?.query_row(
