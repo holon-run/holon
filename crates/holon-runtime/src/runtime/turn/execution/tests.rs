@@ -1,9 +1,9 @@
 use super::{
     attach_carried_provider_attempts, context_length_exceeded_disposition,
-    corrective_replay_blocks, live_input_budget, merge_reselected_provider_attempts,
-    provider_error_is_safe_for_context_recovery, provider_quota_incident_identities_to_resolve,
-    report_tool_allowed, visible_assistant_text_blocks, ContextLengthExceededPhase,
-    ContextLengthRecoveryState,
+    corrective_replay_blocks, is_empty_length_truncation, live_input_budget,
+    merge_reselected_provider_attempts, provider_error_is_safe_for_context_recovery,
+    provider_quota_incident_identities_to_resolve, report_tool_allowed,
+    visible_assistant_text_blocks, ContextLengthExceededPhase, ContextLengthRecoveryState,
 };
 use crate::context::ContextConfig;
 use crate::provider::{
@@ -748,4 +748,74 @@ fn context_length_exceeded_disposition_distinguishes_all_three_phases() {
             "context overflow recurred after the turn's single recovery had already succeeded",
         )
     );
+}
+
+#[test]
+fn empty_length_truncation_only_matches_empty_agent_response_with_length() {
+    use crate::types::AssistantRoundPurpose;
+
+    for (case, purpose, stop_reason, has_visible_text, has_tool_calls, expected) in [
+        (
+            "empty_length_agent_response",
+            AssistantRoundPurpose::AgentResponse,
+            Some("length"),
+            false,
+            false,
+            true,
+        ),
+        (
+            "length_with_visible_text_is_not_empty",
+            AssistantRoundPurpose::AgentResponse,
+            Some("length"),
+            true,
+            false,
+            false,
+        ),
+        (
+            "length_with_tool_calls_is_not_empty",
+            AssistantRoundPurpose::AgentResponse,
+            Some("length"),
+            false,
+            true,
+            false,
+        ),
+        (
+            "length_with_text_and_tool_calls_is_not_empty",
+            AssistantRoundPurpose::AgentResponse,
+            Some("length"),
+            true,
+            true,
+            false,
+        ),
+        (
+            "stop_with_no_content_is_not_length_truncation",
+            AssistantRoundPurpose::AgentResponse,
+            Some("stop"),
+            false,
+            false,
+            false,
+        ),
+        (
+            "none_stop_reason_is_not_length_truncation",
+            AssistantRoundPurpose::AgentResponse,
+            None,
+            false,
+            false,
+            false,
+        ),
+        (
+            "runtime_checkpoint_purpose_is_excluded",
+            AssistantRoundPurpose::RuntimeCheckpoint,
+            Some("length"),
+            false,
+            false,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            is_empty_length_truncation(purpose, stop_reason, has_visible_text, has_tool_calls),
+            expected,
+            "case={case}"
+        );
+    }
 }

@@ -2014,6 +2014,110 @@ async fn runtime_aborts_with_failure_brief_when_empty_output_recovery_is_exhaust
 }
 
 #[tokio::test]
+async fn runtime_recovers_from_reasoning_only_length_truncation_without_admission_guard() {
+    struct ReasoningOnlyLengthThenTextProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for ReasoningOnlyLengthThenTextProvider {
+        async fn complete_turn(
+            &self,
+            _request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            let mut calls = self.calls.lock().await;
+            *calls += 1;
+            if *calls == 1 {
+                Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
+                    blocks: vec![
+                        ModelBlock::ReasoningText {
+                            text: "Internal reasoning that must not become the report".into(),
+                        },
+                        ModelBlock::Thinking {
+                            text: "More private thinking".into(),
+                            signature: String::new(),
+                        },
+                    ],
+                    stop_reason: Some("length".into()),
+                    input_tokens: 60_855,
+                    output_tokens: 4_681,
+                    cache_usage: None,
+                    provider_message_id: None,
+                    provider_request_id: None,
+                    request_diagnostics: None,
+                })
+            } else {
+                Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
+                    blocks: vec![ModelBlock::Text {
+                        text: "Recovered visible report".into(),
+                    }],
+                    stop_reason: Some("stop".into()),
+                    input_tokens: 500,
+                    output_tokens: 20,
+                    cache_usage: None,
+                    provider_message_id: None,
+                    provider_request_id: None,
+                    request_diagnostics: None,
+                })
+            }
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(ReasoningOnlyLengthThenTextProvider {
+            calls: Mutex::new(0),
+        }),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+
+    let outcome = runtime
+        .run_agent_loop(
+            "default",
+            AuthorityClass::OperatorInstruction,
+            test_effective_prompt(),
+            LoopControlOptions {
+                max_tool_rounds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
+    assert_eq!(outcome.final_text, "Recovered visible report");
+    let briefs: Vec<_> = runtime
+        .storage()
+        .read_recent_briefs(10)
+        .unwrap()
+        .into_iter()
+        .filter(|brief| brief.turn_id.as_deref() == Some(outcome.terminal.turn_id.as_str()))
+        .collect();
+    assert_eq!(briefs.len(), 1);
+    assert_eq!(briefs[0].text, "Recovered visible report");
+    let events = runtime.storage().read_recent_events(200).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "max_output_tokens_recovery")
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|event| {
+        event.kind == "terminal_missing_brief_settlement"
+            || event.kind == "turn_terminal_brief_settlement_failed"
+    }));
+}
+
+#[tokio::test]
 async fn runtime_records_single_round_observations_cache_identity_and_request_events() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
