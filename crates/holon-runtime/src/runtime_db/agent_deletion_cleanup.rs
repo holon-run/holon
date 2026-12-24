@@ -795,23 +795,6 @@ pub(super) fn recreation_needs_repair_tx(
     Ok(true)
 }
 
-/// True when this incarnation's cleanup proof already settled execution and
-/// purged private history. A cleanup repair in this state must not replay
-/// settlement writers; re-purging residue is the only remaining work.
-pub(crate) fn private_history_purge_proof_is_current(
-    db: &RuntimeDb,
-    agent_id: &str,
-    expected_incarnation: u64,
-) -> bool {
-    db.with_read(|connection| {
-        let tx = connection.transaction()?;
-        Ok(proof_tx(&tx, agent_id)?.is_some_and(|proof| {
-            proof.incarnation == expected_incarnation && proof.settled && proof.purged
-        }))
-    })
-    .unwrap_or(false)
-}
-
 /// Typed proof-absence error for a same-incarnation `Deleted` tombstone whose
 /// private-history cleanup proof is missing or not yet purged. Background
 /// residue scanning defers eligible completed `CleanupRepair` jobs to explicit
@@ -850,7 +833,7 @@ fn verify_private_history_proof_tx(tx: &Transaction<'_>, agent_id: &str) -> Resu
     );
     if proof.purged {
         ensure!(
-            proof.settled,
+            proof.settled && !proof.purge_started,
             "private history cleanup proof is stale or incomplete"
         );
         return Ok(());
@@ -860,7 +843,6 @@ fn verify_private_history_proof_tx(tx: &Transaction<'_>, agent_id: &str) -> Resu
     }
     bail!("private history cleanup proof is stale or incomplete")
 }
-
 /// Read-only legacy completion audit. Errors mean cleanup is not proven.
 pub(crate) fn assert_private_history_cleared(db: &RuntimeDb, agent_id: &str) -> Result<()> {
     db.with_read(|connection| {
@@ -940,6 +922,256 @@ pub(crate) fn verify_private_history_cleared_batch_tx(
     Ok(outcomes)
 }
 
+/// Summary of the persisted per-agent deletion cleanup proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CleanupProofSummary {
+    pub incarnation: u64,
+    pub settled: bool,
+    pub purged: bool,
+    pub purge_started: bool,
+}
+
+/// Structured read outcome for the per-agent cleanup proof so callers can
+/// distinguish absent legacy proofs, valid proofs, corrupt JSON, and SQLite
+/// storage read errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CleanupProofRead {
+    Missing,
+    Present(CleanupProofSummary),
+    Corrupt(String),
+}
+
+/// Structured classification for worker recovery before executing a persisted
+/// deletion phase.
+#[derive(Debug)]
+pub(crate) enum DeletionPhaseRecoveryCheck {
+    /// Same-incarnation proof and live verification passed; keep persisted phase.
+    Ready,
+    /// Pre-proof legacy job (or legacy settlement proof missing triggered-wait
+    /// cancellation before purge started); safe to restart at the cancellation gate.
+    LegacyRestartRequired { reason: String },
+    /// Same-incarnation `CleanupRepair` already settled and purged private history,
+    /// so resume directly at `Index` rather than replaying settlement writers.
+    ResumeAtIndex { reason: String },
+    /// Proof conflict, incomplete purge past `Index`, or real private residue /
+    /// ownership failure after completed purge. Must park at the current phase
+    /// instead of rewinding into earlier phases.
+    Blocked { error: anyhow::Error },
+}
+
+pub(crate) fn is_storage_or_io_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some()
+            || cause.downcast_ref::<std::io::Error>().is_some()
+    })
+}
+
+pub(crate) fn read_cleanup_proof_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<CleanupProofRead> {
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [proof_key(agent_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(CleanupProofRead::Missing);
+    };
+    match serde_json::from_str::<CleanupProof>(&payload) {
+        Ok(proof) => Ok(CleanupProofRead::Present(CleanupProofSummary {
+            incarnation: proof.incarnation,
+            settled: proof.settled,
+            purged: proof.purged,
+            purge_started: proof.purge_started,
+        })),
+        Err(error) => Ok(CleanupProofRead::Corrupt(error.to_string())),
+    }
+}
+
+/// Classify whether a deletion job can continue at `phase`, requires a
+/// legitimate legacy restart, should jump a `CleanupRepair` to `Index`, or
+/// must park blocked without rewinding. Storage/IO read errors propagate as
+/// `Err` so callers never mistake a read failure for missing proof or clean state.
+pub(crate) fn check_deletion_phase_recovery(
+    db: &RuntimeDb,
+    agent_id: &str,
+    phase: AgentDeletionPhase,
+    mode: crate::types::AgentDeletionMode,
+) -> Result<DeletionPhaseRecoveryCheck> {
+    db.with_read(|connection| {
+        let tx = connection.transaction()?;
+        check_deletion_phase_recovery_tx(&tx, agent_id, phase, mode)
+    })
+}
+
+fn check_deletion_phase_recovery_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    phase: AgentDeletionPhase,
+    mode: crate::types::AgentDeletionMode,
+) -> Result<DeletionPhaseRecoveryCheck> {
+    if phase <= AgentDeletionPhase::Quiesce {
+        if mode == crate::types::AgentDeletionMode::CleanupRepair
+            && phase == AgentDeletionPhase::Quiesce
+        {
+            let identity = match optional_identity_tx(tx, agent_id)? {
+                Ok(Some(identity)) => identity,
+                Ok(None) | Err(_) => return Ok(DeletionPhaseRecoveryCheck::Ready),
+            };
+            if let CleanupProofRead::Present(proof) = read_cleanup_proof_tx(tx, agent_id)? {
+                if proof.incarnation == identity.incarnation
+                    && proof.settled
+                    && proof.purged
+                    && !proof.purge_started
+                {
+                    return Ok(DeletionPhaseRecoveryCheck::ResumeAtIndex {
+                        reason: "cleanup repair already has a current same-incarnation purge proof"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+        return Ok(DeletionPhaseRecoveryCheck::Ready);
+    }
+
+    let identity = match optional_identity_tx(tx, agent_id)? {
+        Ok(Some(identity)) => identity,
+        Ok(None) => {
+            return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                error: anyhow::anyhow!("deletion identity not found"),
+            });
+        }
+        Err(error) => return Ok(DeletionPhaseRecoveryCheck::Blocked { error }),
+    };
+    if let Err(error) = fenced_identity_tx(tx, agent_id, identity.incarnation) {
+        if is_storage_or_io_error(&error) {
+            return Err(error);
+        }
+        return Ok(DeletionPhaseRecoveryCheck::Blocked { error });
+    }
+
+    let proof = match read_cleanup_proof_tx(tx, agent_id)? {
+        CleanupProofRead::Missing => None,
+        CleanupProofRead::Present(proof) => Some(proof),
+        CleanupProofRead::Corrupt(detail) => {
+            return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                error: anyhow::anyhow!("private history cleanup proof is unreadable: {detail}"),
+            });
+        }
+    };
+
+    if phase > AgentDeletionPhase::Index {
+        let Some(proof) = proof else {
+            return Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired {
+                reason: "private history cleanup proof is missing".to_owned(),
+            });
+        };
+        if proof.incarnation != identity.incarnation {
+            return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                error: anyhow::anyhow!(
+                    "private history cleanup proof belongs to incarnation {}, expected {}",
+                    proof.incarnation,
+                    identity.incarnation
+                ),
+            });
+        }
+        if !proof.settled {
+            if proof.purged || proof.purge_started {
+                return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                    error: anyhow::anyhow!("inconsistent private history cleanup proof"),
+                });
+            }
+            return Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired {
+                reason: "deletion execution has not been settled".to_owned(),
+            });
+        }
+        if proof.purge_started && !proof.purged {
+            return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                error: anyhow::anyhow!("private history purge started but did not complete"),
+            });
+        }
+        if !proof.purged {
+            return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                error: anyhow::anyhow!("private history cleanup proof is incomplete"),
+            });
+        }
+        return match assert_private_history_cleared_after_proof_tx(tx, agent_id, None) {
+            Ok(()) => Ok(DeletionPhaseRecoveryCheck::Ready),
+            Err(error) if is_storage_or_io_error(&error) => Err(error),
+            Err(error) => Ok(DeletionPhaseRecoveryCheck::Blocked { error }),
+        };
+    }
+
+    // Ingress..=Index require a current same-incarnation execution settlement proof.
+    let Some(proof) = proof else {
+        return Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired {
+            reason: "deletion execution has not been settled".to_owned(),
+        });
+    };
+    if proof.incarnation != identity.incarnation {
+        return Ok(DeletionPhaseRecoveryCheck::Blocked {
+            error: anyhow::anyhow!(
+                "deletion execution settlement proof belongs to incarnation {}, expected {}",
+                proof.incarnation,
+                identity.incarnation
+            ),
+        });
+    }
+    if !proof.settled {
+        if proof.purged || proof.purge_started {
+            return Ok(DeletionPhaseRecoveryCheck::Blocked {
+                error: anyhow::anyhow!("inconsistent private history cleanup proof"),
+            });
+        }
+        return Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired {
+            reason: "deletion execution has not been settled".to_owned(),
+        });
+    }
+    match assert_execution_settled_tx(tx, agent_id) {
+        Ok(()) => Ok(DeletionPhaseRecoveryCheck::Ready),
+        Err(error) if is_storage_or_io_error(&error) => Err(error),
+        Err(error) if proof.purged || proof.purge_started => {
+            Ok(DeletionPhaseRecoveryCheck::Blocked { error })
+        }
+        Err(error) => Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired {
+            reason: error.to_string(),
+        }),
+    }
+}
+
+fn optional_identity_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<std::result::Result<Option<AgentIdentityRecord>, anyhow::Error>> {
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(Ok(None));
+    };
+    let identity: AgentIdentityRecord = match serde_json::from_str(&payload) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Ok(Err(anyhow::anyhow!(
+                "unreadable canonical identity payload: {error}"
+            )));
+        }
+    };
+    if identity.agent_id != agent_id {
+        return Ok(Err(anyhow::anyhow!(
+            "canonical identity ownership mismatch"
+        )));
+    }
+    Ok(Ok(Some(identity)))
+}
+
 /// Reincarnation must call this inside its identity replacement writer transaction.
 /// A completed legacy job alone is not proof that content was erased.
 pub(crate) fn assert_private_history_cleared_tx(
@@ -950,21 +1182,68 @@ pub(crate) fn assert_private_history_cleared_tx(
     assert_private_history_cleared_after_proof_tx(tx, agent_id, None)
 }
 
+/// Read-only inspection helper for deletion repair: checks every private table,
+/// dependent table, ownership rule, and search schema while excluding ONLY the
+/// exact proven legacy `agent_deletion_repair` audit IDs that `apply` will
+/// re-home to host scope before running the full unmodified
+/// `assert_private_history_cleared_tx`.
+pub(crate) fn assert_private_history_cleared_except_proven_repair_audits_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    proven_legacy_repair_audit_ids: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
+        tx,
+        agent_id,
+        None,
+        Some(proven_legacy_repair_audit_ids),
+    )
+}
+
 fn assert_private_history_cleared_after_proof_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
+    assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
+        tx,
+        agent_id,
+        precomputed_auto_mismatches,
+        None,
+    )
+}
+
+fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
+    proven_legacy_repair_audit_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
     assert_safe_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     assert_search_schema_tx(tx)?;
     for (table, owner) in PRIVATE_TABLES {
-        if table_exists(tx, table)?
-            && exists(
-                tx,
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {owner} = ?1)"),
-                agent_id,
-            )?
-        {
+        if !table_exists(tx, table)? {
+            continue;
+        }
+        if *table == "audit_events" {
+            if let Some(allowed) = proven_legacy_repair_audit_ids {
+                let mut statement =
+                    tx.prepare("SELECT audit_event_id FROM audit_events WHERE agent_id = ?1")?;
+                let rows = statement.query_map([agent_id], |row| row.get::<_, String>(0))?;
+                for audit_event_id in rows {
+                    let audit_event_id = audit_event_id?;
+                    if !allowed.contains(&audit_event_id) {
+                        bail!("private history remains in audit_events");
+                    }
+                }
+                continue;
+            }
+        }
+        if exists(
+            tx,
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {owner} = ?1)"),
+            agent_id,
+        )? {
             bail!("private history remains in {table}");
         }
     }
@@ -1053,7 +1332,7 @@ fn fenced_identity_tx(
     Ok(identity)
 }
 
-fn assert_execution_settled_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+pub(crate) fn assert_execution_settled_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     for (table, predicate) in [
         ("turn_records", "terminal_kind IS NULL"),
         (
@@ -1086,7 +1365,7 @@ fn assert_execution_settled_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(
     Ok(())
 }
 
-fn assert_no_live_resources_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+pub(crate) fn assert_no_live_resources_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     for sql in [
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_agent_id = ?1 AND status IN ('queued','running','cancelling'))",
         "SELECT EXISTS(SELECT 1 FROM work_items WHERE agent_id = ?1 AND state != 'completed')",
@@ -1212,11 +1491,7 @@ fn assert_safe_ownership_without_commands_tx(tx: &Transaction<'_>, agent_id: &st
 /// Mark an ownership invariant violation, but keep a storage/IO failure on the
 /// retryable path: a busy lock is not an ownership decision.
 fn mark_ownership_assert(error: anyhow::Error) -> anyhow::Error {
-    let storage_failure = error.chain().any(|cause| {
-        cause.downcast_ref::<rusqlite::Error>().is_some()
-            || cause.downcast_ref::<std::io::Error>().is_some()
-    });
-    if storage_failure {
+    if is_storage_or_io_error(&error) {
         error
     } else {
         mark_ownership_unresolved(error)
