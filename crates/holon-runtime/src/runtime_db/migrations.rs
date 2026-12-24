@@ -184,7 +184,8 @@ pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) 
          DROP TRIGGER queue_dispatch_order_delete;
          DROP VIEW queue_dispatch_order_source;
          DROP TABLE queue_dispatch_order;
-         DROP TABLE queue_message_dispositions;",
+        DROP TABLE queue_message_dispositions;
+        DROP TABLE IF EXISTS queue_injection_requests;",
     )?;
     Ok(())
 }
