@@ -90,6 +90,22 @@ requires:
 
 DESCRIPTION = "# Billing\n\nExample service.\n"
 
+TEST_CATEGORIES_JSON = json.dumps(
+    {
+        "schema": 1,
+        "categories": [
+            {"slug": "finance", "labels": {"en": "Finance & Markets", "zh-CN": "金融行情"}},
+            {"slug": "blockchain", "labels": {"en": "Blockchain", "zh-CN": "区块链"}},
+            {"slug": "developer-tools", "labels": {"en": "Developer Tools", "zh-CN": "开发工具"}},
+            {"slug": "communication", "labels": {"en": "Communication", "zh-CN": "通讯协作"}},
+            {"slug": "productivity", "labels": {"en": "Productivity", "zh-CN": "办公效率"}},
+            {"slug": "business", "labels": {"en": "Business", "zh-CN": "商业服务"}},
+        ],
+        "defaults": {},
+    },
+    indent=2,
+) + "\n"
+
 
 class ConnectorCatalogTests(unittest.TestCase):
     def setUp(self):
@@ -103,6 +119,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.site.mkdir(parents=True)
         self.output.mkdir(parents=True)
         self.write(self.connectors / "connector.schema.json", "{}\n")
+        self.write(self.connectors / "categories.json", TEST_CATEGORIES_JSON)
         self.add_version("billing", "1.0.0")
         self.add_mcp_version()
         self.add_version("billing", "2.0.0", base_url="https://api.billing-v2.example.com")
@@ -442,10 +459,33 @@ class ConnectorCatalogTests(unittest.TestCase):
             ["https://open.feishu.cn/open-apis", "https://open.larksuite.com/open-apis"],
         )
         for locale in ("", "zh-CN/"):
+            directory = (out / locale / "connectors/README.md").read_text(encoding="utf-8")
+            self.assertIn("data-connector-category-filters", directory)
+            self.assertIn('data-connector-category=""', directory)
+            if locale == "zh-CN/":
+                self.assertIn("金融行情", directory)
+                self.assertIn("开发工具", directory)
+                self.assertIn("清除筛选", directory)
+            else:
+                self.assertIn("Finance &amp; Markets", directory)
+                self.assertIn("Developer Tools", directory)
+                self.assertIn("Clear filters", directory)
             for cid in ids:
                 detail = (out / locale / "connectors" / cid / "README.md").read_text(encoding="utf-8")
                 self.assertIn('class="connector-detail"', detail)
+                self.assertIn('class="connector-categories"', detail)
                 self.assertIn(cid, detail)
+        # Strict pre-#5806 compatibility: existing official index.json entries
+        # keep the exact original key set with no added `categories` key.
+        published_index = json.loads((out / "connectors/index.json").read_text(encoding="utf-8"))
+        for entry in published_index["connectors"]:
+            self.assertEqual(
+                set(entry.keys()),
+                {"id", "name", "summary", "protocol", "versions"},
+                f"official index entry {entry['id']} must keep original key set",
+            )
+            for version in entry["versions"]:
+                self.assertNotIn("categories", version)
         for entry in catalog["connectors"]:
             for version in entry["versions"]:
                 for file in version["files"]:
@@ -620,6 +660,140 @@ requires:
         self.write(self.connectors / "future-mcp/1.0.0/README.md", DESCRIPTION)
         with self.assertRaisesRegex(ValueError, "unsupported transport 'future_transport'"):
             self.build()
+
+    def test_categories_precedence_version_changes_bilingual_rendering_and_dedup(self):
+        # Set up isolated fixtures covering:
+        # - billing: default ["business"], v1.0.0 has explicit ["finance"],
+        #   v2.0.0 has explicit ["finance", "blockchain"], v10.0.0 omits categories
+        #   -> index omits categories (latest wins, no merge); pages fall back to default ["business"]
+        # - explicit-win: default ["business"], latest explicit ["finance", "blockchain"]
+        #   -> index emits ["finance", "blockchain"]; explicit beats default on pages
+        # - uncategorized-mcp: no default, no explicit -> uncategorized, visible in All
+        # - version-change: v1.0.0 ["finance"], v2.0.0 ["developer-tools"] -> index emits ["developer-tools"] only
+        categories_doc = json.loads(TEST_CATEGORIES_JSON)
+        categories_doc["defaults"] = {
+            "billing": ["business"],
+            "explicit-win": ["business"],
+        }
+        self.write(self.connectors / "categories.json", json.dumps(categories_doc, indent=2) + "\n")
+
+        self.write(
+            self.connectors / "billing/1.0.0/connector.yaml",
+            MANIFEST + "categories:\n  - finance\n",
+        )
+        self.write(
+            self.connectors / "billing/2.0.0/connector.yaml",
+            MANIFEST.replace("version: 1.0.0", "version: 2.0.0")
+            .replace("https://api.billing.example.com", "https://api.billing-v2.example.com")
+            + "categories:\n  - finance\n  - blockchain\n",
+        )
+        # billing/10.0.0 omits categories intentionally.
+
+        self.add_version("explicit-win", "1.0.0")
+        self.write(
+            self.connectors / "explicit-win/1.0.0/connector.yaml",
+            MANIFEST.replace("id: billing", "id: explicit-win")
+            .replace("name: Billing", "name: Explicit Win")
+            + "categories:\n  - finance\n  - blockchain\n",
+        )
+
+        self.add_version("version-change", "1.0.0")
+        self.write(
+            self.connectors / "version-change/1.0.0/connector.yaml",
+            MANIFEST.replace("id: billing", "id: version-change")
+            .replace("name: Billing", "name: Version Change")
+            + "categories:\n  - finance\n",
+        )
+        self.add_version("version-change", "2.0.0")
+        self.write(
+            self.connectors / "version-change/2.0.0/connector.yaml",
+            MANIFEST.replace("id: billing", "id: version-change")
+            .replace("name: Billing", "name: Version Change")
+            .replace("version: 1.0.0", "version: 2.0.0")
+            + "categories:\n  - developer-tools\n",
+        )
+
+        catalog = self.build()
+        by_id = {entry["id"]: entry for entry in catalog["connectors"]}
+        # billing latest (10.0.0) omits categories -> omitted in index.json (no merge from 1.0.0/2.0.0, no default written back)
+        self.assertNotIn("categories", by_id["billing"])
+        # demo-mcp has no explicit and no default -> omitted in index.json
+        self.assertNotIn("categories", by_id["demo-mcp"])
+        # explicit-win emits explicit categories (never repeated in version rows)
+        self.assertEqual(by_id["explicit-win"]["categories"], ["finance", "blockchain"])
+        for version in by_id["explicit-win"]["versions"]:
+            self.assertNotIn("categories", version)
+        # version-change takes highest semantic version only
+        self.assertEqual(by_id["version-change"]["categories"], ["developer-tools"])
+        for version in by_id["version-change"]["versions"]:
+            self.assertNotIn("categories", version)
+
+        # Bilingual directory & detail pages:
+        for locale, finance_label, business_label, dev_label, all_label in (
+            ("", "Finance &amp; Markets", "Business", "Developer Tools", "All"),
+            ("zh-CN/", "金融行情", "商业服务", "开发工具", "全部"),
+        ):
+            directory = (self.output / locale / "connectors/README.md").read_text(encoding="utf-8")
+            self.assertIn(f'data-connector-category="" aria-pressed="true">{all_label}', directory)
+            # Only categories present in current catalog appear in filter bar (communication & productivity absent).
+            self.assertIn('data-connector-category="finance"', directory)
+            self.assertIn('data-connector-category="blockchain"', directory)
+            self.assertIn('data-connector-category="developer-tools"', directory)
+            self.assertIn('data-connector-category="business"', directory)
+            self.assertNotIn('data-connector-category="communication"', directory)
+            self.assertNotIn('data-connector-category="productivity"', directory)
+            self.assertIn(finance_label, directory)
+            self.assertIn(business_label, directory)
+            self.assertIn(dev_label, directory)
+            # Multi-category entry appears exactly once (no duplication).
+            self.assertEqual(directory.count('data-connector-id="explicit-win"'), 1)
+            self.assertIn('data-connector-id="explicit-win" data-branch="openapi3" data-connector-categories="finance blockchain"', directory)
+            # Uncategorized entry is present in DOM with empty categories attribute (visible in All).
+            self.assertIn('data-connector-id="demo-mcp" data-branch="mcp:stdio" data-connector-categories=""', directory)
+            # Explicit overrides default on detail page (explicit-win shows finance/blockchain, NOT business).
+            explicit_detail = (self.output / locale / "connectors/explicit-win/README.md").read_text(encoding="utf-8")
+            self.assertIn('data-category-slug="finance"', explicit_detail)
+            self.assertIn('data-category-slug="blockchain"', explicit_detail)
+            self.assertNotIn('data-category-slug="business"', explicit_detail)
+            # Billing falls back to default business on detail page.
+            billing_detail = (self.output / locale / "connectors/billing/README.md").read_text(encoding="utf-8")
+            self.assertIn('data-category-slug="business"', billing_detail)
+            # Uncategorized detail omits category block.
+            demo_detail = (self.output / locale / "connectors/demo-mcp/README.md").read_text(encoding="utf-8")
+            self.assertNotIn('class="connector-categories"', demo_detail)
+
+        # Unregistered slug fails official build.
+        self.write(
+            self.connectors / "explicit-win/1.0.0/connector.yaml",
+            MANIFEST.replace("id: billing", "id: explicit-win")
+            .replace("name: Billing", "name: Explicit Win")
+            + "categories:\n  - future-unregistered\n",
+        )
+        with self.assertRaisesRegex(ValueError, "unregistered category slug 'future-unregistered'"):
+            self.build()
+
+    def test_literal_all_category_slug_stays_distinct_from_unfiltered_reset_button(self):
+        categories_doc = json.loads(TEST_CATEGORIES_JSON)
+        categories_doc["categories"].append(
+            {"slug": "all", "labels": {"en": "Literal All", "zh-CN": "字面量 All"}}
+        )
+        self.write(self.connectors / "categories.json", json.dumps(categories_doc, indent=2) + "\n")
+        self.write(
+            self.connectors / "billing/10.0.0/connector.yaml",
+            MANIFEST.replace("version: 1.0.0", "version: 10.0.0")
+            .replace("https://api.billing.example.com", "https://api.billing-v10.example.com")
+            + "categories:\n  - all\n",
+        )
+        self.build()
+        for locale, all_label, literal_label in (
+            ("", "All", "Literal All"),
+            ("zh-CN/", "全部", "字面量 All"),
+        ):
+            directory = (self.output / locale / "connectors/README.md").read_text(encoding="utf-8")
+            self.assertIn(f'data-connector-category="" aria-pressed="true">{all_label}', directory)
+            self.assertIn(f'data-connector-category="all" aria-pressed="false">{literal_label}', directory)
+            self.assertIn('data-connector-id="billing" data-branch="openapi3" data-connector-categories="all"', directory)
+            self.assertIn('data-connector-id="demo-mcp" data-branch="mcp:stdio" data-connector-categories=""', directory)
 
 
 if __name__ == "__main__":

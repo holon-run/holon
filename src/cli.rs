@@ -724,6 +724,7 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
         ("timer", ["get"]) => OutputFormat,
         ("workspace", ["status" | "switch"]) => OutputFormat,
         ("workspace", ["worktree", "list" | "create" | "remove"]) => OutputFormat,
+        ("config", ["connector", "catalog"]) => OutputFormat,
         // Established local `--json` envelopes and JSON-versus-human contracts.
         ("daemon" | "onboard" | "run" | "solve", _) => Contract,
         ("agent", ["delete" | "deletions"]) => Contract,
@@ -829,6 +830,11 @@ impl OutputFormatChoice for TimerOutputFormat {
 }
 
 impl OutputFormatChoice for WorkspaceOutputFormat {
+    const JSON: Self = Self::Json;
+    const TEXT: Self = Self::Text;
+}
+
+impl OutputFormatChoice for ConnectorCatalogOutputFormat {
     const JSON: Self = Self::Json;
     const TEXT: Self = Self::Text;
 }
@@ -1480,6 +1486,12 @@ pub enum ConfigConnectorCommands {
         /// Restrict the listing to one connector package id.
         #[arg(long)]
         id: Option<String>,
+        /// Restrict the listing to connectors tagged with an exact category slug.
+        #[arg(long, value_name = "SLUG")]
+        category: Option<String>,
+        /// Output format (`auto`, `json`, or `text`).
+        #[arg(long, value_enum, default_value_t = ConnectorCatalogOutputFormat::Auto)]
+        output: ConnectorCatalogOutputFormat,
     },
     /// Download and verify a catalog package into the local package store.
     Install {
@@ -1642,6 +1654,14 @@ pub enum ConfigConnectorCommands {
         #[arg(long = "config", value_name = "KEY=VALUE")]
         config: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ConnectorCatalogOutputFormat {
+    Auto,
+    Json,
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

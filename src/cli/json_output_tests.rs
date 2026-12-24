@@ -158,6 +158,7 @@ fn json_output_support_classifies_each_output_family() {
         &["workspace", "worktree", "list"],
         &["workspace", "worktree", "create"],
         &["workspace", "worktree", "remove"],
+        &["config", "connector", "catalog"],
     ] {
         assert_eq!(json_output_support(path), OutputFormat, "{path:?}");
     }
@@ -263,11 +264,17 @@ fn assert_resolve_never_silently_overrides_text<F: OutputFormatChoice + std::fmt
 #[test]
 fn json_request_resolves_against_each_output_format_family() {
     use AgentOutputFormat as Agent;
+    use ConnectorCatalogOutputFormat as ConnectorCatalog;
     use MemoryOutputFormat as Memory;
     use TimerOutputFormat as Timer;
     use WorkspaceOutputFormat as Workspace;
 
     assert_resolve_never_silently_overrides_text(Agent::Auto, Agent::Json, Agent::Text);
+    assert_resolve_never_silently_overrides_text(
+        ConnectorCatalog::Auto,
+        ConnectorCatalog::Json,
+        ConnectorCatalog::Text,
+    );
     assert_resolve_never_silently_overrides_text(Memory::Auto, Memory::Json, Memory::Text);
     assert_resolve_never_silently_overrides_text(Timer::Auto, Timer::Json, Timer::Text);
     assert_resolve_never_silently_overrides_text(Workspace::Auto, Workspace::Json, Workspace::Text);

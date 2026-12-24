@@ -6767,3 +6767,302 @@ async fn jsonrpc_package_enforces_confirmed_full_endpoint_on_install_reload_swit
     rpc_server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_and_http_catalog_categories_filter_text_output_and_upgrade_regression() -> Result<()> {
+    use axum::response::IntoResponse as _;
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    fs::write(
+        home.join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]},"providers":{"openai":{"transport":"openai_responses","base_url":"https://api.openai.com/v1","auth":{"source":"none","kind":"none"}}}}"#,
+    )?;
+
+    let manifest_v1 = r#"formatVersion: 1
+id: cat-demo
+version: 1.0.0
+name: Cat Demo
+summary: Demo API v1
+categories:
+  - finance
+description: README.md
+protocol: openapi3
+baseUrl: https://api.cat-demo.example.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3
+"#;
+    let manifest_v2 = r#"formatVersion: 1
+id: cat-demo
+version: 2.0.0
+name: Cat Demo
+summary: Demo API v2
+categories:
+  - blockchain
+  - future-ai-v2
+description: README.md
+protocol: openapi3
+baseUrl: https://api.cat-demo.example.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3
+"#;
+    let schema = r#"openapi: 3.0.3
+info:
+  title: Cat Demo
+  version: 1.0.0
+paths:
+  /ping:
+    get:
+      operationId: ping
+      responses:
+        '200':
+          description: OK
+"#;
+    let readme = "# Cat Demo\n";
+
+    let file_record = |id: &str, ver: &str, name: &str, content: &str| {
+        let mut h = Sha256::new();
+        h.update(content.as_bytes());
+        json!({
+            "path": format!("{id}/{ver}/{name}"),
+            "bytes": content.len(),
+            "sha256": format!("{:x}", h.finalize()),
+        })
+    };
+
+    let index_json = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {
+            "repo": "holon-run/holon",
+            "ref": "0123456789abcdef0123456789abcdef01234567",
+            "sha": "0123456789abcdef0123456789abcdef01234567"
+        },
+        "connectors": [
+            {
+                "id": "cat-demo",
+                "name": "Cat Demo",
+                "summary": "Demo API v2",
+                "protocol": "openapi3",
+                "categories": ["blockchain", "future-ai-v2"],
+                "versions": [
+                    {
+                        "version": "1.0.0",
+                        "baseUrl": "https://api.cat-demo.example.com",
+                        "auth": { "type": "none" },
+                        "requires": { "capabilities": ["http", "openapi3"] },
+                        "description": "README.md",
+                        "files": [
+                            file_record("cat-demo", "1.0.0", "connector.yaml", manifest_v1),
+                            file_record("cat-demo", "1.0.0", "README.md", readme),
+                            file_record("cat-demo", "1.0.0", "openapi.yaml", schema),
+                        ],
+                        "operations": [{ "method": "GET", "path": "/ping", "operationId": "ping" }],
+                        "sourcePath": "connectors/cat-demo/1.0.0"
+                    },
+                    {
+                        "version": "2.0.0",
+                        "baseUrl": "https://api.cat-demo.example.com",
+                        "auth": { "type": "none" },
+                        "requires": { "capabilities": ["http", "openapi3"] },
+                        "description": "README.md",
+                        "files": [
+                            file_record("cat-demo", "2.0.0", "connector.yaml", manifest_v2),
+                            file_record("cat-demo", "2.0.0", "README.md", readme),
+                            file_record("cat-demo", "2.0.0", "openapi.yaml", schema),
+                        ],
+                        "operations": [{ "method": "GET", "path": "/ping", "operationId": "ping" }],
+                        "sourcePath": "connectors/cat-demo/2.0.0"
+                    }
+                ]
+            },
+            {
+                "id": "coingecko",
+                "name": "Third-Party CoinGecko",
+                "summary": "No explicit category on non-official origin",
+                "protocol": "openapi3",
+                "versions": [
+                    {
+                        "version": "1.0.0",
+                        "baseUrl": "https://api.cg.example.com",
+                        "auth": { "type": "none" },
+                        "requires": { "capabilities": ["http", "openapi3"] },
+                        "description": "README.md",
+                        "files": [
+                            file_record("coingecko", "1.0.0", "connector.yaml", manifest_v1),
+                            file_record("coingecko", "1.0.0", "README.md", readme),
+                            file_record("coingecko", "1.0.0", "openapi.yaml", schema),
+                        ],
+                        "operations": [{ "method": "GET", "path": "/ping", "operationId": "ping" }],
+                        "sourcePath": "connectors/coingecko/1.0.0"
+                    }
+                ]
+            }
+        ]
+    });
+
+    let mut served: HashMap<String, Vec<u8>> = HashMap::new();
+    served.insert("index.json".into(), serde_json::to_vec(&index_json)?);
+    served.insert(
+        "cat-demo/1.0.0/connector.yaml".into(),
+        manifest_v1.as_bytes().to_vec(),
+    );
+    served.insert(
+        "cat-demo/1.0.0/README.md".into(),
+        readme.as_bytes().to_vec(),
+    );
+    served.insert(
+        "cat-demo/1.0.0/openapi.yaml".into(),
+        schema.as_bytes().to_vec(),
+    );
+    served.insert(
+        "cat-demo/2.0.0/connector.yaml".into(),
+        manifest_v2.as_bytes().to_vec(),
+    );
+    served.insert(
+        "cat-demo/2.0.0/README.md".into(),
+        readme.as_bytes().to_vec(),
+    );
+    served.insert(
+        "cat-demo/2.0.0/openapi.yaml".into(),
+        schema.as_bytes().to_vec(),
+    );
+
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let served = Arc::new(served);
+    let hits_clone = Arc::clone(&index_hits);
+    let cat_app = axum::Router::new().route(
+        "/connectors/{*path}",
+        axum::routing::get(
+            move |axum::extract::Path(path): axum::extract::Path<String>| {
+                let served = Arc::clone(&served);
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    if path == "index.json" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match served.get(&path) {
+                        Some(bytes) => (axum::http::StatusCode::OK, bytes.clone()).into_response(),
+                        None => (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let cat_origin = format!("http://{}", listener.local_addr()?);
+    let cat_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, cat_app).await;
+    });
+
+    let previous_origin = std::env::var("HOLON_CONNECTOR_CATALOG_ORIGIN").ok();
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &cat_origin);
+    struct RestoreOrigin(Option<String>);
+    impl Drop for RestoreOrigin {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", v),
+                None => std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN"),
+            }
+        }
+    }
+    let _restore = RestoreOrigin(previous_origin);
+
+    let (_host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. HTTP and CLI return identical effective categories (and omit empty categories on third-party coingecko).
+    let http_client = reqwest::Client::new();
+    let http_resp: Value = http_client
+        .get(format!("{base}/api/control/connector-packages/catalog"))
+        .bearer_auth(CONTROL_TOKEN)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let cli_resp = edit(home, &base, &["catalog"]).await?;
+    assert_eq!(http_resp["connectors"], cli_resp["connectors"]);
+    assert_eq!(
+        cli_resp["connectors"][0]["categories"],
+        json!(["blockchain", "future-ai-v2"])
+    );
+    assert!(cli_resp["connectors"][1].get("categories").is_none());
+
+    // 2. CLI `--category` exact filter (including unknown valid slug) issues exactly 1 catalog fetch.
+    let hits_before = index_hits.load(Ordering::SeqCst);
+    let filtered = edit(home, &base, &["catalog", "--category", "future-ai-v2"]).await?;
+    assert_eq!(index_hits.load(Ordering::SeqCst), hits_before + 1);
+    let rows = filtered["connectors"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "cat-demo");
+
+    // 3. Valid unmatched category returns empty list.
+    let empty = edit(home, &base, &["catalog", "--category", "finance"]).await?;
+    assert_eq!(empty["connectors"], json!([]));
+
+    // 4. Invalid category slug fails fast without touching the catalog origin.
+    let hits_before_bad = index_hits.load(Ordering::SeqCst);
+    let bad = cli(
+        home,
+        &["config", "connector", "catalog", "--category", "Bad_Slug"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!bad.status.success());
+    assert_eq!(index_hits.load(Ordering::SeqCst), hits_before_bad);
+
+    // 5. Human-readable `--output text` displays categories cleanly.
+    let text_out = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "catalog",
+            "--category",
+            "blockchain",
+            "--output",
+            "text",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(text_out.status.success());
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(stdout.contains("cat-demo"), "{stdout}");
+    assert!(
+        stdout.contains("[categories: blockchain, future-ai-v2]"),
+        "{stdout}"
+    );
+
+    // 6. Install pinned older version (v1.0.0 whose manifest has `finance` != latest `blockchain`),
+    // register instance, and upgrade cleanly to v2.0.0.
+    let installed_v1 = edit(home, &base, &["install", "cat-demo", "--version", "1.0.0"]).await?;
+    assert_eq!(installed_v1["version"], "1.0.0");
+    edit(
+        home,
+        &base,
+        &["add", "cat-demo-inst", "--package", "cat-demo@1.0.0"],
+    )
+    .await?;
+    let upgraded = edit(
+        home,
+        &base,
+        &["upgrade", "cat-demo-inst", "--to", "2.0.0", "--confirm"],
+    )
+    .await?;
+    assert_eq!(upgraded["committed"], true);
+    assert_eq!(upgraded["to_version"], "2.0.0");
+
+    server.abort();
+    cat_server.abort();
+    Ok(())
+}

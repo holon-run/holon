@@ -33,11 +33,189 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
 /// Built-in catalog origin: the docs website published from this repository.
 pub const DEFAULT_CATALOG_ORIGIN: &str = "https://holon.run";
+/// Built-in official category vocabulary and default official-id fallback map.
+/// Shared with the website build from the single source of truth in
+/// `connectors/categories.json`.
+const EMBEDDED_OFFICIAL_CATEGORIES_JSON: &str =
+    include_str!("../../../../connectors/categories.json");
+const MAX_CATEGORIES: usize = 3;
+const MAX_CATEGORY_LEN: usize = 32;
+
+#[derive(Debug, Clone, Deserialize)]
+struct OfficialCategoryFile {
+    schema: u32,
+    categories: Vec<OfficialCategoryDefinition>,
+    defaults: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OfficialCategoryDefinition {
+    slug: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+fn official_category_registry() -> &'static OfficialCategoryFile {
+    static REGISTRY: OnceLock<OfficialCategoryFile> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let parsed: OfficialCategoryFile = serde_json::from_str(EMBEDDED_OFFICIAL_CATEGORIES_JSON)
+            .expect("embedded connectors/categories.json must be valid JSON");
+        assert_eq!(
+            parsed.schema, 1,
+            "embedded connectors/categories.json schema must be 1"
+        );
+        let mut known_slugs = BTreeSet::new();
+        for entry in &parsed.categories {
+            validate_category_slug(&entry.slug)
+                .expect("embedded connectors/categories.json slug must be valid");
+            assert!(
+                known_slugs.insert(entry.slug.as_str()),
+                "embedded connectors/categories.json must not contain duplicate slugs"
+            );
+            let _ = &entry.labels;
+        }
+        for (id, categories) in &parsed.defaults {
+            assert!(
+                !categories.is_empty() && categories.len() <= MAX_CATEGORIES,
+                "embedded default categories for {id} must contain 1..={MAX_CATEGORIES} slugs"
+            );
+            let mut seen = BTreeSet::new();
+            for slug in categories {
+                validate_category_slug(slug).expect("embedded default category slug must be valid");
+                assert!(
+                    known_slugs.contains(slug.as_str()),
+                    "embedded default category {slug} for {id} must be registered"
+                );
+                assert!(
+                    seen.insert(slug.as_str()),
+                    "embedded default categories for {id} must be distinct"
+                );
+            }
+        }
+        parsed
+    })
+}
+
+/// Validate a single connector category slug: 1..=32 ASCII characters matching
+/// `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`. Consumers accept any syntactically valid
+/// slug (including future terms not yet in `connectors/categories.json`).
+pub fn validate_category_slug(slug: &str) -> Result<()> {
+    if slug.is_empty() || slug.len() > MAX_CATEGORY_LEN || !slug.is_ascii() {
+        bail!(
+            "invalid category slug '{slug}': expected 1-{MAX_CATEGORY_LEN} ASCII characters \
+             matching ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+        );
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_lowercase() || bytes[bytes.len() - 1] == b'-' {
+        bail!(
+            "invalid category slug '{slug}': expected 1-{MAX_CATEGORY_LEN} ASCII characters \
+             matching ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+        );
+    }
+    let mut prev_hyphen = false;
+    for &byte in &bytes[1..] {
+        if byte == b'-' {
+            if prev_hyphen {
+                bail!(
+                    "invalid category slug '{slug}': expected 1-{MAX_CATEGORY_LEN} ASCII characters \
+                     matching ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                );
+            }
+            prev_hyphen = true;
+        } else if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            prev_hyphen = false;
+        } else {
+            bail!(
+                "invalid category slug '{slug}': expected 1-{MAX_CATEGORY_LEN} ASCII characters \
+                 matching ^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_json_categories(value: &Value, context: &str) -> Result<Vec<String>> {
+    let Some(items) = value.as_array() else {
+        bail!("{context} categories must be a non-empty array of 1 to {MAX_CATEGORIES} distinct slugs");
+    };
+    if items.is_empty() || items.len() > MAX_CATEGORIES {
+        bail!("{context} categories must contain 1 to {MAX_CATEGORIES} distinct slugs");
+    }
+    let mut result = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let Some(slug) = item.as_str() else {
+            bail!("{context} categories items must be strings (no null or implicit conversion)");
+        };
+        validate_category_slug(slug)
+            .with_context(|| format!("{context} contains invalid category slug"))?;
+        if !seen.insert(slug.to_owned()) {
+            bail!("{context} categories contains duplicate slug '{slug}'");
+        }
+        result.push(slug.to_owned());
+    }
+    Ok(result)
+}
+
+fn validate_yaml_categories(value: &serde_yaml::Value, context: &str) -> Result<Vec<String>> {
+    let Some(items) = value.as_sequence() else {
+        bail!("{context} categories must be a non-empty array of 1 to {MAX_CATEGORIES} distinct slugs");
+    };
+    if items.is_empty() || items.len() > MAX_CATEGORIES {
+        bail!("{context} categories must contain 1 to {MAX_CATEGORIES} distinct slugs");
+    }
+    let mut result = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let Some(slug) = item.as_str() else {
+            bail!("{context} categories items must be strings (no null or implicit conversion)");
+        };
+        validate_category_slug(slug)
+            .with_context(|| format!("{context} contains invalid category slug"))?;
+        if !seen.insert(slug.to_owned()) {
+            bail!("{context} categories contains duplicate slug '{slug}'");
+        }
+        result.push(slug.to_owned());
+    }
+    Ok(result)
+}
+
+/// True only for the built-in official catalog origin (`https://holon.run`).
+/// Default official-id category fallbacks are restricted strictly to this origin
+/// so third-party origins with colliding connector ids are never labeled.
+pub fn is_official_catalog_origin(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("holon.run"))
+        && matches!(url.port(), None | Some(443))
+        && matches!(url.path(), "" | "/")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// Default display categories for a checked-in official connector id when its
+/// manifest does not declare explicit `categories`. Display-only; never written
+/// back to public index, package files, locks, or raw caches.
+pub fn official_default_categories(connector_id: &str) -> Vec<String> {
+    official_category_registry()
+        .defaults
+        .get(connector_id)
+        .cloned()
+        .unwrap_or_default()
+}
 /// Catalog index path on the origin (index schema v1, stage 1 contract).
 pub const CATALOG_INDEX_PATH: &str = "/connectors/index.json";
 /// Index `basePath` every per-file path is relative to.
@@ -488,6 +666,10 @@ pub struct CatalogConnectorEntry {
     pub name: String,
     pub summary: String,
     pub protocol: String,
+    /// Effective display categories: explicit index categories take precedence;
+    /// otherwise official-source default mapping by id; empty if uncategorized
+    /// or non-official source. Display-only and never written to locks.
+    pub categories: Vec<String>,
     pub versions: Vec<CatalogVersionEntry>,
 }
 
@@ -1580,6 +1762,14 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
         bail!("catalog index 'connectors' array must not be empty");
     }
 
+    let source_is_official_repo = root_obj
+        .get("source")
+        .and_then(Value::as_object)
+        .and_then(|source| source.get("repo"))
+        .and_then(Value::as_str)
+        .is_none_or(|repo| repo == "holon-run/holon");
+    let allow_official_fallback = is_official_catalog_origin(origin) && source_is_official_repo;
+
     let mut seen_ids = BTreeSet::new();
     let mut connectors = BTreeMap::new();
     let mut skipped_unsupported = BTreeMap::new();
@@ -1590,7 +1780,7 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
         for key in conn_obj.keys() {
             if !matches!(
                 key.as_str(),
-                "id" | "name" | "summary" | "protocol" | "versions"
+                "id" | "name" | "summary" | "categories" | "protocol" | "versions"
             ) {
                 if FORBIDDEN_MANIFEST_KEYS.contains(&key.as_str()) {
                     bail!(
@@ -1609,6 +1799,13 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
         let name = validate_index_string(conn_obj.get("name").unwrap_or(&Value::Null), "name")?;
         let summary =
             validate_index_string(conn_obj.get("summary").unwrap_or(&Value::Null), "summary")?;
+        let explicit_categories = match conn_obj.get("categories") {
+            Some(raw_categories) => Some(validate_json_categories(
+                raw_categories,
+                &format!("catalog connector '{id}'"),
+            )?),
+            None => None,
+        };
         let protocol =
             validate_index_string(conn_obj.get("protocol").unwrap_or(&Value::Null), "protocol")?;
         if !is_valid_discriminator(&protocol) {
@@ -1633,6 +1830,12 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
                 bail!(
                     "catalog connector '{id}' version entry must not declare its own protocol \
                      ({version_protocol}); protocol is fixed per connector id"
+                );
+            }
+            if ver_obj.contains_key("categories") {
+                bail!(
+                    "catalog connector '{id}' version entry must not declare 'categories'; \
+                     categories belong on the connector entry only"
                 );
             }
             let version =
@@ -1868,6 +2071,11 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
             versions.push(parsed_version);
         }
         versions.sort_by(|a, b| compare_versions(&a.version, &b.version));
+        let categories = match explicit_categories {
+            Some(explicit) => explicit,
+            None if allow_official_fallback => official_default_categories(&id),
+            None => Vec::new(),
+        };
         connectors.insert(
             id.clone(),
             CatalogConnectorEntry {
@@ -1875,6 +2083,7 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
                 name,
                 summary,
                 protocol,
+                categories,
                 versions,
             },
         );
@@ -2898,6 +3107,8 @@ struct OpenApiManifest {
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
+    categories: Option<Vec<String>>,
+    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     icon: Option<String>,
@@ -2917,6 +3128,8 @@ struct McpManifest {
     version: String,
     name: String,
     summary: String,
+    #[serde(default)]
+    categories: Option<Vec<String>>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
@@ -2943,6 +3156,8 @@ struct RemoteMcpManifest {
     name: String,
     summary: String,
     #[serde(default)]
+    categories: Option<Vec<String>>,
+    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     icon: Option<String>,
@@ -2963,6 +3178,8 @@ struct GraphqlManifest {
     name: String,
     summary: String,
     #[serde(default)]
+    categories: Option<Vec<String>>,
+    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     icon: Option<String>,
@@ -2981,6 +3198,8 @@ struct JsonrpcManifest {
     name: String,
     summary: String,
     #[serde(default)]
+    categories: Option<Vec<String>>,
+    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     icon: Option<String>,
@@ -2994,6 +3213,16 @@ struct JsonrpcManifest {
 fn reject_forbidden_manifest_yaml(value: &serde_yaml::Value, is_mcp_stdio: bool) -> Result<()> {
     let json = yaml_value_to_json(value.clone())?;
     reject_forbidden_json_keys(&json, "manifest", is_mcp_stdio)
+}
+
+fn validate_optional_manifest_categories_yaml(value: &serde_yaml::Value) -> Result<()> {
+    if let Some(mapping) = value.as_mapping() {
+        let key = serde_yaml::Value::String("categories".to_owned());
+        if let Some(raw_categories) = mapping.get(&key) {
+            validate_yaml_categories(raw_categories, "package manifest")?;
+        }
+    }
+    Ok(())
 }
 
 /// Never derive consent from the lock's type alone, even for an old v1 lock.
@@ -3010,6 +3239,7 @@ fn check_manifest_against(
     let raw_yaml: serde_yaml::Value =
         serde_yaml::from_slice(&bytes).map_err(|_| anyhow!("invalid package manifest YAML"))?;
     reject_forbidden_manifest_yaml(&raw_yaml, lock.is_mcp_stdio())?;
+    validate_optional_manifest_categories_yaml(&raw_yaml)?;
     match lock.protocol.as_str() {
         "openapi3" => {
             validate_package_target(&lock.base_url)?;
@@ -3018,6 +3248,7 @@ fn check_manifest_against(
             let _ = (
                 &manifest.name,
                 &manifest.summary,
+                &manifest.categories,
                 &manifest.description,
                 &manifest.icon,
             );
@@ -3066,6 +3297,7 @@ fn check_manifest_against(
             let _ = (
                 &manifest.name,
                 &manifest.summary,
+                &manifest.categories,
                 &manifest.description,
                 &manifest.icon,
             );
@@ -3103,6 +3335,7 @@ fn check_manifest_against(
             let _ = (
                 &manifest.name,
                 &manifest.summary,
+                &manifest.categories,
                 &manifest.description,
                 &manifest.icon,
             );
@@ -3142,6 +3375,7 @@ fn check_manifest_against(
             let _ = (
                 &manifest.name,
                 &manifest.summary,
+                &manifest.categories,
                 &manifest.description,
                 &manifest.icon,
             );
@@ -3171,6 +3405,7 @@ fn check_manifest_against(
             let _ = (
                 &manifest.name,
                 &manifest.summary,
+                &manifest.categories,
                 &manifest.description,
                 &manifest.icon,
             );
@@ -4819,6 +5054,8 @@ pub async fn inspect_installed(
     }
 }
 
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod categories_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod mcp_stdio_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]

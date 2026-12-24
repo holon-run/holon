@@ -35,6 +35,11 @@ import type {
   SetCredentialOptions,
 } from "../../../runtime/types";
 import {
+  collectAvailableCategories,
+  formatCategoryLabel,
+  resolveEntryCategories,
+} from "./connector-catalog-categories";
+import {
   readCachedConnectorCatalog,
   readCachedConnectorDetails,
   readCachedInstalledPackages,
@@ -106,7 +111,7 @@ export function ConnectorCatalogPanel({
   onOpenBindings,
   onInstalledCountChange,
 }: ConnectorCatalogPanelProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const client = useMemo(() => createRuntimeClient(connection), [connection]);
 
   const initialCachedCatalog = useMemo(
@@ -152,6 +157,7 @@ export function ConnectorCatalogPanel({
   const [uninstallError, setUninstallError] = useState<string | undefined>();
   const [importOpen, setImportOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
   const [protocolFilter, setProtocolFilter] = useState<
     "all" | "openapi" | "mcp" | "mcp_remote" | "graphql" | "jsonrpc"
   >("all");
@@ -261,10 +267,23 @@ export function ConnectorCatalogPanel({
     [packages, recentlyInstalledKey],
   );
 
+  const availableCategories = useMemo(
+    () => collectAvailableCategories(catalog?.connectors ?? [], catalog?.origin),
+    [catalog],
+  );
+
+  useEffect(() => {
+    if (categoryFilter !== null && !availableCategories.includes(categoryFilter)) {
+      setCategoryFilter(null);
+    }
+  }, [availableCategories, categoryFilter]);
+
   const filteredCatalogConnectors = useMemo(() => {
     const entries = catalog?.connectors ?? [];
     const normalizedQuery = searchQuery.trim().toLowerCase();
     return entries.filter((entry) => {
+      const entryCategories = resolveEntryCategories(entry, catalog?.origin);
+      if (categoryFilter !== null && !entryCategories.includes(categoryFilter)) return false;
       const hasInstalledVersion = entry.versions.some((version) =>
         installedKeys.has(`official/${entry.id}@${version.version}`),
       );
@@ -291,6 +310,8 @@ export function ConnectorCatalogPanel({
         entry.id,
         entry.name,
         entry.summary ?? "",
+        ...entryCategories,
+        ...entryCategories.map((slug) => formatCategoryLabel(slug, i18n.language)),
         ...entry.versions.flatMap((version) => [
           version.version,
           version.protocol,
@@ -308,10 +329,22 @@ export function ConnectorCatalogPanel({
         .toLowerCase();
       return haystack.includes(normalizedQuery);
     });
-  }, [catalog, effectivePackageInstances, installedKeys, protocolFilter, searchQuery, statusFilter]);
+  }, [
+    catalog,
+    categoryFilter,
+    effectivePackageInstances,
+    i18n.language,
+    installedKeys,
+    protocolFilter,
+    searchQuery,
+    statusFilter,
+  ]);
 
   const hasActiveFilter =
-    searchQuery.trim().length > 0 || protocolFilter !== "all" || statusFilter !== "all";
+    searchQuery.trim().length > 0
+    || categoryFilter !== null
+    || protocolFilter !== "all"
+    || statusFilter !== "all";
 
   const cacheFreshnessText = useMemo(() => {
     if (!catalogFetchedAt) return null;
@@ -857,6 +890,36 @@ export function ConnectorCatalogPanel({
             </div>
           ) : null}
 
+          {catalog && catalog.connectors.length > 0 ? (
+            <div
+              className="connector-catalog-category-bar"
+              role="group"
+              aria-label={t("settings.connectors.catalog.categoriesAriaLabel")}
+            >
+              <button
+                type="button"
+                className={`connector-category-pill${categoryFilter === null ? " is-active" : ""}`}
+                aria-pressed={categoryFilter === null}
+                data-category-filter=""
+                onClick={() => setCategoryFilter(null)}
+              >
+                {t("settings.connectors.catalog.categoryAll")}
+              </button>
+              {availableCategories.map((slug) => (
+                <button
+                  key={slug}
+                  type="button"
+                  className={`connector-category-pill${categoryFilter === slug ? " is-active" : ""}`}
+                  aria-pressed={categoryFilter === slug}
+                  data-category-filter={slug}
+                  onClick={() => setCategoryFilter(slug)}
+                >
+                  {formatCategoryLabel(slug, i18n.language)}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
           {catalogLoading && !catalog ? (
             <div className="connector-catalog-skeleton-grid" aria-busy="true">
               <p className="sr-only">{t("settings.connectors.catalog.loading")}</p>
@@ -899,6 +962,7 @@ export function ConnectorCatalogPanel({
                   size="sm"
                   onClick={() => {
                     setSearchQuery("");
+                    setCategoryFilter(null);
                     setProtocolFilter("all");
                     setStatusFilter("all");
                   }}
@@ -957,6 +1021,7 @@ export function ConnectorCatalogPanel({
                   const anyVersionInstalled = entry.versions.some((v) =>
                     installedKeys.has(`official/${entry.id}@${v.version}`),
                   );
+                  const entryCategories = resolveEntryCategories(entry, catalog?.origin);
 
                   return (
                     <article key={entry.id} className="settings-provider-row connector-catalog-card">
@@ -1008,6 +1073,16 @@ export function ConnectorCatalogPanel({
                       </div>
 
                       {entry.summary ? <p className="connector-card-summary">{entry.summary}</p> : null}
+
+                      {entryCategories.length > 0 ? (
+                        <div className="connector-card-categories">
+                          {entryCategories.map((slug) => (
+                            <Badge key={slug} tone="muted" data-category-slug={slug}>
+                              {formatCategoryLabel(slug, i18n.language)}
+                            </Badge>
+                          ))}
+                        </div>
+                      ) : null}
 
                       {outdatedInstances.length > 0 ? (
                         <div className="connector-card-upgrade-strip">

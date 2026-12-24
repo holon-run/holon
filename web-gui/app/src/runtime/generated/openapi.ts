@@ -8770,6 +8770,7 @@ export interface components {
         /** CatalogListResponse */
         ConnectorCatalogListResponse: {
             connectors: {
+                categories?: string[];
                 id: string;
                 latest_version: string;
                 name: string;

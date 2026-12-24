@@ -101,6 +101,8 @@ fn validate_segment(segment: &str, label: &str) -> HttpResult<()> {
 pub struct CatalogFilter {
     /// Restrict the listing to one connector id.
     pub id: Option<String>,
+    /// Restrict the listing to connectors tagged with an exact category slug.
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -119,6 +121,8 @@ pub struct CatalogConnectorRow {
     pub name: String,
     pub summary: String,
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
     pub latest_version: String,
     pub versions: Vec<CatalogVersionRow>,
 }
@@ -335,16 +339,24 @@ pub struct PackageSwitchResponse {
 // Handlers: catalog discovery, install, list, uninstall
 // ---------------------------------------------------------------------------
 
-fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnectorRow> {
+fn catalog_rows(
+    index: &CatalogIndex,
+    id_filter: Option<&str>,
+    category_filter: Option<&str>,
+) -> Vec<CatalogConnectorRow> {
     index
         .connectors
         .values()
-        .filter(|connector| filter.is_none_or(|id| connector.id == id))
+        .filter(|connector| id_filter.is_none_or(|id| connector.id == id))
+        .filter(|connector| {
+            category_filter.is_none_or(|slug| connector.categories.iter().any(|c| c == slug))
+        })
         .map(|connector| CatalogConnectorRow {
             id: connector.id.clone(),
             name: connector.name.clone(),
             summary: connector.summary.clone(),
             protocol: connector.protocol.clone(),
+            categories: connector.categories.clone(),
             latest_version: connector
                 .versions
                 .last()
@@ -416,6 +428,10 @@ pub(super) async fn catalog_index(
     if let Some(id) = filter.id.as_deref() {
         validate_segment(id, "connector package id")?;
     }
+    if let Some(category) = filter.category.as_deref() {
+        packages::validate_category_slug(category)
+            .map_err(|error| bad_request(error.to_string()))?;
+    }
     let origin =
         packages::resolve_catalog_origin().map_err(|error| bad_request(error.to_string()))?;
     let http = packages::catalog_http_client().map_err(error_response)?;
@@ -430,17 +446,20 @@ pub(super) async fn catalog_index(
             return Err(bad_request(err.to_string()));
         }
     }
-    let connectors = catalog_rows(&index, filter.id.as_deref());
-    let upgrade_notice =
-        if filter.id.is_none() && connectors.is_empty() && !index.skipped_unsupported.is_empty() {
-            Some(
-                "No compatible connector packages are available in this catalog for your current \
+    let connectors = catalog_rows(&index, filter.id.as_deref(), filter.category.as_deref());
+    let upgrade_notice = if filter.id.is_none()
+        && filter.category.is_none()
+        && connectors.is_empty()
+        && !index.skipped_unsupported.is_empty()
+    {
+        Some(
+            "No compatible connector packages are available in this catalog for your current \
              Holon version; upgrade Holon to use newer protocols or MCP transports."
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     Ok(Json(CatalogListResponse {
         origin: origin.clone(),
         connectors,
@@ -1723,6 +1742,8 @@ fn commit_package_switch(
     Ok(final_diff)
 }
 
+#[cfg(test)]
+mod categories_tests;
 #[cfg(test)]
 mod mcp_stdio_tests;
 #[cfg(test)]

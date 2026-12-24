@@ -12,9 +12,10 @@ the existing client supports the declared protocol and authentication.
 connectors/
   connector.schema.json     # manifest format schema (format v1)
   index.schema.json         # published /connectors/index.json schema (v1)
+  categories.json           # controlled category vocabulary (EN/zh-CN) and official default mappings
   <id>/
     <version>/              # stable three-part version, immutable once released
-      connector.yaml        # manifest: id, version, protocol, baseUrl, auth, requires
+      connector.yaml        # manifest: id, version, protocol, [categories], baseUrl, auth, requires
       README.md             # human-readable description
       openapi.yaml          # single-document OpenAPI 3 API schema
       icon.png              # optional icon
@@ -184,6 +185,51 @@ branches alongside OpenAPI 3 and MCP stdio:
   consistent-but-unknown MCP `transport` entries are skipped during index
   consumption without affecting known entries, while direct requests for
   unsupported ids fail explicitly and validator/generator checks remain strict.
+
+## Business categories and filtering (#5806)
+
+Every `formatVersion: 1` manifest (OpenAPI 3, MCP stdio, Remote MCP, GraphQL,
+and JSON-RPC) and each `connectors[]` entry in the `schema: 1` index supports an
+optional `categories` field for discovery and filtering only. Categories are
+never permissions, trust classifications, or protocol-capability declarations,
+and they are never written into `package-lock.json` or execution decisions.
+
+- **Syntax**: optional; when declared, an array of **1–3 distinct strings**,
+  each **1–32 ASCII characters** matching `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`.
+  `null`, empty arrays, duplicates, invalid items, or implicit type conversions
+  are rejected. `categories` is an open string array in both JSON Schemas (no
+  closed `enum`) and is never repeated on `versions[]` entries.
+- **Controlled vocabulary (`connectors/categories.json`)**: maintains the
+  official category slugs, bilingual (`en` and `zh-CN`) display labels, and
+  default mappings for existing official connector ids. Initial vocabulary:
+  `finance`, `blockchain`, `developer-tools`, `communication`, `productivity`,
+  and `business`. Adding a new category requires only updating
+  `connectors/categories.json` during package review—no schema change is needed.
+  Official CI validation rejects unregistered slugs, duplicate vocabulary slugs,
+  and dangling connector ids in `defaults`. Consumers (runtime, CLI, GUI) accept
+  any syntactically valid future slug as plain text and allow filtering by it.
+- **Precedence and version rules**:
+  1. Index generation copies `categories` only from the highest semantic version
+     manifest (matching `name` and `summary`); when omitted on the latest
+     version, the field is omitted from `/connectors/index.json` rather than
+     merged from older versions. Installing a pinned older version never
+     requires its manifest categories to match the latest catalog listing.
+  2. In display models (website pages, runtime catalog rows, CLI, and Web GUI),
+     explicit `categories` always take precedence. Only when an official-origin
+     (`https://holon.run`) entry has no explicit `categories` do consumers fall
+     back by `id` to the bundled `connectors/categories.json` `defaults` map.
+     Third-party catalog origins and custom packages with colliding ids are
+     never backfilled. Unmatched entries remain uncategorized (visible under
+     "All"). Fallback mappings never overwrite `/connectors/index.json`, package
+     files, locks, or cached raw payloads.
+- **Publication compatibility boundary**: older clients shipped before #5806
+  enforce a strict key set on `/connectors/index.json` connector entries and
+  reject unknown fields. Existing released versions are never modified in place,
+  and `/connectors/index.json` stays a single index at the same URL with its
+  existing key set until maintainers confirm the older-client support window
+  before publishing official manifests that declare explicit `categories`. No
+  temporary CI ban is added; isolated fixtures verify generator and consumer
+  support end to end.
 
 
 ## HTTP credential declarations
