@@ -520,8 +520,8 @@ def load_and_validate_categories_registry(
         fail(location, f"categories.json must be valid UTF-8 JSON: {error}")
     if not isinstance(document, dict):
         fail(location, "categories.json must be a JSON object")
-    if set(document) != {"schema", "categories", "defaults"}:
-        fail(location, "categories.json must contain only schema, categories, and defaults")
+    if set(document) not in ({"schema", "categories", "defaults"}, {"schema", "categories", "defaults", "displayOrder"}):
+        fail(location, "categories.json must contain only schema, categories, defaults, and displayOrder")
     if type(document["schema"]) is not int or document["schema"] != 1:
         fail(location, "categories.json schema must be integer 1")
     raw_categories = document["categories"]
@@ -561,12 +561,29 @@ def load_and_validate_categories_registry(
             field=f"defaults.{connector_id}",
             allowed_slugs=slug_set,
         )
+    display_order: list[str] = []
+    if "displayOrder" in document:
+        raw_display_order = document["displayOrder"]
+        if not isinstance(raw_display_order, list):
+            fail(location, "displayOrder must be an array of connector ids")
+        seen_order: set[str] = set()
+        for index, connector_id in enumerate(raw_display_order):
+            entry_loc = f"{location}: displayOrder[{index}]"
+            if not isinstance(connector_id, str) or not CONNECTOR_ID.fullmatch(connector_id):
+                fail(entry_loc, f"invalid connector id: {connector_id!r}")
+            if connector_id in seen_order:
+                fail(entry_loc, f"duplicate connector id: {connector_id!r}")
+            if connector_ids is not None and connector_id not in connector_ids:
+                fail(entry_loc, f"dangling connector id: {connector_id!r}")
+            seen_order.add(connector_id)
+            display_order.append(connector_id)
     return {
         "schema": 1,
         "categories": categories,
         "slug_set": slug_set,
         "labels_by_slug": labels_by_slug,
         "defaults": defaults,
+        "display_order": display_order,
     }
 
 

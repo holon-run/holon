@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for the connector catalog validator and YAML subset parser."""
 
+import copy
 import json
 import runpy
 import shutil
@@ -1049,6 +1050,44 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
         self.assertEqual(registry["defaults"]["coingecko"], ["finance"])
         self.assertEqual(registry["defaults"]["playwright-mcp"], ["developer-tools"])
         self.assertEqual(registry["defaults"]["agentinbox-email-mcp"], ["communication"])
+
+    def test_display_order_optional_ranked_and_rejected_when_invalid(self) -> None:
+        connectors = VALIDATOR["validate_catalog"](REPO / "connectors")
+        connector_ids = set(connectors)
+        # Checked-in registry carries a complete ranked list without gaps.
+        registry = VALIDATOR["load_and_validate_categories_registry"](
+            REPO / "connectors", connector_ids
+        )
+        self.assertEqual(set(registry["display_order"]), connector_ids)
+        self.assertEqual(len(registry["display_order"]), len(connector_ids))
+
+        def mutate(document):
+            path = REPO / "connectors" / "categories.json"
+            original = path.read_text()
+            path.write_text(json.dumps(document, indent=2) + "\n")
+            self.addCleanup(path.write_text, original)
+
+        base = json.loads((REPO / "connectors" / "categories.json").read_text())
+
+        dangling = copy.deepcopy(base)
+        dangling["displayOrder"] = ["notion", "unknown-connector"]
+        mutate(dangling)
+        with self.assertRaisesRegex(ValueError, "dangling connector id"):
+            VALIDATOR["load_and_validate_categories_registry"](REPO / "connectors", connector_ids)
+
+        duplicated = copy.deepcopy(base)
+        duplicated["displayOrder"] = ["notion", "notion"]
+        mutate(duplicated)
+        with self.assertRaisesRegex(ValueError, "duplicate connector id"):
+            VALIDATOR["load_and_validate_categories_registry"](REPO / "connectors", connector_ids)
+
+        partial = copy.deepcopy(base)
+        partial["displayOrder"] = ["notion"]
+        mutate(partial)
+        registry = VALIDATOR["load_and_validate_categories_registry"](
+            REPO / "connectors", connector_ids
+        )
+        self.assertEqual(registry["display_order"], ["notion"])
 
     def test_validates_explicit_categories_across_all_five_protocols_and_rejects_invalid(self) -> None:
         catalog = self.make_five_protocol_catalog()
