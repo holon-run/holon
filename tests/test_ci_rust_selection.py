@@ -125,11 +125,12 @@ class RustTestLayoutTests(unittest.TestCase):
             source.parent.mkdir(parents=True)
             source.touch()
             host = source.parents[2] / "host.rs"
+            (host.parent / "lib.rs").write_text("mod host;\n")
             host.write_text("#[cfg(test)]\npub(crate) mod tests;\n")
             parent = source.parent / "mod.rs"
             gate = '#[cfg(holon_lib_test_shard = "d")]\nmod example;\n'
             parent.write_text(gate)
-            self.assertEqual(selection.runtime_test_group(path), "d")
+            self.assertEqual(selection.runtime_test_groups([path]).get(path), "d")
             for body in (
                 "mod example;\n",
                 gate + "mod example;\n",
@@ -142,10 +143,41 @@ class RustTestLayoutTests(unittest.TestCase):
             ):
                 with self.subTest(body=body):
                     parent.write_text(body)
-                    self.assertIsNone(selection.runtime_test_group(path))
+                    self.assertIsNone(selection.runtime_test_groups([path]).get(path))
             parent.write_text(gate)
             host.write_text("mod tests;\n")
-            self.assertIsNone(selection.runtime_test_group(path))
+            self.assertIsNone(selection.runtime_test_groups([path]).get(path))
+            host.write_text('#[cfg(any(test, feature = "http-test-support"))]\nmod tests;\n')
+            self.assertIsNone(selection.runtime_test_groups([path]).get(path))
+            parent.write_text("#[cfg(test)]\n" + gate)
+            self.assertEqual(selection.runtime_test_groups([path]).get(path), "d")
+            host.write_text('#[cfg(feature = "recovery-acceptance")]\nmod tests;\n')
+            self.assertIsNone(selection.runtime_test_groups([path]).get(path))
+
+    def test_literal_aliases_follow_their_actual_parent_and_reject_shared_files(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
+            root = Path("crates/holon-runtime/src")
+            src = selection.ROOT / root
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("mod host;\nmod runtime;\n")
+            host = src / "host.rs"
+            host.write_text('#[cfg(test)]\n#[path = "actions.rs"]\nmod api;\n')
+            (src / "actions.rs").write_text(
+                '#[cfg(holon_lib_test_shard = "d")]\n#[path = "remote_tests.rs"]\nmod calls;\n'
+            )
+            (src / "remote_tests.rs").write_text("mod leaf_tests;\n")
+            (src / "leaf_tests.rs").touch()
+            paths = [root / "remote_tests.rs", root / "leaf_tests.rs"]
+            other = src / "runtime.rs"
+            alias = ('#[cfg(all(test, holon_lib_test_shard = "a"))]\n'
+                     '#[path = "remote_tests.rs"]\nmod shared;\n')
+            other.write_text('const EXAMPLE: &str = r##"\n' + alias + '"##;\n')
+            self.assertEqual(selection.runtime_test_groups(paths), dict.fromkeys(paths, "d"))
+            for body in (alias, 'include!("remote_tests.rs");\n',
+                         '#[path = "actions.rs"]\nmod reused;\n'):
+                with self.subTest(body=body):
+                    other.write_text(body)
+                    self.assertEqual(selection.runtime_test_groups(paths), dict.fromkeys(paths, None))
 
 
 class RustSelectionTests(unittest.TestCase):
@@ -226,6 +258,11 @@ class RustSelectionTests(unittest.TestCase):
             (["host/tests/listen_first_tests.rs"], ["d"], ["lib-b"]),
             (["runtime_db/input_evidence_snapshot_tests.rs"], ["b"], ["lib-b"]),
             (["runtime/tests/scheduler.rs"], ["a"], ["lib-a"]),
+            (["runtime/tests/input_consumption_p1.rs"], ["a"], ["lib-a"]),
+            (["runtime/current_audit_tests.rs"], ["a"], ["lib-a"]),
+            (["runtime_db/dispatch_memory_binding_tests.rs"], ["b"], ["lib-b"]),
+            (["runtime_db/control_transition/task_write_tests.rs"], ["e"], ["lib-a"]),
+            (["memory/index_workspace_tests.rs"], ["c"], ["lib-a"]),
             (["runtime_db/reader_pool_tests.rs"], ["b"], ["lib-b"]),
             (["worktree_tests.rs"], ["d"], ["lib-b"]),
             (["runtime_db/transitions/provider_queue_tests.rs"], ["e"], ["lib-a"]),
@@ -247,6 +284,8 @@ class RustSelectionTests(unittest.TestCase):
             "src/main.rs",
             "crates/holon-runtime/src/runtime/tests/support.rs",
             "crates/holon-runtime/src/runtime/tests/runtime_state.rs",
+            "crates/holon-runtime/src/runtime/command_task/producer_tests.rs",
+            "crates/holon-runtime/src/runtime/task_result_recovery/acceptance_control_tests.rs",
             "crates/holon-runtime/src/host/tests/startup_owner_discovery_tests.rs",
             "crates/holon-runtime/src/host/tests/mod.rs",
             "crates/holon-runtime/src/runtime_db/test_support/task_fixture_tests.rs",
@@ -305,9 +344,16 @@ class RustSelectionTests(unittest.TestCase):
                 run(["git", *args], cwd=directory, check=True, capture_output=True)
             git("init", "-q")
             git("config", "commit.gpgsign", "false")
-            path = "crates/holon-runtime/src/runtime/tests/scheduler.rs"
+            path = "crates/holon-runtime/src/runtime_db/alias_tests.rs"
             file = Path(directory, path)
             file.parent.mkdir(parents=True)
+            # A filename-only guess would send these transaction tests to group b.
+            (file.parents[1] / "lib.rs").write_text("mod runtime_db;\n")
+            (file.parent / "mod.rs").write_text("mod transitions;\n")
+            (file.parent / "transitions.rs").write_text(
+                '#[cfg(all(test, holon_lib_test_shard = "e"))]\n'
+                '#[path = "alias_tests.rs"]\nmod cases;\n'
+            )
             file.write_text("""#[test]
 fn unchanged() {
     assert!(true);
@@ -328,8 +374,14 @@ fn added() {
 }
 """)
             commit()
-            self.assertEqual(selection.runtime_changed_tests("HEAD^", [path]),
-                             {"a": ["added", "edited"]})
+            output = io.StringIO()
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_FORCE_FULL="false",
+                            GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""), redirect_stdout(output):
+                selection.plan("HEAD^")
+            plan = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+            self.assertEqual(json.loads(plan["runtime_test_groups"]), ["e"])
+            self.assertEqual(json.loads(plan["rust_test_shards"]), ["lib-a"])
+            self.assertEqual(json.loads(plan["runtime_changed_tests"]), {"e": ["added", "edited"]})
 
     def test_scheduled_coverage_requires_all_rust_jobs_on_same_sha(self):
         runs = {"workflow_runs": [{"id": 3, "head_sha": "other"},
