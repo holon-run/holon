@@ -754,8 +754,14 @@ fn reprepare_failure_alerts_and_propagates_preparation_error() -> Result<()> {
         input_evidence_budget::InputEvidenceBudgetLedger, resident_task::TaskCaptureRequest,
         resident_work::WorkCaptureRequest,
     };
-    use crate::runtime_db::write_log_probe::WriteLogProbe;
-    use crate::runtime_db::{task_snapshot as tasks, work_snapshot::WorkDomainLoadRequest};
+    use crate::runtime_db::{
+        task_snapshot as tasks, tracing_test_support::run_tracing_test_in_child,
+        work_snapshot::WorkDomainLoadRequest, write_log_probe::WriteLogProbe,
+    };
+
+    if run_tracing_test_in_child()? {
+        return Ok(());
+    }
 
     let (_dir, db, task, command) = fixture_with_native_task(true)?;
     let prepared = prepared_admission(command.clone(), &task, "reprepare-failed")?;

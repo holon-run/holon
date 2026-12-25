@@ -74,7 +74,17 @@ impl WriteLogProbe {
     /// Runs `run` with this probe installed as the thread-local default
     /// subscriber. Runtime db write jobs execute inline on the calling
     /// thread, so their events are captured synchronously.
+    ///
+    /// Callers must first isolate the test via
+    /// [`crate::runtime_db::tracing_test_support::run_tracing_test_in_child`].
+    /// Under parallel libtest execution without a global subscriber,
+    /// `tracing-core`'s single-dispatcher `Rebuilder::JustOne` fast path
+    /// queries `dispatcher::get_default()` on whichever thread first registers
+    /// a callsite; a sibling unsubscribed test thread hitting the
+    /// `reader_reprepare` DEBUG callsite first caches `Interest::never()`
+    /// process-wide and drops all probe events for this run (#5934).
     pub(crate) fn capture<T>(&self, run: impl FnOnce() -> T) -> T {
+        crate::runtime_db::tracing_test_support::assert_isolated_tracing_child();
         tracing::subscriber::with_default(tracing_subscriber::registry().with(self.clone()), run)
     }
 

@@ -1043,7 +1043,13 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
 
 #[test]
 fn bounded_task_preparation_exhaustion_alerts_once_without_failure_warns() -> Result<()> {
-    use crate::runtime_db::write_log_probe::WriteLogProbe;
+    use crate::runtime_db::{
+        tracing_test_support::run_tracing_test_in_child, write_log_probe::WriteLogProbe,
+    };
+
+    if run_tracing_test_in_child()? {
+        return Ok(());
+    }
 
     // A reader that keeps resolving preparation without refreshing the
     // baseline leaves every attempt stale, so the bounded budget must
