@@ -185,7 +185,10 @@ pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) 
          DROP VIEW queue_dispatch_order_source;
          DROP TABLE queue_dispatch_order;
         DROP TABLE queue_message_dispositions;
-        DROP TABLE IF EXISTS queue_injection_requests;",
+        DROP TABLE IF EXISTS queue_injection_requests;
+        DROP INDEX IF EXISTS idx_tool_executions_pending_candidates;
+        DROP INDEX IF EXISTS idx_tasks_nonterminal;
+        DROP INDEX IF EXISTS idx_turn_records_nonterminal;",
     )?;
     Ok(())
 }

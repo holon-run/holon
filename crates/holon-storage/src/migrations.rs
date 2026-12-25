@@ -5377,6 +5377,11 @@ ALTER TABLE provider_quota_incidents
         name: QUEUE_INJECTION_REQUESTS_NAME,
         sql: QUEUE_INJECTION_REQUESTS,
     },
+    Migration {
+        version: WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_VERSION,
+        name: WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5393,6 +5398,9 @@ pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_VERSION: i64 = 152;
 pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME: &str = "private_identity_partition_collapse";
 pub const QUEUE_INJECTION_REQUESTS_VERSION: i64 = 153;
 pub const QUEUE_INJECTION_REQUESTS_NAME: &str = "queue_injection_requests";
+pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_VERSION: i64 = 154;
+pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME: &str =
+    "workspace_usage_active_reference_indexes";
 
 /// Durable safe-point injection requests for the pending-queue management
 /// API (#5859). A request is an ordering hint only: delivery still goes
@@ -6563,6 +6571,9 @@ fn apply_migration_transaction(
         // Keep corrupt history writable and visible to fail-closed runtime reads.
         transaction.execute_batch(schema::CURRENT_RUN_ABORT_HISTORY_INDEX_SCHEMA)?;
     }
+    if migration.name == WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME {
+        migrate_workspace_usage_active_reference_indexes(transaction)?;
+    }
     transaction.execute(
         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
         (
@@ -6982,6 +6993,40 @@ fn migrate_startup_recovery_indexes(transaction: &Transaction<'_>) -> Result<()>
             "CREATE INDEX IF NOT EXISTS idx_execution_protocol_interrupted_agents
              ON execution_protocol_attempts(agent_id)
              WHERE lifecycle_state = 'interrupted';",
+        )?;
+    }
+    Ok(())
+}
+
+/// Partial indexes for active-only workspace reference checks (#5906).
+///
+/// `check_worktree_real_references_on` runs in both reader preflights and
+/// `BEGIN IMMEDIATE` worktree handoff/removal transactions. Indexing only the
+/// active non-terminal subset decouples lookup and write-lock duration from
+/// total historical row counts while keeping corrupt `tool_executions` rows
+/// writable and visible to fail-closed `MalformedEvidence` checks.
+fn migrate_workspace_usage_active_reference_indexes(transaction: &Transaction<'_>) -> Result<()> {
+    if table_exists_tx(transaction, "tool_executions")? {
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tool_executions_pending_candidates
+             ON tool_executions(evidence_id)
+             WHERE CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json, '$.status') = 'pending'
+                   ELSE 1 END;",
+        )?;
+    }
+    if table_exists_tx(transaction, "tasks")? {
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_nonterminal
+             ON tasks(task_id)
+             WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted');",
+        )?;
+    }
+    if table_exists_tx(transaction, "turn_records")? {
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_turn_records_nonterminal
+             ON turn_records(turn_id)
+             WHERE terminal_kind IS NULL;",
         )?;
     }
     Ok(())

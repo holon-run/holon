@@ -409,7 +409,7 @@ impl RuntimeHandle {
 
     fn ensure_task_worktree_authority_and_child_tasks_on(
         &self,
-        tx: &rusqlite::Transaction<'_>,
+        conn: &rusqlite::Connection,
         binding: &TaskWorktreeSettlementBinding,
         generation: &TaskWorktreeGeneration,
         root: &ExecutionRootEntry,
@@ -438,7 +438,7 @@ impl RuntimeHandle {
             "task worktree authorization is revoked or shared with another agent"
         );
         let parent_state =
-            crate::runtime_db::repositories::projected_agent_state_on(tx, &binding.parent_id)?
+            crate::runtime_db::repositories::projected_agent_state_on(conn, &binding.parent_id)?
                 .context("task worktree parent state disappeared")?;
         anyhow::ensure!(
             parent_state
@@ -447,7 +447,7 @@ impl RuntimeHandle {
                 .any(|ws| ws == &root.workspace_id),
             "task worktree parent workspace access was revoked"
         );
-        let child_has_live_task: bool = tx.query_row(
+        let child_has_live_task: bool = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM tasks
                 WHERE task_id != ?1
@@ -488,9 +488,12 @@ impl RuntimeHandle {
             allow_child_projection_before_detach: None,
             drained_aborted_child: None,
         };
-        self.inner.runtime_db.transaction(|tx| {
-            self.ensure_task_worktree_authority_and_child_tasks_on(tx, binding, generation, root)?;
-            check_worktree_real_references_on(tx, root, &live_executions, allowance)?;
+        self.inner.runtime_db.with_read(|conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+                .context("begin consistent task worktree reference check snapshot")?;
+            self.ensure_task_worktree_authority_and_child_tasks_on(&tx, binding, generation, root)?;
+            check_worktree_real_references_on(&tx, root, &live_executions, allowance)?;
             Ok(())
         })
     }

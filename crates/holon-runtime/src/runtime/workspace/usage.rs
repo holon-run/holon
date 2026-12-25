@@ -1210,6 +1210,32 @@ struct TaskRootBinding {
     generation_unproven: bool,
 }
 
+pub(super) const NONTERMINAL_TASKS_SQL: &str = "
+SELECT task_id, owner_agent_id, child_agent_id, identity_incarnation, status, payload_json
+FROM tasks
+WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+ORDER BY task_id ASC";
+
+pub(super) const NONTERMINAL_TURNS_SQL: &str = "
+SELECT turn_id, agent_id, identity_incarnation
+FROM turn_records
+WHERE terminal_kind IS NULL
+ORDER BY turn_id ASC";
+
+pub(super) const OPEN_EXECUTION_ATTEMPTS_SQL: &str = "
+SELECT attempt_id, agent_id, identity_incarnation
+FROM execution_protocol_attempts
+WHERE lifecycle_state = 'open'
+ORDER BY agent_id ASC, attempt_id ASC";
+
+pub(super) const PENDING_OR_INVALID_TOOL_EXECUTIONS_SQL: &str = "
+SELECT evidence_id, agent_id, payload_json
+FROM tool_executions
+WHERE CASE WHEN json_valid(payload_json)
+      THEN json_extract(payload_json, '$.status') = 'pending'
+      ELSE 1 END
+ORDER BY evidence_id ASC";
+
 fn collect_nonterminal_tasks_on(
     connection: &Connection,
     root_index: &WorkspaceRootIndex,
@@ -1218,12 +1244,7 @@ fn collect_nonterminal_tasks_on(
     query: &WorkspaceUsageQuery,
     builder: &mut UsageViewBuilder,
 ) -> Result<()> {
-    let mut stmt = connection.prepare(
-        "SELECT task_id, owner_agent_id, child_agent_id, identity_incarnation, status, payload_json
-         FROM tasks
-         WHERE status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
-         ORDER BY task_id ASC",
-    )?;
+    let mut stmt = connection.prepare(NONTERMINAL_TASKS_SQL)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let task_id: String = row.get(0)?;
@@ -1493,12 +1514,7 @@ fn collect_durable_executions_on(
 ) -> Result<()> {
     // 1. Non-terminal turns (`terminal_kind IS NULL`).
     {
-        let mut stmt = connection.prepare(
-            "SELECT turn_id, agent_id, identity_incarnation
-             FROM turn_records
-             WHERE terminal_kind IS NULL
-             ORDER BY turn_id ASC",
-        )?;
+        let mut stmt = connection.prepare(NONTERMINAL_TURNS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let turn_id: String = row.get(0)?;
@@ -1526,12 +1542,7 @@ fn collect_durable_executions_on(
 
     // 2. Open execution protocol attempts (`lifecycle_state = 'open'`).
     {
-        let mut stmt = connection.prepare(
-            "SELECT attempt_id, agent_id, identity_incarnation
-             FROM execution_protocol_attempts
-             WHERE lifecycle_state = 'open'
-             ORDER BY agent_id ASC, attempt_id ASC",
-        )?;
+        let mut stmt = connection.prepare(OPEN_EXECUTION_ATTEMPTS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let attempt_id: String = row.get(0)?;
@@ -1557,15 +1568,11 @@ fn collect_durable_executions_on(
         }
     }
 
-    // 3. Pending external tool executions (`status = 'pending'`).
+    // 3. Pending external tool executions (`status = 'pending'`), matched against
+    //    `idx_tool_executions_pending_candidates` so historical completed rows
+    //    are never scanned while corrupt rows stay fail-closed.
     {
-        let mut stmt = connection.prepare(
-            "SELECT evidence_id, agent_id, payload_json
-             FROM tool_executions
-             WHERE NOT json_valid(payload_json)
-                OR json_extract(payload_json, '$.status') = 'pending'
-             ORDER BY evidence_id ASC",
-        )?;
+        let mut stmt = connection.prepare(PENDING_OR_INVALID_TOOL_EXECUTIONS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let evidence_id: String = row.get(0)?;

@@ -1058,3 +1058,271 @@ fn workspace_access_resolution_and_legacy_write_exclusivity_matrix() {
         .release_workspace_occupancy(&first.occupancy_id)
         .unwrap();
 }
+
+#[test]
+fn workspace_usage_queries_use_active_partial_indexes_without_historical_table_scans() {
+    let fx = UsageFixture::new();
+    let conn = fx.db.connection().unwrap();
+
+    for (label, sql, expected_index, table_name) in [
+        (
+            "pending_or_invalid_tool_executions",
+            usage::PENDING_OR_INVALID_TOOL_EXECUTIONS_SQL,
+            "idx_tool_executions_pending_candidates",
+            "tool_executions",
+        ),
+        (
+            "nonterminal_tasks",
+            usage::NONTERMINAL_TASKS_SQL,
+            "idx_tasks_nonterminal",
+            "tasks",
+        ),
+        (
+            "nonterminal_turns",
+            usage::NONTERMINAL_TURNS_SQL,
+            "idx_turn_records_nonterminal",
+            "turn_records",
+        ),
+        (
+            "open_execution_attempts",
+            usage::OPEN_EXECUTION_ATTEMPTS_SQL,
+            "execution_protocol_one_open_attempt",
+            "execution_protocol_attempts",
+        ),
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains(&format!("USING INDEX {expected_index}"))),
+            "{label} must use partial index {expected_index}, got plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.trim() == format!("SCAN {table_name}")),
+            "{label} must never fall back to an unindexed full-table SCAN {table_name}, got plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("USE TEMP B-TREE")),
+            "{label} must satisfy ORDER BY directly from index without a temp B-tree sort, got plan: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn check_worktree_real_references_decouples_from_completed_tool_execution_history_and_preserves_pending_and_corrupt_guards(
+) {
+    let fx = UsageFixture::new();
+    fx.upsert_identity(
+        "alice",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+
+    // Attach alice passively to ws_a so any pending or corrupt tool_executions
+    // row owned by alice is in scope for root_a1 safety checks.
+    let mut alice_state = AgentState::new("alice");
+    alice_state.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    alice_state.active_workspace_entry = None;
+    fx.upsert_state(&alice_state);
+
+    let now_str = Utc::now().to_rfc3339();
+    let padded_output = "x".repeat(1536);
+    let root_path_str = fx.root_a1.filesystem_path.to_string_lossy().into_owned();
+
+    // Bulk-seed 12,000 terminal tool_executions (pointing at root_a1), 2,000
+    // terminal tasks, and 2,000 terminal turn_records in a single setup transaction.
+    fx.db
+        .transaction(|tx| {
+            {
+                let mut insert_tool = tx.prepare(
+                    "INSERT INTO tool_executions (
+                        evidence_id, agent_id, turn_id, identity_incarnation,
+                        input_evidence_revision, created_at, kind, payload_json
+                     ) VALUES (?1, 'alice', 'turn_hist', 1, 1, ?2, 'command_execution', ?3)",
+                )?;
+                let terminal_statuses = ["success", "error", "interrupted", "deferred"];
+                for idx in 0..12_000usize {
+                    let status = terminal_statuses[idx % terminal_statuses.len()];
+                    let payload = format!(
+                        r#"{{"tool":"run_command","status":"{status}","input":{{"workdir":{root_json}}},"output":"{padded_output}"}}"#,
+                        root_json = serde_json::to_string(&root_path_str)?,
+                    );
+                    insert_tool.execute(params![
+                        format!("ev_hist_{idx:06}"),
+                        &now_str,
+                        payload
+                    ])?;
+                }
+            }
+            {
+                let mut insert_task = tx.prepare(
+                    "INSERT INTO tasks (
+                        task_id, owner_agent_id, identity_incarnation, task_publication_revision,
+                        task_birth_seq, kind, status, revision, created_at, updated_at, payload_json
+                     ) VALUES (?1, 'alice', 1, 1, 1, 'command_task', ?2, 1, ?3, ?3, ?4)",
+                )?;
+                let terminal_task_statuses = ["completed", "failed", "cancelled", "interrupted"];
+                let task_payload = json!({
+                    "id": "task_hist",
+                    "agent_id": "alice",
+                    "kind": "command_task",
+                    "status": "completed",
+                    "created_at": now_str,
+                    "updated_at": now_str,
+                    "detail": {
+                        "workspace_id": fx.ws_a,
+                        "execution_root_id": fx.root_a1.execution_root_id,
+                        "root_generation": "gen_a1",
+                    }
+                })
+                .to_string();
+                for idx in 0..2_000usize {
+                    let status = terminal_task_statuses[idx % terminal_task_statuses.len()];
+                    insert_task.execute(params![
+                        format!("task_hist_{idx:05}"),
+                        status,
+                        &now_str,
+                        &task_payload
+                    ])?;
+                }
+            }
+            {
+                let mut insert_turn = tx.prepare(
+                    "INSERT INTO turn_records (
+                        turn_id, turn_index, agent_id, identity_incarnation,
+                        input_evidence_revision, terminal_kind, created_at, completed_at, payload_json
+                     ) VALUES (?1, ?2, 'alice', 1, 1, 'completed', ?3, ?3, '{}')",
+                )?;
+                for idx in 0..2_000usize {
+                    insert_turn.execute(params![
+                        format!("turn_hist_{idx:05}"),
+                        idx as i64,
+                        &now_str
+                    ])?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let conn = fx.db.connection().unwrap();
+
+    // Prove at the SQLite index level that 0 of the 12,000 terminal rows enter
+    // `idx_tool_executions_pending_candidates`.
+    let indexed_candidate_count: i64 = conn
+        .query_row(
+            "SELECT count(*)
+             FROM tool_executions INDEXED BY idx_tool_executions_pending_candidates
+             WHERE CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json, '$.status') = 'pending'
+                   ELSE 1 END",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        indexed_candidate_count, 0,
+        "terminal tool_executions rows must not populate idx_tool_executions_pending_candidates"
+    );
+
+    // Warm statement cache once, then measure single-check latency against the
+    // 12,000-row tool_executions + 2,000-row tasks/turns history.
+    check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+        .unwrap();
+    let elapsed = start.elapsed();
+    println!(
+        "check_worktree_real_references_on(12k tool_executions + 2k tasks + 2k turns) elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "indexed check_worktree_real_references_on must remain millisecond-scale despite 12k historical tool_executions, took {elapsed:?}"
+    );
+
+    // 1. A live `status = "pending"` tool execution referencing root_a1 must still block cleanup.
+    let pending_payload = json!({
+        "tool": "run_command",
+        "status": "pending",
+        "input": { "workdir": root_path_str },
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO tool_executions (
+            evidence_id, agent_id, turn_id, created_at, kind, payload_json
+         ) VALUES ('ev_pending_live', 'alice', 'turn_live', ?1, 'command_execution', ?2)",
+        params![&now_str, &pending_payload],
+    )
+    .unwrap();
+
+    let pending_err =
+        check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+            .expect_err("pending tool execution on root_a1 must block worktree cleanup");
+    let pending_msg = format!("{pending_err:#}");
+    assert!(
+        pending_msg.contains("ev_pending_live") && pending_msg.contains("DurablePendingTool"),
+        "expected DurablePendingTool refusal for ev_pending_live, got: {pending_msg}"
+    );
+
+    // Settling the pending tool execution to `"success"` unblocks cleanup immediately.
+    let settled_payload = json!({
+        "tool": "run_command",
+        "status": "success",
+        "input": { "workdir": root_path_str },
+    })
+    .to_string();
+    conn.execute(
+        "UPDATE tool_executions SET payload_json = ?1 WHERE evidence_id = 'ev_pending_live'",
+        params![&settled_payload],
+    )
+    .unwrap();
+    check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+        .expect("settled tool execution must no longer block worktree cleanup");
+
+    // 2. Corrupt `payload_json` remains writable with the partial index and fails closed
+    //    with `MalformedEvidence` instead of silently disappearing from the index.
+    conn.execute(
+        "INSERT INTO tool_executions (
+            evidence_id, agent_id, turn_id, created_at, kind, payload_json
+         ) VALUES ('ev_corrupt_json', 'alice', 'turn_corrupt', ?1, 'command_execution', '{malformed')",
+        params![&now_str],
+    )
+    .expect("partial index must allow writing malformed JSON rows without SQLite index error");
+
+    let corrupt_err =
+        check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+            .expect_err("corrupt tool_executions row for attached agent must fail closed");
+    let corrupt_msg = format!("{corrupt_err:#}");
+    assert!(
+        corrupt_msg.contains("incomplete") && corrupt_msg.contains("ev_corrupt_json"),
+        "expected fail-closed incomplete usage error mentioning ev_corrupt_json, got: {corrupt_msg}"
+    );
+
+    let q_a1 = WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+        .with_execution_root(&fx.root_a1.execution_root_id);
+    let corrupt_view = query_workspace_usage_on(&conn, &q_a1, &[]).unwrap();
+    assert_eq!(
+        corrupt_view.completeness,
+        WorkspaceUsageCompleteness::Incomplete
+    );
+    assert!(corrupt_view.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::MalformedEvidence {
+            source,
+            record_id,
+            ..
+        } if source == "tool_executions" && record_id == "ev_corrupt_json"
+    )));
+}
