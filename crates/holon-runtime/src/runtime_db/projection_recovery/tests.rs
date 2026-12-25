@@ -68,14 +68,11 @@ fn recovery_command(
             created_at: Utc::now(),
             removed_at: None,
         })?;
-    let expected_occupancies =
-        db.with_read(|conn| active_root_occupancies(conn, &old_execution_root_id))?;
     Ok(ProjectionRecoveryCommand {
         agent_id: expected.id.clone(),
         expected_incarnation: None,
         expected_agent_state: Box::new(expected),
         old_execution_root_id,
-        expected_occupancies,
         data_dir: data_dir.to_path_buf(),
         unavailable_reason: Some("directory_missing".into()),
         audit_event: AuditEvent::legacy(
@@ -352,7 +349,6 @@ fn commit_recovers_without_occupancy_rows_and_refuses_symlink_ancestor() -> Resu
     assert!(db.workspace_occupancies().latest_all()?.is_empty());
 
     let cmd = recovery_command(&db, dir.path(), state.clone())?;
-    assert!(cmd.expected_occupancies.is_empty());
     db.commit_projection_recovery(&cmd)?;
 
     let stored = read_state(&db, "agent-no-occ");

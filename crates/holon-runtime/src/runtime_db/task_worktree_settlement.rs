@@ -8,14 +8,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::types::{
-    ActiveWorkspaceEntry, AgentRegistryStatus, WorkspaceOccupancyRecord, WorktreeSession,
-};
+use crate::types::{ActiveWorkspaceEntry, AgentRegistryStatus, WorktreeSession};
 
 use super::{
-    evidence::upsert_agent_state_at_tx,
-    repositories::{decode_workspace_occupancy_payload, projected_agent_state_on},
-    RuntimeDb,
+    evidence::upsert_agent_state_at_tx, repositories::projected_agent_state_on, RuntimeDb,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,28 +283,6 @@ impl TaskWorktreeSettlementRepository<'_> {
             Ok(())
         })
     }
-}
-
-#[allow(dead_code)]
-pub(super) fn ensure_unique_active_occupancy_on(
-    conn: &Connection,
-    expected: &WorkspaceOccupancyRecord,
-) -> Result<()> {
-    let mut statement = conn.prepare(
-        "SELECT occupancy_id, payload_json FROM workspace_occupancies
-         WHERE execution_root_id = ?1 AND released_at IS NULL LIMIT 2",
-    )?;
-    let mut rows = statement.query([&expected.execution_root_id])?;
-    let first = rows
-        .next()?
-        .context("task worktree handoff active occupancy is missing")?;
-    ensure!(
-        first.get_ref(0)?.as_str()? == expected.occupancy_id
-            && decode_workspace_occupancy_payload(first.get_ref(1)?.as_str()?)? == *expected
-            && rows.next()?.is_none(),
-        "task worktree handoff requires the exact sole active occupancy"
-    );
-    Ok(())
 }
 
 impl TaskWorktreeSettlementBinding {

@@ -872,28 +872,6 @@ impl WorkspaceOccupancyRepository<'_> {
             .transaction(|tx| upsert_workspace_occupancy_tx(tx, record))
     }
 
-    pub(crate) fn sole_active_for_root(
-        &self,
-        execution_root_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.db.with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT payload_json FROM workspace_occupancies
-                 WHERE execution_root_id = ?1 AND released_at IS NULL LIMIT 2",
-            )?;
-            let mut rows = statement.query([execution_root_id])?;
-            let Some(first) = rows.next()? else {
-                return Ok(None);
-            };
-            let record = decode_workspace_occupancy_payload(borrowed_sql_text(first, 0)?)?;
-            anyhow::ensure!(
-                rows.next()?.is_none(),
-                "worktree has multiple active occupancies"
-            );
-            Ok(Some(record))
-        })
-    }
-
     pub fn latest_all(&self) -> Result<Vec<WorkspaceOccupancyRecord>> {
         self.db.with_read(|connection| {
             let mut statement = connection.prepare(
@@ -1237,10 +1215,10 @@ impl ExecutionRootEntryRepository<'_> {
                 connection,
                 expected,
                 finishing_key,
-                true,
+                false,
                 None
             )?,
-            "execution root still has a live projection, task or occupancy"
+            "execution root still has a live projection or task"
         );
         Ok(())
     }

@@ -745,7 +745,6 @@ fn recovery_state_swaps_projection_without_pause() {
             .execution_root_id
             .clone(),
         execution_root: PathBuf::from("/tmp/holon-root"),
-        occupancies: Vec::new(),
         last_known_repo: Some(PathBuf::from("/tmp/holon-ws-anchor")),
         last_known_branch: Some("issue-5080".into()),
         last_known_head_commit: Some("deadbeef".into()),
@@ -910,7 +909,6 @@ async fn projection_recovery_without_occupancy_distinguishes_moved_blocks_on_liv
         anyhow::bail!("expected Recover decision after live exec cleared, got {decision:?}");
     };
     assert_eq!(evidence.unavailable_reason, "worktree_moved");
-    assert!(evidence.occupancies.is_empty());
 
     // Commit recovery to AgentHome without reconstructing occupancy or archiving the moved root.
     {

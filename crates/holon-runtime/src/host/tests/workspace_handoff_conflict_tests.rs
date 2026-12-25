@@ -2101,11 +2101,11 @@ async fn handoff_5843_explain_query_plan_and_unrelated_history_read_volume_invar
         //    `SCAN tasks`, or `SCAN agent_states`. Uses the exact SQL constants
         //    shared with `handoff.rs` so query drift is caught automatically.
         use crate::runtime_db::agent_deletion_cleanup::handoff::{
-            HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER, HANDOFF_SQL_AGENT_STATE_BY_PK,
-            HANDOFF_SQL_CHILD_TASKS_BY_CHILD, HANDOFF_SQL_OWNED_TASKS_BY_OWNER,
-            HANDOFF_SQL_ROOTS_BY_PK_SET, HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET,
+            HANDOFF_SQL_AGENT_STATE_BY_PK, HANDOFF_SQL_CHILD_TASKS_BY_CHILD,
+            HANDOFF_SQL_OWNED_TASKS_BY_OWNER, HANDOFF_SQL_ROOTS_BY_PK_SET,
+            HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET,
         };
-        let queries: [(&str, &str, Vec<&str>); 6] = [
+        let queries: [(&str, &str, Vec<&str>); 5] = [
             (
                 "agent_states_pk",
                 HANDOFF_SQL_AGENT_STATE_BY_PK,
@@ -2119,11 +2119,6 @@ async fn handoff_5843_explain_query_plan_and_unrelated_history_read_volume_invar
             (
                 "tasks_child_idx",
                 HANDOFF_SQL_CHILD_TASKS_BY_CHILD,
-                vec![target.agent_id.as_str()],
-            ),
-            (
-                "occupancies_holder_idx",
-                HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER,
                 vec![target.agent_id.as_str()],
             ),
             (

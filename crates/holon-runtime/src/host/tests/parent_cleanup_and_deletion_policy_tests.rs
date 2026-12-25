@@ -1376,8 +1376,10 @@ async fn deletion_handoff_rolls_back_and_restart_only_reconciles_old_intents() -
     handoff::transfer_fixture(db, &job)?;
     handoff::transfer_fixture(db, &job)?;
     assert_eq!(db.deletion_resource_counts(&job.deletion_id)?.unwrap().pending, 6);
+    // #5844/#5845: Policy v2 handoff leaves pre-existing `workspace_occupancies`
+    // rows untouched; private-history purge below removes the deleted holder's row.
     assert!(db.workspace_occupancies().latest_all()?.iter()
-        .all(|o| o.holder_agent_id != *agent || o.released_at.is_some()));
+        .any(|o| o.occupancy_id == "only" && o.released_at.is_none()));
     assert!(db.execution_root_entries().get("pending")?.unwrap().worktree.unwrap()
         .authorized_agent_ids.is_empty());
     assert!(host.operator_deletion_resources(None)?.is_empty());

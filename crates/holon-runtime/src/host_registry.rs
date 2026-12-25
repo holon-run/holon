@@ -441,23 +441,6 @@ impl RuntimeRegistry {
         self.inner.host_storage.latest_workspace_occupancies()
     }
 
-    pub(crate) fn append_workspace_occupancy(
-        &self,
-        record: &WorkspaceOccupancyRecord,
-    ) -> Result<()> {
-        self.inner.host_storage.append_workspace_occupancy(record)
-    }
-
-    pub(crate) fn workspace_occupancy_by_id(
-        &self,
-        occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        Ok(self
-            .workspace_occupancies()?
-            .into_iter()
-            .find(|record| record.occupancy_id == occupancy_id))
-    }
-
     pub(crate) fn active_workspace_occupancies_for_root(
         &self,
         execution_root_id: &str,
@@ -688,36 +671,6 @@ impl RuntimeRegistry {
             .remove(&admission_id);
     }
 
-    /// Validate non-exclusive admission against active destructive cleanup
-    /// leases without enforcing writer exclusion or mutating the legacy
-    /// `workspace_occupancies` table (#5844).
-    ///
-    /// Multiple authorized writers may select the same execution root
-    /// concurrently; destructive cleanup still excludes admission.
-    pub(crate) fn acquire_workspace_occupancy(
-        &self,
-        _workspace_id: &str,
-        execution_root_id: &str,
-        _holder_agent_id: &str,
-        _access_mode: WorkspaceAccessMode,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        let keys =
-            self.resolve_checkout_keys(&CheckoutFenceTarget::from_root_id(execution_root_id));
-        let fence = self
-            .inner
-            .checkout_fence
-            .lock()
-            .expect("checkout fence poisoned");
-        if fence.has_overlapping_cleanup(&keys, false) {
-            return Err(anyhow!(
-                "execution root {} is being removed",
-                execution_root_id
-            ));
-        }
-        drop(fence);
-        Ok(None)
-    }
-
     /// Acquire a short destructive cleanup lease for a real checkout (including
     /// symlink aliases) without consulting legacy `workspace_occupancies`.
     ///
@@ -768,37 +721,22 @@ impl RuntimeRegistry {
         Ok(guard)
     }
 
+    /// Legacy occupancy-checked cleanup lease retained strictly for explicit
+    /// unversioned deletion / workspace-resume jobs (#5845).
     pub(crate) fn acquire_workspace_cleanup_lease(
         &self,
         execution_root_id: &str,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
-        self.reserve_workspace_cleanup_lease(execution_root_id, None, || Ok(()))
+        self.acquire_workspace_cleanup_lease_inner(execution_root_id, true)
     }
 
-    /// Legacy occupancy-checked cleanup lease preserved for deletion jobs
-    /// (#5841 keeps deletion-job policy unchanged; #5843 migrates deletion).
-    pub(crate) fn reserve_workspace_cleanup_lease(
-        &self,
-        execution_root_id: &str,
-        expected_occupancy: Option<&WorkspaceOccupancyRecord>,
-        handoff: impl FnOnce() -> Result<()>,
-    ) -> Result<WorkspaceCleanupLeaseGuard> {
-        self.acquire_workspace_cleanup_lease_inner(
-            execution_root_id,
-            expected_occupancy,
-            handoff,
-            false,
-        )
-    }
-
-    /// Only reconciliation can examine occupied roots under this fence. The
-    /// database transaction must prove and audit every release; this lease does
-    /// not itself authorize a release or retirement.
+    /// Legacy fence retained strictly for explicit `quarantine-worktree`
+    /// resolution of pre-cutover deletion jobs (#5845).
     pub(crate) fn acquire_workspace_reconciliation_lease(
         &self,
         execution_root_id: &str,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
-        self.acquire_workspace_cleanup_lease_inner(execution_root_id, None, || Ok(()), true)
+        self.acquire_workspace_cleanup_lease_inner(execution_root_id, false)
     }
 
     /// Acquire `#5841`'s per-real-checkout cleanup fence for workspace
@@ -824,9 +762,7 @@ impl RuntimeRegistry {
     fn acquire_workspace_cleanup_lease_inner(
         &self,
         execution_root_id: &str,
-        expected_occupancy: Option<&WorkspaceOccupancyRecord>,
-        handoff: impl FnOnce() -> Result<()>,
-        reconcile_occupancy: bool,
+        check_legacy_occupancy: bool,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
         let keys =
             self.resolve_checkout_keys(&CheckoutFenceTarget::from_root_id(execution_root_id));
@@ -849,9 +785,9 @@ impl RuntimeRegistry {
                 ),
             ));
         }
-        if !reconcile_occupancy {
+        if check_legacy_occupancy {
             let active = self.active_workspace_occupancies_for_root(execution_root_id)?;
-            if !active.iter().eq(expected_occupancy) {
+            if !active.is_empty() {
                 return Err(crate::types::deletion_failure::mark_ownership_unresolved(
                     anyhow!(
                         "execution root {} still has active occupancy",
@@ -860,7 +796,6 @@ impl RuntimeRegistry {
                 ));
             }
         }
-        handoff()?;
         let lease_id = fence.allocate_id();
         fence.cleanup_leases.insert(lease_id, keys);
         Ok(WorkspaceCleanupLeaseGuard {
@@ -877,15 +812,6 @@ impl RuntimeRegistry {
             .expect("checkout fence poisoned")
             .cleanup_leases
             .remove(&lease_id);
-    }
-
-    /// No-op after #5844: legacy `workspace_occupancies` rows are never
-    /// inserted, updated, or deleted on normal workspace transitions.
-    pub(crate) fn release_workspace_occupancy(
-        &self,
-        _occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        Ok(None)
     }
 
     pub(crate) fn ensure_workspace_entry(

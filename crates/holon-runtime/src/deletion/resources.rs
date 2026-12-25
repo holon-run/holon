@@ -570,8 +570,14 @@ impl Attempt {
                     // first in case Git completed removal before reporting an
                     // error (#5602).
                     if evidence::require_double_absent(&workspace, &root).is_ok() {
-                        evidence::archive_absent(db, &workspace, &root)
-                            .map_err(|_| "removal_unconfirmed")?;
+                        let live_post_fail = host.live_execution_observations();
+                        evidence::archive_absent_with_real_references(
+                            db,
+                            &workspace,
+                            &root,
+                            &live_post_fail,
+                        )
+                        .map_err(|_| "removal_unconfirmed")?;
                         return Ok("removed");
                     }
                     // Re-verify registration hash parity, absence of newly
@@ -609,8 +615,14 @@ impl Attempt {
                     // otherwise keep `intent_at` fenced as `removal_unconfirmed`
                     // and never blindly replay `git worktree remove` (#5602).
                     if evidence::require_double_absent(&workspace, &root).is_ok() {
-                        evidence::archive_absent(db, &workspace, &root)
-                            .map_err(|_| "removal_unconfirmed")?;
+                        let live_post_fail = host.live_execution_observations();
+                        evidence::archive_absent_with_real_references(
+                            db,
+                            &workspace,
+                            &root,
+                            &live_post_fail,
+                        )
+                        .map_err(|_| "removal_unconfirmed")?;
                         return Ok("removed");
                     }
                     return Err(InspectError::Reason("removal_unconfirmed"));
@@ -618,7 +630,9 @@ impl Attempt {
             }
         }
         // A pre-existing intent may only reconcile absence. Never replay remove.
-        evidence::archive_absent(db, &workspace, &root).map_err(|_| "removal_unconfirmed")?;
+        let live_for_archive = host.live_execution_observations();
+        evidence::archive_absent_with_real_references(db, &workspace, &root, &live_for_archive)
+            .map_err(|_| "removal_unconfirmed")?;
         Ok("removed")
     }
 }

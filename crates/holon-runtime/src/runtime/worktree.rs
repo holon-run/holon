@@ -330,19 +330,6 @@ impl RuntimeHandle {
                 "managed worktree execution root is removed or has pending removal"
             );
         }
-        let occupancy = if let Some(bridge) = self.inner.host_bridge.as_ref() {
-            bridge
-                .acquire_workspace_occupancy(
-                    &workspace_id,
-                    &execution_root_id,
-                    &agent_id,
-                    WorkspaceAccessMode::ExclusiveWrite,
-                )
-                .await?
-        } else {
-            None
-        };
-
         {
             let mut guard = self.begin_mutation().await?;
             guard.state.active_workspace_entry = Some(ActiveWorkspaceEntry {
@@ -353,7 +340,7 @@ impl RuntimeHandle {
                 projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
                 access_mode: WorkspaceAccessMode::ExclusiveWrite,
                 cwd: worktree_path.clone(),
-                occupancy_id: occupancy.as_ref().map(|record| record.occupancy_id.clone()),
+                occupancy_id: None,
                 projection_metadata: Some(WorkspaceProjectionMetadata::ManagedWorktree(
                     crate::types::ManagedWorktreeProjectionMetadata {
                         original_cwd: worktree_session.original_cwd.clone(),
@@ -785,56 +772,41 @@ impl RuntimeHandle {
     }
 
     pub async fn exit_worktree(&self, original_cwd: PathBuf, removed: bool) -> Result<()> {
-        let occupancy_id = {
-            let mut guard = self.begin_mutation().await?;
-            let session = guard.state.worktree_session.take();
-            if session.is_none() {
-                return Err(anyhow!("no active managed worktree to exit"));
-            }
-            let occupancy_id = guard
-                .state
-                .active_workspace_entry
-                .as_ref()
-                .and_then(|entry| entry.occupancy_id.clone());
-            if let Some(entry) = guard.state.active_workspace_entry.clone() {
-                // Restore to original workspace before worktree
-                let execution_root_id = Self::build_execution_root_id(
-                    &entry.workspace_id,
-                    WorkspaceProjectionKind::CanonicalRoot,
-                    &original_cwd,
-                )?;
-                guard.state.active_workspace_entry = Some(ActiveWorkspaceEntry {
-                    workspace_id: entry.workspace_id,
-                    workspace_anchor: original_cwd.clone(),
-                    execution_root_id,
-                    execution_root: original_cwd.clone(),
-                    projection_kind: WorkspaceProjectionKind::CanonicalRoot,
-                    access_mode: WorkspaceAccessMode::SharedRead,
-                    cwd: original_cwd.clone(),
-                    occupancy_id: None,
-                    projection_metadata: None,
-                });
-            }
-            guard.persist_state(&self.inner.storage).await?;
-            guard
-                .append_original_audit_event(AuditEvent::legacy(
-                    "worktree_exited",
-                    serde_json::json!({
-                        "worktree_path": session.as_ref().map(|worktree| &worktree.worktree_path),
-                        "worktree_branch": session.as_ref().map(|worktree| &worktree.worktree_branch),
-                        "removed": removed,
-                    }),
-                ))
-                .await?;
-            occupancy_id
-        };
-        // The caller's `removed` observation is audit information only. The
-        // removal transaction owns the exact-generation registry tombstone.
-        if let Some(occupancy_id) = occupancy_id.as_deref() {
-            if let Some(bridge) = self.inner.host_bridge.as_ref() {
-                let _ = bridge.release_workspace_occupancy(occupancy_id).await?;
-            }
+        let mut guard = self.begin_mutation().await?;
+        let session = guard.state.worktree_session.take();
+        if session.is_none() {
+            return Err(anyhow!("no active managed worktree to exit"));
         }
+        if let Some(entry) = guard.state.active_workspace_entry.clone() {
+            // Restore to original workspace before worktree
+            let execution_root_id = Self::build_execution_root_id(
+                &entry.workspace_id,
+                WorkspaceProjectionKind::CanonicalRoot,
+                &original_cwd,
+            )?;
+            guard.state.active_workspace_entry = Some(ActiveWorkspaceEntry {
+                workspace_id: entry.workspace_id,
+                workspace_anchor: original_cwd.clone(),
+                execution_root_id,
+                execution_root: original_cwd.clone(),
+                projection_kind: WorkspaceProjectionKind::CanonicalRoot,
+                access_mode: WorkspaceAccessMode::SharedRead,
+                cwd: original_cwd.clone(),
+                occupancy_id: None,
+                projection_metadata: None,
+            });
+        }
+        guard.persist_state(&self.inner.storage).await?;
+        guard
+            .append_original_audit_event(AuditEvent::legacy(
+                "worktree_exited",
+                serde_json::json!({
+                    "worktree_path": session.as_ref().map(|worktree| &worktree.worktree_path),
+                    "worktree_branch": session.as_ref().map(|worktree| &worktree.worktree_branch),
+                    "removed": removed,
+                }),
+            ))
+            .await?;
 
         Ok(())
     }

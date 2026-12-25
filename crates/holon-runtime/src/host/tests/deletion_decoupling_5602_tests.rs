@@ -475,9 +475,9 @@ async fn handoff_write_failure_injection_and_crash_recovery_both_sides_of_commit
         .await?;
     settle_execution(db, &agent, child.incarnation, Utc::now())?;
 
-    // Row 4: Inject write failures on every write stage in the handoff transaction.
+    // Row 4: Inject write failures on every Policy v2 write stage in the handoff
+    // transaction (#5844/#5845: Policy v2 no longer writes `workspace_occupancies`).
     for trigger_event in [
-        "UPDATE ON workspace_occupancies",
         "UPDATE ON execution_root_entries",
         "INSERT ON deletion_resources",
         "INSERT ON audit_events",
@@ -1173,32 +1173,21 @@ async fn policy_migration_preserves_legacy_default_audits_success_and_rejects_in
         .await?;
     assert!(drift_pf.eligible);
     let stale_token = drift_pf.confirmation_token.unwrap();
-    // Mutate occupancy evidence after preflight (raw SQL simulates external/concurrent drift)
-    let drift_occ = WorkspaceOccupancyRecord {
-        occupancy_id: "occ-post-preflight".into(),
-        execution_root_id: "er-post-preflight".into(),
+    // Mutate real Policy v2 workspace evidence after preflight (raw SQL simulates
+    // external/concurrent drift on the target's active workspace selection).
+    let mut drift_state = db.agent_states().latest(&drift_child.agent_id)?.unwrap();
+    drift_state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
         workspace_id: "ws-drift".into(),
-        holder_agent_id: drift_child.agent_id.clone(),
+        workspace_anchor: PathBuf::from("/tmp/ws-drift"),
+        execution_root_id: "er-post-preflight".into(),
+        execution_root: PathBuf::from("/tmp/ws-drift/wt"),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
         access_mode: WorkspaceAccessMode::ExclusiveWrite,
-        acquired_at: Utc::now(),
-        released_at: None,
-    };
-    db.transaction(|tx| {
-        tx.execute(
-            "INSERT INTO workspace_occupancies
-             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', ?5, NULL, ?6)",
-            rusqlite::params![
-                drift_occ.occupancy_id,
-                drift_occ.execution_root_id,
-                drift_occ.workspace_id,
-                drift_occ.holder_agent_id,
-                drift_occ.acquired_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                serde_json::to_string(&drift_occ)?,
-            ],
-        )?;
-        Ok(())
-    })?;
+        cwd: PathBuf::from("/tmp/ws-drift/wt"),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&drift_state)?;
     let drift_err = host
         .resolve_agent_deletion(
             &drift_child.agent_id,
@@ -1307,34 +1296,20 @@ async fn policy_migration_preserves_legacy_default_audits_success_and_rejects_in
             "op-bob",
         )
         .await?;
-    // Inject occupancy drift AFTER migration submit, BEFORE worker executes Workspace.
-    let wdrift_occ = WorkspaceOccupancyRecord {
-        occupancy_id: "occ-worker-drift".into(),
-        execution_root_id: "er-worker-drift".into(),
+    // Inject real Policy v2 workspace drift AFTER migration submit, BEFORE worker executes Workspace.
+    let mut wdrift_state = db.agent_states().latest(&wdrift_child.agent_id)?.unwrap();
+    wdrift_state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
         workspace_id: "ws-wdrift".into(),
-        holder_agent_id: wdrift_child.agent_id.clone(),
+        workspace_anchor: PathBuf::from("/tmp/ws-wdrift"),
+        execution_root_id: "er-worker-drift".into(),
+        execution_root: PathBuf::from("/tmp/ws-wdrift/wt"),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
         access_mode: WorkspaceAccessMode::ExclusiveWrite,
-        acquired_at: Utc::now(),
-        released_at: None,
-    };
-    db.transaction(|tx| {
-        tx.execute(
-            "INSERT INTO workspace_occupancies
-             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', ?5, NULL, ?6)",
-            rusqlite::params![
-                wdrift_occ.occupancy_id,
-                wdrift_occ.execution_root_id,
-                wdrift_occ.workspace_id,
-                wdrift_occ.holder_agent_id,
-                wdrift_occ
-                    .acquired_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                serde_json::to_string(&wdrift_occ)?,
-            ],
-        )?;
-        Ok(())
-    })?;
+        cwd: PathBuf::from("/tmp/ws-wdrift/wt"),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&wdrift_state)?;
     let _ = host.execute_deletion_job(wdrift_pending).await;
     let (_, reparked) = host.operator_agent_deletion_status(&wdrift_child.agent_id)?;
     let reparked = reparked.unwrap();

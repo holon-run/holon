@@ -29,7 +29,6 @@ pub(crate) struct RecoveredProjection {
     pub workspace_id: String,
     pub execution_root_id: String,
     pub execution_root: PathBuf,
-    pub occupancies: Vec<(String, String)>,
     pub last_known_repo: Option<PathBuf>,
     pub last_known_branch: Option<String>,
     pub last_known_head_commit: Option<String>,
@@ -310,15 +309,11 @@ pub(crate) async fn claim_projection_gate(
             let Some(root) = root else {
                 return Ok(blocked("root_registry_missing", None));
             };
-            use crate::runtime_db::projection_recovery::{
-                active_root_occupancies, persisted_business_blocker,
-            };
-            let (business, occupancies) = runtime.inner.runtime_db.with_read(|connection| {
-                Ok((
-                    persisted_business_blocker(connection, &state.id)?,
-                    active_root_occupancies(connection, &entry.execution_root_id)?,
-                ))
-            })?;
+            use crate::runtime_db::projection_recovery::persisted_business_blocker;
+            let business = runtime
+                .inner
+                .runtime_db
+                .with_read(|connection| persisted_business_blocker(connection, &state.id))?;
             if let Some(reason) = business {
                 return Ok(blocked(reason, None));
             }
@@ -395,7 +390,6 @@ pub(crate) async fn claim_projection_gate(
                 workspace_id: entry.workspace_id.clone(),
                 execution_root_id: entry.execution_root_id.clone(),
                 execution_root: entry.execution_root.clone(),
-                occupancies,
                 last_known_repo,
                 last_known_branch,
                 last_known_head_commit,
@@ -486,8 +480,7 @@ pub(crate) fn build_agent_home_recovery_state(
 }
 
 /// Commit the AgentHome recovery. One transaction: expected-state guard,
-/// root-still-absent recheck, agent state swap, this holder's matching
-/// occupancy release, and the audit trail.
+/// root-still-absent recheck, agent state swap, and the audit trail.
 pub(super) async fn recover_to_agent_home(
     runtime: &RuntimeHandle,
     guard: &mut super::state_mutation::RuntimeMutation,
@@ -518,7 +511,6 @@ pub(super) async fn recover_to_agent_home(
         expected_incarnation: Some(runtime.inner.identity_incarnation),
         expected_agent_state: Box::new(state.clone()),
         old_execution_root_id: evidence.execution_root_id.clone(),
-        expected_occupancies: evidence.occupancies.clone(),
         data_dir,
         unavailable_reason: Some(evidence.unavailable_reason.clone()),
         audit_event: crate::types::AuditEvent::legacy(

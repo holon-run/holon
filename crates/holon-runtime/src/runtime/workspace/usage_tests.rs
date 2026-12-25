@@ -195,7 +195,7 @@ impl UsageFixture {
             acquired_at: now,
             released_at: released.then_some(now),
         };
-        self.registry.append_workspace_occupancy(&record).unwrap();
+        self.db.workspace_occupancies().upsert(&record).unwrap();
     }
 
     fn clear_occupancies(&self) {
@@ -1033,27 +1033,13 @@ fn workspace_access_resolution_and_legacy_write_exclusivity_matrix() {
         WorkspaceEffectiveAccess::ReadOnly
     );
 
-    // 6. #5844 cutover: write exclusivity is removed and legacy occupancy rows are no longer written.
-    let first = fx
-        .registry
-        .acquire_workspace_occupancy(
-            &fx.ws_a,
-            &fx.root_a1.execution_root_id,
-            "writer-1",
-            WorkspaceAccessMode::ExclusiveWrite,
-        )
-        .unwrap();
-    assert!(first.is_none());
-    let second = fx
-        .registry
-        .acquire_workspace_occupancy(
-            &fx.ws_a,
-            &fx.root_a1.execution_root_id,
-            "writer-2",
-            WorkspaceAccessMode::ExclusiveWrite,
-        )
-        .unwrap();
-    assert!(second.is_none());
+    // 6. #5844/#5845 cutover: write exclusivity and legacy occupancy acquisition
+    // are removed; concurrent checkout admissions coexist without writing
+    // legacy `workspace_occupancies` rows.
+    let target =
+        crate::host_registry::CheckoutFenceTarget::from_root_id(&fx.root_a1.execution_root_id);
+    let _first = fx.registry.enter_checkout_admission(&target).unwrap();
+    let _second = fx.registry.enter_checkout_admission(&target).unwrap();
     assert!(fx
         .registry
         .active_workspace_occupancies_for_root(&fx.root_a1.execution_root_id)

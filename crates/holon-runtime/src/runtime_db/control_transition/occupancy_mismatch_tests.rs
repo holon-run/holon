@@ -1,18 +1,15 @@
-//! Control-plane occupancy mismatch classification (issue #5836).
+//! Control-plane regression coverage for legacy occupancy references (#5836 / #5845).
 //!
-//! A stale `active_workspace_entry` occupancy reference must keep an idle
-//! agent stoppable while every other Control action fails closed with a
-//! redacted, classified reason.
+//! After #5845 removes the legacy occupancy consistency check from
+//! `control_transition`, both `Stop` and `Start` never read or mutate
+//! `workspace_occupancies` and produce identical decisions across empty,
+//! stale/mismatched, missing, and corrupt/undecodable rows.
 
 use super::*;
 use crate::runtime_db::evidence::upsert_workspace_occupancy_tx;
+use crate::types::WorkspaceOccupancyRecord;
 
-const DAMAGES: [(&str, ControlOccupancyMismatch); 4] = [
-    ("holder", ControlOccupancyMismatch::Holder),
-    ("released", ControlOccupancyMismatch::ReleasedButReferenced),
-    ("root", ControlOccupancyMismatch::RootOrWorkspace),
-    ("missing", ControlOccupancyMismatch::Missing),
-];
+const DAMAGES: [&str; 5] = ["holder", "released", "root", "missing", "corrupt"];
 
 fn seed_occupied_idle(f: &Fixture) {
     let entry = ActiveWorkspaceEntry {
@@ -70,6 +67,11 @@ fn damage_occupancy(f: &Fixture, damage: &str) {
             "DELETE FROM workspace_occupancies WHERE occupancy_id='occupancy-1'",
             [],
         ),
+        "corrupt" => connection.execute(
+            "UPDATE workspace_occupancies SET payload_json='{not-valid-json' \
+             WHERE occupancy_id='occupancy-1'",
+            [],
+        ),
         other => unreachable!("unknown damage {other}"),
     };
     statement.unwrap();
@@ -77,21 +79,21 @@ fn damage_occupancy(f: &Fixture, damage: &str) {
 
 #[test]
 fn idle_stop_succeeds_on_every_classified_occupancy_mismatch() {
-    for (damage, expected) in DAMAGES {
+    for damage in DAMAGES {
         let f = Fixture::new();
         seed_occupied_idle(&f);
         damage_occupancy(&f, damage);
 
-        let snapshot = f.db.load_control_snapshot(&f.key).unwrap();
-        assert!(
-            snapshot.workspace_occupancy.is_none(),
-            "{damage}: carried a mismatched occupancy"
-        );
-        assert_eq!(
-            snapshot.workspace_occupancy_mismatch,
-            Some(expected),
-            "{damage}: misclassified"
-        );
+        let before_raw: Option<String> =
+            f.db.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT payload_json FROM workspace_occupancies \
+                 WHERE occupancy_id='occupancy-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
 
         let command = f.command(ControlAction::Stop);
         let ControlCommit::Applied { receipt, delta } = f.db.commit_control(&command).unwrap()
@@ -103,81 +105,86 @@ fn idle_stop_succeeds_on_every_classified_occupancy_mismatch() {
             delta.state.active_workspace_entry.is_none(),
             "{damage}: stale entry survived the Stop"
         );
-        assert!(delta.workspace_occupancy.is_none());
         assert!(
             receipt.outcome.released_occupancy_id.is_none(),
-            "{damage}: a mismatched occupancy was released"
+            "{damage}: a legacy occupancy was reported released"
         );
 
-        // A mismatched occupancy row must stay untouched.
-        if damage != "missing" {
-            let stored: Option<String> =
-                f.db.connection()
-                    .unwrap()
-                    .query_row(
-                        "SELECT payload_json FROM workspace_occupancies \
-                     WHERE occupancy_id='occupancy-1'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .ok();
-            assert!(stored.is_some(), "{damage}: occupancy row deleted");
-        }
+        // Pre-existing occupancy row (including corrupt JSON) must stay untouched.
+        let after_raw: Option<String> =
+            f.db.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT payload_json FROM workspace_occupancies \
+                 WHERE occupancy_id='occupancy-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+        assert_eq!(after_raw, before_raw, "{damage}: occupancy row mutated");
 
         let after = f.db.load_control_snapshot(&f.key).unwrap();
         assert_eq!(after.state.status, AgentStatus::Stopped);
         assert!(after.state.active_workspace_entry.is_none());
-        assert!(after.workspace_occupancy.is_none());
-        assert!(
-            after.workspace_occupancy_mismatch.is_none(),
-            "{damage}: mismatch survived the cleared reference"
-        );
     }
 }
 
 #[test]
 fn running_stop_succeeds_on_a_missing_occupancy_record() {
-    let f = Fixture::new();
-    f.seed_all();
-    damage_occupancy(&f, "missing");
-    let command = f.command(ControlAction::Stop);
-    let ControlCommit::Applied { receipt, delta } = f.db.commit_control(&command).unwrap() else {
-        panic!("running Stop was not applied")
-    };
-    assert_eq!(delta.state.status, AgentStatus::Stopped);
-    assert!(delta.state.active_workspace_entry.is_none());
-    assert!(receipt.outcome.released_occupancy_id.is_none());
-    let queued: usize =
-        f.db.connection()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM queue_entries \
-             WHERE agent_id=?1 AND status='queued'",
-                [&f.key.agent_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-    assert_eq!(queued, 0, "queued input survived the Stop");
+    for damage in ["missing", "corrupt"] {
+        let f = Fixture::new();
+        f.seed_all();
+        damage_occupancy(&f, damage);
+        let command = f.command(ControlAction::Stop);
+        let ControlCommit::Applied { receipt, delta } = f.db.commit_control(&command).unwrap()
+        else {
+            panic!("{damage}: running Stop was not applied")
+        };
+        assert_eq!(delta.state.status, AgentStatus::Stopped);
+        assert!(delta.state.active_workspace_entry.is_none());
+        assert!(receipt.outcome.released_occupancy_id.is_none());
+        let queued: usize =
+            f.db.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM queue_entries \
+                 WHERE agent_id=?1 AND status='queued'",
+                    [&f.key.agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+        assert_eq!(queued, 0, "{damage}: queued input survived the Stop");
+    }
 }
 
 #[test]
-fn non_stop_actions_fail_closed_with_the_classified_mismatch() {
-    for (damage, expected) in DAMAGES {
+fn start_ignores_stale_missing_and_corrupt_occupancy_rows() {
+    // #5845: legacy occupancy validation on Start is retired; Start produces
+    // identical decisions regardless of empty/stale/corrupt `workspace_occupancies`.
+    for damage in DAMAGES {
         let f = Fixture::new();
         seed_occupied_idle(&f);
+        f.db.transaction(|tx| {
+            let mut state = f.db_state(tx)?;
+            state.status = AgentStatus::Stopped;
+            upsert_agent_state_tx(tx, &state)
+        })
+        .unwrap();
         damage_occupancy(&f, damage);
-        let error = prepare_control(f.input(ControlAction::Start)).unwrap_err();
-        let classified = error
-            .downcast_ref::<ControlOccupancyMismatch>()
-            .expect("error is not the classified mismatch");
-        assert_eq!(*classified, expected, "{damage}: misclassified");
+        let command = f.command(ControlAction::Start);
+        let ControlCommit::Applied { receipt, delta } = f.db.commit_control(&command).unwrap()
+        else {
+            panic!("{damage}: Start was not applied")
+        };
+        assert_eq!(delta.state.status, AgentStatus::AwakeIdle, "{damage}");
+        assert!(receipt.outcome.released_occupancy_id.is_none(), "{damage}");
     }
 }
 
 #[test]
 fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
-    // #5844 cutover: Stop clears active_workspace_entry cleanly while stopping all
-    // writes/updates to the legacy `workspace_occupancies` table.
+    // #5844/#5845: Stop clears legacy active_workspace_entry cleanly while never
+    // reading or mutating `workspace_occupancies`.
     let running = Fixture::new();
     running.seed_all();
     let command = running.command(ControlAction::Stop);
@@ -188,7 +195,6 @@ fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
     assert_eq!(delta.state.status, AgentStatus::Stopped);
     assert!(delta.state.active_workspace_entry.is_none());
     assert!(receipt.outcome.released_occupancy_id.is_none());
-    assert!(delta.workspace_occupancy.is_none());
 
     let idle = Fixture::new();
     seed_occupied_idle(&idle);
@@ -200,7 +206,6 @@ fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
     assert_eq!(delta.state.status, AgentStatus::Stopped);
     assert!(delta.state.active_workspace_entry.is_none());
     assert!(receipt.outcome.released_occupancy_id.is_none());
-    assert!(delta.workspace_occupancy.is_none());
     // Pre-existing legacy row remains untouched (neither mutated nor deleted).
     let stored: WorkspaceOccupancyRecord = idle
         .db

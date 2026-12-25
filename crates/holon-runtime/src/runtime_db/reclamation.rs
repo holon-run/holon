@@ -53,12 +53,6 @@ const EXECUTION_BLOCKER_CHECKS: &[(&str, &str)] = &[
     ("open_execution", "SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts WHERE agent_id = ?1 AND lifecycle_state = 'open')"),
 ];
 
-/// Strict occupancy rule: any active occupancy held by the agent blocks. Idle
-/// retirement and reminder delivery keep this rule; #4770 changes only parent
-/// cleanup admission.
-const STRICT_WORKSPACE_OCCUPANCY_CHECK: &str =
-    "SELECT EXISTS(SELECT 1 FROM workspace_occupancies WHERE holder_agent_id = ?1 AND released_at IS NULL)";
-
 /// Durable retention state that outlives the current turn. The parent owns the
 /// decision to keep or release it, so it is a diagnostic hint rather than a
 /// blocker for deletion admission or reminder delivery.
@@ -178,22 +172,10 @@ fn execution_cleanup_blocker_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<Option<CleanupBlocker>> {
-    execution_cleanup_blocker_with_occupancy_tx(tx, agent_id, STRICT_WORKSPACE_OCCUPANCY_CHECK)
-}
-
-fn execution_cleanup_blocker_with_occupancy_tx(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    occupancy_check: &str,
-) -> Result<Option<CleanupBlocker>> {
     if let Some(blocker) = runtime_state_blocker_tx(tx, agent_id)? {
         return Ok(Some(blocker));
     }
-    if let Some(blocker) = first_blocker_tx(tx, agent_id, EXECUTION_BLOCKER_CHECKS)? {
-        return Ok(Some(blocker));
-    }
-    let blocked: bool = tx.query_row(occupancy_check, [agent_id], |row| row.get(0))?;
-    Ok(blocked.then(|| CleanupBlocker::Other("workspace_occupancy")))
+    first_blocker_tx(tx, agent_id, EXECUTION_BLOCKER_CHECKS)
 }
 
 /// Deletion admission for a supervised child. Execution blockers, descendant

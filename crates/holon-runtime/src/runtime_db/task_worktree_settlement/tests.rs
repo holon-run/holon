@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::types::WorkspaceOccupancyRecord;
 use crate::{
     runtime_db::temp_fixture::TempRuntimeDb,
     system::{WorkspaceAccessMode, WorkspaceProjectionKind},
@@ -100,20 +101,11 @@ fn handoff_clears_projection_without_requiring_occupancy_and_releases_matching_l
 
     ledger.detach_child_projection(&binding, Some(&projection), None, |_| Ok(()))?;
     assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
+    // #5844/#5845: task worktree handoff clears the child projection without
+    // reading or mutating pre-existing legacy `workspace_occupancies` rows.
     let records = db.workspace_occupancies().latest_all()?;
     assert!(records.contains(&unrelated));
-    let released = records
-        .into_iter()
-        .find(|record| record.occupancy_id == occupancy.occupancy_id)
-        .unwrap();
-    assert!(released.released_at.is_some());
-    assert_eq!(
-        WorkspaceOccupancyRecord {
-            released_at: None,
-            ..released
-        },
-        occupancy
-    );
+    assert!(records.contains(&occupancy));
     assert_eq!(
         ledger.write_intent(&binding)?,
         TaskWorktreeIntentWrite::ExistingIntent

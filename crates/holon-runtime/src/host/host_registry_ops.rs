@@ -77,37 +77,6 @@ impl RuntimeHost {
             .seed_agent_list(&self.agent_identity_records()?, true)
     }
 
-    pub(super) fn workspace_occupancy_by_id(
-        &self,
-        occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.inner.registry.workspace_occupancy_by_id(occupancy_id)
-    }
-
-    pub(super) fn acquire_workspace_occupancy(
-        &self,
-        workspace_id: &str,
-        execution_root_id: &str,
-        holder_agent_id: &str,
-        access_mode: WorkspaceAccessMode,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.inner.registry.acquire_workspace_occupancy(
-            workspace_id,
-            execution_root_id,
-            holder_agent_id,
-            access_mode,
-        )
-    }
-
-    pub(super) fn release_workspace_occupancy(
-        &self,
-        occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.inner
-            .registry
-            .release_workspace_occupancy(occupancy_id)
-    }
-
     pub(crate) fn acquire_workspace_cleanup_lease(
         &self,
         execution_root_id: &str,

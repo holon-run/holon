@@ -41,7 +41,7 @@ use crate::{
         MessageEnvelope, MessageKind, MessageLifecycleAuditEvent, MessageOrigin, QueueEntryRecord,
         QueueEntryStatus, TaskLifecycleAuditEvent, TaskRecord, TaskStatus, TimerRecord,
         TimerStatus, TurnNoBriefReason, TurnRecord, TurnTerminalKind, TurnTerminalSummary,
-        WaitConditionRecord, WaitConditionStatus, WorkspaceOccupancyRecord,
+        WaitConditionRecord, WaitConditionStatus,
     },
 };
 
@@ -83,46 +83,6 @@ pub(crate) struct ControlTimerWake {
     pub cancelled_at: Option<String>,
 }
 
-/// Classified, redacted control-plane workspace occupancy mismatch.
-///
-/// Names the failing invariant only; it never embeds another holder's agent
-/// identity or filesystem paths. `Stop` tolerates any variant so an idle
-/// agent stays stoppable; other actions still require exact consistency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ControlOccupancyMismatch {
-    Holder,
-    ReleasedButReferenced,
-    RootOrWorkspace,
-    Missing,
-}
-
-impl std::fmt::Display for ControlOccupancyMismatch {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::Holder => {
-                "control occupancy holder mismatch: the active workspace \
-                reference names an occupancy held by another agent"
-            }
-            Self::ReleasedButReferenced => {
-                "control occupancy is already released but still \
-                referenced by the active workspace entry"
-            }
-            Self::RootOrWorkspace => {
-                "control occupancy execution root or workspace does not \
-                match the active workspace entry"
-            }
-            Self::Missing => {
-                "control occupancy record is missing for the active workspace \
-                entry reference"
-            }
-        };
-        formatter.write_str(message)
-    }
-}
-
-impl std::error::Error for ControlOccupancyMismatch {}
-
 /// One coherent observation; commit rechecks the complete target sets, not only
 /// the rows that happened to exist during planning.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -136,11 +96,6 @@ pub(crate) struct ControlSnapshot {
     pub pending_timer_wakes: Vec<ControlTimerWake>,
     pub queue_entries: Vec<QueueEntryRecord>,
     pub external_triggers: Vec<ExternalTriggerRecord>,
-    pub workspace_occupancy: Option<WorkspaceOccupancyRecord>,
-    /// Classified inconsistency of the referenced occupancy, when any. The
-    /// occupancy record itself is only carried when fully consistent, so a
-    /// mismatched occupancy is never released through Control commits.
-    pub workspace_occupancy_mismatch: Option<ControlOccupancyMismatch>,
     pub execution_protocol: Option<ExecutionProtocolState>,
     pub attempt_turns: Vec<TurnRecord>,
     /// Same-view proof of an exact claimed input before its Turn starts.
@@ -325,6 +280,8 @@ pub(crate) struct ControlOutcome {
     pub status: AgentStatus,
     pub current_run_id: Option<String>,
     pub aborted_run_id: Option<String>,
+    /// Retained solely for decoding pre-#5844 `control_command_receipts` JSON.
+    #[serde(default)]
     pub released_occupancy_id: Option<String>,
     pub interrupted_task_ids: Vec<String>,
     pub result_message_ids: Vec<String>,
@@ -376,7 +333,6 @@ pub(crate) struct ControlCommittedDelta {
     pub timer_wakes: Vec<ControlTimerWake>,
     pub queue_entries: Vec<QueueEntryRecord>,
     pub external_triggers: Vec<ExternalTriggerRecord>,
-    pub workspace_occupancy: Option<WorkspaceOccupancyRecord>,
     pub result_messages: Vec<MessageEnvelope>,
     pub turns: Vec<TurnRecord>,
     pub execution_protocol: Option<ExecutionProtocolState>,
@@ -403,7 +359,6 @@ pub(crate) struct ControlRecoveryFacts {
     pub scheduler_events: super::current_query::SchedulerEventFacts,
     pub waits: Vec<WaitConditionRecord>,
     pub timer_wakes: Vec<ControlTimerWake>,
-    pub workspace_occupancy: Option<WorkspaceOccupancyRecord>,
     pub transition: TransitionCommit,
 }
 
@@ -476,16 +431,6 @@ pub(crate) fn prepare_control_with_state_audit(
             && snapshot.identity.status == AgentRegistryStatus::Active,
         "Control planning requires the exact current Active identity"
     );
-    // Stop owns the only safe recovery path for a classified occupancy
-    // mismatch: it drops the stale active workspace reference without
-    // releasing the mismatched occupancy. Every other action fails closed
-    // with the redacted classification instead of a merged generic error.
-    if let Some(mismatch) = snapshot
-        .workspace_occupancy_mismatch
-        .filter(|_| invocation.action != ControlAction::Stop)
-    {
-        return Err(mismatch.into());
-    }
     validate_protected_attempt(&invocation, &snapshot, protected_control_attempt.as_deref())?;
     validate_protected_run(
         &invocation,
@@ -511,10 +456,14 @@ pub(crate) fn prepare_control_with_state_audit(
         candidate.current_run_id = None;
         candidate.sleeping_until = None;
         candidate.pending_wake_hint = None;
-        // Stop drops the active workspace entry only when it references an
-        // occupancy: a consistent one is released by the commit, and a
-        // classified mismatch is a stale reference that must not survive.
-        if snapshot.workspace_occupancy.is_some() || snapshot.workspace_occupancy_mismatch.is_some()
+        // Stop drops an upgraded pre-#5844 active workspace entry carrying a
+        // legacy `occupancy_id` without ever consulting or mutating the
+        // `workspace_occupancies` table; modern entries (`occupancy_id: None`)
+        // preserve the selected workspace cleanly.
+        if candidate
+            .active_workspace_entry
+            .as_ref()
+            .is_some_and(|entry| entry.occupancy_id.is_some())
         {
             candidate.active_workspace_entry = None;
         }
@@ -820,8 +769,7 @@ pub(crate) fn prepare_control_with_state_audit(
         || !outcome.aborted_queue_message_ids.is_empty()
         || !outcome.dropped_timer_queue_message_ids.is_empty()
         || !outcome.revoked_trigger_ids.is_empty()
-        || !execution_commands.is_empty()
-        || outcome.released_occupancy_id.is_some();
+        || !execution_commands.is_empty();
     // Preserve the old audit contracts inside the same ACK. IDs contain the
     // complete durable namespace rather than assuming caller IDs are global.
     let mut family_events = vec![
@@ -835,8 +783,7 @@ pub(crate) fn prepare_control_with_state_audit(
                 "previous_status": snapshot.state.status, "next_status": candidate.status,
                 "evidence": [format!("previous_run_id={:?}", snapshot.state.current_run_id),
                     format!("next_run_id={:?}", candidate.current_run_id),
-                    format!("aborted_run_id={:?}", outcome.aborted_run_id),
-                    format!("occupancy_to_release={:?}", outcome.released_occupancy_id)],
+                    format!("aborted_run_id={:?}", outcome.aborted_run_id)],
             }),
         ),
         control_audit(
@@ -1528,9 +1475,6 @@ impl RuntimeDb {
                 }
             }
             #[cfg(test)] inject_fault(command, ControlFaultPoint::AfterQueueTriggerWrites)?;
-            // #5844: Stop never writes or updates the legacy `workspace_occupancies`
-            // table (existing rows remain untouched for backward compatibility).
-            let occupancy: Option<WorkspaceOccupancyRecord> = None;
             if is_stop {
                 for turn in &command.interrupted_turns {
                     scoped_writer.upsert_turn_record(tx, turn)?;
@@ -1665,11 +1609,6 @@ impl RuntimeDb {
                 let mut expected = before.clone(); expected.status = ExternalTriggerStatus::Revoked; expected.revoked_at = Some(command.prepared_at);
                 ensure!(trigger == &expected, "Control trigger revoke was not persisted exactly");
             }
-            if let Some(expected) = &occupancy {
-                let stored: WorkspaceOccupancyRecord = payload_optional(tx,
-                    "SELECT payload_json FROM workspace_occupancies WHERE occupancy_id = ?1", &expected.occupancy_id)?.context("Control occupancy disappeared")?;
-                ensure!(stored == *expected, "Control occupancy release was not persisted exactly");
-            }
             let work_input_preparation = work.as_ref().map(|work| super::transitions::WorkInputPreparation {
                 scope: input_scope.clone(), work_revision: work.delta.revision,
                 owning_roots: work.owning_input_roots.clone(),
@@ -1698,7 +1637,7 @@ impl RuntimeDb {
                 transition.effects.task_observation_keys = tasks.observations;
             }
             Ok(ControlCommit::Applied { receipt, delta: Box::new(ControlCommittedDelta { state: persisted, tasks, waits,
-                timers, timer_wakes, queue_entries: final_queue, external_triggers, workspace_occupancy: occupancy,
+                timers, timer_wakes, queue_entries: final_queue, external_triggers,
                 result_messages, turns, execution_protocol, transition }) })
         })?;
         #[cfg(test)]
@@ -1756,43 +1695,6 @@ fn load_snapshot_in_with_original_scope(
     let timers = payloads(connection, "SELECT payload_json FROM timers WHERE agent_id = ?1 AND status IN ('active','paused') ORDER BY timer_id", &key.agent_id)?;
     let queue_entries = payloads(connection, "SELECT payload_json FROM queue_entries WHERE agent_id = ?1 AND status IN ('queued','interrupted','dequeued','interjected') ORDER BY message_id", &key.agent_id)?;
     let external_triggers = payloads(connection, "SELECT payload_json FROM external_triggers WHERE target_agent_id = ?1 AND status = 'active' ORDER BY external_trigger_id", &key.agent_id)?;
-    // The occupancy invariant is classified, not merged: a Stop must be able
-    // to proceed on a stale reference (the release happens before the State
-    // write in the same commit, so a crash in between leaves exactly this
-    // shape), while every other action still demands exact consistency.
-    let (workspace_occupancy, workspace_occupancy_mismatch) = if let Some(id) = state
-        .active_workspace_entry
-        .as_ref()
-        .and_then(|entry| entry.occupancy_id.as_deref())
-    {
-        let occupancy: Option<WorkspaceOccupancyRecord> = payload_optional(
-            connection,
-            "SELECT payload_json FROM workspace_occupancies WHERE occupancy_id = ?1",
-            id,
-        )?;
-        match occupancy {
-            None => (None, Some(ControlOccupancyMismatch::Missing)),
-            Some(occupancy) => {
-                let entry = state
-                    .active_workspace_entry
-                    .as_ref()
-                    .expect("occupancy_id came from this entry");
-                if occupancy.holder_agent_id != key.agent_id {
-                    (None, Some(ControlOccupancyMismatch::Holder))
-                } else if occupancy.released_at.is_some() {
-                    (None, Some(ControlOccupancyMismatch::ReleasedButReferenced))
-                } else if entry.execution_root_id != occupancy.execution_root_id
-                    || entry.workspace_id != occupancy.workspace_id
-                {
-                    (None, Some(ControlOccupancyMismatch::RootOrWorkspace))
-                } else {
-                    (Some(occupancy), None)
-                }
-            }
-        }
-    } else {
-        (None, None)
-    };
     let execution_protocol =
         execution_protocol_repository::context_execution_protocol_on(connection, &key.agent_id)?;
     let mut attempt_turns = Vec::new();
@@ -1876,8 +1778,6 @@ fn load_snapshot_in_with_original_scope(
         pending_timer_wakes: load_pending_timer_wakes_in(connection, &key.agent_id)?,
         queue_entries,
         external_triggers,
-        workspace_occupancy,
-        workspace_occupancy_mismatch,
         execution_protocol,
         attempt_turns,
         unstarted_attempt_ids,
@@ -2143,19 +2043,6 @@ fn load_recovery_facts_in(
     } else {
         Vec::new()
     };
-    let workspace_occupancy =
-        if let Some(id) = outcome.and_then(|outcome| outcome.released_occupancy_id.as_deref()) {
-            Some(
-                payload_optional(
-                    tx,
-                    "SELECT payload_json FROM workspace_occupancies WHERE occupancy_id = ?1",
-                    id,
-                )?
-                .context("Control receipt occupancy target is missing")?,
-            )
-        } else {
-            snapshot.workspace_occupancy.clone()
-        };
     let wake_ids = merged_ids(
         snapshot
             .pending_timer_wakes
@@ -2169,7 +2056,6 @@ fn load_recovery_facts_in(
         scheduler_events: super::current_query::SchedulerEventFacts::read(tx, &snapshot.state.id)?,
         waits,
         timer_wakes: load_timer_wakes_by_message_ids_in(tx, &snapshot.state.id, &wake_ids)?,
-        workspace_occupancy,
         transition: TransitionCommit {
             applied: true,
             effects: Box::new(PostCommitEffects {

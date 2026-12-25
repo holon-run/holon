@@ -1,13 +1,8 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use chrono::Utc;
-use holon_domain::{
-    AgentDeletionJob, AgentDeletionPhase, AgentDeletionStatus, AgentIdentityRecord,
-    AgentRegistryStatus, AuditEvent, ExecutionRootEntry, WorkspaceEntry, WorkspaceOccupancyRecord,
-};
+use holon_domain::{ExecutionRootEntry, WorkspaceEntry};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Value};
 
 use crate::runtime::workspace::{
     normalize_or_raw, path_matches_checkout, query_workspace_usage_on,
@@ -19,8 +14,6 @@ use super::{
         detach_deleting_projection_for_reconciliation_tx, verify_deleting_projection_detachable_on,
         ProvenDeletingProjection,
     },
-    evidence::append_audit_event_tx,
-    repositories::timestamp,
     RuntimeDb,
 };
 
@@ -32,15 +25,8 @@ pub(crate) enum ReconciliationReferences {
     Ambiguous(String),
     PendingOperation(String),
     Quiet {
-        occupancies: Vec<ProvenOccupancy>,
         deleting_projections: Vec<ProvenDeletingProjection>,
     },
-}
-
-pub(crate) struct ProvenOccupancy {
-    pub(crate) record: WorkspaceOccupancyRecord,
-    identity: AgentIdentityRecord,
-    job: AgentDeletionJob,
 }
 
 impl RuntimeDb {
@@ -104,17 +90,18 @@ impl RuntimeDb {
         })
     }
 
-    /// Validate terminal identity, row identity, and absence of live
-    /// references in the same writer transaction as the release and its audit.
-    /// Must be called under the root cleanup lease after double-absence proof.
+    /// Validate absence of live references in the same writer transaction as
+    /// any proven deleting-projection detachment. Never reads or mutates legacy
+    /// `workspace_occupancies` (#5845). Must be called under the root cleanup
+    /// lease after double-absence proof.
     #[cfg(test)]
-    pub(crate) fn release_reconciliation_occupancies(
+    pub(crate) fn apply_reconciliation_references(
         &self,
         workspace: &WorkspaceEntry,
         root: &ExecutionRootEntry,
         batch_id: &str,
     ) -> Result<ReconciliationReferences> {
-        self.release_reconciliation_occupancies_with_live_executions(
+        self.apply_reconciliation_references_with_live_executions(
             workspace,
             root,
             batch_id,
@@ -123,24 +110,7 @@ impl RuntimeDb {
         )
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn release_reconciliation_occupancies_with_runtime_check(
-        &self,
-        workspace: &WorkspaceEntry,
-        root: &ExecutionRootEntry,
-        batch_id: &str,
-        runtime_absent: impl Fn(&str) -> bool,
-    ) -> Result<ReconciliationReferences> {
-        self.release_reconciliation_occupancies_with_live_executions(
-            workspace,
-            root,
-            batch_id,
-            &[],
-            runtime_absent,
-        )
-    }
-
-    pub(crate) fn release_reconciliation_occupancies_with_live_executions(
+    pub(crate) fn apply_reconciliation_references_with_live_executions(
         &self,
         workspace: &WorkspaceEntry,
         root: &ExecutionRootEntry,
@@ -151,7 +121,6 @@ impl RuntimeDb {
         self.transaction(|tx| {
             let references = references_on(tx, workspace, root, live_executions, &runtime_absent)?;
             let ReconciliationReferences::Quiet {
-                occupancies: proven,
                 deleting_projections,
             } = &references
             else {
@@ -160,51 +129,6 @@ impl RuntimeDb {
             for projection in deleting_projections {
                 detach_deleting_projection_for_reconciliation_tx(tx, root, projection, batch_id)?;
             }
-            if proven.is_empty() {
-                return Ok(references);
-            }
-
-            let now = Utc::now();
-            let mut details: Vec<Value> = Vec::new();
-            for proof in proven {
-                let mut record = proof.record.clone();
-                record.released_at = Some(now);
-                let changed = tx.execute(
-                    "UPDATE workspace_occupancies SET released_at = ?1, payload_json = ?2
-                     WHERE occupancy_id = ?3 AND execution_root_id = ?4
-                       AND workspace_id = ?5 AND holder_agent_id = ?6 AND released_at IS NULL",
-                    params![
-                        timestamp(now),
-                        serde_json::to_string(&record)?,
-                        record.occupancy_id,
-                        root.execution_root_id,
-                        workspace.workspace_id,
-                        record.holder_agent_id
-                    ],
-                )?;
-                ensure!(changed == 1, "occupancy changed before audited release");
-                details.push(json!({
-                    "occupancy_id": record.occupancy_id,
-                    "holder_agent_id": record.holder_agent_id,
-                    "identity_revision": proof.identity.revision,
-                    "incarnation": proof.identity.incarnation,
-                    "deletion_id": proof.job.deletion_id,
-                    "deletion_completed_at": proof.job.completed_at,
-                }));
-            }
-            append_audit_event_tx(
-                tx,
-                None,
-                &AuditEvent::legacy(
-                    "workspace_reconciliation_occupancies_released",
-                    json!({
-                        "batch_id": batch_id,
-                        "workspace_id": workspace.workspace_id,
-                        "execution_root_id": root.execution_root_id,
-                        "released": details,
-                    }),
-                ),
-            )?;
             Ok(references)
         })
     }
@@ -385,85 +309,7 @@ fn references_on(
         }
     }
 
-    let mut statement = connection.prepare(
-        "SELECT occupancy_id, holder_agent_id, workspace_id, payload_json
-         FROM workspace_occupancies
-         WHERE execution_root_id = ?1 AND released_at IS NULL ORDER BY occupancy_id",
-    )?;
-    let mut rows = statement.query([root_id])?;
-    let mut proven = Vec::new();
-    while let Some(row) = rows.next()? {
-        let occupancy_id: String = row.get(0)?;
-        let holder: String = row.get(1)?;
-        let workspace_id: String = row.get(2)?;
-        let record =
-            super::repositories::decode_workspace_occupancy_payload(row.get_ref(3)?.as_str()?)?;
-        ensure!(
-            record.occupancy_id == occupancy_id
-                && record.holder_agent_id == holder
-                && record.workspace_id == workspace_id
-                && workspace_id == workspace.workspace_id
-                && record.execution_root_id == *root_id
-                && record.released_at.is_none(),
-            "occupancy registration is inconsistent"
-        );
-        let Some((identity, job)) = terminal_holder_on(connection, &record)? else {
-            return Ok(ReconciliationReferences::Blocked(format!(
-                "occupancy {occupancy_id} held by {holder}: authoritative terminal and no-reference proof unavailable"
-            )));
-        };
-        proven.push(ProvenOccupancy {
-            record,
-            identity,
-            job,
-        });
-    }
     Ok(ReconciliationReferences::Quiet {
-        occupancies: proven,
         deleting_projections,
     })
-}
-
-fn terminal_holder_on(
-    connection: &Connection,
-    record: &WorkspaceOccupancyRecord,
-) -> Result<Option<(AgentIdentityRecord, AgentDeletionJob)>> {
-    // A tombstone alone (or elapsed time) is not proof of quiescence. Require
-    // a completed deletion for the current identity; a reused/missing identity
-    // or an abandoned/incomplete cleanup fails closed.
-    let holder = &record.holder_agent_id;
-    let result: Option<(String, String)> = connection
-        .query_row(
-            "SELECT i.payload_json, j.payload_json
-         FROM agent_identities i JOIN agent_deletion_jobs j ON j.agent_id = i.agent_id
-         WHERE i.agent_id = ?1 AND i.status = 'deleted'
-           AND j.status = 'completed' AND j.phase = 'finalize' AND j.completed_at IS NOT NULL
-           AND NOT EXISTS(SELECT 1 FROM agent_states WHERE agent_id = ?1)
-           AND NOT EXISTS(SELECT 1 FROM tasks
-               WHERE status NOT IN ('completed','failed','cancelled')
-                 AND (owner_agent_id = ?1 OR parent_agent_id = ?1 OR child_agent_id = ?1))",
-            [holder],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((identity, job)) = result else {
-        return Ok(None);
-    };
-    let identity: AgentIdentityRecord = serde_json::from_str(&identity)?;
-    let job: AgentDeletionJob = serde_json::from_str(&job)?;
-    let current_generation = identity.agent_id == *holder
-        && job.agent_id == *holder
-        && identity.status == AgentRegistryStatus::Deleted
-        && job.status == AgentDeletionStatus::Completed
-        && job.phase == AgentDeletionPhase::Finalize
-        && job.expected_identity_revision < identity.revision
-        && identity.created_at <= record.acquired_at
-        && record.acquired_at <= job.created_at
-        && identity
-            .deleted_at
-            .zip(job.completed_at)
-            .is_some_and(|(deleted_at, completed_at)| {
-                job.created_at <= deleted_at && deleted_at <= completed_at
-            });
-    Ok(current_generation.then_some((identity, job)))
 }

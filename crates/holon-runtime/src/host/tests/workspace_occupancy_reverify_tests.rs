@@ -224,17 +224,11 @@ async fn projection_recovery_and_workspace_reconciliation_write_canonical_releas
         released_at: None,
     };
     db.workspace_occupancies().upsert(&proj_occ).unwrap();
-    let expected_occupancies = db
-        .with_read(|conn| {
-            crate::runtime_db::projection_recovery::active_root_occupancies(conn, &wt_root_id)
-        })
-        .unwrap();
     let cmd = crate::runtime_db::projection_recovery::ProjectionRecoveryCommand {
         agent_id: agent_id.into(),
         expected_incarnation: Some(identity.incarnation),
         expected_agent_state: Box::new(state),
         old_execution_root_id: wt_root_id.clone(),
-        expected_occupancies,
         data_dir: host.config().data_dir.clone(),
         unavailable_reason: Some("directory_missing".into()),
         audit_event: AuditEvent::legacy(
@@ -314,30 +308,17 @@ async fn projection_recovery_and_workspace_reconciliation_write_canonical_releas
         &rec_occ,
     );
     let rec_outcome = db
-        .release_reconciliation_occupancies(&workspace, &rec_root, "batch-1")
+        .apply_reconciliation_references(&workspace, &rec_root, "batch-1")
         .unwrap();
     assert!(matches!(
         rec_outcome,
-        crate::runtime_db::workspace_reconciliation::ReconciliationReferences::Quiet {
-            occupancies: ref proven,
-            ..
-        } if proven.len() == 1
+        crate::runtime_db::workspace_reconciliation::ReconciliationReferences::Quiet { .. }
     ));
-    let raw_col =
-        raw_occupancy_released_col(db, "occ-reconcile-writer").expect("released_at written");
-    let decoded = db
-        .workspace_occupancies()
-        .latest_all()
-        .unwrap()
-        .into_iter()
-        .find(|o| o.occupancy_id == "occ-reconcile-writer")
-        .unwrap();
-    assert_eq!(
-        raw_col,
-        canonical_timestamp(decoded.released_at.unwrap()),
-        "workspace_reconciliation must write canonical codec::timestamp millisecond Z"
+    // #5845: workspace_reconciliation no longer mutates legacy `workspace_occupancies`.
+    assert!(
+        raw_occupancy_released_col(db, "occ-reconcile-writer").is_none(),
+        "workspace_reconciliation must leave legacy workspace_occupancies rows untouched"
     );
-    assert!(raw_col.ends_with('Z'));
 
     host.shutdown().await.unwrap();
 }

@@ -1118,7 +1118,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let previous_sleeping_until = guard.state.sleeping_until;
         let previous_pending_wake_hint = guard.state.has_pending_wake();
         let mut aborted_run_id = None;
-        let mut occupancy_to_release = None;
 
         match action {
             ControlAction::Start => {
@@ -1129,11 +1128,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 if let Some(handle) = guard.current_run_abort.as_ref() {
                     aborted_run_id = Some(handle.run_id.clone());
                 }
-                occupancy_to_release = guard
-                    .state
-                    .active_workspace_entry
-                    .as_ref()
-                    .and_then(|entry| entry.occupancy_id.clone());
                 guard.defer_abort_current_run("agent_stopped");
                 scheduler::apply_stop_projection(&mut guard.state);
             }
@@ -1160,7 +1154,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     format!("previous_pending_wake_hint={previous_pending_wake_hint}"),
                     format!("next_pending_wake_hint={}", guard.state.has_pending_wake()),
                     format!("aborted_run_id={aborted_run_id:?}"),
-                    format!("occupancy_to_release={occupancy_to_release:?}"),
                 ],
             ))?;
         if &guard.state == guard.committed_state() {

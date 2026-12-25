@@ -154,81 +154,49 @@ fn seed_legacy_occupancy(
 }
 
 #[test]
-fn workspace_occupancy_conflicts_only_between_exclusive_writers() -> Result<()> {
-    use WorkspaceAccessMode::{ExclusiveWrite, SharedRead};
-
-    // #5844 cutover: writer exclusion is removed and legacy `workspace_occupancies`
-    // writes are stopped; all read/write combinations succeed without writing rows.
+fn checkout_admission_allows_concurrent_admissions_without_writing_occupancies() -> Result<()> {
+    // #5844/#5845: legacy occupancy acquisition/release methods are removed;
+    // concurrent non-exclusive checkout admissions coexist without touching
+    // `workspace_occupancies`.
     let (_home, registry) = test_registry();
-    for (root, held, requested) in [
-        ("read-read", SharedRead, SharedRead),
-        ("write-read", ExclusiveWrite, SharedRead),
-        ("read-write", SharedRead, ExclusiveWrite),
-        ("write-write", ExclusiveWrite, ExclusiveWrite),
-    ] {
-        let first = registry.acquire_workspace_occupancy(WS_ID, root, "agent-a", held)?;
-        let second = registry.acquire_workspace_occupancy(WS_ID, root, "agent-b", requested)?;
-        assert!(first.is_none(), "{root}: no new legacy occupancy row");
-        assert!(
-            second.is_none(),
-            "{root}: concurrent writer must succeed without legacy row"
-        );
-        assert!(
-            registry
-                .active_workspace_occupancies_for_root(root)?
-                .is_empty(),
-            "{root}: workspace_occupancies must remain unwritten"
-        );
-    }
+    let target = CheckoutFenceTarget::from_root_id(ROOT_ID);
+    let first = registry.enter_checkout_admission(&target)?;
+    let second = registry.enter_checkout_admission(&target)?;
+    assert!(registry
+        .active_workspace_occupancies_for_root(ROOT_ID)?
+        .is_empty());
+    drop(second);
+    drop(first);
     Ok(())
 }
 
 #[test]
-fn same_agent_reacquires_the_same_occupancy_in_each_mode() -> Result<()> {
-    // #5844 cutover: repeated acquisitions succeed without creating legacy occupancy rows.
+fn cleanup_lease_blocks_checkout_admission_until_released() {
     let (_home, registry) = test_registry();
-    for (root, mode) in [
-        ("read", WorkspaceAccessMode::SharedRead),
-        ("write", WorkspaceAccessMode::ExclusiveWrite),
-    ] {
-        let acquire = || registry.acquire_workspace_occupancy(WS_ID, root, "agent-a", mode);
-        assert!(acquire()?.is_none(), "{mode:?}");
-        assert!(acquire()?.is_none(), "{mode:?}");
-        assert!(
-            registry
-                .active_workspace_occupancies_for_root(root)?
-                .is_empty(),
-            "{mode:?}: no legacy rows written"
-        );
-    }
-    Ok(())
-}
+    let target = CheckoutFenceTarget::from_root_id(ROOT_ID);
 
-#[test]
-fn cleanup_lease_blocks_new_occupancy_until_released() {
-    let (_home, registry) = test_registry();
-
-    let lease = registry.acquire_workspace_cleanup_lease(ROOT_ID).unwrap();
+    let lease = registry
+        .reserve_real_reference_cleanup_lease(&target, |_| Ok(()))
+        .unwrap();
     let error = registry
-        .acquire_workspace_occupancy(
-            WS_ID,
-            ROOT_ID,
-            "agent-a",
-            WorkspaceAccessMode::ExclusiveWrite,
-        )
-        .unwrap_err();
+        .enter_checkout_admission(&target)
+        .err()
+        .expect("cleanup lease must block checkout admission");
     assert!(error.to_string().contains("is being removed"));
 
     drop(lease);
-    assert!(registry
-        .acquire_workspace_occupancy(
-            WS_ID,
-            ROOT_ID,
-            "agent-a",
-            WorkspaceAccessMode::ExclusiveWrite,
-        )
-        .unwrap()
-        .is_none());
+    let admission = registry.enter_checkout_admission(&target).unwrap();
+    drop(admission);
+
+    // Explicit legacy unversioned deletion cleanup lease still blocks admission.
+    let legacy_lease = registry.acquire_workspace_cleanup_lease(ROOT_ID).unwrap();
+    let error = registry
+        .enter_checkout_admission(&target)
+        .err()
+        .expect("legacy cleanup lease must block checkout admission");
+    assert!(error.to_string().contains("is being removed"));
+    drop(legacy_lease);
+    assert!(registry.enter_checkout_admission(&target).is_ok());
 }
 
 #[test]
@@ -247,86 +215,8 @@ fn cleanup_lease_rejects_any_active_occupancy() {
     let error = registry
         .acquire_workspace_cleanup_lease(ROOT_ID)
         .err()
-        .expect("active occupancy should block cleanup lease");
+        .expect("active occupancy should block legacy unversioned cleanup lease");
     assert!(error.to_string().contains("still has active occupancy"));
-}
-
-#[test]
-fn task_worktree_handoff_requires_the_exact_occupancy_and_reserves_the_root() {
-    let (_home, registry) = test_registry();
-    let original = seed_legacy_occupancy(
-        &registry,
-        "occ_legacy_handoff",
-        ROOT_ID,
-        "child",
-        WorkspaceAccessMode::ExclusiveWrite,
-        None,
-    );
-    let mut stale = original.clone();
-    stale.occupancy_id = "different-occupancy".to_owned();
-    assert!(registry
-        .reserve_workspace_cleanup_lease(ROOT_ID, Some(&stale), || {
-            panic!("a stale snapshot must not reach the handoff")
-        })
-        .is_err());
-    assert!(registry
-        .reserve_workspace_cleanup_lease(ROOT_ID, Some(&original), || {
-            anyhow::bail!("durable handoff rejected")
-        })
-        .is_err());
-    let lease = registry
-        .reserve_workspace_cleanup_lease(ROOT_ID, Some(&original), || {
-            let mut released = original.clone();
-            released.released_at = Some(chrono::Utc::now());
-            registry
-                .inner
-                .host_storage
-                .runtime_db()?
-                .expect("runtime_db")
-                .workspace_occupancies()
-                .upsert(&released)?;
-            Ok(())
-        })
-        .unwrap();
-    assert!(registry
-        .acquire_workspace_occupancy(WS_ID, ROOT_ID, "other", WorkspaceAccessMode::SharedRead)
-        .is_err());
-    drop(lease);
-    assert!(registry
-        .acquire_workspace_occupancy(WS_ID, ROOT_ID, "other", WorkspaceAccessMode::SharedRead)
-        .is_ok());
-}
-
-#[test]
-fn release_marks_occupancy_once_and_removes_it_from_active_list() -> Result<()> {
-    // #5844 cutover: release_workspace_occupancy is a non-writing no-op that
-    // leaves pre-existing legacy rows untouched (neither mutated nor deleted).
-    let (_home, registry) = test_registry();
-    let seeded = seed_legacy_occupancy(
-        &registry,
-        "occ_legacy_keep",
-        ROOT_ID,
-        "agent-a",
-        WorkspaceAccessMode::SharedRead,
-        None,
-    );
-    assert!(registry
-        .release_workspace_occupancy(&seeded.occupancy_id)?
-        .is_none());
-    let active = registry.active_workspace_occupancies_for_root(ROOT_ID)?;
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].occupancy_id, seeded.occupancy_id);
-    assert!(active[0].released_at.is_none());
-    Ok(())
-}
-
-#[test]
-fn release_nonexistent_id_returns_none() {
-    let (_home, registry) = test_registry();
-    let result = registry
-        .release_workspace_occupancy("occ_nonexistent")
-        .unwrap();
-    assert!(result.is_none());
 }
 
 // ── active_workspace_occupancies_for_root ──

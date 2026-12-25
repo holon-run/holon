@@ -11,8 +11,7 @@ use crate::types::{
     AgentLifecycleHint, AgentListEntry, AgentModelState, AgentPostureProjection,
     AgentTokenUsageSummary, BriefKind, ChildAgentBlockedReason, ChildAgentObservabilitySnapshot,
     ChildAgentPhase, CompletionReportState, ExecutionRootEntry, TaskRecord, TaskStatus, TokenUsage,
-    WaitingReason, WorkItemRecord, WorkItemState, WorkspaceOccupancyRecord,
-    WorkspaceProjectionMetadata, WorktreeSession,
+    WaitingReason, WorkItemRecord, WorkItemState, WorkspaceProjectionMetadata, WorktreeSession,
 };
 
 pub struct LightweightAgentStateProjection {
@@ -1002,14 +1001,7 @@ impl RuntimeHandle {
             .into_iter()
             .map(crate::types::WaitConditionSummary::from)
             .collect();
-        let (
-            execution,
-            loaded_agents_md,
-            skills,
-            active_workspace_occupancy,
-            active_children,
-            recent_operator_notifications,
-        ) = tokio::join!(
+        let (execution, loaded_agents_md, skills, active_children, recent_operator_notifications) = tokio::join!(
             async {
                 let workspace = self.workspace_view_from_state(&agent)?;
                 let execution = workspace::build_effective_execution(
@@ -1026,20 +1018,6 @@ impl RuntimeHandle {
             },
             async { Ok::<_, anyhow::Error>(resources.skills().clone()) },
             async {
-                if let (Some(bridge), Some(entry)) = (
-                    self.inner.host_bridge.as_ref(),
-                    agent.active_workspace_entry.as_ref(),
-                ) {
-                    if let Some(occupancy_id) = entry.occupancy_id.as_deref() {
-                        bridge.workspace_occupancy_by_id(occupancy_id)
-                    } else {
-                        Ok(None)
-                    }
-                } else {
-                    Ok(None)
-                }
-            },
-            async {
                 if let Some(bridge) = self.inner.host_bridge.as_ref() {
                     bridge.child_summaries(&agent.id).await
                 } else {
@@ -1051,7 +1029,6 @@ impl RuntimeHandle {
         let execution = execution?;
         let loaded_agents_md = loaded_agents_md?;
         let skills = skills?;
-        let active_workspace_occupancy = active_workspace_occupancy?;
         let active_children = active_children?;
         let recent_operator_notifications = recent_operator_notifications?;
         let token_usage = AgentTokenUsageSummary {
@@ -1073,7 +1050,7 @@ impl RuntimeHandle {
             token_usage,
             closure,
             execution,
-            active_workspace_occupancy,
+            active_workspace_occupancy: None,
             loaded_agents_md,
             skills,
             active_children,
@@ -1521,43 +1498,6 @@ impl RuntimeHandle {
         Ok(model_state)
     }
 
-    /// Acquire exclusive or shared occupancy for a workspace execution root.
-    /// In bridge mode this delegates to the shared `RuntimeRegistry`; in
-    /// standalone mode occupancy tracking is unavailable so it returns `None`.
-    async fn acquire_workspace_occupancy(
-        &self,
-        workspace_id: &str,
-        execution_root_id: &str,
-        holder_agent_id: &str,
-        access_mode: WorkspaceAccessMode,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        match self.inner.host_bridge.as_ref() {
-            Some(bridge) => {
-                bridge
-                    .acquire_workspace_occupancy(
-                        workspace_id,
-                        execution_root_id,
-                        holder_agent_id,
-                        access_mode,
-                    )
-                    .await
-            }
-            None => Ok(None),
-        }
-    }
-
-    /// Release a previously acquired workspace occupancy.
-    /// In standalone mode this is a no-op returning `None`.
-    async fn release_workspace_occupancy(
-        &self,
-        occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        match self.inner.host_bridge.as_ref() {
-            Some(bridge) => bridge.release_workspace_occupancy(occupancy_id).await,
-            None => Ok(None),
-        }
-    }
-
     pub async fn attach_workspace(&self, workspace: &WorkspaceEntry) -> Result<()> {
         let _admission = self.execution_admission_lease()?;
         // Workspace cleanup is a mutation concern. Keep GET projections read-only while
@@ -1868,10 +1808,6 @@ impl RuntimeHandle {
             WorkspaceProjectionKind::CanonicalRoot,
             &execution_root,
         )?;
-        let previous_occupancy_id = state
-            .active_workspace_entry
-            .as_ref()
-            .and_then(|entry| entry.occupancy_id.clone());
         let entry = ActiveWorkspaceEntry {
             workspace_id: workspace.workspace_id.clone(),
             workspace_anchor: workspace.workspace_anchor.clone(),
@@ -1913,9 +1849,6 @@ impl RuntimeHandle {
             guard.state.projection_dispatch_block = None;
             guard.state.projection_recovery_notice = None;
             guard.persist_state(&self.inner.storage).await?;
-        }
-        if let Some(occupancy_id) = previous_occupancy_id.as_deref() {
-            let _ = self.release_workspace_occupancy(occupancy_id).await?;
         }
         let state = self.agent_state().await?;
         self.sync_effective_skill_roots_for_state(&state).await?;
@@ -1965,7 +1898,7 @@ impl RuntimeHandle {
         guard.state.worktree_session = worktree_session;
         if let Err(error) = guard.persist_state(&self.inner.storage).await {
             // Finish only the acknowledged candidate; unknown SQL keeps both
-            // the publication fence and its filesystem/occupancy resources.
+            // the publication fence and its filesystem resources.
             if !matches!(Box::pin(guard.reconcile_known_commit()).await, Ok(true)) {
                 return Err(error);
             }
@@ -2002,7 +1935,6 @@ impl RuntimeHandle {
         explicit_project_switch: bool,
     ) -> Result<()> {
         let _admission = self.execution_admission_lease()?;
-        let agent_id = self.agent_id().await?;
         let existing_state = self.agent_state().await?;
         anyhow::ensure!(
             existing_state.projection_recovery_pause.is_none() || explicit_project_switch,
@@ -2106,14 +2038,6 @@ impl RuntimeHandle {
                 removed_at: None,
             })?;
         }
-        let occupancy = self
-            .acquire_workspace_occupancy(
-                &workspace.workspace_id,
-                &execution_root_id,
-                &agent_id,
-                access_mode,
-            )
-            .await?;
         let entry = ActiveWorkspaceEntry {
             workspace_id: workspace.workspace_id.clone(),
             workspace_anchor: workspace.workspace_anchor.clone(),
@@ -2122,14 +2046,9 @@ impl RuntimeHandle {
             projection_kind,
             access_mode,
             cwd: selected_cwd.clone(),
-            occupancy_id: occupancy.as_ref().map(|record| record.occupancy_id.clone()),
+            occupancy_id: None,
             projection_metadata,
         };
-        let previous_occupancy_id = existing_state
-            .active_workspace_entry
-            .as_ref()
-            .and_then(|existing_entry| existing_entry.occupancy_id.clone());
-        let new_occupancy_id = entry.occupancy_id.clone();
         let created_worktree = worktree_session.is_some();
 
         // Register the execution root in the durable registry so that
@@ -2171,24 +2090,12 @@ impl RuntimeHandle {
             {
                 return Err(error);
             }
-            if let Some(occupancy_id) = new_occupancy_id.as_deref() {
-                if previous_occupancy_id.as_deref() != Some(occupancy_id) {
-                    let _ = self.release_workspace_occupancy(occupancy_id).await;
-                }
-            }
             if created_worktree {
                 let _ = self
                     .rollback_unactivated_worktree(workspace, &execution_root_id)
                     .await;
             }
             return Err(error);
-        }
-        if let Some(previous_occupancy_id) = previous_occupancy_id.as_deref() {
-            if new_occupancy_id.as_deref() != Some(previous_occupancy_id) {
-                let _ = self
-                    .release_workspace_occupancy(previous_occupancy_id)
-                    .await?;
-            }
         }
         let state = self.agent_state().await?;
         self.sync_effective_skill_roots_for_state(&state).await?;
@@ -2280,7 +2187,6 @@ impl RuntimeHandle {
         execution_root_id: String,
         explicit_project_switch: bool,
     ) -> Result<()> {
-        let agent_id = self.agent_id().await?;
         let existing_state = self.agent_state().await?;
         anyhow::ensure!(
             existing_state.projection_recovery_pause.is_none() || explicit_project_switch,
@@ -2341,14 +2247,6 @@ impl RuntimeHandle {
                 "execution root {execution_root_id} is removed or has a pending removal"
             );
         }
-        let occupancy = self
-            .acquire_workspace_occupancy(
-                &workspace.workspace_id,
-                &execution_root_id,
-                &agent_id,
-                access_mode,
-            )
-            .await?;
         let entry = ActiveWorkspaceEntry {
             workspace_id: workspace.workspace_id.clone(),
             workspace_anchor: workspace.workspace_anchor.clone(),
@@ -2357,18 +2255,13 @@ impl RuntimeHandle {
             projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
             access_mode,
             cwd: selected_cwd.clone(),
-            occupancy_id: occupancy.as_ref().map(|record| record.occupancy_id.clone()),
+            occupancy_id: None,
             projection_metadata: Some(WorkspaceProjectionMetadata::ExistingGitWorktree(
                 crate::types::ExistingGitWorktreeProjectionMetadata {
                     worktree_root: execution_root.clone(),
                 },
             )),
         };
-        let previous_occupancy_id = existing_state
-            .active_workspace_entry
-            .as_ref()
-            .and_then(|existing_entry| existing_entry.occupancy_id.clone());
-        let new_occupancy_id = entry.occupancy_id.clone();
 
         // Register the execution root in the durable registry.
         if let Err(error) = execution_root_repo.upsert(&ExecutionRootEntry {
@@ -2399,26 +2292,7 @@ impl RuntimeHandle {
             .persist_workspace_activation(&entry, None, explicit_project_switch)
             .await;
         drop(_checkout_admission);
-        if let Err(error) = write_result {
-            if crate::runtime_db::persistence_certainty(&error)
-                != Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
-            {
-                return Err(error);
-            }
-            if let Some(occupancy_id) = new_occupancy_id.as_deref() {
-                if previous_occupancy_id.as_deref() != Some(occupancy_id) {
-                    let _ = self.release_workspace_occupancy(occupancy_id).await;
-                }
-            }
-            return Err(error);
-        }
-        if let Some(previous_occupancy_id) = previous_occupancy_id.as_deref() {
-            if new_occupancy_id.as_deref() != Some(previous_occupancy_id) {
-                let _ = self
-                    .release_workspace_occupancy(previous_occupancy_id)
-                    .await?;
-            }
-        }
+        write_result?;
         let state = self.agent_state().await?;
         self.sync_effective_skill_roots_for_state(&state).await?;
         self.append_original_audit_event(AuditEvent::legacy(

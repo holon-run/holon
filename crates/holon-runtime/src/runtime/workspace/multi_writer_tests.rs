@@ -841,3 +841,487 @@ async fn online_exclusivity_requests_and_unnegotiated_use_workspace_reject_befor
     );
     host.shutdown().await.unwrap();
 }
+
+/// #5845 acceptance test: under all three upgrade fixtures for the retired
+/// `workspace_occupancies` table (empty, stale active rows, and abnormal/corrupt
+/// rows), every live runtime decision is identical, schema version is untouched,
+/// restart performs no backfill, and historical diagnostic reads either decode
+/// cleanly or fail locally without disrupting live paths.
+#[tokio::test]
+async fn three_upgrade_fixtures_yield_consistent_decisions_preserve_schema_and_never_backfill() {
+    #[derive(Clone, Copy, Debug)]
+    enum UpgradeFixtureKind {
+        Empty,
+        Stale,
+        Abnormal,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct LiveDecisionSummary {
+        summary_has_legacy_occupancy: bool,
+        concurrent_writer_count: usize,
+        idle_blocker: Option<String>,
+        execution_blocker: Option<String>,
+        stop_status: AgentStatus,
+        start_status: AgentStatus,
+        recovery_applied: bool,
+        reconcile_preview_outcome: holon_domain::WorkspaceReconcileOutcome,
+        reconcile_apply_outcome: holon_domain::WorkspaceReconcileOutcome,
+        reconcile_released_occupancy_count: usize,
+        deleted_status: holon_domain::AgentRegistryStatus,
+        schema_version_before: i64,
+        schema_version_after_restart: i64,
+    }
+
+    let mut summaries = Vec::new();
+    for kind in [
+        UpgradeFixtureKind::Empty,
+        UpgradeFixtureKind::Stale,
+        UpgradeFixtureKind::Abnormal,
+    ] {
+        let home = tempdir().unwrap();
+        let workspace_dir = tempdir().unwrap();
+        let repo = workspace_dir.path().join("repo");
+        init_git_repo(&repo);
+        let config = host_config(home.path());
+        let host = new_host(config.clone());
+
+        let schema_version_before = sqlite_user_version(host.runtime_db());
+        let table_exists: bool = host
+            .runtime_db()
+            .with_read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_occupancies')",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(
+            table_exists,
+            "{kind:?}: workspace_occupancies DDL must remain intact"
+        );
+
+        let ws = host.ensure_workspace_entry(repo.clone()).unwrap();
+        host.create_named_agent("writer-a", None).await.unwrap();
+        host.create_named_agent("writer-b", None).await.unwrap();
+        host.create_named_agent("reconcile-victim", None)
+            .await
+            .unwrap();
+        let writer_a = host.get_public_agent("writer-a").await.unwrap();
+        let writer_b = host.get_public_agent("writer-b").await.unwrap();
+        let victim = host.get_public_agent("reconcile-victim").await.unwrap();
+
+        for rt in [&writer_a, &writer_b, &victim] {
+            rt.attach_workspace(&ws).await.unwrap();
+        }
+        let shared_wt = writer_a
+            .create_worktree_for_workspace(
+                &ws.workspace_id,
+                "shared-5845",
+                "HEAD",
+                Some("shared-wt-5845"),
+                true,
+                ExistingWorktreePolicy::Reuse,
+                None,
+            )
+            .await
+            .unwrap();
+        let shared_root_id = shared_wt
+            .execution_root_id
+            .clone()
+            .expect("shared execution_root_id");
+
+        // Create a second worktree on disk, then remove it externally via git so
+        // reconciliation exercises double-absence archival under all 3 fixtures.
+        let absent_wt = victim
+            .create_worktree_for_workspace(
+                &ws.workspace_id,
+                "absent-5845",
+                "HEAD",
+                Some("absent-wt-5845"),
+                false,
+                ExistingWorktreePolicy::Reuse,
+                None,
+            )
+            .await
+            .unwrap();
+        let absent_root_id = absent_wt
+            .execution_root_id
+            .clone()
+            .expect("absent execution_root_id");
+        let remove_out = Command::new("git")
+            .args([
+                "worktree",
+                "remove",
+                absent_wt
+                    .worktree_path
+                    .as_ref()
+                    .expect("absent worktree path")
+                    .to_str()
+                    .unwrap(),
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            remove_out.status.success(),
+            "{kind:?}: git worktree remove failed: {}",
+            String::from_utf8_lossy(&remove_out.stderr)
+        );
+
+        // Seed a missing worktree registration for projection recovery.
+        let missing_root_path = workspace_dir.path().join("missing-recovery-wt");
+        let missing_root_id = format!(
+            "git_worktree_root:{}:{}",
+            ws.workspace_id,
+            missing_root_path.display()
+        );
+        host.runtime_db()
+            .execution_root_entries()
+            .upsert(&crate::types::ExecutionRootEntry {
+                execution_root_id: missing_root_id.clone(),
+                workspace_id: ws.workspace_id.clone(),
+                filesystem_path: missing_root_path.clone(),
+                root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+                worktree: None,
+                created_at: Utc::now(),
+                removed_at: None,
+            })
+            .unwrap();
+
+        // Seed the per-fixture `workspace_occupancies` rows and simulate an
+        // upgraded active_workspace_entry carrying a legacy occupancy_id on victim.
+        let legacy_occ_id = match kind {
+            UpgradeFixtureKind::Empty => None,
+            UpgradeFixtureKind::Stale => {
+                for (occ_id, root_id, holder) in [
+                    ("occ-stale-shared-a", shared_root_id.as_str(), "writer-a"),
+                    (
+                        "occ-stale-shared-foreign",
+                        shared_root_id.as_str(),
+                        "ghost-holder",
+                    ),
+                    (
+                        "occ-stale-absent",
+                        absent_root_id.as_str(),
+                        "reconcile-victim",
+                    ),
+                    (
+                        "occ-stale-missing",
+                        missing_root_id.as_str(),
+                        "reconcile-victim",
+                    ),
+                ] {
+                    host.runtime_db()
+                        .workspace_occupancies()
+                        .upsert(&WorkspaceOccupancyRecord {
+                            occupancy_id: occ_id.into(),
+                            execution_root_id: root_id.into(),
+                            workspace_id: ws.workspace_id.clone(),
+                            holder_agent_id: holder.into(),
+                            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+                            acquired_at: Utc::now(),
+                            released_at: None,
+                        })
+                        .unwrap();
+                }
+                Some("occ-stale-missing".to_string())
+            }
+            UpgradeFixtureKind::Abnormal => {
+                host.runtime_db()
+                    .transaction(|tx| {
+                        // Undecodable JSON payload row
+                        tx.execute(
+                            "INSERT INTO workspace_occupancies \
+                             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json) \
+                             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', '2026-01-01T00:00:00Z', NULL, '{corrupt-json')",
+                            rusqlite::params![
+                                "occ-corrupt-1",
+                                &shared_root_id,
+                                &ws.workspace_id,
+                                "writer-a"
+                            ],
+                        )?;
+                        // Mismatched column vs payload + impossible released_at drift
+                        tx.execute(
+                            "INSERT INTO workspace_occupancies \
+                             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json) \
+                             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', '2026-01-01T00:00:00Z', NULL, ?5)",
+                            rusqlite::params![
+                                "occ-mismatched-2",
+                                &absent_root_id,
+                                &ws.workspace_id,
+                                "reconcile-victim",
+                                serde_json::json!({
+                                    "occupancy_id": "occ-other",
+                                    "execution_root_id": "root-wrong",
+                                    "workspace_id": "ws-wrong",
+                                    "holder_agent_id": "other-agent",
+                                    "access_mode": "exclusive_write",
+                                    "acquired_at": "2026-01-01T00:00:00Z",
+                                    "released_at": "2026-01-02T00:00:00Z"
+                                })
+                                .to_string()
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                Some("occ-corrupt-1".to_string())
+            }
+        };
+
+        let before_raw = snapshot_workspace_occupancies(host.runtime_db());
+
+        // 1. Live summary & concurrent write admission across both writers.
+        let summary_a = writer_a.agent_summary().await.unwrap();
+        let summary_has_legacy_occupancy = summary_a.active_workspace_occupancy.is_some();
+        writer_b
+            .switch_workspace_with_access(
+                WorkspaceSwitchTarget::ExecutionRootId(shared_root_id.clone()),
+                None,
+                WorkspaceSwitchAccessRequest {
+                    intent: Some(WorkspaceUsageIntent::Write),
+                    exclusive: Some(false),
+                    legacy_access_mode: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let state_b = writer_b.workspace_state_result().await.unwrap();
+        assert!(state_b.occupancies.is_empty());
+        let shared_usage = state_b
+            .usage
+            .iter()
+            .find(|u| u.execution_root_id.as_deref() == Some(shared_root_id.as_str()))
+            .expect("shared root usage view present");
+        let concurrent_writer_count = shared_usage
+            .holders
+            .iter()
+            .filter(|h| h.intent == WorkspaceUsageIntent::Write)
+            .count();
+
+        // 2. Idle retirement / execution blocker check (must NOT block on stale/corrupt occupancy).
+        let (execution_blocker, idle_blocker) = host
+            .runtime_db()
+            .transaction(|tx| {
+                Ok((
+                    crate::runtime_db::reclamation::execution_blocker_tx(tx, "writer-a")?,
+                    crate::runtime_db::reclamation::idle_blocker_tx(tx, "writer-a")?,
+                ))
+            })
+            .unwrap();
+
+        // 3. Control Stop & Start on writer-a after simulating a pre-#5844
+        //    upgraded DB state carrying a legacy occupancy_id on disk (reopened
+        //    cleanly across host restart so resident publication matches SQLite).
+        drop(writer_a);
+        drop(writer_b);
+        drop(victim);
+        host.shutdown().await.unwrap();
+        drop(host);
+        let host = new_host(config.clone());
+        if let Some(occ_id) = legacy_occ_id.as_deref() {
+            host.runtime_db()
+                .transaction(|tx| {
+                    let mut st = host
+                        .runtime_db()
+                        .agent_states()
+                        .latest("writer-a")?
+                        .unwrap();
+                    if let Some(entry) = st.active_workspace_entry.as_mut() {
+                        entry.occupancy_id = Some(occ_id.to_string());
+                    }
+                    crate::runtime_db::evidence::upsert_agent_state_tx(tx, &st)
+                })
+                .unwrap();
+        }
+        let writer_a = host.get_public_agent("writer-a").await.unwrap();
+        // Live summary on upgraded entry with legacy occupancy_id still succeeds.
+        assert!(writer_a
+            .agent_summary()
+            .await
+            .unwrap()
+            .active_workspace_occupancy
+            .is_none());
+        writer_a.control(ControlAction::Stop).await.unwrap();
+        let stop_status = writer_a.agent_state().await.unwrap().status;
+        writer_a.control(ControlAction::Start).await.unwrap();
+        let start_status = writer_a.agent_state().await.unwrap().status;
+
+        // 4. Projection recovery for missing worktree on victim.
+        let mut recovery_state = AgentState::new("reconcile-victim");
+        recovery_state.status = AgentStatus::AwakeIdle;
+        recovery_state.attached_workspaces = vec![
+            agent_home_workspace_id("reconcile-victim"),
+            ws.workspace_id.clone(),
+        ];
+        recovery_state.active_workspace_entry = Some(ActiveWorkspaceEntry {
+            workspace_id: ws.workspace_id.clone(),
+            workspace_anchor: repo.clone(),
+            execution_root_id: missing_root_id.clone(),
+            execution_root: missing_root_path.clone(),
+            projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+            cwd: missing_root_path.clone(),
+            occupancy_id: legacy_occ_id.clone(),
+            projection_metadata: None,
+        });
+        host.runtime_db()
+            .transaction(|tx| {
+                crate::runtime_db::evidence::upsert_agent_state_tx(tx, &recovery_state)
+            })
+            .unwrap();
+        let recovery_commit = host
+            .runtime_db()
+            .commit_projection_recovery(
+                &crate::runtime_db::projection_recovery::ProjectionRecoveryCommand {
+                    agent_id: "reconcile-victim".into(),
+                    expected_incarnation: None,
+                    expected_agent_state: Box::new(recovery_state),
+                    old_execution_root_id: missing_root_id.clone(),
+                    data_dir: host.config().data_dir.clone(),
+                    unavailable_reason: Some("directory_missing".into()),
+                    audit_event: crate::types::AuditEvent::legacy(
+                        "projection_recovered_to_agent_home",
+                        json!({}),
+                    ),
+                },
+            )
+            .unwrap();
+        let recovery_applied = recovery_commit.applied;
+
+        // 5. Reconciliation preview + apply on the double-absent worktree.
+        let preview = host
+            .reconcile_workspace_roots(ws.workspace_id.clone(), false, "op".into())
+            .await
+            .unwrap();
+        let reconcile_preview_outcome = preview
+            .roots
+            .iter()
+            .find(|r| r.execution_root_id == absent_root_id)
+            .expect("absent root in preview")
+            .outcome;
+        let applied = host
+            .reconcile_workspace_roots(ws.workspace_id.clone(), true, "op".into())
+            .await
+            .unwrap();
+        let applied_item = applied
+            .roots
+            .iter()
+            .find(|r| r.execution_root_id == absent_root_id)
+            .expect("absent root in apply");
+        let reconcile_apply_outcome = applied_item.outcome;
+        let reconcile_released_occupancy_count = applied_item.released_occupancy_ids.len();
+
+        // Verify zero mutations to `workspace_occupancies` across admission,
+        // summary, usage view, idle blocker, Stop/Start, projection recovery,
+        // and reconciliation preview + apply.
+        assert_eq!(
+            snapshot_workspace_occupancies(host.runtime_db()),
+            before_raw,
+            "{kind:?}: live workspace/control/recovery/reconciliation operations must not mutate or backfill workspace_occupancies"
+        );
+
+        // Historical diagnostic read before deletion: readable for Empty/Stale,
+        // localized decode error for Abnormal.
+        match kind {
+            UpgradeFixtureKind::Empty => {
+                assert!(host.workspace_occupancies().unwrap().is_empty());
+            }
+            UpgradeFixtureKind::Stale => {
+                assert_eq!(host.workspace_occupancies().unwrap().len(), 4);
+            }
+            UpgradeFixtureKind::Abnormal => {
+                assert!(
+                    host.workspace_occupancies().is_err(),
+                    "corrupt legacy occupancy row should surface localized decode error on diagnostic read"
+                );
+            }
+        }
+
+        // 6. Normal Policy v2 deletion of reconcile-victim succeeds across all 3 fixtures
+        //    (purging only the deleted holder's own rows while preserving peers' rows).
+        let (_, del_job, _) = host
+            .begin_public_agent_deletion("reconcile-victim", false, "operator")
+            .await
+            .unwrap();
+        host.execute_deletion_job(del_job).await.unwrap();
+        let deleted_status = host
+            .agent_identity_record("reconcile-victim")
+            .unwrap()
+            .unwrap()
+            .status;
+
+        let expected_after_delete: Vec<_> = before_raw
+            .iter()
+            .filter(|row| row.3 != "reconcile-victim")
+            .cloned()
+            .collect();
+        assert_eq!(
+            snapshot_workspace_occupancies(host.runtime_db()),
+            expected_after_delete,
+            "{kind:?}: deletion must preserve unrelated holders' legacy rows without backfill"
+        );
+        host.shutdown().await.unwrap();
+
+        // 7. Restart must not backfill or alter schema version.
+        let restarted = new_host(config);
+        let schema_version_after_restart = sqlite_user_version(restarted.runtime_db());
+        assert_eq!(
+            snapshot_workspace_occupancies(restarted.runtime_db()),
+            expected_after_delete,
+            "{kind:?}: restart must not backfill or mutate workspace_occupancies"
+        );
+        restarted.shutdown().await.unwrap();
+
+        summaries.push((
+            kind,
+            LiveDecisionSummary {
+                summary_has_legacy_occupancy,
+                concurrent_writer_count,
+                idle_blocker,
+                execution_blocker,
+                stop_status,
+                start_status,
+                recovery_applied,
+                reconcile_preview_outcome,
+                reconcile_apply_outcome,
+                reconcile_released_occupancy_count,
+                deleted_status,
+                schema_version_before,
+                schema_version_after_restart,
+            },
+        ));
+    }
+
+    assert_eq!(summaries[0].1, summaries[1].1, "Empty vs Stale diverged");
+    assert_eq!(summaries[0].1, summaries[2].1, "Empty vs Abnormal diverged");
+    let baseline = &summaries[0].1;
+    assert!(!baseline.summary_has_legacy_occupancy);
+    assert_eq!(baseline.concurrent_writer_count, 2);
+    assert_eq!(baseline.idle_blocker, None);
+    assert_eq!(baseline.execution_blocker, None);
+    assert_eq!(baseline.stop_status, AgentStatus::Stopped);
+    assert_eq!(baseline.start_status, AgentStatus::AwakeIdle);
+    assert!(baseline.recovery_applied);
+    assert_eq!(
+        baseline.reconcile_preview_outcome,
+        holon_domain::WorkspaceReconcileOutcome::Eligible
+    );
+    assert_eq!(
+        baseline.reconcile_apply_outcome,
+        holon_domain::WorkspaceReconcileOutcome::Archived
+    );
+    assert_eq!(baseline.reconcile_released_occupancy_count, 0);
+    assert_eq!(
+        baseline.deleted_status,
+        holon_domain::AgentRegistryStatus::Deleted
+    );
+    assert_eq!(
+        baseline.schema_version_before,
+        baseline.schema_version_after_restart
+    );
+}
