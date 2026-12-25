@@ -565,15 +565,24 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         .as_ref()
         .and_then(|detail| detail["worktree"]["registration"]["execution_root_id"].as_str())
         .context("original task worktree registration")?;
-    let original_occupancy = host
-        .workspace_occupancies()?
-        .into_iter()
-        .find(|entry| {
-            entry.execution_root_id == root_id
-                && entry.holder_agent_id == child.agent_id
-                && entry.released_at.is_none()
-        })
-        .context("original child worktree occupancy")?;
+    let child_state_before = host
+        .runtime_db()
+        .agent_states()
+        .latest(&child.agent_id)?
+        .context("original child state")?;
+    let active_before = child_state_before
+        .active_workspace_entry
+        .as_ref()
+        .context("original child active workspace entry")?;
+    assert_eq!(active_before.execution_root_id, root_id);
+    assert!(
+        active_before.occupancy_id.is_none(),
+        "#5844: child worktree activation must not write legacy occupancy_id"
+    );
+    assert!(
+        host.workspace_occupancies()?.is_empty(),
+        "#5844: workspace_occupancies table must remain unwritten"
+    );
     let incarnation = ready_agent_summary(&runtime).await?.identity.incarnation;
     assert!(expected_worktree.exists());
     assert!(!git(
@@ -731,15 +740,22 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
     } else {
         assert!(after_stop.revision > before_stop.revision);
     }
-    let settled_occupancy = host
-        .workspace_occupancies()?
-        .into_iter()
-        .find(|entry| entry.occupancy_id == original_occupancy.occupancy_id)
-        .context("original child worktree occupancy after Stop")?;
+    assert!(
+        host.workspace_occupancies()?.is_empty(),
+        "#5844: task stop must not write or mutate legacy workspace_occupancies rows"
+    );
+    let child_state_after = host
+        .runtime_db()
+        .agent_states()
+        .latest(&child.agent_id)?
+        .context("child state after Stop")?;
+    let still_selects_root = child_state_after
+        .active_workspace_entry
+        .as_ref()
+        .is_some_and(|entry| entry.execution_root_id == root_id);
     assert_eq!(
-        settled_occupancy.released_at.is_some(),
-        !deleted_before_stop,
-        "only the Stop that retired and drained the original child may release its occupancy"
+        still_selects_root, deleted_before_stop,
+        "only the Stop that retired and drained the original child may clear its active worktree selection"
     );
 
     let audit_head = runtime.storage().latest_event_seq()?.unwrap_or(0);
