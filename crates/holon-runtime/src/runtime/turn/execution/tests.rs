@@ -2096,6 +2096,22 @@ async fn pre_send_compaction_isolates_temporary_tail_cap_preserves_reactive_cap_
         );
         assert!(counted_eval.has_measured_calibration());
         assert_eq!(counted_eval.reliable_positive_delta_tokens(), 6_200);
+
+        let extreme_mock_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            44_000,
+            6_500,
+            8_450,
+            "unknown_tokenizer_text_margin",
+            None,
+            &ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+                input_tokens: 60_855,
+                source: ProviderInputTokenCountSource::LlamaCppTokenize,
+                template_applied: true,
+            }),
+        );
+        assert_eq!(extreme_mock_eval.reliable_positive_delta_tokens(), 6_500);
     }
 
     // 2. Direct pre-send Stage 2 (`strict_constraints` temporary `Some(1)`):
