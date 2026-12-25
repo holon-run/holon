@@ -150,6 +150,9 @@ pub(crate) fn ensure_tree_admission_for_root_tx(
                                 OR json_array_length(s.payload_json, '$.attached_workspaces') > 0
                                 OR json_extract(s.payload_json, '$.active_workspace_entry') IS NOT NULL
                                 OR json_extract(s.payload_json, '$.worktree_session') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.current_run_id') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.current_turn_id') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.current_execution_binding') IS NOT NULL
                               )
                         )",
                         rusqlite::params![agent_id],

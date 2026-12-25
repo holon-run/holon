@@ -2098,36 +2098,42 @@ async fn handoff_5843_explain_query_plan_and_unrelated_history_read_volume_invar
 
         // 1. Assert EXPLAIN QUERY PLAN for EVERY handoff query uses SEARCH/INDEX
         //    and NEVER performs `SCAN execution_root_entries`, `SCAN workspace_occupancies`,
-        //    `SCAN tasks`, or `SCAN agent_states`. Also measure FullscanStep and VmStep!
+        //    `SCAN tasks`, or `SCAN agent_states`. Uses the exact SQL constants
+        //    shared with `handoff.rs` so query drift is caught automatically.
+        use crate::runtime_db::agent_deletion_cleanup::handoff::{
+            HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER, HANDOFF_SQL_AGENT_STATE_BY_PK,
+            HANDOFF_SQL_CHILD_TASKS_BY_CHILD, HANDOFF_SQL_OWNED_TASKS_BY_OWNER,
+            HANDOFF_SQL_ROOTS_BY_PK_SET, HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET,
+        };
         let queries: [(&str, &str, Vec<&str>); 6] = [
             (
                 "agent_states_pk",
-                "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+                HANDOFF_SQL_AGENT_STATE_BY_PK,
                 vec![target.agent_id.as_str()],
             ),
             (
                 "tasks_owner_idx",
-                "SELECT task_id, identity_incarnation, payload_json FROM tasks WHERE owner_agent_id = ?1 ORDER BY task_id",
+                HANDOFF_SQL_OWNED_TASKS_BY_OWNER,
                 vec![target.agent_id.as_str()],
             ),
             (
                 "tasks_child_idx",
-                "SELECT task_id, payload_json FROM tasks WHERE child_agent_id = ?1 ORDER BY task_id",
+                HANDOFF_SQL_CHILD_TASKS_BY_CHILD,
                 vec![target.agent_id.as_str()],
             ),
             (
                 "occupancies_holder_idx",
-                "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json FROM workspace_occupancies WHERE holder_agent_id = ?1 AND released_at IS NULL ORDER BY occupancy_id",
+                HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER,
                 vec![target.agent_id.as_str()],
             ),
             (
                 "roots_pk",
-                "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json FROM execution_root_entries WHERE execution_root_id IN (SELECT value FROM json_each(?1)) ORDER BY execution_root_id",
+                HANDOFF_SQL_ROOTS_BY_PK_SET,
                 vec![r#"["wt-target-eqp"]"#],
             ),
             (
                 "roots_workspace_idx",
-                "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json FROM execution_root_entries WHERE workspace_id IN (SELECT value FROM json_each(?1)) ORDER BY execution_root_id",
+                HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET,
                 vec![r#"["ws-target-eqp"]"#],
             ),
         ];

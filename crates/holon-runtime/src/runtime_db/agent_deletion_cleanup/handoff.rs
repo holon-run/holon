@@ -19,6 +19,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) const REGISTRATION_CONFLICT_RETAINED_REASON: &str = "registration_conflict_retained";
+
+pub(crate) const HANDOFF_SQL_AGENT_STATE_BY_PK: &str =
+    "SELECT payload_json FROM agent_states WHERE agent_id = ?1";
+pub(crate) const HANDOFF_SQL_OWNED_TASKS_BY_OWNER: &str =
+    "SELECT task_id, identity_incarnation, payload_json
+ FROM tasks
+ WHERE owner_agent_id = ?1
+ ORDER BY task_id";
+pub(crate) const HANDOFF_SQL_CHILD_TASKS_BY_CHILD: &str = "SELECT task_id, payload_json
+ FROM tasks
+ WHERE child_agent_id = ?1
+ ORDER BY task_id";
+pub(crate) const HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER: &str =
+    "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json
+ FROM workspace_occupancies
+ WHERE holder_agent_id = ?1 AND released_at IS NULL
+ ORDER BY occupancy_id";
+pub(crate) const HANDOFF_SQL_ROOTS_BY_PK_SET: &str =
+    "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
+ FROM execution_root_entries
+ WHERE execution_root_id IN (SELECT value FROM json_each(?1))
+ ORDER BY execution_root_id";
+pub(crate) const HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET: &str =
+    "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
+ FROM execution_root_entries
+ WHERE workspace_id IN (SELECT value FROM json_each(?1))
+ ORDER BY execution_root_id";
 pub(crate) const LEGACY_DELETION_HANDOFF_POLICY_VERSION: u32 = 1;
 pub(crate) const CURRENT_DELETION_HANDOFF_POLICY_VERSION: u32 = 2;
 
@@ -808,7 +835,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
 
     // 1. Target current bindings and still-effective workspace grants (`agent_states` PK).
     let state = {
-        let mut stmt = tx.prepare("SELECT payload_json FROM agent_states WHERE agent_id = ?1")?;
+        let mut stmt = tx.prepare(HANDOFF_SQL_AGENT_STATE_BY_PK)?;
         let mut rows = stmt
             .query_map([agent], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -885,12 +912,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
     //    Verifies target owns no nonterminal tasks and discovers any task-referenced
     //    execution roots for this incarnation without scanning unrelated agents.
     {
-        let mut owned_stmt = tx.prepare(
-            "SELECT task_id, identity_incarnation, payload_json
-             FROM tasks
-             WHERE owner_agent_id = ?1
-             ORDER BY task_id",
-        )?;
+        let mut owned_stmt = tx.prepare(HANDOFF_SQL_OWNED_TASKS_BY_OWNER)?;
         let mut owned_rows = owned_stmt.query([agent])?;
         while let Some(row) = owned_rows.next()? {
             let task_id: String = row.get(0)?;
@@ -965,12 +987,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
             }
         }
 
-        let mut child_stmt = tx.prepare(
-            "SELECT task_id, payload_json
-             FROM tasks
-             WHERE child_agent_id = ?1
-             ORDER BY task_id",
-        )?;
+        let mut child_stmt = tx.prepare(HANDOFF_SQL_CHILD_TASKS_BY_CHILD)?;
         let mut child_rows = child_stmt.query([agent])?;
         while let Some(row) = child_rows.next()? {
             let task_id: String = row.get(0)?;
@@ -1166,12 +1183,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
         // `idx_workspace_occupancies_holder`. Historical released rows are NOT
         // decoded, and stale/mismatched/prior-incarnation rows NEVER veto handoff
         // or grant ownership/association.
-        let mut select = tx.prepare(
-            "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json
-             FROM workspace_occupancies
-             WHERE holder_agent_id = ?1 AND released_at IS NULL
-             ORDER BY occupancy_id",
-        )?;
+        let mut select = tx.prepare(HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER)?;
         let mut rows = select.query([agent])?;
         while let Some(row) = rows.next()? {
             let col_occ_id: String = row.get(0)?;
@@ -1235,12 +1247,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
         let mut by_id: BTreeMap<String, RawRootRow> = BTreeMap::new();
         if !known_root_ids.is_empty() {
             let ids_json = serde_json::to_string(&known_root_ids)?;
-            let mut select = tx.prepare(
-                "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
-                 FROM execution_root_entries
-                 WHERE execution_root_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY execution_root_id",
-            )?;
+            let mut select = tx.prepare(HANDOFF_SQL_ROOTS_BY_PK_SET)?;
             let rows = select.query_map([ids_json], |r| {
                 Ok(RawRootRow {
                     col_id: r.get(0)?,
@@ -1258,12 +1265,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
         }
         if !scoped_workspace_ids.is_empty() {
             let ws_json = serde_json::to_string(&scoped_workspace_ids)?;
-            let mut select = tx.prepare(
-                "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
-                 FROM execution_root_entries
-                 WHERE workspace_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY execution_root_id",
-            )?;
+            let mut select = tx.prepare(HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET)?;
             let rows = select.query_map([ws_json], |r| {
                 Ok(RawRootRow {
                     col_id: r.get(0)?,
