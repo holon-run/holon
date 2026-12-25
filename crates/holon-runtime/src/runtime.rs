@@ -3291,6 +3291,28 @@ fn is_work_command_lane_conflict(error: &anyhow::Error) -> bool {
     })
 }
 
+fn is_input_evidence_not_prepared(error: &anyhow::Error) -> bool {
+    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(InputEvidenceSnapshotError::NotPreparedYet { .. })
+        )
+    })
+}
+
+fn preserve_input_evidence_not_prepared_context(
+    primary: anyhow::Error,
+    secondary: anyhow::Error,
+    context_prefix: &str,
+) -> anyhow::Error {
+    if !is_input_evidence_not_prepared(&secondary) && is_input_evidence_not_prepared(&primary) {
+        primary.context(format!("{context_prefix} ({secondary:#})"))
+    } else {
+        secondary.context(format!("{context_prefix} after: {primary}"))
+    }
+}
+
 fn input_evidence_preparation_settlement_reason(error: &anyhow::Error) -> Option<&'static str> {
     use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
     error.chain().find_map(
@@ -7124,32 +7146,72 @@ impl RuntimeHandle {
         {
             return Ok(TerminalSettlementReadback::Committed);
         }
+        let mut open_attempt_unbound_without_turn = false;
         let open_attempt_matches = execution_witness.is_some_and(|witness| {
             durable_execution.as_ref().is_some_and(|state| {
-                state
-                    .attempts
-                    .get(&witness.attempt_id)
-                    .is_some_and(|attempt| {
-                        attempt.state
-                            == crate::domain::execution_protocol::ExecutionAttemptState::Open
-                            && attempt.turn_id.as_deref()
-                                == Some(transition.terminal.turn_id.as_str())
-                            && attempt.terminal_outcome_id.is_none()
-                            && witness.expected_outcome.as_ref().is_none_or(|expected| {
-                                !state.outcomes.contains_key(&expected.outcome_id)
-                            })
-                    })
+                let mut competing_attempts = state.attempts.values().filter(|attempt| {
+                    attempt.turn_id.as_deref() == Some(transition.terminal.turn_id.as_str())
+                        || (attempt.source_message_id.as_deref()
+                            == Some(record.message_id.as_str())
+                            && attempt.state
+                                == crate::domain::execution_protocol::ExecutionAttemptState::Open)
+                });
+                let Some(attempt) = competing_attempts.next() else {
+                    return false;
+                };
+                if competing_attempts.next().is_some() {
+                    return false;
+                }
+                let turn_unsettled = match attempt.turn_id.as_deref() {
+                    Some(bound_turn_id) => {
+                        bound_turn_id == transition.terminal.turn_id
+                            && durable_turn
+                                .as_ref()
+                                .is_some_and(|turn| turn.terminal.is_none())
+                    }
+                    None => match durable_turn.as_ref() {
+                        Some(turn) => {
+                            turn.terminal.is_none()
+                                && turn
+                                    .trigger
+                                    .as_ref()
+                                    .and_then(|trigger| trigger.message_id.as_deref())
+                                    == Some(record.message_id.as_str())
+                        }
+                        None => {
+                            open_attempt_unbound_without_turn = true;
+                            true
+                        }
+                    },
+                };
+                attempt.attempt_id == witness.attempt_id
+                    && attempt.state
+                        == crate::domain::execution_protocol::ExecutionAttemptState::Open
+                    && attempt.source_message_id.as_deref() == Some(record.message_id.as_str())
+                    && attempt.terminal_outcome_id.is_none()
+                    && turn_unsettled
+                    && witness
+                        .expected_outcome
+                        .as_ref()
+                        .is_none_or(|expected| !state.outcomes.contains_key(&expected.outcome_id))
             })
         });
         if durable_queue
             .as_ref()
             .is_some_and(|queue| queue.status == QueueEntryStatus::Dequeued)
-            && durable_turn
-                .as_ref()
-                .is_some_and(|turn| turn.terminal.is_none())
             && open_attempt_matches
         {
-            return Ok(TerminalSettlementReadback::NotCommitted);
+            if !open_attempt_unbound_without_turn
+                || !self.inner.runtime_db.read_for_preparation(|tx| {
+                    crate::runtime_db::transitions::TerminalSettlementFence::has_open_turn_for_message_tx(
+                        tx,
+                        &record.agent_id,
+                        &record.message_id,
+                    )
+                })?
+            {
+                return Ok(TerminalSettlementReadback::NotCommitted);
+            }
         }
         Ok(TerminalSettlementReadback::Ambiguous)
     }
@@ -7402,31 +7464,41 @@ impl RuntimeHandle {
                 || (!materialization_failed
                     && terminal_transition.terminal.kind != TurnTerminalKind::Completed))
         {
-            self.commit_queue_terminal_settlement_with_evidence(
-                record,
-                audit_events,
-                true,
-                Some(terminal_transition),
-                agent_update,
-                transcript_entries,
-                brief_evidence,
-                None,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to retry confirmed-uncommitted {:?} terminal settlement after: {error}",
-                    terminal_transition.terminal.kind
+            if let Err(retry_error) = self
+                .commit_queue_terminal_settlement_with_evidence(
+                    record,
+                    audit_events,
+                    true,
+                    Some(terminal_transition),
+                    agent_update,
+                    transcript_entries,
+                    brief_evidence,
+                    None,
                 )
-            })?;
+                .await
+            {
+                return Err(preserve_input_evidence_not_prepared_context(
+                    error,
+                    retry_error,
+                    &format!(
+                        "failed to retry confirmed-uncommitted {:?} terminal settlement",
+                        terminal_transition.terminal.kind
+                    ),
+                ));
+            }
             return Ok(TerminalSettlementDisposition::Intended);
         }
 
-        let fence = capture_fence(false).await.with_context(|| {
-            format!(
-                "terminal settlement abort was not authorized by durable evidence after: {error}"
-            )
-        })?;
+        let fence = match capture_fence(false).await {
+            Ok(fence) => fence,
+            Err(fence_error) => {
+                return Err(preserve_input_evidence_not_prepared_context(
+                    error,
+                    fence_error,
+                    "terminal settlement abort was not authorized by durable evidence",
+                ));
+            }
+        };
 
         let message_id = record.message_id.clone();
         let failure_summary = Self::summarize_runtime_failure_error(&error);
@@ -7466,7 +7538,7 @@ impl RuntimeHandle {
                 daemon_pid: Some(std::process::id()),
             }),
         };
-        let applied = Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
+        let applied = match Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
             QueueEntryRecord {
                 status: QueueEntryStatus::Aborted,
                 updated_at: Utc::now(),
@@ -7505,9 +7577,16 @@ impl RuntimeHandle {
             Some(Box::new(fence)),
         ))
         .await
-        .with_context(|| {
-            format!("failed to commit fenced terminal settlement abort after: {error}")
-        })?;
+        {
+            Ok(applied) => applied,
+            Err(abort_error) => {
+                return Err(preserve_input_evidence_not_prepared_context(
+                    error,
+                    abort_error,
+                    "failed to commit fenced terminal settlement abort",
+                ));
+            }
+        };
         anyhow::ensure!(applied, "fenced terminal settlement abort did not apply");
         Ok(TerminalSettlementDisposition::AbortedFallback)
     }

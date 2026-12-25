@@ -149,3 +149,640 @@ async fn claimed_message_processing_start_failure_settles_without_a_started_turn
         result
     }).await
 }
+
+fn channel_event_without_turn_id(text: &str) -> MessageEnvelope {
+    MessageEnvelope::new(
+        "default",
+        MessageKind::ChannelEvent,
+        MessageOrigin::Channel {
+            channel_id: "test-channel".into(),
+            sender_id: Some("tester".into()),
+        },
+        AuthorityClass::ExternalEvidence,
+        Priority::Normal,
+        MessageBody::Text { text: text.into() },
+    )
+}
+
+#[tokio::test]
+async fn prebinding_unbound_open_attempt_readback_and_fence_agreement() -> Result<()> {
+    use crate::domain::execution_protocol::{
+        ExecutionAttempt, ExecutionAttemptState, ExecutionOutcome, ExecutionOutcomeRecord,
+        WorkItemOutcome,
+    };
+    use crate::runtime::{
+        scheduler_executor, terminal_execution_open_attempt_id,
+        terminal_execution_settlement_witness, turn::TurnTerminalTransition,
+        TerminalSettlementReadback,
+    };
+    use crate::runtime_db::repositories::upsert_turn_record_tx;
+    use crate::runtime_db::transitions::TerminalSettlementFence;
+    use crate::types::{QueueEntryRecord, TurnNoBriefReason, TurnRecord, TurnTriggerSummary};
+
+    for turn_persisted in [false, true] {
+        let home = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "default",
+            home.path().to_owned(),
+            workspace.path().to_owned(),
+            String::new(),
+            Arc::new(CountingProvider {
+                calls: Mutex::new(0),
+                reply: "unused",
+            }),
+            "default".into(),
+            context_config(),
+        )?;
+        let source = runtime
+            .enqueue(channel_event_without_turn_id(
+                "prebinding readback and fence check",
+            ))
+            .await?;
+
+        let scheduler_executor::RunLoopPoll::Message(mut scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await?
+        else {
+            anyhow::bail!("expected claimed channel event");
+        };
+        let db = &runtime.inner.runtime_db;
+        let dequeued = db
+            .queue_entries()
+            .latest(&source.id)?
+            .context("claimed queue entry missing")?;
+        ensure!(dequeued.status == QueueEntryStatus::Dequeued);
+
+        let attempt_id = terminal_execution_open_attempt_id(db, &dequeued)?
+            .context("claimed message must have an open attempt")?;
+        db.transaction(|tx| {
+            let payload: String = tx.query_row(
+                "SELECT json_remove(payload_json, '$.turn_id') FROM messages WHERE message_id = ?1",
+                [&source.id],
+                |row| row.get(0),
+            )?;
+            let hash = crate::runtime_db::evidence::content_hash(&payload);
+            tx.execute(
+                "UPDATE messages
+                 SET turn_id = NULL, payload_json = ?1, content_hash = ?2
+                 WHERE message_id = ?3",
+                rusqlite::params![payload, hash, source.id],
+            )?;
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET payload_json = json_remove(payload_json, '$.turn_id')
+                 WHERE attempt_id = ?1",
+                [&attempt_id],
+            )?;
+            Ok(())
+        })?;
+        scheduled.message.turn_id = None;
+        if turn_persisted {
+            runtime
+                .begin_dispatch_turn(
+                    &scheduled.message,
+                    None,
+                    None,
+                    scheduled
+                        .dispatch_plan
+                        .execution_admission_provenance
+                        .clone(),
+                    &scheduled.dispatch_plan.prior_closure,
+                )
+                .await?;
+        }
+        super::support::finish_claimed_test_run(&runtime).await;
+        let execution_before = db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")?
+            .context("execution protocol must be initialized")?;
+        let attempt_before = &execution_before.attempts[&attempt_id];
+        ensure!(attempt_before.state == ExecutionAttemptState::Open);
+        ensure!(attempt_before.turn_id.is_none());
+        ensure!(attempt_before.terminal_outcome_id.is_none());
+
+        let terminal = runtime
+            .build_turn_interrupted_record("input_evidence_not_prepared", None, 1)
+            .await;
+        {
+            let mut request = crate::runtime::resident_work::WorkCaptureRequest::current();
+            request.include_live = false;
+            request.nonopen_limit = 0;
+            request.required_turn_ids.insert(terminal.turn_id.clone());
+            let mut mutation = runtime.begin_mutation().await?;
+            mutation.prepare_owner_work_request(&request).await?;
+        }
+        let turn_record = runtime.build_turn_record(&terminal).await?;
+        let transition = TurnTerminalTransition {
+            terminal: terminal.clone(),
+            turn_record,
+            prepared_work_item_completion: None,
+            prepared_wait_for: None,
+            provider_recovery_message: None,
+            terminal_tool_executions: Vec::new(),
+        };
+        let interrupted_record = QueueEntryRecord {
+            status: QueueEntryStatus::Interrupted,
+            updated_at: chrono::Utc::now(),
+            ..dequeued.clone()
+        };
+        let witness = terminal_execution_settlement_witness(
+            runtime.storage(),
+            db,
+            &interrupted_record,
+            &transition,
+        )?
+        .context("open attempt should materialize interruption witness")?;
+
+        ensure!(
+            runtime.terminal_settlement_readback(
+                &interrupted_record,
+                &transition,
+                Some(&witness),
+            )? == TerminalSettlementReadback::NotCommitted,
+            "turn_persisted={turn_persisted}: unbound open attempt must read back as NotCommitted"
+        );
+        let fence = TerminalSettlementFence::capture(
+            db,
+            &interrupted_record,
+            &terminal.turn_id,
+            Some(&attempt_id),
+            None,
+        )?;
+
+        // Competing mutations must be rejected by both readback and fence capture.
+        let original_attempt_payload: String = db.transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT payload_json FROM execution_protocol_attempts WHERE attempt_id = ?1",
+                [&attempt_id],
+                |row| row.get(0),
+            )?)
+        })?;
+
+        // 1. Competing terminal attempt already referencing the same turn_id.
+        let competing_id = format!("{attempt_id}:competing-turn");
+        let competing_outcome_id = format!("outcome:competing:{attempt_id}");
+        let competing = ExecutionAttempt {
+            attempt_id: competing_id.clone(),
+            state: ExecutionAttemptState::Interrupted,
+            turn_id: Some(terminal.turn_id.clone()),
+            terminal_outcome_id: Some(competing_outcome_id.clone()),
+            terminal_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..attempt_before.clone()
+        };
+        let competing_outcome = ExecutionOutcomeRecord {
+            outcome_id: competing_outcome_id.clone(),
+            attempt_id: competing_id.clone(),
+            outcome: ExecutionOutcome::WorkItem(WorkItemOutcome::Interrupted {
+                reason: "prior_interrupted".into(),
+            }),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO execution_protocol_attempts (
+                     agent_id, attempt_id, lifecycle_state, source_identity_json,
+                     source_generation, recovery_of_attempt_id, terminal_outcome_id, payload_json
+                 )
+                 VALUES ('default', ?1, 'interrupted', ?2, ?3, NULL, ?4, ?5)",
+                rusqlite::params![
+                    competing_id,
+                    serde_json::to_string(&competing.source.identity)?,
+                    competing.source.generation,
+                    competing_outcome_id,
+                    serde_json::to_string(&competing)?
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO execution_protocol_outcomes (agent_id, outcome_id, attempt_id, payload_json)
+                 VALUES ('default', ?1, ?2, ?3)",
+                rusqlite::params![
+                    competing_outcome_id,
+                    competing_id,
+                    serde_json::to_string(&competing_outcome)?
+                ],
+            )?;
+            Ok(())
+        })?;
+        ensure!(
+            runtime.terminal_settlement_readback(
+                &interrupted_record,
+                &transition,
+                Some(&witness),
+            )? == TerminalSettlementReadback::Ambiguous
+        );
+        ensure!(TerminalSettlementFence::capture(
+            db,
+            &interrupted_record,
+            &terminal.turn_id,
+            Some(&attempt_id),
+            None,
+        )
+        .is_err());
+        db.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM execution_protocol_outcomes WHERE outcome_id = ?1",
+                [&competing_outcome_id],
+            )?;
+            tx.execute(
+                "DELETE FROM execution_protocol_attempts WHERE attempt_id = ?1",
+                [&competing_id],
+            )?;
+            Ok(())
+        })?;
+
+        // 2. Open attempt bound to a different turn_id.
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET payload_json = json_set(payload_json, '$.turn_id', 'other-turn-id')
+                 WHERE attempt_id = ?1",
+                [&attempt_id],
+            )?;
+            Ok(())
+        })?;
+        ensure!(
+            runtime.terminal_settlement_readback(
+                &interrupted_record,
+                &transition,
+                Some(&witness),
+            )? == TerminalSettlementReadback::Ambiguous
+        );
+        ensure!(TerminalSettlementFence::capture(
+            db,
+            &interrupted_record,
+            &terminal.turn_id,
+            Some(&attempt_id),
+            None,
+        )
+        .is_err());
+
+        // 3. Open attempt already carrying a terminal_outcome_id is rejected
+        //    (invalid execution state cannot be accepted as NotCommitted or fenced).
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET terminal_outcome_id = 'outcome:existing',
+                     payload_json = json_set(?1, '$.terminal_outcome_id', 'outcome:existing')
+                 WHERE attempt_id = ?2",
+                rusqlite::params![original_attempt_payload, attempt_id],
+            )?;
+            Ok(())
+        })?;
+        ensure!(runtime
+            .terminal_settlement_readback(&interrupted_record, &transition, Some(&witness))
+            .is_err());
+        ensure!(TerminalSettlementFence::capture(
+            db,
+            &interrupted_record,
+            &terminal.turn_id,
+            Some(&attempt_id),
+            None,
+        )
+        .is_err());
+
+        // Restore clean protocol state.
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET terminal_outcome_id = NULL, payload_json = ?1
+                 WHERE attempt_id = ?2",
+                rusqlite::params![original_attempt_payload, attempt_id],
+            )?;
+            Ok(())
+        })?;
+
+        // 4. When turn was not persisted yet, an unrelated open Turn for the same
+        //    message must fail both readback and fence validation.
+        if !turn_persisted {
+            let mut other_open_turn = TurnRecord::new("default", "other-open-turn", 1);
+            other_open_turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+            db.transaction(|tx| upsert_turn_record_tx(tx, &other_open_turn))?;
+            ensure!(
+                runtime.terminal_settlement_readback(
+                    &interrupted_record,
+                    &transition,
+                    Some(&witness),
+                )? == TerminalSettlementReadback::Ambiguous
+            );
+            ensure!(TerminalSettlementFence::capture(
+                db,
+                &interrupted_record,
+                &terminal.turn_id,
+                Some(&attempt_id),
+                None,
+            )
+            .is_err());
+
+            // The previously captured pre-binding fence must also reject settlement
+            // once durable Turn state has changed.
+            let mut abort_terminal = terminal.clone();
+            abort_terminal.kind = TurnTerminalKind::Aborted;
+            abort_terminal.reason = Some("terminal_settlement_failed".into());
+            abort_terminal.no_brief_reason = Some(TurnNoBriefReason::Aborted);
+            let mut abort_turn = transition.turn_record.try_clone()?;
+            abort_turn.set_terminal(&abort_terminal)?;
+            let abort_transition = TurnTerminalTransition {
+                terminal: abort_terminal,
+                turn_record: abort_turn,
+                prepared_work_item_completion: None,
+                prepared_wait_for: None,
+                provider_recovery_message: None,
+                terminal_tool_executions: Vec::new(),
+            };
+            let abort_record = QueueEntryRecord {
+                status: QueueEntryStatus::Aborted,
+                updated_at: chrono::Utc::now(),
+                ..dequeued.clone()
+            };
+            let err = Box::pin(
+                runtime.commit_queue_terminal_settlement_with_evidence_inner(
+                    abort_record,
+                    Vec::new(),
+                    true,
+                    Some(&abort_transition),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(Box::new(fence)),
+                ),
+            )
+            .await
+            .unwrap_err();
+            ensure!(
+                format!("{err:#}").contains("terminal settlement"),
+                "expected fence rejection, got: {err:#}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryable_classification(
+) -> Result<()> {
+    use crate::domain::execution_protocol::ExecutionAttemptState;
+    use crate::runtime::{
+        scheduler_executor, terminal_execution_open_attempt_id, turn::TurnTerminalTransition,
+        TerminalSettlementDisposition, TerminalSettlementReadback, TerminalSettlementStep,
+    };
+    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
+    use crate::runtime_error::{describe_runtime_error, RuntimeErrorDomain};
+    use crate::types::QueueEntryRecord;
+
+    for turn_persisted in [false, true] {
+        let home = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "default",
+            home.path().to_owned(),
+            workspace.path().to_owned(),
+            String::new(),
+            Arc::new(CountingProvider {
+                calls: Mutex::new(0),
+                reply: "unused",
+            }),
+            "default".into(),
+            context_config(),
+        )?;
+        let source = runtime
+            .enqueue(channel_event_without_turn_id(
+                "unprepared resident input domain regression",
+            ))
+            .await?;
+        let scheduler_executor::RunLoopPoll::Message(mut scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await?
+        else {
+            anyhow::bail!("expected claimed external event");
+        };
+        let original_run_id = scheduled
+            .running_state
+            .current_run_id
+            .clone()
+            .context("claimed message must have a run_id")?;
+        let db = &runtime.inner.runtime_db;
+        let dequeued = db
+            .queue_entries()
+            .latest(&source.id)?
+            .context("claimed queue entry missing")?;
+        let attempt_id =
+            terminal_execution_open_attempt_id(db, &dequeued)?.context("open attempt missing")?;
+        db.transaction(|tx| {
+            let payload: String = tx.query_row(
+                "SELECT json_remove(payload_json, '$.turn_id') FROM messages WHERE message_id = ?1",
+                [&source.id],
+                |row| row.get(0),
+            )?;
+            let hash = crate::runtime_db::evidence::content_hash(&payload);
+            tx.execute(
+                "UPDATE messages
+                 SET turn_id = NULL, payload_json = ?1, content_hash = ?2
+                 WHERE message_id = ?3",
+                rusqlite::params![payload, hash, source.id],
+            )?;
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET payload_json = json_remove(payload_json, '$.turn_id')
+                 WHERE attempt_id = ?1",
+                [&attempt_id],
+            )?;
+            Ok(())
+        })?;
+        scheduled.message.turn_id = None;
+        if turn_persisted {
+            runtime
+                .begin_dispatch_turn(
+                    &scheduled.message,
+                    None,
+                    None,
+                    scheduled
+                        .dispatch_plan
+                        .execution_admission_provenance
+                        .clone(),
+                    &scheduled.dispatch_plan.prior_closure,
+                )
+                .await?;
+        }
+        super::support::finish_claimed_test_run(&runtime).await;
+        let execution_before = db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")?
+            .context("execution protocol missing")?;
+        ensure!(execution_before.attempts[&attempt_id].turn_id.is_none());
+
+        // Simulate resident input domain being unprepared when message processing
+        // and terminal interruption settlement execute.
+        let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+            agent_id: "default".into(),
+            identity_incarnation: runtime.inner.identity_incarnation,
+        };
+        {
+            let mut mutation = runtime.begin_mutation().await?;
+            mutation.unprepare_input_evidence_fixture().await?;
+        }
+
+        let processing_err = anyhow::Error::new(InputEvidenceSnapshotError::NotPreparedYet {
+            scope: scope.clone(),
+            detail: "resident input domain",
+        });
+        *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
+        let settlement_err = runtime
+            .finish_scheduled_message_processing(
+                &scheduled.message,
+                &original_run_id,
+                std::time::Instant::now(),
+                Err(processing_err),
+            )
+            .await
+            .expect_err("unprepared resident input domain should bubble retryable error");
+
+        let trace = runtime
+            .inner
+            .terminal_settlement_trace
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_default();
+        ensure!(
+            trace.contains(&TerminalSettlementStep::Readback(
+                TerminalSettlementReadback::NotCommitted
+            )),
+            "turn_persisted={turn_persisted}: expected NotCommitted readback, got trace={trace:?}"
+        );
+        ensure!(
+            !trace.contains(&TerminalSettlementStep::Readback(
+                TerminalSettlementReadback::Ambiguous
+            )),
+            "turn_persisted={turn_persisted}: must not misclassify pre-binding attempt as Ambiguous: trace={trace:?}"
+        );
+
+        let desc = describe_runtime_error(&settlement_err);
+        ensure!(
+            desc.domain == RuntimeErrorDomain::Runtime
+                && desc.code == "input_evidence_not_prepared"
+                && desc.retryable,
+            "turn_persisted={turn_persisted}: expected retryable input_evidence_not_prepared, got {desc:?}"
+        );
+        ensure!(
+            db.queue_entries()
+                .latest(&source.id)?
+                .is_some_and(|entry| entry.status == QueueEntryStatus::Dequeued),
+            "unsettled entry must remain Dequeued for bounded recovery"
+        );
+
+        // Even if a competing turn binding forces Ambiguous readback and causes
+        // TerminalSettlementFence::capture to refuse abort authorization, the
+        // bubbled error must still preserve retryable InputEvidenceNotPrepared.
+        let terminal = runtime
+            .build_turn_interrupted_record("input_evidence_not_prepared", None, 1)
+            .await;
+        {
+            let mut request = crate::runtime::resident_work::WorkCaptureRequest::current();
+            request.include_live = false;
+            request.nonopen_limit = 0;
+            request.required_turn_ids.insert(terminal.turn_id.clone());
+            let mut mutation = runtime.begin_mutation().await?;
+            mutation.prepare_owner_work_request(&request).await?;
+        }
+        let turn_record = runtime.build_turn_record(&terminal).await?;
+        let transition = TurnTerminalTransition {
+            terminal,
+            turn_record,
+            prepared_work_item_completion: None,
+            prepared_wait_for: None,
+            provider_recovery_message: None,
+            terminal_tool_executions: Vec::new(),
+        };
+        let interrupted_record = QueueEntryRecord {
+            status: QueueEntryStatus::Interrupted,
+            updated_at: chrono::Utc::now(),
+            ..dequeued.clone()
+        };
+        let original_attempt_payload: String = db.transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT payload_json FROM execution_protocol_attempts WHERE attempt_id = ?1",
+                [&attempt_id],
+                |row| row.get(0),
+            )?)
+        })?;
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET payload_json = json_set(payload_json, '$.turn_id', 'other-turn-id')
+                 WHERE attempt_id = ?1",
+                [&attempt_id],
+            )?;
+            Ok(())
+        })?;
+
+        let fence_refused_err = runtime
+            .commit_queue_terminal_settlement_resilient(
+                interrupted_record.clone(),
+                Vec::new(),
+                &transition,
+                None,
+                Vec::new(),
+                Vec::new(),
+                1,
+            )
+            .await
+            .expect_err("conflicting turn binding with unprepared input domain must fail");
+        let fence_desc = describe_runtime_error(&fence_refused_err);
+        ensure!(
+            fence_desc.domain == RuntimeErrorDomain::Runtime
+                && fence_desc.code == "input_evidence_not_prepared"
+                && fence_desc.retryable,
+            "fence refusal after NotPreparedYet must keep retryable classification, got {fence_desc:?}"
+        );
+
+        // Once the clean unbound attempt is restored and resident input domain is
+        // prepared again, interrupted terminal settlement completes cleanly.
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE execution_protocol_attempts
+                 SET payload_json = ?1
+                 WHERE attempt_id = ?2",
+                rusqlite::params![original_attempt_payload, attempt_id],
+            )?;
+            Ok(())
+        })?;
+        {
+            use crate::runtime::resident_input_evidence::{
+                InputEvidenceFamily as Family, InputEvidenceKey as Key,
+            };
+            let mut mutation = runtime.begin_mutation().await?;
+            mutation
+                .prepare_owner_inputs(
+                    std::collections::BTreeSet::from([Key::new(Family::Message, &source.id)]),
+                    Default::default(),
+                )
+                .await?;
+        }
+        let disposition = runtime
+            .commit_queue_terminal_settlement_resilient(
+                interrupted_record,
+                Vec::new(),
+                &transition,
+                None,
+                Vec::new(),
+                Vec::new(),
+                1,
+            )
+            .await?;
+        ensure!(disposition == TerminalSettlementDisposition::Intended);
+        ensure!(db
+            .queue_entries()
+            .latest(&source.id)?
+            .is_some_and(|entry| entry.status == QueueEntryStatus::Interrupted));
+        let execution_after = db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")?
+            .context("execution protocol missing after settlement")?;
+        ensure!(execution_after.attempts[&attempt_id].state == ExecutionAttemptState::Interrupted);
+    }
+    Ok(())
+}

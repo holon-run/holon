@@ -67,7 +67,9 @@ mod task_stop_result;
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct TerminalSettlementFence {
     queue: QueueEntryRecord,
-    turn: TurnRecord,
+    turn_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<TurnRecord>,
     attempt: Option<crate::domain::execution_protocol::ExecutionAttempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_command: Option<Box<ToolExecutionRecord>>,
@@ -76,6 +78,25 @@ pub(crate) struct TerminalSettlementFence {
 }
 
 impl TerminalSettlementFence {
+    pub(crate) fn has_open_turn_for_message_tx(
+        tx: &Transaction<'_>,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<bool> {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM turn_records
+                WHERE agent_id = ?1
+                  AND (trigger_message_id = ?2
+                       OR json_extract(payload_json, '$.trigger.message_id') = ?2)
+                  AND json_type(payload_json, '$.terminal') IS NOT 'object'
+            )",
+            params![agent_id, message_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
     pub(crate) fn capture(
         runtime_db: &RuntimeDb,
         record: &QueueEntryRecord,
@@ -107,9 +128,10 @@ impl TerminalSettlementFence {
         let fence = runtime_db.read_for_preparation(|tx| {
             Self::read_tx(tx, record, turn_id, None, Some(&pending.id))
         })?;
+        let turn = fence.turn.as_ref().context("missing command Turn")?;
         anyhow::ensure!(
-            fence.turn.run_id.as_deref() == Some(run_id)
-                && fence.turn.turn_index == pending.turn_index
+            turn.run_id.as_deref() == Some(run_id)
+                && turn.turn_index == pending.turn_index
                 && fence.attempt.as_ref().is_some_and(|attempt| {
                     // Activation attempts may predate run allocation. The linked
                     // Turn above must always carry the exact run.
@@ -134,12 +156,13 @@ impl TerminalSettlementFence {
             self.pending_command.is_some(),
             "operator abort won the terminal settlement fence"
         );
+        let turn = self.turn.as_ref().context("missing command Turn")?;
         let attempt = self.attempt.as_ref().context("missing command attempt")?;
         if self.abort_intent.is_none() {
             self.abort_intent = Some(runtime_db.read_for_preparation(|tx| {
                 crate::runtime_db::current_run_abort::exact_abort_intent_tx(
                     tx,
-                    &self.turn,
+                    turn,
                     &self.queue.message_id,
                     Some(&attempt.attempt_id),
                 )
@@ -162,22 +185,26 @@ impl TerminalSettlementFence {
             |row| row.get(0),
         )?;
         let queue = repositories::decode_queue_entry_payload(&payload)?;
-        let turn = holon_storage::turn::context_turn_by_id_on(tx, Some(&record.agent_id), turn_id)?
-            .context("terminal settlement recovery requires the original Turn")?;
         anyhow::ensure!(
             queue.status == QueueEntryStatus::Dequeued
                 && queue.agent_id == record.agent_id
                 && queue.message_id == record.message_id
                 && queue.created_at == record.created_at
-                && queue.priority == record.priority
-                && turn.terminal.is_none()
-                && turn
-                    .trigger
-                    .as_ref()
-                    .and_then(|trigger| trigger.message_id.as_deref())
-                    == Some(record.message_id.as_str()),
+                && queue.priority == record.priority,
             "terminal settlement source or Turn is no longer unsettled"
         );
+        let turn = holon_storage::turn::context_turn_by_id_on(tx, Some(&record.agent_id), turn_id)?;
+        if let Some(turn) = turn.as_ref() {
+            anyhow::ensure!(
+                turn.terminal.is_none()
+                    && turn
+                        .trigger
+                        .as_ref()
+                        .and_then(|trigger| trigger.message_id.as_deref())
+                        == Some(record.message_id.as_str()),
+                "terminal settlement source or Turn is no longer unsettled"
+            );
+        }
         let protocol =
             execution_protocol_repository::context_execution_protocol_on(tx, &record.agent_id)?;
         let mut attempts = protocol
@@ -202,12 +229,27 @@ impl TerminalSettlementFence {
                 && attempt.is_none_or(|attempt| {
                     attempt.state == ExecutionAttemptState::Open
                         && attempt.terminal_outcome_id.is_none()
-                        && attempt.turn_id.as_deref() == Some(turn_id)
+                        && attempt.turn_id.as_deref().is_none_or(|id| id == turn_id)
                         && attempt.source_message_id.as_deref() == Some(record.message_id.as_str())
                 }),
             "terminal settlement recovery requires no attempt or the exact open attempt"
         );
+        if turn.is_none() {
+            anyhow::ensure!(
+                abort_retry.is_none()
+                    && command_id.is_none()
+                    && attempt.is_some_and(|attempt| attempt.turn_id.is_none()),
+                "terminal settlement recovery requires the original Turn"
+            );
+            anyhow::ensure!(
+                !Self::has_open_turn_for_message_tx(tx, &record.agent_id, &record.message_id)?,
+                "terminal settlement source or Turn is no longer unsettled"
+            );
+        }
         if let Some(retry) = abort_retry {
+            let turn = turn
+                .as_ref()
+                .context("terminal settlement recovery requires the original Turn")?;
             anyhow::ensure!(
                 (attempt.is_none() || command_id.is_some())
                     && record.status == QueueEntryStatus::Aborted
@@ -231,9 +273,12 @@ impl TerminalSettlementFence {
                 abort_retry.is_some() || (command_id.is_some() && attempt.is_some()),
                 "operator-aborted input fenced terminal settlement"
             );
+            let turn = turn
+                .as_ref()
+                .context("terminal settlement recovery requires the original Turn")?;
             Some(crate::runtime_db::current_run_abort::exact_abort_intent_tx(
                 tx,
-                &turn,
+                turn,
                 &record.message_id,
                 attempt.map(|attempt| attempt.attempt_id.as_str()),
             )?)
@@ -242,6 +287,7 @@ impl TerminalSettlementFence {
         };
         Ok(Self {
             queue,
+            turn_id: turn_id.to_owned(),
             turn,
             attempt: attempt.cloned(),
             pending_command: command_id
@@ -263,13 +309,13 @@ impl TerminalSettlementFence {
         anyhow::ensure!(
             command.operation == QueueOperation::Settle
                 && command.turn_record.as_ref().is_some_and(|turn| {
-                    turn.turn_id == self.turn.turn_id && turn.terminal.is_some()
+                    turn.turn_id == self.turn_id && turn.terminal.is_some()
                 })
                 && *self
                     == Self::read_tx(
                         tx,
                         record,
-                        &self.turn.turn_id,
+                        &self.turn_id,
                         self.abort_intent.as_ref().and(command.turn_record.as_ref()),
                         self.pending_command
                             .as_ref()
@@ -1540,10 +1586,13 @@ impl PreparedInputTransition {
             && turn.agent_id == state.id
             && turn.run_id == state.current_run_id
             && turn.turn_index == state.turn_index
-            && turn
-                .terminal
-                .as_ref()
-                .is_some_and(|terminal| terminal.kind == crate::types::TurnTerminalKind::Aborted)
+            && turn.terminal.as_ref().is_some_and(|terminal| {
+                matches!(
+                    terminal.kind,
+                    crate::types::TurnTerminalKind::Aborted
+                        | crate::types::TurnTerminalKind::Interrupted
+                )
+            })
             && matches!(
                 record.status,
                 QueueEntryStatus::Aborted | QueueEntryStatus::Interrupted
