@@ -313,12 +313,19 @@ impl RuntimeHandle {
                             })?,
                     );
                 }
+                // Verify target_cwd as part of execution-root availability only
+                // for the workspace's implicit cwd. Explicit command workdir
+                // overrides are validated by the caller (e.g. `workdir_not_found`)
+                // after the execution root itself is admitted.
+                let target_cwd = requested_workdir
+                    .is_none()
+                    .then(|| resolved_workdir.unwrap_or(active.cwd.as_path()));
                 self.verify_worktree_target_for_execution(
                     workspace.as_ref(),
                     root.as_ref(),
                     Some(active),
                     &state,
-                    resolved_workdir.or(Some(active.cwd.as_path())),
+                    target_cwd,
                 )
                 .await?;
             }
@@ -337,11 +344,14 @@ impl RuntimeHandle {
                     });
                 if targets_active {
                     let workspace = self.workspace_entry_for_use(&active.workspace_id).await?;
+                    let target_cwd = requested_workdir
+                        .is_none()
+                        .then(|| resolved_workdir.unwrap_or(active.cwd.as_path()));
                     self.verify_canonical_target_for_execution(
                         workspace.as_ref(),
                         &active.execution_root_id,
                         &active.execution_root,
-                        resolved_workdir.or(Some(active.cwd.as_path())),
+                        target_cwd,
                     )?;
                 }
             }
@@ -424,12 +434,13 @@ impl RuntimeHandle {
                                 })?,
                         );
                     }
+                    let target_cwd = requested_workdir.is_none().then_some(dir);
                     self.verify_worktree_target_for_execution(
                         workspace.as_ref(),
                         Some(&entry),
                         None,
                         &state,
-                        Some(dir),
+                        target_cwd,
                     )
                     .await?;
                 }
