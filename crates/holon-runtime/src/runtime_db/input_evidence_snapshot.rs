@@ -876,16 +876,7 @@ pub(crate) fn register_committed_input_evidence_tx(
     scope: &InputEvidenceScope,
     records: &[CanonicalInputEvidence],
 ) -> Result<CommittedInputEvidenceDelta> {
-    register_committed_input_evidence_inner_tx(tx, scope, records, None, None, InputWrite::Expand)
-}
-
-pub(crate) fn register_committed_input_evidence_with_mint_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    records: &[CanonicalInputEvidence],
-    mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
-) -> Result<CommittedInputEvidenceDelta> {
-    register_committed_input_evidence_inner_tx(tx, scope, records, None, mint, InputWrite::Expand)
+    register_committed_input_evidence_inner_tx(tx, scope, records, None, InputWrite::Expand)
 }
 
 /// An existing append replays the original SQL readback, not a new evidence write.
@@ -902,7 +893,6 @@ pub(super) fn replay_committed_input_append_tx(
         tx,
         scope,
         std::slice::from_ref(record),
-        None,
         None,
         InputWrite::Replay,
     )
@@ -1087,7 +1077,7 @@ impl ExistingAdmissionInputProof {
         validate_existing_input_evidence_inner_tx(tx, &self.scope, key)
     }
 
-    pub(crate) fn validate_same_tx_minted_key_tx(
+    pub(in crate::runtime_db) fn validate_allowed_key_in_scope_tx(
         &self,
         tx: &Transaction<'_>,
         scope: &InputEvidenceScope,
@@ -1097,10 +1087,6 @@ impl ExistingAdmissionInputProof {
         ensure!(
             self.allowed.contains(key),
             "input is outside the original cleanup footprint"
-        );
-        ensure!(
-            self.derived.contains(key),
-            "cleanup cannot mint a non-derived admission root"
         );
         Ok(())
     }
@@ -1112,31 +1098,7 @@ pub(crate) fn register_committed_cleanup_input_evidence_tx(
     records: &[CanonicalInputEvidence],
     proof: &ExistingAdmissionInputProof,
 ) -> Result<CommittedInputEvidenceDelta> {
-    register_committed_input_evidence_inner_tx(
-        tx,
-        scope,
-        records,
-        Some(proof),
-        None,
-        InputWrite::Expand,
-    )
-}
-
-pub(crate) fn register_committed_cleanup_input_evidence_with_mint_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    records: &[CanonicalInputEvidence],
-    proof: &ExistingAdmissionInputProof,
-    mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
-) -> Result<CommittedInputEvidenceDelta> {
-    register_committed_input_evidence_inner_tx(
-        tx,
-        scope,
-        records,
-        Some(proof),
-        mint,
-        InputWrite::Expand,
-    )
+    register_committed_input_evidence_inner_tx(tx, scope, records, Some(proof), InputWrite::Expand)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1179,7 +1141,6 @@ fn register_committed_input_evidence_inner_tx(
     scope: &InputEvidenceScope,
     records: &[CanonicalInputEvidence],
     cleanup: Option<&ExistingAdmissionInputProof>,
-    mut mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
     write: InputWrite,
 ) -> Result<CommittedInputEvidenceDelta> {
     let replay_append = write == InputWrite::Replay;
@@ -1262,7 +1223,7 @@ fn register_committed_input_evidence_inner_tx(
                 .ok_or_else(|| InputEvidenceSnapshotError::needs_preparation(scope, &key.id))?;
             (revision, true)
         } else {
-            canonical_input::write_with_mint_tx(tx, scope, &key, mint.as_deref_mut())?
+            canonical_input::write_tx(tx, scope, &key)?
         };
         if !was_present
             && matches!(&actual, CanonicalInputEvidence::Turn(turn) if turn.current_work_item_id.is_some())
@@ -1418,8 +1379,8 @@ pub(crate) fn locator_matches_canonical_tx(
 }
 
 /// Validate an existing row before any scoped rewrite or append retry in
-/// white-box fixtures. Production writers enforce ownership directly at the
-/// canonical write boundary via `ScopedInputWriteMint`.
+/// white-box fixtures. Production writers enforce ownership directly in SQL
+/// at the canonical write boundary.
 #[cfg(test)]
 pub(crate) fn validate_existing_input_evidence_tx(
     tx: &Transaction<'_>,
@@ -1481,7 +1442,7 @@ pub(crate) fn require_existing_owned_input_evidence_inner_tx(
     );
     Ok(())
 }
-fn validate_existing_input_evidence_inner_tx(
+pub(in crate::runtime_db) fn validate_existing_input_evidence_inner_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     key: &Key,

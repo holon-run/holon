@@ -6007,17 +6007,15 @@ impl TimerRepository<'_> {
                     &actual,
                 )?),
             ];
-            let mut acknowledgement =
-                super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                    tx,
-                    scope,
-                    TimerFireResult {
-                        message: Some(actual),
-                        ..result
-                    },
-                    &facts,
-                    scoped_writer.mint_mut(),
-                )?;
+            let mut acknowledgement = super::input_evidence_writes::acknowledge_input_evidence_tx(
+                tx,
+                scope,
+                TimerFireResult {
+                    message: Some(actual),
+                    ..result
+                },
+                &facts,
+            )?;
             let actual = super::transitions::agent_state_tx(tx, &scope.agent_id)?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             anyhow::ensure!(
@@ -9597,13 +9595,7 @@ impl TurnRecordRepository<'_> {
             let facts = [
                 super::input_evidence_snapshot::CanonicalInputEvidence::Turn(actual.record.clone()),
             ];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
 }
@@ -9635,13 +9627,7 @@ impl MessageRepository<'_> {
             let actual = committed_message_tx(tx, &record.agent_id, &record.id)?;
             let facts =
                 [super::input_evidence_snapshot::CanonicalInputEvidence::Message(actual.clone())];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
     pub(crate) fn append_with_index_changes_in_scope(
@@ -9665,13 +9651,8 @@ impl MessageRepository<'_> {
             let actual = committed_message_tx(tx, &stored.agent_id, &stored.id)?;
             let fact =
                 super::input_evidence_snapshot::CanonicalInputEvidence::Message(actual.clone());
-            super::input_evidence_writes::acknowledge_input_append_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                fact,
-                inserted,
-                writer.mint_mut(),
+            super::input_evidence_writes::acknowledge_input_append_tx(
+                tx, scope, actual, fact, inserted,
             )
         })
     }
@@ -9696,13 +9677,7 @@ impl TranscriptRepository<'_> {
             let facts = [
                 super::input_evidence_snapshot::CanonicalInputEvidence::Transcript(actual.clone()),
             ];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
     pub(crate) fn append_in_scope(
@@ -9722,13 +9697,8 @@ impl TranscriptRepository<'_> {
             let actual = committed_transcript_tx(tx, &record.agent_id, &record.id)?;
             let fact =
                 super::input_evidence_snapshot::CanonicalInputEvidence::Transcript(actual.clone());
-            super::input_evidence_writes::acknowledge_input_append_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                fact,
-                inserted,
-                writer.mint_mut(),
+            super::input_evidence_writes::acknowledge_input_append_tx(
+                tx, scope, actual, fact, inserted,
             )
         })
     }
@@ -9752,13 +9722,7 @@ impl EvidenceRepository<'_> {
             let actual = committed_message_tx(tx, &record.agent_id, &record.id)?;
             let facts =
                 [super::input_evidence_snapshot::CanonicalInputEvidence::Message(actual.clone())];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
     pub(crate) fn append_transcript_entry_in_scope(
@@ -9779,13 +9743,7 @@ impl EvidenceRepository<'_> {
             let facts = [
                 super::input_evidence_snapshot::CanonicalInputEvidence::Transcript(actual.clone()),
             ];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
     pub(crate) fn append_tool_execution_in_scope(
@@ -9808,13 +9766,7 @@ impl EvidenceRepository<'_> {
             let actual = committed_tool_tx(tx, &record.agent_id, &record.id)?;
             let facts =
                 [super::input_evidence_snapshot::CanonicalInputEvidence::ToolExecution(actual)];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                (),
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, (), &facts)
         })
     }
     pub(crate) fn append_brief_in_scope(
@@ -9836,13 +9788,7 @@ impl EvidenceRepository<'_> {
             let actual = committed_brief_tx(tx, &record.agent_id, &record.id)?;
             let facts =
                 [super::input_evidence_snapshot::CanonicalInputEvidence::Brief(actual.clone())];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
     pub(crate) fn append_brief_with_created_event_in_scope(
@@ -9872,13 +9818,7 @@ impl EvidenceRepository<'_> {
             let facts = [
                 super::input_evidence_snapshot::CanonicalInputEvidence::Brief(actual.brief.clone()),
             ];
-            super::input_evidence_writes::acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                actual,
-                &facts,
-                writer.mint_mut(),
-            )
+            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
         })
     }
 }

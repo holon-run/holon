@@ -209,13 +209,6 @@ impl RuntimeTransitionRepository<'_> {
             .as_ref()
             .is_some_and(|prepared| prepared.has_writes());
         if !applied {
-            for brief in &command.brief_evidence {
-                writer.validate_candidate_before_use(
-                    tx,
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
-                    &brief.id,
-                )?;
-            }
             return Ok(TransitionCommit::default());
         }
         let (execution_protocol, input_evidence_delta) =
@@ -325,14 +318,6 @@ impl RuntimeTransitionRepository<'_> {
             .as_ref()
             .is_some_and(|prepared| prepared.has_writes());
         if !applied {
-            let mut writer = self.scoped_input_writer(tx);
-            for brief in &command.brief_evidence {
-                writer.validate_candidate_before_use(
-                    tx,
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
-                    &brief.id,
-                )?;
-            }
             return Ok(TransitionCommit::default());
         }
         let (execution_protocol, input_evidence_delta) =

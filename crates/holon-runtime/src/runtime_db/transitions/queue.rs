@@ -595,12 +595,6 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(decision @ AgentMessageDeliveryAdmissionDecision::Complete { .. }) =
             delivery.as_ref()
         {
-            self.validate_early_exit_queue_candidates_tx(
-                tx,
-                command,
-                terminal_tool_executions,
-                completion,
-            )?;
             let _business = begin_writes();
             persist_completed_admission_tx(tx, decision)?;
             return Ok(TransitionCommit {
@@ -624,12 +618,6 @@ impl RuntimeTransitionRepository<'_> {
             // Planning is not authority: owner results, waits and the durable
             // Task generation must still agree in this queue CAS transaction.
             if !db::task_result_settlement::settled_recovery_source_tx(tx, source)? {
-                self.validate_early_exit_queue_candidates_tx(
-                    tx,
-                    command,
-                    terminal_tool_executions,
-                    completion,
-                )?;
                 return Ok(TransitionCommit::default());
             }
         }
@@ -649,12 +637,6 @@ impl RuntimeTransitionRepository<'_> {
                 |row| row.get::<_, bool>(0),
             )?;
             if !valid {
-                self.validate_early_exit_queue_candidates_tx(
-                    tx,
-                    command,
-                    terminal_tool_executions,
-                    completion,
-                )?;
                 return Ok(TransitionCommit::default());
             }
         }
@@ -730,12 +712,6 @@ impl RuntimeTransitionRepository<'_> {
                 )
             })
         {
-            self.validate_early_exit_queue_candidates_tx(
-                tx,
-                command,
-                terminal_tool_executions,
-                completion,
-            )?;
             return Ok(TransitionCommit::default());
         }
         if let QueueMutation::Consume(record) = &command.mutation {
@@ -759,12 +735,6 @@ impl RuntimeTransitionRepository<'_> {
                 record,
                 include_interrupted,
             )? {
-                self.validate_early_exit_queue_candidates_tx(
-                    tx,
-                    command,
-                    terminal_tool_executions,
-                    completion,
-                )?;
                 return Ok(TransitionCommit::default());
             }
         }
@@ -884,12 +854,6 @@ impl RuntimeTransitionRepository<'_> {
                 .transpose()?
                 .flatten();
             if let (Some(chain_id), Some(max_deliveries)) = (message_chain, exhausted) {
-                self.validate_early_exit_queue_candidates_tx(
-                    tx,
-                    command,
-                    terminal_tool_executions,
-                    completion,
-                )?;
                 let _business = begin_writes();
                 let receipt = db::agent_message_delivery::record_chain_budget_rejection_tx(
                     tx,
@@ -1013,13 +977,6 @@ impl RuntimeTransitionRepository<'_> {
                 // Queue status alone is not a settlement receipt: exact task
                 // result continuations can start from an already processed row.
                 // Only a committed terminal for this Turn fences the retry.
-                Self::validate_unapplied_queue_candidates_tx(
-                    tx,
-                    &mut writer,
-                    command,
-                    terminal_tool_executions,
-                    completion,
-                )?;
                 return Ok(TransitionCommit::default());
             }
             if let Some(exhausted) =
@@ -1050,13 +1007,6 @@ impl RuntimeTransitionRepository<'_> {
             QueueMutation::Upsert(_) | QueueMutation::SettleWithProviderRecovery { .. }
         ) && !mutation_applied
         {
-            Self::validate_unapplied_queue_candidates_tx(
-                tx,
-                &mut writer,
-                command,
-                terminal_tool_executions,
-                completion,
-            )?;
             return Ok(TransitionCommit {
                 effects: Box::new(PostCommitEffects {
                     audit_events: trigger_wait_and_enqueue
@@ -1269,13 +1219,6 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         if !applied {
-            Self::validate_unapplied_queue_candidates_tx(
-                tx,
-                &mut writer,
-                command,
-                terminal_tool_executions,
-                completion,
-            )?;
             return Ok(TransitionCommit::default());
         }
         let final_brief_reply = command
@@ -2034,78 +1977,4 @@ pub(super) fn validate_queue_operation(command: &QueueTransitionCommand) -> Resu
         );
     }
     Ok(())
-}
-
-impl RuntimeTransitionRepository<'_> {
-    fn validate_unapplied_queue_candidates_tx(
-        tx: &Transaction<'_>,
-        writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
-        command: &QueueTransitionCommand,
-        terminal_tool_executions: &[ToolExecutionRecord],
-        completion: Option<&CompletionTransition>,
-    ) -> Result<()> {
-        use crate::runtime::resident_input_evidence::InputEvidenceFamily as Family;
-        if writer.scope().is_none() && writer.cleanup().is_none() {
-            return Ok(());
-        }
-        for record in &command.message_evidence {
-            writer.validate_candidate_before_use(tx, Family::Message, &record.id)?;
-        }
-        for record in &command.transcript_entries {
-            writer.validate_candidate_before_use(tx, Family::Transcript, &record.id)?;
-        }
-        for record in &command.brief_evidence {
-            writer.validate_candidate_before_use(tx, Family::Brief, &record.id)?;
-        }
-        if let Some(turn) = command.turn_record.as_ref() {
-            writer.validate_candidate_before_use(tx, Family::Turn, &turn.turn_id)?;
-            if turn.terminal.is_some() {
-                let mut statement = tx.prepare(
-                    "SELECT evidence_id FROM tool_executions
-                     WHERE agent_id = ?1 AND turn_id = ?2
-                       AND json_extract(payload_json, '$.status') IN ('deferred', 'pending')
-                     ORDER BY evidence_id",
-                )?;
-                let ids = statement
-                    .query_map(rusqlite::params![turn.agent_id, turn.turn_id], |row| {
-                        row.get::<_, String>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for id in ids {
-                    writer.validate_candidate_before_use(tx, Family::ToolExecution, &id)?;
-                }
-            }
-        }
-        for record in terminal_tool_executions {
-            writer.validate_candidate_before_use(tx, Family::ToolExecution, &record.id)?;
-        }
-        if let Some(completion) = completion {
-            writer.validate_candidate_before_use(
-                tx,
-                Family::ToolExecution,
-                &completion.tool_execution.id,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn validate_early_exit_queue_candidates_tx(
-        &self,
-        tx: &Transaction<'_>,
-        command: &QueueTransitionCommand,
-        terminal_tool_executions: &[ToolExecutionRecord],
-        completion: Option<&CompletionTransition>,
-    ) -> Result<()> {
-        if self.input_scope.is_none() && self.cleanup_input.is_none() {
-            return Ok(());
-        }
-        let mut writer = self.scoped_input_writer(tx);
-        Self::validate_unapplied_queue_candidates_tx(
-            tx,
-            &mut writer,
-            command,
-            terminal_tool_executions,
-            completion,
-        )
-    }
 }

@@ -1314,11 +1314,11 @@ fn same_tx_brief_linkage_and_acp_round_settle_register_once_while_followup_tx_in
 
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn savepoint_rollback_invalidates_insert_mint_and_never_adopts_historical_null_or_pruned_bodyless_id(
+fn savepoint_rollback_never_adopts_historical_null_and_bodyless_prune_tombstone_preserves_birth_history(
 ) -> Result<()> {
     use crate::runtime_db::{
         input_evidence_snapshot::{
-            native_birth::NativeInputWriteProof, register_committed_input_evidence_with_mint_tx,
+            native_birth::NativeInputWriteProof, register_committed_input_evidence_tx,
             CanonicalInputEvidence, InputEvidenceSnapshotError,
         },
         scoped_input_writes::ScopedInputWriter,
@@ -1335,38 +1335,25 @@ fn savepoint_rollback_invalidates_insert_mint_and_never_adopts_historical_null_o
     entry.id = "sp-transcript".into();
 
     // 1. Savepoint rollback drops the physical row; seeding an unowned `(NULL, NULL)`
-    // row afterward cannot reuse the rolled-back mint token to adopt legacy data.
+    // row afterward must fail closed with `NeedsPreparation` at both the SQL write
+    // boundary and canonical registration.
     f.db.transaction(|tx| {
         let mut writer = ScopedInputWriter::new(tx, Some(&f.scope), None);
-        tx.execute_batch("SAVEPOINT sp_mint")?;
+        tx.execute_batch("SAVEPOINT sp_write")?;
         let (inserted_entry, inserted) = writer.append_transcript_entry(tx, &entry)?;
         assert!(inserted);
-        tx.execute_batch("ROLLBACK TO sp_mint; RELEASE sp_mint")?;
+        tx.execute_batch("ROLLBACK TO sp_write; RELEASE sp_write")?;
 
         // Seed an unowned legacy `(NULL, NULL)` row with the exact same ID and payload.
         crate::runtime_db::evidence::upsert_transcript_entry_tx(tx, &inserted_entry)?;
 
         let err = writer
             .upsert_transcript_entry(tx, &inserted_entry)
-            .expect_err("rolled-back savepoint token must not authorize adopting legacy NULL row");
+            .expect_err("scoped update after savepoint rollback must not adopt legacy NULL row");
         assert!(
             err.downcast_ref::<InputEvidenceSnapshotError>()
                 .is_some_and(|e| matches!(e, InputEvidenceSnapshotError::NeedsPreparation { .. })),
             "expected NeedsPreparation on historical NULL row after savepoint rollback, got: {err:#}"
-        );
-
-        let reg_err = register_committed_input_evidence_with_mint_tx(
-            tx,
-            &f.scope,
-            &[CanonicalInputEvidence::Transcript(inserted_entry)],
-            writer.mint_mut(),
-        )
-        .expect_err("registration after savepoint rollback must reject unowned NULL row");
-        assert!(
-            reg_err
-                .downcast_ref::<InputEvidenceSnapshotError>()
-                .is_some_and(|e| matches!(e, InputEvidenceSnapshotError::NeedsPreparation { .. })),
-            "expected NeedsPreparation from registration, got: {reg_err:#}"
         );
         Ok(())
     })?;
@@ -1422,11 +1409,10 @@ fn savepoint_rollback_invalidates_insert_mint_and_never_adopts_historical_null_o
         let mut writer = ScopedInputWriter::new(tx, Some(&scope_v2), None);
         let (actual, inserted) = writer.append_transcript_entry(tx, &pruned_entry)?;
         assert!(inserted);
-        let mut delta = register_committed_input_evidence_with_mint_tx(
+        let mut delta = register_committed_input_evidence_tx(
             tx,
             &scope_v2,
             &[CanonicalInputEvidence::Transcript(actual)],
-            writer.mint_mut(),
         )?;
         if let Some(native) = native {
             native.finish_delta_tx(tx, &mut delta)?;

@@ -42,10 +42,10 @@ impl RuntimeTransitionRepository<'_> {
         Ok(())
     }
 
-    pub(super) fn scoped_input_writer<'tx, 'conn>(
+    pub(super) fn scoped_input_writer(
         &self,
-        tx: &'tx Transaction<'conn>,
-    ) -> db::scoped_input_writes::ScopedInputWriter<'tx, 'conn, '_> {
+        tx: &Transaction<'_>,
+    ) -> db::scoped_input_writes::ScopedInputWriter<'_> {
         db::scoped_input_writes::ScopedInputWriter::new(
             tx,
             self.input_scope.as_ref(),
@@ -164,7 +164,7 @@ pub(super) fn finish_transition_tx(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_transition_with_writer_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     applied: bool,
     agent_id: &str,
     audit_events: &[AuditEvent],
@@ -215,20 +215,11 @@ pub(super) fn finish_transition_with_writer_tx(
                 .map(Fact::ToolExecution),
         );
         let delta = if let Some(proof) = cleanup {
-            db::input_evidence_snapshot::register_committed_cleanup_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                &facts,
-                proof,
-                writer.mint_mut(),
+            db::input_evidence_snapshot::register_committed_cleanup_input_evidence_tx(
+                tx, scope, &facts, proof,
             )?
         } else {
-            db::input_evidence_snapshot::register_committed_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                &facts,
-                writer.mint_mut(),
-            )?
+            db::input_evidence_snapshot::register_committed_input_evidence_tx(tx, scope, &facts)?
         };
         db::input_evidence_writes::merge_input_evidence_delta(
             &mut effects.input_evidence_delta,
