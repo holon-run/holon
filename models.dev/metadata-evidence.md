@@ -5,6 +5,36 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-26
+
+Pinned payload: SHA-256
+`45f5a84639de3e5d6e2542bd90532968b11e8e77ccd1ed9971f49a520f7c4e0a`,
+7,491,219 bytes, sampled December 25, 2026 20:36 UTC, against main
+`011256bdd8a5`. Pinned refresh (with `--supplement-path`): 16 drafted /
+65 retained / 1 removed / 137 deferred. **No route changes were adopted this
+cycle**; the refresh products were reviewed and reverted, so the checked-in
+catalog stays exactly at HEAD. The coverage gate re-passed at the unchanged
+627-route baseline (validate: 1087 models, stale=0; supplement 66 models).
+
+The upstream snapshot grew from the December 24 checked-in pin (10,125 →
+10,839 upstream model IDs), still dominated by unmapped aggregator
+providers; the material new upstream entries for supported providers are
+already routed or reviewed in Holon (Anthropic `claude-opus-5-6` /
+`claude-sonnet-5-6`, `gemini-helium`, and `mistral-5-flash` /
+`mistral-5-nano` are registered in `supplemental_catalog.json`; the
+Volcengine `doubao-seed-2-2-turbo-261215` / `coze-2-2-turbo-261215` and
+renamed `deepseek-v4-1-flash-261214` IDs match existing routes).
+Declined: the `openai/gpt-realtime-2.1` MissingUpstream removal, 16
+drafted entries and retained-entry field drift without independent
+evidence; the GPT-Realtime-2.1 removal is rejected a sixteenth time (the
+official model page still lists the live model, rechecked 2026-12-25
+20:58 UTC); the two new Macaron V1.1 `venti-max` / `venti-ultra` drafts
+are listed on the Alibaba Cloud model releases page only under the
+Singapore international deployment scope, matching the other three Macaron
+variants; the healthcare drafts stay rejected (the official model index
+still lists no healthcare variant, rechecked 2026-12-25 20:58 UTC); no
+capacity fields changed this cycle.
+
 ## Incremental review: 2026-12-25
 
 Pinned payload: SHA-256
