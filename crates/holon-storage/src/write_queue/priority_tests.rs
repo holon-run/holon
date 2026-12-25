@@ -99,8 +99,9 @@ fn control_interactive_jumps_ahead_of_queued_normal_writes() -> Result<()> {
                 },
             )
         }));
+        // Wait for each normal waiter to enqueue before spawning the next so FIFO order is deterministic.
+        wait_for_queued_counts(&writer, 0, idx)?;
     }
-    wait_for_queued_counts(&writer, 0, 2)?;
 
     let control_writer = writer.clone();
     handles.push(thread::spawn(move || -> Result<()> {
