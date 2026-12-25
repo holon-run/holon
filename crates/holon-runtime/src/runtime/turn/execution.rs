@@ -117,6 +117,8 @@ fn live_input_budget(
             compaction_trigger_budget: context_config.compaction_trigger_estimated_tokens,
             keep_recent_budget: context_config.compaction_keep_recent_estimated_tokens,
             tool_output_budget,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: None,
             remote_window_effective_tokens: None,
         },
@@ -785,6 +787,8 @@ fn prepare_continuation_context_recovery_candidate(
                     .min(context_config.prompt_budget_estimated_tokens),
                 keep_recent_budget,
                 tool_output_budget: default_tool_output_budget,
+                output_headroom_input_ceiling: None,
+                calibrated_positive_delta_tokens: 0,
                 active_tail_tool_output_trigger: Some(usize::MAX),
                 remote_window_effective_tokens: None,
             },
@@ -959,6 +963,7 @@ fn prepare_continuation_context_recovery_candidate(
         ) else {
             continue;
         };
+        // Record the tightest structurally projectable step for Stage 3, even when preview alone does not fit.
         best_tool_constraints = candidate_constraints;
         if let Some(candidate) = verify_candidate(projected) {
             let compacted_rounds = candidate
@@ -1166,10 +1171,13 @@ fn prepare_pre_send_continuation_compaction(
     initial_projection: ProjectionInputEstimate,
     initial_evaluation: &PreSendInputBudgetEvaluation,
 ) -> Option<PreSendContinuationCompaction> {
-    let anchor = holon_context::turn_local_projection::TurnInputCalibration::new(
-        initial_projection,
-        initial_evaluation.effective_input_tokens,
-    );
+    let calibrated_positive_delta_tokens = initial_evaluation.reliable_positive_delta_tokens();
+    let calibrated_anchor = initial_evaluation.has_measured_calibration().then(|| {
+        holon_context::turn_local_projection::TurnInputCalibration::new(
+            initial_projection,
+            initial_evaluation.effective_input_tokens,
+        )
+    });
     let evaluate_candidate = |prompt: &EffectivePrompt,
                               candidate_constraints: &TurnLocalCompactionConstraints,
                               trigger_budget: usize,
@@ -1186,6 +1194,8 @@ fn prepare_pre_send_continuation_compaction(
                 compaction_trigger_budget: trigger_budget.min(effective_prompt_budget),
                 keep_recent_budget,
                 tool_output_budget: default_tool_output_budget,
+                output_headroom_input_ceiling: initial_evaluation.output_headroom_input_ceiling,
+                calibrated_positive_delta_tokens,
                 active_tail_tool_output_trigger: Some(usize::MAX),
                 remote_window_effective_tokens: None,
             },
@@ -1193,7 +1203,7 @@ fn prepare_pre_send_continuation_compaction(
             Some(inference_time),
             candidate_constraints,
             &mut candidate_cut,
-            |estimate, _| estimate.estimate(Some(anchor)).0,
+            |estimate, _| estimate.estimate(calibrated_anchor).0,
         );
         let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
             return None;
@@ -1214,23 +1224,22 @@ fn prepare_pre_send_continuation_compaction(
         if candidate_projection.original_tokens >= initial_projection.original_tokens {
             return None;
         }
-        let estimated = candidate_projection.estimate(Some(anchor)).0;
+        let estimated = candidate_projection.estimate(calibrated_anchor).0;
         let fits_ceiling = initial_evaluation
             .output_headroom_input_ceiling
             .is_none_or(|ceiling| estimated <= ceiling);
-        let mut committed = candidate_constraints.clone();
-        if let Some(stats) = projection.compaction.as_ref() {
-            if stats.compacted_rounds > 0 {
-                committed.min_compacted_rounds =
-                    committed.min_compacted_rounds.max(stats.compacted_rounds);
-                let tail_cap = stats.exact_tail_rounds.max(1);
-                committed.max_exact_tail_rounds = Some(
-                    committed
-                        .max_exact_tail_rounds
-                        .map_or(tail_cap, |existing| existing.min(tail_cap)),
-                );
-            }
-        }
+        // Pre-send compaction (including Stage 2's temporary `strict_constraints`)
+        // may cap the tail for this dispatch, but committed turn-scoped constraints
+        // inherit `current_constraints.max_exact_tail_rounds` so pre-send compaction
+        // neither latches `Some(1)` across future rounds nor clears an existing
+        // reactive overflow tail cap.
+        let committed = TurnLocalCompactionConstraints {
+            min_compacted_rounds: current_constraints
+                .min_compacted_rounds
+                .max(projection.active_cut_round),
+            max_exact_tail_rounds: current_constraints.max_exact_tail_rounds,
+            round_tool_output_budgets: candidate_constraints.round_tool_output_budgets.clone(),
+        };
         let request_compaction_epoch = projection.active_cut_epoch;
         let last_round_degraded = projection
             .compaction
@@ -4239,6 +4248,7 @@ impl RuntimeHandle {
                             tool_result_envelopes: Vec::new(),
                             follow_up_user_texts: Vec::new(),
                             runtime_control_texts: vec![continuation_text.clone()],
+                            output_limit_recovery_continuation: false,
                         });
                         runtime
                             .persist_transcript_evidence(&TranscriptEntry::new(
@@ -4379,6 +4389,7 @@ impl RuntimeHandle {
                                 tool_result_envelopes: Vec::new(),
                                 follow_up_user_texts: Vec::new(),
                                 runtime_control_texts: vec![continuation_text],
+                                output_limit_recovery_continuation: false,
                             });
                             return Ok(ProviderResponseControl::Continue);
                         }
@@ -4458,6 +4469,7 @@ impl RuntimeHandle {
                             tool_result_envelopes: Vec::new(),
                             follow_up_user_texts: Vec::new(),
                             runtime_control_texts: vec![continuation_text.clone()],
+                            output_limit_recovery_continuation: false,
                         });
                         runtime
                             .persist_transcript_evidence(&TranscriptEntry::new(
@@ -4706,6 +4718,7 @@ impl RuntimeHandle {
                             tool_result_envelopes: Vec::new(),
                             follow_up_user_texts: Vec::new(),
                             runtime_control_texts: vec![continuation_text],
+                            output_limit_recovery_continuation: false,
                         });
                         *completed_work_item_this_turn = true;
                         return Ok(ProviderResponseControl::Continue);
@@ -4807,6 +4820,7 @@ impl RuntimeHandle {
                         tool_result_envelopes: Vec::new(),
                         follow_up_user_texts: interjections.clone(),
                         runtime_control_texts: Vec::new(),
+                        output_limit_recovery_continuation: false,
                     };
                     let mut rounds = completed_rounds.clone();
                     rounds.push(candidate);
@@ -4846,6 +4860,7 @@ impl RuntimeHandle {
                         tool_result_envelopes: Vec::new(),
                         follow_up_user_texts: Vec::new(),
                         runtime_control_texts: Vec::new(),
+                        output_limit_recovery_continuation: false,
                     };
                     append_follow_up_user_texts(&mut round_record, interjections);
                     completed_rounds.push(round_record);
@@ -4905,6 +4920,7 @@ impl RuntimeHandle {
                         tool_result_envelopes: Vec::new(),
                         follow_up_user_texts: Vec::new(),
                         runtime_control_texts: vec![continuation_text.clone()],
+                        output_limit_recovery_continuation: true,
                     });
                     runtime
                         .persist_transcript_evidence(&TranscriptEntry::new(
@@ -5013,6 +5029,7 @@ impl RuntimeHandle {
                     tool_result_envelopes: Vec::new(),
                     follow_up_user_texts: Vec::new(),
                     runtime_control_texts: vec![continuation_text.clone()],
+                    output_limit_recovery_continuation: false,
                 });
                 runtime
                     .persist_transcript_evidence(&TranscriptEntry::new(
@@ -5950,6 +5967,7 @@ impl RuntimeHandle {
                 tool_result_envelopes,
                 follow_up_user_texts: interjections,
                 runtime_control_texts: Vec::new(),
+                output_limit_recovery_continuation: false,
             };
             completed_rounds.push(round_record);
 
@@ -7058,6 +7076,19 @@ impl<'a> TurnExecution<'a> {
                                 None,
                             )
                         };
+                        let output_headroom_input_ceiling = turn_model
+                            .model
+                            .resolved_policy
+                            .context_window_tokens
+                            .and_then(|window| {
+                                let requested_output = turn_model
+                                    .model
+                                    .resolved_policy
+                                    .runtime_max_output_tokens
+                                    as usize;
+                                (requested_output < window)
+                                    .then(|| window.saturating_sub(requested_output))
+                            });
                         let (
                             effective_prompt_budget,
                             effective_compaction_trigger,
@@ -7086,6 +7117,8 @@ impl<'a> TurnExecution<'a> {
                                         .model
                                         .resolved_policy
                                         .tool_output_truncation_estimated_tokens,
+                                    output_headroom_input_ceiling,
+                                    calibrated_positive_delta_tokens: 0,
                                     active_tail_tool_output_trigger,
                                     remote_window_effective_tokens,
                                 },
@@ -7456,7 +7489,15 @@ impl<'a> TurnExecution<'a> {
                                 compacted.request_compaction_epoch;
                             request_resources.last_round_degraded = compacted.last_round_degraded;
                             if !compacted.committed_constraints.is_empty() {
-                                context_retry_constraints = Some(compacted.committed_constraints);
+                                match context_retry_constraints.as_mut() {
+                                    Some(existing) => {
+                                        existing.tighten_from(&compacted.committed_constraints);
+                                    }
+                                    None => {
+                                        context_retry_constraints =
+                                            Some(compacted.committed_constraints);
+                                    }
+                                }
                             }
                             request = compacted.request;
                             wire_budget = provider.preview_context_retry(&request, &request);

@@ -46,6 +46,9 @@ pub struct TurnRoundRecord {
     pub tool_result_envelopes: Vec<ToolResultEnvelope>,
     pub follow_up_user_texts: Vec<String>,
     pub runtime_control_texts: Vec<String>,
+    /// True only when this round ended in an output-limit truncation recovery
+    /// (`max_output_tokens_recovery`) and pushed an explicit continuation prompt.
+    pub output_limit_recovery_continuation: bool,
     pub estimated_tokens: usize,
 }
 
@@ -83,6 +86,14 @@ pub struct TurnLocalProjectionOptions {
     pub compaction_trigger_budget: usize,
     pub keep_recent_budget: usize,
     pub tool_output_budget: usize,
+    /// Optional input-token ceiling after reserving requested output tokens
+    /// (`context_window - requested_output_tokens`). Hard bound uses the smaller
+    /// of `request_prompt_budget` and this ceiling.
+    pub output_headroom_input_ceiling: Option<usize>,
+    /// Optional single-request reliable positive tokenizer delta
+    /// (`actual_or_counted - projection_original_tokens`), deducted once from
+    /// post-tool/safety continuation bounds without persisting across epochs.
+    pub calibrated_positive_delta_tokens: usize,
     /// Cumulative tool output trigger across the uncompressed active tail
     /// `rounds[cut_round..]`. `None` uses `default_active_tail_tool_output_trigger`;
     /// `Some(usize::MAX)` disables cumulative active-tail tool-output triggering.
@@ -1283,6 +1294,8 @@ pub fn build_turn_local_projection_with_constraints(
             compaction_trigger_budget,
             keep_recent_budget,
             tool_output_budget,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -1326,32 +1339,53 @@ pub fn build_turn_local_projection_with_hysteresis(
     let runtime_reminder_estimated_tokens = runtime_reminder
         .map(estimate_text_tokens)
         .unwrap_or_default();
-    let hard_effective_budget_estimated_tokens = request_prompt_budget
-        .saturating_sub(tool_overhead_estimated_tokens)
-        .saturating_sub(CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS);
-    let trigger_effective_budget_estimated_tokens = compaction_trigger_budget
-        .saturating_sub(tool_overhead_estimated_tokens)
-        .saturating_sub(CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS)
-        .min(hard_effective_budget_estimated_tokens);
-    let trigger_budget_fallback_applied = trigger_effective_budget_estimated_tokens == 0;
+
+    let raw_hard_prompt_budget = options
+        .output_headroom_input_ceiling
+        .map_or(request_prompt_budget, |ceiling| {
+            request_prompt_budget.min(ceiling)
+        });
+    let fixed_request_deduction =
+        tool_overhead_estimated_tokens.saturating_add(CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS);
+    let uncalibrated_hard_effective_budget =
+        raw_hard_prompt_budget.saturating_sub(fixed_request_deduction);
+    let uncalibrated_trigger_effective_budget = compaction_trigger_budget
+        .min(raw_hard_prompt_budget)
+        .saturating_sub(fixed_request_deduction)
+        .min(uncalibrated_hard_effective_budget);
+    let trigger_budget_fallback_applied = uncalibrated_trigger_effective_budget == 0;
+
+    let calibrated_positive_delta = options.calibrated_positive_delta_tokens;
+    // Keep structural projection (`BaselineOverBudget` and `max_cut` structural
+    // fallback) on `uncalibrated_hard_effective_budget` so pre-send Stage-2 tool
+    // caps remain structurally composable with Stage-3 `recent_turns` trimming,
+    // while deducting `calibrated_positive_delta` once from all watermarks,
+    // fast-path reuse, and `active_target_ceiling` (`recap_budget`).
+    let hard_effective_budget_estimated_tokens = uncalibrated_hard_effective_budget;
+    let calibrated_hard_effective_budget =
+        uncalibrated_hard_effective_budget.saturating_sub(calibrated_positive_delta);
+    let trigger_effective_budget_estimated_tokens = uncalibrated_trigger_effective_budget
+        .saturating_sub(calibrated_positive_delta)
+        .min(calibrated_hard_effective_budget);
     let effective_budget_estimated_tokens = if trigger_budget_fallback_applied {
-        hard_effective_budget_estimated_tokens
+        calibrated_hard_effective_budget
     } else {
         trigger_effective_budget_estimated_tokens
     };
 
-    let raw_prompt_target =
-        request_prompt_budget.saturating_mul(COMPACTION_TARGET_RATIO_PERCENT) / 100;
-    let capped_prompt_target =
-        raw_prompt_target.min(compaction_trigger_budget.saturating_mul(65) / 100);
-    let target_after_tools = capped_prompt_target
-        .saturating_sub(tool_overhead_estimated_tokens)
-        .saturating_sub(CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS);
-    let prompt_target_effective_tokens = if target_after_tools > 0 {
-        target_after_tools.min(effective_budget_estimated_tokens)
+    let raw_target_total = if trigger_budget_fallback_applied {
+        raw_hard_prompt_budget.saturating_mul(COMPACTION_TARGET_RATIO_PERCENT) / 100
     } else {
-        effective_budget_estimated_tokens.saturating_mul(COMPACTION_TARGET_RATIO_PERCENT) / 100
+        (raw_hard_prompt_budget.saturating_mul(COMPACTION_TARGET_RATIO_PERCENT) / 100).min(
+            compaction_trigger_budget
+                .min(raw_hard_prompt_budget)
+                .saturating_mul(65)
+                / 100,
+        )
     };
+    let base_prompt_target = raw_target_total
+        .saturating_sub(fixed_request_deduction)
+        .saturating_sub(calibrated_positive_delta);
 
     let active_tail_tool_output_trigger =
         options.active_tail_tool_output_trigger.unwrap_or_else(|| {
@@ -1372,6 +1406,77 @@ pub fn build_turn_local_projection_with_hysteresis(
         .saturating_add(context_attachment_estimated_tokens)
         .saturating_add(runtime_reminder_estimated_tokens)
         .saturating_add(current_time_estimated_tokens);
+
+    let minimum_exact_round_estimated_tokens =
+        rounds.last().map(estimate_round_tokens).unwrap_or_default();
+    let minimum_tail_start = rounds.len().saturating_sub(1);
+    let minimum_preserved_follow_ups = preserved_follow_up_messages(&rounds[..minimum_tail_start]);
+    let minimum_preserved_follow_up_tokens = rounds[..minimum_tail_start]
+        .iter()
+        .flat_map(|round| &round.follow_up_user_texts)
+        .map(|text| estimate_text_tokens(text))
+        .sum::<usize>();
+    let mut minimum_viable_conversation = vec![ConversationMessage::UserBlocks(
+        prompt_frame.context_blocks.clone(),
+    )];
+    push_runtime_reminder_message(&mut minimum_viable_conversation, runtime_reminder);
+    minimum_viable_conversation.extend(minimum_preserved_follow_ups.clone());
+    if let Some(last_round) = rounds.last() {
+        minimum_viable_conversation.extend(exact_round_messages(last_round));
+    }
+    push_inference_time_message(&mut minimum_viable_conversation, current_time);
+    let minimum_projection_estimated_tokens =
+        estimate_projection_tokens(prompt_frame, &minimum_viable_conversation);
+
+    let target_is_inverted = base_prompt_target <= estimated_baseline_tokens;
+    let soft_headroom_above_baseline =
+        effective_budget_estimated_tokens.saturating_sub(estimated_baseline_tokens);
+    let hard_margin_above_soft =
+        calibrated_hard_effective_budget.saturating_sub(effective_budget_estimated_tokens);
+    // Purely baseline-determined saturation (independent of `rounds` / `last_round`) so
+    // `active_target_ceiling` and `recap_budget` stay strictly monotonic in `fixed_plus_tail`.
+    let baseline_saturates_soft_line = target_is_inverted
+        && (estimated_baseline_tokens >= effective_budget_estimated_tokens
+            || (hard_margin_above_soft > 0
+                && soft_headroom_above_baseline <= hard_margin_above_soft / 3));
+    let soft_line_uncalibrated_saturated = baseline_saturates_soft_line
+        || (target_is_inverted
+            && rounds.len() >= 2
+            && minimum_projection_estimated_tokens >= effective_budget_estimated_tokens);
+    let prompt_target_effective_tokens = if baseline_saturates_soft_line {
+        estimated_baseline_tokens.saturating_add(
+            calibrated_hard_effective_budget
+                .saturating_sub(estimated_baseline_tokens)
+                .saturating_mul(COMPACTION_TARGET_RATIO_PERCENT)
+                / 100,
+        )
+    } else if target_is_inverted
+        || (rounds.len() >= 2
+            && base_prompt_target <= minimum_projection_estimated_tokens
+            && minimum_projection_estimated_tokens < effective_budget_estimated_tokens)
+    {
+        estimated_baseline_tokens.saturating_add(
+            effective_budget_estimated_tokens
+                .saturating_sub(estimated_baseline_tokens)
+                .saturating_mul(COMPACTION_TARGET_RATIO_PERCENT)
+                / 100,
+        )
+    } else {
+        base_prompt_target.min(effective_budget_estimated_tokens)
+    };
+
+    // When the latest round is an explicit output-limit recovery continuation,
+    // prefer keeping the last 2 rounds in the exact tail whenever that neither
+    // violates an already-committed `active_cut` nor explicit constraints, and
+    // degrades gracefully to 1 round whenever 2 rounds do not fit. Note that two
+    // consecutive empty truncations leave two empty recovery rounds as the last 2
+    // rounds and do not carry earlier tool output blocks.
+    let preferred_two_round_output_recovery_cut = (rounds.len() >= 2
+        && rounds
+            .last()
+            .is_some_and(|round| round.output_limit_recovery_continuation))
+    .then(|| rounds.len() - 2)
+    .filter(|&preferred_cut| current_cut <= preferred_cut && required_tail_start <= preferred_cut);
 
     let baseline_over_budget =
         |reason: &str,
@@ -1413,6 +1518,11 @@ pub fn build_turn_local_projection_with_hysteresis(
         ToolResultProjectionStats,
         usize,
     )> = None;
+    let mut frozen_at_preferred_cut_fit: Option<(
+        Vec<ConversationMessage>,
+        ToolResultProjectionStats,
+        usize,
+    )> = None;
     if required_tail_start <= current_cut {
         if let Some((mut tail_messages, tail_stats, last_round_tool_compacted)) =
             project_tail_rounds(&rounds[current_cut..], tool_output_budget, constraints)
@@ -1439,11 +1549,31 @@ pub fn build_turn_local_projection_with_hysteresis(
             )
             .saturating_sub(tool_overhead_estimated_tokens);
 
-            prompt_triggered = if let Some(remote_tokens) = options.remote_window_effective_tokens {
-                remote_tokens >= compaction_trigger_budget
-            } else {
-                soft_input_estimate > trigger_effective_budget_estimated_tokens
-            };
+            let minimum_scaled_soft_tokens =
+                if soft_input_estimate > projected_tokens && projected_tokens > 0 {
+                    let numer = (minimum_projection_estimated_tokens as u128)
+                        .saturating_mul(soft_input_estimate as u128);
+                    usize::try_from(numer / (projected_tokens as u128)).unwrap_or(usize::MAX)
+                } else {
+                    minimum_projection_estimated_tokens
+                };
+            let fast_path_soft_line_saturated = soft_line_uncalibrated_saturated
+                || (target_is_inverted
+                    && options.remote_window_effective_tokens.is_none()
+                    && minimum_scaled_soft_tokens >= uncalibrated_trigger_effective_budget);
+            let fits_hard_bounds = projected_tokens <= calibrated_hard_effective_budget
+                && (options.remote_window_effective_tokens.is_some()
+                    || minimum_scaled_soft_tokens >= uncalibrated_hard_effective_budget
+                    || soft_input_estimate <= uncalibrated_hard_effective_budget);
+
+            prompt_triggered = !fits_hard_bounds
+                || if let Some(remote_tokens) = options.remote_window_effective_tokens {
+                    remote_tokens >= compaction_trigger_budget
+                } else if fast_path_soft_line_saturated {
+                    false
+                } else {
+                    soft_input_estimate > uncalibrated_trigger_effective_budget
+                };
             tool_output_triggered = rounds.len() >= 2
                 && active_tail_tool_output_trigger < usize::MAX
                 && tail_stats.tool_output_tokens > active_tail_tool_output_trigger;
@@ -1493,6 +1623,11 @@ pub fn build_turn_local_projection_with_hysteresis(
                 && projected_tokens <= hard_effective_budget_estimated_tokens
             {
                 frozen_at_max_cut_fit = Some((conversation, tail_stats, projected_tokens));
+            } else if preferred_two_round_output_recovery_cut == Some(current_cut)
+                && fits_hard_bounds
+                && !tool_output_triggered
+            {
+                frozen_at_preferred_cut_fit = Some((conversation, tail_stats, projected_tokens));
             }
         } else {
             prompt_triggered = true;
@@ -1569,26 +1704,6 @@ pub fn build_turn_local_projection_with_hysteresis(
         }
     }
 
-    let minimum_exact_round_estimated_tokens =
-        rounds.last().map(estimate_round_tokens).unwrap_or_default();
-    let minimum_tail_start = rounds.len().saturating_sub(1);
-    let minimum_preserved_follow_ups = preserved_follow_up_messages(&rounds[..minimum_tail_start]);
-    let minimum_preserved_follow_up_tokens = rounds[..minimum_tail_start]
-        .iter()
-        .flat_map(|round| &round.follow_up_user_texts)
-        .map(|text| estimate_text_tokens(text))
-        .sum::<usize>();
-    let mut minimum_viable_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    push_runtime_reminder_message(&mut minimum_viable_conversation, runtime_reminder);
-    minimum_viable_conversation.extend(minimum_preserved_follow_ups.clone());
-    if let Some(last_round) = rounds.last() {
-        minimum_viable_conversation.extend(exact_round_messages(last_round));
-    }
-    push_inference_time_message(&mut minimum_viable_conversation, current_time);
-    let minimum_projection_estimated_tokens =
-        estimate_projection_tokens(prompt_frame, &minimum_viable_conversation);
     if minimum_projection_estimated_tokens > hard_effective_budget_estimated_tokens {
         // Prefer a recoverable structured tool projection before any text
         // degradation. Extreme degradation only trims AssistantBlock::Text and
@@ -1753,8 +1868,32 @@ pub fn build_turn_local_projection_with_hysteresis(
             });
         }
     }
+    if preferred_two_round_output_recovery_cut == Some(current_cut) {
+        if let Some((conversation, _tail_stats, _projected_tokens)) = frozen_at_preferred_cut_fit {
+            return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
+                conversation,
+                compaction: None,
+                active_cut_round: active_cut.cut_round,
+                active_cut_epoch: active_cut.epoch,
+                cut_advanced: false,
+            });
+        }
+    }
 
     let min_new_cut = required_tail_start.max(current_cut.saturating_add(1));
+    let active_target_ceiling = if baseline_saturates_soft_line {
+        estimated_baseline_tokens.saturating_add(
+            calibrated_hard_effective_budget
+                .saturating_sub(estimated_baseline_tokens)
+                .saturating_mul(COMPACTION_TARGET_RATIO_PERCENT)
+                / 100,
+        )
+    } else if prompt_triggered {
+        prompt_target_effective_tokens
+    } else {
+        effective_budget_estimated_tokens
+    }
+    .min(calibrated_hard_effective_budget);
 
     struct CandidateCut {
         cut_round: usize,
@@ -1786,12 +1925,9 @@ pub fn build_turn_local_projection_with_hysteresis(
             follow_up_tokens_prefix.push(next);
         }
 
-        for candidate_cut in min_new_cut..=max_cut {
-            let Some((projected_exact_tail, tool_stats, _)) =
-                project_tail_rounds(&rounds[candidate_cut..], tool_output_budget, constraints)
-            else {
-                continue;
-            };
+        let evaluate_cut = |candidate_cut: usize| -> Option<(CandidateCut, bool)> {
+            let (projected_exact_tail, tool_stats, _) =
+                project_tail_rounds(&rounds[candidate_cut..], tool_output_budget, constraints)?;
             let exact_tail_tokens: usize = projected_exact_tail
                 .iter()
                 .map(estimate_message_tokens)
@@ -1802,14 +1938,13 @@ pub fn build_turn_local_projection_with_hysteresis(
                 .saturating_add(preserved_follow_up_tokens)
                 .saturating_add(exact_tail_tokens);
 
-            let remaining_recap_budget = if fixed_plus_tail < prompt_target_effective_tokens {
-                prompt_target_effective_tokens.saturating_sub(fixed_plus_tail)
-            } else if fixed_plus_tail < effective_budget_estimated_tokens {
-                effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
-            } else {
-                hard_effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
-            };
-            let recap_budget = remaining_recap_budget.min(MAX_FROZEN_RECAP_BUDGET_TOKENS);
+            // Monotonically non-increasing recap budget under fixed calibration
+            // (`<= 16,000` and bounded by `active_target_ceiling`), prioritizing
+            // cuts that satisfy the active target ceiling without upward step
+            // cliffs across `effective_budget_estimated_tokens`.
+            let recap_budget = active_target_ceiling
+                .saturating_sub(fixed_plus_tail)
+                .min(MAX_FROZEN_RECAP_BUDGET_TOKENS);
 
             let frozen = build_frozen_compacted_recap(
                 rounds,
@@ -1831,11 +1966,7 @@ pub fn build_turn_local_projection_with_hysteresis(
             push_inference_time_message(&mut conversation, current_time);
 
             let projected_tokens = estimate_projection_tokens(prompt_frame, &conversation);
-            let fits_prompt_target = if prompt_triggered {
-                projected_tokens <= prompt_target_effective_tokens
-            } else {
-                projected_tokens <= effective_budget_estimated_tokens
-            };
+            let fits_prompt_target = projected_tokens <= active_target_ceiling;
             let fits_tool_target = if tool_output_triggered {
                 tool_stats.tool_output_tokens <= active_tail_tool_output_target
             } else {
@@ -1844,27 +1975,70 @@ pub fn build_turn_local_projection_with_hysteresis(
             let has_useful_recap_headroom = candidate_cut == max_cut
                 || recap_budget >= MIN_USEFUL_RECAP_BUDGET_TOKENS
                 || !frozen.text.trim().is_empty();
-
-            let candidate = CandidateCut {
-                cut_round: candidate_cut,
-                frozen_recap: frozen.text,
-                conversation,
-                projected_tokens,
-                tool_stats,
-            };
-
-            if fits_prompt_target
+            let meets_targets = fits_prompt_target
                 && fits_tool_target
                 && has_useful_recap_headroom
-                && projected_tokens <= hard_effective_budget_estimated_tokens
-            {
-                chosen = Some(candidate);
-                break;
+                && projected_tokens <= calibrated_hard_effective_budget;
+
+            Some((
+                CandidateCut {
+                    cut_round: candidate_cut,
+                    frozen_recap: frozen.text,
+                    conversation,
+                    projected_tokens,
+                    tool_stats,
+                },
+                meets_targets,
+            ))
+        };
+
+        if let Some(preferred_cut) = preferred_two_round_output_recovery_cut
+            .filter(|&preferred_cut| min_new_cut <= preferred_cut && preferred_cut < max_cut)
+        {
+            for candidate_cut in min_new_cut..=preferred_cut {
+                let Some((candidate, meets_targets)) = evaluate_cut(candidate_cut) else {
+                    continue;
+                };
+                if meets_targets {
+                    chosen = Some(candidate);
+                    break;
+                }
+                let fits_tool_ceiling =
+                    candidate.tool_stats.tool_output_tokens <= active_tail_tool_output_trigger;
+                if candidate.projected_tokens <= calibrated_hard_effective_budget
+                    && fits_tool_ceiling
+                {
+                    fallback_candidate = Some(candidate);
+                }
             }
-            if projected_tokens <= hard_effective_budget_estimated_tokens {
-                // Keep advancing toward `max_cut` so if target cannot be met, we
-                // take the maximum legal cut (`rounds.len() - 1`).
-                fallback_candidate = Some(candidate);
+            if chosen.is_none() && fallback_candidate.is_none() {
+                for candidate_cut in (preferred_cut + 1)..=max_cut {
+                    let Some((candidate, meets_targets)) = evaluate_cut(candidate_cut) else {
+                        continue;
+                    };
+                    if meets_targets {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    if candidate.projected_tokens <= hard_effective_budget_estimated_tokens {
+                        fallback_candidate = Some(candidate);
+                    }
+                }
+            }
+        } else {
+            for candidate_cut in min_new_cut..=max_cut {
+                let Some((candidate, meets_targets)) = evaluate_cut(candidate_cut) else {
+                    continue;
+                };
+                if meets_targets {
+                    chosen = Some(candidate);
+                    break;
+                }
+                if candidate.projected_tokens <= hard_effective_budget_estimated_tokens {
+                    // Keep advancing toward `max_cut` so if target cannot be met, we
+                    // take the maximum legal cut (`rounds.len() - 1`).
+                    fallback_candidate = Some(candidate);
+                }
             }
         }
     }
@@ -1874,8 +2048,9 @@ pub fn build_turn_local_projection_with_hysteresis(
         active_cut.cut_round = selected.cut_round;
         active_cut.epoch = active_cut.epoch.saturating_add(1);
         active_cut.frozen_recap = selected.frozen_recap;
-        let strict_fallback_applied = selected.cut_round == max_cut
-            && ((prompt_triggered && selected.projected_tokens > prompt_target_effective_tokens)
+        let strict_fallback_applied = (selected.cut_round == max_cut
+            || preferred_two_round_output_recovery_cut == Some(selected.cut_round))
+            && ((prompt_triggered && selected.projected_tokens > active_target_ceiling)
                 || (tool_output_triggered
                     && selected.tool_stats.tool_output_tokens > active_tail_tool_output_target));
         return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {

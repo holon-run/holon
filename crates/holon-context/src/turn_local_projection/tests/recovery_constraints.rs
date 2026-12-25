@@ -62,6 +62,7 @@ fn exec_round_with_envelope(
         tool_result_envelopes: vec![envelope],
         follow_up_user_texts,
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
