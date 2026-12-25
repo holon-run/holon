@@ -5410,6 +5410,9 @@ async fn handle_workspace_command(
             execution_root_id,
             path,
             cwd,
+            intent,
+            exclusive,
+            access_mode,
             output,
         } => {
             let output = holon::cli::resolve_json_output(json, output)?;
@@ -5439,6 +5442,9 @@ async fn handle_workspace_command(
                     .map(|path| path.display().to_string())
                     .filter(|value| !value.trim().is_empty()),
                 cwd: cwd.map(|cwd| cwd.display().to_string()),
+                intent,
+                exclusive,
+                access_mode,
             };
             ensure_exactly_one_selector(
                 "workspace switch",
@@ -5605,6 +5611,27 @@ fn emit_workspace_command_output(
 }
 
 fn workspace_status_text(state: &holon::types::WorkspaceStateResult) -> String {
+    let semantics = state.server_semantics();
+    let semantics_note = match semantics {
+        holon::types::WorkspaceServerSemantics::NonExclusiveMultiWriter => "",
+        holon::types::WorkspaceServerSemantics::LegacyExclusive => {
+            " [legacy exclusive semantics: server lacks non_exclusive_write capability proof]"
+        }
+        holon::types::WorkspaceServerSemantics::Unknown => {
+            " [unknown write-exclusivity semantics: server lacks non_exclusive_write capability proof]"
+        }
+    };
+    let active_usage_holders: usize = state
+        .usage
+        .iter()
+        .map(|entry| entry.holders.len() + entry.redacted_holder_count)
+        .sum();
+    let warning = state
+        .usage
+        .iter()
+        .find_map(|entry| entry.concurrent_write_warning.as_deref())
+        .map(|w| format!("; warning: {w}"))
+        .unwrap_or_default();
     match &state.active {
         Some(active) => {
             let availability = state
@@ -5622,25 +5649,52 @@ fn workspace_status_text(state: &holon::types::WorkspaceStateResult) -> String {
                     holon::types::WorktreeAvailability::Unavailable => " [unavailable]",
                 })
                 .unwrap_or("");
+            let mode_text = match (active.intent, active.exclusive, active.effective_access) {
+                (Some(intent), Some(false), Some(effective)) => format!(
+                    "intent={} non-exclusive access={}",
+                    holon::types::execution_types::workspace_usage_intent_label(intent),
+                    holon::types::execution_types::workspace_effective_access_label(effective),
+                ),
+                (Some(intent), Some(false), None) => format!(
+                    "intent={} non-exclusive",
+                    holon::types::execution_types::workspace_usage_intent_label(intent),
+                ),
+                _ => match active.access_mode.as_ref() {
+                    Some(mode) => format!("legacy:{}", workspace_access_label(mode)),
+                    None => "unknown".to_string(),
+                },
+            };
             format!(
-                "agent {} active workspace {} ({} {}) at {}{}; {} attached, {} execution roots, {} occupancies",
+                "agent {} active workspace {} ({} {}) at {}{}{}; {} attached, {} execution roots, {} usage holders{}",
                 state.agent_id,
                 active.workspace_id,
                 workspace_projection_label(&active.projection_kind),
-                workspace_access_label(&active.access_mode),
+                mode_text,
                 active.execution_root.display(),
                 availability,
+                semantics_note,
                 state.workspaces.len(),
                 state.execution_roots.len(),
-                state.occupancies.len(),
+                if semantics == holon::types::WorkspaceServerSemantics::NonExclusiveMultiWriter {
+                    active_usage_holders
+                } else {
+                    state.occupancies.len()
+                },
+                warning,
             )
         }
         None => format!(
-            "agent {} has no active workspace; {} attached, {} execution roots, {} occupancies",
+            "agent {} has no active workspace{}; {} attached, {} execution roots, {} usage holders{}",
             state.agent_id,
+            semantics_note,
             state.workspaces.len(),
             state.execution_roots.len(),
-            state.occupancies.len(),
+            if semantics == holon::types::WorkspaceServerSemantics::NonExclusiveMultiWriter {
+                active_usage_holders
+            } else {
+                state.occupancies.len()
+            },
+            warning,
         ),
     }
 }

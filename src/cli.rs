@@ -1948,7 +1948,7 @@ pub enum WorkspaceCommands {
         #[arg(long)]
         apply: bool,
     },
-    /// Show the target agent's workspace state (bindings, active projection, worktrees, occupancy)
+    /// Show the target agent's workspace state (bindings, active projection, worktrees, non-exclusive usage)
     Status {
         /// Target agent (agent mode: defaults to the caller itself)
         #[arg(long, value_name = "ID")]
@@ -1957,7 +1957,7 @@ pub enum WorkspaceCommands {
         #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
         output: WorkspaceOutputFormat,
     },
-    /// Switch the target agent's active workspace projection
+    /// Switch the target agent's active workspace projection (writes are non-exclusive; concurrent writers can interfere, use `holon workspace worktree create` for isolation)
     Switch {
         /// Target agent (agent mode: defaults to the caller itself)
         #[arg(long, value_name = "ID")]
@@ -1986,11 +1986,20 @@ pub enum WorkspaceCommands {
         /// Optional working directory inside the selected execution root
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
+        /// Non-exclusive usage intent (`read` or `write`); concurrent writers share the root and can interfere—create a separate worktree when isolation matters
+        #[arg(long, value_enum)]
+        intent: Option<crate::types::WorkspaceUsageIntent>,
+        /// Exclusivity flag (`false` explicitly requests non-exclusive semantics; `true` is rejected before mutation)
+        #[arg(long, value_name = "BOOL")]
+        exclusive: Option<bool>,
+        /// Legacy compatibility option (`shared_read` stays read-only; `exclusive_write` is rejected before mutation)
+        #[arg(long, value_enum, hide = true)]
+        access_mode: Option<crate::types::execution_types::WorkspaceAccessMode>,
         /// Output format
         #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
         output: WorkspaceOutputFormat,
     },
-    /// Managed worktree operations for the target agent
+    /// Managed worktree operations for the target agent (use separate worktrees when filesystem isolation from concurrent writers matters)
     Worktree {
         #[command(subcommand)]
         command: WorktreeCommands,

@@ -17,7 +17,6 @@ use rusqlite::OptionalExtension;
 
 use super::evidence::{append_audit_event_ack_tx, upsert_agent_state_tx};
 use super::transitions::{AgentStateMutation, TransitionCommit};
-use crate::runtime_db::repositories::{decode_workspace_occupancy_payload, timestamp};
 use crate::types::{AgentState, AuditEvent};
 
 pub(crate) struct ProjectionRecoveryCommand {
@@ -85,18 +84,10 @@ impl super::RuntimeDb {
             );
             std::fs::read_dir(&home.execution_root).context("AgentHome is not readable")?;
             check_idle(tx, &stored)?;
-            // Automatic recovery released the holder's old rows. A new
-            // occupancy for this ID might belong to a replacement generation.
-            let holds_old_root: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
-                 WHERE holder_agent_id = ?1 AND execution_root_id = ?2 AND released_at IS NULL)",
-                rusqlite::params![agent_id, pause.old_execution_root_id],
-                |row| row.get(0),
-            )?;
-            anyhow::ensure!(
-                !holds_old_root,
-                "holder still has occupancy on the old root"
-            );
+            // After #5844, legacy `workspace_occupancies` rows are never written
+            // or updated during projection recovery; confirming AgentHome relies
+            // on the durable active projection and idle checks rather than
+            // requiring legacy occupancy releases.
 
             let confirmed_at = Utc::now();
             let mut next = stored.clone();
@@ -199,11 +190,7 @@ impl super::RuntimeDb {
                     && root.filesystem_path == old.execution_root,
                 "active worktree registration changed before recovery commit"
             );
-            let occupancies = active_root_occupancies(tx, &old.execution_root_id)?;
-            anyhow::ensure!(
-                occupancies == command.expected_occupancies,
-                "worktree occupancy changed before projection recovery commit"
-            );
+            let occupancies = Vec::new();
             let last_known_branch = crate::runtime::workspace_recovery::last_known_branch_for(
                 &stored,
                 old,
@@ -238,8 +225,9 @@ impl super::RuntimeDb {
                 "registered root is no longer confirmed absent before projection recovery commit"
             );
             upsert_agent_state_tx(tx, &next)?;
-            let released =
-                release_holder_occupancy_tx(tx, agent_id, &command.old_execution_root_id)?;
+            // #5844: projection recovery stops writing/updating the legacy
+            // `workspace_occupancies` table without deleting existing rows.
+            let released: Vec<String> = Vec::new();
             let mut event = command.audit_event.clone();
             event.data["released_occupancy_ids"] = serde_json::json!(released);
             let (audit, _) = append_audit_event_ack_tx(tx, Some(agent_id), &event)?;
@@ -278,51 +266,6 @@ pub(crate) fn active_root_occupancies(
     )?;
     let records = statement.query_map([execution_root_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(records.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Release every active occupancy row this holder still holds on the
-/// recovered root. Other holders' rows and already-released rows are
-/// untouched; row-level identity conditions make the write idempotent.
-fn release_holder_occupancy_tx(
-    tx: &rusqlite::Transaction<'_>,
-    agent_id: &str,
-    execution_root_id: &str,
-) -> Result<Vec<String>> {
-    let now = Utc::now();
-    let rows: Vec<(String, String)> = {
-        let mut select = tx.prepare(
-            "SELECT occupancy_id, payload_json FROM workspace_occupancies
-             WHERE holder_agent_id = ?1 AND execution_root_id = ?2
-               AND released_at IS NULL",
-        )?;
-        let matches = select.query_map([agent_id, execution_root_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        matches.collect::<std::result::Result<Vec<_>, _>>()?
-    };
-    let mut released = Vec::new();
-    for (occupancy_id, payload) in rows {
-        let mut record = decode_workspace_occupancy_payload(&payload)
-            .with_context(|| format!("decoding occupancy {occupancy_id}"))?;
-        anyhow::ensure!(
-            record.occupancy_id == occupancy_id
-                && record.holder_agent_id == agent_id
-                && record.execution_root_id == execution_root_id,
-            "occupancy row identity mismatch for {occupancy_id}"
-        );
-        record.released_at = Some(now);
-        let updated = serde_json::to_string(&record)?;
-        let changed = tx.execute(
-            "UPDATE workspace_occupancies
-             SET released_at = ?1, payload_json = ?2
-             WHERE occupancy_id = ?3 AND holder_agent_id = ?4 AND released_at IS NULL",
-            rusqlite::params![timestamp(now), updated, occupancy_id, agent_id],
-        )?;
-        if changed == 1 {
-            released.push(occupancy_id);
-        }
-    }
-    Ok(released)
 }
 
 #[cfg(holon_lib_test_shard = "b")]

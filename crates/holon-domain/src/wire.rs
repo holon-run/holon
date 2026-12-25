@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::{
-    execution_types::{WorkspaceAccessMode, WorkspaceProjectionKind},
+    execution_types::{
+        WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+        WorkspaceUsageIntent,
+    },
     model_values::ModelRouteRef,
     ActiveWorkspaceEntry, AgentExecutionDriver, AgentIdentityView, AgentLifecycleHint,
     AgentListEntry, AgentListModelSummary, AgentModelSource, AgentPostureProjection, AgentState,
@@ -260,7 +263,16 @@ pub struct SlimActiveWorkspaceDto {
     pub execution_root_id: String,
     pub execution_root: String,
     pub projection_kind: WorkspaceProjectionKind,
-    pub access_mode: WorkspaceAccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<WorkspaceUsageIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_access: Option<WorkspaceEffectiveAccess>,
+    /// Legacy compatibility field: emitted only as `shared_read` for read-only
+    /// selections; never emitted as `exclusive_write` by non-exclusive servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<WorkspaceAccessMode>,
     pub cwd: String,
 }
 
@@ -427,13 +439,17 @@ impl From<AgentState> for SlimAgentRuntimeDto {
 
 impl From<&ActiveWorkspaceEntry> for SlimActiveWorkspaceDto {
     fn from(workspace: &ActiveWorkspaceEntry) -> Self {
+        let intent = workspace.usage_intent();
         Self {
             workspace_id: workspace.workspace_id.clone(),
             workspace_anchor: workspace.workspace_anchor.display().to_string(),
             execution_root_id: workspace.execution_root_id.clone(),
             execution_root: workspace.execution_root.display().to_string(),
             projection_kind: workspace.projection_kind,
-            access_mode: workspace.access_mode,
+            intent: Some(intent),
+            exclusive: Some(false),
+            effective_access: None,
+            access_mode: intent.to_wire_legacy_access_mode(),
             cwd: workspace.cwd.display().to_string(),
         }
     }
@@ -581,13 +597,18 @@ impl SlimAgentDto {
 
 impl From<SlimActiveWorkspaceDto> for ActiveWorkspaceEntry {
     fn from(workspace: SlimActiveWorkspaceDto) -> Self {
+        let access_mode = workspace
+            .intent
+            .map(WorkspaceUsageIntent::to_persisted_access_mode)
+            .or(workspace.access_mode)
+            .unwrap_or(WorkspaceAccessMode::SharedRead);
         Self {
             workspace_id: workspace.workspace_id,
             workspace_anchor: PathBuf::from(workspace.workspace_anchor),
             execution_root_id: workspace.execution_root_id,
             execution_root: PathBuf::from(workspace.execution_root),
             projection_kind: workspace.projection_kind,
-            access_mode: workspace.access_mode,
+            access_mode,
             cwd: PathBuf::from(workspace.cwd),
             occupancy_id: None,
             projection_metadata: None,

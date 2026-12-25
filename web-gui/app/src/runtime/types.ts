@@ -187,6 +187,9 @@ export interface WorkspaceSummary {
   anchor: string;
   executionRootId?: string;
   projectionKind?: string;
+  intent?: "read" | "write" | string;
+  exclusive?: boolean;
+  effectiveAccess?: "unauthorized" | "read_only" | "read_write" | string;
   accessMode?: string;
   executionRoot?: string;
   cwd?: string;

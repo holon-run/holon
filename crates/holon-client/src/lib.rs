@@ -1921,13 +1921,120 @@ impl LocalClient {
             .await
     }
 
+    /// Classify the server's workspace write-exclusivity semantics from
+    /// explicit capability proof rather than assuming non-exclusive support
+    /// when capability metadata is absent (#5844).
+    pub fn classify_workspace_server_semantics(
+        status: Option<&RuntimeStatusResponse>,
+        state: Option<&holon_domain::WorkspaceStateResult>,
+    ) -> holon_domain::WorkspaceServerSemantics {
+        if let Some(status) = status {
+            if let Some(caps) = status.workspace_capabilities {
+                return if caps.non_exclusive_write {
+                    holon_domain::WorkspaceServerSemantics::NonExclusiveMultiWriter
+                } else {
+                    holon_domain::WorkspaceServerSemantics::LegacyExclusive
+                };
+            }
+        }
+        if let Some(state) = state {
+            return state.server_semantics();
+        }
+        holon_domain::WorkspaceServerSemantics::Unknown
+    }
+
+    /// Probe the server's read-only `/api/control/runtime/status` endpoint to
+    /// determine whether it proves non-exclusive multi-writer workspace
+    /// semantics.
+    pub async fn probe_workspace_server_semantics(
+        &self,
+    ) -> Result<holon_domain::WorkspaceServerSemantics> {
+        let status = self.runtime_status().await?;
+        Ok(status.workspace_server_semantics())
+    }
+
+    /// Verify via read-only `/api/control/runtime/status` (with read-only
+    /// `/api/control/agents/{agent_id}/workspace/state` fallback when daemon
+    /// service metadata is unavailable, e.g. embedded HTTP servers) that the
+    /// target server explicitly proves
+    /// `workspace_capabilities.non_exclusive_write == true` before attempting a
+    /// shared/non-exclusive write request.
+    ///
+    /// Fails closed with zero mutation side effects when talking to an older
+    /// server lacking capability proof.
+    pub async fn verify_non_exclusive_write_capability(&self) -> Result<()> {
+        let status = self.runtime_status().await.map_err(|error| {
+            anyhow!(
+                "cannot verify server non-exclusive workspace capability via GET /api/control/runtime/status: {error:#}; \
+                 refusing to automatically attempt shared write against an unproven server without side effects"
+            )
+        })?;
+        Self::ensure_non_exclusive_write_semantics(
+            status.workspace_server_semantics(),
+            "/api/control/runtime/status",
+        )
+    }
+
+    async fn verify_non_exclusive_write_capability_for_agent(&self, agent_id: &str) -> Result<()> {
+        match self.runtime_status().await {
+            Ok(status) => Self::ensure_non_exclusive_write_semantics(
+                status.workspace_server_semantics(),
+                "/api/control/runtime/status",
+            ),
+            Err(status_error) => match self.workspace_state(agent_id).await {
+                Ok(state) => Self::ensure_non_exclusive_write_semantics(
+                    state.server_semantics(),
+                    &format!("/api/control/agents/{agent_id}/workspace/state"),
+                ),
+                Err(_) => Err(anyhow!(
+                    "cannot verify server non-exclusive workspace capability via GET /api/control/runtime/status ({status_error:#}) \
+                     or GET /api/control/agents/{agent_id}/workspace/state; \
+                     refusing to automatically attempt shared write against an unproven server without side effects"
+                )),
+            },
+        }
+    }
+
+    fn ensure_non_exclusive_write_semantics(
+        semantics: holon_domain::WorkspaceServerSemantics,
+        probe_path: &str,
+    ) -> Result<()> {
+        match semantics {
+            holon_domain::WorkspaceServerSemantics::NonExclusiveMultiWriter => Ok(()),
+            holon_domain::WorkspaceServerSemantics::LegacyExclusive => Err(anyhow!(
+                "server reports legacy exclusive workspace semantics (`workspace_capabilities.non_exclusive_write` is not proven true in {probe_path}); \
+                 refusing to automatically attempt shared write without side effects — upgrade the server or use a separate worktree"
+            )),
+            holon_domain::WorkspaceServerSemantics::Unknown => Err(anyhow!(
+                "server lacks non-exclusive workspace capability proof (`workspace_capabilities` missing in {probe_path}; \
+                 semantics are legacy or unknown); refusing to automatically attempt shared write without side effects — upgrade the server or use a separate worktree"
+            )),
+        }
+    }
+
     /// Switch the target agent's active workspace projection (control-plane
     /// parity with the `SwitchWorkspace` built-in tool).
+    ///
+    /// When the caller requests non-exclusive/shared write (`intent: write` or
+    /// `exclusive: false`, or omits `intent`/`access_mode`), verifies server
+    /// capability proof first via a read-only probe so a new client never
+    /// automatically attempts a shared write against an older server.
     pub async fn switch_workspace(
         &self,
         agent_id: &str,
         request: SwitchWorkspaceRequest,
     ) -> Result<holon_domain::SwitchWorkspaceResult> {
+        let strictly_read_only = (request.intent == Some(holon_domain::WorkspaceUsageIntent::Read)
+            && request.access_mode
+                != Some(holon_domain::execution_types::WorkspaceAccessMode::ExclusiveWrite))
+            || (request.intent.is_none()
+                && request.access_mode
+                    == Some(holon_domain::execution_types::WorkspaceAccessMode::SharedRead));
+        let requires_non_exclusive_proof = !strictly_read_only || request.exclusive == Some(false);
+        if requires_non_exclusive_proof {
+            self.verify_non_exclusive_write_capability_for_agent(agent_id)
+                .await?;
+        }
         self.post_control_json(
             &format!("/control/agents/{agent_id}/workspace/switch"),
             &request,

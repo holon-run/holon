@@ -6,7 +6,6 @@ use crate::{
     },
     runtime_db::{
         evidence::upsert_agent_state_at_tx, repositories::projected_agent_state_on, task_snapshot,
-        task_worktree_settlement::release_matching_legacy_occupancy_on,
     },
     system::{
         EffectiveExecution, ExecutionScopeKind, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
@@ -158,27 +157,13 @@ pub(crate) fn detach_original_stop_projection_tx<'a>(
     if child_projection_matches || child_session_matches {
         let mut state = state_opt.expect("child state present when detaching");
         let now = Utc::now();
-        let legacy_occupancy_id = if child_projection_matches {
-            state
-                .active_workspace_entry
-                .take()
-                .and_then(|entry| entry.occupancy_id)
-        } else {
-            None
-        };
+        if child_projection_matches {
+            state.active_workspace_entry = None;
+        }
         if child_session_matches {
             state.worktree_session = None;
         }
         upsert_agent_state_at_tx(tx, &state, now)?;
-        if let Some(occupancy_id) = legacy_occupancy_id.as_deref() {
-            release_matching_legacy_occupancy_on(
-                tx,
-                occupancy_id,
-                &child.scope.agent_id,
-                &root.execution_root_id,
-                now,
-            )?;
-        }
         // Verify via a single primary-key readback on `agent_states` that the
         // child no longer retains any active projection or legacy session on
         // `root`, avoiding a second full workspace reference scan in the same

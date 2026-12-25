@@ -117,6 +117,18 @@ impl RuntimeHost {
             .acquire_workspace_cleanup_lease(execution_root_id)
     }
 
+    pub(crate) fn reserve_real_reference_cleanup_lease(
+        &self,
+        target: &crate::host_registry::CheckoutFenceTarget,
+        verify_and_handoff: impl FnOnce(
+            &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        ) -> Result<()>,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
+        self.inner
+            .registry
+            .reserve_real_reference_cleanup_lease(target, verify_and_handoff)
+    }
+
     pub(crate) fn acquire_workspace_reconciliation_lease(
         &self,
         execution_root_id: &str,

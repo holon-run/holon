@@ -25,13 +25,14 @@ pub use local::LocalSystem;
 pub use process::{ProcessHost, RunningProcess};
 pub use types::{
     execution_backend_label, execution_guarantee_label, workspace_access_mode_kind_label,
-    workspace_access_mode_label, workspace_projection_kind_label, workspace_projection_label,
-    CaptureSpec, DirEntry, EditOptions, EffectiveExecution, ExecutionBackendKind,
-    ExecutionGuaranteeLevel, ExecutionPolicySnapshot, ExecutionProfile, ExecutionRootRef,
-    ExecutionScopeKind, ExecutionSnapshot, FileContent, FileRead, FileStat, ProcessEnvPolicy,
-    ProcessExecutionCapabilitySnapshot, ProcessPurpose, ProcessRequest, ProcessResult,
-    ProgramInvocation, RemoveOptions, ResourceAuthoritySnapshot, RunningProcessExitStatus,
-    StdioSpec, StopSignal, WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+    workspace_access_mode_label, workspace_effective_access_label, workspace_projection_kind_label,
+    workspace_projection_label, workspace_usage_intent_label, CaptureSpec, DirEntry, EditOptions,
+    EffectiveExecution, ExecutionBackendKind, ExecutionGuaranteeLevel, ExecutionPolicySnapshot,
+    ExecutionProfile, ExecutionRootRef, ExecutionScopeKind, ExecutionSnapshot, FileContent,
+    FileRead, FileStat, ProcessEnvPolicy, ProcessExecutionCapabilitySnapshot, ProcessPurpose,
+    ProcessRequest, ProcessResult, ProgramInvocation, RemoveOptions, ResourceAuthoritySnapshot,
+    RunningProcessExitStatus, StdioSpec, StopSignal, WorkspaceAccessMode, WorkspaceCapabilities,
+    WorkspaceEffectiveAccess, WorkspaceProjectionKind, WorkspaceServerSemantics,
     WorkspaceUsageIntent, WriteOptions,
 };
 pub use workspace::WorkspaceView;

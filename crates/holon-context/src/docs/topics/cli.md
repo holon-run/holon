@@ -20,24 +20,31 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - `holon workspace status [--agent <id>] [--output auto|json|text]` returns the
   same `WorkspaceStateResult` payload as
   `GET /api/control/agents/{agent_id}/workspace/state` (bindings, active
-  projection, execution roots, occupancy). Omitted `--agent` targets the
-  declared caller in agent mode or the configured default in operator mode.
-- `holon workspace switch [--agent <id>] (--workspace-id <id> | --execution-root-id <id> | --path <dir>) [--cwd <dir>] [--output auto|json|text]`
+  projection with `intent: read|write`, `exclusive: false`, independent
+  `effective_access`, execution roots, and derived non-exclusive usage). Omitted
+  `--agent` targets the declared caller in agent mode or the configured default
+  in operator mode. When talking to an older server lacking
+  `workspace_capabilities.non_exclusive_write`, output marks legacy or unknown
+  semantics rather than assuming shared writes.
+- `holon workspace switch [--agent <id>] (--workspace-id <id> | --execution-root-id <id> | --path <dir>) [--cwd <dir>] [--intent read|write] [--exclusive false] [--output auto|json|text]`
   mirrors `SwitchWorkspace` over `POST /api/control/agents/{agent_id}/workspace/switch`:
-  exactly one selector, `--cwd` optional, and the runtime validation and
-  recovery-pause gating apply unchanged; a relative `--path` resolves from the
-  CLI working directory, never the daemon's.
+  exactly one selector, `--cwd` optional, writes are non-exclusive (concurrent
+  writers on the same root can interfere; use separate worktrees when isolation
+  matters), explicit exclusivity requests are rejected before mutation, and the
+  runtime validation and recovery-pause gating apply unchanged; a relative
+  `--path` resolves from the CLI working directory, never the daemon's.
 - `holon workspace worktree list [--agent <id>] [--output auto|json|text]` reads
   the worktree task summary route `GET /api/agents/{agent_id}/worktree-summary`
   (`{agent_id, summary}`); it summarizes worktree-backed tasks, not the
   registered-worktree registry.
 - `holon workspace worktree create [--agent <id>] --workspace-id <id> --branch <name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate] [--on-existing reuse|error] [--output auto|json|text]`
   mirrors `CreateWorktree` over `POST /api/control/agents/{agent_id}/worktrees`.
-  Creation activates by default; `--on-existing reuse` (default) reuses one
-  unambiguous live worktree without resetting it.
+  Use separate worktrees when filesystem isolation from concurrent writers
+  matters. Creation activates by default; `--on-existing reuse` (default) reuses
+  one unambiguous live worktree without resetting it.
 - `holon workspace worktree remove [--agent <id>] (--execution-root-id <id> | --path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged] [--merged-into <ref>] [--output auto|json|text]`
   mirrors `RemoveWorktree` over `POST /api/control/agents/{agent_id}/worktrees/remove`
-  with unchanged registered-worktree, occupancy, and unmerged-branch protections.
+  with unchanged registered-worktree, live-reference, and unmerged-branch protections.
 - These are peer control-plane commands: declared caller context is a trace,
   not authorization; malformed `HOLON_CALLER_*` context fails closed before any
   request is sent. On shell-enabled agents, the corresponding native

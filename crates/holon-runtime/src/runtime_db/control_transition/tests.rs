@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime_db::evidence::upsert_workspace_occupancy_tx;
 use crate::{
     domain::execution_protocol::{
         AdmittedFences, ExecutionAttempt, ExecutionOrigin, ExecutionPriority, ExecutionProvenance,
@@ -531,10 +532,10 @@ fn complete_stop_commits_all_segments_and_exact_original_obligations() {
         delta.external_triggers[0].status,
         ExternalTriggerStatus::Revoked
     );
-    assert_eq!(
-        delta.workspace_occupancy.unwrap().released_at,
-        Some(command.prepared_at)
-    );
+    // #5844 cutover: Stop clears active_workspace_entry without mutating legacy
+    // workspace_occupancies rows.
+    assert!(delta.workspace_occupancy.is_none());
+    assert!(receipt.outcome.released_occupancy_id.is_none());
     assert_eq!(receipt.obligation_ids.len(), 3);
     assert!(!receipt.audit_bindings.is_empty());
     assert_eq!(receipt.index_bindings.len(), 2);

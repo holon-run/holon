@@ -454,6 +454,9 @@ impl TuiProjection {
                                 execution_root: None,
                                 cwd: None,
                                 projection_kind: None,
+                                intent: None,
+                                exclusive: None,
+                                effective_access: None,
                                 access_mode: None,
                                 worktree: None,
                             });
@@ -1241,13 +1244,26 @@ impl TuiProjection {
         else {
             return false;
         };
-        let Some(access_mode) = payload
+        let intent = payload
+            .get("intent")
+            .cloned()
+            .and_then(decode_value::<crate::system::WorkspaceUsageIntent>);
+        let legacy_access_mode = payload
             .get("access_mode")
             .cloned()
-            .and_then(decode_value::<WorkspaceAccessMode>)
+            .and_then(decode_value::<WorkspaceAccessMode>);
+        let Some(access_mode) = intent
+            .map(crate::system::WorkspaceUsageIntent::to_persisted_access_mode)
+            .or(legacy_access_mode)
         else {
             return false;
         };
+        let resolved_intent = intent.unwrap_or_else(|| access_mode.usage_intent());
+        let exclusive = payload.get("exclusive").and_then(|v| v.as_bool());
+        let effective_access = payload
+            .get("effective_access")
+            .cloned()
+            .and_then(decode_value::<crate::system::WorkspaceEffectiveAccess>);
         let Some(cwd) = payload
             .get("cwd")
             .cloned()
@@ -1288,7 +1304,14 @@ impl TuiProjection {
             existing.execution_root = Some(entry.execution_root.display().to_string());
             existing.cwd = Some(cwd.display().to_string());
             existing.projection_kind = Some(projection_kind);
-            existing.access_mode = Some(access_mode);
+            existing.intent = Some(resolved_intent);
+            existing.exclusive = exclusive;
+            existing.effective_access = effective_access;
+            existing.access_mode = if exclusive == Some(false) {
+                resolved_intent.to_wire_legacy_access_mode()
+            } else {
+                legacy_access_mode
+            };
             existing.worktree = None;
         } else {
             self.workspace.workspaces.insert(
@@ -1303,7 +1326,14 @@ impl TuiProjection {
                     execution_root: Some(entry.execution_root.display().to_string()),
                     cwd: Some(cwd.display().to_string()),
                     projection_kind: Some(projection_kind),
-                    access_mode: Some(access_mode),
+                    intent: Some(resolved_intent),
+                    exclusive,
+                    effective_access,
+                    access_mode: if exclusive == Some(false) {
+                        resolved_intent.to_wire_legacy_access_mode()
+                    } else {
+                        legacy_access_mode
+                    },
                     worktree: None,
                 },
             );
@@ -1480,6 +1510,7 @@ fn build_workspace_snapshot(
             original_branch: Some(s.original_branch.clone()),
             original_cwd: Some(s.original_cwd.display().to_string()),
         });
+        let intent = entry.usage_intent();
         result.push(AgentWorkspaceInfo {
             workspace_id: entry.workspace_id.clone(),
             workspace_alias: None,
@@ -1490,7 +1521,10 @@ fn build_workspace_snapshot(
             execution_root: Some(entry.execution_root.display().to_string()),
             cwd: Some(entry.cwd.display().to_string()),
             projection_kind: Some(entry.projection_kind),
-            access_mode: Some(entry.access_mode),
+            intent: Some(intent),
+            exclusive: Some(false),
+            effective_access: None,
+            access_mode: intent.to_wire_legacy_access_mode(),
             worktree,
         });
     }
@@ -1509,6 +1543,9 @@ fn build_workspace_snapshot(
                 execution_root: None,
                 cwd: None,
                 projection_kind: None,
+                intent: None,
+                exclusive: None,
+                effective_access: None,
                 access_mode: None,
                 worktree: None,
             });

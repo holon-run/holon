@@ -4,7 +4,9 @@ use super::ToolModelRenderContext;
 use crate::tool::spec::typed_spec;
 use crate::types::ExecutionRootEntry;
 use crate::types::ToolCapabilityFamily;
+use crate::types::WorkspaceActiveProjection;
 use crate::types::WorkspaceOccupancyRecord;
+use crate::types::WorkspaceRootUsageView;
 use crate::types::WorkspaceStateResult;
 use anyhow::Result;
 use schemars::JsonSchema;
@@ -46,6 +48,7 @@ pub fn workspace_state_receipt(
 ) -> Value {
     let selected_roots = select_execution_roots(state, root_limit);
     let selected_occupancies = select_occupancies(&state.occupancies, occupancy_limit);
+    let selected_usage = state.usage.iter().take(occupancy_limit).collect::<Vec<_>>();
     let selected_workspaces = state
         .workspaces
         .iter()
@@ -75,6 +78,14 @@ pub fn workspace_state_receipt(
             "selection": "active_then_occupied_then_recent",
             "items": selected_roots.into_iter().map(execution_root_summary).collect::<Vec<_>>(),
         },
+        "usage": {
+            "total": state.usage.len(),
+            "returned": selected_usage.len(),
+            "truncated": selected_usage.len() < state.usage.len(),
+            "items": selected_usage.into_iter().map(usage_summary).collect::<Vec<_>>(),
+        },
+        "workspace_capabilities": state.workspace_capabilities,
+        "server_semantics": state.server_semantics(),
         "occupancies": {
             "total": state.occupancies.len(),
             "returned": selected_occupancies.len(),
@@ -93,12 +104,19 @@ fn select_execution_roots(state: &WorkspaceStateResult, limit: usize) -> Vec<&Ex
         .active
         .as_ref()
         .map(|active| active.execution_root_id.as_str());
-    let occupied_root_ids = state
+    let mut occupied_root_ids = state
         .occupancies
         .iter()
         .filter(|occupancy| occupancy.released_at.is_none())
         .map(|occupancy| occupancy.execution_root_id.as_str())
         .collect::<HashSet<_>>();
+    for root_usage in &state.usage {
+        if !root_usage.holders.is_empty() || root_usage.redacted_holder_count > 0 {
+            if let Some(root_id) = root_usage.execution_root_id.as_deref() {
+                occupied_root_ids.insert(root_id);
+            }
+        }
+    }
 
     if let Some(active_root_id) = active_root_id {
         if let Some(root) = state
@@ -173,16 +191,43 @@ fn workspace_summary(workspace: &crate::types::WorkspaceEntry) -> Value {
     })
 }
 
-fn active_summary(active: &crate::types::ActiveWorkspaceEntry) -> Value {
-    serde_json::json!({
+fn active_summary(active: &WorkspaceActiveProjection) -> Value {
+    let mut obj = serde_json::json!({
         "workspace_id": truncate_chars(&active.workspace_id, STRING_LIMIT),
         "workspace_anchor": truncate_chars(&active.workspace_anchor.display().to_string(), STRING_LIMIT),
         "execution_root_id": truncate_chars(&active.execution_root_id, STRING_LIMIT),
         "execution_root": truncate_chars(&active.execution_root.display().to_string(), STRING_LIMIT),
         "projection_kind": active.projection_kind,
-        "access_mode": active.access_mode,
+        "intent": active.intent,
+        "exclusive": active.exclusive,
+        "effective_access": active.effective_access,
         "cwd": truncate_chars(&active.cwd.display().to_string(), STRING_LIMIT),
         "occupancy_id": active.occupancy_id.as_deref().map(|value| truncate_chars(value, STRING_LIMIT)),
+    });
+    if let Some(access_mode) = active.access_mode {
+        obj["access_mode"] = serde_json::json!(access_mode);
+    }
+    obj
+}
+
+fn usage_summary(usage: &WorkspaceRootUsageView) -> Value {
+    serde_json::json!({
+        "workspace_id": truncate_chars(&usage.workspace_id, STRING_LIMIT),
+        "execution_root_id": usage.execution_root_id.as_deref().map(|value| truncate_chars(value, STRING_LIMIT)),
+        "completeness": usage.completeness,
+        "exclusive": usage.exclusive,
+        "holders": usage.holders.iter().map(|holder| serde_json::json!({
+            "agent_id": truncate_chars(&holder.agent_id, STRING_LIMIT),
+            "incarnation": holder.incarnation,
+            "intent": holder.intent,
+            "exclusive": holder.exclusive,
+            "reasons": holder.reasons,
+        })).collect::<Vec<_>>(),
+        "redacted_holder_count": usage.redacted_holder_count,
+        "has_redacted_write_intent": usage.has_redacted_write_intent,
+        "uncertainty_count": usage.uncertainty_count,
+        "uncertainty_kinds": usage.uncertainty_kinds,
+        "concurrent_write_warning": usage.concurrent_write_warning,
     })
 }
 

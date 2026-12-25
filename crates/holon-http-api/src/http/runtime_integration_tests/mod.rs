@@ -29,4 +29,5 @@ mod quarantine_tests;
 mod reader_pool_http_tests;
 mod resource_writer_tests;
 mod work_planning_http_tests;
+mod workspace_multi_writer_http_tests;
 mod workspace_reverify_http_tests;

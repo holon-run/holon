@@ -77,6 +77,11 @@ pub use brief::*;
 pub use context_config::{ContextBudgetOverrides, ContextConfig};
 #[cfg(feature = "error-sanitization")]
 pub use error_sanitization::sanitize_runtime_error_text;
+pub use execution_types::{
+    WorkspaceCapabilities, WorkspaceEffectiveAccess, WorkspaceServerSemantics,
+    WorkspaceUsageIntent, WORKSPACE_CONCURRENT_WRITE_WARNING,
+    WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE,
+};
 pub use input::*;
 pub use instructions::*;
 pub use language::*;

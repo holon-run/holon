@@ -1033,7 +1033,7 @@ fn workspace_access_resolution_and_legacy_write_exclusivity_matrix() {
         WorkspaceEffectiveAccess::ReadOnly
     );
 
-    // 6. Legacy write exclusivity and occupancy maintenance remain unchanged in #5840.
+    // 6. #5844 cutover: write exclusivity is removed and legacy occupancy rows are no longer written.
     let first = fx
         .registry
         .acquire_workspace_occupancy(
@@ -1042,21 +1042,23 @@ fn workspace_access_resolution_and_legacy_write_exclusivity_matrix() {
             "writer-1",
             WorkspaceAccessMode::ExclusiveWrite,
         )
-        .unwrap()
-        .expect("first exclusive writer succeeds");
-    let second = fx.registry.acquire_workspace_occupancy(
-        &fx.ws_a,
-        &fx.root_a1.execution_root_id,
-        "writer-2",
-        WorkspaceAccessMode::ExclusiveWrite,
-    );
-    assert!(
-        second.is_err(),
-        "second writer must still be rejected by legacy write exclusivity in #5840"
-    );
-    fx.registry
-        .release_workspace_occupancy(&first.occupancy_id)
         .unwrap();
+    assert!(first.is_none());
+    let second = fx
+        .registry
+        .acquire_workspace_occupancy(
+            &fx.ws_a,
+            &fx.root_a1.execution_root_id,
+            "writer-2",
+            WorkspaceAccessMode::ExclusiveWrite,
+        )
+        .unwrap();
+    assert!(second.is_none());
+    assert!(fx
+        .registry
+        .active_workspace_occupancies_for_root(&fx.root_a1.execution_root_id)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

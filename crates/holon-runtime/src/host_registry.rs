@@ -688,12 +688,18 @@ impl RuntimeRegistry {
             .remove(&admission_id);
     }
 
+    /// Validate non-exclusive admission against active destructive cleanup
+    /// leases without enforcing writer exclusion or mutating the legacy
+    /// `workspace_occupancies` table (#5844).
+    ///
+    /// Multiple authorized writers may select the same execution root
+    /// concurrently; destructive cleanup still excludes admission.
     pub(crate) fn acquire_workspace_occupancy(
         &self,
-        workspace_id: &str,
+        _workspace_id: &str,
         execution_root_id: &str,
-        holder_agent_id: &str,
-        access_mode: WorkspaceAccessMode,
+        _holder_agent_id: &str,
+        _access_mode: WorkspaceAccessMode,
     ) -> Result<Option<WorkspaceOccupancyRecord>> {
         let keys =
             self.resolve_checkout_keys(&CheckoutFenceTarget::from_root_id(execution_root_id));
@@ -708,35 +714,8 @@ impl RuntimeRegistry {
                 execution_root_id
             ));
         }
-        let active = self.active_workspace_occupancies_for_root(execution_root_id)?;
-        if let Some(existing) = active.iter().find(|record| {
-            record.holder_agent_id == holder_agent_id && record.access_mode == access_mode
-        }) {
-            return Ok(Some(existing.clone()));
-        }
-        if access_mode == WorkspaceAccessMode::ExclusiveWrite
-            && active.iter().any(|record| {
-                record.holder_agent_id != holder_agent_id
-                    && record.access_mode == WorkspaceAccessMode::ExclusiveWrite
-            })
-        {
-            return Err(anyhow!(
-                "execution root {} already has an exclusive_write holder",
-                execution_root_id
-            ));
-        }
-        let record = WorkspaceOccupancyRecord {
-            occupancy_id: ids::workspace_occupancy_id(),
-            execution_root_id: execution_root_id.to_string(),
-            workspace_id: workspace_id.to_string(),
-            holder_agent_id: holder_agent_id.to_string(),
-            access_mode,
-            acquired_at: chrono::Utc::now(),
-            released_at: None,
-        };
-        self.append_workspace_occupancy(&record)?;
         drop(fence);
-        Ok(Some(record))
+        Ok(None)
     }
 
     /// Acquire a short destructive cleanup lease for a real checkout (including
@@ -900,19 +879,13 @@ impl RuntimeRegistry {
             .remove(&lease_id);
     }
 
+    /// No-op after #5844: legacy `workspace_occupancies` rows are never
+    /// inserted, updated, or deleted on normal workspace transitions.
     pub(crate) fn release_workspace_occupancy(
         &self,
-        occupancy_id: &str,
+        _occupancy_id: &str,
     ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        let Some(mut record) = self.workspace_occupancy_by_id(occupancy_id)? else {
-            return Ok(None);
-        };
-        if record.released_at.is_some() {
-            return Ok(Some(record));
-        }
-        record.released_at = Some(chrono::Utc::now());
-        self.append_workspace_occupancy(&record)?;
-        Ok(Some(record))
+        Ok(None)
     }
 
     pub(crate) fn ensure_workspace_entry(

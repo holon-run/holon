@@ -826,6 +826,29 @@ fn state_workspace_snapshot(
             agent.worktree_session.as_ref(),
         );
 
+        let intent = active_entry.usage_intent();
+        let own_home = crate::types::agent_home_workspace_id(&agent.id);
+        let is_own_home = active_entry.workspace_id == own_home
+            || active_entry.workspace_id == crate::types::AGENT_HOME_WORKSPACE_ID;
+        let authorized = if active_entry.workspace_id.starts_with("agent_home:")
+            && active_entry.workspace_id != own_home
+        {
+            false
+        } else {
+            is_own_home
+                || agent
+                    .attached_workspaces
+                    .iter()
+                    .any(|id| id == &active_entry.workspace_id)
+        };
+        let effective_access = if authorized {
+            crate::system::WorkspaceEffectiveAccess::from_access_mode(Some(
+                active_entry.access_mode,
+            ))
+        } else {
+            crate::system::WorkspaceEffectiveAccess::Unauthorized
+        };
+
         workspaces.push(AgentWorkspaceInfo {
             workspace_id: active_entry.workspace_id.clone(),
             workspace_alias: registry_entry.and_then(|e| e.workspace_alias.clone()),
@@ -836,7 +859,10 @@ fn state_workspace_snapshot(
             execution_root: Some(active_entry.execution_root.display().to_string()),
             cwd: Some(active_entry.cwd.display().to_string()),
             projection_kind: Some(active_entry.projection_kind),
-            access_mode: Some(active_entry.access_mode),
+            intent: Some(intent),
+            exclusive: Some(false),
+            effective_access: Some(effective_access),
+            access_mode: intent.to_wire_legacy_access_mode(),
             worktree,
         });
     }
@@ -862,6 +888,9 @@ fn state_workspace_snapshot(
                 execution_root: None,
                 cwd: None,
                 projection_kind: None,
+                intent: None,
+                exclusive: None,
+                effective_access: None,
                 access_mode: None,
                 worktree: None,
             });
@@ -877,6 +906,9 @@ fn state_workspace_snapshot(
                 execution_root: None,
                 cwd: None,
                 projection_kind: None,
+                intent: None,
+                exclusive: None,
+                effective_access: None,
                 access_mode: None,
                 worktree: None,
             });

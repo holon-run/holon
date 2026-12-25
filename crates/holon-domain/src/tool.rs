@@ -2,9 +2,13 @@ use super::message::AuthorityClass;
 use super::serde_helpers::is_false;
 use super::task::{CommandTaskStatusSnapshot, TaskHandle, TaskStatusSnapshot};
 use super::workspace::{
-    ActiveWorkspaceEntry, ExecutionRootEntry, WorkspaceEntry, WorkspaceOccupancyRecord,
+    ExecutionRootEntry, WorkspaceActiveProjection, WorkspaceEntry, WorkspaceOccupancyRecord,
+    WorkspaceRootUsageView,
 };
-use crate::execution_types::{WorkspaceAccessMode, WorkspaceProjectionKind};
+use crate::execution_types::{
+    WorkspaceAccessMode, WorkspaceCapabilities, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+    WorkspaceServerSemantics, WorkspaceUsageIntent,
+};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -439,6 +443,12 @@ pub struct UseWorkspaceResult {
     pub mode: String,
     pub projection_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<WorkspaceUsageIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_access: Option<WorkspaceEffectiveAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_text: Option<String>,
 }
 
@@ -448,11 +458,45 @@ pub struct WorkspaceStateResult {
     pub attached_workspace_ids: Vec<String>,
     pub workspaces: Vec<WorkspaceEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active: Option<ActiveWorkspaceEntry>,
+    pub active: Option<WorkspaceActiveProjection>,
     pub execution_roots: Vec<ExecutionRootEntry>,
+    /// Derived non-exclusive usage view for visible workspaces/roots
+    /// (`intent: read|write`, `exclusive: false`, completeness, and concurrent
+    /// writer warnings), filtered by display visibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<WorkspaceRootUsageView>,
+    /// Explicit server capability proof for non-exclusive multi-writer
+    /// semantics (#5844). Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_capabilities: Option<WorkspaceCapabilities>,
+    /// Legacy occupancy list retained empty by non-exclusive servers for wire
+    /// compatibility during rollout.
+    #[serde(default)]
     pub occupancies: Vec<WorkspaceOccupancyRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_text: Option<String>,
+}
+
+impl WorkspaceStateResult {
+    /// Classify the server's write-exclusivity semantics from explicit
+    /// capability proof rather than assuming non-exclusive support when
+    /// capability metadata is absent.
+    pub fn server_semantics(&self) -> WorkspaceServerSemantics {
+        if let Some(caps) = self.workspace_capabilities {
+            return if caps.non_exclusive_write {
+                WorkspaceServerSemantics::NonExclusiveMultiWriter
+            } else {
+                WorkspaceServerSemantics::LegacyExclusive
+            };
+        }
+        if self.active.as_ref().and_then(|a| a.access_mode).is_some()
+            || !self.occupancies.is_empty()
+        {
+            WorkspaceServerSemantics::LegacyExclusive
+        } else {
+            WorkspaceServerSemantics::Unknown
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -486,9 +530,39 @@ pub struct SwitchWorkspaceResult {
     pub execution_root: PathBuf,
     pub cwd: PathBuf,
     pub projection_kind: WorkspaceProjectionKind,
-    pub access_mode: WorkspaceAccessMode,
+    /// Non-exclusive usage intent (`read` or `write`). Absent only when
+    /// decoding a response from a legacy server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<WorkspaceUsageIntent>,
+    /// Explicitly `Some(false)` from non-exclusive servers. Absent when
+    /// decoding a response from a legacy server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    /// Effective workspace access derived from current grants and policy,
+    /// independent of usage intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_access: Option<WorkspaceEffectiveAccess>,
+    /// Legacy compatibility field: emitted only as `shared_read` for read-only
+    /// selections; never emitted as `exclusive_write` by non-exclusive servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<WorkspaceAccessMode>,
+    /// Advisory warning when another writer already shares this root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_write_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_text: Option<String>,
+}
+
+impl SwitchWorkspaceResult {
+    pub fn server_semantics(&self) -> WorkspaceServerSemantics {
+        if self.exclusive == Some(false) && self.intent.is_some() {
+            WorkspaceServerSemantics::NonExclusiveMultiWriter
+        } else if self.access_mode.is_some() {
+            WorkspaceServerSemantics::LegacyExclusive
+        } else {
+            WorkspaceServerSemantics::Unknown
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

@@ -1137,29 +1137,36 @@ async fn stop_releases_active_workspace_occupancy() {
         .await
         .unwrap();
 
-    let occupancy_id = runtime
+    let active_entry = runtime
         .agent_state()
         .await
         .unwrap()
         .active_workspace_entry
-        .as_ref()
-        .and_then(|entry| entry.occupancy_id.clone())
-        .expect("exclusive workspace should acquire occupancy");
+        .expect("workspace entry should be active");
+    assert!(
+        active_entry.occupancy_id.is_none(),
+        "#5844: entering a workspace must not write legacy occupancy"
+    );
+    assert!(
+        host.workspace_occupancies().unwrap().is_empty(),
+        "#5844: workspace_occupancies table must remain unwritten"
+    );
     runtime.control(ControlAction::Stop).await.unwrap();
 
     let stopped = runtime.agent_state().await.unwrap();
     assert_eq!(stopped.status, AgentStatus::Stopped);
-    assert!(
-        stopped.active_workspace_entry.is_none(),
-        "stopped agents should not keep an active workspace entry"
+    // Without a legacy occupancy_id, Stop preserves the selected workspace entry
+    // cleanly without mutating `workspace_occupancies`, and peers are not blocked.
+    assert_eq!(
+        stopped
+            .active_workspace_entry
+            .as_ref()
+            .map(|entry| (&entry.workspace_id, &entry.occupancy_id)),
+        Some((&workspace.workspace_id, &None)),
     );
-    let released = host
-        .workspace_occupancy_by_id(&occupancy_id)
-        .unwrap()
-        .expect("occupancy record should remain queryable");
     assert!(
-        released.released_at.is_some(),
-        "stop should release the workspace occupancy"
+        host.workspace_occupancies().unwrap().is_empty(),
+        "stop must not write legacy workspace_occupancies rows"
     );
 
     host.create_named_agent("peer", None).await.unwrap();
