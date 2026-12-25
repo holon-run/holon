@@ -191,6 +191,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "dexscreener",
                             "ethereum-jsonrpc",
                             "etherscan-mcp",
+                            "fxtwitter",
                             "goldrush-mcp",
                             "helius",
                             "hive-mcp",

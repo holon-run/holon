@@ -188,6 +188,9 @@
     "ethereum-jsonrpc": [
       "blockchain"
     ],
+    "fxtwitter": [
+      "communication"
+    ],
     "hive-mcp": [
       "blockchain"
     ],
