@@ -636,6 +636,11 @@ impl RuntimeDb {
                 }
             };
             let discarded_at = outcome.withdrawn_at.clone();
+            // The discard reason marker is written in a separate transaction
+            // after the withdrawal commit: a crash between the two loses only
+            // this reason annotation, never the withdrawal audit trail itself.
+            // Accepted trade-off (see #5859 review); the withdrawal contract
+            // remains the source of truth for the terminal state.
             self.transaction(|tx| {
                 append_discard_audit_event_tx(
                     tx,
@@ -645,6 +650,8 @@ impl RuntimeDb {
                     "withdrawn",
                     &trimmed,
                 )?;
+                // Withdrawal is terminal: the injection request is consumed.
+                consume_injection_request_tx(tx, agent_id, message_id)?;
                 Ok(())
             })?;
             return Ok(Ok(DiscardQueueMessageResponse {
@@ -731,6 +738,8 @@ impl RuntimeDb {
                     },
                 )));
             }
+            // Drop is terminal: the injection request is consumed.
+            consume_injection_request_tx(tx, agent_id, message_id)?;
             append_discard_audit_event_tx(
                 tx,
                 agent_id,
@@ -911,14 +920,48 @@ fn append_discard_audit_event_tx(
     Ok(())
 }
 
-/// Message ids with pending injection requests, used only as an ordering
-/// hint by live input attachment. Admission rules are unaffected.
+/// Message ids with pending injection requests for the given turn, used only
+/// as an ordering hint by live input attachment. Admission rules are
+/// unaffected. Scoping to the turn the request targeted keeps a settled
+/// turn's requests from hoisting messages in later turns (RFC §4: queue
+/// admission consumes the request exactly once).
 pub(crate) fn requested_injection_message_ids_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
+    turn_id: &str,
 ) -> Result<Vec<String>> {
-    let mut statement =
-        tx.prepare("SELECT message_id FROM queue_injection_requests WHERE agent_id=?1")?;
-    let rows = statement.query_map(params![agent_id], |row| row.get(0))?;
+    let mut statement = tx.prepare(
+        "SELECT message_id FROM queue_injection_requests WHERE agent_id=?1 AND turn_id=?2",
+    )?;
+    let rows = statement.query_map(params![agent_id, turn_id], |row| row.get(0))?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Consume an injection request when its message is admitted by a claim or
+/// reaches a terminal discard state. Idempotent; deliberately not an error
+/// when no request exists.
+pub(crate) fn consume_injection_request_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM queue_injection_requests WHERE agent_id=?1 AND message_id=?2",
+        params![agent_id, message_id],
+    )?;
+    Ok(())
+}
+
+/// Consume injection requests targeted at a turn that settles without
+/// admitting them. Idempotent.
+pub(crate) fn consume_injection_requests_for_turn_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    turn_id: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM queue_injection_requests WHERE agent_id=?1 AND turn_id=?2",
+        params![agent_id, turn_id],
+    )?;
+    Ok(())
 }

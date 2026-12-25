@@ -328,6 +328,83 @@ fn inject_rejects_without_open_turn_and_is_idempotent() -> Result<()> {
 }
 
 #[test]
+fn injection_hint_is_scoped_to_the_target_turn() -> Result<()> {
+    let (_guard, db) = database()?;
+    let agent = agent_id();
+    seed(&db, &agent, "m-1", "normal", 10, "channel")?;
+    seed_open_turn(&db, &agent, "turn-a")?;
+    db.inject_queue_message(&agent, "m-1", None, Utc::now())?
+        .expect("inject request succeeds");
+
+    // The hint only ever applies to the turn the request targeted: a settled
+    // turn A must not hoist the message in a later turn B (RFC §4).
+    db.transaction(|tx| {
+        let scoped =
+            super::queue_messages::requested_injection_message_ids_tx(tx, &agent, "turn-a")?;
+        assert_eq!(scoped, vec!["m-1".to_owned()]);
+        let later_turn =
+            super::queue_messages::requested_injection_message_ids_tx(tx, &agent, "turn-b")?;
+        assert!(
+            later_turn.is_empty(),
+            "later turn must not hoist: {later_turn:?}"
+        );
+        Ok(())
+    })?;
+
+    // Turn settlement without admission consumes the request.
+    db.transaction(|tx| {
+        super::queue_messages::consume_injection_requests_for_turn_tx(tx, &agent, "turn-a")?;
+        let remaining =
+            super::queue_messages::requested_injection_message_ids_tx(tx, &agent, "turn-a")?;
+        assert!(remaining.is_empty(), "settlement consumes: {remaining:?}");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn discard_consumes_injection_request() -> Result<()> {
+    let (_guard, db) = database()?;
+    let agent = agent_id();
+    seed(&db, &agent, "m-1", "normal", 10, "channel")?;
+    seed_open_turn(&db, &agent, "turn-1")?;
+    db.inject_queue_message(&agent, "m-1", None, Utc::now())?
+        .expect("inject request succeeds");
+    db.discard_queue_message(&agent, "m-1", "reason", false, Utc::now())?
+        .expect("discard succeeds");
+    // A terminal entry must not keep an ordering hint alive.
+    db.transaction(|tx| {
+        let remaining =
+            super::queue_messages::requested_injection_message_ids_tx(tx, &agent, "turn-1")?;
+        assert!(remaining.is_empty(), "discard consumes: {remaining:?}");
+        Ok(())
+    })?;
+    // The entry is terminal after discard, so `inspect` no longer projects it.
+    let inspection = db.inspect_queue_message(&agent, "m-1")?;
+    assert!(inspection.is_none());
+    Ok(())
+}
+
+#[test]
+fn claim_admission_consumes_injection_request() -> Result<()> {
+    let (_guard, db) = database()?;
+    let agent = agent_id();
+    seed(&db, &agent, "m-1", "normal", 10, "channel")?;
+    seed_open_turn(&db, &agent, "turn-1")?;
+    db.inject_queue_message(&agent, "m-1", None, Utc::now())?
+        .expect("inject request succeeds");
+    // Admission consumes the request even mid-turn (RFC §4: exactly once).
+    db.transaction(|tx| {
+        super::queue_messages::consume_injection_request_tx(tx, &agent, "m-1")?;
+        let remaining =
+            super::queue_messages::requested_injection_message_ids_tx(tx, &agent, "turn-1")?;
+        assert!(remaining.is_empty(), "admission consumes: {remaining:?}");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
 fn discard_requires_reason() -> Result<()> {
     let (_guard, db) = database()?;
     let agent = agent_id();

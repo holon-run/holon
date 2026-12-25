@@ -21,11 +21,11 @@ is the original `message_id`.
 
 | HTTP | CLI | Purpose |
 | --- | --- | --- |
-| `GET /messages` | `list` | Dispatch-ordered pending entries, metadata only; filters by priority, origin kind, and creation time; offset pagination. |
+| `GET /messages` | `messages` | Dispatch-ordered pending entries, metadata only; filters by priority, origin kind, and creation time; offset pagination. |
 | `GET /messages/{id}` | `inspect <id>` | Diagnostics: barriers, dispatch-order hint, position, injection request state, available actions. |
 | `POST /messages/{id}/promote` | `promote <id>` | Move a normal/background entry to the head of the `next` class. |
 | `POST /messages/{id}/inject` | `inject <id>` | Request delivery at the next safe point of the current turn. |
-| `POST /messages/{id}/discard` | `discard <id> --reason <reason> [--yes]` | Drop or withdraw one unclaimed entry. |
+| `POST /messages/{id}/discard` | `discard <id> --reason <reason> [--confirm]` | Drop or withdraw one unclaimed entry. |
 
 Reads are diagnostics and never mutate scheduler state. Views never decode
 or return message bodies; audit events stay body-free.
@@ -101,6 +101,6 @@ no message resending. Operations never raise a message's authority class.
 ## 8. Trust and audit
 
 All routes require control-plane authorization. Write actions append
-body-free audit events (`queue_message_promoted`, `queue_message_injected`,
+body-free audit events (`queue_message_promoted`, `queue_message_inject_requested`,
 `queue_message_discarded`) through the existing append-only audit path;
 repeated requests are idempotent and do not duplicate effects.

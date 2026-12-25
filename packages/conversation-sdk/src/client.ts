@@ -333,24 +333,21 @@ export class ConversationClient {
   }
 
   /** @deprecated Use {@link discardQueueMessage} instead; retained for
-   * compatibility during the #5859 migration window. */
+   * compatibility during the #5859 migration window. Kept on the legacy
+   * `/withdraw` route so the original contract (operator-submitted
+   * unexecuted input only; non-operator input rejected) is preserved
+   * exactly. */
   async withdrawMessage(
     agentId: string,
     messageId: string,
     signal?: AbortSignal,
   ): Promise<InputWithdrawal> {
-    const discard = await this.discardQueueMessage(
-      agentId,
-      messageId,
-      "withdrawn by operator via legacy withdraw API",
-      { confirm: true, ...(signal === undefined ? {} : { signal }) },
+    return this.#requestJson(
+      "POST",
+      this.#agentPath(agentId, `/messages/${encodeURIComponent(messageId)}/withdraw`),
+      signal,
+      decodeInputWithdrawal,
     );
-    return {
-      agent_id: discard.agent_id,
-      message_id: discard.message_id,
-      withdrawn_at: discard.discarded_at,
-      first_withdrawal: discard.first_discard,
-    };
   }
 
   /** Discard one pending queue message (issue #5859). Idempotent for

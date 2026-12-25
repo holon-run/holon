@@ -1583,10 +1583,13 @@ impl RuntimeHandle {
             let mut candidates = Vec::new();
             // Safe-point injection requests (#5859) reorder candidates as an
             // ordering hint only; every admission rule below still applies.
+            // The hint is turn-scoped: requests from settled turns never leak
+            // into this batch (RFC §4, one consumption per request).
             let injected: std::collections::BTreeSet<String> =
                 crate::runtime_db::queue_messages::requested_injection_message_ids_tx(
                     read.tx,
                     &anchor.agent_id,
+                    &turn.turn_id,
                 )?
                 .into_iter()
                 .collect();
