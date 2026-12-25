@@ -1060,6 +1060,22 @@ impl RuntimeTransitionRepository<'_> {
         if synchronize_delivery {
             advance_delivery_for_queue_transition_tx(tx, command, execution_protocol_transition)?;
         }
+        // Resolve the reply route before settlement clears the execution binding
+        // and closes the attempt. Only commit the reply if the transition applies.
+        let final_brief_reply = command
+            .turn_record
+            .as_ref()
+            .map(|turn| {
+                db::agent_message_delivery::prepare_final_brief_reply_scoped_tx(
+                    tx,
+                    self.input_scope.as_ref(),
+                    turn,
+                    &command.brief_evidence,
+                    &command.transcript_entries,
+                )
+            })
+            .transpose()?
+            .flatten();
         let agent_state_applied = apply_agent_state_mutation_tx(tx, command.agent_state.as_ref())?;
         if command.operation == QueueOperation::Settle && command.turn_record.is_some() {
             inject_fault(
@@ -1221,20 +1237,6 @@ impl RuntimeTransitionRepository<'_> {
         if !applied {
             return Ok(TransitionCommit::default());
         }
-        let final_brief_reply = command
-            .turn_record
-            .as_ref()
-            .map(|turn| {
-                db::agent_message_delivery::prepare_final_brief_reply_scoped_tx(
-                    tx,
-                    self.input_scope.as_ref(),
-                    turn,
-                    &command.brief_evidence,
-                    &command.transcript_entries,
-                )
-            })
-            .transpose()?
-            .flatten();
         if let Some(turn_record) = command.turn_record.as_ref() {
             writer.upsert_turn_record(tx, turn_record)?;
             if command.operation == QueueOperation::Settle {
