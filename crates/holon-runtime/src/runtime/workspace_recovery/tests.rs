@@ -767,3 +767,185 @@ fn recovery_state_swaps_projection_without_pause() {
     assert_eq!(next.id, state.id);
     assert_eq!(next.status, state.status);
 }
+
+#[tokio::test]
+async fn projection_recovery_without_occupancy_distinguishes_moved_blocks_on_live_exec_and_skips_unrelated_history(
+) -> Result<()> {
+    use crate::runtime::workspace::{WorkspaceExecutionObservation, WorkspaceExecutionState};
+    use crate::runtime::worktree_evidence::test_hooks::GitCallRecorder;
+    use crate::system::WorkspaceUsageIntent;
+
+    let (_home, host, runtime) =
+        crate::runtime::http_test_support::host_backed_test_runtime().await;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let repo = base.join("repo-target");
+    std::fs::create_dir_all(&repo)?;
+    fixture_git(&repo, &["init", "-q", "-b", "main"])?;
+    fixture_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )?;
+    // Unrelated repository with its own historical root that single-root recovery must NOT probe.
+    let unrelated_repo = base.join("repo-unrelated");
+    std::fs::create_dir_all(&unrelated_repo)?;
+    fixture_git(&unrelated_repo, &["init", "-q", "-b", "main"])?;
+    fixture_git(
+        &unrelated_repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )?;
+    let unrelated_ws = host.ensure_workspace_entry(unrelated_repo.clone())?;
+    host.runtime_db()
+        .execution_root_entries()
+        .upsert(&crate::types::ExecutionRootEntry {
+            execution_root_id: "unrelated-historical-root".into(),
+            workspace_id: unrelated_ws.workspace_id.clone(),
+            filesystem_path: base.join("unrelated-missing-wt"),
+            root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+            worktree: None,
+            created_at: chrono::Utc::now(),
+            removed_at: None,
+        })?;
+
+    let ws = runtime.attach_workspace_path(repo.clone()).await?.workspace;
+    let created = runtime
+        .create_worktree_for_workspace(
+            &ws.workspace_id,
+            "feat-moved-recovery",
+            "main",
+            None,
+            true,
+            crate::runtime::workspace_control::ExistingWorktreePolicy::Error,
+            None,
+        )
+        .await?;
+    let wt_id = created.execution_root_id.unwrap();
+    let wt_path = created.worktree_path.unwrap();
+    let wt_moved = base.join("moved-destination");
+    std::fs::write(wt_path.join("sentinel.txt"), "keep-moved")?;
+
+    // Remove all workspace_occupancies rows and clear occupancy_id on active selection
+    // to prove projection recovery operates purely on durable selection + target evidence.
+    host.runtime_db().transaction(|tx| {
+        tx.execute("DELETE FROM workspace_occupancies", [])?;
+        Ok(())
+    })?;
+    {
+        let mut guard = runtime.begin_mutation().await?;
+        guard
+            .state
+            .active_workspace_entry
+            .as_mut()
+            .unwrap()
+            .occupancy_id = None;
+        guard.persist_state(&runtime.inner.storage).await?;
+    }
+
+    // Externally move the worktree.
+    fixture_git(
+        &repo,
+        &[
+            "worktree",
+            "move",
+            wt_path.to_str().unwrap(),
+            wt_moved.to_str().unwrap(),
+        ],
+    )?;
+
+    let agent_id = runtime.agent_id().await?;
+    let state = runtime.agent_state().await?;
+
+    // Live execution in host registry must block projection recovery even when current_run_id is None.
+    let obs = WorkspaceExecutionObservation {
+        execution_id: "exec-recovery-block".into(),
+        holder_agent_id: agent_id.clone(),
+        holder_incarnation: Some(runtime.instance_incarnation()),
+        workspace_id: Some(ws.workspace_id.clone()),
+        execution_root_id: Some(wt_id.clone()),
+        root_generation: None,
+        execution_root_path: Some(wt_path.clone()),
+        intent: Some(WorkspaceUsageIntent::Write),
+        state: WorkspaceExecutionState::Running,
+    };
+    host.registry_for_test()
+        .register_live_execution_observation(obs);
+    match claim_projection_gate(&runtime, &state).await? {
+        ProjectionGateDecision::Blocked { reason, .. } => {
+            assert_eq!(reason, "in_flight_business");
+        }
+        other => anyhow::bail!("expected in_flight_business while live exec active, got {other:?}"),
+    }
+    host.registry_for_test()
+        .clear_live_execution_observation("exec-recovery-block");
+
+    // Probe target root only: unrelated_repo must receive ZERO Git calls.
+    let recorder = GitCallRecorder::under(&base);
+    let decision = claim_projection_gate(&runtime, &state).await?;
+    let calls = recorder.snapshot();
+    assert!(
+        calls.iter().all(|c| !c.path.starts_with(&unrelated_repo)),
+        "single-root recovery must not probe unrelated repositories: {calls:?}"
+    );
+    let ProjectionGateDecision::Recover(evidence) = decision else {
+        anyhow::bail!("expected Recover decision after live exec cleared, got {decision:?}");
+    };
+    assert_eq!(evidence.unavailable_reason, "worktree_moved");
+    assert!(evidence.occupancies.is_empty());
+
+    // Commit recovery to AgentHome without reconstructing occupancy or archiving the moved root.
+    {
+        let mut guard = runtime.begin_mutation().await?;
+        recover_to_agent_home(&runtime, &mut guard, &state, &evidence).await?;
+    }
+    let after = runtime.agent_state().await?;
+    assert_eq!(
+        after.active_workspace_entry.as_ref().unwrap().workspace_id,
+        crate::types::agent_home_workspace_id(&agent_id)
+    );
+    let notice = after
+        .projection_recovery_notice
+        .as_ref()
+        .expect("recovery notice preserved");
+    assert_eq!(notice.unavailable_reason.as_deref(), Some("worktree_moved"));
+    assert!(
+        host.runtime_db()
+            .workspace_occupancies()
+            .latest_all()?
+            .is_empty(),
+        "recovery must not reconstruct occupancy rows"
+    );
+    assert!(
+        host.runtime_db()
+            .execution_root_entries()
+            .get(&wt_id)?
+            .unwrap()
+            .removed_at
+            .is_none(),
+        "AgentHome fallback must not archive the moved root"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_moved.join("sentinel.txt"))?,
+        "keep-moved"
+    );
+    Ok(())
+}

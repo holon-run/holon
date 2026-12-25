@@ -126,6 +126,31 @@ impl RuntimeHost {
             .acquire_workspace_reconciliation_lease(execution_root_id)
     }
 
+    pub(crate) fn acquire_workspace_reconciliation_lease_with_live_executions(
+        &self,
+        execution_root_id: &str,
+    ) -> Result<(
+        WorkspaceCleanupLeaseGuard,
+        Vec<crate::runtime::workspace::WorkspaceExecutionObservation>,
+    )> {
+        self.inner
+            .registry
+            .acquire_workspace_reconciliation_lease_with_live_executions(execution_root_id)
+    }
+
+    pub(crate) fn live_execution_observations(
+        &self,
+    ) -> Vec<crate::runtime::workspace::WorkspaceExecutionObservation> {
+        self.inner.registry.live_execution_observations()
+    }
+
+    pub(crate) fn has_active_cleanup_lease(
+        &self,
+        target: &crate::host_registry::CheckoutFenceTarget,
+    ) -> bool {
+        self.inner.registry.has_active_cleanup_lease(target)
+    }
+
     #[cfg(test)]
     pub(crate) fn registry_for_test(&self) -> &crate::host_registry::RuntimeRegistry {
         &self.inner.registry

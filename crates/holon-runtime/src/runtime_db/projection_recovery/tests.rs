@@ -344,3 +344,47 @@ fn commit_refuses_in_flight_business_without_touching_state_or_occupancy() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn commit_recovers_without_occupancy_rows_and_refuses_symlink_ancestor() -> Result<()> {
+    let (dir, db) = fixture()?;
+    let root = dir.path().join("missing-without-occupancy");
+    let mut state = worktree_state("agent-no-occ", &root);
+    state.active_workspace_entry.as_mut().unwrap().occupancy_id = None;
+    db.transaction(|tx| upsert_agent_state_tx(tx, &state).map(|_| ()))?;
+    assert!(db.workspace_occupancies().latest_all()?.is_empty());
+
+    let cmd = recovery_command(&db, dir.path(), state.clone())?;
+    assert!(cmd.expected_occupancies.is_empty());
+    db.commit_projection_recovery(&cmd)?;
+
+    let stored = read_state(&db, "agent-no-occ");
+    assert!(stored.projection_recovery_notice.is_some());
+    assert!(
+        db.workspace_occupancies().latest_all()?.is_empty(),
+        "projection recovery must not reconstruct or insert workspace_occupancies rows"
+    );
+
+    #[cfg(unix)]
+    {
+        let real_parent = dir.path().join("real-parent");
+        std::fs::create_dir(&real_parent)?;
+        let link_parent = dir.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent)?;
+        let symlinked_root = link_parent.join("missing-leaf");
+        let mut sym_state = worktree_state("agent-sym", &symlinked_root);
+        sym_state
+            .active_workspace_entry
+            .as_mut()
+            .unwrap()
+            .occupancy_id = None;
+        db.transaction(|tx| upsert_agent_state_tx(tx, &sym_state).map(|_| ()))?;
+        let sym_cmd = recovery_command(&db, dir.path(), sym_state.clone())?;
+        let err = db
+            .commit_projection_recovery(&sym_cmd)
+            .expect_err("symlinked ancestor must not be treated as confirmed absence");
+        assert!(err.to_string().contains("no longer confirmed absent"));
+        assert_eq!(read_state(&db, "agent-sym"), sym_state);
+    }
+    Ok(())
+}

@@ -822,6 +822,26 @@ impl RuntimeRegistry {
         self.acquire_workspace_cleanup_lease_inner(execution_root_id, None, || Ok(()), true)
     }
 
+    /// Acquire `#5841`'s per-real-checkout cleanup fence for workspace
+    /// reconciliation and atomically snapshot live executions under the fence.
+    pub(crate) fn acquire_workspace_reconciliation_lease_with_live_executions(
+        &self,
+        execution_root_id: &str,
+    ) -> Result<(
+        WorkspaceCleanupLeaseGuard,
+        Vec<WorkspaceExecutionObservation>,
+    )> {
+        let mut captured = Vec::new();
+        let guard = self.reserve_real_reference_cleanup_lease(
+            &CheckoutFenceTarget::from_root_id(execution_root_id),
+            |live| {
+                captured = live.to_vec();
+                Ok(())
+            },
+        )?;
+        Ok((guard, captured))
+    }
+
     fn acquire_workspace_cleanup_lease_inner(
         &self,
         execution_root_id: &str,

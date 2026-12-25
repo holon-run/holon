@@ -13,26 +13,121 @@ use std::process::Command;
 
 const MARKER: &str = "holon-worktree-generation";
 
-/// Check each path component without following links. An inaccessible or
-/// replaced ancestor must not look like a missing leaf.
-pub(crate) fn ordinary_directory(path: &Path) -> Result<Option<fs::Metadata>> {
-    ensure!(path.is_absolute(), "expected absolute registered path");
+/// Structured filesystem error when probing an ordinary directory path
+/// without following symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathProbeError {
+    NotDirectory(String),
+    PermissionDenied(String),
+    Io(String),
+}
+
+impl std::fmt::Display for PathProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDirectory(msg) | Self::PermissionDenied(msg) | Self::Io(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+/// Non-persistent, on-demand classification of a single registered linked
+/// worktree's live filesystem and Git evidence (#5842).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorktreeProbe {
+    /// Original identity, directory, and Git registration verified.
+    Verified,
+    /// Original repository reachable; registered path, Git worktree entry,
+    /// and worktree administration all absent; no move, replacement, or ambiguity.
+    DoubleAbsent,
+    /// Registered path is absent on disk, but Git still lists the checkout or
+    /// retains its administration directory pointing at the original path.
+    PathAbsentGitListed { detail: String },
+    /// Registered path is absent on disk, and Git administration or generation
+    /// marker shows the worktree was moved to another path.
+    Moved {
+        moved_to: Option<PathBuf>,
+        detail: String,
+    },
+    /// A directory exists at the registered path, but it is replaced,
+    /// recreated, unregistered, or identity-mismatched.
+    ReplacedOrMismatched {
+        kind: &'static str,
+        detail: String,
+        mismatch: Option<serde_json::Value>,
+    },
+    /// Registered path or an ancestor component is a symlink or non-directory.
+    NotDirectory { detail: String },
+    /// Permission denied while inspecting the registered path, repository, or Git metadata.
+    PermissionDenied { detail: String },
+    /// Repository anchor or mountpoint is missing, replaced, unreachable, or
+    /// its repository generation changed.
+    MountOrRepositoryUncertain { detail: String },
+    /// Git command failed, timed out, or returned incomplete/ambiguous output.
+    GitProbeFailed { detail: String },
+    /// Registration lacks recorded repository identity (`generation` or `git_common_dir`).
+    RepositoryIdentityUnproven,
+    /// Unsettled removal intent mismatch or legacy intent without generation evidence.
+    PendingOperation { detail: String },
+}
+
+/// Check each path component without following links, classifying symlinks/non-dirs,
+/// permission errors, and other I/O errors separately.
+pub(crate) fn ordinary_directory_classified(
+    path: &Path,
+) -> std::result::Result<Option<fs::Metadata>, PathProbeError> {
+    if !path.is_absolute() {
+        return Err(PathProbeError::Io(
+            "expected absolute registered path".into(),
+        ));
+    }
     let mut prefix = PathBuf::new();
     let mut directory = None;
     for component in path.components() {
-        ensure!(component != Component::ParentDir, "non-normalized path");
+        if component == Component::ParentDir {
+            return Err(PathProbeError::Io("non-normalized path".into()));
+        }
         prefix.push(component);
         if matches!(component, Component::Prefix(_)) {
             continue;
         }
         match fs::symlink_metadata(&prefix) {
             Ok(metadata) if metadata.is_dir() => directory = Some(metadata),
-            Ok(_) => bail!("registered path has a symlink or non-directory component"),
+            Ok(_) => {
+                return Err(PathProbeError::NotDirectory(format!(
+                    "registered path has a symlink or non-directory component at {}",
+                    prefix.display()
+                )));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("cannot inspect registered path"),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(PathProbeError::PermissionDenied(format!(
+                    "permission denied inspecting {}: {error}",
+                    prefix.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return Err(PathProbeError::NotDirectory(format!(
+                    "registered path has a non-directory component at {}: {error}",
+                    prefix.display()
+                )));
+            }
+            Err(error) => {
+                return Err(PathProbeError::Io(format!(
+                    "cannot inspect registered path {}: {error}",
+                    prefix.display()
+                )));
+            }
         }
     }
     Ok(directory)
+}
+
+/// Check each path component without following links. An inaccessible or
+/// replaced ancestor must not look like a missing leaf.
+pub(crate) fn ordinary_directory(path: &Path) -> Result<Option<fs::Metadata>> {
+    ordinary_directory_classified(path).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 fn birth(path: &Path) -> Result<DateTime<Utc>> {
@@ -87,11 +182,24 @@ pub(crate) fn run_git(path: &Path, args: &[&str]) -> Result<std::process::Output
 
 fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = run_git(path, args)?;
-    ensure!(
-        output.status.success() && output.stderr.is_empty(),
-        "fresh git {} could not be verified",
-        args.join(" ")
-    );
+    if !output.status.success() || !output.stderr.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            bail!(
+                "fresh git {} could not be verified (status {})",
+                args.join(" "),
+                output.status
+            );
+        }
+        let snippet: String = stderr.chars().take(256).collect();
+        bail!(
+            "fresh git {} could not be verified ({}): {}",
+            args.join(" "),
+            output.status,
+            snippet
+        );
+    }
     Ok(output.stdout)
 }
 
@@ -600,12 +708,507 @@ pub(crate) fn require_double_absent(
             && ordinary_directory(admin)?.is_none(),
         "Git still knows the registered path or administrative directory"
     );
+    if let Some(generation) = &worktree.generation {
+        let common = worktree
+            .git_common_dir
+            .as_deref()
+            .context("unknown repository identity")?;
+        if let Some((other_admin, moved_to)) =
+            scan_worktree_markers(common).remove(&generation.token)
+        {
+            bail!(
+                "worktree_moved: generation marker moved to {}{}",
+                other_admin.display(),
+                moved_to
+                    .map(|path| format!(" (pointing to {})", path.display()))
+                    .unwrap_or_default()
+            );
+        }
+    }
     // Recheck the filesystem side after reading the Git inventory.
     ensure!(
         ordinary_directory(&root.filesystem_path)?.is_none(),
         "registered path reappeared during inspection"
     );
     Ok(())
+}
+
+fn normalize_lexical(base: &Path, target: &Path) -> Option<PathBuf> {
+    let mut resolved = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                resolved.push(component);
+            }
+        }
+    }
+    Some(resolved)
+}
+
+fn read_admin_gitdir_checkout(admin: &Path) -> Result<Option<PathBuf>> {
+    let gitdir_file = admin.join("gitdir");
+    let (_, contents) = read_bounded_ordinary_file(&gitdir_file)?;
+    let text = std::str::from_utf8(&contents).context("non-UTF-8 worktree gitdir file")?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let resolved = normalize_lexical(admin, Path::new(trimmed));
+    Ok(resolved.and_then(|path| {
+        if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            path.parent().map(Path::to_path_buf)
+        } else {
+            Some(path)
+        }
+    }))
+}
+
+fn scan_worktree_markers(common_dir: &Path) -> HashMap<String, (PathBuf, Option<PathBuf>)> {
+    let mut found = HashMap::new();
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let admin_dir = entry.path();
+        if !fs::symlink_metadata(&admin_dir)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Ok(token) = read_generation_marker(&admin_dir) {
+            if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let target = read_admin_gitdir_checkout(&admin_dir).ok().flatten();
+                found.insert(token, (admin_dir, target));
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn detect_moved_worktree(root: &ExecutionRootEntry) -> Option<PathBuf> {
+    let worktree = root.worktree.as_ref()?;
+    if let Some(admin) = worktree.git_dir.as_deref() {
+        if matches!(ordinary_directory_classified(admin), Ok(Some(_))) {
+            if let Ok(Some(target)) = read_admin_gitdir_checkout(admin) {
+                if target != root.filesystem_path {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    if let (Some(common), Some(generation)) = (
+        worktree.git_common_dir.as_deref(),
+        worktree.generation.as_ref(),
+    ) {
+        if let Some((_, moved_to)) = scan_worktree_markers(common).remove(&generation.token) {
+            if moved_to.as_deref() != Some(root.filesystem_path.as_path()) {
+                return moved_to;
+            }
+        }
+    }
+    None
+}
+
+fn path_probe_error_to_worktree_probe(error: PathProbeError) -> WorktreeProbe {
+    match error {
+        PathProbeError::PermissionDenied(detail) => WorktreeProbe::PermissionDenied { detail },
+        PathProbeError::NotDirectory(detail) => WorktreeProbe::NotDirectory { detail },
+        PathProbeError::Io(detail) => WorktreeProbe::MountOrRepositoryUncertain { detail },
+    }
+}
+
+pub(crate) fn classify_evidence_error(error: &anyhow::Error) -> WorktreeProbe {
+    let detail = format!("{error:#}");
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::PermissionDenied {
+                return WorktreeProbe::PermissionDenied { detail };
+            }
+        }
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("permission denied") {
+        return WorktreeProbe::PermissionDenied { detail };
+    }
+    if lower.contains("symlink or non-directory") || lower.contains("non-directory component") {
+        return WorktreeProbe::NotDirectory { detail };
+    }
+    if lower.contains("registered repository is unavailable or changed")
+        || lower.contains("registered repository generation has changed")
+        || lower.contains("registered repository metadata")
+        || lower.contains("registered repository .git")
+        || lower.contains("registered repository commondir")
+        || lower.contains("unknown repository identity")
+        || lower.contains("not a linked root in the registered workspace")
+        || lower.contains("not a git repository")
+    {
+        return WorktreeProbe::MountOrRepositoryUncertain { detail };
+    }
+    WorktreeProbe::GitProbeFailed { detail }
+}
+
+fn probe_present_from_records(
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+    tree: &WorktreeArtifactMetadata,
+    admin: &Path,
+    records: &[super::workspace_control::GitWorktreeRecord],
+) -> WorktreeProbe {
+    let mut matching = records
+        .iter()
+        .filter(|record| record.path == root.filesystem_path);
+    let Some(live) = matching.next() else {
+        let moved_note = detect_moved_worktree(root)
+            .map(|dest| format!("; original worktree appears moved to {}", dest.display()))
+            .unwrap_or_default();
+        return WorktreeProbe::ReplacedOrMismatched {
+            kind: "path_replaced_unregistered",
+            detail: format!(
+                "registered checkout missing from Git inventory: path {} is occupied by an unregistered directory{moved_note}",
+                root.filesystem_path.display()
+            ),
+            mismatch: Some(serde_json::json!({
+                "source": "git worktree list --porcelain",
+                "difference": {"field": "missing_from_git_inventory"},
+                "registered": {
+                    "branch_ref": tree.branch_ref,
+                    "detached": tree.detached,
+                    "head": tree.head_commit,
+                },
+            })),
+        };
+    };
+    if matching.next().is_some() {
+        return WorktreeProbe::GitProbeFailed {
+            detail: "ambiguous Git worktree inventory: multiple entries match registered path"
+                .into(),
+        };
+    }
+    let build_mismatch = |kind: &'static str, difference: serde_json::Value| {
+        let mismatch = serde_json::json!({
+            "source": "git worktree list --porcelain",
+            "difference": difference,
+            "registered": {
+                "branch_ref": tree.branch_ref,
+                "detached": tree.detached,
+                "head": tree.head_commit,
+            },
+            "live": {
+                "branch_ref": live.branch_ref,
+                "detached": live.detached,
+                "head": live.head,
+            },
+        });
+        WorktreeProbe::ReplacedOrMismatched {
+            kind,
+            detail: format!("{mismatch}"),
+            mismatch: Some(mismatch),
+        }
+    };
+    if tree.branch_ref != live.branch_ref || tree.detached != live.detached {
+        return build_mismatch(
+            "branch_or_detachment",
+            serde_json::json!({"field": "branch_or_detachment"}),
+        );
+    }
+    let Some(generation) = &tree.generation else {
+        return WorktreeProbe::RepositoryIdentityUnproven;
+    };
+    let checkout_birth = match birth(&root.filesystem_path) {
+        Ok(value) => value,
+        Err(error) => return classify_evidence_error(&error),
+    };
+    if checkout_birth != generation.checkout_birth {
+        return build_mismatch(
+            "checkout_birth",
+            serde_json::json!({
+                "field": "checkout_birth",
+                "registered": generation.checkout_birth,
+                "live": checkout_birth,
+            }),
+        );
+    }
+    let link = root.filesystem_path.join(".git");
+    match fs::symlink_metadata(&link) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return build_mismatch(
+                "dot_git_replaced",
+                serde_json::json!({
+                    "field": "dot_git",
+                    "reason": "linked worktree .git metadata link is not an ordinary file",
+                }),
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return WorktreeProbe::PermissionDenied {
+                detail: format!("permission denied inspecting {}: {error}", link.display()),
+            };
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return build_mismatch(
+                "dot_git_missing",
+                serde_json::json!({
+                    "field": "dot_git",
+                    "reason": "linked worktree .git metadata link is missing",
+                }),
+            );
+        }
+        Err(error) => {
+            return WorktreeProbe::MountOrRepositoryUncertain {
+                detail: format!("cannot inspect {}: {error}", link.display()),
+            };
+        }
+    }
+    let Some(link_str) = link.to_str() else {
+        return WorktreeProbe::GitProbeFailed {
+            detail: "non-UTF-8 Git link path".into(),
+        };
+    };
+    let bytes = match git(
+        &workspace.workspace_anchor,
+        &["rev-parse", "--resolve-git-dir", link_str],
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => return classify_evidence_error(&error),
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return WorktreeProbe::GitProbeFailed {
+            detail: "non-UTF-8 Git dir path".into(),
+        };
+    };
+    let Some(trimmed) = text.strip_suffix('\n') else {
+        return WorktreeProbe::GitProbeFailed {
+            detail: "incomplete Git dir path".into(),
+        };
+    };
+    let live_admin = Path::new(trimmed);
+    if !live_admin.is_absolute() {
+        return WorktreeProbe::GitProbeFailed {
+            detail: "resolved Git dir path is not absolute".into(),
+        };
+    }
+    if live_admin != admin {
+        return build_mismatch(
+            "git_dir",
+            serde_json::json!({
+                "field": "git_dir",
+                "registered": admin,
+                "live": live_admin,
+            }),
+        );
+    }
+    match ordinary_directory_classified(admin) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return build_mismatch(
+                "git_dir_missing",
+                serde_json::json!({
+                    "field": "git_dir",
+                    "reason": "missing Git administration directory",
+                }),
+            );
+        }
+        Err(error) => return path_probe_error_to_worktree_probe(error),
+    }
+    let marker = admin.join(MARKER);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return build_mismatch(
+                "generation_marker_invalid",
+                serde_json::json!({
+                    "field": "generation_marker",
+                    "reason": "invalid generation marker entry",
+                }),
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return build_mismatch(
+                "generation_marker_missing",
+                serde_json::json!({
+                    "field": "generation_marker",
+                    "reason": "worktree generation marker missing (recreated or replaced checkout)",
+                }),
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return WorktreeProbe::PermissionDenied {
+                detail: format!("permission denied inspecting {}: {error}", marker.display()),
+            };
+        }
+        Err(error) => {
+            return WorktreeProbe::MountOrRepositoryUncertain {
+                detail: format!("cannot inspect {}: {error}", marker.display()),
+            };
+        }
+    }
+    let token = match read_generation_marker(admin) {
+        Ok(token) => token,
+        Err(error) => return classify_evidence_error(&error),
+    };
+    if token == generation.token {
+        return WorktreeProbe::Verified;
+    }
+    build_mismatch(
+        "generation_marker",
+        serde_json::json!({
+            "field": "generation_marker",
+            "registered": generation.token,
+            "live": token,
+        }),
+    )
+}
+
+/// Uncached, authoritative site-evidence probe for a single registered linked
+/// worktree root. Used on `--apply`, `SwitchWorkspace`, and execution admission.
+pub(crate) fn probe_worktree(
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+) -> WorktreeProbe {
+    if !has_registered_repository_identity(root) {
+        return match ordinary_directory_classified(&root.filesystem_path) {
+            Ok(Some(_)) => WorktreeProbe::RepositoryIdentityUnproven,
+            Ok(None) => WorktreeProbe::RepositoryIdentityUnproven,
+            Err(error) => path_probe_error_to_worktree_probe(error),
+        };
+    }
+    match ordinary_directory_classified(&root.filesystem_path) {
+        Err(error) => path_probe_error_to_worktree_probe(error),
+        Ok(None) => {
+            let (worktree, common, admin) = match registered_repository(workspace, root) {
+                Ok(parts) => parts,
+                Err(error) => return classify_evidence_error(&error),
+            };
+            if has_legacy_removal_intent(worktree) {
+                return WorktreeProbe::PendingOperation {
+                    detail: "historical removal intent has no generation evidence".into(),
+                };
+            }
+            if let Some(intent) = &worktree.removal_intent {
+                if !worktree
+                    .generation
+                    .as_ref()
+                    .is_some_and(|generation| &generation.token == intent)
+                {
+                    return WorktreeProbe::PendingOperation {
+                        detail: format!(
+                            "unsettled removal operation ({intent}) does not match registered generation"
+                        ),
+                    };
+                }
+            }
+            match ordinary_directory_classified(admin) {
+                Err(error) => return path_probe_error_to_worktree_probe(error),
+                Ok(Some(_)) => {
+                    if let Ok(Some(target)) = read_admin_gitdir_checkout(admin) {
+                        if target != root.filesystem_path {
+                            return WorktreeProbe::Moved {
+                                moved_to: Some(target.clone()),
+                                detail: format!(
+                                    "registered Git administration {} now points to moved checkout {}",
+                                    admin.display(),
+                                    target.display()
+                                ),
+                            };
+                        }
+                    }
+                    match inventory_contains(workspace, &root.filesystem_path, admin) {
+                        Ok(true) => {
+                            return WorktreeProbe::PathAbsentGitListed {
+                                detail: format!(
+                                    "registered path {} is absent on disk, but Git worktree list and administration {} still reference it",
+                                    root.filesystem_path.display(),
+                                    admin.display()
+                                ),
+                            };
+                        }
+                        Ok(false) => {
+                            return WorktreeProbe::PathAbsentGitListed {
+                                detail: format!(
+                                    "registered path {} is absent on disk, but Git worktree administration {} still exists",
+                                    root.filesystem_path.display(),
+                                    admin.display()
+                                ),
+                            };
+                        }
+                        Err(error) => return classify_evidence_error(&error),
+                    }
+                }
+                Ok(None) => {}
+            }
+            match inventory_contains(workspace, &root.filesystem_path, admin) {
+                Ok(true) => {
+                    return WorktreeProbe::PathAbsentGitListed {
+                        detail: format!(
+                            "registered path {} is absent on disk, but Git worktree inventory still lists it",
+                            root.filesystem_path.display()
+                        ),
+                    };
+                }
+                Ok(false) => {}
+                Err(error) => return classify_evidence_error(&error),
+            }
+            if let Some(generation) = &worktree.generation {
+                if let Some((other_admin, moved_to)) =
+                    scan_worktree_markers(common).remove(&generation.token)
+                {
+                    return WorktreeProbe::Moved {
+                        moved_to: moved_to.clone(),
+                        detail: format!(
+                            "registered checkout generation marker moved to {}{}",
+                            other_admin.display(),
+                            moved_to
+                                .map(|path| format!(" ({})", path.display()))
+                                .unwrap_or_default()
+                        ),
+                    };
+                }
+            }
+            match ordinary_directory_classified(&root.filesystem_path) {
+                Ok(None) => WorktreeProbe::DoubleAbsent,
+                Ok(Some(_)) => WorktreeProbe::ReplacedOrMismatched {
+                    kind: "path_reappeared",
+                    detail: "registered path reappeared during inspection".into(),
+                    mismatch: None,
+                },
+                Err(error) => path_probe_error_to_worktree_probe(error),
+            }
+        }
+        Ok(Some(_)) => {
+            let (worktree, _, admin) = match registered_repository(workspace, root) {
+                Ok(parts) => parts,
+                Err(error) => return classify_evidence_error(&error),
+            };
+            let inventory = match git(
+                &workspace.workspace_anchor,
+                &["worktree", "list", "--porcelain"],
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) => return classify_evidence_error(&error),
+            };
+            let records = match std::str::from_utf8(&inventory)
+                .map_err(anyhow::Error::from)
+                .and_then(super::workspace_control::parse_git_worktree_records)
+            {
+                Ok(records) => records,
+                Err(error) => return classify_evidence_error(&error),
+            };
+            probe_present_from_records(workspace, root, worktree, admin, &records)
+        }
+    }
 }
 
 pub(crate) fn inventory_lists_registered_root(
@@ -740,6 +1343,26 @@ pub(super) fn archive_absent_with_task(
     require_double_absent(workspace, root)?;
     db.execution_root_entries()
         .archive_worktree_if_current_with_task(root, finishing_task)
+}
+
+pub(crate) fn archive_absent_with_real_references(
+    db: &crate::runtime_db::RuntimeDb,
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+    live_executions: &[super::workspace::WorkspaceExecutionObservation],
+) -> Result<()> {
+    archive_absent_with_task_real_references(db, workspace, root, None, live_executions)
+}
+
+pub(crate) fn archive_legacy_absent_with_real_references(
+    db: &crate::runtime_db::RuntimeDb,
+    workspaces: &[WorkspaceEntry],
+    root: &ExecutionRootEntry,
+    live_executions: &[super::workspace::WorkspaceExecutionObservation],
+) -> Result<()> {
+    require_legacy_absence(workspaces, root)?;
+    db.execution_root_entries()
+        .archive_worktree_if_current_with_real_references(root, None, live_executions, None)
 }
 
 pub(super) fn archive_absent_with_task_real_references(
@@ -1051,6 +1674,7 @@ pub(crate) struct PreviewWorktreeEvidence {
     anchor_identities: HashMap<PathBuf, std::result::Result<CachedAnchorIdentity, String>>,
     worktree_inventories: HashMap<PathBuf, std::result::Result<CachedWorktreeInventory, String>>,
     porcelain_records: HashMap<PathBuf, std::result::Result<CachedPorcelainRecords, String>>,
+    worktree_markers: HashMap<PathBuf, HashMap<String, (PathBuf, Option<PathBuf>)>>,
 }
 
 impl PreviewWorktreeEvidence {
@@ -1060,7 +1684,20 @@ impl PreviewWorktreeEvidence {
             anchor_identities: HashMap::new(),
             worktree_inventories: HashMap::new(),
             porcelain_records: HashMap::new(),
+            worktree_markers: HashMap::new(),
         }
+    }
+
+    fn worktree_marker_location(
+        &mut self,
+        common_dir: &Path,
+        token: &str,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        let markers = self
+            .worktree_markers
+            .entry(common_dir.to_path_buf())
+            .or_insert_with(|| scan_worktree_markers(common_dir));
+        markers.get(token).cloned()
     }
 
     fn confirm_git_common_dir(
@@ -1294,6 +1931,168 @@ impl PreviewWorktreeEvidence {
         })
     }
 
+    /// Request-scoped cached probe for `workspace reconcile` preview only.
+    /// Reuses per-repo Git inventory and marker scans across roots in one
+    /// preview batch without any durable writes or cross-request sharing.
+    pub(crate) fn probe_worktree(
+        &mut self,
+        workspace: &WorkspaceEntry,
+        root: &ExecutionRootEntry,
+    ) -> WorktreeProbe {
+        if !has_registered_repository_identity(root) {
+            return match ordinary_directory_classified(&root.filesystem_path) {
+                Ok(Some(_)) | Ok(None) => WorktreeProbe::RepositoryIdentityUnproven,
+                Err(error) => path_probe_error_to_worktree_probe(error),
+            };
+        }
+        match ordinary_directory_classified(&root.filesystem_path) {
+            Err(error) => path_probe_error_to_worktree_probe(error),
+            Ok(None) => {
+                let (worktree, common, admin) = match self.registered_repository(workspace, root) {
+                    Ok(parts) => parts,
+                    Err(error) => return classify_evidence_error(&error),
+                };
+                if has_legacy_removal_intent(worktree) {
+                    return WorktreeProbe::PendingOperation {
+                        detail: "historical removal intent has no generation evidence".into(),
+                    };
+                }
+                if let Some(intent) = &worktree.removal_intent {
+                    if !worktree
+                        .generation
+                        .as_ref()
+                        .is_some_and(|generation| &generation.token == intent)
+                    {
+                        return WorktreeProbe::PendingOperation {
+                            detail: format!(
+                                "unsettled removal operation ({intent}) does not match registered generation"
+                            ),
+                        };
+                    }
+                }
+                let common = common.to_path_buf();
+                let admin = admin.to_path_buf();
+                let generation_token = worktree.generation.as_ref().map(|g| g.token.clone());
+                match ordinary_directory_classified(&admin) {
+                    Err(error) => return path_probe_error_to_worktree_probe(error),
+                    Ok(Some(_)) => {
+                        if let Ok(Some(target)) = read_admin_gitdir_checkout(&admin) {
+                            if target != root.filesystem_path {
+                                return WorktreeProbe::Moved {
+                                    moved_to: Some(target.clone()),
+                                    detail: format!(
+                                        "registered Git administration {} now points to moved checkout {}",
+                                        admin.display(),
+                                        target.display()
+                                    ),
+                                };
+                            }
+                        }
+                        match self.inventory_contains(workspace, &root.filesystem_path, &admin) {
+                            Ok(true) => {
+                                return WorktreeProbe::PathAbsentGitListed {
+                                    detail: format!(
+                                        "registered path {} is absent on disk, but Git worktree list and administration {} still reference it",
+                                        root.filesystem_path.display(),
+                                        admin.display()
+                                    ),
+                                };
+                            }
+                            Ok(false) => {
+                                return WorktreeProbe::PathAbsentGitListed {
+                                    detail: format!(
+                                        "registered path {} is absent on disk, but Git worktree administration {} still exists",
+                                        root.filesystem_path.display(),
+                                        admin.display()
+                                    ),
+                                };
+                            }
+                            Err(error) => return classify_evidence_error(&error),
+                        }
+                    }
+                    Ok(None) => {}
+                }
+                match self.inventory_contains(workspace, &root.filesystem_path, &admin) {
+                    Ok(true) => {
+                        return WorktreeProbe::PathAbsentGitListed {
+                            detail: format!(
+                                "registered path {} is absent on disk, but Git worktree inventory still lists it",
+                                root.filesystem_path.display()
+                            ),
+                        };
+                    }
+                    Ok(false) => {}
+                    Err(error) => return classify_evidence_error(&error),
+                }
+                if let Some(token) = generation_token.as_deref() {
+                    if let Some((other_admin, moved_to)) =
+                        self.worktree_marker_location(&common, token)
+                    {
+                        return WorktreeProbe::Moved {
+                            moved_to: moved_to.clone(),
+                            detail: format!(
+                                "registered checkout generation marker moved to {}{}",
+                                other_admin.display(),
+                                moved_to
+                                    .map(|path| format!(" ({})", path.display()))
+                                    .unwrap_or_default()
+                            ),
+                        };
+                    }
+                }
+                match ordinary_directory_classified(&root.filesystem_path) {
+                    Ok(None) => WorktreeProbe::DoubleAbsent,
+                    Ok(Some(_)) => WorktreeProbe::ReplacedOrMismatched {
+                        kind: "path_reappeared",
+                        detail: "registered path reappeared during inspection".into(),
+                        mismatch: None,
+                    },
+                    Err(error) => path_probe_error_to_worktree_probe(error),
+                }
+            }
+            Ok(Some(_)) => {
+                let (worktree, _, admin) = match self.registered_repository(workspace, root) {
+                    Ok(parts) => parts,
+                    Err(error) => return classify_evidence_error(&error),
+                };
+                let admin = admin.to_path_buf();
+                let anchor_key = &workspace.workspace_anchor;
+                if !self.porcelain_records.contains_key(anchor_key) {
+                    let probed = (|| -> Result<CachedPorcelainRecords> {
+                        let before = RepositoryIdentitySnapshot::capture_before_git(anchor_key)?;
+                        let inventory = git(anchor_key, &["worktree", "list", "--porcelain"])?;
+                        let records = super::workspace_control::parse_git_worktree_records(
+                            std::str::from_utf8(&inventory)?,
+                        )?;
+                        self.confirm_git_common_dir(anchor_key, &before)?;
+                        before.verify_live(anchor_key)?;
+                        Ok(CachedPorcelainRecords {
+                            identity: before,
+                            records,
+                        })
+                    })()
+                    .map_err(|error| format!("{error:#}"));
+                    self.porcelain_records.insert(anchor_key.clone(), probed);
+                }
+                let records = match self.porcelain_records.get(anchor_key) {
+                    Some(Ok(cached)) => match cached.identity.verify_live(anchor_key) {
+                        Ok(()) => cached.records.clone(),
+                        Err(error) => {
+                            self.porcelain_records
+                                .insert(anchor_key.clone(), Err(format!("{error:#}")));
+                            return classify_evidence_error(&error);
+                        }
+                    },
+                    Some(Err(message)) => {
+                        return classify_evidence_error(&anyhow::anyhow!("{message}"));
+                    }
+                    None => unreachable!("porcelain records inserted above"),
+                };
+                probe_present_from_records(workspace, root, worktree, &admin, &records)
+            }
+        }
+    }
+
     pub(crate) fn require_double_absent(
         &mut self,
         workspace: &WorkspaceEntry,
@@ -1307,7 +2106,7 @@ impl PreviewWorktreeEvidence {
             ordinary_directory(&root.filesystem_path)?.is_none(),
             "a directory entry still exists at the registered path"
         );
-        let (worktree, _, admin) = self.registered_repository(workspace, root)?;
+        let (worktree, common, admin) = self.registered_repository(workspace, root)?;
         ensure!(
             !has_legacy_removal_intent(worktree),
             "historical removal intent has no generation evidence"
@@ -1321,11 +2120,25 @@ impl PreviewWorktreeEvidence {
                 "removal intent generation mismatch"
             );
         }
+        let common = common.to_path_buf();
+        let admin = admin.to_path_buf();
+        let generation_token = worktree.generation.as_ref().map(|g| g.token.clone());
         ensure!(
-            !self.inventory_contains(workspace, &root.filesystem_path, admin)?
-                && ordinary_directory(admin)?.is_none(),
+            !self.inventory_contains(workspace, &root.filesystem_path, &admin)?
+                && ordinary_directory(&admin)?.is_none(),
             "Git still knows the registered path or administrative directory"
         );
+        if let Some(token) = generation_token.as_deref() {
+            if let Some((other_admin, moved_to)) = self.worktree_marker_location(&common, token) {
+                bail!(
+                    "worktree_moved: generation marker moved to {}{}",
+                    other_admin.display(),
+                    moved_to
+                        .map(|path| format!(" (pointing to {})", path.display()))
+                        .unwrap_or_default()
+                );
+            }
+        }
         // Recheck the filesystem side after reading the Git inventory.
         ensure!(
             ordinary_directory(&root.filesystem_path)?.is_none(),

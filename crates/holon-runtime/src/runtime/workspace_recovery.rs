@@ -218,6 +218,22 @@ pub(crate) fn has_execution_in_flight(state: &AgentState) -> bool {
     state.current_run_id.is_some()
 }
 
+fn has_live_execution_for_holder(runtime: &RuntimeHandle, agent_id: &str) -> bool {
+    let Some(bridge) = runtime.inner.host_bridge.as_ref() else {
+        return false;
+    };
+    let Ok(observations) = bridge.live_execution_observations() else {
+        return false;
+    };
+    let incarnation = runtime.inner.identity_incarnation;
+    observations.iter().any(|obs| {
+        obs.holder_agent_id == agent_id
+            && obs
+                .holder_incarnation
+                .is_none_or(|holder_inc| holder_inc == incarnation)
+    })
+}
+
 /// Shared claim gate for cold wakes and loaded dispatch. See the module docs
 /// for the decision contract.
 pub(crate) async fn claim_projection_gate(
@@ -270,7 +286,25 @@ pub(crate) async fn claim_projection_gate(
             Ok(ProjectionGateDecision::Proceed)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if has_execution_in_flight(state) {
+            match super::worktree_evidence::ordinary_directory_classified(&entry.execution_root) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    if root.is_none() {
+                        return Ok(blocked("root_registry_missing", None));
+                    }
+                    return Ok(ProjectionGateDecision::Proceed);
+                }
+                Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                    return Ok(blocked("projection_path_permission_denied", Some(detail)));
+                }
+                Err(error) => {
+                    return Ok(blocked(
+                        "projection_path_unreadable",
+                        Some(error.to_string()),
+                    ));
+                }
+            }
+            if has_execution_in_flight(state) || has_live_execution_for_holder(runtime, &state.id) {
                 return Ok(blocked("in_flight_business", None));
             }
             let Some(root) = root else {
@@ -300,10 +334,40 @@ pub(crate) async fn claim_projection_gate(
                 .agent_workspace_registry_entries(state)?
                 .into_iter()
                 .find(|workspace| workspace.workspace_id == entry.workspace_id);
-            let lingering_git_record = match workspace.clone() {
+            let unavailable_reason = match workspace.clone() {
+                Some(workspace)
+                    if super::worktree_evidence::has_registered_repository_identity(&root) =>
+                {
+                    let root_snapshot = root.clone();
+                    let probe = tokio::task::spawn_blocking(move || {
+                        super::worktree_evidence::probe_worktree(&workspace, &root_snapshot)
+                    })
+                    .await
+                    .ok();
+                    match probe {
+                        Some(super::worktree_evidence::WorktreeProbe::Moved { .. }) => {
+                            "worktree_moved".to_string()
+                        }
+                        Some(super::worktree_evidence::WorktreeProbe::PathAbsentGitListed {
+                            ..
+                        }) => "directory_missing_lingering_git_record".to_string(),
+                        Some(super::worktree_evidence::WorktreeProbe::PermissionDenied {
+                            ..
+                        }) => "directory_missing_permission_denied".to_string(),
+                        Some(
+                            super::worktree_evidence::WorktreeProbe::MountOrRepositoryUncertain {
+                                ..
+                            },
+                        ) => "directory_missing_repository_uncertain".to_string(),
+                        Some(super::worktree_evidence::WorktreeProbe::GitProbeFailed {
+                            ..
+                        }) => "directory_missing_git_probe_failed".to_string(),
+                        _ => "directory_missing".to_string(),
+                    }
+                }
                 Some(workspace) => {
                     let root_snapshot = root.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let lingering = tokio::task::spawn_blocking(move || {
                         super::worktree_evidence::inventory_lists_registered_root(
                             &workspace,
                             &root_snapshot,
@@ -312,14 +376,14 @@ pub(crate) async fn claim_projection_gate(
                     .await
                     .ok()
                     .and_then(|result| result.ok())
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                    if lingering {
+                        "directory_missing_lingering_git_record".to_string()
+                    } else {
+                        "directory_missing".to_string()
+                    }
                 }
-                None => false,
-            };
-            let unavailable_reason = if lingering_git_record {
-                "directory_missing_lingering_git_record".to_string()
-            } else {
-                "directory_missing".to_string()
+                None => "directory_missing".to_string(),
             };
             let last_known_repo = workspace
                 .as_ref()
@@ -338,6 +402,10 @@ pub(crate) async fn claim_projection_gate(
                 unavailable_reason,
             }))
         }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(blocked(
+            "projection_path_permission_denied",
+            Some(error.to_string()),
+        )),
         Err(error) => Ok(blocked(
             "projection_path_unreadable",
             Some(error.to_string()),
@@ -440,6 +508,10 @@ pub(super) async fn recover_to_agent_home(
     } else {
         None
     };
+    anyhow::ensure!(
+        !has_live_execution_for_holder(runtime, &state.id),
+        "in_flight_business"
+    );
     let data_dir = runtime.inner.storage.data_dir().to_path_buf();
     let command = crate::runtime_db::projection_recovery::ProjectionRecoveryCommand {
         agent_id: state.id.clone(),

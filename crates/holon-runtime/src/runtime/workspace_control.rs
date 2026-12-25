@@ -324,6 +324,27 @@ impl RuntimeHandle {
             }
             Some(active.execution_root_id.as_str())
         } else {
+            if let Some(active) = state.active_workspace_entry.as_ref().filter(|entry| {
+                entry.projection_kind == WorkspaceProjectionKind::CanonicalRoot
+                    && entry.workspace_id != crate::types::agent_home_workspace_id(&state.id)
+                    && entry.workspace_id != AGENT_HOME_WORKSPACE_ID
+            }) {
+                let targets_active = always_targets_active_root
+                    || requested_workdir.is_none()
+                    || requested_workdir.is_some_and(|value| !Path::new(value).is_absolute())
+                    || resolved_workdir.is_some_and(|dir| {
+                        super::workspace::path_matches_checkout(dir, &active.execution_root)
+                    });
+                if targets_active {
+                    let workspace = self.workspace_entry_for_use(&active.workspace_id).await?;
+                    self.verify_canonical_target_for_execution(
+                        workspace.as_ref(),
+                        &active.execution_root_id,
+                        &active.execution_root,
+                        resolved_workdir.or(Some(active.cwd.as_path())),
+                    )?;
+                }
+            }
             None
         };
 
@@ -464,6 +485,103 @@ impl RuntimeHandle {
         })
     }
 
+    fn verify_canonical_target_for_execution(
+        &self,
+        workspace: Option<&WorkspaceEntry>,
+        execution_root_id: &str,
+        execution_root: &Path,
+        target_cwd: Option<&Path>,
+    ) -> Result<()> {
+        let workspace_id = workspace.map(|ws| ws.workspace_id.as_str());
+        let repo_path = workspace
+            .map(|ws| ws.workspace_anchor.as_path())
+            .or(Some(execution_root));
+        let repo_name = workspace.and_then(|ws| ws.repo_name.as_deref());
+        let fail = |reason: &'static str, detail: Option<String>| {
+            Err(build_unavailable_execution_root_error(
+                UnavailableRootContext {
+                    status: "unavailable",
+                    reason,
+                    detail,
+                    execution_root_id,
+                    execution_root,
+                    workspace_id,
+                    repo_path,
+                    repo_name,
+                    branch: None,
+                    branch_ref: None,
+                    head_commit: None,
+                    detached: false,
+                },
+            ))
+        };
+        match super::worktree_evidence::ordinary_directory_classified(execution_root) {
+            Ok(Some(_)) => {}
+            Ok(None) => return fail("directory_missing", None),
+            Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                return fail("permission_denied", Some(detail));
+            }
+            Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
+                return fail("path_not_directory", Some(detail));
+            }
+            Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
+                return fail("mount_or_repository_uncertain", Some(detail));
+            }
+        }
+        if let Err(error) = std::fs::read_dir(execution_root) {
+            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "mount_or_repository_uncertain"
+            };
+            return fail(
+                reason,
+                Some(format!(
+                    "directory is not readable: {} ({error})",
+                    execution_root.display()
+                )),
+            );
+        }
+        if let Some(dir) = target_cwd {
+            if path_targets_root(dir, execution_root) {
+                match super::worktree_evidence::ordinary_directory_classified(dir) {
+                    Ok(Some(_)) => {
+                        if let Err(error) = std::fs::read_dir(dir) {
+                            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                                "cwd_permission_denied"
+                            } else {
+                                "cwd_unavailable"
+                            };
+                            return fail(
+                                reason,
+                                Some(format!(
+                                    "directory is not readable: {} ({error})",
+                                    dir.display()
+                                )),
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        return fail(
+                            "cwd_unavailable",
+                            Some(format!("directory does not exist: {}", dir.display())),
+                        );
+                    }
+                    Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                        return fail("cwd_permission_denied", Some(detail));
+                    }
+                    Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
+                        return fail("path_not_directory", Some(detail));
+                    }
+                    Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
+                        return fail("cwd_unavailable", Some(detail));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn verify_worktree_target_for_execution(
         &self,
         workspace: Option<&WorkspaceEntry>,
@@ -548,72 +666,184 @@ impl RuntimeHandle {
             );
         }
 
-        match super::worktree_evidence::ordinary_directory(execution_root) {
-            Err(error) => {
-                return fail("unavailable", "path_not_directory", Some(error.to_string()));
-            }
-            Ok(None) => {
-                let lingering = match (workspace.cloned(), root.cloned()) {
-                    (Some(ws), Some(entry)) => tokio::task::spawn_blocking(move || {
-                        super::worktree_evidence::inventory_lists_registered_root(&ws, &entry)
-                    })
-                    .await
-                    .ok()
-                    .and_then(|result| result.ok())
-                    .unwrap_or(false),
-                    _ => false,
-                };
-                let reason = if lingering {
-                    "directory_missing_lingering_git_record"
-                } else {
-                    "directory_missing"
-                };
-                return fail("unavailable", reason, None);
-            }
-            Ok(Some(_)) => {}
-        }
-
         if let (Some(ws), Some(entry)) = (workspace, root) {
-            if entry
-                .worktree
-                .as_ref()
-                .and_then(|tree| tree.generation.as_ref())
-                .is_some()
-            {
+            if super::worktree_evidence::has_registered_repository_identity(entry) {
                 let ws_clone = ws.clone();
                 let entry_clone = entry.clone();
-                let verified = tokio::task::spawn_blocking(move || {
-                    super::worktree_evidence::verify_live_generation(&ws_clone, &entry_clone)
+                let probe = tokio::task::spawn_blocking(move || {
+                    super::worktree_evidence::probe_worktree(&ws_clone, &entry_clone)
                 })
                 .await
                 .map_err(|error| anyhow!("worktree verification worker failed: {error}"))?;
-                if let Err(error) = verified {
-                    return fail("unavailable", "identity_mismatch", Some(error.to_string()));
+                match probe {
+                    super::worktree_evidence::WorktreeProbe::Verified => {}
+                    super::worktree_evidence::WorktreeProbe::DoubleAbsent => {
+                        return fail("unavailable", "directory_missing", None);
+                    }
+                    super::worktree_evidence::WorktreeProbe::PathAbsentGitListed { detail } => {
+                        return fail(
+                            "unavailable",
+                            "directory_missing_lingering_git_record",
+                            Some(detail),
+                        );
+                    }
+                    super::worktree_evidence::WorktreeProbe::Moved { detail, .. } => {
+                        return fail("unavailable", "worktree_moved", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::ReplacedOrMismatched {
+                        detail,
+                        ..
+                    } => {
+                        return fail("unavailable", "identity_mismatch", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::NotDirectory { detail } => {
+                        return fail("unavailable", "path_not_directory", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::PermissionDenied { detail } => {
+                        return fail("unavailable", "permission_denied", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::MountOrRepositoryUncertain {
+                        detail,
+                    } => {
+                        return fail("unavailable", "mount_or_repository_uncertain", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::GitProbeFailed { detail } => {
+                        return fail("unavailable", "git_probe_failed", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::PendingOperation { detail } => {
+                        return fail("unavailable", "removal_pending", Some(detail));
+                    }
+                    super::worktree_evidence::WorktreeProbe::RepositoryIdentityUnproven => {
+                        return fail(
+                            "unavailable",
+                            "identity_mismatch",
+                            Some(super::worktree_evidence::REPOSITORY_IDENTITY_UNPROVEN.into()),
+                        );
+                    }
                 }
-            } else if entry
-                .worktree
-                .as_ref()
-                .and_then(|tree| tree.git_common_dir.as_ref())
-                .is_some()
-                && !std::fs::symlink_metadata(execution_root.join(".git"))
-                    .map(|metadata| metadata.is_file())
-                    .unwrap_or(false)
-            {
-                return fail(
-                    "unavailable",
-                    "identity_mismatch",
-                    Some("linked worktree .git metadata link is missing or replaced".into()),
-                );
+            } else {
+                match super::worktree_evidence::ordinary_directory_classified(execution_root) {
+                    Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                        return fail("unavailable", "permission_denied", Some(detail));
+                    }
+                    Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
+                        return fail("unavailable", "path_not_directory", Some(detail));
+                    }
+                    Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
+                        return fail("unavailable", "mount_or_repository_uncertain", Some(detail));
+                    }
+                    Ok(None) => {
+                        let ws_clone = ws.clone();
+                        let entry_clone = entry.clone();
+                        let listed = tokio::task::spawn_blocking(move || {
+                            super::worktree_evidence::inventory_lists_registered_root(
+                                &ws_clone,
+                                &entry_clone,
+                            )
+                        })
+                        .await
+                        .map_err(|error| anyhow!("worktree verification worker failed: {error}"))?;
+                        match listed {
+                            Ok(true) => {
+                                return fail(
+                                    "unavailable",
+                                    "directory_missing_lingering_git_record",
+                                    None,
+                                );
+                            }
+                            Ok(false) => {
+                                return fail("unavailable", "directory_missing", None);
+                            }
+                            Err(error) => {
+                                return match super::worktree_evidence::classify_evidence_error(
+                                    &error,
+                                ) {
+                                    super::worktree_evidence::WorktreeProbe::PermissionDenied {
+                                        detail,
+                                    } => fail("unavailable", "permission_denied", Some(detail)),
+                                    super::worktree_evidence::WorktreeProbe::MountOrRepositoryUncertain {
+                                        detail,
+                                    } => fail(
+                                        "unavailable",
+                                        "mount_or_repository_uncertain",
+                                        Some(detail),
+                                    ),
+                                    _ => fail(
+                                        "unavailable",
+                                        "git_probe_failed",
+                                        Some(format!("{error:#}")),
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                }
+                if entry
+                    .worktree
+                    .as_ref()
+                    .and_then(|tree| tree.git_common_dir.as_ref())
+                    .is_some()
+                    && !std::fs::symlink_metadata(execution_root.join(".git"))
+                        .map(|metadata| metadata.is_file())
+                        .unwrap_or(false)
+                {
+                    return fail(
+                        "unavailable",
+                        "identity_mismatch",
+                        Some("linked worktree .git metadata link is missing or replaced".into()),
+                    );
+                }
+            }
+        } else {
+            match super::worktree_evidence::ordinary_directory_classified(execution_root) {
+                Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                    return fail("unavailable", "permission_denied", Some(detail));
+                }
+                Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
+                    return fail("unavailable", "path_not_directory", Some(detail));
+                }
+                Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
+                    return fail("unavailable", "mount_or_repository_uncertain", Some(detail));
+                }
+                Ok(None) => return fail("unavailable", "directory_missing", None),
+                Ok(Some(_)) => {}
             }
         }
 
+        if let Err(error) = std::fs::read_dir(execution_root) {
+            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "mount_or_repository_uncertain"
+            };
+            return fail(
+                "unavailable",
+                reason,
+                Some(format!(
+                    "directory is not readable: {} ({error})",
+                    execution_root.display()
+                )),
+            );
+        }
+
         if let Some(dir) = target_cwd {
-            if path_targets_root(dir, execution_root) && std::fs::read_dir(dir).is_err() {
-                return fail(
-                    "unavailable",
-                    "cwd_unavailable",
-                    Some(format!("directory is not readable: {}", dir.display())),
-                );
+            if path_targets_root(dir, execution_root) {
+                if let Err(error) = std::fs::read_dir(dir) {
+                    let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        "cwd_permission_denied"
+                    } else {
+                        "cwd_unavailable"
+                    };
+                    return fail(
+                        "unavailable",
+                        reason,
+                        Some(format!(
+                            "directory is not readable: {} ({error})",
+                            dir.display()
+                        )),
+                    );
+                }
             }
         }
 
@@ -747,12 +977,42 @@ impl RuntimeHandle {
                     .await
                     .as_ref()
                     .map_err(|error| anyhow!("{error}"))?;
-                let dir_present =
-                    super::worktree_evidence::ordinary_directory(&entry_snapshot.filesystem_path)?
-                        .is_some();
+                let dir_present = match super::worktree_evidence::ordinary_directory_classified(
+                    &entry_snapshot.filesystem_path,
+                ) {
+                    Ok(meta) => meta.is_some(),
+                    Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                        anyhow::bail!("permission_denied: {detail}");
+                    }
+                    Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
+                        anyhow::bail!("path_not_directory: {detail}");
+                    }
+                    Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
+                        anyhow::bail!("mount_or_repository_uncertain: {detail}");
+                    }
+                };
                 let listed_record = records.get(&entry_snapshot.filesystem_path).cloned();
                 if !dir_present {
-                    if listed_record.is_some() {
+                    if let Some(moved_to) =
+                        super::worktree_evidence::detect_moved_worktree(&entry_snapshot)
+                    {
+                        anyhow::bail!(
+                            "worktree_moved: worktree directory moved to {}",
+                            moved_to.display()
+                        );
+                    }
+                    if listed_record.is_some()
+                        || entry_snapshot
+                            .worktree
+                            .as_ref()
+                            .and_then(|tree| tree.git_dir.as_deref())
+                            .is_some_and(|admin| {
+                                matches!(
+                                    super::worktree_evidence::ordinary_directory_classified(admin),
+                                    Ok(Some(_))
+                                )
+                            })
+                    {
                         anyhow::bail!(
                             "worktree directory is missing while Git worktree record still exists"
                         );
@@ -778,7 +1038,17 @@ impl RuntimeHandle {
                 })
                 .await
                 .map_err(|error| anyhow!("worktree identity check failed: {error}"))?
-                .map_err(|error| anyhow!("worktree identity mismatch: {error}"))?;
+                .map_err(|error| match super::worktree_evidence::classify_evidence_error(&error) {
+                    super::worktree_evidence::WorktreeProbe::PermissionDenied { detail } => {
+                        anyhow!("permission_denied: {detail}")
+                    }
+                    super::worktree_evidence::WorktreeProbe::MountOrRepositoryUncertain {
+                        detail,
+                    } => {
+                        anyhow!("mount_or_repository_uncertain: {detail}")
+                    }
+                    _ => anyhow!("worktree identity mismatch: {error}"),
+                })?;
                 let changed_files = {
                     let mut timer = attribution::WORKSPACE_STATE_GIT_STATUS.start();
                     let files = self.changed_files(workspace, &record.path).await?;
@@ -1153,17 +1423,27 @@ impl RuntimeHandle {
             };
 
         let cwd = requested_cwd.or(Some(default_cwd));
-        let execution_root_id = selected_root_id.unwrap_or(Self::build_execution_root_id(
-            &workspace.workspace_id,
-            projection_kind,
-            &execution_root,
-        )?);
+        let execution_root_id = match selected_root_id.as_ref() {
+            Some(id) => id.clone(),
+            None => Self::build_execution_root_id(
+                &workspace.workspace_id,
+                projection_kind,
+                &execution_root,
+            )?,
+        };
         if state.active_workspace_entry.as_ref().is_some_and(|entry| {
             entry.execution_root_id == execution_root_id
                 && cwd.as_ref().is_none_or(|requested| requested == &entry.cwd)
         }) {
             let can_no_op = match projection_kind {
-                WorkspaceProjectionKind::CanonicalRoot => true,
+                WorkspaceProjectionKind::CanonicalRoot => self
+                    .verify_canonical_target_for_execution(
+                        Some(&workspace),
+                        &execution_root_id,
+                        &execution_root,
+                        cwd.as_deref(),
+                    )
+                    .is_ok(),
                 WorkspaceProjectionKind::GitWorktreeRoot => {
                     let fence_target =
                         crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
@@ -1174,40 +1454,23 @@ impl RuntimeHandle {
                         Some(bridge) => Some(bridge.enter_checkout_admission(&fence_target)?),
                         None => None,
                     };
-                    let existing = self
-                        .inner
-                        .runtime_db
-                        .execution_root_entries()
-                        .get(&execution_root_id)?;
+                    let existing = selected_root_id
+                        .as_deref()
+                        .map(|id| self.inner.runtime_db.execution_root_entries().get(id))
+                        .transpose()?
+                        .flatten();
                     match existing {
-                        Some(entry)
-                            if entry.removed_at.is_none()
-                                && entry.worktree.as_ref().is_none_or(|tree| {
-                                    tree.removal_intent.is_none()
-                                        && !super::worktree_evidence::has_legacy_removal_intent(
-                                            tree,
-                                        )
-                                }) =>
-                        {
-                            let ws = workspace.clone();
-                            let root = entry.clone();
-                            if root
-                                .worktree
-                                .as_ref()
-                                .and_then(|tree| tree.generation.as_ref())
-                                .is_some()
-                            {
-                                tokio::task::spawn_blocking(move || {
-                                    super::worktree_evidence::verify_live_generation(&ws, &root)
-                                })
-                                .await
-                                .is_ok_and(|result| result.is_ok())
-                            } else {
-                                super::worktree_evidence::ordinary_directory(&root.filesystem_path)
-                                    .is_ok_and(|metadata| metadata.is_some())
-                            }
-                        }
-                        _ => false,
+                        Some(entry) => self
+                            .verify_worktree_target_for_execution(
+                                Some(&workspace),
+                                Some(&entry),
+                                None,
+                                &state,
+                                cwd.as_deref(),
+                            )
+                            .await
+                            .is_ok(),
+                        None => false,
                     }
                 }
             };
@@ -1218,6 +1481,12 @@ impl RuntimeHandle {
 
         match projection_kind {
             WorkspaceProjectionKind::CanonicalRoot => {
+                self.verify_canonical_target_for_execution(
+                    Some(&workspace),
+                    &execution_root_id,
+                    &execution_root,
+                    cwd.as_deref(),
+                )?;
                 if state.projection_recovery_pause.is_some() {
                     // A directory alone is not evidence that an attached
                     // canonical project is still a usable repository.
@@ -1246,11 +1515,50 @@ impl RuntimeHandle {
                     Some(bridge) => Some(bridge.enter_checkout_admission(&fence_target)?),
                     None => None,
                 };
+                if let Some(existing_id) = selected_root_id.as_deref() {
+                    if let Some(existing) = self
+                        .inner
+                        .runtime_db
+                        .execution_root_entries()
+                        .get(existing_id)?
+                    {
+                        self.verify_worktree_target_for_execution(
+                            Some(&workspace),
+                            Some(&existing),
+                            None,
+                            &state,
+                            cwd.as_deref(),
+                        )
+                        .await?;
+                    }
+                } else {
+                    self.verify_canonical_target_for_execution(
+                        Some(&workspace),
+                        &execution_root_id,
+                        &execution_root,
+                        cwd.as_deref(),
+                    )?;
+                }
                 let records = self.git_worktree_records(&workspace).await?;
                 let record = records
                     .iter()
                     .find(|record| record.path == execution_root)
-                    .ok_or_else(|| anyhow!("worktree is missing from live git state"))?;
+                    .ok_or_else(|| {
+                        build_unavailable_execution_root_error(UnavailableRootContext {
+                            status: "unavailable",
+                            reason: "directory_missing",
+                            detail: Some("worktree is missing from live git state".into()),
+                            execution_root_id: &execution_root_id,
+                            execution_root: &execution_root,
+                            workspace_id: Some(&workspace.workspace_id),
+                            repo_path: Some(&workspace.workspace_anchor),
+                            repo_name: workspace.repo_name.as_deref(),
+                            branch: None,
+                            branch_ref: None,
+                            head_commit: None,
+                            detached: false,
+                        })
+                    })?;
                 let registered = self
                     .register_worktree_artifact(
                         &state.id,
@@ -2994,12 +3302,23 @@ fn build_unavailable_execution_root_error(context: UnavailableRootContext<'_>) -
         "directory_missing_lingering_git_record" => {
             "worktree directory is missing while its Git worktree record still exists"
         }
-        "directory_missing" => "worktree directory is missing",
+        "directory_missing" => "execution root directory is missing",
+        "worktree_moved" => {
+            "worktree was moved outside Holon and will not be followed automatically"
+        }
         "identity_mismatch" => {
             "worktree path was replaced or no longer matches the registered Git worktree identity"
         }
-        "path_not_directory" => "worktree path is not a directory",
-        "cwd_unavailable" => "working directory within the worktree is missing or unreadable",
+        "path_not_directory" => "execution root path is not a directory",
+        "permission_denied" => "permission denied accessing execution root or repository",
+        "mount_or_repository_uncertain" => {
+            "repository or mountpoint is unavailable or changed; availability cannot be verified"
+        }
+        "git_probe_failed" => "Git verification of the execution root failed",
+        "removal_pending" => "worktree has an unsettled removal intent",
+        "removal_in_progress" => "worktree is currently being removed",
+        "cwd_permission_denied" => "permission denied accessing working directory within root",
+        "cwd_unavailable" => "working directory within the execution root is missing or unreadable",
         other => other,
     };
     let mut last_known = Vec::new();
@@ -3046,7 +3365,7 @@ fn build_unavailable_execution_root_error(context: UnavailableRootContext<'_>) -
             "detached": context.detached,
         }))
         .with_recovery_hint(
-            "Inspect workspace state with GetWorkspaceState (or `holon workspace status`) and explicitly select or create a verified worktree with SwitchWorkspace or CreateWorktree; ask the operator if the original branch conflicts or was removed.",
+            "Inspect workspace state with GetWorkspaceState (or `holon workspace status`) and explicitly select, detach, or create a verified target with SwitchWorkspace, DetachWorkspace, or CreateWorktree; ask the operator if the original branch conflicts or was removed.",
         )
         .with_retryable(false)
         .into()
