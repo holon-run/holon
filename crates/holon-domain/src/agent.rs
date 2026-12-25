@@ -821,16 +821,64 @@ impl AgentDeletionRequiredInput {
     }
 
     /// Required operator input when the runtime has observed the private
-    /// history purge proof. The proof is separate from the phase because the
-    /// Index purge is written in batches while the job remains at Index.
+    /// history purge proof without force-delete quarantine context.
+    ///
+    /// Never routes a non-quarantined job to `RetryQuarantined`, which the
+    /// control plane only accepts for `Quarantined` force-delete jobs.
     pub fn for_failure_kind_and_cleanup_state(
         kind: AgentDeletionFailureKind,
         phase: AgentDeletionPhase,
         private_history_cleanup_started: bool,
     ) -> Self {
-        if phase.is_irreversible_cleanup_started() || private_history_cleanup_started {
+        Self::for_stopped_job(
+            kind,
+            AgentDeletionMode::Delete,
+            AgentDeletionStatus::NeedsAttention,
+            phase,
+            false,
+            private_history_cleanup_started,
+        )
+    }
+
+    /// Required operator input aligned with control-plane recovery admission.
+    ///
+    /// - `RetryQuarantined` is only admitted for `Quarantined` force-delete jobs.
+    /// - `CleanupRepair` operates on an already-`Deleted` tombstone identity, so
+    ///   neither `AbandonDecision` nor `RepairReconcile` (which transitions to
+    ///   `Deleting`) is admitted; post-boundary or budget-exhausted stops
+    ///   require `ManualIntervention`.
+    /// - Non-force `Delete` / `ParentCleanup` jobs past the irreversible
+    ///   boundary cannot be abandoned or retried via `retry-quarantined` and
+    ///   point to `RepairReconcile`.
+    pub fn for_stopped_job(
+        kind: AgentDeletionFailureKind,
+        mode: AgentDeletionMode,
+        status: AgentDeletionStatus,
+        phase: AgentDeletionPhase,
+        force_delete: bool,
+        private_history_cleanup_started: bool,
+    ) -> Self {
+        let irreversible_started =
+            phase.is_irreversible_cleanup_started() || private_history_cleanup_started;
+        if mode == AgentDeletionMode::CleanupRepair {
+            return if irreversible_started {
+                Self::ManualIntervention
+            } else {
+                match kind {
+                    AgentDeletionFailureKind::TerminalInvariant => Self::OwnershipResolution,
+                    AgentDeletionFailureKind::RetryBudgetExhausted => Self::ManualIntervention,
+                }
+            };
+        }
+        if irreversible_started {
             match kind {
-                AgentDeletionFailureKind::RetryBudgetExhausted => Self::RetryQuarantined,
+                AgentDeletionFailureKind::RetryBudgetExhausted => {
+                    if force_delete && status == AgentDeletionStatus::Quarantined {
+                        Self::RetryQuarantined
+                    } else {
+                        Self::RepairReconcile
+                    }
+                }
                 AgentDeletionFailureKind::TerminalInvariant => Self::RepairReconcile,
             }
         } else {
@@ -1540,13 +1588,14 @@ impl AgentDeletionJob {
     ) {
         self.status = AgentDeletionStatus::NeedsAttention;
         self.failure_kind = Some(kind);
-        self.required_input = Some(
-            AgentDeletionRequiredInput::for_failure_kind_and_cleanup_state(
-                kind,
-                self.phase,
-                private_history_cleanup_started,
-            ),
-        );
+        self.required_input = Some(AgentDeletionRequiredInput::for_stopped_job(
+            kind,
+            self.mode,
+            AgentDeletionStatus::NeedsAttention,
+            self.phase,
+            self.force_delete_audit.is_some(),
+            private_history_cleanup_started,
+        ));
         self.last_error = Some(message);
         self.updated_at = now;
         self.next_attempt_at = None;
@@ -1583,9 +1632,12 @@ impl AgentDeletionJob {
         residue_retained: Option<bool>,
         private_history_cleanup_started: bool,
     ) {
-        let required_input = AgentDeletionRequiredInput::for_failure_kind_and_cleanup_state(
+        let required_input = AgentDeletionRequiredInput::for_stopped_job(
             kind,
+            self.mode,
+            AgentDeletionStatus::Quarantined,
             self.phase,
+            true,
             private_history_cleanup_started,
         );
         let irreversible_started = self.phase.is_irreversible_cleanup_started()

@@ -822,7 +822,7 @@ impl RuntimeHost {
             .latest_for_agent(agent_id)
             .map_err(PublicAgentError::Runtime)?;
         if let Some(job) = job.as_mut() {
-            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_deletion_job_diagnostics(
                 self.runtime_db(),
                 job,
             );
@@ -855,7 +855,7 @@ impl RuntimeHost {
             .latest_for_agent(agent_id)
             .map_err(PublicAgentError::Runtime)?;
         if let Some(job) = job.as_mut() {
-            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_deletion_job_diagnostics(
                 self.runtime_db(),
                 job,
             );
@@ -873,12 +873,10 @@ impl RuntimeHost {
             .agent_deletions()
             .needs_attention_jobs()
             .map_err(PublicAgentError::Runtime)?;
-        for job in &mut jobs {
-            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
-                self.runtime_db(),
-                job,
-            );
-        }
+        crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_deletion_jobs_diagnostics(
+            self.runtime_db(),
+            &mut jobs,
+        );
         Ok(jobs)
     }
 

@@ -1193,7 +1193,7 @@ impl RuntimeHost {
             .agent_deletions()
             .detail_deletion_and_limbo_snapshot(&identity.agent_id, runtime_present)?;
         if let Some(job) = deletion.as_mut() {
-            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic(
+            crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_deletion_job_diagnostics(
                 self.runtime_db(),
                 job,
             );

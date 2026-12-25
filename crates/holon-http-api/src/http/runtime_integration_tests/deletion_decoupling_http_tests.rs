@@ -760,3 +760,306 @@ async fn irreversible_abandon_and_deletion_repair_http_contracts() {
 
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn deletion_list_detail_repair_and_admission_stay_consistent_over_http() {
+    let (_home, host, tcp_app, _) = auth_host_and_apps();
+    let db = host.runtime_db();
+    let parent_a = host.config().default_agent_id.clone();
+    let now = Utc::now();
+
+    // 1. Seed a normal parent_cleanup + phase=quiesce + status=needs_attention +
+    //    retry_budget_exhausted job after completed post-purge cleanup
+    //    (persisting legacy `retry_quarantined` to verify zero-write read parity).
+    let pc_agent = "http-pc-quiesce-5835";
+    let mut pc_identity = crate::types::AgentIdentityRecord::new(
+        pc_agent,
+        crate::types::AgentKind::Child,
+        crate::types::AgentVisibility::Private,
+        crate::types::AgentOwnership::ParentSupervised,
+        crate::types::AgentProfilePreset::PrivateChild,
+        Some(parent_a.clone()),
+        Some(format!("task:spawn:{pc_agent}")),
+    );
+    pc_identity.durability = Some(crate::types::AgentDurability::Ephemeral);
+    pc_identity.incarnation = 2;
+    pc_identity.status = AgentRegistryStatus::Deleting;
+    host.append_agent_identity(&pc_identity).unwrap();
+    let pc_del_id = "del-http-pc-quiesce-5835".to_owned();
+    let pc_job = crate::types::AgentDeletionJob {
+        deletion_id: pc_del_id.clone(),
+        agent_id: pc_agent.into(),
+        mode: crate::types::AgentDeletionMode::ParentCleanup,
+        status: AgentDeletionStatus::NeedsAttention,
+        phase: AgentDeletionPhase::Quiesce,
+        requested_by: format!("agent:{parent_a}"),
+        expected_identity_revision: pc_identity.revision,
+        cascade_supervised_children: false,
+        archive_path: None,
+        attempts: 52,
+        last_error: Some("agent_cleanup_blocked: unknown_runtime_state".into()),
+        failure_kind: Some(crate::types::AgentDeletionFailureKind::RetryBudgetExhausted),
+        required_input: Some(crate::types::AgentDeletionRequiredInput::RetryQuarantined),
+        abandon_cleanup: None,
+        next_attempt_at: None,
+        created_at: now - chrono::Duration::seconds(30),
+        updated_at: now - chrono::Duration::seconds(1),
+        completed_at: None,
+        residue_verified_at: None,
+        workspace_resume: None,
+        workspace_conflict: None,
+        workspace_conflict_resolution: None,
+        workspace_reverify: None,
+        policy_migration: None,
+        force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
+        quarantine: None,
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_episode_continuity WHERE agent_id = ?1",
+            [pc_agent],
+        )?;
+        tx.execute(
+            "DELETE FROM episode_continuity_seeds WHERE agent_id = ?1",
+            [pc_agent],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs (deletion_id, agent_id, status, phase, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, 'needs_attention', 'quiesce', ?3, ?4, ?5)",
+            rusqlite::params![
+                &pc_del_id,
+                pc_agent,
+                pc_job.created_at.to_rfc3339(),
+                pc_job.updated_at.to_rfc3339(),
+                serde_json::to_string(&pc_job)?,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO deletion_handoffs (
+                deletion_id, agent_id, incarnation, policy_version, handed_off_at,
+                identity_status, identity_phase
+             ) VALUES (?1, ?2, ?3, 2, ?4, 'needs_attention', 'quiesce')",
+            rusqlite::params![&pc_del_id, pc_agent, pc_identity.incarnation, now.to_rfc3339()],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                format!("agent_deletion_cleanup:{pc_agent}"),
+                json!({
+                    "incarnation": pc_identity.incarnation,
+                    "settled": true,
+                    "purged": true,
+                    "purge_started": false
+                })
+                .to_string(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 2. Seed a Deleted + cleanup_repair + Finalize missing-proof job.
+    let del_agent = "http-deleted-finalize-5835";
+    let mut del_identity =
+        fixture::seed_supervised_ephemeral_child(&host, &parent_a, del_agent).unwrap();
+    del_identity.status = AgentRegistryStatus::Deleted;
+    del_identity.deleted_at = Some(now);
+    del_identity.revision = del_identity.revision.saturating_add(1);
+    host.append_agent_identity(&del_identity).unwrap();
+    let del_job_id = "del-http-deleted-finalize-5835";
+    let del_job = crate::types::AgentDeletionJob {
+        deletion_id: del_job_id.into(),
+        agent_id: del_agent.into(),
+        mode: crate::types::AgentDeletionMode::CleanupRepair,
+        status: AgentDeletionStatus::NeedsAttention,
+        phase: AgentDeletionPhase::Finalize,
+        requested_by: "legacy_residue_scanner".into(),
+        expected_identity_revision: del_identity.revision,
+        cascade_supervised_children: false,
+        archive_path: None,
+        attempts: 1,
+        last_error: Some("private history cleanup proof is missing".into()),
+        failure_kind: Some(crate::types::AgentDeletionFailureKind::TerminalInvariant),
+        required_input: Some(crate::types::AgentDeletionRequiredInput::RepairReconcile),
+        abandon_cleanup: None,
+        next_attempt_at: None,
+        created_at: now - chrono::Duration::seconds(30),
+        updated_at: now - chrono::Duration::seconds(1),
+        completed_at: None,
+        residue_verified_at: None,
+        workspace_resume: None,
+        workspace_conflict: None,
+        workspace_conflict_resolution: None,
+        workspace_reverify: None,
+        policy_migration: None,
+        force_delete_audit: None,
+        cleanup_deferred: Vec::new(),
+        execution_blockers: Vec::new(),
+        quarantine: None,
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs (deletion_id, agent_id, status, phase, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, 'needs_attention', 'finalize', ?3, ?4, ?5)",
+            rusqlite::params![
+                del_job_id,
+                del_agent,
+                del_job.created_at.to_rfc3339(),
+                del_job.updated_at.to_rfc3339(),
+                serde_json::to_string(&del_job)?,
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Check list + single-record detail + repair dry-run parity across peer caller matrix
+    // (no declaration, caller A, caller B).
+    for caller in [None, Some(parent_a.as_str()), Some(pc_agent)] {
+        let (status, list_body) = send_json(
+            &tcp_app,
+            "GET",
+            "/api/control/agent-deletions?status=needs_attention",
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list_body}");
+        let deletions = list_body["deletions"].as_array().expect("deletions array");
+        let pc_listed = deletions
+            .iter()
+            .find(|item| item["deletion_id"] == pc_del_id)
+            .expect("pc job in list");
+        assert_eq!(
+            pc_listed["required_input"], "repair_reconcile",
+            "{pc_listed}"
+        );
+        let del_listed = deletions
+            .iter()
+            .find(|item| item["deletion_id"] == del_job_id)
+            .expect("deleted finalize job in list");
+        assert_eq!(
+            del_listed["required_input"], "manual_intervention",
+            "{del_listed}"
+        );
+
+        let (status, pc_detail) = send_json(
+            &tcp_app,
+            "GET",
+            &format!("/api/control/agent-deletions/{pc_del_id}"),
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pc_detail}");
+        assert_eq!(
+            pc_detail["record"]["job"]["required_input"], "repair_reconcile",
+            "{pc_detail}"
+        );
+
+        let (status, del_detail) = send_json(
+            &tcp_app,
+            "GET",
+            &format!("/api/control/agent-deletions/{del_job_id}"),
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{del_detail}");
+        assert_eq!(
+            del_detail["record"]["job"]["required_input"], "manual_intervention",
+            "{del_detail}"
+        );
+
+        let (status, del_repair_inspect) = send_json(
+            &tcp_app,
+            "GET",
+            &format!("/api/control/agents/{del_agent}/deletion/repair"),
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{del_repair_inspect}");
+        assert_eq!(del_repair_inspect["diagnostic"]["safe_to_repair"], false);
+        assert_eq!(
+            del_repair_inspect["diagnostic"]["next_action"],
+            "manual_intervention"
+        );
+        let blockers = del_repair_inspect["diagnostic"]["blockers"]
+            .as_array()
+            .expect("blockers array");
+        assert!(blockers.iter().any(|v| v == "identity_already_deleted"));
+        assert!(blockers
+            .iter()
+            .any(|v| v == "private_history_cleanup_proof_missing"));
+    }
+
+    // Control plane rejects retry_quarantined on parent_cleanup, and accepts repair apply.
+    let (status, rq_err) = send_json(
+        &tcp_app,
+        "POST",
+        &format!("/api/control/agents/{pc_agent}/deletion/resolve"),
+        Some("op-secret-5602"),
+        None,
+        Some(json!({
+            "decision": {
+                "retry_quarantined": {
+                    "incarnation": pc_identity.incarnation,
+                    "deletion_id": pc_del_id
+                }
+            }
+        })),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "retry_quarantined must be rejected: {rq_err}"
+    );
+
+    let (status, pc_inspect) = send_json(
+        &tcp_app,
+        "GET",
+        &format!("/api/control/agents/{pc_agent}/deletion/repair"),
+        Some("op-secret-5602"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pc_inspect}");
+    assert_eq!(pc_inspect["diagnostic"]["safe_to_repair"], true);
+    assert_eq!(pc_inspect["diagnostic"]["next_action"], "repair_reconcile");
+    let (status, pc_applied) = send_json(
+        &tcp_app,
+        "POST",
+        &format!("/api/control/agents/{pc_agent}/deletion/repair"),
+        Some("op-secret-5602"),
+        None,
+        Some(json!({
+            "expected_incarnation": pc_inspect["diagnostic"]["expected_incarnation"],
+            "deletion_id": pc_inspect["diagnostic"]["deletion_id"],
+            "observed_phase": pc_inspect["diagnostic"]["observed_phase"],
+            "identity_revision": pc_inspect["diagnostic"]["identity_revision"],
+            "job_revision": pc_inspect["diagnostic"]["job_revision"],
+            "evidence_revision": pc_inspect["diagnostic"]["evidence_revision"],
+            "evidence_hash": pc_inspect["diagnostic"]["evidence_hash"],
+            "confirmation_token": pc_inspect["diagnostic"]["confirmation_token"],
+            "apply": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pc_applied}");
+    assert_eq!(pc_applied["applied"], true);
+    assert_eq!(pc_applied["after"]["deletion_status"], "pending");
+
+    host.shutdown().await.unwrap();
+}

@@ -7679,10 +7679,50 @@ async fn handle_agent_deletions(
             .required_input
             .map(|input| format!("{input:?}"))
             .unwrap_or_else(|| "unspecified".into());
-        eprintln!(
-            "  required input: {required_input}; cancel a pending deletion with: holon agent delete {} --resolve abandon",
-            job.agent_id
-        );
+        let guidance = match job.required_input {
+            Some(holon::types::AgentDeletionRequiredInput::AbandonDecision) => {
+                format!(
+                    "cancel a pending deletion with: holon agent delete {} --resolve abandon",
+                    job.agent_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::RetryQuarantined) => {
+                format!(
+                    "retry quarantined deletion with: holon agent delete {} --resolve retry-quarantined --expected-incarnation <n> --deletion-id {}",
+                    job.agent_id, job.deletion_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::RepairReconcile) => {
+                format!(
+                    "inspect deletion repair with: holon agent deletion-repair {}",
+                    job.agent_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::ManualIntervention) => {
+                format!(
+                    "manual intervention required; inspect read-only with: holon agent deletion-repair {}",
+                    job.agent_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::OwnershipResolution)
+            | Some(holon::types::AgentDeletionRequiredInput::Unclassified)
+            | None => {
+                if job.mode == holon::types::AgentDeletionMode::CleanupRepair
+                    || job.phase.is_irreversible_cleanup_started()
+                {
+                    format!(
+                        "inspect read-only with: holon agent deletion-repair {}",
+                        job.agent_id
+                    )
+                } else {
+                    format!(
+                        "cancel a pending deletion with: holon agent delete {} --resolve abandon",
+                        job.agent_id
+                    )
+                }
+            }
+        };
+        eprintln!("  required input: {required_input}; {guidance}");
         if let Some(conflict) = &job.workspace_conflict {
             eprintln!(
                 "  workspace conflict: type={}, root={}{}",
@@ -7973,11 +8013,24 @@ async fn wait_for_deletion(
                         .required_input
                         .map(|input| format!("{input:?}"))
                         .unwrap_or_else(|| "unspecified".into());
+                    let next_step = match job.required_input {
+                        Some(holon::types::AgentDeletionRequiredInput::RepairReconcile) => {
+                            format!("Inspect deletion repair: holon agent deletion-repair {agent_id}")
+                        }
+                        Some(holon::types::AgentDeletionRequiredInput::ManualIntervention) => {
+                            format!(
+                                "Manual intervention required; inspect read-only: holon agent deletion-repair {agent_id}"
+                            )
+                        }
+                        _ => format!(
+                            "Cancel deletion: holon agent delete {agent_id} --resolve abandon\n\
+                             For an unowned worktree: holon agent delete {agent_id} --resolve quarantine-worktree --execution-root-id <id>"
+                        ),
+                    };
                     anyhow::bail!(
                         "deletion stopped and needs attention: {reason}\n\
                          Required operator input: {required_input}\n\
-                         Cancel deletion: holon agent delete {agent_id} --resolve abandon\n\
-                         For an unowned worktree: holon agent delete {agent_id} --resolve quarantine-worktree --execution-root-id <id>\n\
+                         {next_step}\n\
                          Inspect: holon agent status {agent_id}"
                     );
                 }
