@@ -121,6 +121,9 @@
     "moralis": [
       "blockchain"
     ],
+    "nano-rpc": [
+      "blockchain"
+    ],
     "nodit": [
       "blockchain"
     ],

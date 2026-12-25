@@ -425,6 +425,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "matrix",
                 "mempool-space",
                 "moralis",
+                "nano-rpc",
                 "near-jsonrpc",
                 "nodit",
                 "notion",

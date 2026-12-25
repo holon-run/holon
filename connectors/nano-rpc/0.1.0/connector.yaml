@@ -1,0 +1,15 @@
+formatVersion: 1
+id: nano-rpc
+version: 0.1.0
+name: Nano (XNO) Node RPC
+summary: Read-only Nano (XNO) account balances, account info and history, receivable blocks and block lookups through the public SomeNano node RPC, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://node.somenano.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

@@ -1,0 +1,220 @@
+openapi: "3.0.3"
+info:
+  title: "Nano (XNO) Node RPC"
+  version: "1.0.0"
+  description: "Curated read-only subset of the Nano node RPC (https://docs.nano.org/commands/rpc-protocol/) for the Holon connector catalog. The node RPC is a single POST endpoint; the 'action' field selects the call. Amounts are strings in raw (1 XNO = 10^30 raw)."
+servers:
+  - url: "https://node.somenano.com"
+paths:
+  /proxy:
+    post:
+      operationId: nanoRpcRead
+      summary: Run one read-only Nano node RPC action
+      description: "Send a JSON body with an 'action' field: block_count, version, account_balance, account_info, account_history, receivable, block_info, account_key, account_representative. Write actions (send, receive, process, wallet_*) are not part of this schema."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/BlockCountRequest"
+                - $ref: "#/components/schemas/VersionRequest"
+                - $ref: "#/components/schemas/AccountBalanceRequest"
+                - $ref: "#/components/schemas/AccountInfoRequest"
+                - $ref: "#/components/schemas/AccountHistoryRequest"
+                - $ref: "#/components/schemas/ReceivableRequest"
+                - $ref: "#/components/schemas/BlockInfoRequest"
+                - $ref: "#/components/schemas/AccountKeyRequest"
+                - $ref: "#/components/schemas/AccountRepresentativeRequest"
+      responses:
+        '200':
+          description: "Node response. Errors come back as HTTP 200 with an 'error' field."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+components:
+  schemas:
+    BlockCountRequest:
+      type: object
+      title: block_count
+      description: "Ledger block count, cemented count and unchecked count"
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - block_count
+      additionalProperties: false
+    VersionRequest:
+      type: object
+      title: version
+      description: "Node vendor, protocol version and network"
+      required:
+        - action
+      properties:
+        action:
+          type: string
+          enum:
+            - version
+      additionalProperties: false
+    AccountBalanceRequest:
+      type: object
+      title: account_balance
+      description: "Confirmed balance and receivable amount of an account, in raw"
+      required:
+        - action
+        - account
+      properties:
+        action:
+          type: string
+          enum:
+            - account_balance
+        account:
+          type: string
+          description: "Nano account address (nano_ or legacy xrb_ prefix)"
+          pattern: "^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+      additionalProperties: false
+    AccountInfoRequest:
+      type: object
+      title: account_info
+      description: "Frontier, balance, block count and (optionally) representative of an opened account"
+      required:
+        - action
+        - account
+      properties:
+        action:
+          type: string
+          enum:
+            - account_info
+        account:
+          type: string
+          description: "Nano account address (nano_ or legacy xrb_ prefix)"
+          pattern: "^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+        representative:
+          type: string
+          enum:
+            - "true"
+            - "false"
+          description: "Include the account's representative"
+        receivable:
+          type: string
+          enum:
+            - "true"
+            - "false"
+          description: Include the receivable amount
+      additionalProperties: false
+    AccountHistoryRequest:
+      type: object
+      title: account_history
+      description: "Recent send and receive blocks of an account, newest first"
+      required:
+        - action
+        - account
+        - count
+      properties:
+        action:
+          type: string
+          enum:
+            - account_history
+        account:
+          type: string
+          description: "Nano account address (nano_ or legacy xrb_ prefix)"
+          pattern: "^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+        count:
+          type: string
+          description: "Maximum number of entries to return, as a decimal string"
+        head:
+          type: string
+          description: "Start listing from this block hash (pagination via the previous response's 'previous' field)"
+          pattern: "^[0-9A-Fa-f]{64}$"
+      additionalProperties: false
+    ReceivableRequest:
+      type: object
+      title: receivable
+      description: Hashes of blocks sent to an account that it has not received yet
+      required:
+        - action
+        - account
+        - count
+      properties:
+        action:
+          type: string
+          enum:
+            - receivable
+        account:
+          type: string
+          description: "Nano account address (nano_ or legacy xrb_ prefix)"
+          pattern: "^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+        count:
+          type: string
+          description: "Maximum number of entries to return, as a decimal string"
+        threshold:
+          type: string
+          description: Only blocks whose amount in raw is at least this value
+        source:
+          type: string
+          enum:
+            - "true"
+            - "false"
+          description: Include the sending account and amount for each block
+      additionalProperties: false
+    BlockInfoRequest:
+      type: object
+      title: block_info
+      description: "Account, amount, contents, height and confirmation status of one block"
+      required:
+        - action
+        - hash
+      properties:
+        action:
+          type: string
+          enum:
+            - block_info
+        hash:
+          type: string
+          description: 64-character hex block hash
+          pattern: "^[0-9A-Fa-f]{64}$"
+        json_block:
+          type: string
+          enum:
+            - "true"
+            - "false"
+          description: Return the block contents as a JSON object
+      additionalProperties: false
+    AccountKeyRequest:
+      type: object
+      title: account_key
+      description: Public key encoded in an account address
+      required:
+        - action
+        - account
+      properties:
+        action:
+          type: string
+          enum:
+            - account_key
+        account:
+          type: string
+          description: "Nano account address (nano_ or legacy xrb_ prefix)"
+          pattern: "^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+      additionalProperties: false
+    AccountRepresentativeRequest:
+      type: object
+      title: account_representative
+      description: Representative chosen by an account
+      required:
+        - action
+        - account
+      properties:
+        action:
+          type: string
+          enum:
+            - account_representative
+        account:
+          type: string
+          description: "Nano account address (nano_ or legacy xrb_ prefix)"
+          pattern: "^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$"
+      additionalProperties: false
