@@ -2,6 +2,7 @@
 
 pub mod http_dto;
 pub mod local_config;
+pub mod oidc_login;
 pub mod profile_auth;
 pub mod session_store;
 pub mod transport_security;

@@ -1,18 +1,155 @@
 use super::*;
-use std::collections::HashMap;
+use axum::extract::RawQuery;
+use std::collections::{HashMap, HashSet};
 use url::Url;
+
+mod device;
+pub(crate) use device::DeviceLoginStore;
+pub use device::{
+    cancel_device_login, decide_device_login, lookup_device_login, poll_device_login,
+    start_device_login, DeviceLoginCancelRequest, DeviceLoginCancelResponse, DeviceLoginDecision,
+    DeviceLoginDecisionRequest, DeviceLoginDecisionResponse, DeviceLoginLookupRequest,
+    DeviceLoginLookupResponse, DeviceLoginPollPendingResponse, DeviceLoginPollRequest,
+    DeviceLoginStartRequest, DeviceLoginStartResponse,
+};
 
 const PAIRING_TTL: chrono::Duration = chrono::Duration::minutes(2);
 const MAX_PAIRING_TICKETS: usize = 128;
 const ANDROID_OIDC_REDIRECT_URI: &str = "run.holon.android://oidc/callback";
 const IOS_OIDC_REDIRECT_URI: &str = "run.holon.ios://oidc/callback";
+const FIXED_DEVICE_RETURN_PATH: &str = "/device";
 
 #[derive(Debug, Deserialize)]
-pub struct NativeOidcStartQuery {
-    pub client: Option<String>,
-    pub state: Option<String>,
-    pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<String>,
+pub struct OidcStartQuery {
+    pub return_to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedNativeOidcStart {
+    client: NativeOidcClientKind,
+    redirect_uri: String,
+    state: String,
+    code_challenge: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeOidcClientKind {
+    Android,
+    Ios,
+    Cli(u16),
+}
+
+fn parse_cli_callback_port(raw: &str) -> Result<u16, (StatusCode, Json<Value>)> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(bad_request(
+            "callback_port must be a valid non-zero decimal TCP port",
+        ));
+    }
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| bad_request("callback_port must be a valid non-zero decimal TCP port"))?;
+    if port == 0 {
+        return Err(bad_request(
+            "callback_port must be a valid non-zero decimal TCP port",
+        ));
+    }
+    Ok(port)
+}
+
+fn parse_native_oidc_start_query(
+    raw_query: Option<&str>,
+) -> Result<ParsedNativeOidcStart, (StatusCode, Json<Value>)> {
+    let mut seen_keys = HashSet::new();
+    let mut client: Option<String> = None;
+    let mut callback_port: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut code_challenge: Option<String> = None;
+    let mut code_challenge_method: Option<String> = None;
+
+    for (key, value) in url::form_urlencoded::parse(raw_query.unwrap_or("").as_bytes()) {
+        let key = key.into_owned();
+        if !seen_keys.insert(key.clone()) {
+            return Err(bad_request(format!(
+                "duplicate query parameter `{key}` is not allowed"
+            )));
+        }
+        let value = value.into_owned();
+        match key.as_str() {
+            "client" => client = Some(value),
+            "callback_port" => callback_port = Some(value),
+            "state" => state = Some(value),
+            "code_challenge" => code_challenge = Some(value),
+            "code_challenge_method" => code_challenge_method = Some(value),
+            _ => {
+                return Err(bad_request(
+                    "custom callback URLs or unsupported query parameters are not allowed",
+                ));
+            }
+        }
+    }
+
+    let (client_kind, redirect_uri) = match client.as_deref() {
+        None | Some("android") => {
+            if callback_port.is_some() {
+                return Err(bad_request(
+                    "mobile native OIDC clients cannot override callback with callback_port",
+                ));
+            }
+            validate_native_pkce_method(code_challenge_method.as_deref())?;
+            (
+                NativeOidcClientKind::Android,
+                ANDROID_OIDC_REDIRECT_URI.to_string(),
+            )
+        }
+        Some("ios") => {
+            if callback_port.is_some() {
+                return Err(bad_request(
+                    "mobile native OIDC clients cannot override callback with callback_port",
+                ));
+            }
+            validate_native_pkce_method(code_challenge_method.as_deref())?;
+            (NativeOidcClientKind::Ios, IOS_OIDC_REDIRECT_URI.to_string())
+        }
+        Some("cli") => {
+            let port_raw = callback_port
+                .as_deref()
+                .ok_or_else(|| bad_request("CLI native OIDC login requires callback_port"))?;
+            let port = parse_cli_callback_port(port_raw)?;
+            if code_challenge_method.as_deref() != Some("S256") {
+                return Err(bad_request(
+                    "CLI native OIDC login requires code_challenge_method=S256",
+                ));
+            }
+            (
+                NativeOidcClientKind::Cli(port),
+                format!("http://127.0.0.1:{port}/oidc/callback"),
+            )
+        }
+        Some(_) => return Err(bad_request("unsupported native OIDC client")),
+    };
+
+    let challenge = code_challenge
+        .filter(|value| {
+            value.len() == 43
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+        .ok_or_else(|| {
+            bad_request("native login requires an S256 code_challenge; update the app")
+        })?;
+    let app_state = state
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 128 && !value.chars().any(|ch| ch.is_control())
+        })
+        .ok_or_else(|| bad_request("native login requires state"))?;
+
+    Ok(ParsedNativeOidcStart {
+        client: client_kind,
+        redirect_uri,
+        state: app_state,
+        code_challenge: challenge,
+    })
 }
 
 fn oauth_device_login_config(
@@ -42,16 +179,6 @@ fn validate_native_pkce_method(method: Option<&str>) -> Result<(), (StatusCode, 
 
 #[cfg(test)]
 mod native_oidc_tests;
-
-fn native_oidc_redirect_uri(
-    client: Option<&str>,
-) -> Result<&'static str, (StatusCode, Json<Value>)> {
-    match client {
-        None | Some("android") => Ok(ANDROID_OIDC_REDIRECT_URI),
-        Some("ios") => Ok(IOS_OIDC_REDIRECT_URI),
-        Some(_) => Err(bad_request("unsupported native OIDC client")),
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct PairingTickets {
@@ -261,6 +388,10 @@ pub struct SessionExchangeRequest {
     pub credential: String,
     #[serde(default)]
     pub native_verifier: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub callback_port: Option<u16>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -272,15 +403,18 @@ pub struct SessionResponse {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NativeSessionResponse {
-    credential: String,
-    ok: bool,
-    expires_at: Option<chrono::DateTime<Utc>>,
-    user_id: String,
+    pub(crate) credential: String,
+    pub(crate) ok: bool,
+    pub(crate) expires_at: Option<chrono::DateTime<Utc>>,
+    pub(crate) user_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct AuthMethodResponse {
+    #[schemars(with = "String")]
     mode: crate::authentication::AuthenticationMode,
+    native_oidc_loopback: bool,
+    device_login: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -317,8 +451,17 @@ pub async fn session_me(
 }
 
 pub async fn auth_method(State(state): State<Arc<AppState>>) -> Json<AuthMethodResponse> {
+    let auth = &state.host.config().auth;
+    let oidc_ready = auth.mode == crate::authentication::AuthenticationMode::Oidc
+        && auth.oidc.as_ref().is_some_and(|oidc| {
+            oidc.redirect_uri
+                .as_deref()
+                .is_some_and(|uri| !uri.trim().is_empty())
+        });
     Json(AuthMethodResponse {
-        mode: state.host.config().auth.mode,
+        mode: auth.mode,
+        native_oidc_loopback: oidc_ready,
+        device_login: oidc_ready,
     })
 }
 
@@ -341,11 +484,15 @@ fn session_cookie(state: &AppState, credential: &str) -> String {
 
 pub async fn start_oidc_login(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<OidcStartQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     let config = state.host.config().auth.clone();
     let client = crate::oidc::OidcClient::new(config).map_err(error_response)?;
+    // Preserve only the fixed same-origin `/device` return target; ignore all other values.
+    let fixed_return_target = (query.return_to.as_deref() == Some(FIXED_DEVICE_RETURN_PATH))
+        .then(|| FIXED_DEVICE_RETURN_PATH.to_string());
     let login = client
-        .begin_login(state.host.runtime_db(), Utc::now())
+        .begin_login_with_native_redirect(state.host.runtime_db(), Utc::now(), fixed_return_target)
         .await
         .map_err(error_response)?;
     let location = HeaderValue::from_str(&login.authorization_url)
@@ -363,33 +510,23 @@ pub async fn start_oidc_login(
 
 pub async fn start_native_oidc_login(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<NativeOidcStartQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    let redirect_uri = native_oidc_redirect_uri(query.client.as_deref())?;
-    validate_native_pkce_method(query.code_challenge_method.as_deref())?;
-    let challenge = query
-        .code_challenge
-        .filter(|value| {
-            value.len() == 43
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        })
-        .ok_or_else(|| {
-            bad_request("native login requires an S256 code_challenge; update the app")
-        })?;
-    let app_state = query
-        .state
-        .filter(|value| !value.is_empty() && value.len() <= 128)
-        .ok_or_else(|| bad_request("native login requires state"))?;
+    let parsed = parse_native_oidc_start_query(raw_query.as_deref())?;
+    if state.host.config().auth.mode != crate::authentication::AuthenticationMode::Oidc {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "native OIDC login requires OIDC authentication"})),
+        ));
+    }
     let config = state.host.config().auth.clone();
     let client = crate::oidc::OidcClient::new(config).map_err(error_response)?;
     let mut redirect =
-        Url::parse(redirect_uri).expect("static native OIDC redirect URI must be valid");
+        Url::parse(&parsed.redirect_uri).expect("validated native OIDC redirect URI must be valid");
     redirect
         .query_pairs_mut()
-        .append_pair("state", &app_state)
-        .append_pair("code_challenge", &challenge);
+        .append_pair("state", &parsed.state)
+        .append_pair("code_challenge", &parsed.code_challenge);
     let native_redirect_uri = redirect.to_string();
     let login = client
         .begin_login_with_native_redirect(
@@ -421,6 +558,34 @@ fn oidc_callback_error_response(error: anyhow::Error) -> (StatusCode, Json<Value
     error_response(error)
 }
 
+fn parse_validated_native_callback_scope(
+    redirect: &Url,
+    challenge: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let base_without_query = {
+        let mut copy = redirect.clone();
+        copy.set_query(None);
+        copy.set_fragment(None);
+        copy.to_string()
+    };
+    if base_without_query == ANDROID_OIDC_REDIRECT_URI
+        || base_without_query == IOS_OIDC_REDIRECT_URI
+    {
+        return Ok(format!("native-session:{challenge}"));
+    }
+    if redirect.scheme() == "http"
+        && redirect.host_str() == Some("127.0.0.1")
+        && redirect.path() == "/oidc/callback"
+        && redirect.username().is_empty()
+        && redirect.password().is_none()
+    {
+        if let Some(port) = redirect.port().filter(|port| *port > 0) {
+            return Ok(crate::oidc::cli_native_ticket_scope(port, challenge));
+        }
+    }
+    Err(bad_request("invalid native OIDC callback destination"))
+}
+
 pub async fn complete_oidc_login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -441,7 +606,11 @@ pub async fn complete_oidc_login(
         )
         .await
         .map_err(oidc_callback_error_response)?;
-    if let Some(native_redirect_uri) = completed.native_redirect_uri {
+    let web_return_location = if completed.native_redirect_uri.as_deref()
+        == Some(FIXED_DEVICE_RETURN_PATH)
+    {
+        Some(FIXED_DEVICE_RETURN_PATH)
+    } else if let Some(native_redirect_uri) = completed.native_redirect_uri {
         let mut redirect = Url::parse(&native_redirect_uri).map_err(|error| {
             error_response(anyhow!("invalid native OIDC redirect URL: {error}"))
         })?;
@@ -454,6 +623,7 @@ pub async fn complete_oidc_login(
             .find(|(key, _)| key == "code_challenge")
             .map(|(_, value)| value.clone())
             .ok_or_else(|| bad_request("restart native login with the updated app"))?;
+        let ticket_scope = parse_validated_native_callback_scope(&redirect, &challenge)?;
         let ticket = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -467,7 +637,7 @@ pub async fn complete_oidc_login(
             .insert_bootstrap_credential(&crate::authentication::BootstrapCredentialRecord {
                 credential_digest: crate::authentication::digest_secret(&ticket),
                 user_id: Some(completed.session.record.user_id),
-                scope: format!("native-session:{challenge}"),
+                scope: ticket_scope,
                 created_at: now,
                 expires_at: now + PAIRING_TTL,
                 consumed_at: None,
@@ -496,14 +666,16 @@ pub async fn complete_oidc_login(
             ),
         );
         return Ok(response);
-    }
+    } else {
+        None
+    };
     let session = completed.session;
     let cookie = session_cookie(&state, &session.credential);
     let mut response = axum::http::Response::new(axum::body::Body::empty());
     *response.status_mut() = axum::http::StatusCode::FOUND;
     response.headers_mut().insert(
         axum::http::header::LOCATION,
-        axum::http::HeaderValue::from_static("/"),
+        axum::http::HeaderValue::from_static(web_return_location.unwrap_or("/")),
     );
     response.headers_mut().append(
         axum::http::header::SET_COOKIE,
@@ -528,35 +700,78 @@ async fn exchange_session_credential(
     }
     let config = state.host.config();
     let now = Utc::now();
-    let session = if config.auth.mode == crate::authentication::AuthenticationMode::Local {
-        let expected = config
-            .control_token
-            .as_deref()
-            .ok_or_else(|| bad_request("static token authentication is not configured"))?;
-        if request.credential != expected {
-            return Err(auth_required("invalid static token"));
+    match request.client.as_deref() {
+        Some("cli") => {
+            if config.auth.mode != crate::authentication::AuthenticationMode::Oidc {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "CLI native exchange requires OIDC authentication"})),
+                ));
+            }
+            let callback_port =
+                request
+                    .callback_port
+                    .filter(|port| *port > 0)
+                    .ok_or_else(|| {
+                        bad_request("CLI native exchange requires a non-zero callback_port")
+                    })?;
+            let verifier = request
+                .native_verifier
+                .as_deref()
+                .ok_or_else(|| bad_request("CLI native exchange requires native_verifier"))?;
+            crate::oidc::exchange_cli_native_bootstrap(
+                state.host.runtime_db(),
+                &config.auth,
+                &request.credential,
+                callback_port,
+                verifier,
+                now,
+            )
+            .map_err(|_| auth_required("CLI native login ticket or proof is invalid or expired"))
         }
-        issue_local_session(&state, "static_token", now)?
-    } else {
-        crate::oidc::exchange_bootstrap_with_native_verifier(
-            state.host.runtime_db(),
-            &config.auth,
-            &request.credential,
-            request.native_verifier.as_deref(),
-            now,
-        )
-        .map_err(|_| {
-            auth_required("bootstrap credential or native login proof is invalid or expired")
-        })?
-    };
-    Ok(session)
+        None | Some("android") | Some("ios") => {
+            if request.callback_port.is_some() {
+                return Err(bad_request(
+                    "callback_port is only supported for client=cli",
+                ));
+            }
+            let session = if config.auth.mode == crate::authentication::AuthenticationMode::Local {
+                let expected = config
+                    .control_token
+                    .as_deref()
+                    .ok_or_else(|| bad_request("static token authentication is not configured"))?;
+                if request.credential != expected {
+                    return Err(auth_required("invalid static token"));
+                }
+                issue_local_session(&state, "static_token", now)?
+            } else {
+                crate::oidc::exchange_bootstrap_with_native_verifier(
+                    state.host.runtime_db(),
+                    &config.auth,
+                    &request.credential,
+                    request.native_verifier.as_deref(),
+                    now,
+                )
+                .map_err(|_| {
+                    auth_required(
+                        "bootstrap credential or native login proof is invalid or expired",
+                    )
+                })?
+            };
+            Ok(session)
+        }
+        Some(_) => Err(bad_request("unsupported native OIDC client")),
+    }
 }
 
 pub async fn exchange_session(
     State(state): State<Arc<AppState>>,
     ApiJson(request): ApiJson<SessionExchangeRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    if request.native_verifier.is_some() {
+    if request.native_verifier.is_some()
+        || request.client.is_some()
+        || request.callback_port.is_some()
+    {
         return Err(auth_required(
             "native login proof requires the native exchange endpoint",
         ));
@@ -585,6 +800,7 @@ pub async fn exchange_session_native(
     let session = exchange_session_credential(State(state), ApiJson(request)).await?;
     Ok((
         StatusCode::OK,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(NativeSessionResponse {
             credential: session.credential,
             ok: true,

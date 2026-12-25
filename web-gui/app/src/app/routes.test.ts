@@ -123,6 +123,12 @@ describe("routeFromLocation", () => {
     });
   });
 
+  it("parses the top-level device authorization route", () => {
+    expect(routeFromLocation({ pathname: "/device", search: "" })).toEqual({
+      route: "device",
+    });
+  });
+
   it("parses skill detail links", () => {
     expect(routeFromLocation({ pathname: "/skills/user_global%3Aghx", search: "" })).toEqual({
       route: "skillDetail",

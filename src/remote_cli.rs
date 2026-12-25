@@ -62,7 +62,7 @@ pub fn classify_leaf_remote_policy(path: &[&str]) -> Option<RemoteLeafPolicy> {
 
         // Profile management, session identity/logout, and TUI connection are owned by #5817.
         ("profile", ["add" | "list" | "show" | "check" | "remove" | "pair"])
-        | ("whoami" | "logout" | "tui", []) => ProfileManaged,
+        | ("login" | "whoami" | "logout" | "tui", []) => ProfileManaged,
 
         // Local-only process/DB/file/script entry points.
         ("context" | "serve" | "onboard" | "run" | "solve", [])
@@ -295,7 +295,11 @@ pub fn validate_remote_command(
         | Commands::Config {
             command: ConfigCommands::Schema,
         } => return Ok(RemoteExecutionDisposition::StaticLocal),
-        Commands::Profile { .. } | Commands::Whoami | Commands::Logout | Commands::Tui { .. } => {
+        Commands::Profile { .. }
+        | Commands::Login { .. }
+        | Commands::Whoami
+        | Commands::Logout
+        | Commands::Tui { .. } => {
             return Ok(RemoteExecutionDisposition::Remote(profile_name.to_string()));
         }
         _ => {}
@@ -1316,6 +1320,7 @@ fn validate_remote_targets_and_inputs(
         | Commands::Debug { .. }
         | Commands::Config { .. }
         | Commands::Profile { .. }
+        | Commands::Login { .. }
         | Commands::Whoami
         | Commands::Logout
         | Commands::Tui { .. }

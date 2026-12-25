@@ -298,13 +298,15 @@ class OidcAuthenticationE2E(unittest.TestCase):
         cls.temp.cleanup()
 
     @classmethod
-    def request(cls, path, data=None, credential=None, cookie=None):
+    def request(cls, path, data=None, credential=None, cookie=None, extra_headers=None):
         url = path if path.startswith(("http://", "https://")) else cls.base + path
         headers = {}
         if credential:
             headers["Authorization"] = "Bearer " + credential
         if cookie:
             headers["Cookie"] = cookie
+        if extra_headers:
+            headers.update(extra_headers)
         encoded = None
         if data is not None:
             encoded = json.dumps(data).encode()
@@ -484,6 +486,231 @@ class OidcAuthenticationE2E(unittest.TestCase):
         self.assertEqual(scopes[0], scopes[4])
         self.assertEqual(scopes[1], scopes[3])
         self.assertNotEqual(scopes[0], scopes[1])
+
+    def test_cli_native_oidc_loopback_flow_and_negative_cases(self):
+        # 1. Capability discovery advertises both OIDC CLI login capabilities.
+        method = json.loads(self.status(self.request("/api/auth/method"), 200)[2])
+        self.assertEqual(method["mode"], "oidc")
+        self.assertIs(method["native_oidc_loopback"], True)
+        self.assertIs(method["device_login"], True)
+
+        # 2. Reject custom callback URLs, duplicate params, port 0, and mobile port override.
+        verifier = secrets.token_urlsafe(48)
+        code_challenge = challenge(verifier)
+        for bad_query in [
+            f"client=cli&callback_port=0&state=s1&code_challenge={code_challenge}&code_challenge_method=S256",
+            f"client=cli&callback_port=45678&redirect_uri=http://evil.example&state=s1&code_challenge={code_challenge}&code_challenge_method=S256",
+            f"client=cli&callback_port=45678&callback_port=45679&state=s1&code_challenge={code_challenge}&code_challenge_method=S256",
+            f"client=android&callback_port=45678&state=s1&code_challenge={code_challenge}&code_challenge_method=S256",
+            f"client=cli&callback_port=45678&state=s1&code_challenge={code_challenge}",
+        ]:
+            self.status(self.request("/api/auth/oidc/native/start?" + bad_query), 400)
+
+        # 3. Complete full CLI loopback OIDC flow through real MockIdp.
+        port = 45678
+        state = secrets.token_urlsafe(24)
+        start_query = urllib.parse.urlencode({
+            "client": "cli",
+            "callback_port": str(port),
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        })
+        start = self.status(self.request("/api/auth/oidc/native/start?" + start_query), 302)
+        browser_cookie = self.cookie(start, "holon_oidc_state")
+        authorization = urllib.parse.urlsplit(start[1]["Location"])
+        auth_query = dict(urllib.parse.parse_qsl(authorization.query))
+        auth_query["test_user"] = "cli-alice"
+        provider = self.status(
+            self.request(authorization._replace(query=urllib.parse.urlencode(auth_query)).geturl()),
+            302,
+        )
+        cb_resp = self.status(self.request(provider[1]["Location"], cookie=browser_cookie), 302)
+        self.assertNotIn("holon_session", str(cb_resp[1].get_all("Set-Cookie", [])))
+        loopback = urllib.parse.urlsplit(cb_resp[1]["Location"])
+        self.assertEqual((loopback.scheme, loopback.hostname, loopback.port, loopback.path), ("http", "127.0.0.1", port, "/oidc/callback"))
+        lb_query = dict(urllib.parse.parse_qsl(loopback.query))
+        self.assertEqual(set(lb_query), {"state", "ticket", "code_challenge_method"})
+        self.assertEqual(lb_query["state"], state)
+        self.assertEqual(lb_query["code_challenge_method"], "S256")
+        ticket = lb_query["ticket"]
+
+        # 4. Cross-client, missing fields, wrong port, wrong verifier, and browser exchange must fail without burning ticket.
+        for path, payload in [
+            ("/api/auth/session/exchange/native", {"credential": ticket, "native_verifier": verifier}),
+            ("/api/auth/session/exchange/native", {"credential": ticket, "native_verifier": verifier, "client": "android"}),
+            ("/api/auth/session/exchange/native", {"credential": ticket, "native_verifier": verifier, "client": "cli", "callback_port": port + 1}),
+            ("/api/auth/session/exchange/native", {"credential": ticket, "native_verifier": secrets.token_urlsafe(48), "client": "cli", "callback_port": port}),
+            ("/api/auth/session/exchange", {"credential": ticket, "native_verifier": verifier, "client": "cli", "callback_port": port}),
+        ]:
+            self.assertIn(self.request(path, data=payload)[0], (400, 401))
+
+        # 5. Exact CLI exchange succeeds once; replay fails.
+        ok_resp = self.status(
+            self.request(
+                "/api/auth/session/exchange/native",
+                data={"credential": ticket, "native_verifier": verifier, "client": "cli", "callback_port": port},
+            ),
+            200,
+        )
+        session = json.loads(ok_resp[2])
+        self.assertTrue(session["ok"])
+        self.assertTrue(session["credential"])
+        self.status(
+            self.request(
+                "/api/auth/session/exchange/native",
+                data={"credential": ticket, "native_verifier": verifier, "client": "cli", "callback_port": port},
+            ),
+            401,
+        )
+
+        # 6. Verify identity with whoami endpoint (and with ambient caller header) and clean logout.
+        me = json.loads(
+            self.status(
+                self.request(
+                    "/api/auth/session/me",
+                    credential=session["credential"],
+                    extra_headers={"x-holon-caller-agent-id": "agent-caller"},
+                ),
+                200,
+            )[2]
+        )
+        self.assertEqual(me["user_id"], session["user_id"])
+        self.assertEqual(me["auth_method"], "oidc_native_cli")
+        self.status(self.request("/api/auth/session/logout", data={}, credential=session["credential"]), 204)
+        self.status(self.request("/api/auth/session/me", credential=session["credential"]), 401)
+
+    def test_cli_cross_device_oidc_login_and_isolation(self):
+        # 1. Start device authorization transaction.
+        started = json.loads(
+            self.status(self.request("/api/auth/device/start", data={"client_name": "e2e CLI"}), 200)[2]
+        )
+        self.assertEqual(started["verification_uri"], f"{self.base}/device")
+        user_code = started["user_code"]
+        device_code = started["device_code"]
+
+        # 2. Unauthenticated /device redirects to /login?return_to=%2Fdevice, and Web OIDC preserves /device.
+        unauth_device = self.status(self.request("/device", extra_headers={"Accept": "text/html"}), 302)
+        self.assertEqual(unauth_device[1]["Location"], "/login?return_to=%2Fdevice")
+
+        web_start = self.status(self.request("/api/auth/oidc/start?return_to=%2Fdevice"), 302)
+        oidc_state_cookie = self.cookie(web_start, "holon_oidc_state")
+        authorization = urllib.parse.urlsplit(web_start[1]["Location"])
+        auth_query = dict(urllib.parse.parse_qsl(authorization.query))
+        auth_query["test_user"] = "device-bob"
+        provider = self.status(
+            self.request(authorization._replace(query=urllib.parse.urlencode(auth_query)).geturl()),
+            302,
+        )
+        web_cb = self.status(self.request(provider[1]["Location"], cookie=oidc_state_cookie), 302)
+        self.assertEqual(web_cb[1]["Location"], "/device")
+        browser_cookie = self.cookie(web_cb, "holon_session")
+
+        # 3. Visiting /device or signing in must NOT auto-approve; cross-site POSTs rejected.
+        self.status(self.request("/device", cookie=browser_cookie, extra_headers={"Accept": "text/html"}), 200)
+        pending = json.loads(
+            self.status(self.request("/api/auth/device/poll", data={"device_code": device_code}), 200)[2]
+        )
+        self.assertEqual(pending["status"], "pending")
+
+        # Rapid second poll hits slow_down.
+        slow = json.loads(
+            self.status(self.request("/api/auth/device/poll", data={"device_code": device_code}), 200)[2]
+        )
+        self.assertEqual(slow["status"], "slow_down")
+        self.assertGreater(slow["interval"], pending["interval"])
+
+        # Cross-site lookup rejected.
+        self.status(
+            self.request(
+                "/api/auth/device/lookup",
+                data={"user_code": user_code},
+                cookie=browser_cookie,
+                extra_headers={"Origin": "https://evil.example"},
+            ),
+            403,
+        )
+
+        # 4. Same-origin lookup + explicit approve (and browser gets no CLI credential).
+        lookup = json.loads(
+            self.status(
+                self.request(
+                    "/api/auth/device/lookup",
+                    data={"user_code": user_code},
+                    cookie=browser_cookie,
+                    extra_headers={"Origin": self.base},
+                ),
+                200,
+            )[2]
+        )
+        self.assertNotIn("device_code", lookup)
+        decision = json.loads(
+            self.status(
+                self.request(
+                    "/api/auth/device/decision",
+                    data={
+                        "user_code": user_code,
+                        "confirmation_token": lookup["confirmation_token"],
+                        "decision": "approve",
+                    },
+                    cookie=browser_cookie,
+                    extra_headers={"Origin": self.base},
+                ),
+                200,
+            )[2]
+        )
+        self.assertEqual(decision["status"], "approved")
+        self.assertNotIn("credential", decision)
+
+        # 5. Start a fresh transaction for immediate claim + concurrency check (no slow_down wait).
+        tx2 = json.loads(self.status(self.request("/api/auth/device/start", data={}), 200)[2])
+        lk2 = json.loads(
+            self.status(
+                self.request(
+                    "/api/auth/device/lookup",
+                    data={"user_code": tx2["user_code"]},
+                    cookie=browser_cookie,
+                    extra_headers={"Origin": self.base},
+                ),
+                200,
+            )[2]
+        )
+        self.status(
+            self.request(
+                "/api/auth/device/decision",
+                data={
+                    "user_code": tx2["user_code"],
+                    "confirmation_token": lk2["confirmation_token"],
+                    "decision": "approve",
+                },
+                cookie=browser_cookie,
+                extra_headers={"Origin": self.base},
+            ),
+            200,
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(
+                pool.map(
+                    lambda _: self.request("/api/auth/device/poll", data={"device_code": tx2["device_code"]}),
+                    range(2),
+                )
+            )
+        self.assertEqual(sorted(r[0] for r in results), [200, 401])
+        cli_session = json.loads(next(r[2] for r in results if r[0] == 200))
+        self.assertNotEqual(f"holon_session={cli_session['credential']}", browser_cookie)
+
+        # Browser logout does not revoke CLI session; CLI session reports approved user and oidc_device.
+        self.status(self.request("/api/auth/session/logout", data={}, cookie=browser_cookie), 204)
+        me = json.loads(self.status(self.request("/api/auth/session/me", credential=cli_session["credential"]), 200)[2])
+        self.assertEqual(me["user_id"], cli_session["user_id"])
+        self.assertEqual(me["auth_method"], "oidc_device")
+
+        # Cancel flow on original tx1 prevents claiming.
+        cancel = json.loads(
+            self.status(self.request("/api/auth/device/cancel", data={"device_code": device_code}), 200)[2]
+        )
+        self.assertTrue(cancel["cancelled"])
+        self.status(self.request("/api/auth/device/poll", data={"device_code": device_code}), 410)
 
 
 if __name__ == "__main__":

@@ -337,3 +337,85 @@ async fn conversation_observer_stops_immediately_on_401_without_reconnecting() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn tui_uses_oidc_cli_session_and_halts_on_expiry_without_auto_login_or_token_fallback() {
+    let (addr, node, server) = spawn_auth_controlled_node("oidc-cli-session-secret").await;
+    let cfg = test_config();
+    let origin = normalize_profile_origin(&format!("http://{addr}")).unwrap();
+    let store = ProfileSessionStore::open(&cfg.home_dir, SessionStoreBackendMode::File);
+    let key = SessionLookupKey {
+        profile: "cloud".into(),
+        origin: origin.canonical.clone(),
+        profile_instance_id: "inst-oidc".into(),
+    };
+    store
+        .save(&StoredProfileSession {
+            profile: "cloud".into(),
+            origin: origin.canonical.clone(),
+            profile_instance_id: "inst-oidc".into(),
+            credential: "oidc-cli-session-secret".into(),
+            user_id: "oidc-alice".into(),
+            display_name: Some("Alice".into()),
+            auth_method: "oidc_native_cli".into(),
+            created_at: Utc::now(),
+            expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        })
+        .unwrap();
+
+    let client = LocalClient::remote_profile(
+        cfg.clone(),
+        RemoteProfileClientConfig::with_default_network(
+            "cloud".into(),
+            origin.clone(),
+            false,
+            RemoteProfileAuthConfig::Session {
+                home_dir: cfg.home_dir.clone(),
+                mode: SessionStoreBackendMode::File,
+                store: Some(store.clone()),
+                key,
+                credential: "oidc-cli-session-secret".into(),
+            },
+            Arc::new(SystemHostResolver),
+        ),
+    )
+    .unwrap();
+
+    // 1. Active OIDC CLI session loads agents in TUI.
+    let mut app = TuiApp::new(
+        client,
+        crate::tui::logging::TuiLogWriter::new_temp().unwrap(),
+    );
+    app.begin_load_agents();
+    for _ in 0..50 {
+        app.tick().await.unwrap();
+        if !app.agent_list_refresh_in_flight {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!app.auth_halted);
+    assert_eq!(app.agents.len(), 1);
+
+    // 2. Server-side session expiry/revocation (401) halts TUI cleanly without auto-login or fallback.
+    node.revoked.store(true, Ordering::SeqCst);
+    let requests_before_expiry = node.roster_requests.load(Ordering::SeqCst);
+    app.agent_list_refresh_deadline = Some(Instant::now());
+    app.tick().await.unwrap();
+    for _ in 0..50 {
+        app.tick().await.unwrap();
+        if app.auth_halted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(app.auth_halted);
+    assert!(app.agent_list_refresh_deadline.is_none());
+    assert!(app.reconnect_deadline.is_none());
+    assert_eq!(
+        node.roster_requests.load(Ordering::SeqCst),
+        requests_before_expiry + 1
+    );
+
+    server.abort();
+}

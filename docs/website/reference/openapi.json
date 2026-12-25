@@ -15395,6 +15395,26 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "AuthMethodResponse": {
+        "properties": {
+          "device_login": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "native_oidc_loopback": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "mode",
+          "native_oidc_loopback",
+          "device_login"
+        ],
+        "title": "AuthMethodResponse",
+        "type": "object"
+      },
       "AuthorityClass": {
         "enum": [
           "operator_instruction",
@@ -26089,6 +26109,189 @@
       "DetachWorkspaceRequest": {
         "additionalProperties": true,
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
+        "type": "object"
+      },
+      "DeviceLoginCancelRequest": {
+        "properties": {
+          "device_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_code"
+        ],
+        "title": "DeviceLoginCancelRequest",
+        "type": "object"
+      },
+      "DeviceLoginCancelResponse": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "cancelled"
+        ],
+        "title": "DeviceLoginCancelResponse",
+        "type": "object"
+      },
+      "DeviceLoginDecision": {
+        "enum": [
+          "approve",
+          "deny"
+        ],
+        "type": "string"
+      },
+      "DeviceLoginDecisionRequest": {
+        "properties": {
+          "confirmation_token": {
+            "type": "string"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/DeviceLoginDecision"
+          },
+          "user_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_code",
+          "confirmation_token",
+          "decision"
+        ],
+        "title": "DeviceLoginDecisionRequest",
+        "type": "object"
+      },
+      "DeviceLoginDecisionResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "status"
+        ],
+        "title": "DeviceLoginDecisionResponse",
+        "type": "object"
+      },
+      "DeviceLoginLookupRequest": {
+        "properties": {
+          "user_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_code"
+        ],
+        "title": "DeviceLoginLookupRequest",
+        "type": "object"
+      },
+      "DeviceLoginLookupResponse": {
+        "properties": {
+          "client_label": {
+            "type": "string"
+          },
+          "confirmation_token": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "node_origin": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "shared_permissions_summary": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "confirmation_token",
+          "node_origin",
+          "user_id",
+          "client_label",
+          "expires_at",
+          "shared_permissions_summary"
+        ],
+        "title": "DeviceLoginLookupResponse",
+        "type": "object"
+      },
+      "DeviceLoginPollRequest": {
+        "properties": {
+          "device_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_code"
+        ],
+        "title": "DeviceLoginPollRequest",
+        "type": "object"
+      },
+      "DeviceLoginStartRequest": {
+        "properties": {
+          "client_name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "DeviceLoginStartRequest",
+        "type": "object"
+      },
+      "DeviceLoginStartResponse": {
+        "properties": {
+          "device_code": {
+            "type": "string"
+          },
+          "expires_in": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "interval": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "verification_uri",
+          "user_code",
+          "device_code",
+          "expires_in",
+          "interval"
+        ],
+        "title": "DeviceLoginStartResponse",
         "type": "object"
       },
       "DisableSkillRequest": {
@@ -40668,6 +40871,23 @@
       },
       "SessionExchangeRequest": {
         "properties": {
+          "callback_port": {
+            "default": null,
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "client": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "credential": {
             "type": "string"
           },
@@ -49846,11 +50066,190 @@
         ]
       }
     },
-    "/api/auth/method": {
-      "get": {
-        "description": "Return the configured authentication mode used by the Web login page.",
-        "operationId": "authMethod",
+    "/api/auth/device/cancel": {
+      "post": {
+        "description": "Cancel a pending or unclaimed cross-device CLI authorization transaction using its private device_code.",
+        "operationId": "deviceLoginCancel",
         "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginCancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceLoginCancelResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "summary": "Cancel Holon cross-device CLI login",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/device/decision": {
+      "post": {
+        "description": "Explicitly approve or deny a previously inspected cross-device CLI authorization using an authenticated Web OIDC browser session, same-origin anti-CSRF headers, and the session-bound confirmation_token.",
+        "operationId": "deviceLoginDecision",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceLoginDecisionResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Approve or deny cross-device CLI login",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/device/lookup": {
+      "post": {
+        "description": "Look up a pending cross-device CLI authorization by user_code using an authenticated Web OIDC browser session and same-origin anti-CSRF headers.",
+        "operationId": "deviceLoginLookup",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginLookupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceLoginLookupResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Inspect cross-device CLI login request",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/device/poll": {
+      "post": {
+        "description": "Poll a pending cross-device CLI authorization with the private device_code. Returns pending/slow_down status or atomically claims one independent Holon Session (`NativeSessionResponse`) once approved.",
+        "operationId": "deviceLoginPoll",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginPollRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -49861,6 +50260,102 @@
               }
             },
             "description": "Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "summary": "Poll Holon cross-device CLI login",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/device/start": {
+      "post": {
+        "description": "Create a short-lived in-memory cross-device CLI authorization transaction in OIDC mode. Returns same-origin `/device` verification_uri, user_code, private device_code, expires_in, and interval.",
+        "operationId": "deviceLoginStart",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceLoginStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceLoginStartResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "summary": "Start Holon cross-device CLI login",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/method": {
+      "get": {
+        "description": "Return the configured authentication mode and independent CLI OIDC login capabilities (`native_oidc_loopback`, `device_login`).",
+        "operationId": "authMethod",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthMethodResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
           },
           "4XX": {
             "content": {

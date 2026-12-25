@@ -1114,3 +1114,637 @@ async fn local_profile_check_does_not_start_daemon_and_unknown_profile_errors_cl
             .is_err()
     );
 }
+
+#[test]
+fn login_help_includes_examples_and_shared_session_permissions() {
+    let mut cmd = Cli::command();
+    let login = cmd
+        .find_subcommand_mut("login")
+        .expect("login subcommand should exist");
+    let help = login.render_long_help().to_string();
+    assert!(help.contains("login --device"));
+    assert!(help.contains("Shared session permissions"));
+    assert!(help.contains("--session-store"));
+    assert!(help.contains("logout"));
+}
+
+#[derive(Clone)]
+struct MockOidcNodeState {
+    mode: String,
+    native_oidc_loopback: Option<bool>,
+    device_login: Option<bool>,
+    expose_auth_method: bool,
+    device_start_calls: Arc<Mutex<usize>>,
+    device_cancel_calls: Arc<Mutex<usize>>,
+    device_poll_sequence: Arc<Mutex<VecDeque<(StatusCode, serde_json::Value)>>>,
+    fail_device_cancel: bool,
+    override_verification_uri: Option<String>,
+    issued_sessions: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
+    pending_cli_tickets: Arc<Mutex<std::collections::HashMap<String, (u16, String, String)>>>,
+}
+
+impl MockOidcNodeState {
+    fn oidc_both() -> Self {
+        Self {
+            mode: "oidc".to_string(),
+            native_oidc_loopback: Some(true),
+            device_login: Some(true),
+            expose_auth_method: true,
+            device_start_calls: Arc::new(Mutex::new(0)),
+            device_cancel_calls: Arc::new(Mutex::new(0)),
+            device_poll_sequence: Arc::new(Mutex::new(VecDeque::new())),
+            fail_device_cancel: false,
+            override_verification_uri: None,
+            issued_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_cli_tickets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+}
+
+async fn start_mock_oidc_node(state: MockOidcNodeState) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::routing::post;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let origin_for_router = origin.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/auth/method",
+            get(|State((s, _)): State<(MockOidcNodeState, String)>| async move {
+                if !s.expose_auth_method {
+                    return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})));
+                }
+                let mut map = serde_json::Map::new();
+                map.insert("mode".into(), json!(s.mode));
+                if let Some(v) = s.native_oidc_loopback {
+                    map.insert("native_oidc_loopback".into(), json!(v));
+                }
+                if let Some(v) = s.device_login {
+                    map.insert("device_login".into(), json!(v));
+                }
+                (StatusCode::OK, Json(serde_json::Value::Object(map)))
+            }),
+        )
+        .route(
+            "/api/auth/session/exchange/native",
+            post(
+                |State((s, _)): State<(MockOidcNodeState, String)>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    let ticket = body["credential"].as_str().unwrap_or("");
+                    let verifier = body["native_verifier"].as_str().unwrap_or("");
+                    let client = body["client"].as_str().unwrap_or("");
+                    let port = body["callback_port"].as_u64().unwrap_or(0) as u16;
+                    if client != "cli" || port == 0 || verifier.is_empty() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "missing cli exchange fields"})),
+                        );
+                    }
+                    let expected = s.pending_cli_tickets.lock().unwrap().remove(ticket);
+                    let Some((expected_port, expected_challenge, user_id)) = expected else {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": "invalid or expired ticket"})),
+                        );
+                    };
+                    let actual_challenge =
+                        holon_runtime::client::oidc_login::pkce_s256_challenge(verifier);
+                    if expected_port != port || expected_challenge != actual_challenge {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": "callback port or PKCE verifier mismatch"})),
+                        );
+                    }
+                    let cred = format!("holon-cli-sess-{user_id}-{port}");
+                    s.issued_sessions
+                        .lock()
+                        .unwrap()
+                        .insert(cred.clone(), (user_id.clone(), "oidc_native_cli".into()));
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "credential": cred,
+                            "user_id": user_id,
+                            "expires_at": "2030-01-01T00:00:00Z",
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/auth/device/start",
+            post(
+                |State((s, origin)): State<(MockOidcNodeState, String)>| async move {
+                    *s.device_start_calls.lock().unwrap() += 1;
+                    let uri = s
+                        .override_verification_uri
+                        .clone()
+                        .unwrap_or_else(|| format!("{origin}/device"));
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "verification_uri": uri,
+                            "user_code": "WXYZ-2345",
+                            "device_code": "d".repeat(64),
+                            "expires_in": 120,
+                            "interval": 1,
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/auth/device/poll",
+            post(
+                |State((s, _)): State<(MockOidcNodeState, String)>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["device_code"].as_str(), Some("d".repeat(64).as_str()));
+                    if let Some((status, payload)) = s.device_poll_sequence.lock().unwrap().pop_front() {
+                        if status == StatusCode::OK && payload["ok"] == true {
+                            if let (Some(cred), Some(uid)) = (
+                                payload["credential"].as_str(),
+                                payload["user_id"].as_str(),
+                            ) {
+                                s.issued_sessions
+                                    .lock()
+                                    .unwrap()
+                                    .insert(cred.to_string(), (uid.to_string(), "oidc_device".into()));
+                            }
+                        }
+                        return (status, Json(payload));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"ok": false, "status": "pending", "interval": 1})),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/auth/device/cancel",
+            post(|State((s, _)): State<(MockOidcNodeState, String)>| async move {
+                *s.device_cancel_calls.lock().unwrap() += 1;
+                if s.fail_device_cancel {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": "server unavailable"})),
+                    );
+                }
+                (StatusCode::OK, Json(json!({"ok": true, "cancelled": true})))
+            }),
+        )
+        .route(
+            "/api/handshake",
+            get(|State((s, _)): State<(MockOidcNodeState, String)>, headers: HeaderMap| async move {
+                let token = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if token.is_some_and(|t| s.issued_sessions.lock().unwrap().contains_key(t)) {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "protocol": {"name": "holon-control", "version": 1},
+                            "auth": {"mode": "oidc", "required": true},
+                            "capabilities": REQUIRED_REMOTE_CAPABILITIES,
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"ok": false, "code": "auth_required", "message": "unauthorized"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/auth/session/me",
+            get(|State((s, _)): State<(MockOidcNodeState, String)>, headers: HeaderMap| async move {
+                let token = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if let Some((user_id, auth_method)) =
+                    token.and_then(|t| s.issued_sessions.lock().unwrap().get(t).cloned())
+                {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "user_id": user_id,
+                            "display_name": "OIDC Test User",
+                            "auth_method": auth_method,
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"ok": false, "code": "auth_required", "message": "unauthorized"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/auth/session/logout",
+            post(|State((s, _)): State<(MockOidcNodeState, String)>, headers: HeaderMap| async move {
+                let token = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if let Some(t) = token {
+                    s.issued_sessions.lock().unwrap().remove(t);
+                }
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .with_state((state, origin_for_router));
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (origin, handle)
+}
+
+#[tokio::test]
+async fn cli_native_loopback_login_and_device_login_end_to_end_and_capability_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_app_config(dir.path());
+    let resolver = SystemHostResolver;
+    let mut io = StubInteraction::non_interactive();
+    let store = ProfileSessionStore::open(dir.path().to_path_buf(), SessionStoreBackendMode::File);
+
+    let mock_state = MockOidcNodeState::oidc_both();
+    let (origin, server) = start_mock_oidc_node(mock_state.clone()).await;
+
+    // Add two profiles on the same node to verify isolation.
+    for name in ["cloud", "cloud-b"] {
+        handle_profile_command_with(
+            &cfg,
+            true,
+            ProfileCommands::Add {
+                name: name.into(),
+                url: origin.clone(),
+                credential: None,
+            },
+            &mut io,
+            &resolver,
+            Some(store.clone()),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 1. Default loopback login succeeds, rejects a bogus Host callback before accepting the real one,
+    //    releases the loopback port on completion, and writes no secret to LoginReport.
+    let pending_tickets = mock_state.pending_cli_tickets.clone();
+    let bound_port = Arc::new(Mutex::new(0u16));
+    let bound_port_hook = bound_port.clone();
+    let report = handle_login_command_with(
+        &cfg,
+        Some("cloud"),
+        false,
+        Some(SessionStoreArg::File),
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+        Duration::from_secs(10),
+        None,
+        std::future::pending::<()>(),
+        move |start_url| {
+            let parsed = url::Url::parse(start_url).unwrap();
+            let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(params.get("client").map(String::as_str), Some("cli"));
+            assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+            let port: u16 = params["callback_port"].parse().unwrap();
+            *bound_port_hook.lock().unwrap() = port;
+            let state_val = params["state"].clone();
+            let challenge = params["code_challenge"].clone();
+            let ticket = "cli-loopback-ticket-secret-12345".to_string();
+            pending_tickets
+                .lock()
+                .unwrap()
+                .insert(ticket.clone(), (port, challenge, "oidc-alice".into()));
+
+            // Drive browser callback asynchronously: first send wrong-Host + wrong-state, then real callback.
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                // Forged Host header must be rejected with 400 and not terminate login.
+                if let Ok(mut bad_stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let req = format!(
+                        "GET /oidc/callback?state={state_val}&ticket=forged&code_challenge_method=S256 HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+                    );
+                    let _ = bad_stream.write_all(req.as_bytes()).await;
+                    let mut resp = vec![0u8; 256];
+                    let n = bad_stream.read(&mut resp).await.unwrap_or(0);
+                    assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 400"));
+                }
+                // Valid loopback callback completes login.
+                let mut ok_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let req = format!(
+                    "GET /oidc/callback?state={state_val}&ticket={ticket}&code_challenge_method=S256 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                );
+                ok_stream.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = vec![0u8; 256];
+                let n = ok_stream.read(&mut resp).await.unwrap();
+                assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+            });
+            Ok(())
+        },
+        |_| panic!("loopback login must not invoke device prompt"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.method, "native_oidc_loopback");
+    assert_eq!(report.user_id, "oidc-alice");
+    let report_json = serde_json::to_string(&report).unwrap();
+    assert!(!report_json.contains("holon-cli-sess"));
+    assert!(!report_json.contains("cli-loopback-ticket"));
+
+    // Listener must be released immediately after login completes.
+    let port_after = *bound_port.lock().unwrap();
+    assert!(TcpListener::bind(("127.0.0.1", port_after)).await.is_ok());
+
+    // Another invocation (`whoami`) reuses the saved session on `cloud`; `cloud-b` stays isolated.
+    handle_whoami_command_with(
+        &cfg,
+        Some("cloud"),
+        true,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(handle_whoami_command_with(
+        &cfg,
+        Some("cloud-b"),
+        true,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .is_err());
+
+    // 2. Cross-device login (`--device`) on `cloud-b` handles pending -> slow_down -> approved,
+    //    never exposes device_code in prompt or report, and leaves `cloud` untouched!
+    {
+        let mut seq = mock_state.device_poll_sequence.lock().unwrap();
+        seq.push_back((
+            StatusCode::OK,
+            json!({"ok": false, "status": "pending", "interval": 1}),
+        ));
+        seq.push_back((
+            StatusCode::OK,
+            json!({"ok": false, "status": "slow_down", "interval": 2}),
+        ));
+        seq.push_back((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "credential": "holon-device-sess-bob",
+                "user_id": "oidc-bob",
+                "expires_at": "2030-01-01T00:00:00Z",
+            }),
+        ));
+    }
+    let prompted = Arc::new(Mutex::new(None));
+    let prompted_hook = prompted.clone();
+    let device_report = handle_login_command_with(
+        &cfg,
+        Some("cloud-b"),
+        true,
+        Some(SessionStoreArg::File),
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+        Duration::from_secs(10),
+        Some(Duration::from_millis(5)),
+        std::future::pending::<()>(),
+        |_| panic!("device login must not open browser"),
+        move |prompt| {
+            *prompted_hook.lock().unwrap() = Some(prompt.clone());
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(device_report.method, "device_login");
+    assert_eq!(device_report.user_id, "oidc-bob");
+    let shown = prompted.lock().unwrap().clone().unwrap();
+    assert_eq!(shown.verification_uri, format!("{origin}/device"));
+    assert_eq!(shown.user_code, "WXYZ-2345");
+    assert!(!serde_json::to_string(&device_report)
+        .unwrap()
+        .contains("holon-device-sess-bob"));
+
+    // Logging out `cloud` does not affect `cloud-b`!
+    handle_logout_command_with(
+        &cfg,
+        Some("cloud"),
+        true,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(handle_whoami_command_with(
+        &cfg,
+        Some("cloud"),
+        true,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .is_err());
+    handle_whoami_command_with(
+        &cfg,
+        Some("cloud-b"),
+        true,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn cli_login_enforces_capabilities_cancellation_storage_and_no_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_app_config(dir.path());
+    let resolver = SystemHostResolver;
+    let mut io = StubInteraction::non_interactive();
+    let store = ProfileSessionStore::open(dir.path().to_path_buf(), SessionStoreBackendMode::File);
+
+    // Loopback-only node: `--device` fails BEFORE calling `/api/auth/device/start`.
+    let mut loopback_only = MockOidcNodeState::oidc_both();
+    loopback_only.device_login = Some(false);
+    let (origin_lo, srv_lo) = start_mock_oidc_node(loopback_only.clone()).await;
+    handle_profile_command_with(
+        &cfg,
+        true,
+        ProfileCommands::Add {
+            name: "lo".into(),
+            url: origin_lo,
+            credential: None,
+        },
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    let err = handle_login_command_with(
+        &cfg,
+        Some("lo"),
+        true,
+        None,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+        Duration::from_secs(5),
+        Some(Duration::from_millis(5)),
+        std::future::pending::<()>(),
+        |_| Ok(()),
+        |_| panic!("must not prompt when device_login=false"),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("device_login=true"));
+    assert_eq!(*loopback_only.device_start_calls.lock().unwrap(), 0);
+    srv_lo.abort();
+
+    // Device-only node: default loopback fails BEFORE opening browser.
+    let mut device_only = MockOidcNodeState::oidc_both();
+    device_only.native_oidc_loopback = Some(false);
+    let (origin_do, srv_do) = start_mock_oidc_node(device_only.clone()).await;
+    handle_profile_command_with(
+        &cfg,
+        true,
+        ProfileCommands::Add {
+            name: "do".into(),
+            url: origin_do,
+            credential: None,
+        },
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    let err = handle_login_command_with(
+        &cfg,
+        Some("do"),
+        false,
+        None,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+        Duration::from_secs(5),
+        None,
+        std::future::pending::<()>(),
+        |_| panic!("must not open browser when native_oidc_loopback=false"),
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("native_oidc_loopback=true"));
+
+    // Cancellation on device login when cancel endpoint fails must NOT claim revoked.
+    let mut cancel_fail = MockOidcNodeState::oidc_both();
+    cancel_fail.fail_device_cancel = true;
+    let (origin_cf, srv_cf) = start_mock_oidc_node(cancel_fail.clone()).await;
+    handle_profile_command_with(
+        &cfg,
+        true,
+        ProfileCommands::Add {
+            name: "cf".into(),
+            url: origin_cf,
+            credential: None,
+        },
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+    )
+    .await
+    .unwrap();
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let cancel_trigger = cancel_notify.clone();
+    let err = handle_login_command_with(
+        &cfg,
+        Some("cf"),
+        true,
+        None,
+        &mut io,
+        &resolver,
+        Some(store.clone()),
+        Duration::from_secs(5),
+        Some(Duration::from_secs(10)),
+        async move { cancel_notify.notified().await },
+        |_| Ok(()),
+        move |_| {
+            cancel_trigger.notify_one();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("expire automatically"));
+    assert!(!msg.contains("request revoked"));
+    assert_eq!(*cancel_fail.device_cancel_calls.lock().unwrap(), 1);
+    srv_cf.abort();
+    srv_do.abort();
+
+    // Unavailable session storage fails BEFORE opening browser or starting device flow.
+    struct UnavailableBackend;
+    impl SessionSecretBackend for UnavailableBackend {
+        fn backend_name(&self) -> &'static str {
+            "system"
+        }
+        fn check_available(&self) -> Result<()> {
+            Err(SessionStoreError::SystemBackendUnavailable("no keyring".into()).into())
+        }
+        fn load_raw(&self, _: &str) -> Result<Option<String>> {
+            self.check_available().map(|_| None)
+        }
+        fn save_raw(&self, _: &str, _: &str) -> Result<()> {
+            self.check_available()
+        }
+        fn delete_raw(&self, _: &str) -> Result<bool> {
+            self.check_available().map(|_| false)
+        }
+    }
+    let broken_store = ProfileSessionStore::with_backend(
+        dir.path().to_path_buf(),
+        SessionStoreBackendMode::System,
+        Arc::new(UnavailableBackend),
+    );
+    let err = handle_login_command_with(
+        &cfg,
+        Some("lo"),
+        false,
+        None,
+        &mut io,
+        &resolver,
+        Some(broken_store),
+        Duration::from_secs(5),
+        None,
+        std::future::pending::<()>(),
+        |_| panic!("must not open browser when session store is unavailable"),
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("system secure session storage is unavailable"));
+}

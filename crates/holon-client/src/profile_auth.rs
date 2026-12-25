@@ -84,9 +84,34 @@ impl AuthDiscoveryResult {
     }
 }
 
+/// Independent CLI OIDC login capabilities returned incrementally by `GET /api/auth/method`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OidcLoginCapabilities {
+    pub native_oidc_loopback: Option<bool>,
+    pub device_login: Option<bool>,
+}
+
+/// Full result of `GET /api/auth/method`, including mode and independent boolean capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthMethodDiscovery {
+    pub result: AuthDiscoveryResult,
+    pub capabilities: OidcLoginCapabilities,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct AuthMethodResponseDto {
     mode: String,
+    #[serde(default)]
+    native_oidc_loopback: Option<serde_json::Value>,
+    #[serde(default)]
+    device_login: Option<serde_json::Value>,
+}
+
+fn parse_strict_bool(value: Option<&serde_json::Value>) -> Option<bool> {
+    match value {
+        Some(serde_json::Value::Bool(flag)) => Some(*flag),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -307,7 +332,7 @@ pub struct LogoutReport {
 }
 
 /// Low-level validated HTTP request helper used by profile operations.
-async fn send_validated_request(
+pub(crate) async fn send_validated_request(
     target: &ValidatedTarget,
     policy: TuiNetworkPolicy,
     method: reqwest::Method,
@@ -350,12 +375,13 @@ fn sanitize_reqwest_error(error: &reqwest::Error) -> String {
     raw.split(['?', '#']).next().unwrap_or(&raw).to_string()
 }
 
-/// Discover remote authentication mode via unauthenticated `GET /api/auth/method`.
-pub async fn discover_auth_method(
+/// Discover remote authentication mode and independent CLI OIDC capabilities
+/// via unauthenticated `GET /api/auth/method`.
+pub async fn discover_auth_method_details(
     target: &ValidatedTarget,
     policy: TuiNetworkPolicy,
     caller_agent_id: Option<&str>,
-) -> Result<AuthDiscoveryResult> {
+) -> Result<AuthMethodDiscovery> {
     let (status, body) = send_validated_request(
         target,
         policy,
@@ -367,28 +393,58 @@ pub async fn discover_auth_method(
     )
     .await?;
     if status == 404 {
-        return Ok(AuthDiscoveryResult::Missing);
+        return Ok(AuthMethodDiscovery {
+            result: AuthDiscoveryResult::Missing,
+            capabilities: OidcLoginCapabilities::default(),
+        });
     }
     if !(200..300).contains(&status) {
-        return Ok(AuthDiscoveryResult::Unknown(format!(
-            "/api/auth/method returned HTTP {status}"
-        )));
+        return Ok(AuthMethodDiscovery {
+            result: AuthDiscoveryResult::Unknown(format!(
+                "/api/auth/method returned HTTP {status}"
+            )),
+            capabilities: OidcLoginCapabilities::default(),
+        });
     }
     let parsed: AuthMethodResponseDto = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
         Err(_) => {
-            return Ok(AuthDiscoveryResult::Unknown(
-                "/api/auth/method returned invalid JSON".to_string(),
-            ));
+            return Ok(AuthMethodDiscovery {
+                result: AuthDiscoveryResult::Unknown(
+                    "/api/auth/method returned invalid JSON".to_string(),
+                ),
+                capabilities: OidcLoginCapabilities::default(),
+            });
         }
     };
-    match parsed.mode.trim().to_ascii_lowercase().as_str() {
-        "local" => Ok(AuthDiscoveryResult::Local),
-        "oidc" => Ok(AuthDiscoveryResult::Oidc),
-        other => Ok(AuthDiscoveryResult::Unknown(format!(
-            "unrecognized authentication mode {other:?}"
-        ))),
-    }
+    let capabilities = OidcLoginCapabilities {
+        native_oidc_loopback: parse_strict_bool(parsed.native_oidc_loopback.as_ref()),
+        device_login: parse_strict_bool(parsed.device_login.as_ref()),
+    };
+    let result = match parsed.mode.trim().to_ascii_lowercase().as_str() {
+        "local" => AuthDiscoveryResult::Local,
+        "oidc" => AuthDiscoveryResult::Oidc,
+        other => {
+            AuthDiscoveryResult::Unknown(format!("unrecognized authentication mode {other:?}"))
+        }
+    };
+    Ok(AuthMethodDiscovery {
+        result,
+        capabilities,
+    })
+}
+
+/// Discover remote authentication mode via unauthenticated `GET /api/auth/method`.
+pub async fn discover_auth_method(
+    target: &ValidatedTarget,
+    policy: TuiNetworkPolicy,
+    caller_agent_id: Option<&str>,
+) -> Result<AuthDiscoveryResult> {
+    Ok(
+        discover_auth_method_details(target, policy, caller_agent_id)
+            .await?
+            .result,
+    )
 }
 
 /// Redeem a one-time pairing ticket via `POST /api/auth/pairing/redeem/native`.
@@ -468,7 +524,7 @@ pub async fn redeem_pairing_ticket_native(
     Ok(session)
 }
 
-fn extract_safe_error_message(body: &[u8], fallback: &str) -> String {
+pub(crate) fn extract_safe_error_message(body: &[u8], fallback: &str) -> String {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
         if let Some(msg) = value
             .get("error")

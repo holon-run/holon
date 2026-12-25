@@ -59,6 +59,117 @@ fn native_callback_interception_cannot_redeem_or_burn_code() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn cli_native_ticket_enforces_port_client_and_pkce_isolation() -> Result<()> {
+    use crate::authentication::BootstrapCredentialRecord;
+    let temp = tempfile::tempdir()?;
+    let db = RuntimeDb::open_and_migrate(
+        temp.path().join("runtime.sqlite"),
+        temp.path().join("runtime.lock"),
+    )?;
+    let now = Utc::now();
+    db.authentication().upsert_user(&AuthUserRecord {
+        user_id: "cli-user".into(),
+        issuer: "https://issuer.example".into(),
+        subject: "cli-user".into(),
+        display_name: Some("CLI User".into()),
+        email: None,
+        created_at: now,
+        updated_at: now,
+        disabled_at: None,
+    })?;
+    let config = AuthConfig::default();
+
+    let verifier = random_secret();
+    let cli_ticket = random_secret();
+    let mobile_ticket = random_secret();
+    let regular_ticket = random_secret();
+    let port = 41234;
+
+    db.authentication()
+        .insert_bootstrap_credential(&BootstrapCredentialRecord {
+            credential_digest: digest_secret(&cli_ticket),
+            user_id: Some("cli-user".into()),
+            scope: cli_native_ticket_scope(port, &pkce_challenge(&verifier)),
+            created_at: now,
+            expires_at: now + chrono::Duration::minutes(2),
+            consumed_at: None,
+            revoked_at: None,
+        })?;
+    db.authentication()
+        .insert_bootstrap_credential(&BootstrapCredentialRecord {
+            credential_digest: digest_secret(&mobile_ticket),
+            user_id: Some("cli-user".into()),
+            scope: format!("native-session:{}", pkce_challenge(&verifier)),
+            created_at: now,
+            expires_at: now + chrono::Duration::minutes(2),
+            consumed_at: None,
+            revoked_at: None,
+        })?;
+    db.authentication()
+        .insert_bootstrap_credential(&BootstrapCredentialRecord {
+            credential_digest: digest_secret(&regular_ticket),
+            user_id: Some("cli-user".into()),
+            scope: "session".into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::minutes(2),
+            consumed_at: None,
+            revoked_at: None,
+        })?;
+
+    // CLI ticket cannot be redeemed via generic/mobile exchange even with the real verifier.
+    assert!(exchange_bootstrap(&db, &config, &cli_ticket, now).is_err());
+    assert!(exchange_bootstrap_with_native_verifier(
+        &db,
+        &config,
+        &cli_ticket,
+        Some(&verifier),
+        now
+    )
+    .is_err());
+
+    // CLI branch rejects mobile tickets and normal session bootstrap credentials.
+    assert!(
+        exchange_cli_native_bootstrap(&db, &config, &mobile_ticket, port, &verifier, now).is_err()
+    );
+    assert!(
+        exchange_cli_native_bootstrap(&db, &config, &regular_ticket, port, &verifier, now).is_err()
+    );
+
+    // Wrong port, port 0, wrong verifier, and expiry fail without burning the CLI ticket.
+    assert!(exchange_cli_native_bootstrap(&db, &config, &cli_ticket, 0, &verifier, now).is_err());
+    assert!(
+        exchange_cli_native_bootstrap(&db, &config, &cli_ticket, port + 1, &verifier, now).is_err()
+    );
+    assert!(exchange_cli_native_bootstrap(
+        &db,
+        &config,
+        &cli_ticket,
+        port,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        now
+    )
+    .is_err());
+    assert!(exchange_cli_native_bootstrap(
+        &db,
+        &config,
+        &cli_ticket,
+        port,
+        &verifier,
+        now + chrono::Duration::minutes(2)
+    )
+    .is_err());
+
+    // Exact match succeeds once and issues an oidc_native_cli session; replay fails.
+    let issued = exchange_cli_native_bootstrap(&db, &config, &cli_ticket, port, &verifier, now)?;
+    assert_eq!(issued.record.user_id, "cli-user");
+    assert_eq!(issued.record.auth_method, "oidc_native_cli");
+    assert!(
+        exchange_cli_native_bootstrap(&db, &config, &cli_ticket, port, &verifier, now).is_err()
+    );
+    Ok(())
+}
+
 #[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a"))]
 #[tokio::test]
 async fn complete_login_classifies_client_caused_failures() -> Result<()> {

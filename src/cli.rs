@@ -748,7 +748,7 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
         // Established local `--json` envelopes and JSON-versus-human contracts.
         ("daemon" | "onboard" | "run" | "solve", _) => Contract,
         ("profile", ["add" | "list" | "show" | "check" | "remove" | "pair"]) => Contract,
-        ("whoami" | "logout", []) => Contract,
+        ("login" | "whoami" | "logout", []) => Contract,
         ("agent", ["delete" | "deletions"]) => Contract,
         ("inbox", ["sub", "doctor"]) => Contract,
         ("debug", ["runtime-db", ..]) => Contract,
@@ -910,6 +910,32 @@ Shared session permissions:
     Profile {
         #[command(subcommand)]
         command: ProfileCommands,
+    },
+    #[command(
+        about = "Sign in to a remote OIDC profile and save a shared Holon Session",
+        after_help = "\
+Examples:
+  holon --profile cloud login
+  holon --profile cloud login --device
+  holon --profile cloud login --session-store file
+
+Login modes:
+  Default (`login`): starts an exclusive 127.0.0.1 ephemeral callback listener and opens the node's Native OIDC login flow in your browser.
+  Cross-device (`login --device`): for SSH or headless terminals; displays a same-origin `/device` verification URL and user code to approve in another browser.
+
+Shared session permissions:
+  Saved Holon Sessions are isolated per `(profile, normalized_origin, profile_instance_id)` in one user-scoped session store.
+  System secure storage is used by default (no silent fallback). Explicit restricted 0600 file storage is enabled via `--session-store file`, `[session_store] backend = \"file\"` in profiles.toml, or `HOLON_SESSION_STORE=file`.
+  Same-user CLI, TUI, and agents that can read this session store share login for the selected profile; secrets are never copied into env vars, AgentHome, or workspace.
+  `holon --profile <NAME> logout` revokes and clears only the selected profile and does not affect other profiles or static tokens."
+    )]
+    Login {
+        /// Use Holon cross-device browser authorization (for SSH or headless terminals; does not open a browser or bind a port)
+        #[arg(long)]
+        device: bool,
+        /// Explicitly select session storage backend (`system` default; `file` enables restricted 0600 file fallback)
+        #[arg(long, value_enum)]
+        session_store: Option<SessionStoreArg>,
     },
     #[command(about = "Query the real server identity for the selected profile (default: local)")]
     Whoami,

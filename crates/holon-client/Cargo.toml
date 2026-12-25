@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 fs2 = "0.4"
 holon-config = { version = "0.1.0", path = "../holon-config" }
@@ -23,6 +24,7 @@ sha2 = "0.10"
 tempfile = "3.14"
 tokio = { version = "1.43", features = ["io-util", "net", "time"] }
 url = "2.5"
+uuid = { version = "1.11", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

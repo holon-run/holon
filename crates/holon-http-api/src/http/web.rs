@@ -1,5 +1,8 @@
 use super::*;
-use holon_server::web::{accepts_spa_html, login_page_response, normalize_web_asset_path};
+use holon_server::web::{
+    accepts_spa_html, device_page_response, login_page_response_with_return_to,
+    normalize_web_asset_path,
+};
 
 pub async fn web_or_not_found_handler(
     State(state): State<Arc<AppState>>,
@@ -21,7 +24,37 @@ pub async fn web_or_not_found_handler(
             {
                 return response;
             }
-            return login_page_response(head_only);
+            let return_to_device = uri.query().is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .any(|(k, v)| k == "return_to" && v == "/device")
+            });
+            return login_page_response_with_return_to(head_only, return_to_device);
+        }
+        if request_path == "device" {
+            if state.host.config().auth.mode == crate::authentication::AuthenticationMode::Oidc {
+                match super::authenticate_session(&headers, &state) {
+                    Ok(_) => {}
+                    Err(AuthenticationError::Rejected(_)) => {
+                        return (
+                            StatusCode::FOUND,
+                            [(
+                                LOCATION,
+                                HeaderValue::from_static("/login?return_to=%2Fdevice"),
+                            )],
+                        )
+                            .into_response();
+                    }
+                    Err(error @ AuthenticationError::Infrastructure(_)) => {
+                        return authentication_error_response(error).into_response();
+                    }
+                }
+            }
+            if let Some(response) =
+                web_asset_response(&state, "index.html", &headers, head_only).await
+            {
+                return response;
+            }
+            return device_page_response(head_only);
         }
         if !request_path.is_empty() {
             if let Some(response) =

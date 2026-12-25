@@ -746,6 +746,7 @@ name = "holon-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chrono",
  "fs2",
  "holon-config",
@@ -761,6 +762,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]

@@ -4451,6 +4451,33 @@
     "aliases": []
   },
   {
+    "path": "login",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "device",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "session-store",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "system",
+          "file"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "logout",
     "positionals": [],
     "flags": [],
