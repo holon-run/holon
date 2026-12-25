@@ -397,7 +397,9 @@ impl RuntimeTransitionRepository<'_> {
         )? {
             return Ok(TransitionCommit::default());
         }
-        upsert_turn_record_tx(tx, &turn)?;
+        let mut writer =
+            crate::runtime_db::scoped_input_writes::ScopedInputWriter::new(tx, input_scope, None);
+        writer.upsert_turn_record(tx, &turn)?;
         inject_fault(fault, TransitionFaultPoint::AfterCanonicalWrites)?;
         let mut recovered_event = AuditEvent::legacy(
             "live_input_recovered",
@@ -410,9 +412,9 @@ impl RuntimeTransitionRepository<'_> {
         recovered_event.id = audit_event_id.to_owned();
         #[cfg(test)]
         oracle_audit_time(&mut recovered_event);
-        finish_transition_tx(
+        finish_transition_with_writer_tx(
             tx,
-            input_scope,
+            &mut writer,
             true,
             agent_id,
             &[recovered_event],
@@ -614,6 +616,8 @@ impl RuntimeTransitionRepository<'_> {
             )?;
         }
         apply_agent_state_mutation_tx(tx, Some(&command.agent_state))?;
+        let mut writer =
+            crate::runtime_db::scoped_input_writes::ScopedInputWriter::new(tx, input_scope, None);
         let mut turn = command.expected_turn.clone();
         let mut transcript_entries = Vec::new();
         for message in &command.messages {
@@ -635,11 +639,11 @@ impl RuntimeTransitionRepository<'_> {
             );
             #[cfg(test)]
             let entry = oracle_transcript(entry);
-            append_transcript_entry_tx(tx, &entry)?;
+            writer.append_transcript_entry(tx, &entry)?;
             transcript_entries.push(entry);
         }
         turn.live_input_batches.push(batch.clone());
-        upsert_turn_record_tx(tx, &turn)?;
+        writer.upsert_turn_record(tx, &turn)?;
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
         let mut attached_event = AuditEvent::legacy(
             "live_input_attached",
@@ -654,9 +658,9 @@ impl RuntimeTransitionRepository<'_> {
         attached_event.id = command.audit_event_id.clone();
         #[cfg(test)]
         oracle_audit_time(&mut attached_event);
-        finish_transition_tx(
+        finish_transition_with_writer_tx(
             tx,
-            input_scope,
+            &mut writer,
             true,
             agent_id,
             &[attached_event],

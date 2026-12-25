@@ -25,7 +25,7 @@ pub(crate) use holon_storage::index_outbox::{
 
 pub(crate) use holon_storage::evidence::MESSAGE_SEQUENCE_DOMAIN;
 
-const EVIDENCE_WRITES: holon_storage::evidence::EvidenceWrites =
+pub(crate) const EVIDENCE_WRITES: holon_storage::evidence::EvidenceWrites =
     holon_storage::evidence::EvidenceWrites::new(super::conversation::REVISION_WRITES);
 use crate::types::{
     AgentIdentityRecord, AgentState, AuditEvent, BriefRecord, DeliverySummaryRecord,

@@ -4,6 +4,7 @@ use crate::runtime_db as db;
 
 pub(super) fn admit_wait_task_result_tx(
     tx: &Transaction<'_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
     admission: Option<&WaitTaskResultAdmission>,
 ) -> Result<bool> {
     let Some(admission) = admission else {
@@ -28,7 +29,7 @@ pub(super) fn admit_wait_task_result_tx(
     }
     validate_queue_mutation_tx(tx, &QueueMutation::Upsert(admission.record.clone()))?;
     if admission.obligation.canonical_recovery {
-        append_message_tx(tx, &admission.message)?;
+        writer.append_message(tx, &admission.message)?;
     }
     upsert_queue_entry_tx(tx, &admission.record)
 }
@@ -123,7 +124,9 @@ impl RuntimeTransitionRepository<'_> {
         )?;
         inject_fault(command.fault, TransitionFaultPoint::AfterValidation)?;
 
-        let mut applied = admit_wait_task_result_tx(tx, command.task_result_admission.as_ref())?;
+        let mut writer = self.scoped_input_writer(tx);
+        let mut applied =
+            admit_wait_task_result_tx(tx, &mut writer, command.task_result_admission.as_ref())?;
         let mut work_items = Vec::new();
         for work_item in &command.work_items {
             let work_item_applied = apply_work_item_mutation_tx(tx, work_item)?;
@@ -155,10 +158,9 @@ impl RuntimeTransitionRepository<'_> {
             )?;
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
 
-        finish_transition_with_cleanup_tx(
+        finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             applied,
             &command.agent_id,
             &command.audit_events,
@@ -204,7 +206,8 @@ pub(in crate::runtime_db) fn trigger_wait_and_enqueue_tx(
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
 ) -> Result<TriggerWaitAndEnqueueResult> {
-    trigger_wait_and_enqueue_with_audit_time_tx(tx, message, queue_entry, None)
+    let mut writer = db::scoped_input_writes::ScopedInputWriter::new(tx, None, None);
+    trigger_wait_and_enqueue_with_audit_time_tx(tx, &mut writer, message, queue_entry, None)
 }
 
 pub(in crate::runtime_db) fn trigger_wait_and_enqueue_at_tx(
@@ -213,7 +216,39 @@ pub(in crate::runtime_db) fn trigger_wait_and_enqueue_at_tx(
     queue_entry: &QueueEntryRecord,
     audit_created_at: chrono::DateTime<Utc>,
 ) -> Result<TriggerWaitAndEnqueueResult> {
-    trigger_wait_and_enqueue_with_audit_time_tx(tx, message, queue_entry, Some(audit_created_at))
+    let mut writer = db::scoped_input_writes::ScopedInputWriter::new(tx, None, None);
+    trigger_wait_and_enqueue_with_audit_time_tx(
+        tx,
+        &mut writer,
+        message,
+        queue_entry,
+        Some(audit_created_at),
+    )
+}
+
+pub(in crate::runtime_db) fn trigger_wait_and_enqueue_scoped_tx(
+    tx: &Transaction<'_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    message: &MessageEnvelope,
+    queue_entry: &QueueEntryRecord,
+) -> Result<TriggerWaitAndEnqueueResult> {
+    trigger_wait_and_enqueue_with_audit_time_tx(tx, writer, message, queue_entry, None)
+}
+
+pub(in crate::runtime_db) fn trigger_wait_and_enqueue_scoped_at_tx(
+    tx: &Transaction<'_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    message: &MessageEnvelope,
+    queue_entry: &QueueEntryRecord,
+    audit_created_at: chrono::DateTime<Utc>,
+) -> Result<TriggerWaitAndEnqueueResult> {
+    trigger_wait_and_enqueue_with_audit_time_tx(
+        tx,
+        writer,
+        message,
+        queue_entry,
+        Some(audit_created_at),
+    )
 }
 
 pub(super) fn trigger_wait_conditions_tx(
@@ -241,6 +276,7 @@ pub(super) fn trigger_wait_conditions_tx(
 
 fn trigger_wait_and_enqueue_with_audit_time_tx(
     tx: &Transaction<'_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
     audit_created_at: Option<chrono::DateTime<Utc>>,
@@ -251,6 +287,11 @@ fn trigger_wait_and_enqueue_with_audit_time_tx(
     {
         bail!("TriggerWaitAndEnqueue message and queue entry do not share one admission identity");
     }
+    writer.validate_candidate_before_use(
+        tx,
+        crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+        &message.id,
+    )?;
     validate_queue_mutation_tx(tx, &QueueMutation::Upsert(queue_entry.clone()))?;
     let existing_admission = tx.query_row(
         "SELECT
@@ -284,7 +325,7 @@ fn trigger_wait_and_enqueue_with_audit_time_tx(
                     "SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE agent_id = ?1 AND trigger_message_id = ?2 AND wait_condition_id != ?3)",
                     params![message.agent_id, trigger_id, condition.id], |row| row.get::<_, bool>(0))?;
                 if already_claimed {
-                    let (message, message_inserted) = append_message_tx(tx, message)?;
+                    let (message, message_inserted) = writer.append_message(tx, message)?;
                     let queue_applied = upsert_queue_entry_tx(tx, queue_entry)?;
                     return Ok(TriggerWaitAndEnqueueResult {
                         message,
@@ -315,7 +356,7 @@ fn trigger_wait_and_enqueue_with_audit_time_tx(
         }
     };
 
-    let (message, message_inserted) = append_message_tx(tx, message)?;
+    let (message, message_inserted) = writer.append_message(tx, message)?;
     let queue_applied = upsert_queue_entry_tx(tx, queue_entry)?;
     let mut wait_writes = WaitConditionWrites::default();
     let mut audit_events = Vec::new();

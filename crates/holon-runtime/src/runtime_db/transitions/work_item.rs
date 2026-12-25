@@ -1,4 +1,3 @@
-use super::turn_lifecycle::upsert_completion_tool_execution_tx;
 use super::*;
 use crate::runtime_db as db;
 
@@ -110,14 +109,14 @@ impl RuntimeTransitionRepository<'_> {
         }
         self.validate_input_scope_tx(tx, &command.agent_id)?;
         for record in &command.brief_evidence {
-            self.validate_input_key_tx(
+            self.validate_cleanup_input_key_tx(
                 tx,
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
                 &record.id,
             )?;
         }
         if let Some(record) = completion_tool_execution {
-            self.validate_input_key_tx(
+            self.validate_cleanup_input_key_tx(
                 tx,
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
                 &record.id,
@@ -198,8 +197,9 @@ impl RuntimeTransitionRepository<'_> {
         for continuation in &command.continuations {
             applied |= upsert_work_item_continuation_tx(tx, continuation)?;
         }
+        let mut writer = self.scoped_input_writer(tx);
         if let Some(tool_execution) = completion_tool_execution {
-            applied |= upsert_completion_tool_execution_tx(tx, tool_execution)?;
+            applied |= writer.upsert_completion_tool_execution(tx, tool_execution)?;
         }
         if agent_deletion {
             applied |=
@@ -219,14 +219,13 @@ impl RuntimeTransitionRepository<'_> {
                 self.cleanup_input,
             )?;
         for brief in &command.brief_evidence {
-            insert_brief_evidence_tx(tx, brief)?;
+            writer.insert_brief_evidence(tx, brief)?;
         }
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
 
-        let commit = finish_transition_with_cleanup_tx(
+        let commit = finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             applied,
             &command.agent_id,
             &command.audit_events,
@@ -282,7 +281,7 @@ impl RuntimeTransitionRepository<'_> {
         let record = command.mutation.record().clone();
         self.validate_input_scope_tx(tx, &command.agent_id)?;
         for record in &command.brief_evidence {
-            self.validate_input_key_tx(
+            self.validate_cleanup_input_key_tx(
                 tx,
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
                 &record.id,
@@ -328,14 +327,14 @@ impl RuntimeTransitionRepository<'_> {
                 self.input_scope.as_ref(),
                 self.cleanup_input,
             )?;
+        let mut writer = self.scoped_input_writer(tx);
         for brief in &command.brief_evidence {
-            insert_brief_evidence_tx(tx, brief)?;
+            writer.insert_brief_evidence(tx, brief)?;
         }
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
-        let commit = finish_transition_with_cleanup_tx(
+        let commit = finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             applied,
             &command.agent_id,
             &command.audit_events,

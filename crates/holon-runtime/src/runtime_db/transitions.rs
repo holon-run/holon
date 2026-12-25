@@ -650,13 +650,14 @@ mod work_item;
 use queue::{queue_mutation_record, validate_queue_operation};
 pub(super) use transition_commit::{active_input_scope_tx, agent_state_tx, inject_fault};
 use transition_commit::{
-    committed_input_payload_tx, finish_transition_tx, finish_transition_with_cleanup_tx,
+    committed_input_payload_tx, finish_transition_tx, finish_transition_with_writer_tx,
 };
 use wait::{
     agent_message_reply_trigger_tx, trigger_wait_conditions_tx, wait_generation_matches_tx,
 };
 pub(super) use wait::{
-    trigger_wait_and_enqueue_at_tx, trigger_wait_and_enqueue_tx,
+    trigger_wait_and_enqueue_at_tx, trigger_wait_and_enqueue_scoped_at_tx,
+    trigger_wait_and_enqueue_scoped_tx, trigger_wait_and_enqueue_tx,
     validate_wait_condition_expectation_tx, validate_wait_condition_tx, wait_trigger_audit_id,
     WAIT_STALE_AUDIT_PREFIX, WAIT_TRIGGERED_AUDIT_PREFIX,
 };

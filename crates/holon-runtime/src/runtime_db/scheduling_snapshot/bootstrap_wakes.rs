@@ -1,6 +1,6 @@
 //! A finite first-Wake capability for the original cold normalization actor.
 use super::*;
-use crate::runtime_db::input_evidence_snapshot::validate_existing_input_evidence_tx;
+use crate::runtime_db::input_evidence_snapshot::require_existing_owned_input_evidence_tx;
 use crate::types::{MessageEnvelope, MessageKind, MessageOrigin, QueueEntryStatus, TimerStatus};
 
 pub(crate) struct BootstrapWakeMaterial<'tx, 'conn> {
@@ -77,7 +77,7 @@ fn prepare_pending_terminal_sources_tx(
             row.get_ref(1)?.as_str()? == message_id,
             "bootstrap terminal Message evidence ID differs"
         );
-        validate_existing_input_evidence_tx(
+        require_existing_owned_input_evidence_tx(
             tx,
             scope,
             &InputEvidenceKey::new(InputEvidenceFamily::Message, message_id),
@@ -106,7 +106,7 @@ fn validate_source(
         owner == scope.agent_id && Some(seq) == message.message_seq && actual == *message,
         "bootstrap Wake source differs from canonical Message"
     );
-    validate_existing_input_evidence_tx(
+    require_existing_owned_input_evidence_tx(
         tx,
         scope,
         &InputEvidenceKey::new(InputEvidenceFamily::Message, &message.id),

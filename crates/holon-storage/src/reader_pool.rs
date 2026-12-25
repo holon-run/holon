@@ -60,6 +60,7 @@ enum ReaderTestEvent {
     BeforeOpen,
     Opened,
     Closed,
+    AfterAsyncWorkerReturn,
 }
 
 #[derive(Default)]
@@ -333,12 +334,23 @@ impl RuntimeDbReaderPool {
             .stats
             .checkout_attempts
             .fetch_add(1, Ordering::Relaxed);
+        let mut first_attempt = true;
         loop {
-            self.shared.control.ensure_protected()?;
-            self.check_scope_observed(scope, observation)?;
+            if first_attempt {
+                first_attempt = false;
+                self.shared.control.ensure_open_fast()?;
+                if let Err(error) = self.check_scope_observed(scope, observation) {
+                    self.shared.control.ensure_protected()?;
+                    return Err(error);
+                }
+            } else {
+                self.shared.control.ensure_protected()?;
+                self.check_scope_observed(scope, observation)?;
+            }
             let remaining =
                 deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                self.shared.control.ensure_protected()?;
                 self.shared.control.timeout(origin, stage);
                 observation.finish(ReaderPoolOutcome::Timeout);
                 return Err(RuntimeDbRetryableError::new(
@@ -497,15 +509,24 @@ impl RuntimeDbReaderPool {
             .diagnostics
             .start(StorageStage::ReaderCheckout);
         let control = &self.shared.control;
-        control.ensure_protected()?;
-        self.check_scope_observed(&scope, checkout)?;
-        let pool = self
+        control.ensure_open_fast()?;
+        if let Err(error) = self.check_scope_observed(&scope, checkout) {
+            control.ensure_protected()?;
+            return Err(error);
+        }
+        let pool = match self
             .shared
             .pool
             .lock()
             .map_err(|_| anyhow!("runtime db reader pool mutex poisoned"))?
             .clone()
-            .ok_or_else(|| anyhow!("runtime db reader pool is closed"))?;
+        {
+            Some(pool) => pool,
+            None => {
+                control.ensure_protected()?;
+                bail!("runtime db reader pool is closed");
+            }
+        };
         let lease =
             self.checkout_connection(&pool, deadline, &scope, origin, "checkout", checkout)?;
         checkout.finish(ReaderPoolOutcome::Success);
@@ -520,7 +541,10 @@ impl RuntimeDbReaderPool {
             .start(StorageStage::ReaderLease);
         let mut lease = lease;
         let _holder = control.track_holder(origin);
-        control.ensure_protected()?;
+        if let Err(error) = control.ensure_protected() {
+            lease.connection.broken = true;
+            return Err(error);
+        }
         self.check_scope(&scope)?;
         if let Some(scope) = scope.clone() {
             lease.progress_handler = true;
@@ -610,8 +634,11 @@ impl RuntimeDbReaderPool {
             self.shared.control.role(),
             origin,
         );
-        self.shared.control.ensure_protected()?;
-        self.check_scope_observed(&scope, &checkout)?;
+        self.shared.control.ensure_open_fast()?;
+        if let Err(error) = self.check_scope_observed(&scope, &checkout) {
+            self.shared.control.ensure_protected()?;
+            return Err(error);
+        }
         let pending = Arc::clone(&self.shared.admission).acquire_owned();
         tokio::pin!(pending);
         let admitted = loop {
@@ -649,8 +676,11 @@ impl RuntimeDbReaderPool {
             }
         };
         drop(admission);
-        self.shared.control.ensure_protected()?;
-        self.check_scope_observed(&scope, &checkout)?;
+        self.shared.control.ensure_open_fast()?;
+        if let Err(error) = self.check_scope_observed(&scope, &checkout) {
+            self.shared.control.ensure_protected()?;
+            return Err(error);
+        }
         let reader = self.clone();
         let task_checkout = checkout.clone();
         let task_scope = scope.clone();
@@ -672,7 +702,14 @@ impl RuntimeDbReaderPool {
             {
                 bail!("runtime db read cancelled before execution");
             }
-            reader.read_until_observed(deadline, task_scope, origin, f, &task_checkout)
+            let result =
+                reader.read_until_observed(deadline, task_scope, origin, f, &task_checkout);
+            #[cfg(any(test, feature = "test-support"))]
+            reader
+                .shared
+                .control
+                .test_hook(ReaderTestEvent::AfterAsyncWorkerReturn)?;
+            result
         });
         let _cancel = CancelQueuedRead {
             state: Arc::clone(&state),
@@ -840,6 +877,17 @@ impl ReaderPoolControl {
             .clone();
         if let Some(hook) = hook {
             hook(event, &self.writer)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_open_fast(&self) -> Result<()> {
+        if let Err(error) = self.writer.ensure_not_quarantined() {
+            self.close();
+            return Err(error);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            bail!("runtime db reader pool is closed");
         }
         Ok(())
     }
@@ -1022,7 +1070,7 @@ impl ManageConnection for ReaderManager {
         &self,
         _connection: &mut ReaderConnection,
     ) -> std::result::Result<(), ConnectError> {
-        self.control.ensure_protected().map_err(ConnectError::new)
+        self.control.ensure_open_fast().map_err(ConnectError::new)
     }
 
     fn has_broken(&self, connection: &mut ReaderConnection) -> bool {

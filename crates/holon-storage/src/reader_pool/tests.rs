@@ -276,7 +276,7 @@ fn closing_during_connect_discards_reader_without_running_business_sql() -> Resu
             ReaderTestEvent::Closed => {
                 closed_tx.send(writer.ensure_protected().is_ok())?;
             }
-            ReaderTestEvent::BeforeOpen => {}
+            ReaderTestEvent::BeforeOpen | ReaderTestEvent::AfterAsyncWorkerReturn => {}
         }
         Ok(())
     });
@@ -359,10 +359,10 @@ fn dropping_last_facade_during_connect_closes_reader_before_protection_owner() -
             ReaderTestEvent::Closed => {
                 let protected = writer.ensure_protected().is_ok();
                 #[cfg(target_os = "linux")]
-                let protected = protected && writer.sidecar_guard.lock().unwrap().is_some();
+                let protected = protected && writer.sidecar_guard.read().unwrap().is_some();
                 closed_tx.send(protected)?;
             }
-            ReaderTestEvent::BeforeOpen => {}
+            ReaderTestEvent::BeforeOpen | ReaderTestEvent::AfterAsyncWorkerReturn => {}
         }
         Ok(())
     });
@@ -958,5 +958,149 @@ fn pooled_readers_keep_reader_cache_budget_and_track_oldest_active_lease_age() -
     assert_eq!(db.readers.active_leases(), 0);
     assert_eq!(db.readers.oldest_active_lease_age(), None);
     assert_eq!(db.writer.active_reader_lease_snapshot().active_leases, 0);
+    Ok(())
+}
+
+static SIDECAR_STAGE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn record_sidecar_stage(stage: StorageStage, _duration: Duration) {
+    if matches!(stage, StorageStage::Sidecar) {
+        SIDECAR_STAGE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn sidecar_counting_diagnostics() -> &'static StorageDiagnostics {
+    static COUNTING: StorageDiagnostics = StorageDiagnostics {
+        record_open_attempt: || {},
+        observe_connection: |_| Ok(()),
+        record_open_duration: |_| {},
+        record_sidecar_scan: |_| {},
+        record_stage: record_sidecar_stage,
+        reader_pool: |_, _| {},
+    };
+    &COUNTING
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn deduplicated_sidecar_checks_bound_sync_to_two_and_async_to_three_and_zero_budget_quarantine_wins(
+) -> Result<()> {
+    let _guard = diagnostics_guard();
+    let diagnostics = sidecar_counting_diagnostics();
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("runtime.sqlite");
+    let connection = crate::connection::open_connection(&path, diagnostics)?;
+    crate::connection::configure_persistent_database(&connection)?;
+    connection.execute_batch(
+        "CREATE TABLE reader_fixture (value INTEGER); INSERT INTO reader_fixture VALUES (7);",
+    )?;
+    let writer = RuntimeDbWriter::open_starting(path.clone(), connection, diagnostics)?;
+    writer.activate_sidecar_protection()?;
+    let readers =
+        RuntimeDbReaderPool::with_config(Arc::clone(writer.state()), 1, Duration::from_secs(2));
+
+    // Warm one idle connection into the pool before counting steady-state checkouts.
+    let warmed: i64 = readers.with_read(|conn| {
+        Ok(conn.query_row("SELECT value FROM reader_fixture", [], |row| row.get(0))?)
+    })?;
+    assert_eq!(warmed, 7);
+
+    SIDECAR_STAGE_COUNT.store(0, Ordering::SeqCst);
+    let sync_val: i64 = readers.with_read(|conn| {
+        Ok(conn.query_row("SELECT value FROM reader_fixture", [], |row| row.get(0))?)
+    })?;
+    assert_eq!(sync_val, 7);
+    assert_eq!(
+        SIDECAR_STAGE_COUNT.load(Ordering::SeqCst),
+        2,
+        "steady-state synchronous read must perform 1 pre-read + 1 post-read sidecar check"
+    );
+
+    SIDECAR_STAGE_COUNT.store(0, Ordering::SeqCst);
+    let async_val: i64 = readers
+        .with_read_async_at(read_block::ReadOrigin::UNKNOWN, |conn| {
+            Ok(conn.query_row("SELECT value FROM reader_fixture", [], |row| row.get(0))?)
+        })
+        .await?;
+    assert_eq!(async_val, 7);
+    assert_eq!(
+        SIDECAR_STAGE_COUNT.load(Ordering::SeqCst),
+        3,
+        "steady-state async read must perform pre-read + worker post-read + post-join sidecar checks"
+    );
+
+    // Zero-budget timeout must still surface protection loss ahead of timeout.
+    let wal = crate::connection::runtime_db_sidecar_file_path(&path, "-wal");
+    std::fs::remove_file(&wal)?;
+    let error = readers
+        .read_until::<()>(
+            Some(Instant::now()),
+            None,
+            read_block::ReadOrigin::UNKNOWN,
+            |_| panic!("zero-budget quarantined pool must not run closure"),
+        )
+        .expect_err("zero-budget checkout must fail when sidecar was deleted");
+    assert!(
+        error
+            .chain()
+            .any(|source| source.is::<RuntimeDbProtectionError>()),
+        "quarantine evidence must take precedence over zero-budget timeout: {error:#}"
+    );
+    assert_eq!(
+        writer.protection_status().state,
+        RuntimeDbProtectionState::Quarantined
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn async_join_full_check_rejects_sidecar_divergence_after_worker_lease_return() -> Result<()>
+{
+    let (_directory, db) = fixture()?;
+    // Warm the pooled reader connection so both writer and reader hold open WAL FDs.
+    let _: i64 = db.with_read(|conn| Ok(conn.query_row("SELECT 1", [], |r| r.get(0))?))?;
+
+    let wal = crate::connection::runtime_db_sidecar_file_path(&db.path, "-wal");
+    let wal_for_hook = wal.clone();
+    let held_deleted_fd = Arc::new(Mutex::new(None));
+    let held_slot = Arc::clone(&held_deleted_fd);
+    install_hook(&db.readers, move |event, _writer| {
+        if event == ReaderTestEvent::AfterAsyncWorkerReturn {
+            // The worker already completed its post-read check and returned the
+            // lease to r2d2; simulate sidecar replacement in the window before
+            // the async caller accepts the joined result.
+            let opened = std::fs::File::open(&wal_for_hook)?;
+            std::fs::remove_file(&wal_for_hook)?;
+            std::fs::File::create(&wal_for_hook)?;
+            *held_slot.lock().unwrap() = Some(opened);
+        }
+        Ok(())
+    });
+
+    let error = db
+        .readers
+        .with_read_async_at(read_block::ReadOrigin::UNKNOWN, |conn| {
+            let v: i64 = conn.query_row("SELECT 99", [], |row| row.get(0))?;
+            Ok(v)
+        })
+        .await
+        .expect_err("post-worker pre-join sidecar replacement must reject async read result");
+    assert!(
+        error
+            .chain()
+            .any(|source| source.is::<RuntimeDbProtectionError>()),
+        "expected RuntimeDbProtectionError on post-worker sidecar divergence, got: {error:#}"
+    );
+    let first_status = db.writer.protection_status();
+    assert_eq!(first_status.state, RuntimeDbProtectionState::Quarantined);
+    assert!(first_status
+        .evidence
+        .as_deref()
+        .is_some_and(|e| e.contains("deleted-open sidecar")));
+    assert!(db
+        .with_read::<()>(|_| panic!("quarantined pool must not run subsequent closures"))
+        .is_err());
+    assert_eq!(db.writer.protection_status(), first_status);
     Ok(())
 }

@@ -2971,12 +2971,14 @@ impl RuntimeTransitionRepository<'_> {
         scope: &InputEvidenceScope,
         queue: &PreparedQueueTransition,
     ) -> Result<TransitionCommit> {
+        let mut writer =
+            crate::runtime_db::scoped_input_writes::ScopedInputWriter::new(tx, Some(scope), None);
         for brief in &queue.command.brief_evidence {
-            crate::runtime_db::evidence::insert_brief_evidence_tx(tx, brief)?;
+            writer.insert_brief_evidence(tx, brief)?;
         }
-        super::finish_transition_tx(
+        super::finish_transition_with_writer_tx(
             tx,
-            Some(scope),
+            &mut writer,
             true,
             &queue.command.agent_id,
             &queue.command.audit_events,

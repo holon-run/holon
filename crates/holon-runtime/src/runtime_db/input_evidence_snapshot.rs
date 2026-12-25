@@ -876,7 +876,16 @@ pub(crate) fn register_committed_input_evidence_tx(
     scope: &InputEvidenceScope,
     records: &[CanonicalInputEvidence],
 ) -> Result<CommittedInputEvidenceDelta> {
-    register_committed_input_evidence_inner_tx(tx, scope, records, None, InputWrite::Expand)
+    register_committed_input_evidence_inner_tx(tx, scope, records, None, None, InputWrite::Expand)
+}
+
+pub(crate) fn register_committed_input_evidence_with_mint_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    records: &[CanonicalInputEvidence],
+    mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
+) -> Result<CommittedInputEvidenceDelta> {
+    register_committed_input_evidence_inner_tx(tx, scope, records, None, mint, InputWrite::Expand)
 }
 
 /// An existing append replays the original SQL readback, not a new evidence write.
@@ -893,6 +902,7 @@ pub(super) fn replay_committed_input_append_tx(
         tx,
         scope,
         std::slice::from_ref(record),
+        None,
         None,
         InputWrite::Replay,
     )
@@ -1076,6 +1086,24 @@ impl ExistingAdmissionInputProof {
         );
         validate_existing_input_evidence_inner_tx(tx, &self.scope, key)
     }
+
+    pub(crate) fn validate_same_tx_minted_key_tx(
+        &self,
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+        key: &Key,
+    ) -> Result<()> {
+        self.validate_scope_tx(tx, scope)?;
+        ensure!(
+            self.allowed.contains(key),
+            "input is outside the original cleanup footprint"
+        );
+        ensure!(
+            self.derived.contains(key),
+            "cleanup cannot mint a non-derived admission root"
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn register_committed_cleanup_input_evidence_tx(
@@ -1084,7 +1112,31 @@ pub(crate) fn register_committed_cleanup_input_evidence_tx(
     records: &[CanonicalInputEvidence],
     proof: &ExistingAdmissionInputProof,
 ) -> Result<CommittedInputEvidenceDelta> {
-    register_committed_input_evidence_inner_tx(tx, scope, records, Some(proof), InputWrite::Expand)
+    register_committed_input_evidence_inner_tx(
+        tx,
+        scope,
+        records,
+        Some(proof),
+        None,
+        InputWrite::Expand,
+    )
+}
+
+pub(crate) fn register_committed_cleanup_input_evidence_with_mint_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    records: &[CanonicalInputEvidence],
+    proof: &ExistingAdmissionInputProof,
+    mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
+) -> Result<CommittedInputEvidenceDelta> {
+    register_committed_input_evidence_inner_tx(
+        tx,
+        scope,
+        records,
+        Some(proof),
+        mint,
+        InputWrite::Expand,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1127,6 +1179,7 @@ fn register_committed_input_evidence_inner_tx(
     scope: &InputEvidenceScope,
     records: &[CanonicalInputEvidence],
     cleanup: Option<&ExistingAdmissionInputProof>,
+    mut mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
     write: InputWrite,
 ) -> Result<CommittedInputEvidenceDelta> {
     let replay_append = write == InputWrite::Replay;
@@ -1209,7 +1262,7 @@ fn register_committed_input_evidence_inner_tx(
                 .ok_or_else(|| InputEvidenceSnapshotError::needs_preparation(scope, &key.id))?;
             (revision, true)
         } else {
-            canonical_input::write_tx(tx, scope, &key)?
+            canonical_input::write_with_mint_tx(tx, scope, &key, mint.as_deref_mut())?
         };
         if !was_present
             && matches!(&actual, CanonicalInputEvidence::Turn(turn) if turn.current_work_item_id.is_some())
@@ -1364,8 +1417,10 @@ pub(crate) fn locator_matches_canonical_tx(
     )
 }
 
-/// Validate an existing row before any scoped rewrite or append retry. A no-op
-/// on an old incarnation is not a current-incarnation canonical write.
+/// Validate an existing row before any scoped rewrite or append retry in
+/// white-box fixtures. Production writers enforce ownership directly at the
+/// canonical write boundary via `ScopedInputWriteMint`.
+#[cfg(test)]
 pub(crate) fn validate_existing_input_evidence_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -1373,6 +1428,58 @@ pub(crate) fn validate_existing_input_evidence_tx(
 ) -> Result<()> {
     require_current_scope(tx, scope)?;
     validate_existing_input_evidence_inner_tx(tx, scope, key)
+}
+
+/// Validate that a referenced canonical evidence row exists, is not pruned,
+/// and is owned by `scope` (`input_evidence_revision > 0`).
+pub(crate) fn require_existing_owned_input_evidence_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &Key,
+) -> Result<()> {
+    require_current_scope(tx, scope)?;
+    require_existing_owned_input_evidence_inner_tx(tx, scope, key)
+}
+
+pub(crate) fn require_existing_owned_input_evidence_inner_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &Key,
+) -> Result<()> {
+    ensure!(
+        canonical_input::prune_revision_on(tx, scope, key)?.is_none(),
+        "scoped writer cannot reuse a pruned evidence ID"
+    );
+    let (table, id) = table(key.family);
+    let owner: Option<(String, Option<u64>, Option<u64>)> = tx
+        .query_row(
+            &format!(
+                "SELECT agent_id,identity_incarnation,input_evidence_revision
+                 FROM {table} WHERE {id}=?1"
+            ),
+            [&key.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((agent, incarnation, revision)) = owner else {
+        anyhow::bail!(
+            "referenced canonical InputEvidence {:?} is missing for agent={}",
+            key,
+            scope.agent_id
+        );
+    };
+    ensure!(
+        agent == scope.agent_id,
+        "existing evidence ID belongs to another agent"
+    );
+    let Some(incarnation) = incarnation else {
+        return Err(InputEvidenceSnapshotError::needs_preparation(scope, &key.id).into());
+    };
+    ensure!(
+        incarnation == scope.identity_incarnation && revision.is_some_and(|rev| rev > 0),
+        "existing evidence ID is not owned by this incarnation"
+    );
+    Ok(())
 }
 fn validate_existing_input_evidence_inner_tx(
     tx: &Transaction<'_>,
@@ -3214,14 +3321,35 @@ fn qualified(
 fn require_current_scope(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-) -> Result<ContextScopeFacts> {
-    let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
-    if !facts.identity.as_ref().is_some_and(|x| {
-        x.incarnation == scope.identity_incarnation && x.status == AgentRegistryStatus::Active
-    }) {
+) -> Result<AgentIdentityRecord> {
+    ensure!(
+        !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
+        "invalid InputEvidence scope"
+    );
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT agent_id, status, payload_json FROM agent_identities WHERE agent_id = ?1",
+            [&scope.agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((agent, status, payload)) = row else {
+        return Err(InputEvidenceSnapshotError::RetiredScope.into());
+    };
+    let identity = super::repositories::decode_agent_identity_payload(&payload)?;
+    ensure!(
+        agent == scope.agent_id
+            && identity.agent_id == agent
+            && identity.incarnation > 0
+            && serde_json::to_value(&identity.status)?.as_str() == Some(status.as_str()),
+        "InputEvidence identity normalized/payload projection mismatch"
+    );
+    if identity.incarnation != scope.identity_incarnation
+        || identity.status != AgentRegistryStatus::Active
+    {
         return Err(InputEvidenceSnapshotError::RetiredScope.into());
     }
-    Ok(facts)
+    Ok(identity)
 }
 pub(crate) fn require_original_input_recovery_scope(
     tx: &Transaction<'_>,

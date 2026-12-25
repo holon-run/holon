@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,10 @@ const SQLITE_SHARED_SIZE: libc::off_t = 510;
 #[cfg(target_os = "linux")]
 pub(crate) struct RuntimeDbSidecarGuard {
     _file: File,
+    bound_canonical_path: PathBuf,
+    bound_wal_path: PathBuf,
+    bound_shm_path: PathBuf,
+    verified_identities: RwLock<Option<RuntimeDbSidecarIdentities>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -111,7 +115,72 @@ impl RuntimeDbSidecarGuard {
             });
         }
 
-        Ok(Self { _file: file })
+        let bound_wal_path = runtime_db_sidecar_file_path(&canonical_path, "-wal");
+        let bound_shm_path = runtime_db_sidecar_file_path(&canonical_path, "-shm");
+        Ok(Self {
+            _file: file,
+            bound_canonical_path: canonical_path,
+            bound_wal_path,
+            bound_shm_path,
+            verified_identities: RwLock::new(None),
+        })
+    }
+
+    /// Re-resolve `raw_path` and verify it has not drifted from the canonical
+    /// target bound when protection was activated (catching ancestor-symlink
+    /// retargeting across hardlinked main DB files with distinct WALs), then
+    /// verify `-wal`/`-shm` identities using this guard's instance-local cache.
+    pub(crate) fn ensure_consistent(
+        &self,
+        raw_path: &Path,
+        diagnostics: &StorageDiagnostics,
+    ) -> Result<()> {
+        let _timer = diagnostics.start(StorageStage::Sidecar);
+        let resolved_path = resolve_runtime_db_canonical_path(raw_path).map_err(|error| {
+            RuntimeDbProtectionError::new(
+                raw_path,
+                format!("cannot resolve runtime db canonical path: {error:#}"),
+            )
+        })?;
+        if resolved_path != self.bound_canonical_path {
+            return Err(RuntimeDbProtectionError::new(
+                raw_path,
+                format!(
+                    "runtime db canonical path drifted from bound protection target: bound={}, resolved={}",
+                    self.bound_canonical_path.display(),
+                    resolved_path.display()
+                ),
+            )
+            .into());
+        }
+
+        let identities = RuntimeDbSidecarIdentities {
+            wal: runtime_db_sidecar_identity(&self.bound_wal_path)?,
+            shm: runtime_db_sidecar_identity(&self.bound_shm_path)?,
+        };
+        if self
+            .verified_identities
+            .read()
+            .ok()
+            .and_then(|cached| cached.as_ref().map(|cached| cached == &identities))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        let scan_start = Instant::now();
+        for suffix in ["-wal", "-shm"] {
+            ensure_runtime_db_sidecar_is_consistent_with(
+                &self.bound_canonical_path,
+                suffix,
+                &inspect_runtime_db_sidecar_fd,
+            )?;
+        }
+        (diagnostics.record_sidecar_scan)(scan_start.elapsed());
+        if let Ok(mut cached) = self.verified_identities.write() {
+            *cached = Some(identities);
+        }
+        Ok(())
     }
 }
 
@@ -124,6 +193,29 @@ pub fn open_connection(path: &Path, diagnostics: &StorageDiagnostics) -> Result<
             .with_context(|| format!("creating runtime db directory {}", parent.display()))?;
     }
     ensure_runtime_db_sidecars_are_consistent(path, diagnostics)?;
+    open_connection_inner(path, diagnostics, started_at, || {
+        ensure_runtime_db_sidecars_are_consistent(path, diagnostics)
+    })
+}
+
+pub(crate) fn open_existing_writer_peer_connection(
+    path: &Path,
+    diagnostics: &StorageDiagnostics,
+    mut check_sidecars: impl FnMut() -> Result<()>,
+) -> Result<Connection> {
+    (diagnostics.record_open_attempt)();
+    let _attempt = diagnostics.start(StorageStage::Connection);
+    let started_at = Instant::now();
+    check_sidecars()?;
+    open_connection_inner(path, diagnostics, started_at, check_sidecars)
+}
+
+fn open_connection_inner(
+    path: &Path,
+    diagnostics: &StorageDiagnostics,
+    started_at: Instant,
+    mut check_after_open: impl FnMut() -> Result<()>,
+) -> Result<Connection> {
     let sqlite_open = diagnostics.start(StorageStage::SqliteOpen);
     let connection =
         Connection::open(path).with_context(|| format!("opening runtime db {}", path.display()))?;
@@ -140,7 +232,7 @@ pub fn open_connection(path: &Path, diagnostics: &StorageDiagnostics) -> Result<
             "failed to restrict runtime database permissions"
         );
     }
-    ensure_runtime_db_sidecars_are_consistent(path, diagnostics)?;
+    check_after_open()?;
     (diagnostics.record_open_duration)(started_at.elapsed());
     Ok(connection)
 }
@@ -209,14 +301,9 @@ pub fn ensure_runtime_db_sidecars_are_consistent(
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_runtime_db_sidecars_are_consistent_with(
-    path: &Path,
-    diagnostics: &StorageDiagnostics,
-    inspect_fd: impl Fn(&Path, &Path, &str) -> Result<Option<RuntimeDbSidecarOpen>>,
-) -> Result<()> {
-    let _timer = diagnostics.start(StorageStage::Sidecar);
-    let db_path = match path.canonicalize() {
-        Ok(path) => path,
+fn resolve_runtime_db_canonical_path(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path
                 .parent()
@@ -234,17 +321,25 @@ fn ensure_runtime_db_sidecars_are_consistent_with(
                     path.display()
                 )
             })?;
-            parent.join(file_name)
+            Ok(parent.join(file_name))
         }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "resolving runtime db path for sidecar inspection: {}",
-                    path.display()
-                )
-            });
-        }
-    };
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "resolving runtime db path for sidecar inspection: {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_runtime_db_sidecars_are_consistent_with(
+    path: &Path,
+    diagnostics: &StorageDiagnostics,
+    inspect_fd: impl Fn(&Path, &Path, &str) -> Result<Option<RuntimeDbSidecarOpen>>,
+) -> Result<()> {
+    let _timer = diagnostics.start(StorageStage::Sidecar);
+    let db_path = resolve_runtime_db_canonical_path(path)?;
 
     let identities = runtime_db_sidecar_identities(&db_path)?;
     if verified_runtime_db_sidecars(&db_path)

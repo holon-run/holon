@@ -690,3 +690,441 @@ fn queue_claim_revalidates_runnable_work_item_inside_transaction() -> Result<()>
     assert!(db.audit_events().recent(Some("agent-a"), 10)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn pure_cas_or_claim_miss_skips_unused_conflicting_evidence_while_hit_or_referenced_use_rolls_back(
+) -> Result<()> {
+    use crate::{
+        runtime::resident_input_evidence::{
+            InputEvidenceFamily as Family, InputEvidenceKey as Key, InputEvidenceScope,
+        },
+        runtime_db::{
+            evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
+            input_evidence_snapshot::{
+                capture_input_evidence_upgrade_tx, prune_input_evidence_for_test_tx,
+                InputEvidenceSnapshotError, INPUT_EVIDENCE_SCHEMA,
+            },
+        },
+        types::{
+            AgentState, MessageBody, MessageKind, MessageOrigin, TranscriptEntry,
+            TranscriptEntryKind, TurnTerminalKind, TurnTerminalSummary,
+        },
+    };
+
+    let (_dir, db) = runtime_db()?;
+    let now = Utc::now();
+    db.transaction(|tx| {
+        tx.execute_batch(INPUT_EVIDENCE_SCHEMA)?;
+        capture_input_evidence_upgrade_tx(tx, now)?;
+        let mut agent_a = active_agent("agent-a");
+        agent_a.incarnation = 2;
+        upsert_agent_identity_tx(tx, &agent_a)?;
+        upsert_agent_state_tx(tx, &AgentState::new("agent-a"))?;
+        upsert_agent_identity_tx(tx, &active_agent("agent-b"))?;
+        upsert_agent_state_tx(tx, &AgentState::new("agent-b"))
+    })?;
+    let scope_a_v1 = InputEvidenceScope {
+        agent_id: "agent-a".into(),
+        identity_incarnation: 1,
+    };
+    let scope_a_v2 = InputEvidenceScope {
+        agent_id: "agent-a".into(),
+        identity_incarnation: 2,
+    };
+    let scope_b = InputEvidenceScope {
+        agent_id: "agent-b".into(),
+        identity_incarnation: 1,
+    };
+
+    // Seed 4 conflicting transcript IDs and 1 conflicting message ID:
+    // 1) foreign agent (`agent-b`), 2) prior incarnation (`incarnation = 1`),
+    // 3) historical unowned `NULL`, 4) pruned bodyless tombstone on `scope_a_v2`.
+    let make_transcript = |agent: &str, id: &str| {
+        let mut t = TranscriptEntry::new(
+            agent,
+            TranscriptEntryKind::IncomingMessage,
+            None,
+            None,
+            serde_json::json!({"id": id}),
+        );
+        t.id = id.into();
+        t
+    };
+    db.transcript_entries()
+        .append_in_scope(&scope_b, &make_transcript("agent-b", "conflict-foreign"))?;
+    db.transcript_entries()
+        .upsert(&make_transcript("agent-a", "conflict-null"))?;
+    db.transaction(|tx| {
+        let prior = make_transcript("agent-a", "conflict-old-inc");
+        crate::runtime_db::evidence::upsert_transcript_entry_tx(tx, &prior)?;
+        tx.execute(
+            "UPDATE transcript_entries SET identity_incarnation = 1, input_evidence_revision = 1 WHERE evidence_id = ?1",
+            [&prior.id],
+        )?;
+        Ok(())
+    })?;
+    db.transcript_entries().append_in_scope(
+        &scope_a_v2,
+        &make_transcript("agent-a", "conflict-pruned-bodyless"),
+    )?;
+    db.transaction(|tx| {
+        prune_input_evidence_for_test_tx(
+            tx,
+            &scope_a_v2,
+            &[Key::new(Family::Transcript, "conflict-pruned-bodyless")],
+        )?;
+        tx.execute(
+            "DELETE FROM transcript_entries WHERE evidence_id = 'conflict-pruned-bodyless'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    // Also seed an unowned historical `NULL` message ID for Admit / ProviderRecovery side-effect tests.
+    let mut null_msg = message("conflict-null-msg");
+    null_msg.id = "conflict-null-msg".into();
+    db.messages().upsert(&null_msg)?;
+
+    let dequeued = QueueEntryRecord {
+        message_id: "active-queue-msg".into(),
+        agent_id: "agent-a".into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Dequeued,
+        created_at: now,
+        updated_at: now,
+    };
+    db.queue_entries().upsert(&dequeued)?;
+    let stale_expected = QueueEntryRecord {
+        updated_at: now - chrono::Duration::seconds(10),
+        ..dequeued.clone()
+    };
+    let mut settled_target = dequeued.clone();
+    settled_target.status = QueueEntryStatus::Processed;
+    settled_target.updated_at += chrono::Duration::seconds(1);
+
+    let seq_snapshot = |db: &RuntimeDb| -> Result<(i64, i64, i64)> {
+        let conn = db.connection()?;
+        let receipts: i64 =
+            conn.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |r| {
+                r.get(0)
+            })?;
+        let birth: i64 = conn.query_row(
+            "SELECT COALESCE((SELECT last_value FROM runtime_sequences WHERE domain='input_evidence_birth' AND scope_key='agent-a'), 0)",
+            [],
+            |r| r.get(0),
+        )?;
+        let mutation: i64 = conn.query_row(
+            "SELECT COALESCE((SELECT last_value FROM runtime_sequences WHERE domain='input_evidence_mutation' AND scope_key='agent:agent-a'), 0)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((receipts, birth, mutation))
+    };
+    let baseline_seqs = seq_snapshot(&db)?;
+
+    for (conflict_id, expected_substring) in [
+        ("conflict-foreign", "belongs to another agent"),
+        ("conflict-old-inc", "not owned by this incarnation"),
+        ("conflict-null", "needs qualified preparation"),
+        (
+            "conflict-pruned-bodyless",
+            "cannot reuse a pruned evidence ID",
+        ),
+    ] {
+        let candidate = make_transcript("agent-a", conflict_id);
+
+        // A. Pure CAS miss: unused candidate evidence ID is not checked; zero writes,
+        // zero receipts, empty delta, and zero sequence cursor advance.
+        let cas_miss =
+            db.transitions_in_scope(&scope_a_v2)
+                .commit_queue(&QueueTransitionCommand {
+                    agent_id: "agent-a".into(),
+                    operation: QueueOperation::Settle,
+                    mutation: QueueMutation::CompareAndSet {
+                        expected: stale_expected.clone(),
+                        record: settled_target.clone(),
+                    },
+                    scheduler_claim_work_item: None,
+                    agent_state: None,
+                    message_evidence: Vec::new(),
+                    transcript_entries: vec![candidate.clone()],
+                    turn_record: None,
+                    audit_events: vec![AuditEvent::legacy(
+                        "should_not_commit",
+                        serde_json::json!({}),
+                    )],
+                    notify_scheduler: false,
+                    fault: None,
+                    brief_evidence: Vec::new(),
+                })?;
+        assert!(!cas_miss.applied, "case={conflict_id}");
+        assert!(
+            cas_miss.effects.input_evidence_delta.records.is_empty(),
+            "case={conflict_id}"
+        );
+        assert!(
+            cas_miss
+                .effects
+                .input_evidence_delta
+                .query_advance
+                .is_none(),
+            "case={conflict_id}"
+        );
+        assert_eq!(seq_snapshot(&db)?, baseline_seqs, "case={conflict_id}");
+        assert_eq!(
+            db.queue_entries().latest(&dequeued.message_id)?,
+            Some(dequeued.clone())
+        );
+
+        // B. Pure Claim miss (already `Dequeued`, so `QueueOperation::Claim` fails `Consume`):
+        let mut claim_record = dequeued.clone();
+        claim_record.updated_at += chrono::Duration::seconds(2);
+        let claim_miss =
+            db.transitions_in_scope(&scope_a_v2)
+                .commit_queue(&QueueTransitionCommand {
+                    agent_id: "agent-a".into(),
+                    operation: QueueOperation::Claim,
+                    mutation: QueueMutation::Consume(claim_record),
+                    scheduler_claim_work_item: None,
+                    agent_state: None,
+                    message_evidence: Vec::new(),
+                    transcript_entries: vec![candidate.clone()],
+                    turn_record: None,
+                    audit_events: Vec::new(),
+                    notify_scheduler: false,
+                    fault: None,
+                    brief_evidence: Vec::new(),
+                })?;
+        assert!(!claim_miss.applied, "case={conflict_id}");
+        assert_eq!(seq_snapshot(&db)?, baseline_seqs, "case={conflict_id}");
+
+        // C. CAS hit with the exact same conflicting ID: fails and rolls back the entire transaction!
+        let hit_err = db
+            .transitions_in_scope(&scope_a_v2)
+            .commit_queue(&QueueTransitionCommand {
+                agent_id: "agent-a".into(),
+                operation: QueueOperation::Settle,
+                mutation: QueueMutation::CompareAndSet {
+                    expected: dequeued.clone(),
+                    record: settled_target.clone(),
+                },
+                scheduler_claim_work_item: None,
+                agent_state: None,
+                message_evidence: Vec::new(),
+                transcript_entries: vec![candidate],
+                turn_record: None,
+                audit_events: vec![AuditEvent::legacy(
+                    "rolled_back_event",
+                    serde_json::json!({}),
+                )],
+                notify_scheduler: true,
+                fault: None,
+                brief_evidence: Vec::new(),
+            })
+            .expect_err("CAS hit with conflicting evidence ID must fail and roll back");
+        assert!(
+            format!("{hit_err:#}").contains(expected_substring),
+            "case={conflict_id}: expected `{expected_substring}`, got `{hit_err:#}`"
+        );
+        assert_eq!(
+            db.queue_entries().latest(&dequeued.message_id)?,
+            Some(dequeued.clone()),
+            "case={conflict_id}: queue mutation must roll back on evidence conflict"
+        );
+        assert!(db.audit_events().recent(Some("agent-a"), 10)?.is_empty());
+        assert_eq!(seq_snapshot(&db)?, baseline_seqs, "case={conflict_id}");
+    }
+
+    // D. `QueueOperation::Admit` (`trigger_wait_and_enqueue`) and `SettleWithProviderRecovery`
+    // must validate referenced/side-effect-deriving IDs BEFORE deriving waits or recovery budget!
+    let admit_err = db
+        .transitions_in_scope(&scope_a_v2)
+        .commit_queue(&QueueTransitionCommand {
+            agent_id: "agent-a".into(),
+            operation: QueueOperation::Admit,
+            mutation: QueueMutation::Upsert(QueueEntryRecord {
+                message_id: null_msg.id.clone(),
+                agent_id: "agent-a".into(),
+                priority: Priority::Normal,
+                status: QueueEntryStatus::Queued,
+                created_at: now,
+                updated_at: now,
+            }),
+            scheduler_claim_work_item: None,
+            agent_state: None,
+            message_evidence: vec![null_msg.clone()],
+            transcript_entries: Vec::new(),
+            turn_record: None,
+            audit_events: Vec::new(),
+            notify_scheduler: false,
+            fault: None,
+            brief_evidence: Vec::new(),
+        })
+        .expect_err("Admit with historical NULL message ID must fail with NeedsPreparation");
+    assert!(admit_err
+        .downcast_ref::<InputEvidenceSnapshotError>()
+        .is_some_and(|e| matches!(e, InputEvidenceSnapshotError::NeedsPreparation { .. })));
+    assert!(db.queue_entries().latest(&null_msg.id)?.is_none());
+
+    // `SettleWithProviderRecovery` referencing a terminal Turn owned by an older incarnation
+    // must reject even when `!mutation_applied` (queue entry already `Processed`) would
+    // otherwise enter the settlement-retry branch!
+    let source = message("rec-source");
+    let (rec_admit, rec_settle) = provider_recovery_budget_commands(&source, "rec-root", 77);
+    assert!(
+        db.transitions_in_scope(&scope_a_v2)
+            .commit_queue(&rec_admit)?
+            .applied
+    );
+    if let QueueMutation::SettleWithProviderRecovery { record, .. } = &rec_settle.mutation {
+        db.queue_entries().upsert(record)?;
+    }
+    let old_terminal_turn = rec_settle.turn_record.as_ref().unwrap().clone();
+    db.transaction(|tx| {
+        upsert_turn_record_tx(tx, &old_terminal_turn)?;
+        tx.execute(
+            "UPDATE turn_records SET identity_incarnation = 1, input_evidence_revision = 1 WHERE turn_id = ?1",
+            [&old_terminal_turn.turn_id],
+        )?;
+        Ok(())
+    })?;
+    let rec_err = db
+        .transitions_in_scope(&scope_a_v2)
+        .commit_queue(&rec_settle)
+        .expect_err("SettleWithProviderRecovery must reject foreign-incarnation turn fence");
+    assert!(
+        format!("{rec_err:#}").contains("not owned by this incarnation"),
+        "expected incarnation ownership error, got: {rec_err:#}"
+    );
+    let _ = scope_a_v1;
+    Ok(())
+}
+
+#[test]
+fn terminal_turn_open_tool_interruption_validates_each_row_in_single_scan_and_rolls_back_midway(
+) -> Result<()> {
+    use crate::{
+        runtime::resident_input_evidence::InputEvidenceScope,
+        runtime_db::{
+            evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
+            input_evidence_snapshot::{
+                capture_input_evidence_upgrade_tx, InputEvidenceSnapshotError,
+                INPUT_EVIDENCE_SCHEMA,
+            },
+        },
+        types::{AgentState, ToolExecutionRecord, TurnTerminalKind, TurnTerminalSummary},
+    };
+
+    let (_dir, db) = runtime_db()?;
+    let now = Utc::now();
+    let scope = InputEvidenceScope {
+        agent_id: "agent-a".into(),
+        identity_incarnation: 1,
+    };
+    db.transaction(|tx| {
+        tx.execute_batch(INPUT_EVIDENCE_SCHEMA)?;
+        capture_input_evidence_upgrade_tx(tx, now)?;
+        upsert_agent_identity_tx(tx, &active_agent("agent-a"))?;
+        upsert_agent_state_tx(tx, &AgentState::new("agent-a"))
+    })?;
+
+    let msg = message("turn-tool-msg");
+    db.messages()
+        .append_with_index_changes_in_scope(&scope, &msg, &[])?;
+    let dequeued = QueueEntryRecord {
+        message_id: msg.id.clone(),
+        agent_id: "agent-a".into(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Dequeued,
+        created_at: now,
+        updated_at: now,
+    };
+    db.queue_entries().upsert(&dequeued)?;
+
+    let turn = active_turn("agent-a", "turn-open-tools", 1, Some(&msg.id), now);
+    db.turn_records().upsert_in_scope(&scope, &turn)?;
+
+    let make_deferred_tool = |id: &str, offset_ms: i64| ToolExecutionRecord {
+        id: id.into(),
+        agent_id: "agent-a".into(),
+        work_item_id: None,
+        turn_index: 1,
+        turn_id: Some(turn.turn_id.clone()),
+        tool_name: "delegate_test".into(),
+        created_at: now + chrono::Duration::milliseconds(offset_ms),
+        completed_at: None,
+        duration_ms: 0,
+        authority_class: AuthorityClass::RuntimeInstruction,
+        status: ToolExecutionStatus::Deferred,
+        input: serde_json::json!({}),
+        output: serde_json::json!({}),
+        summary: "deferred".into(),
+        call_binding: None,
+        invocation_surface: None,
+    };
+    // `tool-1` (ordered first) is properly owned by `scope`; `tool-2` (ordered second)
+    // is an unowned historical `identity_incarnation IS NULL` row.
+    let tool_1 = make_deferred_tool("open-tool-1", 1);
+    let tool_2 = make_deferred_tool("open-tool-2", 2);
+    db.evidence()
+        .append_tool_execution_in_scope(&scope, &tool_1, &[])?;
+    db.evidence().append_tool_execution(&tool_2)?;
+
+    let mut terminal_turn = turn.clone();
+    terminal_turn.terminal = Some(TurnTerminalSummary {
+        kind: TurnTerminalKind::Completed,
+        reason: None,
+        no_brief_reason: None,
+        completed_at: now + chrono::Duration::seconds(5),
+        duration_ms: 5000,
+    });
+    let mut processed = dequeued.clone();
+    processed.status = QueueEntryStatus::Processed;
+    processed.updated_at = now + chrono::Duration::seconds(5);
+
+    let err = db
+        .transitions_in_scope(&scope)
+        .commit_queue(&QueueTransitionCommand {
+            agent_id: "agent-a".into(),
+            operation: QueueOperation::Settle,
+            mutation: QueueMutation::CompareAndSet {
+                expected: dequeued.clone(),
+                record: processed,
+            },
+            scheduler_claim_work_item: None,
+            agent_state: None,
+            message_evidence: Vec::new(),
+            transcript_entries: Vec::new(),
+            turn_record: Some(terminal_turn),
+            audit_events: Vec::new(),
+            notify_scheduler: false,
+            fault: None,
+            brief_evidence: Vec::new(),
+        })
+        .expect_err("mid-scan unowned open tool execution must abort terminal settlement");
+    assert!(
+        err.downcast_ref::<InputEvidenceSnapshotError>()
+            .is_some_and(|e| matches!(e, InputEvidenceSnapshotError::NeedsPreparation { .. })),
+        "expected NeedsPreparation on tool-2, got: {err:#}"
+    );
+
+    // Verify atomic rollback: `tool-1` must still be `Deferred`, `turn` non-terminal, `queue` `Dequeued`.
+    assert_eq!(
+        db.evidence()
+            .tool_execution_by_id(&scope.agent_id, &tool_1.id)?
+            .unwrap()
+            .status,
+        ToolExecutionStatus::Deferred
+    );
+    assert!(db
+        .turn_records()
+        .by_id(Some("agent-a"), &turn.turn_id)?
+        .unwrap()
+        .terminal
+        .is_none());
+    assert_eq!(
+        db.queue_entries().latest(&dequeued.message_id)?,
+        Some(dequeued)
+    );
+    Ok(())
+}
