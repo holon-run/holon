@@ -42,35 +42,47 @@ impl RuntimeTransitionRepository<'_> {
         Ok(())
     }
 
-    pub(super) fn validate_input_key_tx(
+    pub(super) fn scoped_input_writer<'tx, 'conn>(
+        &self,
+        tx: &'tx Transaction<'conn>,
+    ) -> db::scoped_input_writes::ScopedInputWriter<'tx, 'conn, '_> {
+        db::scoped_input_writes::ScopedInputWriter::new(
+            tx,
+            self.input_scope.as_ref(),
+            self.cleanup_input,
+        )
+    }
+
+    pub(super) fn validate_cleanup_input_key_tx(
         &self,
         tx: &Transaction<'_>,
         family: crate::runtime::resident_input_evidence::InputEvidenceFamily,
         id: &str,
     ) -> Result<()> {
-        if let Some(scope) = self.input_scope.as_ref() {
+        if let Some(proof) = self.cleanup_input {
             let key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(family, id);
-            if let Some(proof) = self.cleanup_input {
-                proof.validate_key_tx(tx, &key)?;
-            } else {
-                db::input_evidence_snapshot::validate_existing_input_evidence_tx(tx, scope, &key)?;
-            }
+            proof.validate_key_tx(tx, &key)?;
         }
         Ok(())
     }
 
-    pub(super) fn validate_terminal_input_keys_tx(
+    pub(super) fn validate_cleanup_terminal_input_keys_tx(
         &self,
         tx: &Transaction<'_>,
         turn: &TurnRecord,
     ) -> Result<()> {
-        self.validate_input_key_tx(
+        if self.cleanup_input.is_none() {
+            return Ok(());
+        }
+        self.validate_cleanup_input_key_tx(
             tx,
             crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
             &turn.turn_id,
         )?;
-        if self.input_scope.is_some() && turn.terminal.is_some() {
-            let mut statement=tx.prepare("SELECT evidence_id FROM tool_executions WHERE agent_id=?1 AND turn_id=?2 AND json_extract(payload_json,'$.status') IN ('deferred','pending') ORDER BY evidence_id")?;
+        if turn.terminal.is_some() {
+            let mut statement = tx.prepare(
+                "SELECT evidence_id FROM tool_executions WHERE agent_id=?1 AND turn_id=?2 AND json_extract(payload_json,'$.status') IN ('deferred','pending') ORDER BY evidence_id",
+            )?;
             let ids = statement
                 .query_map(rusqlite::params![turn.agent_id, turn.turn_id], |row| {
                     row.get::<_, String>(0)
@@ -78,7 +90,7 @@ impl RuntimeTransitionRepository<'_> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             for id in ids {
-                self.validate_input_key_tx(
+                self.validate_cleanup_input_key_tx(
                     tx,
                     crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
                     &id,
@@ -136,10 +148,10 @@ pub(super) fn finish_transition_tx(
     fault: Option<TransitionFaultPoint>,
     effects: PostCommitEffects,
 ) -> Result<TransitionCommit> {
-    finish_transition_with_cleanup_tx(
+    let mut writer = db::scoped_input_writes::ScopedInputWriter::new(tx, input_scope, None);
+    finish_transition_with_writer_tx(
         tx,
-        input_scope,
-        None,
+        &mut writer,
         applied,
         agent_id,
         audit_events,
@@ -150,10 +162,9 @@ pub(super) fn finish_transition_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn finish_transition_with_cleanup_tx(
+pub(super) fn finish_transition_with_writer_tx(
     tx: &Transaction<'_>,
-    input_scope: Option<&InputEvidenceScope>,
-    cleanup: Option<&db::input_evidence_snapshot::ExistingAdmissionInputProof>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
     applied: bool,
     agent_id: &str,
     audit_events: &[AuditEvent],
@@ -174,9 +185,10 @@ pub(super) fn finish_transition_with_cleanup_tx(
     }
     inject_fault(fault, TransitionFaultPoint::AfterAuditWrites)?;
     insert_runtime_index_changes_tx(tx, index_changes)?;
-    link_transition_brief_created_events_tx(tx, &effects.briefs, &committed_events)?;
+    writer.link_transition_brief_created_events(tx, &effects.briefs, &committed_events)?;
     materialize_committed_input_facts_tx(tx, agent_id, &mut effects)?;
-    if let Some(scope) = input_scope {
+    if let Some(scope) = writer.scope() {
+        let cleanup = writer.cleanup();
         if let Some(proof) = cleanup {
             proof.validate_scope_tx(tx, scope)?;
         } else {
@@ -203,11 +215,20 @@ pub(super) fn finish_transition_with_cleanup_tx(
                 .map(Fact::ToolExecution),
         );
         let delta = if let Some(proof) = cleanup {
-            db::input_evidence_snapshot::register_committed_cleanup_input_evidence_tx(
-                tx, scope, &facts, proof,
+            db::input_evidence_snapshot::register_committed_cleanup_input_evidence_with_mint_tx(
+                tx,
+                scope,
+                &facts,
+                proof,
+                writer.mint_mut(),
             )?
         } else {
-            db::input_evidence_snapshot::register_committed_input_evidence_tx(tx, scope, &facts)?
+            db::input_evidence_snapshot::register_committed_input_evidence_with_mint_tx(
+                tx,
+                scope,
+                &facts,
+                writer.mint_mut(),
+            )?
         };
         db::input_evidence_writes::merge_input_evidence_delta(
             &mut effects.input_evidence_delta,

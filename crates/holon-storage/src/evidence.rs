@@ -453,6 +453,44 @@ pub struct EvidenceWrites {
     revisions: RevisionWrites,
 }
 
+/// Ownership fence enforced directly by canonical SQL writes.
+#[derive(Clone, Copy, Debug)]
+pub enum ScopedRowWrite<'a> {
+    /// Row was proven absent; execute a pure `INSERT` (`affected_rows == 1`)
+    /// leaving `(identity_incarnation, input_evidence_revision)` in the
+    /// double-`NULL` transitional state until D3 registration.
+    InsertFresh { agent_id: &'a str },
+    /// Update a row physically `INSERT`ed earlier in this exact transaction,
+    /// matching `rowid`, `agent_id`, and double-`NULL` transitional state.
+    UpdateSameTxMinted {
+        agent_id: &'a str,
+        expected_rowid: i64,
+    },
+    /// Update an existing row already owned by `(agent_id, identity_incarnation)`.
+    UpdateOwned {
+        agent_id: &'a str,
+        identity_incarnation: u64,
+        rowid: i64,
+    },
+}
+
+impl<'a> ScopedRowWrite<'a> {
+    pub const fn agent_id(self) -> &'a str {
+        match self {
+            Self::InsertFresh { agent_id }
+            | Self::UpdateSameTxMinted { agent_id, .. }
+            | Self::UpdateOwned { agent_id, .. } => agent_id,
+        }
+    }
+}
+
+/// Physical row outcome returned by a scoped canonical SQL write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopedRowWriteOutcome {
+    InsertedFresh { rowid: i64, payload_hash: String },
+    Updated { rowid: i64, payload_hash: String },
+}
+
 impl EvidenceWrites {
     pub const fn new(revisions: RevisionWrites) -> Self {
         Self { revisions }
@@ -515,78 +553,245 @@ impl EvidenceWrites {
             ],
         )?;
         if changed {
-            match evidence.table {
-                "tool_executions" => {
-                    let _ = self.revisions.bump_source_revision_tx(
-                        tx,
-                        SOURCE_TOOL,
-                        evidence.evidence_id,
-                        evidence.agent_id,
-                        evidence.turn_id,
-                        evidence.created_at,
-                    )?;
-                    if let Some(turn_id) = evidence.turn_id {
-                        let _ = self.revisions.bump_turn_revision_tx(
-                            tx,
-                            evidence.agent_id,
-                            turn_id,
-                            false,
-                            true,
-                            evidence.created_at,
-                        )?;
-                    }
-                }
-                "model_requests" => {
-                    let source = if evidence.kind == "provider_switch" {
-                        SOURCE_MODEL_SWITCH
-                    } else {
-                        SOURCE_MODEL_REQUEST
-                    };
-                    let _ = self.revisions.bump_source_revision_tx(
-                        tx,
-                        source,
-                        evidence.evidence_id,
-                        evidence.agent_id,
-                        evidence.turn_id,
-                        evidence.created_at,
-                    )?;
-                    if let Some(turn_id) = evidence.turn_id {
-                        let _ = self.revisions.bump_turn_revision_tx(
-                            tx,
-                            evidence.agent_id,
-                            turn_id,
-                            false,
-                            true,
-                            evidence.created_at,
-                        )?;
-                    }
-                }
-                "delivery_summaries" => {
-                    if let Some(turn_id) = evidence.turn_id {
-                        let _ = self.revisions.settle_turn_result_tx(
-                            tx,
-                            evidence.agent_id,
-                            turn_id,
-                            evidence.created_at,
-                        )?;
-                    }
-                }
-                "briefs" => {
-                    if let Some(turn_id) = evidence.turn_id {
-                        let _ = self.revisions.bump_turn_revision_tx(
-                            tx,
-                            evidence.agent_id,
-                            turn_id,
-                            true,
-                            false,
-                            evidence.created_at,
-                        )?;
-                    }
-                }
-                _ => {}
-            }
+            self.bump_evidence_revisions_tx(tx, &evidence)?;
         }
         Ok(())
+    }
+
+    fn bump_evidence_revisions_tx(
+        &self,
+        tx: &Transaction<'_>,
+        evidence: &EvidenceInsert<'_>,
+    ) -> Result<()> {
+        match evidence.table {
+            "tool_executions" => {
+                let _ = self.revisions.bump_source_revision_tx(
+                    tx,
+                    SOURCE_TOOL,
+                    evidence.evidence_id,
+                    evidence.agent_id,
+                    evidence.turn_id,
+                    evidence.created_at,
+                )?;
+                if let Some(turn_id) = evidence.turn_id {
+                    let _ = self.revisions.bump_turn_revision_tx(
+                        tx,
+                        evidence.agent_id,
+                        turn_id,
+                        false,
+                        true,
+                        evidence.created_at,
+                    )?;
+                }
+            }
+            "model_requests" => {
+                let source = if evidence.kind == "provider_switch" {
+                    SOURCE_MODEL_SWITCH
+                } else {
+                    SOURCE_MODEL_REQUEST
+                };
+                let _ = self.revisions.bump_source_revision_tx(
+                    tx,
+                    source,
+                    evidence.evidence_id,
+                    evidence.agent_id,
+                    evidence.turn_id,
+                    evidence.created_at,
+                )?;
+                if let Some(turn_id) = evidence.turn_id {
+                    let _ = self.revisions.bump_turn_revision_tx(
+                        tx,
+                        evidence.agent_id,
+                        turn_id,
+                        false,
+                        true,
+                        evidence.created_at,
+                    )?;
+                }
+            }
+            "delivery_summaries" => {
+                if let Some(turn_id) = evidence.turn_id {
+                    let _ = self.revisions.settle_turn_result_tx(
+                        tx,
+                        evidence.agent_id,
+                        turn_id,
+                        evidence.created_at,
+                    )?;
+                }
+            }
+            "briefs" => {
+                if let Some(turn_id) = evidence.turn_id {
+                    let _ = self.revisions.bump_turn_revision_tx(
+                        tx,
+                        evidence.agent_id,
+                        turn_id,
+                        true,
+                        false,
+                        evidence.created_at,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn insert_evidence_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        evidence: EvidenceInsert<'_>,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<ScopedRowWriteOutcome> {
+        anyhow::ensure!(
+            evidence.agent_id == mode.agent_id(),
+            "scoped evidence write agent mismatch for {}",
+            evidence.evidence_id
+        );
+        if evidence.table == "artifact_metadata" {
+            crate::reclamation::ensure_work_admission_tx(tx, evidence.agent_id)?;
+        }
+        let changed = existing_payload != Some(evidence.payload_json.as_str());
+        let payload_hash = content_hash(&evidence.payload_json);
+        let created_at = timestamp(evidence.created_at);
+        let outcome = match mode {
+            ScopedRowWrite::InsertFresh { .. } => {
+                let sql = format!(
+                    "INSERT INTO {} (
+                        evidence_id, agent_id, turn_id, message_id, task_id, work_item_id,
+                        created_at, kind, content_ref, content_hash, preview, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    evidence.table
+                );
+                let affected = tx.execute(
+                    &sql,
+                    params![
+                        evidence.evidence_id,
+                        evidence.agent_id,
+                        evidence.turn_id,
+                        evidence.message_id,
+                        evidence.task_id,
+                        evidence.work_item_id,
+                        created_at,
+                        &evidence.kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        &evidence.preview,
+                        &evidence.payload_json,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "fresh scoped {} insert affected {affected} rows",
+                    evidence.table
+                );
+                ScopedRowWriteOutcome::InsertedFresh {
+                    rowid: tx.last_insert_rowid(),
+                    payload_hash,
+                }
+            }
+            ScopedRowWrite::UpdateSameTxMinted {
+                agent_id,
+                expected_rowid,
+            } => {
+                let sql = format!(
+                    "UPDATE {} SET
+                        turn_id = ?3,
+                        message_id = ?4,
+                        task_id = ?5,
+                        work_item_id = ?6,
+                        created_at = ?7,
+                        kind = ?8,
+                        content_ref = ?9,
+                        content_hash = ?10,
+                        preview = ?11,
+                        payload_json = ?12
+                     WHERE evidence_id = ?1 AND agent_id = ?2 AND rowid = ?13
+                       AND identity_incarnation IS NULL AND input_evidence_revision IS NULL",
+                    evidence.table
+                );
+                let affected = tx.execute(
+                    &sql,
+                    params![
+                        evidence.evidence_id,
+                        agent_id,
+                        evidence.turn_id,
+                        evidence.message_id,
+                        evidence.task_id,
+                        evidence.work_item_id,
+                        created_at,
+                        &evidence.kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        &evidence.preview,
+                        &evidence.payload_json,
+                        expected_rowid,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "same-transaction minted {} update lost its transitional row",
+                    evidence.table
+                );
+                ScopedRowWriteOutcome::Updated {
+                    rowid: expected_rowid,
+                    payload_hash,
+                }
+            }
+            ScopedRowWrite::UpdateOwned {
+                agent_id,
+                identity_incarnation,
+                rowid,
+            } => {
+                let sql = format!(
+                    "UPDATE {} SET
+                        turn_id = ?3,
+                        message_id = ?4,
+                        task_id = ?5,
+                        work_item_id = ?6,
+                        created_at = ?7,
+                        kind = ?8,
+                        content_ref = ?9,
+                        content_hash = ?10,
+                        preview = ?11,
+                        payload_json = ?12
+                     WHERE evidence_id = ?1 AND agent_id = ?2
+                       AND identity_incarnation = ?13 AND input_evidence_revision > 0",
+                    evidence.table
+                );
+                let affected = tx.execute(
+                    &sql,
+                    params![
+                        evidence.evidence_id,
+                        agent_id,
+                        evidence.turn_id,
+                        evidence.message_id,
+                        evidence.task_id,
+                        evidence.work_item_id,
+                        created_at,
+                        &evidence.kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        &evidence.preview,
+                        &evidence.payload_json,
+                        i64::try_from(identity_incarnation)?,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "scoped owned {} update did not match its owner",
+                    evidence.table
+                );
+                ScopedRowWriteOutcome::Updated {
+                    rowid,
+                    payload_hash,
+                }
+            }
+        };
+        if changed {
+            self.bump_evidence_revisions_tx(tx, &evidence)?;
+        }
+        Ok(outcome)
     }
 
     pub fn insert_message_evidence_tx(
@@ -1086,6 +1291,682 @@ impl EvidenceWrites {
             params![i64::try_from(event_seq).ok(), &linked.id],
         )?;
         Ok(linked)
+    }
+
+    pub fn upsert_message_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        message: &MessageEnvelope,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<ScopedRowWriteOutcome> {
+        anyhow::ensure!(
+            message.agent_id == mode.agent_id(),
+            "scoped message write agent mismatch for {}",
+            message.id
+        );
+        let payload_json = serde_json::to_string(message)?;
+        let payload_hash = content_hash(&payload_json);
+        let kind = enum_string(&message.kind)?;
+        let message_seq = message.message_seq.map(|seq| seq as i64);
+        let created_at = timestamp(message.created_at);
+        if let ScopedRowWrite::UpdateOwned {
+            agent_id,
+            identity_incarnation,
+            rowid,
+        } = mode
+        {
+            let head_matches: bool = tx.query_row(
+                "SELECT payload_json IS ?2
+                        AND message_id IS ?1 AND message_seq IS ?3 AND created_at IS ?4
+                        AND kind IS ?5 AND content_hash IS ?6
+                 FROM messages
+                 WHERE evidence_id = ?1 AND agent_id = ?7
+                   AND identity_incarnation = ?8 AND input_evidence_revision > 0",
+                params![
+                    message.id,
+                    payload_json,
+                    message_seq,
+                    created_at,
+                    kind,
+                    payload_hash,
+                    agent_id,
+                    i64::try_from(identity_incarnation)?,
+                ],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(head_matches, "published message is immutable");
+            return Ok(ScopedRowWriteOutcome::Updated {
+                rowid,
+                payload_hash,
+            });
+        }
+        let changed = existing_payload != Some(payload_json.as_str());
+        if let Some(seq) = message.message_seq {
+            observe_runtime_sequence_tx(
+                tx,
+                MESSAGE_SEQUENCE_DOMAIN,
+                &agent_sequence_scope(&message.agent_id),
+                seq,
+            )?;
+        }
+        let preview = evidence_preview(&message.body);
+        let outcome = match mode {
+            ScopedRowWrite::InsertFresh { .. } => {
+                let affected = tx.execute(
+                    "INSERT INTO messages (
+                        evidence_id, agent_id, turn_id, message_id, message_seq, task_id, work_item_id,
+                        created_at, kind, content_ref, content_hash, preview, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        message.id,
+                        message.agent_id,
+                        message.turn_id,
+                        message.id,
+                        message_seq,
+                        message.task_id,
+                        message.work_item_id,
+                        created_at,
+                        kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        preview,
+                        payload_json,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "fresh scoped messages insert affected {affected} rows"
+                );
+                ScopedRowWriteOutcome::InsertedFresh {
+                    rowid: tx.last_insert_rowid(),
+                    payload_hash,
+                }
+            }
+            ScopedRowWrite::UpdateSameTxMinted {
+                agent_id,
+                expected_rowid,
+            } => {
+                let affected = tx.execute(
+                    "UPDATE messages SET
+                        turn_id = ?3,
+                        message_id = ?4,
+                        message_seq = ?5,
+                        task_id = ?6,
+                        work_item_id = ?7,
+                        created_at = ?8,
+                        kind = ?9,
+                        content_ref = ?10,
+                        content_hash = ?11,
+                        preview = ?12,
+                        payload_json = ?13
+                     WHERE evidence_id = ?1 AND agent_id = ?2 AND rowid = ?14
+                       AND identity_incarnation IS NULL AND input_evidence_revision IS NULL",
+                    params![
+                        message.id,
+                        agent_id,
+                        message.turn_id,
+                        message.id,
+                        message_seq,
+                        message.task_id,
+                        message.work_item_id,
+                        created_at,
+                        kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        preview,
+                        payload_json,
+                        expected_rowid,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "same-transaction minted messages update lost its transitional row"
+                );
+                ScopedRowWriteOutcome::Updated {
+                    rowid: expected_rowid,
+                    payload_hash,
+                }
+            }
+            ScopedRowWrite::UpdateOwned { .. } => unreachable!("handled above"),
+        };
+        if changed {
+            let assigned_turn_id = assigned_turn_id_tx(tx, &message.agent_id, &message.id)?;
+            let _ = self.revisions.bump_source_revision_tx(
+                tx,
+                SOURCE_OPERATOR,
+                &message.id,
+                &message.agent_id,
+                assigned_turn_id.as_deref(),
+                message.created_at,
+            )?;
+            if let Some(turn_id) = assigned_turn_id.as_deref() {
+                let _ = self.revisions.bump_turn_revision_tx(
+                    tx,
+                    &message.agent_id,
+                    turn_id,
+                    true,
+                    true,
+                    message.created_at,
+                )?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub fn append_message_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        message: &MessageEnvelope,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<(MessageEnvelope, bool, ScopedRowWriteOutcome)> {
+        anyhow::ensure!(
+            message.agent_id == mode.agent_id(),
+            "scoped message append agent mismatch for {}",
+            message.id
+        );
+        if let Some(payload) = existing_payload {
+            let rowid = match mode {
+                ScopedRowWrite::UpdateSameTxMinted { expected_rowid, .. } => expected_rowid,
+                ScopedRowWrite::UpdateOwned { rowid, .. } => rowid,
+                ScopedRowWrite::InsertFresh { .. } => {
+                    anyhow::bail!("existing message payload passed to InsertFresh")
+                }
+            };
+            return Ok((
+                serde_json::from_str(payload)?,
+                false,
+                ScopedRowWriteOutcome::Updated {
+                    rowid,
+                    payload_hash: content_hash(payload),
+                },
+            ));
+        }
+        let mut message = message.clone();
+        message.message_seq = Some(allocate_runtime_sequence_tx(
+            tx,
+            MESSAGE_SEQUENCE_DOMAIN,
+            &agent_sequence_scope(&message.agent_id),
+        )?);
+        let outcome = self.upsert_message_scoped_tx(tx, &message, mode, None)?;
+        Ok((
+            committed_message_tx(tx, &message.agent_id, &message.id)?,
+            true,
+            outcome,
+        ))
+    }
+
+    pub fn upsert_transcript_entry_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        entry: &TranscriptEntry,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<ScopedRowWriteOutcome> {
+        anyhow::ensure!(
+            entry.agent_id == mode.agent_id(),
+            "scoped transcript write agent mismatch for {}",
+            entry.id
+        );
+        if let Some(transcript_seq) = entry.transcript_seq {
+            observe_runtime_sequence_tx(
+                tx,
+                TRANSCRIPT_SEQUENCE_DOMAIN,
+                &agent_sequence_scope(&entry.agent_id),
+                transcript_seq,
+            )?;
+        }
+        let turn_id = entry
+            .data
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str);
+        let task_id = entry
+            .data
+            .get("task_id")
+            .and_then(serde_json::Value::as_str);
+        let work_item_id = entry
+            .data
+            .get("work_item_id")
+            .and_then(serde_json::Value::as_str);
+        let payload_json = serde_json::to_string(entry)?;
+        let changed = existing_payload != Some(payload_json.as_str());
+        let payload_hash = content_hash(&payload_json);
+        let kind = enum_string(&entry.kind)?;
+        let created_at = timestamp(entry.created_at);
+        let preview = evidence_preview(&entry.data);
+        let transcript_seq = entry.transcript_seq.map(|seq| seq as i64);
+        let outcome = match mode {
+            ScopedRowWrite::InsertFresh { .. } => {
+                let affected = tx.execute(
+                    "INSERT INTO transcript_entries (
+                        evidence_id, agent_id, turn_id, message_id, transcript_seq, task_id, work_item_id,
+                        created_at, kind, content_ref, content_hash, preview, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        entry.id,
+                        entry.agent_id,
+                        turn_id,
+                        entry.related_message_id,
+                        transcript_seq,
+                        task_id,
+                        work_item_id,
+                        created_at,
+                        kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        preview,
+                        payload_json,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "fresh scoped transcript_entries insert affected {affected} rows"
+                );
+                ScopedRowWriteOutcome::InsertedFresh {
+                    rowid: tx.last_insert_rowid(),
+                    payload_hash,
+                }
+            }
+            ScopedRowWrite::UpdateSameTxMinted {
+                agent_id,
+                expected_rowid,
+            } => {
+                let affected = tx.execute(
+                    "UPDATE transcript_entries SET
+                        turn_id = ?3,
+                        message_id = ?4,
+                        transcript_seq = ?5,
+                        task_id = ?6,
+                        work_item_id = ?7,
+                        created_at = ?8,
+                        kind = ?9,
+                        content_ref = ?10,
+                        content_hash = ?11,
+                        preview = ?12,
+                        payload_json = ?13
+                     WHERE evidence_id = ?1 AND agent_id = ?2 AND rowid = ?14
+                       AND identity_incarnation IS NULL AND input_evidence_revision IS NULL",
+                    params![
+                        entry.id,
+                        agent_id,
+                        turn_id,
+                        entry.related_message_id,
+                        transcript_seq,
+                        task_id,
+                        work_item_id,
+                        created_at,
+                        kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        preview,
+                        payload_json,
+                        expected_rowid,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "same-transaction minted transcript_entries update lost its transitional row"
+                );
+                ScopedRowWriteOutcome::Updated {
+                    rowid: expected_rowid,
+                    payload_hash,
+                }
+            }
+            ScopedRowWrite::UpdateOwned {
+                agent_id,
+                identity_incarnation,
+                rowid,
+            } => {
+                let affected = tx.execute(
+                    "UPDATE transcript_entries SET
+                        turn_id = ?3,
+                        message_id = ?4,
+                        transcript_seq = ?5,
+                        task_id = ?6,
+                        work_item_id = ?7,
+                        created_at = ?8,
+                        kind = ?9,
+                        content_ref = ?10,
+                        content_hash = ?11,
+                        preview = ?12,
+                        payload_json = ?13
+                     WHERE evidence_id = ?1 AND agent_id = ?2
+                       AND identity_incarnation = ?14 AND input_evidence_revision > 0",
+                    params![
+                        entry.id,
+                        agent_id,
+                        turn_id,
+                        entry.related_message_id,
+                        transcript_seq,
+                        task_id,
+                        work_item_id,
+                        created_at,
+                        kind,
+                        Option::<String>::None,
+                        &payload_hash,
+                        preview,
+                        payload_json,
+                        i64::try_from(identity_incarnation)?,
+                    ],
+                )?;
+                anyhow::ensure!(
+                    affected == 1,
+                    "scoped owned transcript_entries update did not match its owner"
+                );
+                ScopedRowWriteOutcome::Updated {
+                    rowid,
+                    payload_hash,
+                }
+            }
+        };
+        if changed {
+            if let Some(source_kind) = crate::conversation::transcript_activity_source(&entry.kind)
+            {
+                let _ = self.revisions.bump_source_revision_tx(
+                    tx,
+                    source_kind,
+                    &entry.id,
+                    &entry.agent_id,
+                    turn_id,
+                    entry.created_at,
+                )?;
+            }
+            if let Some(turn_id) = turn_id {
+                let _ = self.revisions.bump_turn_revision_tx(
+                    tx,
+                    &entry.agent_id,
+                    turn_id,
+                    true,
+                    true,
+                    entry.created_at,
+                )?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub fn append_transcript_entry_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        entry: &TranscriptEntry,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<(TranscriptEntry, bool, ScopedRowWriteOutcome)> {
+        anyhow::ensure!(
+            entry.agent_id == mode.agent_id(),
+            "scoped transcript append agent mismatch for {}",
+            entry.id
+        );
+        if let Some(payload) = existing_payload {
+            let rowid = match mode {
+                ScopedRowWrite::UpdateSameTxMinted { expected_rowid, .. } => expected_rowid,
+                ScopedRowWrite::UpdateOwned { rowid, .. } => rowid,
+                ScopedRowWrite::InsertFresh { .. } => {
+                    anyhow::bail!("existing transcript payload passed to InsertFresh")
+                }
+            };
+            return Ok((
+                serde_json::from_str(payload)?,
+                false,
+                ScopedRowWriteOutcome::Updated {
+                    rowid,
+                    payload_hash: content_hash(payload),
+                },
+            ));
+        }
+        let mut entry = entry.clone();
+        entry.transcript_seq = Some(allocate_runtime_sequence_tx(
+            tx,
+            TRANSCRIPT_SEQUENCE_DOMAIN,
+            &agent_sequence_scope(&entry.agent_id),
+        )?);
+        let outcome = self.upsert_transcript_entry_scoped_tx(tx, &entry, mode, None)?;
+        Ok((
+            committed_transcript_tx(tx, &entry.agent_id, &entry.id)?,
+            true,
+            outcome,
+        ))
+    }
+
+    pub fn insert_tool_evidence_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        record: &ToolExecutionRecord,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<ScopedRowWriteOutcome> {
+        self.insert_evidence_scoped_tx(
+            tx,
+            EvidenceInsert {
+                table: EvidenceKind::ToolExecution.table_name(),
+                evidence_id: &record.id,
+                agent_id: &record.agent_id,
+                turn_id: record.turn_id.as_deref(),
+                message_id: None,
+                task_id: None,
+                work_item_id: record.work_item_id.as_deref(),
+                created_at: record.created_at,
+                kind: record.tool_name.clone(),
+                preview: Some(truncate_evidence_string(&record.summary)),
+                payload_json: full_payload_json(record)?,
+            },
+            mode,
+            existing_payload,
+        )
+    }
+
+    pub fn insert_brief_evidence_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        brief: &BriefRecord,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<ScopedRowWriteOutcome> {
+        anyhow::ensure!(
+            brief.agent_id == mode.agent_id(),
+            "scoped brief write agent mismatch for {}",
+            brief.id
+        );
+        if let Some(payload_json) = existing_payload {
+            let existing: BriefRecord = serde_json::from_str(payload_json)?;
+            anyhow::ensure!(
+                existing == *brief,
+                "conflicting brief content for evidence_id {}",
+                brief.id
+            );
+            let rowid = match mode {
+                ScopedRowWrite::UpdateSameTxMinted { expected_rowid, .. } => expected_rowid,
+                ScopedRowWrite::UpdateOwned { rowid, .. } => rowid,
+                ScopedRowWrite::InsertFresh { .. } => {
+                    anyhow::bail!("existing brief payload passed to InsertFresh")
+                }
+            };
+            return Ok(ScopedRowWriteOutcome::Updated {
+                rowid,
+                payload_hash: content_hash(payload_json),
+            });
+        }
+        self.insert_evidence_scoped_tx(
+            tx,
+            EvidenceInsert {
+                table: EvidenceKind::Brief.table_name(),
+                evidence_id: &brief.id,
+                agent_id: &brief.agent_id,
+                turn_id: brief.turn_id.as_deref(),
+                message_id: brief.related_message_id.as_deref(),
+                task_id: brief.related_task_id.as_deref(),
+                work_item_id: brief.work_item_id.as_deref(),
+                created_at: brief.created_at,
+                kind: enum_string(&brief.kind)?,
+                preview: Some(truncate_evidence_string(&brief.text)),
+                payload_json: full_payload_json(brief)?,
+            },
+            mode,
+            None,
+        )
+    }
+
+    pub fn upsert_brief_with_created_event_seq_scoped_tx(
+        &self,
+        tx: &Transaction<'_>,
+        brief: &BriefRecord,
+        event_seq: u64,
+        mode: ScopedRowWrite<'_>,
+        existing_payload: Option<&str>,
+    ) -> Result<(BriefRecord, ScopedRowWriteOutcome)> {
+        anyhow::ensure!(
+            brief.agent_id == mode.agent_id(),
+            "scoped brief linkage write agent mismatch for {}",
+            brief.id
+        );
+        if let Some(payload_json) = existing_payload {
+            let rowid = match mode {
+                ScopedRowWrite::UpdateSameTxMinted { expected_rowid, .. } => expected_rowid,
+                ScopedRowWrite::UpdateOwned { rowid, .. } => rowid,
+                ScopedRowWrite::InsertFresh { .. } => {
+                    anyhow::bail!("existing brief payload passed to InsertFresh")
+                }
+            };
+            let mut existing: BriefRecord = serde_json::from_str(payload_json)?;
+            let stored_linkage = existing.created_event_seq;
+            let mut incoming = brief.clone();
+            incoming.created_event_seq = None;
+            existing.created_event_seq = None;
+            anyhow::ensure!(
+                existing == incoming,
+                "conflicting brief content for evidence_id {}",
+                brief.id
+            );
+            if stored_linkage == Some(event_seq) {
+                existing.created_event_seq = stored_linkage;
+                return Ok((
+                    existing,
+                    ScopedRowWriteOutcome::Updated {
+                        rowid,
+                        payload_hash: content_hash(payload_json),
+                    },
+                ));
+            }
+            anyhow::ensure!(
+                stored_linkage.is_none(),
+                "brief {} already linked to created_event_seq {}, refusing relink to {}",
+                brief.id,
+                stored_linkage.unwrap_or_default(),
+                event_seq
+            );
+            existing.created_event_seq = Some(event_seq);
+            let payload = full_payload_json(&existing)?;
+            let payload_hash = content_hash(&payload);
+            let affected = match mode {
+                ScopedRowWrite::UpdateSameTxMinted {
+                    agent_id,
+                    expected_rowid,
+                } => tx.execute(
+                    "UPDATE briefs SET payload_json = ?1, created_event_seq = ?2, content_hash = ?4
+                     WHERE evidence_id = ?3 AND agent_id = ?5 AND rowid = ?6
+                       AND identity_incarnation IS NULL AND input_evidence_revision IS NULL",
+                    params![
+                        &payload,
+                        i64::try_from(event_seq).ok(),
+                        &brief.id,
+                        &payload_hash,
+                        agent_id,
+                        expected_rowid,
+                    ],
+                )?,
+                ScopedRowWrite::UpdateOwned {
+                    agent_id,
+                    identity_incarnation,
+                    ..
+                } => tx.execute(
+                    "UPDATE briefs SET payload_json = ?1, created_event_seq = ?2, content_hash = ?4
+                     WHERE evidence_id = ?3 AND agent_id = ?5
+                       AND identity_incarnation = ?6 AND input_evidence_revision > 0",
+                    params![
+                        &payload,
+                        i64::try_from(event_seq).ok(),
+                        &brief.id,
+                        &payload_hash,
+                        agent_id,
+                        i64::try_from(identity_incarnation)?,
+                    ],
+                )?,
+                ScopedRowWrite::InsertFresh { .. } => unreachable!(),
+            };
+            anyhow::ensure!(
+                affected == 1,
+                "scoped brief linkage update did not match its expected row"
+            );
+            if let Some(turn_id) = existing.turn_id.as_deref() {
+                let _ = self.revisions.bump_turn_revision_tx(
+                    tx,
+                    &existing.agent_id,
+                    turn_id,
+                    true,
+                    false,
+                    existing.created_at,
+                )?;
+            }
+            return Ok((
+                existing,
+                ScopedRowWriteOutcome::Updated {
+                    rowid,
+                    payload_hash,
+                },
+            ));
+        }
+
+        let mut linked = brief.clone();
+        linked.created_event_seq = Some(event_seq);
+        let payload = full_payload_json(&linked)?;
+        let payload_hash = content_hash(&payload);
+        let preview = Some(truncate_evidence_string(&linked.text));
+        let kind = enum_string(&linked.kind)?;
+        let created_at = timestamp(linked.created_at);
+        let affected = tx.execute(
+            "INSERT INTO briefs (
+                evidence_id, agent_id, turn_id, message_id, task_id, work_item_id,
+                created_at, created_event_seq, kind, content_ref, content_hash, preview, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                &linked.id,
+                &linked.agent_id,
+                linked.turn_id.as_deref(),
+                linked.related_message_id.as_deref(),
+                linked.related_task_id.as_deref(),
+                linked.work_item_id.as_deref(),
+                created_at,
+                i64::try_from(event_seq).ok(),
+                kind,
+                Option::<String>::None,
+                &payload_hash,
+                preview,
+                &payload,
+            ],
+        )?;
+        anyhow::ensure!(
+            affected == 1,
+            "fresh scoped linked brief insert affected {affected} rows"
+        );
+        let rowid = tx.last_insert_rowid();
+        if let Some(turn_id) = linked.turn_id.as_deref() {
+            let _ = self.revisions.bump_turn_revision_tx(
+                tx,
+                &linked.agent_id,
+                turn_id,
+                true,
+                false,
+                linked.created_at,
+            )?;
+        }
+        Ok((
+            linked,
+            ScopedRowWriteOutcome::InsertedFresh {
+                rowid,
+                payload_hash,
+            },
+        ))
     }
 
     pub fn insert_delivery_summary_evidence_tx(

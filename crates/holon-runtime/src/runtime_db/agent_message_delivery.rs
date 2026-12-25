@@ -41,9 +41,11 @@ pub(crate) use holon_storage::agent_message_delivery::{
 };
 
 mod replies;
+#[cfg(test)]
+pub(crate) use replies::prepare_final_brief_reply_tx;
 pub(crate) use replies::{
-    commit_final_brief_reply_tx, prepare_final_brief_reply_tx, validate_message_wait_terminal_tx,
-    MessageWaitOutcome, MessageWaitReply,
+    commit_final_brief_reply_tx, prepare_final_brief_reply_scoped_tx,
+    validate_message_wait_terminal_tx, MessageWaitOutcome, MessageWaitReply,
 };
 
 mod chains;

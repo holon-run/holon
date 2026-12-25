@@ -17,11 +17,14 @@ use crate::diagnostics::StorageDiagnostics;
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
+#[cfg(test)]
+use crate::connection::open_connection;
 #[cfg(target_os = "linux")]
 use crate::connection::RuntimeDbSidecarGuard;
 use crate::connection::{
-    ensure_runtime_db_sidecars_are_consistent, is_retryable_transaction_error,
-    next_runtime_db_retry_delay, open_connection, run_transaction_on_connection_with_readers,
+    ensure_runtime_db_sidecars_are_consistent_for_canonical, is_retryable_transaction_error,
+    next_runtime_db_retry_delay, open_existing_writer_peer_connection,
+    resolve_runtime_db_canonical_path, run_transaction_on_connection_with_readers,
     ActiveReaderLeaseSnapshot,
 };
 use crate::persistence::{mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase};
@@ -47,10 +50,16 @@ pub struct RuntimeDbWriterState {
     database_identity: RuntimeDbFileIdentity,
     pub(crate) queue: Arc<RuntimeDbWriteQueue>,
     #[cfg(target_os = "linux")]
-    pub(crate) sidecar_guard: Mutex<Option<RuntimeDbSidecarGuard>>,
+    pub(crate) sidecar_guard: RwLock<Option<RuntimeDbSidecarGuard>>,
+    protection_state: std::sync::atomic::AtomicU8,
     protection: Mutex<RuntimeDbProtectionStatus>,
     reader_pools: Mutex<Vec<Weak<super::reader_pool::ReaderPoolControl>>>,
 }
+
+const PROTECTION_STATE_STARTING: u8 = 0;
+const PROTECTION_STATE_UNSUPPORTED: u8 = 1;
+const PROTECTION_STATE_PROTECTED: u8 = 2;
+const PROTECTION_STATE_QUARANTINED: u8 = 3;
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +356,7 @@ impl RuntimeDbWriter {
         connection: Connection,
         diagnostics: &'static StorageDiagnostics,
     ) -> Result<Self> {
+        let bound_path = resolve_runtime_db_canonical_path(&path)?;
         // Connection-local page cache budget applies immediately without writing
         // page 1 before `configure_new_database_auto_vacuum` can run on fresh DBs.
         connection.pragma_update(
@@ -355,8 +365,22 @@ impl RuntimeDbWriter {
             crate::connection::RUNTIME_DB_WRITER_CACHE_SIZE_KIB,
         )?;
         #[cfg(unix)]
-        let database_identity = RuntimeDbFileIdentity::bind(&path, &connection)?;
-        let queue = runtime_db_write_queue(&path)?;
+        let database_identity = RuntimeDbFileIdentity::bind(&bound_path, &connection)?;
+        #[cfg(unix)]
+        if let Some(opened) = connection.path().filter(|opened| !opened.is_empty()) {
+            if Path::new(opened) != bound_path {
+                return Err(RuntimeDbProtectionError::new(
+                    &bound_path,
+                    format!(
+                        "runtime db writer connection path {} differs from bound canonical path {}",
+                        opened,
+                        bound_path.display()
+                    ),
+                )
+                .into());
+            }
+        }
+        let queue = runtime_db_write_queue(&bound_path)?;
         queue
             .activity_seq_head
             .store(UNSEEDED_ACTIVITY_SEQ, Ordering::Release);
@@ -365,7 +389,7 @@ impl RuntimeDbWriter {
             database_identity,
         )?;
         let state = Arc::new(RuntimeDbWriterState {
-            path,
+            path: bound_path,
             connection: Mutex::new(connection),
             diagnostics,
             workspace_context,
@@ -373,7 +397,8 @@ impl RuntimeDbWriter {
             database_identity,
             queue,
             #[cfg(target_os = "linux")]
-            sidecar_guard: Mutex::new(None),
+            sidecar_guard: RwLock::new(None),
+            protection_state: std::sync::atomic::AtomicU8::new(PROTECTION_STATE_STARTING),
             protection: Mutex::new(RuntimeDbProtectionStatus {
                 state: RuntimeDbProtectionState::Starting,
                 evidence: None,
@@ -470,6 +495,10 @@ impl RuntimeDbWriter {
 
     pub fn state(&self) -> &Arc<RuntimeDbWriterState> {
         &self.state
+    }
+
+    pub fn bound_path(&self) -> &Path {
+        &self.state.path
     }
 
     pub fn active_reader_lease_snapshot(&self) -> ActiveReaderLeaseSnapshot {
@@ -685,26 +714,51 @@ impl RuntimeDbWriterState {
     }
 
     fn activate_sidecar_protection(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            let guard = RuntimeDbSidecarGuard::acquire(&self.path)?;
-            ensure_runtime_db_sidecars_are_consistent(&self.path, self.diagnostics)?;
-            let mut slot = self
-                .sidecar_guard
-                .lock()
-                .map_err(|_| anyhow!("runtime db sidecar guard mutex poisoned"))?;
-            *slot = Some(guard);
+        if self.protection_state.load(Ordering::Acquire) == PROTECTION_STATE_QUARANTINED {
+            return Err(self.quarantined_error());
         }
+        #[cfg(target_os = "linux")]
+        let guard = {
+            let guard = RuntimeDbSidecarGuard::acquire_bound(self.path.clone())?;
+            guard.ensure_consistent(self.diagnostics)?;
+            guard
+        };
         let mut protection = self
             .protection
             .lock()
             .map_err(|_| anyhow!("runtime db protection mutex poisoned"))?;
-        protection.state = if cfg!(target_os = "linux") {
-            RuntimeDbProtectionState::Protected
+        if protection.state == RuntimeDbProtectionState::Quarantined {
+            return Err(RuntimeDbProtectionError::new(
+                &self.path,
+                protection
+                    .evidence
+                    .clone()
+                    .unwrap_or_else(|| "sidecar protection was lost".into()),
+            )
+            .into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut slot = self
+                .sidecar_guard
+                .write()
+                .map_err(|_| anyhow!("runtime db sidecar guard lock poisoned"))?;
+            *slot = Some(guard);
+        }
+        let (next_state, next_atomic) = if cfg!(target_os = "linux") {
+            (
+                RuntimeDbProtectionState::Protected,
+                PROTECTION_STATE_PROTECTED,
+            )
         } else {
-            RuntimeDbProtectionState::Unsupported
+            (
+                RuntimeDbProtectionState::Unsupported,
+                PROTECTION_STATE_UNSUPPORTED,
+            )
         };
+        protection.state = next_state;
         protection.evidence = None;
+        self.protection_state.store(next_atomic, Ordering::Release);
         Ok(())
     }
 
@@ -718,28 +772,56 @@ impl RuntimeDbWriterState {
             })
     }
 
-    pub(crate) fn ensure_protected(&self) -> Result<()> {
+    fn quarantined_error(&self) -> anyhow::Error {
         let status = self.protection_status();
-        match status.state {
-            RuntimeDbProtectionState::Quarantined => {
-                return Err(RuntimeDbProtectionError::new(
-                    &self.path,
-                    status
-                        .evidence
-                        .unwrap_or_else(|| "sidecar protection was lost".into()),
-                )
-                .into());
-            }
-            _ => {}
+        RuntimeDbProtectionError::new(
+            &self.path,
+            status
+                .evidence
+                .unwrap_or_else(|| "sidecar protection was lost".into()),
+        )
+        .into()
+    }
+
+    /// Lock-free atomic check rejecting already-quarantined instances without
+    /// repeating filesystem syscalls at intermediate pool handoff boundaries.
+    pub(crate) fn ensure_not_quarantined(&self) -> Result<()> {
+        if self.protection_state.load(Ordering::Acquire) == PROTECTION_STATE_QUARANTINED {
+            return Err(self.quarantined_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_protected(&self) -> Result<()> {
+        let state = self.protection_state.load(Ordering::Acquire);
+        if state == PROTECTION_STATE_QUARANTINED {
+            return Err(self.quarantined_error());
         }
         #[cfg(unix)]
         if let Err(error) = self.database_identity.ensure_matches(&self.path) {
             return Err(self.quarantine(error));
         }
-        if status.state != RuntimeDbProtectionState::Protected {
+        if state != PROTECTION_STATE_PROTECTED {
             return Ok(());
         }
-        if let Err(error) = ensure_runtime_db_sidecars_are_consistent(&self.path, self.diagnostics)
+        #[cfg(target_os = "linux")]
+        {
+            let check = match self.sidecar_guard.read() {
+                Ok(guard) => match guard.as_ref() {
+                    Some(guard) => guard.ensure_consistent(self.diagnostics),
+                    None => Err(anyhow!(
+                        "runtime db sidecar protection is active without a bound guard"
+                    )),
+                },
+                Err(_) => Err(anyhow!("runtime db sidecar guard lock poisoned")),
+            };
+            if let Err(error) = check {
+                return Err(self.quarantine(error));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Err(error) =
+            ensure_runtime_db_sidecars_are_consistent_for_canonical(&self.path, self.diagnostics)
         {
             return Err(self.quarantine(error));
         }
@@ -754,7 +836,11 @@ impl RuntimeDbWriterState {
             .unwrap_or_else(|| RuntimeDbProtectionError::new(&self.path, format!("{error:#}")));
         let mut protection = match self.protection.lock() {
             Ok(protection) => protection,
-            Err(_) => return incident.into(),
+            Err(_) => {
+                self.protection_state
+                    .store(PROTECTION_STATE_QUARANTINED, Ordering::Release);
+                return incident.into();
+            }
         };
         if protection.state != RuntimeDbProtectionState::Quarantined {
             tracing::error!(
@@ -764,6 +850,8 @@ impl RuntimeDbWriterState {
             );
             protection.state = RuntimeDbProtectionState::Quarantined;
             protection.evidence = Some(incident.evidence().to_string());
+            self.protection_state
+                .store(PROTECTION_STATE_QUARANTINED, Ordering::Release);
         }
         RuntimeDbProtectionError::new(
             &self.path,
@@ -775,9 +863,23 @@ impl RuntimeDbWriterState {
         .into()
     }
 
-    pub(crate) fn open_connection(&self) -> Result<Connection> {
+    fn check_sidecars_for_peer_open(&self) -> Result<()> {
+        let state = self.protection_state.load(Ordering::Acquire);
         self.ensure_protected()?;
-        open_connection(&self.path, self.diagnostics).map_err(|error| {
+        #[cfg(target_os = "linux")]
+        if state != PROTECTION_STATE_PROTECTED {
+            ensure_runtime_db_sidecars_are_consistent_for_canonical(&self.path, self.diagnostics)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = state;
+        Ok(())
+    }
+
+    pub(crate) fn open_connection(&self) -> Result<Connection> {
+        open_existing_writer_peer_connection(&self.path, self.diagnostics, || {
+            self.check_sidecars_for_peer_open()
+        })
+        .map_err(|error| {
             if error
                 .chain()
                 .any(|source| source.is::<RuntimeDbProtectionError>())
@@ -1333,8 +1435,8 @@ impl RuntimeDbWriterState {
     }
 }
 
-fn runtime_db_write_queue(path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
-    let key = runtime_db_write_queue_key(path);
+fn runtime_db_write_queue(bound_canonical_path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
+    let key = bound_canonical_path.to_path_buf();
     let queues = RUNTIME_DB_WRITE_QUEUES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut queues = queues
         .lock()
@@ -1350,19 +1452,6 @@ fn runtime_db_write_queue(path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
             workspace_context: Mutex::default(),
         })
     })))
-}
-
-fn runtime_db_write_queue_key(path: &Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return canonical;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(file_name)) => parent
-            .canonicalize()
-            .map(|parent| parent.join(file_name))
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
-    }
 }
 
 #[cfg(test)]

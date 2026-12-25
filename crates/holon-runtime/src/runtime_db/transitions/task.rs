@@ -164,7 +164,7 @@ impl RuntimeTransitionRepository<'_> {
         );
         self.validate_input_scope_tx(tx, &command.agent_id)?;
         for record in &command.message_evidence {
-            self.validate_input_key_tx(
+            self.validate_cleanup_input_key_tx(
                 tx,
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
                 &record.id,
@@ -234,6 +234,7 @@ impl RuntimeTransitionRepository<'_> {
         )?;
         inject_fault(command.fault, TransitionFaultPoint::AfterValidation)?;
 
+        let mut writer = self.scoped_input_writer(tx);
         let mut trigger_wait_and_enqueue = if let Some(queue_entry) = command.queue_entry.as_ref() {
             let [message] = command.message_evidence.as_slice() else {
                 bail!(
@@ -242,8 +243,14 @@ impl RuntimeTransitionRepository<'_> {
                         );
             };
             Some(match prepared_at {
-                Some(at) => trigger_wait_and_enqueue_at_tx(tx, message, queue_entry, at)?,
-                None => trigger_wait_and_enqueue_tx(tx, message, queue_entry)?,
+                Some(at) => trigger_wait_and_enqueue_scoped_at_tx(
+                    tx,
+                    &mut writer,
+                    message,
+                    queue_entry,
+                    at,
+                )?,
+                None => trigger_wait_and_enqueue_scoped_tx(tx, &mut writer, message, queue_entry)?,
             })
         } else {
             None
@@ -388,7 +395,7 @@ impl RuntimeTransitionRepository<'_> {
             let _ = &result.outcome;
         } else {
             for message in &command.message_evidence {
-                let (message, inserted) = append_message_tx(tx, message)?;
+                let (message, inserted) = writer.append_message(tx, message)?;
                 if inserted {
                     applied = true;
                     message_index_changes.push(RuntimeIndexChange::for_message(&message));
@@ -443,10 +450,9 @@ impl RuntimeTransitionRepository<'_> {
 
         let mut index_changes = command.index_changes.clone();
         index_changes.extend(message_index_changes);
-        let mut value = finish_transition_with_cleanup_tx(
+        let mut value = finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             applied,
             &command.agent_id,
             &command.audit_events,

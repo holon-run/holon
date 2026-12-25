@@ -7,18 +7,22 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
 #[cfg(test)]
-use super::evidence::{append_message_tx, committed_message_tx, CommittedTurnRecord};
 use super::{
     evidence::{
-        append_brief_with_created_event_tx, append_transcript_entry_tx, committed_tool_tx,
-        committed_transcript_tx, insert_runtime_index_changes_tx, insert_tool_evidence_tx,
-        upsert_transcript_entry_tx, BriefCreatedCommit,
+        append_message_tx, append_transcript_entry_tx, committed_message_tx, CommittedTurnRecord,
     },
-    input_evidence_snapshot::{
-        validate_existing_input_evidence_tx, CanonicalInputEvidence as Fact,
+    input_evidence_snapshot::validate_existing_input_evidence_tx,
+    repositories::upsert_turn_record_tx,
+};
+use super::{
+    evidence::{
+        committed_tool_tx, committed_transcript_tx, insert_runtime_index_changes_tx,
+        BriefCreatedCommit,
     },
+    input_evidence_snapshot::CanonicalInputEvidence as Fact,
     input_evidence_writes::{
-        acknowledge_input_evidence_tx, validate_input_evidence_scope_tx, InputEvidenceCommit,
+        acknowledge_input_evidence_with_mint_tx, validate_input_evidence_scope_tx,
+        InputEvidenceCommit,
     },
     input_mutation_receipts::{
         canonical_command_digest, insert_input_mutation_receipt_tx,
@@ -26,8 +30,9 @@ use super::{
         InputMutationFamily, InputMutationOutcome, InputMutationResult, InputMutationScopeOutcome,
         PreparedInputMutation,
     },
-    repositories::{committed_turn_record_tx, upsert_turn_record_tx},
+    repositories::committed_turn_record_tx,
     retention::{RuntimeDbRetentionPolicy, ScopedRuntimeDbRetentionCommit},
+    scoped_input_writes::ScopedInputWriter,
     transitions::InputMutationExecution,
     write_queue::RuntimeDbWriteContext,
     EvidenceRepository, RuntimeDb, RuntimeIndexChange,
@@ -1000,7 +1005,6 @@ impl EvidenceRepository<'_> {
                 } else {
                     None
                 };
-            validate_existing_input_evidence_tx(tx, scope, &InputEvidenceKey::new(family, id))?;
             let before = if tool_result || begins_external_command {
                 None
             } else {
@@ -1018,6 +1022,7 @@ impl EvidenceRepository<'_> {
             let tool_business_phase =
                 holon_storage::write_callback_phases::WriteCallbackPhase::ToolBusiness
                     .start(phase_recorder);
+            let mut writer = ScopedInputWriter::new(tx, Some(scope), None);
             let (record, fact, actual_seq, created_event_seq, mut audit_events) = match prepared
                 .command
                 .as_ref()
@@ -1027,7 +1032,7 @@ impl EvidenceRepository<'_> {
                     record,
                     index_changes,
                 } => {
-                    let (_, inserted) = append_message_tx(tx, record)?;
+                    let (_, inserted) = writer.append_message(tx, record)?;
                     if inserted {
                         insert_runtime_index_changes_tx(tx, index_changes)?;
                     }
@@ -1043,7 +1048,7 @@ impl EvidenceRepository<'_> {
                 }
                 #[cfg(test)]
                 EvidenceCommand::Turn { record } => {
-                    upsert_turn_record_tx(tx, record)?;
+                    writer.upsert_turn_record(tx, record)?;
                     let actual = committed_turn_record_tx(tx, agent, id)?;
                     let fact = Fact::Turn(actual.record.clone());
                     (
@@ -1074,7 +1079,7 @@ impl EvidenceRepository<'_> {
                             |row| row.get(0),
                         )?;
                     ensure!(current, "Turn barrier is no longer current");
-                    upsert_turn_record_tx(tx, record)?;
+                    writer.upsert_turn_record(tx, record)?;
                     let actual = committed_turn_record_tx(tx, agent, id)?;
                     (
                         PreparedEvidenceValue::TurnBarrierDone,
@@ -1085,7 +1090,7 @@ impl EvidenceRepository<'_> {
                     )
                 }
                 EvidenceCommand::Transcript { record } => {
-                    let (prior, inserted) = append_transcript_entry_tx(tx, record)?;
+                    let (prior, inserted) = writer.append_transcript_entry(tx, record)?;
                     // ACP streams one round, then settles that same round.
                     // Other transcript appends keep their insert-once contract.
                     if !inserted
@@ -1100,7 +1105,7 @@ impl EvidenceRepository<'_> {
                             transcript_seq: prior.transcript_seq,
                             ..record.clone()
                         };
-                        upsert_transcript_entry_tx(tx, &updated)?;
+                        writer.upsert_transcript_entry(tx, &updated)?;
                     }
                     let actual = committed_transcript_tx(tx, agent, id)?;
                     let seq = actual.transcript_seq;
@@ -1131,7 +1136,7 @@ impl EvidenceRepository<'_> {
                             tool_result,
                         )?;
                     }
-                    insert_tool_evidence_tx(tx, record)?;
+                    writer.insert_tool_evidence(tx, record)?;
                     insert_runtime_index_changes_tx(tx, index_changes)?;
                     let actual = committed_tool_tx(tx, agent, id)?;
                     (
@@ -1147,7 +1152,7 @@ impl EvidenceRepository<'_> {
                     event,
                     index_changes,
                 } => {
-                    let actual = append_brief_with_created_event_tx(
+                    let actual = writer.append_brief_with_created_event(
                         tx,
                         Some(agent),
                         record,
@@ -1176,11 +1181,6 @@ impl EvidenceRepository<'_> {
                 audit_events.push(actual);
                 if let Some(barrier) = barrier {
                     let turn_id = &barrier.record.turn_id;
-                    validate_existing_input_evidence_tx(
-                        tx,
-                        scope,
-                        &InputEvidenceKey::new(Family::Turn, turn_id),
-                    )?;
                     let prior = committed_turn_record_tx(tx, agent, turn_id)?;
                     ensure!(
                         prior.record.terminal.is_none()
@@ -1193,7 +1193,7 @@ impl EvidenceRepository<'_> {
                         |row| row.get(0),
                     )?;
                     ensure!(current, "Tool result Turn barrier is no longer current");
-                    upsert_turn_record_tx(tx, &barrier.record)?;
+                    writer.upsert_turn_record(tx, &barrier.record)?;
                     facts.push(Fact::Turn(
                         committed_turn_record_tx(tx, agent, turn_id)?.record,
                     ));
@@ -1209,7 +1209,13 @@ impl EvidenceRepository<'_> {
                     .start(phase_recorder);
             // Original acknowledgement closes qualification and actual Message
             // count before the receipt. These are never reconstructed late.
-            let mut value = acknowledge_input_evidence_tx(tx, scope, record, &facts)?;
+            let mut value = acknowledge_input_evidence_with_mint_tx(
+                tx,
+                scope,
+                record,
+                &facts,
+                writer.mint_mut(),
+            )?;
             if tool_result {
                 value.record = PreparedEvidenceValue::ToolResult(
                     super::transitions::AuditEventAck::clone_batch(&audit_events)?,

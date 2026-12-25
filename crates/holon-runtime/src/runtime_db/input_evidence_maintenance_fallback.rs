@@ -157,6 +157,7 @@ impl PreparedFallbackInputs {
                     &scope,
                     &records,
                     Some(&proof),
+                    None,
                     InputWrite::Exact,
                 )?;
             }

@@ -9,8 +9,8 @@ use crate::{
         CommittedInputEvidenceDelta, InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
     },
     runtime_db::input_evidence_snapshot::{
-        register_committed_input_evidence_tx, replay_committed_input_append_tx,
-        CanonicalInputEvidence,
+        register_committed_input_evidence_tx, register_committed_input_evidence_with_mint_tx,
+        replay_committed_input_append_tx, CanonicalInputEvidence,
     },
     types::{AgentIdentityRecord, AgentRegistryStatus},
 };
@@ -95,15 +95,34 @@ pub(crate) fn acknowledge_input_evidence_tx<T>(
     ))
 }
 
-pub(super) fn acknowledge_input_append_tx<T>(
+pub(crate) fn acknowledge_input_evidence_with_mint_tx<T>(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    record: T,
+    facts: &[CanonicalInputEvidence],
+    mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
+) -> Result<InputEvidenceCommit<T>> {
+    Ok(input_evidence_commit(
+        record,
+        register_committed_input_evidence_with_mint_tx(tx, scope, facts, mint)?,
+    ))
+}
+
+pub(super) fn acknowledge_input_append_with_mint_tx<T>(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     record: T,
     fact: CanonicalInputEvidence,
     inserted: bool,
+    mint: Option<&mut super::scoped_input_writes::ScopedInputWriteMint<'_, '_>>,
 ) -> Result<InputEvidenceCommit<T>> {
     let delta = if inserted {
-        register_committed_input_evidence_tx(tx, scope, std::slice::from_ref(&fact))?
+        register_committed_input_evidence_with_mint_tx(
+            tx,
+            scope,
+            std::slice::from_ref(&fact),
+            mint,
+        )?
     } else {
         replay_committed_input_append_tx(tx, scope, &fact)?
     };

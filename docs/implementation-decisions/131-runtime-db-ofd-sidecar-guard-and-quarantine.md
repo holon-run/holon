@@ -28,6 +28,18 @@ prevent normal checkpoint progress.
 
 ## Preserved boundary
 
+A `RuntimeDbWriter` resolves and binds the canonical database path once when the
+instance opens. Live runtime DB path redirection (for example retargeting a
+symlink while the service is running) is unsupported: the writer connection,
+main-file `(dev, inode)` identity, OFD sidecar guard, `-wal`/`-shm` sidecar
+checks, and all peer/pooled reader connections opened later in that instance's
+lifecycle use the bound canonical path uniformly, and switching paths requires
+stopping and restarting to rebind. Each bound OFD guard caches verified
+`-wal`/`-shm` `(dev, inode)` identities for its own protection lifecycle and
+falls back to the `/proc/self/fd` scan whenever sidecar identities change or
+disappear, without hot-path alias re-canonicalization or process-global cache
+lock contention.
+
 The guard is acquired only after migrations and other startup work that may
 need an exclusive database lock. The writer connection is dropped before the
 guard field, so shutdown releases SQLite state before releasing the independent

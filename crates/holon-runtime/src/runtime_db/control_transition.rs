@@ -1382,11 +1382,6 @@ impl RuntimeDb {
                 return Err(RuntimeStateTransitionConflict::concurrent_mutation("control_targets", &command.key.agent_id).into());
             }
             validate_source_tx(tx, command)?;
-            for turn in &command.interrupted_turns {
-                    super::input_evidence_snapshot::validate_existing_input_evidence_tx(tx,&crate::runtime::resident_input_evidence::InputEvidenceScope { agent_id: command.key.agent_id.clone(), identity_incarnation: command.key.identity_incarnation },
-                        &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                            crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,&turn.turn_id))?;
-            }
             for result in &command.task_results {
                 ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE evidence_id = ?1)",
                     [&result.message.id], |row| row.get::<_, bool>(0))?,
@@ -1454,6 +1449,7 @@ impl RuntimeDb {
                 current
             } else { None };
             #[cfg(test)] inject_fault(command, ControlFaultPoint::AfterValidation)?;
+            let mut scoped_writer = super::scoped_input_writes::ScopedInputWriter::new(tx, Some(&input_scope), None);
             let mut wait_condition_writes = WaitConditionWrites::default();
             let mut result_messages = Vec::new();
             let mut message_index_changes = Vec::new();
@@ -1466,7 +1462,9 @@ impl RuntimeDb {
                     status: QueueEntryStatus::Queued, created_at: result.message.created_at,
                     updated_at: command.prepared_at };
                 // Keep exact wake/rejoin admission and result evidence together.
-                let admission = trigger_wait_and_enqueue_at_tx(tx, &result.message, &queued, command.prepared_at)?;
+                let admission = super::transitions::trigger_wait_and_enqueue_scoped_at_tx(
+                    tx, &mut scoped_writer, &result.message, &queued, command.prepared_at,
+                )?;
                 ensure!(admission.message_inserted && admission.queue_applied,
                     "Stop TaskResult admission was not exact/new");
                 message_index_changes.push(RuntimeIndexChange::for_message(&admission.message));
@@ -1544,7 +1542,7 @@ impl RuntimeDb {
                     record.released_at = Some(command.prepared_at); upsert_workspace_occupancy_tx(tx, record)?;
                 }
                 for turn in &command.interrupted_turns {
-                    upsert_turn_record_tx(tx, turn)?;
+                    scoped_writer.upsert_turn_record(tx, turn)?;
                 }
             }
             let (_, mut input_delta) = execution_protocol_repository::persist_execution_commands_with_input_facts_tx(tx, prepared_execution, Some(&input_scope))?;
@@ -1579,7 +1577,9 @@ impl RuntimeDb {
                 )?.record;
                 input_facts.push(super::input_evidence_snapshot::CanonicalInputEvidence::Turn(actual));
             }
-            let evidence_delta = super::input_evidence_snapshot::register_committed_input_evidence_tx(tx, &input_scope, &input_facts)?;
+            let evidence_delta = super::input_evidence_snapshot::register_committed_input_evidence_with_mint_tx(
+                tx, &input_scope, &input_facts, scoped_writer.mint_mut(),
+            )?;
             super::input_evidence_writes::merge_input_evidence_delta(&mut input_delta,evidence_delta)?;
             let task_facts = task_writes.map(|writes|
                 writes.finish(tx, &persisted, task_request.expect("Task request retained").1)
