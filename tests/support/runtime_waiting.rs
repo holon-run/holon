@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use holon::{
@@ -1259,13 +1259,41 @@ pub async fn timer_tick_wakes_sleeping_session() -> Result<()> {
 pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()> {
     let provider = Arc::new(WakeHintProvider::new());
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
-    let runtime = host.default_runtime().await?;
+    // Settle startup bootstrap and initial context resources before enqueuing
+    // so the test does not race startup recovery under concurrent test load.
+    let runtime = host
+        .default_runtime_bootstrapped_observed(None)
+        .await
+        .context("default runtime bootstrap failed")?;
+    runtime.await_initial_resources().await;
 
     runtime
         .enqueue(admitted_operator_prompt("default", "do the first turn"))
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "enqueue first turn failed (accepts_execution_admission={}, last_runtime_failure={:?})",
+                runtime.accepts_execution_admission(),
+                runtime
+                    .storage()
+                    .read_agent()
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.last_runtime_failure)
+            )
+        })?;
 
-    tokio::time::timeout(Duration::from_secs(10), provider.wait_for_first_call()).await?;
+    tokio::time::timeout(Duration::from_secs(10), provider.wait_for_first_call())
+        .await
+        .context("timed out waiting for first provider call")?;
+    // Re-acquire the active runtime instance from the host after waiting on the
+    // shared provider barrier: if the earlier generation exited on a transient
+    // retryable error and host recovery replaced it, the old handle's admission
+    // is intentionally closed while the replacement instance runs turn 1.
+    let runtime = host
+        .default_runtime()
+        .await
+        .context("failed to resolve active default runtime before wake hints")?;
     let first = runtime
         .submit_wake_hint(WakeHint {
             agent_id: "default".into(),
@@ -1280,7 +1308,19 @@ pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()>
             correlation_id: Some("corr-1".into()),
             causation_id: None,
         })
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "first submit_wake_hint failed (accepts_execution_admission={}, last_runtime_failure={:?})",
+                runtime.accepts_execution_admission(),
+                runtime
+                    .storage()
+                    .read_agent()
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.last_runtime_failure)
+            )
+        })?;
     let second = runtime
         .submit_wake_hint(WakeHint {
             agent_id: "default".into(),
@@ -1295,7 +1335,19 @@ pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()>
             correlation_id: Some("corr-2".into()),
             causation_id: None,
         })
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "second submit_wake_hint failed (accepts_execution_admission={}, last_runtime_failure={:?})",
+                runtime.accepts_execution_admission(),
+                runtime
+                    .storage()
+                    .read_agent()
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.last_runtime_failure)
+            )
+        })?;
     assert_eq!(first, WakeDisposition::Coalesced);
     assert_eq!(second, WakeDisposition::Coalesced);
     provider.release_first_call();
@@ -1335,6 +1387,7 @@ pub async fn wake_hint_coalesces_while_running_and_reenters_once() -> Result<()>
                 && continuation.model_reentry
         }));
 
+    host.shutdown().await?;
     Ok(())
 }
 
