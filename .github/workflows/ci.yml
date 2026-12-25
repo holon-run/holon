@@ -1036,9 +1036,10 @@ jobs:
     # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
     name: Rust lint
     needs: changes
-    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.root_rust == 'true')
+    # Match the main check cache ABI. Shared inputs also run the strict rustc passes here.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
     env:
       RUSTFLAGS: -D warnings
       CARGO_INCREMENTAL: "0"
@@ -1057,13 +1058,14 @@ jobs:
           components: rustfmt, clippy
 
       - name: Restore Rust build cache
+        if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          key: ci-rust
+          shared-key: ci-rust-ubuntu-22.04-rust-build
           env-vars: RUSTFLAGS
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Check formatting
         run: make fmt-check
@@ -1120,6 +1122,26 @@ jobs:
           RUSTFLAGS: ""
           CI_CLI_ONLY: ${{ needs.changes.outputs.cli_only }}
 
+      # Keep the independent rustc passes off the scheduler image dependency path.
+      # Only Clippy clears RUSTFLAGS. These checks inherit -D warnings from the job.
+      - name: Check complete test crate with warnings denied
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.strict_targets == 'true')
+        run: |
+          cargo check --locked --all-targets
+          cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --target-dir target --all-targets
+        env:
+          HOLON_LIB_TEST_SHARD: all
+
+      # Release binaries build with --features local-onnx (see release.yml);
+      # keep the feature-gated path compiling on CI.
+      - name: Check with local-onnx feature
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.check_onnx == 'true')
+        run: cargo check --locked --features local-onnx
+
+      - name: Check controlled recovery acceptance feature
+        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && (needs.changes.outputs.check_recovery == 'true' || contains(github.event.pull_request.labels.*.name, 'recovery-acceptance')))
+        run: cargo check --locked --features recovery-acceptance
+
   rust-build:
 
     # Compile under the 16 GB runner budget; see docs/implementation-decisions/ci-rust-memory-budget.md.
@@ -1149,8 +1171,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           prefix-key: v1-rust
-          # runner.os alone cannot distinguish incompatible glibc versions in native archives.
-          key: ci-rust-ubuntu-22.04
+          # A main cargo check must not fill the immutable key for the optimized PR profile.
+          shared-key: ${{ github.event_name == 'push' && 'ci-rust-ubuntu-22.04-rust-build' || 'ci-rust-ubuntu-22.04-scheduler' }}
           env-vars: RUSTFLAGS
           cache-bin: false
           save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
@@ -1213,26 +1235,6 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-
-      # Ordinary PRs check both complete target sets in Rust lint. Keep a
-      # separate rustc pass for shared build inputs, explicit Full and daily CI.
-      - name: Check complete test crate with warnings denied
-        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.strict_targets == 'true')
-        run: |
-          cargo check --locked --all-targets
-          cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --target-dir target --all-targets
-        env:
-          HOLON_LIB_TEST_SHARD: all
-
-      # Release binaries build with --features local-onnx (see release.yml);
-      # keep the feature-gated path compiling on CI.
-      - name: Check with local-onnx feature
-        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && needs.changes.outputs.check_onnx == 'true')
-        run: cargo check --locked --features local-onnx
-
-      - name: Check controlled recovery acceptance feature
-        if: needs.changes.outputs.full_sweep == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.root_rust == 'true' && (needs.changes.outputs.check_recovery == 'true' || contains(github.event.pull_request.labels.*.name, 'recovery-acceptance')))
-        run: cargo check --locked --features recovery-acceptance
 
       - name: Check main application
         if: github.event_name == 'push' && needs.changes.outputs.root_rust == 'true'

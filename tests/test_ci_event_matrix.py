@@ -59,6 +59,7 @@ def condition(expression, event, changed=(), labels=(), docker="success"):
     )
     expression = expression.replace("github.event.action", "'synchronize'").replace("github.event.label.name", "''")
     expression = expression.replace("github.event_name", repr(event))
+    expression = expression.replace("github.ref", repr("refs/heads/main"))
     expression = expression.replace("needs.docker.result", repr(docker))
     expression = expression.replace("needs.rust-build.result", repr("success"))
     expression = re.sub(
@@ -183,7 +184,8 @@ class CiEventMatrixTests(unittest.TestCase):
             ("Check with local-onnx feature", "check_onnx"),
             ("Check controlled recovery acceptance feature", "check_recovery"),
         ):
-            expression = field(steps("rust-build")[name], "if", 8)
+            self.assertNotIn(name, steps("rust-build"))
+            expression = field(steps("rust-lint")[name], "if", 8)
             root = {"rust", "root_rust"}
             with self.subTest(name=name):
                 self.assertFalse(condition(expression, "pull_request", root))
@@ -193,6 +195,25 @@ class CiEventMatrixTests(unittest.TestCase):
                 self.assertTrue(condition(expression, "workflow_dispatch"))
                 self.assertEqual(condition(expression, "pull_request", root, {"recovery-acceptance"}),
                                  flag == "check_recovery")
+
+    def test_strict_checks_can_run_in_parallel_with_scheduler_acceptance(self):
+        # ci:full can force root scope even when the path filter did not match Rust.
+        forced = {"root_rust", "strict_targets", "check_onnx", "check_recovery"}
+        self.assertIn("rust-lint", selected("pull_request", forced))
+        self.assertEqual(field(JOBS["rust-lint"], "needs", 4), "changes")
+        self.assertNotIn("rust-lint", JOBS["scheduler-e2e-required"])
+        self.assertEqual(field(JOBS["rust-lint"], "RUSTFLAGS", 6), "-D warnings")
+        lint = steps("rust-lint")
+        strict = lint["Check complete test crate with warnings denied"]
+        self.assertEqual(field(strict, "HOLON_LIB_TEST_SHARD", 10), "all")
+        self.assertIn("cargo check --locked --all-targets", command(strict))
+        self.assertIn(f"--manifest-path {RUNTIME_MANIFEST} --target-dir target --all-targets",
+                      command(strict))
+        for step in (strict, lint["Check with local-onnx feature"],
+                     lint["Check controlled recovery acceptance feature"]):
+            self.assertTrue(condition(field(step, "if", 8), "pull_request", forced))
+            self.assertIsNone(field(step, "RUSTFLAGS", 10))
+            self.assertIsNone(field(step, "continue-on-error", 8))
 
     def test_all_target_lint_propagates_cargo_and_compiler_failures(self):
         script = command(steps("rust-lint")["Clippy"])
@@ -229,8 +250,9 @@ exit "$STATUS"
         self.assertIn("rust-test", jobs)
         self.assertNotIn("rust-concurrent", jobs)
         self.assertIn("scheduler-e2e-required", jobs)
-        for name in ("Build all targets, including benchmarks", "Check complete test crate with warnings denied"):
-            self.assertFalse(condition(field(steps("rust-build")[name], "if", 8), "pull_request", cli))
+        for job, name in (("rust-build", "Build all targets, including benchmarks"),
+                          ("rust-lint", "Check complete test crate with warnings denied")):
+            self.assertFalse(condition(field(steps(job)[name], "if", 8), "pull_request", cli))
         self.assertTrue(condition(
             field(steps("rust-build")["Check main application"], "if", 8),
             "push", cli,
@@ -330,8 +352,6 @@ exit "$STATUS"
                         build = steps("rust-build")
                         self.assertEqual(command(build["Check main application"]), "cargo check --locked --bins")
                         for name in ("Build all targets, including benchmarks", "Build application binaries",
-                                     "Check complete test crate with warnings denied",
-                                     "Check with local-onnx feature", "Check controlled recovery acceptance feature",
                                      "Check independent Rust crates"):
                             self.assertFalse(condition(field(build[name], "if", 8), event, changed))
                         continue
@@ -438,10 +458,28 @@ exit "$STATUS"
             self.assertIn("cache-to: ${{ github.event_name != 'pull_request' && "
                           "'type=gha,mode=max,scope=holon-docker' || '' }}", JOBS[job])
 
-    def test_pr_binary_cache_tracks_linux_abi_baseline(self):
-        runner = field(JOBS["rust-build"], "runs-on", 4)
-        self.assertEqual(runner, "ubuntu-22.04")
-        self.assertIn(runner, field(steps("rust-build")["Restore Rust build cache"], "key", 10))
+    def test_scheduler_cache_is_warmed_separately_from_push_checks(self):
+        cache = "Restore Rust build cache"
+        build = steps("rust-build")[cache]
+        lint = steps("rust-lint")[cache]
+        key = field(build, "shared-key", 10)
+        push = condition(key, "push")
+        pr = condition(key, "pull_request")
+        self.assertNotEqual(push, pr)
+        self.assertEqual(pr, condition(key, "schedule"))
+        self.assertEqual(push, field(lint, "shared-key", 10))
+        self.assertEqual(field(lint, "save-if", 10), "false")
+        self.assertFalse(condition(field(lint, "if", 8), "pull_request", {"rust", "crate_tests_only"}))
+        self.assertTrue(condition(field(lint, "if", 8), "pull_request", {"rust", "root_rust"}))
+        warm = steps("rust-build")["Warm PR scheduler dependency cache"]
+        self.assertIn("--profile ci-scheduler", command(warm))
+        for event in EVENTS:
+            self.assertEqual(condition(field(build, "save-if", 10), event), event in ("push", "schedule"))
+            self.assertEqual(condition(field(warm, "if", 8), event), event == "schedule")
+        for job in ("rust-build", "rust-lint"):
+            self.assertEqual(field(JOBS[job], "runs-on", 4), "ubuntu-22.04")
+        for value in (push, pr):
+            self.assertIn("ubuntu-22.04", value)
 
     def test_dev_supervision_probe_does_not_request_full_matrix_reports(self):
         probe = command(steps("rust-build")["Verify PR image child supervision"])

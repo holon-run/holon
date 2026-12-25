@@ -41,6 +41,10 @@ Cargo JSON stream distinguishes compiler warnings from advisory Clippy lints.
 Both Cargo failures and compiler warnings fail the check. A Clippy invocation
 can differ from rustc under conditional compilation, so keep the independent
 strict pass for shared build inputs, explicit Full and platform sweeps.
+Rust lint runs this pass and the selected feature checks after Clippy on the
+same Ubuntu 22.04 baseline as Rust build. Each inherits `-D warnings` from the
+job and remains blocking. Scheduler E2E can start when its image is ready
+while Rust lint finishes. Both jobs must still succeed for a green workflow.
 
 The [selector](../../scripts/ci_rust_selection.py) enables the ONNX check for
 decision-core, decision-local-onnx and decision integration changes. Recovery
@@ -71,8 +75,11 @@ deterministically overflow the default 2 MiB worker stack in
 `scheduler-spawn-agent-supervision` across a non-recursive linear call stack
 (~2.0 MiB across ~14 `poll()`/commit frames), whereas optimized builds pass
 with zero recursion. Daily `main` scheduled runs warm `target/ci-scheduler/deps`
-in the `ubuntu-22.04` Rust cache so ordinary PRs preserve #5309's single-build
-reuse target. Docker-scoped root PRs still exercise the isolated
+under a separate scheduler cache key. Main pushes save the check profile
+under the existing build key, which Rust lint reads. Splitting the keys keeps
+a check-only cache hit from preventing the scheduled job from saving optimized
+dependencies. PRs only read caches and can build cold before the first
+successful warm-up. Docker-scoped root PRs still exercise the isolated
 `holon:ci-pr-scheduler` image on `scheduler-spawn-agent-supervision` in
 addition to running release E2E on `holon:ci`.
 
