@@ -26299,6 +26299,59 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "DiscardQueueMessageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "default": false,
+            "description": "Safety confirmation: must be true to discard operator-submitted input.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Required explicit reason recorded in the audit trail.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "DiscardQueueMessageRequest",
+        "type": "object"
+      },
+      "DiscardQueueMessageResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "discarded_at": {
+            "type": "string"
+          },
+          "first_discard": {
+            "description": "False for idempotent retries that found the terminal marker.",
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "description": "`withdrawn` for operator input (body deleted), `dropped` otherwise.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "message_id",
+          "status",
+          "discarded_at",
+          "first_discard",
+          "reason"
+        ],
+        "title": "DiscardQueueMessageResponse",
+        "type": "object"
+      },
       "EnableSkillRequest": {
         "additionalProperties": true,
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
@@ -30744,6 +30797,53 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "InjectQueueMessageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_turn_id": {
+            "description": "Optional expected target turn. When provided and different from the\n currently open turn, the request is rejected instead of retargeting.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "InjectQueueMessageRequest",
+        "type": "object"
+      },
+      "InjectQueueMessageResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "first_request": {
+            "description": "True when this call recorded the first request for the current turn.",
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "requested",
+              "received"
+            ],
+            "type": "string"
+          },
+          "turn_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "message_id",
+          "turn_id",
+          "state",
+          "first_request"
+        ],
+        "title": "InjectQueueMessageResponse",
+        "type": "object"
+      },
       "InputWithdrawal": {
         "description": "Successful withdrawal outcome. `first_withdrawal` is false for idempotent\n retries that found the terminal marker.",
         "properties": {
@@ -34291,6 +34391,15 @@
         "title": "PickWorkItemResponse",
         "type": "object"
       },
+      "Priority": {
+        "enum": [
+          "interject",
+          "next",
+          "normal",
+          "background"
+        ],
+        "type": "string"
+      },
       "ProjectionEffect": {
         "description": "Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; recognizable legacy events classify conservatively as display_invalidation. Every delivered envelope carries the field while events.projection-effect.v1 is advertised; events the daemon cannot safely classify are never delivered (422 unsafe_event_gap blocks only the owning Agent; see #5808).",
         "enum": [
@@ -36675,6 +36784,50 @@
         "title": "PromoteAgentResponse",
         "type": "object"
       },
+      "PromoteQueueMessageResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "at_head": {
+            "description": "True when the entry sits at the dispatch head and the next\n scheduling pass should admit it, absent other blockers.",
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "previous_priority": {
+            "enum": [
+              "interject",
+              "next",
+              "normal",
+              "background",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "promoted": {
+            "description": "False when the entry was already the head of the `next` class.",
+            "type": "boolean"
+          },
+          "still_pending": {
+            "description": "The message remains queued; actual admission still depends on\n scheduler state and dependency readiness.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_id",
+          "message_id",
+          "promoted",
+          "at_head",
+          "still_pending"
+        ],
+        "title": "PromoteQueueMessageResponse",
+        "type": "object"
+      },
       "QueueDispositionsPage": {
         "properties": {
           "agent_id": {
@@ -36812,6 +36965,358 @@
           "entries"
         ],
         "title": "QueueDispositionsPage",
+        "type": "object"
+      },
+      "QueueInjectionState": {
+        "enum": [
+          "requested",
+          "received"
+        ],
+        "type": "string"
+      },
+      "QueueInjectionStatus": {
+        "description": "Injection request state. `received` means the message was attached to the\n target turn; the request is consumed exactly once by queue admission.",
+        "properties": {
+          "requested_at": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueueInjectionState"
+          },
+          "turn_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "requested_at",
+          "state"
+        ],
+        "type": "object"
+      },
+      "QueueMessageAction": {
+        "enum": [
+          "promote",
+          "inject",
+          "discard"
+        ],
+        "type": "string"
+      },
+      "QueueMessageInspection": {
+        "description": "Extended diagnostics for one pending (or just-acted-on) queue message.",
+        "properties": {
+          "authority_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "available_actions": {
+            "description": "Actions the runtime currently supports for this entry.",
+            "items": {
+              "$ref": "#/components/schemas/QueueMessageAction"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "delivery_surface": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enqueued_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "injection_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueueInjectionStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pending safe-point injection request, when one exists."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "message_seq": {
+            "description": "Durable dispatch-order hint (message_seq), when materialized.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "Human-oriented blocking explanations derived from queue state.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "origin_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position_in_priority": {
+            "description": "Zero-based position within the entry's own priority class, in\n dispatch order.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/Priority"
+          },
+          "status": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "waiting_ms": {
+            "description": "Milliseconds the entry has been pending, computed at read time.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "work_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message_id",
+          "priority",
+          "status",
+          "created_at",
+          "waiting_ms",
+          "position_in_priority",
+          "available_actions",
+          "notes"
+        ],
+        "title": "QueueMessageInspection",
+        "type": "object"
+      },
+      "QueueMessageSummary": {
+        "description": "One pending queue entry in dispatch order, metadata only.",
+        "properties": {
+          "authority_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "delivery_surface": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enqueued_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "origin_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position_in_priority": {
+            "description": "Zero-based position within the entry's own priority class, in\n dispatch order.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "priority": {
+            "enum": [
+              "interject",
+              "next",
+              "normal",
+              "background"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "waiting_ms": {
+            "description": "Milliseconds the entry has been pending, computed at read time.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "work_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message_id",
+          "priority",
+          "status",
+          "created_at",
+          "waiting_ms",
+          "position_in_priority"
+        ],
+        "title": "QueueMessageSummary",
+        "type": "object"
+      },
+      "QueueMessagesPage": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "description": "One pending queue entry in dispatch order, metadata only.",
+              "properties": {
+                "authority_class": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "delivery_surface": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "enqueued_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "origin_kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "position_in_priority": {
+                  "description": "Zero-based position within the entry's own priority class, in\n dispatch order.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "priority": {
+                  "enum": [
+                    "interject",
+                    "next",
+                    "normal",
+                    "background"
+                  ],
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "task_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "waiting_ms": {
+                  "description": "Milliseconds the entry has been pending, computed at read time.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "work_item_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "message_id",
+                "priority",
+                "status",
+                "created_at",
+                "waiting_ms",
+                "position_in_priority"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "total",
+          "entries"
+        ],
+        "title": "QueueMessagesPage",
         "type": "object"
       },
       "RecentTrace": {
@@ -47674,6 +48179,352 @@
           }
         ],
         "summary": "Agent projection snapshot",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/queue/messages": {
+      "get": {
+        "description": "Metadata-only dispatch-ordered view of pending queue entries (queued or interrupted) for one agent. Filters: priority, origin_kind, created_before, cursor, limit. Never returns message bodies. Offset cursor pagination is a diagnostic snapshot, not a stable log.",
+        "operationId": "agentQueueMessages",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueMessagesPage"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List pending queue messages",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/queue/messages/{message_id}": {
+      "get": {
+        "description": "Extended metadata-only diagnostics for one pending queue entry: ordering hint, available actions (promote/inject/discard), injection request state, and blocking notes (task-rejoin, recovery, operator barriers).",
+        "operationId": "agentQueueMessageInspect",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message id.",
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueMessageInspection"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Inspect one pending queue message",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/queue/messages/{message_id}/discard": {
+      "post": {
+        "description": "Discard one pending queue entry with an explicit reason. Operator input requires confirm=true and keeps the withdrawal guarantee (terminal withdrawn, body deleted, idempotent). Other origins end in terminal dropped with the body retained for audit; timer wakes, task-result rejoins, and recovery-owned entries are explicitly rejected. Legacy audit event: queue_message_discarded.",
+        "operationId": "agentQueueMessageDiscard",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message id.",
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscardQueueMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscardQueueMessageResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Discard a pending queue message",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/queue/messages/{message_id}/inject": {
+      "post": {
+        "description": "Request delivery of one queued message into the currently open turn at the next attachment safe point. The request is an ordering hint only: all ordinary live-input attachment rules still apply and the message is delivered exactly once. Rejections are explicit (no open turn, turn changed, or the message does not meet interjection conditions) and never retarget another turn. Legacy audit event: queue_message_inject_requested.",
+        "operationId": "agentQueueMessageInject",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message id.",
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InjectQueueMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InjectQueueMessageResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Request safe-point injection",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agents/{agent_id}/queue/messages/{message_id}/promote": {
+      "post": {
+        "description": "Promote one pending entry to the head of the next priority class. Durable: the ordering hint survives restart via the dispatch-order table. Idempotent: an entry already at the head reports promoted=false and still triggers scheduler re-evaluation. The message remains queued; admission still depends on scheduler state and dependency readiness. Legacy audit event: queue_message_promoted.",
+        "operationId": "agentQueueMessagePromote",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message id.",
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromoteQueueMessageResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Promote a pending queue message",
         "tags": [
           "agents"
         ]

@@ -1218,6 +1218,14 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(turn_record) = command.turn_record.as_ref() {
             upsert_turn_record_tx(tx, turn_record)?;
             if command.operation == QueueOperation::Settle {
+                // Turn settlement consumes injection requests that targeted
+                // this turn without admitting them (#5859 RFC §4: one
+                // consumption per request, never a later-turn hint).
+                db::queue_messages::consume_injection_requests_for_turn_tx(
+                    tx,
+                    &command.agent_id,
+                    &turn_record.turn_id,
+                )?;
                 inject_fault(
                     command.fault,
                     TransitionFaultPoint::AfterTerminalTurnRecordWrite,
@@ -1235,6 +1243,16 @@ impl RuntimeTransitionRepository<'_> {
                     created_at: recovery.created_at,
                     updated_at: recovery.created_at,
                 },
+            )?;
+        }
+        if let QueueMutation::Consume(record) = &command.mutation {
+            // Admission consumes the injection request (#5859 RFC §4): it was
+            // honored or superseded by this claim and must not order any
+            // later batch. Reaching here means the mutation applied.
+            db::queue_messages::consume_injection_request_tx(
+                tx,
+                &record.agent_id,
+                &record.message_id,
             )?;
         }
         // The Attempt's claim-only Turn proof reads the disposition in this

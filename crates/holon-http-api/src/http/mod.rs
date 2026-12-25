@@ -90,6 +90,7 @@ pub(crate) mod mcp;
 #[cfg(test)]
 mod model_refresh_tests;
 mod notifications;
+mod queue_messages;
 mod tailscale_serve;
 // S0 contract skeleton: DTOs/fixtures/capability evaluator are exercised by
 // unit tests now and wired into handlers by the S2/S4/S5 slices.
@@ -547,6 +548,26 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/agents/{agent_id}/messages/{message_id}/withdraw",
             post(conversation::withdraw_message),
+        )
+        .route(
+            "/agents/{agent_id}/queue/messages",
+            get(queue_messages::list),
+        )
+        .route(
+            "/agents/{agent_id}/queue/messages/{message_id}",
+            get(queue_messages::inspect),
+        )
+        .route(
+            "/agents/{agent_id}/queue/messages/{message_id}/promote",
+            post(queue_messages::promote),
+        )
+        .route(
+            "/agents/{agent_id}/queue/messages/{message_id}/inject",
+            post(queue_messages::inject),
+        )
+        .route(
+            "/agents/{agent_id}/queue/messages/{message_id}/discard",
+            post(queue_messages::discard),
         )
         .route(
             "/control/agents/{agent_id}/conversation/shadow-diagnostics",

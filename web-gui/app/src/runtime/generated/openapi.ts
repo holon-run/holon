@@ -441,6 +441,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agents/{agent_id}/queue/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List pending queue messages
+         * @description Metadata-only dispatch-ordered view of pending queue entries (queued or interrupted) for one agent. Filters: priority, origin_kind, created_before, cursor, limit. Never returns message bodies. Offset cursor pagination is a diagnostic snapshot, not a stable log.
+         */
+        get: operations["agentQueueMessages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one pending queue message
+         * @description Extended metadata-only diagnostics for one pending queue entry: ordering hint, available actions (promote/inject/discard), injection request state, and blocking notes (task-rejoin, recovery, operator barriers).
+         */
+        get: operations["agentQueueMessageInspect"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}/discard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discard a pending queue message
+         * @description Discard one pending queue entry with an explicit reason. Operator input requires confirm=true and keeps the withdrawal guarantee (terminal withdrawn, body deleted, idempotent). Other origins end in terminal dropped with the body retained for audit; timer wakes, task-result rejoins, and recovery-owned entries are explicitly rejected. Legacy audit event: queue_message_discarded.
+         */
+        post: operations["agentQueueMessageDiscard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}/inject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request safe-point injection
+         * @description Request delivery of one queued message into the currently open turn at the next attachment safe point. The request is an ordering hint only: all ordinary live-input attachment rules still apply and the message is delivered exactly once. Rejections are explicit (no open turn, turn changed, or the message does not meet interjection conditions) and never retarget another turn. Legacy audit event: queue_message_inject_requested.
+         */
+        post: operations["agentQueueMessageInject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/queue/messages/{message_id}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote a pending queue message
+         * @description Promote one pending entry to the head of the next priority class. Durable: the ordering hint survives restart via the dispatch-order table. Idempotent: an entry already at the head reports promoted=false and still triggers scheduler re-evaluation. The message remains queued; admission still depends on scheduler state and dependency readiness. Legacy audit event: queue_message_promoted.
+         */
+        post: operations["agentQueueMessagePromote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agents/{agent_id}/skills": {
         parameters: {
             query?: never;
@@ -11798,6 +11898,27 @@ export interface components {
         DisableSkillRequest: {
             [key: string]: unknown;
         };
+        /** DiscardQueueMessageRequest */
+        DiscardQueueMessageRequest: {
+            /**
+             * @description Safety confirmation: must be true to discard operator-submitted input.
+             * @default false
+             */
+            confirm: boolean;
+            /** @description Required explicit reason recorded in the audit trail. */
+            reason: string;
+        };
+        /** DiscardQueueMessageResponse */
+        DiscardQueueMessageResponse: {
+            agent_id: string;
+            discarded_at: string;
+            /** @description False for idempotent retries that found the terminal marker. */
+            first_discard: boolean;
+            message_id: string;
+            reason: string;
+            /** @description `withdrawn` for operator input (body deleted), `dropped` otherwise. */
+            status: string;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         EnableSkillRequest: {
             [key: string]: unknown;
@@ -12984,6 +13105,24 @@ export interface components {
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         IncomingOrigin: {
             [key: string]: unknown;
+        };
+        /** InjectQueueMessageRequest */
+        InjectQueueMessageRequest: {
+            /**
+             * @description Optional expected target turn. When provided and different from the
+             *      currently open turn, the request is rejected instead of retargeting.
+             */
+            expected_turn_id?: string | null;
+        };
+        /** InjectQueueMessageResponse */
+        InjectQueueMessageResponse: {
+            agent_id: string;
+            /** @description True when this call recorded the first request for the current turn. */
+            first_request: boolean;
+            message_id: string;
+            /** @enum {string} */
+            state: "requested" | "received";
+            turn_id: string;
         };
         /**
          * InputWithdrawal
@@ -14265,6 +14404,8 @@ export interface components {
                 }[];
             };
         };
+        /** @enum {string} */
+        Priority: "interject" | "next" | "normal" | "background";
         /**
          * @description Additive top-level StreamEventEnvelope classification shared by event pages and SSE. The runtime event registry is the source of truth; recognizable legacy events classify conservatively as display_invalidation. Every delivered envelope carries the field while events.projection-effect.v1 is advertised; events the daemon cannot safely classify are never delivered (422 unsafe_event_gap blocks only the owning Agent; see #5808).
          * @enum {string}
@@ -14916,6 +15057,25 @@ export interface components {
             /** Format: uint64 */
             supervisor_incarnation?: number | null;
         };
+        /** PromoteQueueMessageResponse */
+        PromoteQueueMessageResponse: {
+            agent_id: string;
+            /**
+             * @description True when the entry sits at the dispatch head and the next
+             *      scheduling pass should admit it, absent other blockers.
+             */
+            at_head: boolean;
+            message_id: string;
+            /** @enum {string|null} */
+            previous_priority?: "interject" | "next" | "normal" | "background" | null;
+            /** @description False when the entry was already the head of the `next` class. */
+            promoted: boolean;
+            /**
+             * @description The message remains queued; actual admission still depends on
+             *      scheduler state and dependency readiness.
+             */
+            still_pending: boolean;
+        };
         /** QueueDispositionsPage */
         QueueDispositionsPage: {
             agent_id: string;
@@ -14948,6 +15108,119 @@ export interface components {
             /** Format: uint64 */
             identity_incarnation: number;
             next_cursor?: string | null;
+        };
+        /** @enum {string} */
+        QueueInjectionState: "requested" | "received";
+        /**
+         * @description Injection request state. `received` means the message was attached to the
+         *      target turn; the request is consumed exactly once by queue admission.
+         */
+        QueueInjectionStatus: {
+            requested_at: string;
+            state: components["schemas"]["QueueInjectionState"];
+            turn_id: string;
+        };
+        /** @enum {string} */
+        QueueMessageAction: "promote" | "inject" | "discard";
+        /**
+         * QueueMessageInspection
+         * @description Extended diagnostics for one pending (or just-acted-on) queue message.
+         */
+        QueueMessageInspection: {
+            authority_class?: string | null;
+            /** @description Actions the runtime currently supports for this entry. */
+            available_actions: components["schemas"]["QueueMessageAction"][];
+            created_at: string;
+            delivery_surface?: string | null;
+            enqueued_at?: string | null;
+            /** @description Pending safe-point injection request, when one exists. */
+            injection_request?: components["schemas"]["QueueInjectionStatus"] | null;
+            kind?: string | null;
+            message_id: string;
+            /**
+             * Format: int64
+             * @description Durable dispatch-order hint (message_seq), when materialized.
+             */
+            message_seq?: number | null;
+            /** @description Human-oriented blocking explanations derived from queue state. */
+            notes: string[];
+            origin_kind?: string | null;
+            /**
+             * Format: uint64
+             * @description Zero-based position within the entry's own priority class, in
+             *      dispatch order.
+             */
+            position_in_priority: number;
+            priority: components["schemas"]["Priority"];
+            status: string;
+            task_id?: string | null;
+            /**
+             * Format: uint64
+             * @description Milliseconds the entry has been pending, computed at read time.
+             */
+            waiting_ms: number;
+            work_item_id?: string | null;
+        };
+        /**
+         * QueueMessageSummary
+         * @description One pending queue entry in dispatch order, metadata only.
+         */
+        QueueMessageSummary: {
+            authority_class?: string | null;
+            created_at: string;
+            delivery_surface?: string | null;
+            enqueued_at?: string | null;
+            kind?: string | null;
+            message_id: string;
+            origin_kind?: string | null;
+            /**
+             * Format: uint64
+             * @description Zero-based position within the entry's own priority class, in
+             *      dispatch order.
+             */
+            position_in_priority: number;
+            /** @enum {string} */
+            priority: "interject" | "next" | "normal" | "background";
+            status: string;
+            task_id?: string | null;
+            /**
+             * Format: uint64
+             * @description Milliseconds the entry has been pending, computed at read time.
+             */
+            waiting_ms: number;
+            work_item_id?: string | null;
+        };
+        /** QueueMessagesPage */
+        QueueMessagesPage: {
+            agent_id: string;
+            entries: {
+                authority_class?: string | null;
+                created_at: string;
+                delivery_surface?: string | null;
+                enqueued_at?: string | null;
+                kind?: string | null;
+                message_id: string;
+                origin_kind?: string | null;
+                /**
+                 * Format: uint64
+                 * @description Zero-based position within the entry's own priority class, in
+                 *      dispatch order.
+                 */
+                position_in_priority: number;
+                /** @enum {string} */
+                priority: "interject" | "next" | "normal" | "background";
+                status: string;
+                task_id?: string | null;
+                /**
+                 * Format: uint64
+                 * @description Milliseconds the entry has been pending, computed at read time.
+                 */
+                waiting_ms: number;
+                work_item_id?: string | null;
+            }[];
+            next_cursor?: string | null;
+            /** Format: uint64 */
+            total: number;
         };
         /** RecentTrace */
         RecentTrace: {
@@ -18447,6 +18720,227 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentProjectionSnapshot"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueMessagesPage"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessageInspect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueMessageInspection"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessageDiscard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscardQueueMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscardQueueMessageResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessageInject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InjectQueueMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InjectQueueMessageResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentQueueMessagePromote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+                /** @description Message id. */
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromoteQueueMessageResponse"];
                 };
             };
             /** @description Client error JSON response. */

@@ -62,6 +62,7 @@ pub(crate) mod projection_recovery;
 pub(crate) mod promote;
 pub mod provider_admission;
 mod queue_dispositions;
+pub mod queue_messages;
 pub(crate) mod queue_source;
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
@@ -84,6 +85,8 @@ pub(crate) mod transitions;
 pub use transitions::WorkCommandLane;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod active_episode_alias_builder_repair_tests;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod queue_messages_tests;
 pub mod turn_content_deletion;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod turn_content_deletion_projection_proof_tests;

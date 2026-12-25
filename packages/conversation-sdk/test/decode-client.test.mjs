@@ -11,10 +11,25 @@ import {
   ConversationTimeoutError,
   classifyConversationError,
   decodeBriefRecord,
+  decodeQueueMessageDiscard,
   decodeConversationActivity,
   decodeConversationSummaryResponse,
 } from "../dist/index.js";
 import { summary, turn } from "./helpers.mjs";
+
+test("decodes queue message discard outcomes", () => {
+  const decoded = decodeQueueMessageDiscard({
+    agent_id: "agent-1",
+    message_id: "m-1",
+    status: "withdrawn",
+    discarded_at: "2026-12-24T00:00:00.000Z",
+    first_discard: true,
+    reason: "cleanup",
+  });
+  assert.equal(decoded.status, "withdrawn");
+  assert.equal(decoded.first_discard, true);
+  assert.equal(decoded.reason, "cleanup");
+});
 
 test("decodes pending input previews and defaults missing previews to empty", () => {
   const decoded = decodeConversationSummaryResponse(

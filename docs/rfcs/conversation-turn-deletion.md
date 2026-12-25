@@ -97,6 +97,10 @@ stop the execution and then delete the whole turn. Withdrawal does not delete
 external events, system wakes, or other agents' messages; its permission
 scope is explicit and narrow.
 
+Withdrawal is now the operator-input case of the unified queue-management
+discard action (`docs/rfcs/queue-management-api.md`); this legacy route stays
+as a compatibility entry during the migration window.
+
 ## 3. Storage model
 
 One migration adds `turn_records.content_deleted_at TEXT NULL` and the
@@ -330,7 +334,7 @@ ownership are validated, and no route performs "delete arbitrary rows".
 | --- | --- |
 | `GET /api/agents/{agent_id}/turns/{turn_id}/deletion-preview` | Confirmation impact scope: input/result counts, appended inputs, shared-source and derived handling notes, current revision. Body-free on errors. |
 | `DELETE /api/agents/{agent_id}/turns/{turn_id}/content` | Delete the turn's conversation content. Optional `expected_revision` re-validation. Idempotent. |
-| `POST /api/agents/{agent_id}/messages/{message_id}/withdraw` | Withdraw one unexecuted operator input. Idempotent. |
+| `POST /api/agents/{agent_id}/messages/{message_id}/withdraw` | Deprecated compatibility entry (see `docs/rfcs/queue-management-api.md`): withdraw one unexecuted operator input; backed by the same transaction as `POST /api/agents/{agent_id}/queue/messages/{message_id}/discard`. Idempotent. |
 
 Success responses carry target ids, deletion/withdrawal status, timestamps,
 and updated revisions; they never carry bodies. Typed failures distinguish

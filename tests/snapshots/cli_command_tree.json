@@ -4891,6 +4891,44 @@
     "aliases": []
   },
   {
+    "path": "queue.discard",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "confirm",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "reason",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "queue.dispositions",
     "positionals": [],
     "flags": [
@@ -4934,6 +4972,130 @@
         "default_value": null,
         "possible_values": null,
         "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.inject",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "expected-turn-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.inspect",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.messages",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "created-before",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "cursor",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "origin-kind",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "priority",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "interject",
+          "next",
+          "normal",
+          "background"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "queue.promote",
+    "positionals": [
+      {
+        "name": "message_id",
+        "value_name": "MESSAGE_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
       }
     ],
     "aliases": []

@@ -12,7 +12,7 @@ the existing client supports the declared protocol and authentication.
 connectors/
   connector.schema.json     # manifest format schema (format v1)
   index.schema.json         # published /connectors/index.json schema (v1)
-  categories.json           # controlled category vocabulary (EN/zh-CN) and official default mappings
+  categories.json           # controlled category vocabulary (EN/zh-CN), official default mappings, and displayOrder ranking
   <id>/
     <version>/              # stable three-part version, immutable once released
       connector.yaml        # manifest: id, version, protocol, [categories], baseUrl, auth, requires

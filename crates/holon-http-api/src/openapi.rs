@@ -38,7 +38,10 @@ use crate::http::{
     UpdateWorkItemRequest, CONVERSATION_SHADOW_DEFAULT_LIMIT,
 };
 use holon_client::wire::{
-    AckDeadLetterRequest, QueueDispositionsPage, SetRuntimeCredentialRequest,
+    AckDeadLetterRequest, DiscardQueueMessageRequest, DiscardQueueMessageResponse,
+    InjectQueueMessageRequest, InjectQueueMessageResponse, PromoteQueueMessageResponse,
+    QueueDispositionsPage, QueueMessageInspection, QueueMessageSummary, QueueMessagesPage,
+    SetRuntimeCredentialRequest,
 };
 use holon_server::openapi::{
     component_schema, component_schema_with_refs, error_response_schema, ConversationShadowLimits,
@@ -348,6 +351,38 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "AckDeadLetterRequest".into(),
         component_schema::<AckDeadLetterRequest>(),
+    );
+    schemas.insert(
+        "QueueMessagesPage".into(),
+        component_schema::<QueueMessagesPage>(),
+    );
+    schemas.insert(
+        "QueueMessageInspection".into(),
+        component_schema_with_refs::<QueueMessageInspection>(),
+    );
+    schemas.insert(
+        "QueueMessageSummary".into(),
+        component_schema::<QueueMessageSummary>(),
+    );
+    schemas.insert(
+        "PromoteQueueMessageResponse".into(),
+        component_schema::<PromoteQueueMessageResponse>(),
+    );
+    schemas.insert(
+        "InjectQueueMessageRequest".into(),
+        component_schema::<InjectQueueMessageRequest>(),
+    );
+    schemas.insert(
+        "InjectQueueMessageResponse".into(),
+        component_schema::<InjectQueueMessageResponse>(),
+    );
+    schemas.insert(
+        "DiscardQueueMessageRequest".into(),
+        component_schema::<DiscardQueueMessageRequest>(),
+    );
+    schemas.insert(
+        "DiscardQueueMessageResponse".into(),
+        component_schema::<DiscardQueueMessageResponse>(),
     );
     schemas.insert(
         "EnqueueResponse".into(),
