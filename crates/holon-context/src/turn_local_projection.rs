@@ -31,6 +31,7 @@ const MIN_EXACT_TAIL_ROUNDS: usize = 2;
 pub const CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS: usize = 256;
 pub const COMPACTION_TARGET_RATIO_PERCENT: usize = 55;
 const MIN_USEFUL_RECAP_BUDGET_TOKENS: usize = 64;
+const MAX_FROZEN_RECAP_BUDGET_TOKENS: usize = 16_000;
 const DEGRADED_ROUND_PROVENANCE_MARKER: &str = "[runtime: last turn content trimmed to fit prompt budget — truncated sections are marked inline]";
 const DEGRADED_ROUND_MINIMUM_CONTENT_TOKENS: usize = 50;
 
@@ -1801,13 +1802,14 @@ pub fn build_turn_local_projection_with_hysteresis(
                 .saturating_add(preserved_follow_up_tokens)
                 .saturating_add(exact_tail_tokens);
 
-            let recap_budget = if fixed_plus_tail < prompt_target_effective_tokens {
+            let remaining_recap_budget = if fixed_plus_tail < prompt_target_effective_tokens {
                 prompt_target_effective_tokens.saturating_sub(fixed_plus_tail)
             } else if fixed_plus_tail < effective_budget_estimated_tokens {
                 effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
             } else {
                 hard_effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
             };
+            let recap_budget = remaining_recap_budget.min(MAX_FROZEN_RECAP_BUDGET_TOKENS);
 
             let frozen = build_frozen_compacted_recap(
                 rounds,

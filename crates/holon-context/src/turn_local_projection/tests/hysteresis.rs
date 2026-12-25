@@ -804,3 +804,375 @@ fn footprint_block_preserves_nested_work_item_objective_and_active_in_turn_focus
         "CompleteWorkItem receipt must record completed state and id: {recap_after}"
     );
 }
+
+#[test]
+fn large_window_multi_cut_caps_frozen_recap_at_16k_evicting_oldest_while_keeping_footprint_and_recent_refs(
+) {
+    let frame = fixture_prompt_frame();
+    // Simulate a 1M-window model (`default_active_tail_tool_output_trigger` = 40k -> 22k target).
+    let request_prompt_budget = 996_147;
+    let compaction_trigger_budget = 996_147;
+    let keep_recent_budget = 378_535;
+    let constraints = TurnLocalCompactionConstraints::default();
+    let mut active_cut = ActiveCompactionCut::default();
+
+    let mut rounds = Vec::new();
+
+    // Round 1: early ApplyPatch footprint that must survive after early receipt lines are evicted.
+    rounds.push(apply_patch_round(
+        1,
+        "Established early contract file.",
+        &["crates/holon-context/src/early_contract.rs"],
+    ));
+
+    // Round 2: active WorkItem focus that must also survive in footprint.
+    let mut wi_round = exec_tool_round(2, "Created and focused WorkItem.", "ok");
+    wi_round.tool_calls = vec![ToolCall {
+        id: "call_wi_create".into(),
+        name: "CreateWorkItem".into(),
+        input: serde_json::json!({
+            "objective": "Cap frozen_recap at 16k on large-window turns"
+        }),
+    }];
+    wi_round.tool_result_envelopes = vec![ToolResultEnvelope {
+        tool_name: "CreateWorkItem".into(),
+        status: ToolResultStatus::Success,
+        summary_text: None,
+        input_coercion: None,
+        result: Some(serde_json::json!({
+            "work_item": {
+                "id": "work_cap_5880",
+                "objective": "Cap frozen_recap at 16k on large-window turns",
+                "state": "open",
+                "plan_status": "ready",
+                "is_current": true
+            }
+        })),
+        error: None,
+    }];
+    rounds.push(wi_round);
+
+    // Round 3: real operator follow-up interjection that must remain preserved outside frozen_recap.
+    let mut follow_up_round = exec_tool_round(3, "Continuing with live follow-up.", "ack");
+    follow_up_round
+        .follow_up_user_texts
+        .push("REAL_OPERATOR_INTERJECTION_ROUND_3".to_string());
+    rounds.push(follow_up_round);
+
+    let mut cut_rounds = Vec::new();
+    let mut current_epoch_recap: Option<String> = None;
+    let mut frozen_append_checks = 0usize;
+
+    // Drive 220 tool-heavy rounds (~2,200 tool tokens/round -> ~20+ compaction epochs via 40k->22k trigger,
+    // and ~110 tokens/recap line -> uncapped recap exceeds ~22,000+ tokens across multiple saturated cuts).
+    for round in 4..=223 {
+        let call = ToolCall {
+            id: format!("exec_call_{round}"),
+            name: "ExecCommand".to_string(),
+            input: serde_json::json!({
+                "cmd": format!("cargo test --package holon-context --test suite_{round:03} -- --nocapture")
+            }),
+        };
+        let output_ref = format!("tool_execution:exec_r{round:03}:output");
+        let stdout_body = format!("round-{round:03}-diagnostic-line-").repeat(320);
+        let envelope = ToolResultEnvelope {
+            tool_name: "ExecCommand".to_string(),
+            status: ToolResultStatus::Success,
+            summary_text: Some(format!(
+                "completed exit_status=0 truncated=true step={round:03} detail={}",
+                "summary_token ".repeat(10)
+            )),
+            input_coercion: None,
+            result: Some(serde_json::json!({
+                "outcome": "completed",
+                "exit_status": 0,
+                "truncated": true,
+                "output_ref": output_ref,
+                "stdout_preview": stdout_body,
+            })),
+            error: None,
+        };
+        let rendered = serde_json::to_string(&envelope).unwrap();
+        let assistant_text = format!(
+            "Round {round:03} verification step with bounded notes: {}",
+            "observation ".repeat(14)
+        );
+        let assistant_blocks = vec![
+            ModelBlock::Text {
+                text: assistant_text.clone(),
+            },
+            ModelBlock::ToolUse {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.input.clone(),
+                kind: holon_provider::provider::ModelToolCallKind::Function,
+                provider_data: None,
+            },
+        ];
+        let tool_results = vec![ToolResultBlock {
+            tool_use_id: call.id.clone(),
+            content: rendered,
+            is_error: false,
+            error: None,
+        }];
+        rounds.push(TurnRoundRecord {
+            inference_time: Some(format!("time-r{round}")),
+            round,
+            estimated_tokens: build_round_estimated_tokens(&assistant_blocks, &tool_results, &[]),
+            assistant_blocks,
+            text_blocks: vec![assistant_text],
+            tool_calls: vec![call],
+            tool_results,
+            tool_result_envelopes: vec![envelope],
+            follow_up_user_texts: Vec::new(),
+            runtime_control_texts: Vec::new(),
+        });
+
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &[],
+                TurnLocalProjectionOptions {
+                    request_prompt_budget,
+                    compaction_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: 2_500,
+                    active_tail_tool_output_trigger: None,
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(&format!("now-r{}", round + 1)),
+                &constraints,
+                &mut active_cut,
+                |estimate, _| estimate.original_tokens,
+            )
+        else {
+            panic!("round {round} projection must succeed");
+        };
+
+        if let Some(recap) = find_recap_text(&proj.conversation) {
+            let recap_tokens = estimate_text_tokens(&recap);
+            assert!(
+                recap_tokens <= MAX_FROZEN_RECAP_BUDGET_TOKENS,
+                "round {round} (epoch {}): frozen_recap ({recap_tokens} tokens) exceeded 16,000 cap",
+                active_cut.epoch
+            );
+            if proj.cut_advanced {
+                cut_rounds.push(round);
+                current_epoch_recap = Some(recap);
+            } else {
+                assert_eq!(
+                    Some(recap.as_str()),
+                    current_epoch_recap.as_deref(),
+                    "round {round}: frozen_recap must stay byte-identical within epoch {}",
+                    active_cut.epoch
+                );
+                frozen_append_checks += 1;
+            }
+        }
+    }
+
+    assert!(
+        cut_rounds.len() >= 15,
+        "expected >= 15 tool-output hysteresis cuts across 223 rounds, got {cut_rounds:?}"
+    );
+    assert!(
+        frozen_append_checks >= 150,
+        "expected >= 150 in-epoch byte-identical append rounds, got {frozen_append_checks}"
+    );
+
+    // Confirm the uncapped recap for `rounds[..active_cut.cut_round]` would have exceeded 16,000 tokens
+    // by a substantial margin across multiple post-saturation cut advances.
+    let precomputed_lines: Vec<String> = rounds.iter().map(build_round_recap_line).collect();
+    let uncapped = tool_summary::build_frozen_compacted_recap(
+        &rounds,
+        &precomputed_lines,
+        0,
+        active_cut.cut_round,
+        500_000,
+    );
+    let uncapped_tokens = estimate_text_tokens(&uncapped.text);
+    assert!(
+        uncapped_tokens > MAX_FROZEN_RECAP_BUDGET_TOKENS + 4_000,
+        "fixture must genuinely exceed 16k without the cap, got {uncapped_tokens} tokens"
+    );
+
+    let final_recap = current_epoch_recap.expect("final frozen recap");
+    let final_recap_tokens = estimate_text_tokens(&final_recap);
+    assert!(
+        final_recap_tokens <= MAX_FROZEN_RECAP_BUDGET_TOKENS,
+        "final recap must respect 16,000 token cap, got {final_recap_tokens}"
+    );
+    assert!(
+        uncapped_tokens.saturating_sub(final_recap_tokens) >= 4_000,
+        "16k cap must shed >= 4,000 tokens on identical trajectory (uncapped={uncapped_tokens}, capped={final_recap_tokens})"
+    );
+    assert!(
+        final_recap.contains("- Older compacted rounds omitted from this recap due to budget: "),
+        "oldest round receipts must be evicted with omission count once 16k cap is reached: {final_recap}"
+    );
+    assert!(
+        !final_recap.contains("\n- Round 4: "),
+        "early Round 4 tool receipt line must be evicted: {final_recap}"
+    );
+    // Recent compacted round just before `active_cut.cut_round` and its output_ref are preserved.
+    let latest_compacted_round = active_cut.cut_round;
+    let latest_ref = format!("tool_execution:exec_r{latest_compacted_round:03}:output");
+    assert!(
+        final_recap.contains(&format!("- Round {latest_compacted_round}: ")),
+        "newest compacted round {latest_compacted_round} must be retained: {final_recap}"
+    );
+    assert!(
+        final_recap.contains(&latest_ref),
+        "newest compacted round output_ref {latest_ref} must be retained: {final_recap}"
+    );
+    // Early footprint (Round 1 ApplyPatch + Round 2 active WorkItem) survives in header footprint block.
+    assert!(
+        final_recap.contains("crates/holon-context/src/early_contract.rs"),
+        "early ApplyPatch modified file must survive in footprint header: {final_recap}"
+    );
+    assert!(
+        final_recap.contains("id=work_cap_5880"),
+        "active WorkItem focus from Round 2 must survive in footprint header: {final_recap}"
+    );
+
+    // Final projection also preserves Round 3 operator follow-up outside frozen_recap.
+    let TurnLocalProjectionOutcome::Projection(final_proj) =
+        build_turn_local_projection_with_hysteresis(
+            &frame,
+            &rounds,
+            &[],
+            TurnLocalProjectionOptions {
+                request_prompt_budget,
+                compaction_trigger_budget,
+                keep_recent_budget,
+                tool_output_budget: 2_500,
+                active_tail_tool_output_trigger: None,
+                remote_window_effective_tokens: None,
+            },
+            None,
+            Some("now-final"),
+            &constraints,
+            &mut active_cut,
+            |estimate, _| estimate.original_tokens,
+        )
+    else {
+        panic!("final projection must fit");
+    };
+    assert!(
+        final_proj.conversation.iter().any(|msg| matches!(
+            msg,
+            ConversationMessage::UserText(text) if text == "REAL_OPERATOR_INTERJECTION_ROUND_3"
+        )),
+        "preserved operator follow-up must remain intact outside frozen_recap"
+    );
+}
+
+#[test]
+fn recap_cap_is_upper_bound_not_reservation_under_tight_budget_and_calibration() {
+    let frame = fixture_prompt_frame();
+    let baseline = estimate_projection_tokens(
+        &frame,
+        &[ConversationMessage::UserBlocks(
+            frame.context_blocks.clone(),
+        )],
+    );
+    let r1 = exec_tool_round(1, "Older step 1", &"older-1-".repeat(120));
+    let r2 = exec_tool_round(2, "Older step 2", &"older-2-".repeat(120));
+    let r3 = exec_tool_round(3, "Exact tail step 3", "short-tail");
+    let rounds = vec![r1, r2, r3.clone()];
+    let r3_tokens = exact_round_messages(&r3)
+        .iter()
+        .map(estimate_message_tokens)
+        .sum::<usize>();
+
+    // 1. Tight budget leaving ZERO room for recap (only baseline + last exact round + safety margin + 4 tokens):
+    //    `16_000` must not act as a reservation; recap degrades to empty while the projection still succeeds.
+    let tight_hard_budget = baseline + r3_tokens + 4;
+    let tight_request_budget = tight_hard_budget + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
+    let mut active_cut = ActiveCompactionCut::default();
+    let constraints = TurnLocalCompactionConstraints {
+        min_compacted_rounds: 2,
+        ..Default::default()
+    };
+    let TurnLocalProjectionOutcome::Projection(tight_proj) =
+        build_turn_local_projection_with_hysteresis(
+            &frame,
+            &rounds,
+            &[],
+            TurnLocalProjectionOptions {
+                request_prompt_budget: tight_request_budget,
+                compaction_trigger_budget: tight_request_budget * 85 / 100,
+                keep_recent_budget: r3_tokens,
+                tool_output_budget: 2_500,
+                active_tail_tool_output_trigger: Some(usize::MAX),
+                remote_window_effective_tokens: None,
+            },
+            None,
+            None,
+            &constraints,
+            &mut active_cut,
+            |estimate, _| estimate.original_tokens,
+        )
+    else {
+        panic!("tight budget that fits exact tail with empty recap must not fail");
+    };
+    assert!(tight_proj.cut_advanced);
+    assert!(
+        find_recap_text(&tight_proj.conversation).is_none(),
+        "tight budget with < header headroom must allow empty recap rather than reserving 16k"
+    );
+
+    // 2. Same-epoch input calibration callback receives matching `active_cut.epoch` and hard budget still triggers BaselineOverBudget when minimum round cannot fit.
+    let observed_epoch = std::cell::Cell::new(None);
+    let r4 = exec_tool_round(4, "Appended round in same epoch", "ok");
+    let rounds_four = vec![rounds[0].clone(), rounds[1].clone(), r3, r4];
+    let generous_budget = tight_request_budget + 2_000;
+    let _ = build_turn_local_projection_with_hysteresis(
+        &frame,
+        &rounds_four,
+        &[],
+        TurnLocalProjectionOptions {
+            request_prompt_budget: generous_budget,
+            compaction_trigger_budget: generous_budget * 85 / 100,
+            keep_recent_budget: 1_500,
+            tool_output_budget: 2_500,
+            active_tail_tool_output_trigger: Some(usize::MAX),
+            remote_window_effective_tokens: None,
+        },
+        None,
+        None,
+        &TurnLocalCompactionConstraints::default(),
+        &mut active_cut,
+        |estimate, epoch| {
+            observed_epoch.set(Some(epoch));
+            estimate.original_tokens
+        },
+    );
+    assert_eq!(observed_epoch.get(), Some(active_cut.epoch));
+
+    let impossible_budget = CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 10;
+    let outcome = build_turn_local_projection_with_hysteresis(
+        &frame,
+        &rounds_four,
+        &[],
+        TurnLocalProjectionOptions {
+            request_prompt_budget: impossible_budget,
+            compaction_trigger_budget: impossible_budget,
+            keep_recent_budget: 0,
+            tool_output_budget: 2_500,
+            active_tail_tool_output_trigger: Some(usize::MAX),
+            remote_window_effective_tokens: None,
+        },
+        None,
+        None,
+        &TurnLocalCompactionConstraints::default(),
+        &mut active_cut,
+        |estimate, _| estimate.original_tokens,
+    );
+    assert!(
+        matches!(outcome, TurnLocalProjectionOutcome::BaselineOverBudget(_)),
+        "hard budget below minimum viable exact round must still return BaselineOverBudget"
+    );
+}
