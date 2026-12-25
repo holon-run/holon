@@ -53,10 +53,30 @@ Loaded guidance tells the agent how to work within its authorized scope:
 - A [skill](./skills-and-tools.md) supplies a workflow when the task calls for it.
 
 When the same guidance file is visible through both agent and workspace scope,
-Holon loads it once instead of repeating the same instructions. When loaded
-`AGENTS.md` guidance exceeds 16,000 characters in one file or 32,000 characters
-across all layers, Holon emits a warning in load and turn diagnostics and still
-loads the full text.
+Holon loads it once instead of repeating the same instructions. `AGENTS.md`
+loading uses a 16,000-character per-file budget and a 32,000-character combined
+budget across all layers:
+
+- **Workspace `AGENTS.md` / `CLAUDE.md` fallback**: when a workspace file
+  exceeds 16,000 characters, Holon auto-injects a prefix truncated at a safe
+  UTF-8/line boundary and appends an inline notice with the loaded count, total
+  character count, and file path so the agent can read later sections on demand
+  without modifying the repository file. `truncated` and `total_chars` are
+  exposed in `AgentsMdSourceView`, `turn_context_built` audit events, and prompt
+  previews.
+- **Agent Home `AGENTS.md`**: Holon preserves the full text rather than silently
+  dropping rules. When `agent_home/AGENTS.md` exceeds 16,000 characters or
+  combined loaded guidance exceeds 32,000 characters, Holon appends a
+  deterministic budget notice prompting the agent to compact its `AGENTS.md` and
+  move granular memory, reusable workflows, and transient notes to `memory/`,
+  `skills/`, `notes/`, or `work/`.
+- **User-global `~/.agents/AGENTS.md`**: preserved in full without truncation;
+  if it exceeds 16,000 characters, Holon attaches a read-only budget notice
+  reminding the agent not to modify the operator's global file without
+  authorization.
+- **Server-side diagnostics**: budget warnings remain recorded in turn
+  diagnostics and prompt previews, while server `WARN` logs are deduplicated by
+  agent and warning fingerprint until the warning state changes.
 
 These sources have scopes and precedence. A project rule to run tests does not
 authorize a release when the operator requested a read-only review. An ordinary

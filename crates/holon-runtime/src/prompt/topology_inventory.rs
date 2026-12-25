@@ -190,6 +190,10 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/workspace/project/AGENTS.md"),
             content: "# Project Guidelines\nRun cargo check before finishing.".into(),
+            truncated: false,
+            total_chars: "# Project Guidelines\nRun cargo check before finishing."
+                .chars()
+                .count(),
         }),
         ..LoadedAgentsMd::default()
     };
@@ -200,6 +204,10 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/agents/steward/AGENTS.md"),
             content: "# Steward Role\nTrack commitments without shell execution.".into(),
+            truncated: false,
+            total_chars: "# Steward Role\nTrack commitments without shell execution."
+                .chars()
+                .count(),
         }),
         ..LoadedAgentsMd::default()
     };
@@ -210,6 +218,8 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/users/operator/.agents/AGENTS.md"),
             content: "Prefer concise direct answers.".into(),
+            truncated: false,
+            total_chars: "Prefer concise direct answers.".chars().count(),
         }),
         agent_source: steward_agents_md.agent_source.clone(),
         workspace_source: workspace_agents_md.workspace_source.clone(),

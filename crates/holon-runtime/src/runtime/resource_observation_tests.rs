@@ -73,6 +73,8 @@ fn prompt_resources_keep_original_private_bodies_until_the_last_holder() -> Resu
                         kind: AgentsMdKind::AgentsMd,
                         path: "/agent/AGENTS.md".into(),
                         content: "private guidance".repeat(1024),
+                        truncated: false,
+                        total_chars: 16 * 1024,
                     }),
                     ..Default::default()
                 },
@@ -264,6 +266,8 @@ fn every_private_guidance_and_memory_record_participates_in_digest_and_material(
             kind: AgentsMdKind::AgentsMd,
             path: "AGENTS.md".into(),
             content: text(index),
+            truncated: false,
+            total_chars: 4096,
         };
         let memory = |index| AgentMemorySource {
             path: "memory.md".into(),

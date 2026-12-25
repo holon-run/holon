@@ -1,12 +1,47 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
-/// Soft warning threshold (characters) for a single AGENTS.md layer.
-/// Content is never silently truncated.
+/// Per-file character budget for a single AGENTS.md layer.
+/// Workspace layers exceeding this budget are truncated on injection with an
+/// inline notice; agent and user-global layers are preserved with a budget notice.
 pub const AGENTS_MD_FILE_SOFT_LIMIT_CHARS: usize = 16_000;
-/// Soft warning threshold (characters) for all three AGENTS.md layers combined.
-/// Content is never silently truncated.
+/// Combined character budget across all three loaded AGENTS.md layers.
 pub const AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS: usize = 32_000;
+
+/// Truncate instruction text to at most `max_chars` Unicode scalar values.
+///
+/// Prefers snapping back to a clean newline boundary when one appears in the
+/// trailing half of the budget slice so Markdown rules are not split mid-line;
+/// otherwise cuts cleanly at the exact UTF-8 character boundary.
+pub fn truncate_agents_md_content(content: &str, max_chars: usize) -> (String, bool) {
+    let total_chars = content.chars().count();
+    if total_chars <= max_chars {
+        return (content.to_string(), false);
+    }
+    if max_chars == 0 {
+        return (String::new(), true);
+    }
+    let hard_end = content
+        .char_indices()
+        .nth(max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(content.len());
+    let prefix = &content[..hard_end];
+    let next_is_newline = content[hard_end..].starts_with('\n');
+    let cut_end = if next_is_newline {
+        hard_end
+    } else if let Some(last_nl) = prefix.rfind('\n') {
+        if last_nl >= hard_end / 2 {
+            last_nl
+        } else {
+            hard_end
+        }
+    } else {
+        hard_end
+    };
+    (content[..cut_end].to_string(), true)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentsMdBudgetWarning {
@@ -43,6 +78,66 @@ pub struct AgentsMdSource {
     pub path: PathBuf,
     #[serde(default, skip_serializing, skip_deserializing)]
     pub content: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_chars: usize,
+}
+
+impl AgentsMdSource {
+    pub fn loaded_chars(&self) -> usize {
+        self.content.chars().count()
+    }
+
+    pub fn effective_total_chars(&self) -> usize {
+        let loaded = self.loaded_chars();
+        if self.total_chars == 0 && loaded > 0 {
+            loaded
+        } else {
+            self.total_chars.max(loaded)
+        }
+    }
+
+    /// Returns `(injected_content, loaded_chars, total_chars, truncated)`.
+    /// Workspace sources are bounded by `AGENTS_MD_FILE_SOFT_LIMIT_CHARS`;
+    /// agent and user-global sources are always preserved in full.
+    pub fn effective_injection(&self) -> (Cow<'_, str>, usize, usize, bool) {
+        let total_chars = self.effective_total_chars();
+        if self.scope == AgentsMdScope::Workspace {
+            if self.truncated {
+                let loaded_chars = self.loaded_chars();
+                return (
+                    Cow::Borrowed(&self.content),
+                    loaded_chars,
+                    total_chars,
+                    true,
+                );
+            }
+            if self.loaded_chars() > AGENTS_MD_FILE_SOFT_LIMIT_CHARS {
+                let (sliced, truncated) =
+                    truncate_agents_md_content(&self.content, AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
+                let loaded_chars = sliced.chars().count();
+                return (Cow::Owned(sliced), loaded_chars, total_chars, truncated);
+            }
+        }
+        let loaded_chars = self.loaded_chars();
+        (
+            Cow::Borrowed(&self.content),
+            loaded_chars,
+            total_chars,
+            self.truncated,
+        )
+    }
+
+    pub fn truncate_to_budget(&mut self, max_chars: usize) {
+        let total_chars = self.effective_total_chars();
+        self.total_chars = total_chars;
+        let (sliced, truncated) = truncate_agents_md_content(&self.content, max_chars);
+        if truncated {
+            self.content = sliced;
+            self.truncated = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -77,6 +172,8 @@ pub struct LoadedAgentsMd {
 }
 
 impl LoadedAgentsMd {
+    /// Total injected characters across all three AGENTS.md layers (after
+    /// applying workspace auto-load truncation where applicable).
     pub fn total_chars(&self) -> usize {
         [
             self.user_global_source.as_ref(),
@@ -85,15 +182,16 @@ impl LoadedAgentsMd {
         ]
         .into_iter()
         .flatten()
-        .map(|source| source.content.chars().count())
+        .map(|source| source.effective_injection().1)
         .sum()
     }
 
-    /// Evaluate soft budget warning thresholds for all three AGENTS.md layers.
-    /// Content is never silently truncated.
+    /// Evaluate budget warnings for all three AGENTS.md layers.
+    /// Workspace layers over the per-file budget are truncated on injection;
+    /// agent and user-global layers are preserved with a budget notice.
     pub fn budget_warnings(&self) -> Vec<AgentsMdBudgetWarning> {
         let mut warnings = Vec::new();
-        let mut total_chars = 0usize;
+        let mut injected_total_chars = 0usize;
         for source in [
             self.user_global_source.as_ref(),
             self.agent_source.as_ref(),
@@ -102,36 +200,44 @@ impl LoadedAgentsMd {
         .into_iter()
         .flatten()
         {
-            let char_count = source.content.chars().count();
-            total_chars = total_chars.saturating_add(char_count);
-            if char_count > AGENTS_MD_FILE_SOFT_LIMIT_CHARS {
+            let (_, loaded_chars, total_chars, truncated) = source.effective_injection();
+            injected_total_chars = injected_total_chars.saturating_add(loaded_chars);
+            if truncated || total_chars > AGENTS_MD_FILE_SOFT_LIMIT_CHARS {
                 let scope_label = match source.scope {
                     AgentsMdScope::UserGlobal => "user_global",
                     AgentsMdScope::Agent => "agent",
                     AgentsMdScope::Workspace => "workspace",
                 };
+                let message = if truncated {
+                    format!(
+                        "AGENTS.md ({scope_label} at {}) has {total_chars} chars, exceeding auto-load budget of {AGENTS_MD_FILE_SOFT_LIMIT_CHARS} chars (truncated to {loaded_chars} chars on injection)",
+                        source.path.display()
+                    )
+                } else {
+                    format!(
+                        "AGENTS.md ({scope_label} at {}) has {total_chars} chars, exceeding soft warning threshold of {AGENTS_MD_FILE_SOFT_LIMIT_CHARS} chars (full content preserved without truncation)",
+                        source.path.display()
+                    )
+                };
                 warnings.push(AgentsMdBudgetWarning {
                     kind: "file_soft_limit_exceeded".to_string(),
                     scope: Some(source.scope.clone()),
                     path: Some(source.path.clone()),
-                    char_count,
+                    char_count: total_chars,
                     threshold_chars: AGENTS_MD_FILE_SOFT_LIMIT_CHARS,
-                    message: format!(
-                        "AGENTS.md ({scope_label} at {}) has {char_count} chars, exceeding soft warning threshold of {AGENTS_MD_FILE_SOFT_LIMIT_CHARS} chars (full content preserved without truncation)",
-                        source.path.display()
-                    ),
+                    message,
                 });
             }
         }
-        if total_chars > AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS {
+        if injected_total_chars > AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS {
             warnings.push(AgentsMdBudgetWarning {
                 kind: "total_soft_limit_exceeded".to_string(),
                 scope: None,
                 path: None,
-                char_count: total_chars,
+                char_count: injected_total_chars,
                 threshold_chars: AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS,
                 message: format!(
-                    "Combined AGENTS.md layers total {total_chars} chars, exceeding soft warning threshold of {AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS} chars (full content preserved without truncation)"
+                    "Combined AGENTS.md layers total {injected_total_chars} chars, exceeding soft warning threshold of {AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS} chars (full agent/user-global content preserved without truncation)"
                 ),
             });
         }
@@ -144,14 +250,21 @@ pub struct AgentsMdSourceView {
     pub scope: AgentsMdScope,
     pub kind: AgentsMdKind,
     pub path: PathBuf,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_chars: usize,
 }
 
 impl From<&AgentsMdSource> for AgentsMdSourceView {
     fn from(value: &AgentsMdSource) -> Self {
+        let (_, _, total_chars, truncated) = value.effective_injection();
         Self {
             scope: value.scope.clone(),
             kind: value.kind.clone(),
             path: value.path.clone(),
+            truncated,
+            total_chars,
         }
     }
 }

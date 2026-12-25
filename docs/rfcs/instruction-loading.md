@@ -100,6 +100,33 @@ defaults, legacy aliases, and content omission remain unchanged; old strict
 enum clients may need updating to accept the new value. No database migration
 is needed.
 
+## Size Budget, Truncation, And Self-Compaction
+
+Instruction loading enforces a 16,000-character per-file budget and a
+32,000-character combined budget across loaded layers:
+
+- **Workspace scope (`AGENTS.md` / `CLAUDE.md` fallback)**: After same-file
+  deduplication against agent scope, workspace files exceeding 16,000 characters
+  are truncated on load/injection at a safe UTF-8 character or trailing line
+  boundary without modifying the source file on disk. Prompt assembly appends an
+  inline notice carrying loaded characters, total characters, and file path so
+  the agent can read remaining sections on demand.
+- **Agent scope (`agent_home/AGENTS.md`)**: Preserved in full without silent
+  truncation. When the agent file exceeds 16,000 characters or the combined
+  injected layers exceed 32,000 characters, prompt assembly appends a
+  deterministic `PromptStability::AgentScoped` budget notice guiding the agent
+  to compact `AGENTS.md` and move granular details into `memory/`, `skills/`,
+  `notes/`, or `work/`.
+- **User-global scope (`~/.agents/AGENTS.md`)**: Preserved in full without
+  truncation; when exceeding 16,000 characters, prompt assembly appends a
+  deterministic read-only notice reminding the agent not to modify the
+  operator's user-global layer without authorization.
+- **Metadata and server-side warnings**: `AgentsMdSource` and
+  `AgentsMdSourceView` expose `truncated` and `total_chars`, surfaced in
+  `turn_context_built` audit events and prompt previews. Server-side `WARN` logs
+  from instruction loading are deduplicated by `(agent_id, warning_fingerprint)`
+  so repeated refreshes emit warnings only when the warning state changes.
+
 ## Hierarchical Loading
 
 Optional hierarchical `AGENTS.md` loading from `workspace_anchor` down to the

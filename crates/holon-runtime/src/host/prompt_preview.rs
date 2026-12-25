@@ -109,7 +109,8 @@ impl RuntimeHost {
         .snapshot();
         let agent_home = self.agent_data_dir(&identity.agent_id);
         let config = self.config();
-        let loaded_agents_md = load_agents_md(
+        let loaded_agents_md = load_agents_md_for_agent(
+            &identity.agent_id,
             config.user_home_dir.as_deref(),
             agent_home.as_path(),
             crate::runtime::workspace::workspace_anchor_for_state_ref(&state),

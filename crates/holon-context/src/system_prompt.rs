@@ -5,7 +5,7 @@ use std::path::Path;
 use holon_domain::{
     AgentIdentityView, AgentMemorySource, AgentsMdKind, AgentsMdLoadStatus, AgentsMdSource,
     LoadedAgentMemory, LoadedAgentsMd, MessageBody, MessageEnvelope, MessageOrigin,
-    SkillsRuntimeView, ToolSpec,
+    SkillsRuntimeView, ToolSpec, AGENTS_MD_FILE_SOFT_LIMIT_CHARS, AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS,
 };
 
 use crate::{
@@ -85,7 +85,7 @@ pub fn build_system_sections(
     {
         sections.push(section);
     }
-    if let Some(section) = agent_agents_md_section(loaded_agents_md.agent_source.as_ref()) {
+    if let Some(section) = agent_agents_md_section(loaded_agents_md) {
         sections.push(section);
     }
     if let Some(section) =
@@ -134,18 +134,52 @@ pub fn connector_usage_contract_section(content: String) -> PromptSection {
     )
 }
 
-fn agent_agents_md_section(source: Option<&AgentsMdSource>) -> Option<PromptSection> {
-    source.map(|source| {
-        section(
-            "agent_agents_md",
-            PromptStability::AgentScoped,
-            format!(
-                "Apply the following agent-scoped AGENTS.md guidance from {}:\n\n{}",
+fn agent_agents_md_section(loaded_agents_md: &LoadedAgentsMd) -> Option<PromptSection> {
+    let source = loaded_agents_md.agent_source.as_ref()?;
+    let mut body = format!(
+        "Apply the following agent-scoped AGENTS.md guidance from {}:\n\n{}",
+        source.path.display(),
+        source.content
+    );
+    let agent_chars = source.effective_total_chars();
+    let total_chars = loaded_agents_md.total_chars();
+    let file_exceeded = agent_chars > AGENTS_MD_FILE_SOFT_LIMIT_CHARS;
+    let total_exceeded = total_chars > AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS;
+    if file_exceeded || total_exceeded {
+        let reason = match (file_exceeded, total_exceeded) {
+            (true, true) => format!(
+                "`agent_home/AGENTS.md` ({}) currently has {} characters (exceeding the {}-character per-file budget) and combined loaded `AGENTS.md` layers total {} characters (exceeding the {}-character combined budget).",
                 source.path.display(),
-                source.content
+                agent_chars,
+                AGENTS_MD_FILE_SOFT_LIMIT_CHARS,
+                total_chars,
+                AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS,
             ),
-        )
-    })
+            (true, false) => format!(
+                "`agent_home/AGENTS.md` ({}) currently has {} characters, exceeding the {}-character per-file budget.",
+                source.path.display(),
+                agent_chars,
+                AGENTS_MD_FILE_SOFT_LIMIT_CHARS,
+            ),
+            (false, true) => format!(
+                "Combined loaded `AGENTS.md` layers total {} characters (with `agent_home/AGENTS.md` at {} contributing {} characters), exceeding the {}-character combined budget.",
+                total_chars,
+                source.path.display(),
+                agent_chars,
+                AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS,
+            ),
+            (false, false) => unreachable!(),
+        };
+        body.push_str(&format!(
+            "\n\n[budget notice: {reason} Full content is preserved for this turn, but you should compact `{}` at a suitable point: keep only concise, durable core responsibilities and boundary rules in `AGENTS.md`; move granular preferences and long-term memory to `memory/operator.md` or `memory/self.md` (retrieved on demand); move reusable workflows into `agent_home/skills/`; and move transient notes or reports to `notes/` or `work/`. Once compacted below budget, this notice disappears on the next reload.]",
+            source.path.display(),
+        ));
+    }
+    Some(section(
+        "agent_agents_md",
+        PromptStability::AgentScoped,
+        body,
+    ))
 }
 
 fn agent_memory_operator_section(source: Option<&AgentMemorySource>) -> Option<PromptSection> {
@@ -199,17 +233,26 @@ fn agent_memory_self_section(source: Option<&AgentMemorySource>) -> Option<Promp
 }
 
 fn user_global_agents_md_section(source: Option<&AgentsMdSource>) -> Option<PromptSection> {
-    source.map(|source| {
-        section(
-            "user_global_agents_md",
-            PromptStability::AgentScoped,
-            format!(
-                "Apply the following user-global AGENTS.md guidance from {}. Treat it as default cross-agent, cross-workspace guidance with lower precedence than agent-scoped, workspace-scoped, or turn-scoped instructions:\n\n{}",
-                source.path.display(),
-                source.content
-            ),
-        )
-    })
+    let source = source?;
+    let mut body = format!(
+        "Apply the following user-global AGENTS.md guidance from {}. Treat it as default cross-agent, cross-workspace guidance with lower precedence than agent-scoped, workspace-scoped, or turn-scoped instructions:\n\n{}",
+        source.path.display(),
+        source.content
+    );
+    let char_count = source.effective_total_chars();
+    if char_count > AGENTS_MD_FILE_SOFT_LIMIT_CHARS {
+        body.push_str(&format!(
+            "\n\n[budget notice: user-global `AGENTS.md` ({}) currently has {} characters, exceeding the {}-character per-file budget. Full content is preserved without truncation. This file belongs to the operator's user-global layer; do not modify it unless explicitly authorized by the operator.]",
+            source.path.display(),
+            char_count,
+            AGENTS_MD_FILE_SOFT_LIMIT_CHARS,
+        ));
+    }
+    Some(section(
+        "user_global_agents_md",
+        PromptStability::AgentScoped,
+        body,
+    ))
 }
 
 fn agent_contract_section(identity: &AgentIdentityView) -> PromptSection {
@@ -225,22 +268,30 @@ fn agent_contract_section(identity: &AgentIdentityView) -> PromptSection {
 }
 
 fn workspace_agents_md_section(source: Option<&AgentsMdSource>) -> Option<PromptSection> {
-    source.map(|source| {
-        let label = match source.kind {
-            AgentsMdKind::AgentsMd => "workspace-scoped AGENTS.md guidance",
-            AgentsMdKind::ClaudeMdFallback => "workspace-scoped CLAUDE.md fallback guidance",
-        };
-        section(
-            "workspace_agents_md",
-            PromptStability::AgentScoped,
-            format!(
-                "Apply the following {} from {}:\n\n{}",
-                label,
-                source.path.display(),
-                source.content
-            ),
-        )
-    })
+    let source = source?;
+    let label = match source.kind {
+        AgentsMdKind::AgentsMd => "workspace-scoped AGENTS.md guidance",
+        AgentsMdKind::ClaudeMdFallback => "workspace-scoped CLAUDE.md fallback guidance",
+    };
+    let (injected, loaded_chars, total_chars, truncated) = source.effective_injection();
+    let mut body = format!(
+        "Apply the following {} from {}:\n\n{}",
+        label,
+        source.path.display(),
+        injected
+    );
+    if truncated {
+        body.push_str(&format!(
+            "\n\n[truncated at the auto-load budget ({AGENTS_MD_FILE_SOFT_LIMIT_CHARS} chars): this slice covers {loaded_chars} of {total_chars} characters from `{}`; the remainder was not auto-loaded. Read `{}` on demand with a file-reading tool when you need later sections. Do not edit or trim this project workspace instruction file merely because auto-loading truncated it.]",
+            source.path.display(),
+            source.path.display(),
+        ));
+    }
+    Some(section(
+        "workspace_agents_md",
+        PromptStability::AgentScoped,
+        body,
+    ))
 }
 
 pub fn describe_agents_md_source(
@@ -262,7 +313,23 @@ pub fn describe_agents_md_source(
         AgentsMdKind::AgentsMd => "AGENTS.md",
         AgentsMdKind::ClaudeMdFallback => "CLAUDE.md fallback",
     };
-    format!("{} ({})", source.path.display(), kind)
+    let (_, loaded_chars, total_chars, truncated) = source.effective_injection();
+    if truncated {
+        format!(
+            "{} ({}) [loaded_chars={}, total_chars={}, truncated=true]",
+            source.path.display(),
+            kind,
+            loaded_chars,
+            total_chars
+        )
+    } else {
+        format!(
+            "{} ({}) [total_chars={}, truncated=false]",
+            source.path.display(),
+            kind,
+            total_chars
+        )
+    }
 }
 
 fn delegated_task_section(identity: &AgentIdentityView) -> Option<PromptSection> {

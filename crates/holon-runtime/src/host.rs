@@ -129,7 +129,7 @@ use crate::{
         initialize_agent_home_without_template_with_home, template_provenance_path,
         TemplateProvenanceRecord, DEFAULT_AGENT_TEMPLATE_ID,
     },
-    agents_md::load_agents_md,
+    agents_md::load_agents_md_for_agent,
     callbacks::hash_callback_token,
     config::{AppConfig, RuntimeModelCatalog},
     context::ContextConfig,
