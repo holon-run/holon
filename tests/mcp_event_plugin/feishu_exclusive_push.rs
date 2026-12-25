@@ -1317,9 +1317,17 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
     let added: Vec<_> = futures_util::future::try_join_all(futs).await?;
     assert_eq!(added.len(), 10);
 
-    fs_wait_for(
+    // #5921: scale the shared-WS binding-activation budget linearly with the
+    // number of concurrent stream subscriptions instead of a fixed 15s. Each
+    // fs_wait_for poll round issues one mcp_subscription_status RPC per
+    // binding, and full-tier CI runs (all shards on loaded runners) inflate
+    // those round trips: ten bindings missed the fixed 15s budget once
+    // (CI run 51804902153). 10s base + 2s per stream => 30s for ten streams.
+    let stream_count = added.len();
+    let activation_budget = Duration::from_secs(10) + Duration::from_secs(2) * stream_count as u32;
+    let activation_wait = fs_wait_for(
         "all 10 Feishu bindings active on 1 WS",
-        Duration::from_secs(15),
+        activation_budget,
         || {
             let host = host.clone();
             let mock_a = mock_a.clone();
@@ -1343,7 +1351,31 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
             }
         },
     )
-    .await?;
+    .await;
+    if let Err(wait_err) = activation_wait {
+        // Best-effort recheck once the budget expired: distinguish zero vs
+        // partial activation and name the bindings that are not Active yet.
+        let mut active = 0usize;
+        let mut not_active = Vec::new();
+        for (i, r) in added.iter().enumerate() {
+            let agent = format!("fs-agent-{i}");
+            match host.mcp_subscription_status(&agent, &r.binding_id).await {
+                Ok(summary) if summary.status == BindingStatus::Active => active += 1,
+                Ok(summary) => not_active.push(format!(
+                    "fs-agent-{i}/{}={:?}",
+                    r.binding_id, summary.status
+                )),
+                Err(err) => not_active.push(format!(
+                    "fs-agent-{i}/{}=status query failed: {err}",
+                    r.binding_id
+                )),
+            }
+        }
+        anyhow::bail!(
+            "{wait_err} (recheck: ws_count={}, active={active}/{stream_count}, not active: {not_active:?})",
+            mock_a.active_ws_count()
+        );
+    }
 
     let snap = host.mcp_server_host().snapshot();
     assert_eq!(snap.active_instances.len(), 1);
