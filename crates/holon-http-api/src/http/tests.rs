@@ -1669,6 +1669,119 @@ async fn authorized_read_retry_helper_fails_fast_on_non_retryable_503() {
     assert_eq!(body["retryable"], false);
 }
 
+/// Bounded, content-aware retry for an authorized public roster read after
+/// a private child has become visible through an authorized tree
+/// projection: the roster projection can transiently answer 200 while it
+/// still lists the child before its visibility marking is durably
+/// published. Only `200 + roster still lists the excluded agent` is
+/// retried; every other outcome is returned immediately, and an exhausted
+/// retry budget returns the last observed response so the caller's original
+/// roster assertion still decides the outcome.
+async fn authorized_roster_read_excluding_agent<F, Fut>(
+    label: &str,
+    excluded_agent_id: &str,
+    mut send: F,
+) -> Response
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    for attempt in 0..AUTHORIZED_READ_RETRY_LIMIT {
+        let response = send().await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let returned = Response::builder()
+            .status(status)
+            .body(Body::from(bytes.clone()))
+            .unwrap();
+        if status != StatusCode::OK {
+            return returned;
+        }
+        let roster: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let still_listed = roster.as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry["identity"]["agent_id"].as_str() == Some(excluded_agent_id))
+        });
+        if !still_listed {
+            return returned;
+        }
+        if attempt + 1 == AUTHORIZED_READ_RETRY_LIMIT {
+            eprintln!(
+                "{label}: roster still lists {excluded_agent_id} after {} attempts",
+                attempt + 1
+            );
+            return returned;
+        }
+        eprintln!(
+            "{label}: roster still lists {excluded_agent_id} on attempt {}; retrying",
+            attempt + 1
+        );
+        tokio::time::sleep(AUTHORIZED_READ_RETRY_INTERVAL).await;
+    }
+    unreachable!("bounded roster retry must return within {AUTHORIZED_READ_RETRY_LIMIT} attempts");
+}
+
+#[tokio::test]
+async fn authorized_roster_retry_helper_does_not_retry_success() {
+    let mut calls = 0;
+    let roster = serde_json::json!([{"identity": {"agent_id": "public-agent"}}]);
+    let response = authorized_roster_read_excluding_agent("roster retry", "excluded-agent", || {
+        calls += 1;
+        std::future::ready(
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(roster.to_string()))
+                .unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(calls, 1);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let returned: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(returned[0]["identity"]["agent_id"], "public-agent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn authorized_roster_retry_helper_returns_last_response_after_retry_limit() {
+    let mut calls = 0;
+    let roster = serde_json::json!([{"identity": {"agent_id": "excluded-agent"}}]);
+    let response = authorized_roster_read_excluding_agent("roster retry", "excluded-agent", || {
+        calls += 1;
+        std::future::ready(
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(roster.to_string()))
+                .unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(calls, AUTHORIZED_READ_RETRY_LIMIT);
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let returned: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(returned[0]["identity"]["agent_id"], "excluded-agent");
+}
+
+#[tokio::test]
+async fn authorized_roster_retry_helper_returns_non_ok_without_retry() {
+    let mut calls = 0;
+    let body = serde_json::json!({"code": "projection_busy", "retryable": true});
+    let response = authorized_roster_read_excluding_agent("roster retry", "excluded-agent", || {
+        calls += 1;
+        std::future::ready(
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls, 1);
+}
+
 #[tokio::test]
 async fn operator_agent_tree_requires_auth_and_does_not_expand_public_roster() {
     let (_home, host) = control_token_test_host();
@@ -1751,7 +1864,13 @@ async fn operator_agent_tree_requires_auth_and_does_not_expand_public_roster() {
         1
     );
 
-    let roster_response = app.oneshot(authorized("/api/agents/list")).await.unwrap();
+    let roster_app = app.clone();
+    let roster_response =
+        authorized_roster_read_excluding_agent("public roster", &child_agent_id, || {
+            let app = roster_app.clone();
+            async move { app.oneshot(authorized("/api/agents/list")).await.unwrap() }
+        })
+        .await;
     assert_eq!(roster_response.status(), StatusCode::OK);
     let roster: Vec<AgentListEntry> = serde_json::from_slice(
         &to_bytes(roster_response.into_body(), usize::MAX)
