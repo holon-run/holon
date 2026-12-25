@@ -102,7 +102,11 @@ impl TaskWorktreeGeneration {
             && artifact.registered_by_incarnation == Some(incarnation)
     }
 
-    fn matches_task_registration(&self, metadata: &serde_json::Value) -> bool {
+    pub(super) fn registration_token(&self) -> Option<&str> {
+        self.registration_token.as_deref()
+    }
+
+    pub(super) fn matches_task_registration(&self, metadata: &serde_json::Value) -> bool {
         match self.registration_token.as_ref() {
             Some(token) => {
                 serde_json::from_value::<TaskWorktreeRegistration>(metadata["registration"].clone())
@@ -268,39 +272,64 @@ impl RuntimeHandle {
                 .ok_or_else(|| anyhow!("agent has no active workspace attachment"))?;
             (entry.workspace_id.clone(), entry.workspace_anchor.clone())
         };
-        let execution_root_id = match registration {
-            Some(registration) => {
-                let entry = self
-                    .inner
-                    .runtime_db
-                    .execution_root_entries()
-                    .get(&registration.execution_root_id)?
-                    .context("missing task worktree registration")?;
-                let workspace = self
-                    .workspace_entry_for_use(&workspace_id)
-                    .await?
-                    .context("missing task workspace")?;
-                anyhow::ensure!(
-                    entry.workspace_id == workspace_id
-                        && entry.filesystem_path == worktree_path
-                        && entry
-                            .worktree
-                            .as_ref()
-                            .and_then(|artifact| artifact.generation.as_ref())
-                            .is_some_and(
-                                |generation| generation.token == registration.generation_token
-                            ),
-                    "task worktree registration changed before entry"
-                );
-                super::worktree_evidence::verify_live_generation(&workspace, &entry)?;
-                entry.execution_root_id
-            }
+        let execution_root_id = match registration.as_ref() {
+            Some(registration) => registration.execution_root_id.clone(),
             None => Self::build_execution_root_id(
                 &workspace_id,
                 WorkspaceProjectionKind::GitWorktreeRoot,
                 &worktree_path,
             )?,
         };
+        let _checkout_admission = if let Some(bridge) = self.inner.host_bridge.as_ref() {
+            Some(bridge.enter_checkout_admission(
+                &crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                    &execution_root_id,
+                    &worktree_path,
+                ),
+            )?)
+        } else {
+            None
+        };
+        if let Some(registration) = registration {
+            let entry = self
+                .inner
+                .runtime_db
+                .execution_root_entries()
+                .get(&registration.execution_root_id)?
+                .context("missing task worktree registration")?;
+            let workspace = self
+                .workspace_entry_for_use(&workspace_id)
+                .await?
+                .context("missing task workspace")?;
+            anyhow::ensure!(
+                entry.removed_at.is_none()
+                    && entry.workspace_id == workspace_id
+                    && entry.filesystem_path == worktree_path
+                    && entry.worktree.as_ref().is_some_and(|artifact| {
+                        artifact.removal_intent.is_none()
+                            && !super::worktree_evidence::has_legacy_removal_intent(artifact)
+                            && artifact.generation.as_ref().is_some_and(|generation| {
+                                generation.token == registration.generation_token
+                            })
+                    }),
+                "task worktree registration changed or is being removed before entry"
+            );
+            super::worktree_evidence::verify_live_generation(&workspace, &entry)?;
+        } else if let Some(existing) = self
+            .inner
+            .runtime_db
+            .execution_root_entries()
+            .get(&execution_root_id)?
+        {
+            anyhow::ensure!(
+                existing.removed_at.is_none()
+                    && existing.worktree.as_ref().is_none_or(|artifact| {
+                        artifact.removal_intent.is_none()
+                            && !super::worktree_evidence::has_legacy_removal_intent(artifact)
+                    }),
+                "managed worktree execution root is removed or has pending removal"
+            );
+        }
         let occupancy = if let Some(bridge) = self.inner.host_bridge.as_ref() {
             bridge
                 .acquire_workspace_occupancy(

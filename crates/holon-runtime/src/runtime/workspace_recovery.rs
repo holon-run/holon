@@ -430,6 +430,16 @@ pub(super) async fn recover_to_agent_home(
         guard.current_run_abort.is_none(),
         "projection recovery cannot run while a resident run is in flight"
     );
+    let _checkout_admission = if let Some(bridge) = runtime.inner.host_bridge.as_ref() {
+        Some(bridge.enter_checkout_admission(
+            &crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                &evidence.execution_root_id,
+                &evidence.execution_root,
+            ),
+        )?)
+    } else {
+        None
+    };
     let data_dir = runtime.inner.storage.data_dir().to_path_buf();
     let command = crate::runtime_db::projection_recovery::ProjectionRecoveryCommand {
         agent_id: state.id.clone(),

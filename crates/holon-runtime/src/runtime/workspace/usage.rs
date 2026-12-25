@@ -626,15 +626,24 @@ impl WorkspaceRootIndex {
     /// Match an absolute path against registered roots in this workspace using
     /// the most-specific path-component match. Returns all roots tied at the
     /// most-specific path (for example when a path was reused across
-    /// generations).
+    /// generations). Matches both lexical normalized paths and canonicalized
+    /// real paths (including symlink aliases).
     fn match_most_specific_path(&self, raw_path: &Path) -> Vec<&ExecutionRootEntry> {
-        let candidate = normalize_or_raw(raw_path);
+        let candidate_norm = normalize_or_raw(raw_path);
+        let candidate_real = canonicalize_with_ancestor(raw_path);
         let mut best_depth = 0usize;
         let mut matches = Vec::new();
         for root in &self.all {
-            let root_path = normalize_or_raw(&root.filesystem_path);
-            if path_is_same_or_descendant(&candidate, &root_path) {
-                let depth = root_path.components().count();
+            let root_norm = normalize_or_raw(&root.filesystem_path);
+            let root_real = canonicalize_with_ancestor(&root.filesystem_path);
+            let matched_depth = if path_is_same_or_descendant(&candidate_norm, &root_norm) {
+                Some(root_norm.components().count())
+            } else if path_is_same_or_descendant(&candidate_real, &root_real) {
+                Some(root_real.components().count())
+            } else {
+                None
+            };
+            if let Some(depth) = matched_depth {
                 if depth > best_depth {
                     best_depth = depth;
                     matches.clear();
@@ -648,12 +657,51 @@ impl WorkspaceRootIndex {
     }
 }
 
-fn normalize_or_raw(path: &Path) -> PathBuf {
+pub(crate) fn normalize_or_raw(path: &Path) -> PathBuf {
     crate::system::workspace::normalize_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Canonicalize `path` when it exists, or canonicalize its deepest existing
+/// ancestor and re-attach the normalized suffix when the leaf is absent.
+/// This resolves symlink aliases consistently before and after checkout removal.
+pub(crate) fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
+    let normalized = normalize_or_raw(path);
+    if let Ok(real) = std::fs::canonicalize(&normalized) {
+        return real;
+    }
+    let mut current = normalized.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = real_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        current = parent;
+    }
+    normalized
 }
 
 fn path_is_same_or_descendant(candidate: &Path, root: &Path) -> bool {
     candidate == root || candidate.starts_with(root)
+}
+
+/// True when `candidate` points to `root` or inside `root`, comparing both
+/// lexically normalized paths and symlink-resolved real paths.
+pub(crate) fn path_matches_checkout(candidate: &Path, root: &Path) -> bool {
+    let cand_norm = normalize_or_raw(candidate);
+    let root_norm = normalize_or_raw(root);
+    if path_is_same_or_descendant(&cand_norm, &root_norm) {
+        return true;
+    }
+    let cand_real = canonicalize_with_ancestor(candidate);
+    let root_real = canonicalize_with_ancestor(root);
+    path_is_same_or_descendant(&cand_real, &root_real)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -824,8 +872,14 @@ fn load_scoped_agent_states_on(
     root_index: &WorkspaceRootIndex,
     builder: &mut UsageViewBuilder,
 ) -> Result<Vec<AgentState>> {
+    let target_root_path = query
+        .execution_root_id
+        .as_deref()
+        .and_then(|id| root_index.get(id))
+        .map(|entry| entry.filesystem_path.as_path());
     // Select only agent states that touch `query.workspace_id`, reference the
-    // queried root, have a legacy `worktree_session`, or have malformed JSON
+    // queried root (including via path aliases when `execution_root_id` is
+    // specified), have a legacy `worktree_session`, or have malformed JSON
     // that cannot be ruled out of `query.workspace_id`.
     let mut stmt = connection.prepare(
         "SELECT agent_id, payload_json
@@ -834,6 +888,7 @@ fn load_scoped_agent_states_on(
             OR active_workspace_id = ?1
             OR json_extract(payload_json, '$.active_workspace_entry.workspace_id') = ?1
             OR (?2 IS NOT NULL AND json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?2)
+            OR (?2 IS NOT NULL AND json_valid(payload_json) AND json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL)
             OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
             OR EXISTS (
                 SELECT 1
@@ -856,18 +911,24 @@ fn load_scoped_agent_states_on(
         let payload: String = row.get(1)?;
         match serde_json::from_str::<AgentState>(&payload) {
             Ok(state) => {
-                let touches_workspace = state
-                    .active_workspace_entry
-                    .as_ref()
-                    .is_some_and(|e| e.workspace_id == query.workspace_id)
-                    || state
-                        .attached_workspaces
-                        .iter()
-                        .any(|ws| ws == &query.workspace_id)
+                let touches_workspace = state.active_workspace_entry.as_ref().is_some_and(|e| {
+                    e.workspace_id == query.workspace_id
+                        || query.execution_root_id.as_deref() == Some(e.execution_root_id.as_str())
+                        || target_root_path.is_some_and(|root_path| {
+                            path_matches_checkout(&e.execution_root, root_path)
+                                || path_matches_checkout(&e.cwd, root_path)
+                        })
+                }) || state
+                    .attached_workspaces
+                    .iter()
+                    .any(|ws| ws == &query.workspace_id)
                     || state.worktree_session.as_ref().is_some_and(|session| {
                         !root_index
                             .match_most_specific_path(&session.worktree_path)
                             .is_empty()
+                            || target_root_path.is_some_and(|root_path| {
+                                path_matches_checkout(&session.worktree_path, root_path)
+                            })
                     });
                 if touches_workspace {
                     states.push(state);
@@ -987,17 +1048,36 @@ fn collect_active_selection(
     query: &WorkspaceUsageQuery,
     builder: &mut UsageViewBuilder,
 ) {
-    if active.workspace_id != query.workspace_id {
-        return;
-    }
-    if let Some(expected_root) = query.execution_root_id.as_deref() {
-        if active.execution_root_id != expected_root {
+    let matched_by_alias_path = if let Some(expected_root) = query.execution_root_id.as_deref() {
+        if active.execution_root_id == expected_root {
+            if active.workspace_id != query.workspace_id {
+                return;
+            }
+            false
+        } else if let Some(target_root) = root_index.get(expected_root) {
+            let matches_path =
+                path_matches_checkout(&active.execution_root, &target_root.filesystem_path)
+                    || path_matches_checkout(&active.cwd, &target_root.filesystem_path);
+            if !matches_path {
+                return;
+            }
+            true
+        } else {
             return;
         }
-    }
-    let root_generation = root_index
-        .root_generation(&active.execution_root_id)
-        .map(str::to_owned);
+    } else {
+        if active.workspace_id != query.workspace_id {
+            return;
+        }
+        false
+    };
+    let root_generation = if matched_by_alias_path {
+        None
+    } else {
+        root_index
+            .root_generation(&active.execution_root_id)
+            .map(str::to_owned)
+    };
     if !matches_root_generation(
         query,
         root_generation.as_deref(),
@@ -1314,65 +1394,86 @@ fn resolve_task_root_bindings(
         let belongs_to_workspace = registered.is_some()
             || explicit_workspace_id == Some(query.workspace_id.as_str())
             || root_id == format!("canonical_root:{}", query.workspace_id);
-        if !belongs_to_workspace {
-            return Vec::new();
+        let matches_expected_root = query
+            .execution_root_id
+            .as_deref()
+            .is_none_or(|expected| expected == root_id);
+        if belongs_to_workspace && matches_expected_root {
+            let path = registered
+                .map(|entry| entry.filesystem_path.clone())
+                .or_else(|| {
+                    detail
+                        .pointer("/worktree/worktree_path")
+                        .and_then(Value::as_str)
+                        .or_else(|| detail.get("workdir").and_then(Value::as_str))
+                        .map(PathBuf::from)
+                });
+            let resolved_generation = explicit_generation
+                .or_else(|| root_index.root_generation(root_id).map(str::to_owned));
+            let generation_unproven = resolved_generation.is_none();
+            return vec![TaskRootBinding {
+                execution_root_id: Some(root_id.to_string()),
+                execution_root_path: path,
+                root_generation: resolved_generation,
+                intent,
+                generation_unproven,
+            }];
         }
-        if let Some(expected_root) = query.execution_root_id.as_deref() {
-            if root_id != expected_root {
-                return Vec::new();
-            }
-        }
-        let path = registered
-            .map(|entry| entry.filesystem_path.clone())
-            .or_else(|| {
-                detail
-                    .pointer("/worktree/worktree_path")
-                    .and_then(Value::as_str)
-                    .or_else(|| detail.get("workdir").and_then(Value::as_str))
-                    .map(PathBuf::from)
-            });
-        let resolved_generation =
-            explicit_generation.or_else(|| root_index.root_generation(root_id).map(str::to_owned));
-        let generation_unproven = resolved_generation.is_none();
-        return vec![TaskRootBinding {
-            execution_root_id: Some(root_id.to_string()),
-            execution_root_path: path,
-            root_generation: resolved_generation,
-            intent,
-            generation_unproven,
-        }];
+        // Even if `explicit_root_id` points to a different/stale root ID, fall
+        // through to check whether the task's checkout paths alias the queried
+        // checkout (for example a reused path or symlink alias).
     }
 
     // Priority 2: Path-based match (`worktree.worktree_path` or `workdir`).
-    let path_str = detail
+    let mut path_candidates = Vec::new();
+    if let Some(p) = detail
         .pointer("/worktree/worktree_path")
         .and_then(Value::as_str)
-        .or_else(|| detail.get("workdir").and_then(Value::as_str));
-    let Some(path_str) = path_str else {
+    {
+        path_candidates.push(p);
+    }
+    if let Some(p) = detail.get("workdir").and_then(Value::as_str) {
+        if !path_candidates.contains(&p) {
+            path_candidates.push(p);
+        }
+    }
+    if path_candidates.is_empty() {
         return Vec::new();
-    };
-    let matched_roots = root_index.match_most_specific_path(Path::new(path_str));
+    }
     let mut bindings = Vec::new();
-    for root in matched_roots {
-        if let Some(expected_root) = query.execution_root_id.as_deref() {
-            if root.execution_root_id != expected_root {
+    let mut seen_root_ids = HashSet::new();
+    for path_str in path_candidates {
+        let matched_roots = root_index.match_most_specific_path(Path::new(path_str));
+        for root in matched_roots {
+            if let Some(expected_root) = query.execution_root_id.as_deref() {
+                if root.execution_root_id != expected_root {
+                    continue;
+                }
+            }
+            if !seen_root_ids.insert(root.execution_root_id.clone()) {
                 continue;
             }
+            let same_explicit_root =
+                explicit_root_id.is_none_or(|explicit| explicit == root.execution_root_id.as_str());
+            let resolved_generation = if same_explicit_root {
+                explicit_generation.clone()
+            } else {
+                None
+            };
+            bindings.push(TaskRootBinding {
+                execution_root_id: Some(root.execution_root_id.clone()),
+                execution_root_path: Some(root.filesystem_path.clone()),
+                root_generation: resolved_generation.clone().or_else(|| {
+                    root_index
+                        .root_generation(&root.execution_root_id)
+                        .map(str::to_owned)
+                }),
+                intent,
+                // Path-only or alias-root match cannot prove exclusion of
+                // another generation at the same path.
+                generation_unproven: resolved_generation.is_none(),
+            });
         }
-        let resolved_generation = explicit_generation.clone();
-        bindings.push(TaskRootBinding {
-            execution_root_id: Some(root.execution_root_id.clone()),
-            execution_root_path: Some(root.filesystem_path.clone()),
-            root_generation: resolved_generation.clone().or_else(|| {
-                root_index
-                    .root_generation(&root.execution_root_id)
-                    .map(str::to_owned)
-            }),
-            intent,
-            // Path-only match without explicit generation token cannot prove
-            // exclusion of another generation at the same path.
-            generation_unproven: resolved_generation.is_none(),
-        });
     }
     bindings
 }
@@ -1702,10 +1803,22 @@ fn collect_live_execution_observation(
         return Ok(());
     }
 
+    let target_root_path = query
+        .execution_root_id
+        .as_deref()
+        .and_then(|id| root_index.get(id))
+        .map(|entry| entry.filesystem_path.as_path());
+    let path_aliases_target = target_root_path.is_some_and(|root_path| {
+        observation
+            .execution_root_path
+            .as_deref()
+            .is_some_and(|path| path_matches_checkout(path, root_path))
+    });
+
     // Check workspace association.
     let explicit_ws = observation.workspace_id.as_deref();
     if let Some(ws) = explicit_ws {
-        if ws != query.workspace_id {
+        if ws != query.workspace_id && !path_aliases_target {
             return Ok(());
         }
     }
@@ -1714,13 +1827,21 @@ fn collect_live_execution_observation(
     let resolved_root_id = observation.execution_root_id.clone().or_else(|| {
         observation.execution_root_path.as_deref().and_then(|path| {
             let matched = root_index.match_most_specific_path(path);
+            if let Some(expected_root) = query.execution_root_id.as_deref() {
+                if let Some(exact) = matched
+                    .iter()
+                    .find(|entry| entry.execution_root_id == expected_root)
+                {
+                    return Some(exact.execution_root_id.clone());
+                }
+            }
             (matched.len() == 1).then(|| matched[0].execution_root_id.clone())
         })
     });
 
     // If `workspace_id` was omitted, verify whether an explicit `execution_root_id`
     // belongs to another registered workspace before attributing or flagging it.
-    if explicit_ws.is_none() {
+    if explicit_ws.is_none() && !path_aliases_target {
         if let Some(root_id) = resolved_root_id.as_deref() {
             let belongs_here = root_index.get(root_id).is_some()
                 || root_id == format!("canonical_root:{}", query.workspace_id);
@@ -1787,8 +1908,10 @@ fn collect_live_execution_observation(
 
     if let Some(expected_root) = query.execution_root_id.as_deref() {
         match resolved_root_id.as_deref() {
-            Some(actual_root) if actual_root != expected_root => return Ok(()),
-            None => {
+            Some(actual_root) if actual_root != expected_root && !path_aliases_target => {
+                return Ok(());
+            }
+            None if !path_aliases_target => {
                 // Workspace matches `query.workspace_id`, but root association is unknown.
                 builder.record_uncertainty(
                     WorkspaceUsageUncertainty::ExecutionAssociationUnknown {
@@ -1808,7 +1931,7 @@ fn collect_live_execution_observation(
                 }
                 return Ok(());
             }
-            Some(_) => {}
+            _ => {}
         }
     }
 
@@ -1861,4 +1984,312 @@ fn collect_live_execution_observation(
         visibility,
     );
     Ok(())
+}
+
+/// Identifies the caller's own currently executing turn/run when `RemoveWorktree`
+/// is invoked as a built-in tool inside that turn. Never exempts live checkout
+/// executions (`LiveObservation`), pending tools, nonterminal tasks, or unknown
+/// exits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorktreeCleanupSelfTurn<'a> {
+    pub agent_id: &'a str,
+    pub incarnation: u64,
+    pub run_id: Option<&'a str>,
+    pub turn_id: Option<&'a str>,
+}
+
+impl WorktreeCleanupSelfTurn<'_> {
+    fn allows_durable_reason(
+        self,
+        holder: &WorkspaceUsageHolderIdentity,
+        execution_id: &str,
+        source: WorkspaceExecutionSource,
+    ) -> bool {
+        if holder.agent_id != self.agent_id || holder.incarnation != Some(self.incarnation) {
+            return false;
+        }
+        match source {
+            WorkspaceExecutionSource::DurableRun => self.run_id == Some(execution_id),
+            WorkspaceExecutionSource::DurableTurn => self.turn_id == Some(execution_id),
+            WorkspaceExecutionSource::DurableAttempt => self.run_id.is_some(),
+            WorkspaceExecutionSource::LiveObservation
+            | WorkspaceExecutionSource::DurablePendingTool => false,
+        }
+    }
+
+    fn allows_association_uncertainty(
+        self,
+        holder_agent_id: &str,
+        holder_incarnation: Option<u64>,
+        execution_id: &str,
+        source: WorkspaceExecutionSource,
+    ) -> bool {
+        if holder_agent_id != self.agent_id || holder_incarnation != Some(self.incarnation) {
+            return false;
+        }
+        match source {
+            WorkspaceExecutionSource::DurableRun => self.run_id == Some(execution_id),
+            WorkspaceExecutionSource::DurableTurn => self.turn_id == Some(execution_id),
+            WorkspaceExecutionSource::DurableAttempt => self.run_id.is_some(),
+            WorkspaceExecutionSource::LiveObservation
+            | WorkspaceExecutionSource::DurablePendingTool => false,
+        }
+    }
+}
+
+/// Narrow, explicit exemptions allowed when evaluating `#5840`'s internal
+/// `WorkspaceUsageView` for cleanup or handoff safety.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WorktreeCleanupAllowance<'a> {
+    /// Strict: zero live references and `Complete` snapshot required.
+    None,
+    /// Explicit `RemoveWorktree` (pre-switch or post-switch).
+    ExplicitRemove {
+        caller_self_turn: Option<WorktreeCleanupSelfTurn<'a>>,
+        /// Pre-switch only: caller's own active selection on this exact root.
+        allow_caller_active_selection: Option<(&'a str, u64, &'a str)>,
+    },
+    /// Automatic task-worktree completion or OriginalStop handoff/cleanup.
+    FinishingTask {
+        task_id: &'a str,
+        owner_agent_id: &'a str,
+        owner_incarnation: Option<u64>,
+        expected_generation_token: Option<&'a str>,
+        /// Before atomic handoff detaches the drained child, allow ONLY that
+        /// exact child incarnation's active selection / matching legacy session.
+        allow_child_projection_before_detach: Option<(&'a str, u64, &'a Path)>,
+    },
+}
+
+/// Shared internal safety check for explicit removal, automatic worktree
+/// cleanup, and task handoff (#5841).
+///
+/// Built strictly on `#5840`'s `query_workspace_usage_on` inside the caller's
+/// SQLite snapshot/transaction:
+/// - Never consults `workspace_occupancies` to prove ownership or absence.
+/// - Never applies external display/visibility filtering.
+/// - Rejects sibling active `execution_root_entries` pointing to the same real
+///   checkout (including symlink aliases).
+/// - Rejects any non-exempt holder, nonterminal task, switched-away/in-flight
+///   execution, cancelling/exit-unknown state, or incomplete snapshot.
+pub(crate) fn check_worktree_real_references_on(
+    connection: &Connection,
+    expected: &ExecutionRootEntry,
+    live_executions: &[WorkspaceExecutionObservation],
+    allowance: WorktreeCleanupAllowance<'_>,
+) -> Result<WorkspaceUsageView> {
+    let current = crate::runtime_db::ExecutionRootEntryRepository::get_on(
+        connection,
+        &expected.execution_root_id,
+    )?;
+    anyhow::ensure!(
+        current.as_ref() == Some(expected) && expected.removed_at.is_none(),
+        "execution root registration changed during cleanup"
+    );
+
+    // Reject any competing active registration pointing at or inside this
+    // real checkout (including symlink aliases).
+    {
+        let mut stmt = connection.prepare(
+            "SELECT execution_root_id, filesystem_path
+             FROM execution_root_entries
+             WHERE execution_root_id != ?1 AND removed_at IS NULL",
+        )?;
+        let mut rows = stmt.query([&expected.execution_root_id])?;
+        while let Some(row) = rows.next()? {
+            let other_id: String = row.get(0)?;
+            let other_path: String = row.get(1)?;
+            let other_path = Path::new(&other_path);
+            if path_matches_checkout(other_path, &expected.filesystem_path)
+                || path_matches_checkout(&expected.filesystem_path, other_path)
+            {
+                anyhow::bail!(
+                    "competing active execution root `{other_id}` references the same checkout"
+                );
+            }
+        }
+    }
+
+    let query = WorkspaceUsageQuery::for_workspace(&expected.workspace_id)
+        .with_execution_root(&expected.execution_root_id);
+    let view = query_workspace_usage_on(connection, &query, live_executions)?;
+
+    // When `FinishingTask` is supplied, verify from the same SQLite snapshot
+    // whether that exact task matches `(task_id, owner_agent_id, execution_root_id, generation_token)`.
+    let exact_finishing_task_verified = match allowance {
+        WorktreeCleanupAllowance::FinishingTask {
+            task_id,
+            owner_agent_id,
+            expected_generation_token: Some(expected_token),
+            ..
+        } => {
+            let matches_exact: bool = connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tasks
+                    WHERE task_id = ?1
+                      AND owner_agent_id = ?2
+                      AND json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?3
+                      AND json_extract(payload_json, '$.detail.worktree.registration.generation_token') = ?4
+                )",
+                params![task_id, owner_agent_id, expected.execution_root_id, expected_token],
+                |row| row.get(0),
+            )?;
+            matches_exact
+        }
+        _ => false,
+    };
+
+    for uncertainty in &view.uncertainties {
+        let allowed = match (allowance, uncertainty) {
+            (
+                WorktreeCleanupAllowance::ExplicitRemove {
+                    caller_self_turn: Some(self_turn),
+                    ..
+                },
+                WorkspaceUsageUncertainty::ExecutionAssociationUnknown {
+                    execution_id,
+                    source,
+                    holder_agent_id,
+                    holder_incarnation,
+                },
+            ) => self_turn.allows_association_uncertainty(
+                holder_agent_id,
+                *holder_incarnation,
+                execution_id,
+                *source,
+            ),
+            (
+                WorktreeCleanupAllowance::FinishingTask {
+                    task_id,
+                    owner_agent_id,
+                    owner_incarnation: None,
+                    ..
+                },
+                WorkspaceUsageUncertainty::HolderIncarnationUnknown {
+                    holder_agent_id,
+                    source,
+                    record_id,
+                },
+            ) => {
+                exact_finishing_task_verified
+                    && source == "tasks"
+                    && holder_agent_id == owner_agent_id
+                    && record_id == task_id
+            }
+            _ => false,
+        };
+        if !allowed {
+            anyhow::bail!(
+                "execution root `{}` still has incomplete or uncertain live references: {uncertainty:?}",
+                expected.execution_root_id
+            );
+        }
+    }
+
+    for holder in &view.holders {
+        for reason in &holder.reasons {
+            let allowed = match (allowance, reason) {
+                (WorktreeCleanupAllowance::None, _) => false,
+                (
+                    WorktreeCleanupAllowance::ExplicitRemove {
+                        allow_caller_active_selection: Some((caller_id, caller_inc, target_root)),
+                        ..
+                    },
+                    WorkspaceUsageReason::ActiveSelection {
+                        execution_root_id, ..
+                    },
+                ) => {
+                    holder.holder.agent_id == caller_id
+                        && holder.holder.incarnation == Some(caller_inc)
+                        && execution_root_id == target_root
+                }
+                (
+                    WorktreeCleanupAllowance::ExplicitRemove {
+                        allow_caller_active_selection: Some((caller_id, caller_inc, _)),
+                        ..
+                    },
+                    WorkspaceUsageReason::LegacyWorktreeSession { worktree_path },
+                ) => {
+                    // Only allow the caller's own matching worktree_session when
+                    // the caller also holds the exact active selection being switched away.
+                    holder.holder.agent_id == caller_id
+                        && holder.holder.incarnation == Some(caller_inc)
+                        && normalize_or_raw(worktree_path)
+                            == normalize_or_raw(&expected.filesystem_path)
+                        && holder.reasons.iter().any(|r| {
+                            matches!(
+                                r,
+                                WorkspaceUsageReason::ActiveSelection { execution_root_id, .. }
+                                    if execution_root_id == &expected.execution_root_id
+                            )
+                        })
+                }
+                (
+                    WorktreeCleanupAllowance::ExplicitRemove {
+                        caller_self_turn: Some(self_turn),
+                        ..
+                    },
+                    WorkspaceUsageReason::InFlightExecution {
+                        execution_id,
+                        source,
+                        state: WorkspaceExecutionState::Running,
+                    },
+                ) => self_turn.allows_durable_reason(&holder.holder, execution_id, *source),
+                (
+                    WorktreeCleanupAllowance::FinishingTask {
+                        task_id,
+                        owner_agent_id,
+                        owner_incarnation,
+                        ..
+                    },
+                    WorkspaceUsageReason::NonterminalTask {
+                        task_id: seen_task_id,
+                        ..
+                    },
+                ) => {
+                    exact_finishing_task_verified
+                        && seen_task_id == task_id
+                        && holder.holder.agent_id == owner_agent_id
+                        && owner_incarnation.is_none_or(|expected_inc| {
+                            holder.holder.incarnation == Some(expected_inc)
+                        })
+                }
+                (
+                    WorktreeCleanupAllowance::FinishingTask {
+                        allow_child_projection_before_detach: Some((child_id, child_inc, _)),
+                        ..
+                    },
+                    WorkspaceUsageReason::ActiveSelection {
+                        execution_root_id, ..
+                    },
+                ) => {
+                    holder.holder.agent_id == child_id
+                        && holder.holder.incarnation == Some(child_inc)
+                        && execution_root_id == &expected.execution_root_id
+                }
+                (
+                    WorktreeCleanupAllowance::FinishingTask {
+                        allow_child_projection_before_detach:
+                            Some((child_id, child_inc, expected_path)),
+                        ..
+                    },
+                    WorkspaceUsageReason::LegacyWorktreeSession { worktree_path },
+                ) => {
+                    holder.holder.agent_id == child_id
+                        && holder.holder.incarnation == Some(child_inc)
+                        && normalize_or_raw(worktree_path) == normalize_or_raw(expected_path)
+                }
+                _ => false,
+            };
+            if !allowed {
+                anyhow::bail!(
+                    "execution root `{}` still has a live reference held by `{}` ({reason:?})",
+                    expected.execution_root_id,
+                    holder.holder.agent_id
+                );
+            }
+        }
+    }
+
+    Ok(view)
 }

@@ -59,6 +59,7 @@ fn seed_handoff(
         released_at: None,
     };
     let mut state = AgentState::new(&binding.child_id);
+    state.attached_workspaces = vec![projection.workspace_id.clone()];
     state.active_workspace_entry = Some(projection.clone());
     db.agent_states().upsert_for_fixture(&state)?;
     db.workspace_occupancies().upsert(&occupancy)?;
@@ -81,7 +82,8 @@ fn stored_child_projection(
 }
 
 #[test]
-fn handoff_clears_projection_and_releases_only_exact_occupancy() -> Result<()> {
+fn handoff_clears_projection_without_requiring_occupancy_and_releases_matching_legacy_row(
+) -> Result<()> {
     let fixture = TempRuntimeDb::new()?;
     let db = &fixture.db;
     let binding = binding();
@@ -96,7 +98,7 @@ fn handoff_clears_projection_and_releases_only_exact_occupancy() -> Result<()> {
     ledger.write_intent(&binding)?;
     let (_, revision) = stored_child_projection(db, &binding)?;
 
-    ledger.detach_child_projection(&binding, Some((&projection, &occupancy)), None)?;
+    ledger.detach_child_projection(&binding, Some(&projection), None, |_| Ok(()))?;
     assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
     let records = db.workspace_occupancies().latest_all()?;
     assert!(records.contains(&unrelated));
@@ -117,9 +119,36 @@ fn handoff_clears_projection_and_releases_only_exact_occupancy() -> Result<()> {
         TaskWorktreeIntentWrite::ExistingIntent
     );
     assert!(ledger
-        .detach_child_projection(&binding, Some((&projection, &occupancy)), None)
+        .detach_child_projection(&binding, Some(&projection), None, |_| Ok(()))
         .is_err());
     assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
+    Ok(())
+}
+
+#[test]
+fn handoff_succeeds_when_legacy_occupancy_is_absent() -> Result<()> {
+    let fixture = TempRuntimeDb::new()?;
+    let db = &fixture.db;
+    let binding = binding();
+    let (mut projection, occupancy) = seed_handoff(db, &binding, binding.child_incarnation)?;
+    // Delete all legacy occupancy rows and clear projection.occupancy_id.
+    db.transaction(|tx| {
+        tx.execute("DELETE FROM workspace_occupancies", [])?;
+        Ok(())
+    })?;
+    projection.occupancy_id = None;
+    let mut state = AgentState::new(&binding.child_id);
+    state.attached_workspaces = vec![projection.workspace_id.clone()];
+    state.active_workspace_entry = Some(projection.clone());
+    db.agent_states().upsert_for_fixture(&state)?;
+
+    let ledger = db.task_worktree_settlements();
+    ledger.write_intent(&binding)?;
+    let (_, revision) = stored_child_projection(db, &binding)?;
+    ledger.detach_child_projection(&binding, Some(&projection), None, |_| Ok(()))?;
+    assert_eq!(stored_child_projection(db, &binding)?, (None, revision + 1));
+    assert!(db.workspace_occupancies().latest_all()?.is_empty());
+    let _ = occupancy;
     Ok(())
 }
 
@@ -131,14 +160,14 @@ fn handoff_conflicts_leave_projection_revision_and_occupancies_unchanged() -> Re
         "outcome",
         "incarnation",
         "projection",
-        "occupancy",
-        "competing",
+        "revoked_attachment",
+        "competing_reference",
     ] {
         let fixture = TempRuntimeDb::new()?;
         let db = &fixture.db;
         let mut binding = binding();
         let incarnation = binding.child_incarnation + u64::from(conflict == "incarnation");
-        let (mut projection, mut occupancy) = seed_handoff(db, &binding, incarnation)?;
+        let (mut projection, _occupancy) = seed_handoff(db, &binding, incarnation)?;
         let ledger = db.task_worktree_settlements();
         if conflict != "intent" {
             ledger.write_intent(&binding)?;
@@ -147,13 +176,10 @@ fn handoff_conflicts_leave_projection_revision_and_occupancies_unchanged() -> Re
             "nonce" => binding.nonce = Uuid::new_v4(),
             "outcome" => ledger.write_outcome(&binding, &json!({"status": "retained"}))?,
             "projection" => projection.cwd = "/task-worktree/other".into(),
-            "occupancy" => occupancy.acquired_at += chrono::TimeDelta::seconds(1),
-            "competing" => {
-                db.workspace_occupancies()
-                    .upsert(&WorkspaceOccupancyRecord {
-                        occupancy_id: "competing".into(),
-                        ..occupancy.clone()
-                    })?;
+            "revoked_attachment" => {
+                let mut state = db.agent_states().latest(&binding.child_id)?.unwrap();
+                state.attached_workspaces.clear();
+                db.agent_states().upsert_for_fixture(&state)?;
             }
             _ => {}
         }
@@ -161,7 +187,12 @@ fn handoff_conflicts_leave_projection_revision_and_occupancies_unchanged() -> Re
         let before_occupancy = db.workspace_occupancies().latest_all()?;
         assert!(
             ledger
-                .detach_child_projection(&binding, Some((&projection, &occupancy)), None)
+                .detach_child_projection(&binding, Some(&projection), None, |_| {
+                    if conflict == "competing_reference" {
+                        anyhow::bail!("competing real reference");
+                    }
+                    Ok(())
+                })
                 .is_err(),
             "handoff accepted {conflict} conflict"
         );
@@ -172,11 +203,11 @@ fn handoff_conflicts_leave_projection_revision_and_occupancies_unchanged() -> Re
 }
 
 #[test]
-fn legacy_session_handoff_rechecks_session_and_absence_of_occupancy() -> Result<()> {
+fn legacy_session_handoff_rechecks_session_without_relying_on_occupancy() -> Result<()> {
     let fixture = TempRuntimeDb::new()?;
     let db = &fixture.db;
     let binding = binding();
-    let (_, mut occupancy) = seed_handoff(db, &binding, binding.child_incarnation)?;
+    let (_, occupancy) = seed_handoff(db, &binding, binding.child_incarnation)?;
     let mut child = AgentState::new(&binding.child_id);
     let session = WorktreeSession {
         original_cwd: "/workspace".into(),
@@ -190,25 +221,20 @@ fn legacy_session_handoff_rechecks_session_and_absence_of_occupancy() -> Result<
     ledger.write_intent(&binding)?;
     let (_, revision) = stored_child_projection(db, &binding)?;
 
-    assert!(ledger
-        .detach_child_projection(&binding, None, Some(&session))
-        .unwrap_err()
-        .to_string()
-        .contains("new occupancy"));
-    occupancy.released_at = Some(Utc::now());
-    db.workspace_occupancies().upsert(&occupancy)?;
     let stale = WorktreeSession {
         worktree_branch: "other-branch".into(),
         ..session.clone()
     };
     assert!(ledger
-        .detach_child_projection(&binding, None, Some(&stale))
+        .detach_child_projection(&binding, None, Some(&stale), |_| Ok(()))
         .unwrap_err()
         .to_string()
         .contains("session changed"));
     assert_eq!(stored_child_projection(db, &binding)?, (None, revision));
 
-    ledger.detach_child_projection(&binding, None, Some(&session))?;
+    // Succeeds even when a stale legacy occupancy row still exists in
+    // `workspace_occupancies`, because real-reference checks govern handoff.
+    ledger.detach_child_projection(&binding, None, Some(&session), |_| Ok(()))?;
     db.with_read(|conn| {
         let state = projected_agent_state_on(conn, &binding.child_id)?.unwrap();
         assert!(state.worktree_session.is_none());

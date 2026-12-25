@@ -692,7 +692,7 @@ async fn restart_preserves_conversation_and_explicit_recovery_after_loss_or_repl
 #[tokio::test]
 async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_then_marks_removed(
 ) -> Result<()> {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
+    let (_home, host, runtime) = host_backed_test_runtime().await;
     let repo = init_git_repo();
     std::fs::write(repo.path().join(".gitignore"), "ignored.local\nbuild/\n")?;
     git(repo.path(), &["add", ".gitignore"]);
@@ -862,21 +862,28 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
         &running_task,
     )?;
 
-    // 6b. Third-party occupancy
-    let mut other_occ = WorkspaceOccupancyRecord {
-        occupancy_id: crate::ids::workspace_occupancy_id(),
-        execution_root_id: wt_id.clone(),
+    // 6b. Third-party active selection (without relying on legacy occupancy rows)
+    host.create_named_agent("peer-agent", None).await?;
+    let peer = host.get_public_agent("peer-agent").await?;
+    peer.attach_workspace_path(repo.path().to_path_buf())
+        .await?;
+    let mut peer_state = peer.agent_state().await?;
+    peer_state.active_workspace_entry = Some(ActiveWorkspaceEntry {
         workspace_id: workspace.workspace_id.clone(),
-        holder_agent_id: "peer-agent".into(),
+        workspace_anchor: workspace.workspace_anchor.clone(),
+        execution_root_id: wt_id.clone(),
+        execution_root: wt_path.clone(),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
         access_mode: WorkspaceAccessMode::SharedRead,
-        acquired_at: chrono::Utc::now(),
-        released_at: None,
-    };
+        cwd: wt_path.clone(),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
     runtime
         .inner
         .runtime_db
-        .workspace_occupancies()
-        .upsert(&other_occ)?;
+        .agent_states()
+        .upsert_for_fixture(&peer_state)?;
     let occ_err = runtime
         .remove_registered_worktree(&wt_id, Some("canonical"), WorktreeBranchPolicy::Keep, None)
         .await
@@ -886,15 +893,15 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
         "worktree_occupied"
     );
     assert_untouched(
-        "third-party-occupancy",
+        "third-party-selection",
         runtime.agent_state().await?.active_workspace_entry,
     );
-    other_occ.released_at = Some(chrono::Utc::now());
+    peer_state.active_workspace_entry = None;
     runtime
         .inner
         .runtime_db
-        .workspace_occupancies()
-        .upsert(&other_occ)?;
+        .agent_states()
+        .upsert_for_fixture(&peer_state)?;
 
     // 7. Identity mismatch (branch switched away from registered branch)
     git(&wt_path, &["checkout", "-b", "unexpected-branch"]);

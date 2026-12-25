@@ -248,11 +248,13 @@ impl CurrentCheckout {
 
     /// Only after successful Git removal during this invocation. Never
     /// substitute this for double absence on a previously missing path.
-    pub(super) fn archive_removed(
+    pub(super) fn archive_removed_with_real_references(
         self,
         db: &crate::runtime_db::RuntimeDb,
         workspace: &WorkspaceEntry,
         intent: &ExecutionRootEntry,
+        live_executions: &[super::workspace::WorkspaceExecutionObservation],
+        allowance: super::workspace::WorktreeCleanupAllowance<'_>,
     ) -> Result<()> {
         let (tree, common, admin) = registered_layout(workspace, intent)?;
         ensure!(
@@ -266,7 +268,12 @@ impl CurrentCheckout {
             "explicit removal could not be confirmed"
         );
         db.execution_root_entries()
-            .archive_worktree_if_current_with_task(intent, None)
+            .archive_worktree_if_current_with_real_references(
+                intent,
+                None,
+                live_executions,
+                Some(allowance),
+            )
     }
 }
 
@@ -695,6 +702,27 @@ pub(super) fn prepare_physical_removal_with_task(
     Ok(intent)
 }
 
+pub(super) fn prepare_physical_removal_with_task_real_references(
+    db: &crate::runtime_db::RuntimeDb,
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+    deletion_job: bool,
+    finishing_task: Option<crate::runtime_db::repositories::WorktreeCleanupTask<'_>>,
+    live_executions: &[super::workspace::WorkspaceExecutionObservation],
+) -> Result<ExecutionRootEntry> {
+    verify_live_generation(workspace, root)?;
+    let intent = db
+        .execution_root_entries()
+        .begin_worktree_removal_with_task_real_references(
+            root,
+            deletion_job,
+            finishing_task,
+            live_executions,
+        )?;
+    verify_live_generation(workspace, &intent)?;
+    Ok(intent)
+}
+
 pub(crate) fn archive_absent(
     db: &crate::runtime_db::RuntimeDb,
     workspace: &WorkspaceEntry,
@@ -712,6 +740,40 @@ pub(super) fn archive_absent_with_task(
     require_double_absent(workspace, root)?;
     db.execution_root_entries()
         .archive_worktree_if_current_with_task(root, finishing_task)
+}
+
+pub(super) fn archive_absent_with_task_real_references(
+    db: &crate::runtime_db::RuntimeDb,
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+    finishing_task: Option<crate::runtime_db::repositories::WorktreeCleanupTask<'_>>,
+    live_executions: &[super::workspace::WorkspaceExecutionObservation],
+) -> Result<()> {
+    require_double_absent(workspace, root)?;
+    db.execution_root_entries()
+        .archive_worktree_if_current_with_real_references(
+            root,
+            finishing_task,
+            live_executions,
+            None,
+        )
+}
+
+pub(super) fn archive_absent_explicit_real_references(
+    db: &crate::runtime_db::RuntimeDb,
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+    live_executions: &[super::workspace::WorkspaceExecutionObservation],
+    allowance: super::workspace::WorktreeCleanupAllowance<'_>,
+) -> Result<()> {
+    require_double_absent(workspace, root)?;
+    db.execution_root_entries()
+        .archive_worktree_if_current_with_real_references(
+            root,
+            None,
+            live_executions,
+            Some(allowance),
+        )
 }
 
 #[derive(PartialEq, Eq)]

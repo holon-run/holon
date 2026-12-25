@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use anyhow::{anyhow, Result};
@@ -13,12 +13,16 @@ mod model_catalog_tests;
 use crate::{
     config::{AppConfig, RuntimeModelCatalog},
     ids,
+    runtime::workspace::{
+        canonicalize_with_ancestor, normalize_or_raw, WorkspaceExecutionObservation,
+        WorkspaceExecutionState,
+    },
     runtime_db::{agent_relations::independent_creation_records, RuntimeDb},
     storage::AppStorage,
     system::WorkspaceAccessMode,
     types::{
-        agent_home_workspace_id, AgentCanonicalDurability, AgentIdentityRecord, WorkspaceEntry,
-        WorkspaceOccupancyRecord,
+        agent_home_workspace_id, AgentCanonicalDurability, AgentIdentityRecord, ExecutionRootEntry,
+        WorkspaceEntry, WorkspaceOccupancyRecord,
     },
 };
 
@@ -27,8 +31,112 @@ pub(crate) struct RuntimeRegistry {
     inner: Arc<RuntimeRegistryInner>,
 }
 
+/// Identifies a real checkout (by `execution_root_id` and/or filesystem paths,
+/// including symlink aliases) for serializing destructive cleanup against
+/// selection, task handoff, execution admission, and recovery.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CheckoutFenceTarget {
+    pub execution_root_id: Option<String>,
+    pub paths: Vec<PathBuf>,
+}
+
+impl CheckoutFenceTarget {
+    pub(crate) fn from_root_id(execution_root_id: impl Into<String>) -> Self {
+        Self {
+            execution_root_id: Some(execution_root_id.into()),
+            paths: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_root_id_and_path(
+        execution_root_id: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            execution_root_id: Some(execution_root_id.into()),
+            paths: vec![path.into()],
+        }
+    }
+
+    pub(crate) fn from_root_entry(root: &ExecutionRootEntry) -> Self {
+        Self::from_root_id_and_path(&root.execution_root_id, &root.filesystem_path)
+    }
+
+    pub(crate) fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.paths.push(path.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CheckoutFenceKeys {
+    root_ids: HashSet<String>,
+    paths: Vec<PathBuf>,
+}
+
+impl CheckoutFenceKeys {
+    fn cleanup_overlaps_cleanup(&self, other: &Self) -> bool {
+        if self.root_ids.iter().any(|id| other.root_ids.contains(id)) {
+            return true;
+        }
+        self.paths.iter().any(|left| {
+            other
+                .paths
+                .iter()
+                .any(|right| left == right || left.starts_with(right) || right.starts_with(left))
+        })
+    }
+
+    fn admission_overlaps_cleanup(&self, cleanup: &Self) -> bool {
+        if self.root_ids.iter().any(|id| cleanup.root_ids.contains(id)) {
+            return true;
+        }
+        self.paths.iter().any(|admission_path| {
+            cleanup.paths.iter().any(|cleanup_path| {
+                admission_path == cleanup_path || admission_path.starts_with(cleanup_path)
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct CheckoutFenceState {
+    next_id: u64,
+    cleanup_leases: HashMap<u64, CheckoutFenceKeys>,
+    active_admissions: HashMap<u64, CheckoutFenceKeys>,
+    live_executions: HashMap<String, WorkspaceExecutionObservation>,
+}
+
+impl CheckoutFenceState {
+    fn allocate_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    fn has_overlapping_cleanup(&self, keys: &CheckoutFenceKeys, is_cleanup: bool) -> bool {
+        self.cleanup_leases.values().any(|active| {
+            if is_cleanup {
+                keys.cleanup_overlaps_cleanup(active)
+            } else {
+                keys.admission_overlaps_cleanup(active)
+            }
+        })
+    }
+
+    fn has_overlapping_admission(&self, cleanup_keys: &CheckoutFenceKeys) -> bool {
+        self.active_admissions
+            .values()
+            .any(|admission| admission.admission_overlaps_cleanup(cleanup_keys))
+    }
+
+    fn live_executions_snapshot(&self) -> Vec<WorkspaceExecutionObservation> {
+        self.live_executions.values().cloned().collect()
+    }
+}
+
 pub(crate) struct WorkspaceCleanupLeaseGuard {
     registry: RuntimeRegistry,
+    lease_id: u64,
     execution_root_id: String,
 }
 
@@ -40,8 +148,65 @@ impl WorkspaceCleanupLeaseGuard {
 
 impl Drop for WorkspaceCleanupLeaseGuard {
     fn drop(&mut self) {
+        self.registry.release_workspace_cleanup_lease(self.lease_id);
+    }
+}
+
+/// Short non-exclusive guard held by checkout selection, execution admission,
+/// and recovery critical sections so destructive cleanup cannot race past a
+/// concurrent admission before its durable/live reference is visible.
+/// Ordinary concurrent users do not exclude each other.
+pub(crate) struct CheckoutAdmissionGuard {
+    registry: RuntimeRegistry,
+    admission_id: u64,
+}
+
+impl Drop for CheckoutAdmissionGuard {
+    fn drop(&mut self) {
+        self.registry.release_checkout_admission(self.admission_id);
+    }
+}
+
+/// Live execution guard registered in `RuntimeRegistry` under the per-checkout
+/// fence. Preserves protection across root switches and cancellation; an
+/// execution marked `ExitUnknown` remains registered after the last clone drops
+/// until exit is explicitly confirmed.
+#[derive(Clone)]
+pub(crate) struct CheckoutExecutionGuard {
+    inner: Arc<CheckoutExecutionGuardInner>,
+}
+
+struct CheckoutExecutionGuardInner {
+    registry: RuntimeRegistry,
+    execution_id: String,
+}
+
+impl std::fmt::Debug for CheckoutExecutionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckoutExecutionGuard")
+            .field("execution_id", &self.inner.execution_id)
+            .finish()
+    }
+}
+
+impl CheckoutExecutionGuard {
+    #[allow(dead_code)]
+    pub(crate) fn execution_id(&self) -> &str {
+        &self.inner.execution_id
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_state(&self, state: WorkspaceExecutionState) {
+        self.inner
+            .registry
+            .update_live_execution_state(&self.inner.execution_id, state);
+    }
+}
+
+impl Drop for CheckoutExecutionGuardInner {
+    fn drop(&mut self) {
         self.registry
-            .release_workspace_cleanup_lease(&self.execution_root_id);
+            .finish_live_execution_guard(&self.execution_id);
     }
 }
 
@@ -50,7 +215,7 @@ struct RuntimeRegistryInner {
     disk_monitor_config: tokio::sync::watch::Sender<crate::config::DaemonDiskMonitorConfig>,
     host_storage: AppStorage,
     agent_identities: StdRwLock<HashMap<String, AgentIdentityRecord>>,
-    workspace_cleanup_leases: StdMutex<HashSet<String>>,
+    checkout_fence: StdMutex<CheckoutFenceState>,
 }
 
 struct RegistryConfigSnapshot {
@@ -90,7 +255,7 @@ impl RuntimeRegistry {
                 config: ArcSwap::from_pointee(RegistryConfigSnapshot::new(config)),
                 host_storage,
                 agent_identities: StdRwLock::new(agent_identities),
-                workspace_cleanup_leases: StdMutex::new(HashSet::new()),
+                checkout_fence: StdMutex::new(CheckoutFenceState::default()),
             }),
         })
     }
@@ -334,6 +499,195 @@ impl RuntimeRegistry {
             .project_for_display(policy))
     }
 
+    fn resolve_checkout_keys(&self, target: &CheckoutFenceTarget) -> CheckoutFenceKeys {
+        let mut root_ids = HashSet::new();
+        let mut raw_paths = target.paths.clone();
+        if let Some(root_id) = target.execution_root_id.as_deref() {
+            root_ids.insert(root_id.to_string());
+        }
+        let db = self.inner.host_storage.runtime_db().ok().flatten();
+        if let (Some(db), Some(root_id)) = (db.as_ref(), target.execution_root_id.as_deref()) {
+            if let Ok(Some(entry)) = db.execution_root_entries().get(root_id) {
+                raw_paths.push(entry.filesystem_path);
+            }
+        }
+        let mut paths = Vec::new();
+        for raw in &raw_paths {
+            push_unique_path(&mut paths, normalize_or_raw(raw));
+            push_unique_path(&mut paths, canonicalize_with_ancestor(raw));
+        }
+        if let Some(db) = db.as_ref() {
+            if !paths.is_empty() {
+                if let Ok(all_roots) = db.execution_root_entries().latest_all_file_roots() {
+                    for root in all_roots {
+                        if root.removed {
+                            continue;
+                        }
+                        let root_norm = normalize_or_raw(&root.filesystem_path);
+                        let root_real = canonicalize_with_ancestor(&root.filesystem_path);
+                        if paths.iter().any(|p| p == &root_norm || p == &root_real) {
+                            root_ids.insert(root.execution_root_id);
+                            push_unique_path(&mut paths, root_norm);
+                            push_unique_path(&mut paths, root_real);
+                        }
+                    }
+                }
+            }
+        }
+        CheckoutFenceKeys { root_ids, paths }
+    }
+
+    pub(crate) fn live_execution_observations(&self) -> Vec<WorkspaceExecutionObservation> {
+        self.inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned")
+            .live_executions_snapshot()
+    }
+
+    /// Enter a non-exclusive critical section for checkout selection, execution
+    /// admission, or recovery. Rejects immediately if a destructive cleanup
+    /// lease is active for the same real checkout (including symlink aliases).
+    pub(crate) fn enter_checkout_admission(
+        &self,
+        target: &CheckoutFenceTarget,
+    ) -> Result<CheckoutAdmissionGuard> {
+        let keys = self.resolve_checkout_keys(target);
+        let mut fence = self
+            .inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned");
+        if fence.has_overlapping_cleanup(&keys, false) {
+            return Err(anyhow!(
+                "execution root {} is being removed",
+                target
+                    .execution_root_id
+                    .as_deref()
+                    .or_else(|| target.paths.first().and_then(|p| p.to_str()))
+                    .unwrap_or("<unknown>")
+            ));
+        }
+        let admission_id = fence.allocate_id();
+        fence.active_admissions.insert(admission_id, keys);
+        Ok(CheckoutAdmissionGuard {
+            registry: self.clone(),
+            admission_id,
+        })
+    }
+
+    /// Atomically admit a live execution on a real checkout (including aliases)
+    /// against active cleanup leases and register its `WorkspaceExecutionObservation`.
+    pub(crate) fn admit_checkout_execution(
+        &self,
+        target: &CheckoutFenceTarget,
+        observation: WorkspaceExecutionObservation,
+    ) -> Result<CheckoutExecutionGuard> {
+        let mut full_target = target.clone();
+        if full_target.execution_root_id.is_none() {
+            full_target.execution_root_id = observation.execution_root_id.clone();
+        }
+        if let Some(path) = observation.execution_root_path.as_ref() {
+            full_target.paths.push(path.clone());
+        }
+        let keys = self.resolve_checkout_keys(&full_target);
+        let mut fence = self
+            .inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned");
+        if fence.has_overlapping_cleanup(&keys, false) {
+            return Err(anyhow!(
+                "execution root {} is being removed",
+                full_target
+                    .execution_root_id
+                    .as_deref()
+                    .or_else(|| full_target.paths.first().and_then(|p| p.to_str()))
+                    .unwrap_or("<unknown>")
+            ));
+        }
+        let execution_id = observation.execution_id.clone();
+        fence
+            .live_executions
+            .insert(execution_id.clone(), observation);
+        Ok(CheckoutExecutionGuard {
+            inner: Arc::new(CheckoutExecutionGuardInner {
+                registry: self.clone(),
+                execution_id,
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_live_execution_observation(
+        &self,
+        observation: WorkspaceExecutionObservation,
+    ) {
+        self.inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned")
+            .live_executions
+            .insert(observation.execution_id.clone(), observation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_live_execution_observation(&self, execution_id: &str) {
+        self.inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned")
+            .live_executions
+            .remove(execution_id);
+    }
+
+    pub(crate) fn has_active_cleanup_lease(&self, target: &CheckoutFenceTarget) -> bool {
+        let keys = self.resolve_checkout_keys(target);
+        self.inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned")
+            .has_overlapping_cleanup(&keys, false)
+    }
+
+    fn update_live_execution_state(&self, execution_id: &str, state: WorkspaceExecutionState) {
+        let mut fence = self
+            .inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned");
+        if let Some(obs) = fence.live_executions.get_mut(execution_id) {
+            obs.state = state;
+        }
+    }
+
+    fn finish_live_execution_guard(&self, execution_id: &str) {
+        let mut fence = self
+            .inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned");
+        if fence
+            .live_executions
+            .get(execution_id)
+            .is_some_and(|obs| obs.state == WorkspaceExecutionState::ExitUnknown)
+        {
+            // Unknown exit keeps protecting the checkout until exit is
+            // explicitly confirmed.
+            return;
+        }
+        fence.live_executions.remove(execution_id);
+    }
+
+    fn release_checkout_admission(&self, admission_id: u64) {
+        self.inner
+            .checkout_fence
+            .lock()
+            .expect("checkout fence poisoned")
+            .active_admissions
+            .remove(&admission_id);
+    }
+
     pub(crate) fn acquire_workspace_occupancy(
         &self,
         workspace_id: &str,
@@ -341,12 +695,14 @@ impl RuntimeRegistry {
         holder_agent_id: &str,
         access_mode: WorkspaceAccessMode,
     ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        let cleanup_leases = self
+        let keys =
+            self.resolve_checkout_keys(&CheckoutFenceTarget::from_root_id(execution_root_id));
+        let fence = self
             .inner
-            .workspace_cleanup_leases
+            .checkout_fence
             .lock()
-            .expect("workspace cleanup lease set poisoned");
-        if cleanup_leases.contains(execution_root_id) {
+            .expect("checkout fence poisoned");
+        if fence.has_overlapping_cleanup(&keys, false) {
             return Err(anyhow!(
                 "execution root {} is being removed",
                 execution_root_id
@@ -379,8 +735,58 @@ impl RuntimeRegistry {
             released_at: None,
         };
         self.append_workspace_occupancy(&record)?;
-        drop(cleanup_leases);
+        drop(fence);
         Ok(Some(record))
+    }
+
+    /// Acquire a short destructive cleanup lease for a real checkout (including
+    /// symlink aliases) without consulting legacy `workspace_occupancies`.
+    ///
+    /// Atomically checks for conflicting cleanup leases or in-progress
+    /// admissions, installs the cleanup fence, snapshots live execution
+    /// observations, and invokes `verify_and_handoff` while the fence is held.
+    /// If `verify_and_handoff` returns an error or panics, the cleanup lease
+    /// rolls back automatically.
+    pub(crate) fn reserve_real_reference_cleanup_lease(
+        &self,
+        target: &CheckoutFenceTarget,
+        verify_and_handoff: impl FnOnce(&[WorkspaceExecutionObservation]) -> Result<()>,
+    ) -> Result<WorkspaceCleanupLeaseGuard> {
+        let execution_root_id = target
+            .execution_root_id
+            .clone()
+            .unwrap_or_else(|| "<path>".to_string());
+        let keys = self.resolve_checkout_keys(target);
+        let (lease_id, live_executions) = {
+            let mut fence = self
+                .inner
+                .checkout_fence
+                .lock()
+                .expect("checkout fence poisoned");
+            if fence.has_overlapping_cleanup(&keys, true) {
+                return Err(anyhow!(
+                    "execution root {} already has an active cleanup lease",
+                    execution_root_id
+                ));
+            }
+            if fence.has_overlapping_admission(&keys) {
+                return Err(anyhow!(
+                    "execution root {} has an active admission in progress",
+                    execution_root_id
+                ));
+            }
+            let lease_id = fence.allocate_id();
+            fence.cleanup_leases.insert(lease_id, keys);
+            let snapshot = fence.live_executions_snapshot();
+            (lease_id, snapshot)
+        };
+        let guard = WorkspaceCleanupLeaseGuard {
+            registry: self.clone(),
+            lease_id,
+            execution_root_id,
+        };
+        verify_and_handoff(&live_executions)?;
+        Ok(guard)
     }
 
     pub(crate) fn acquire_workspace_cleanup_lease(
@@ -390,8 +796,8 @@ impl RuntimeRegistry {
         self.reserve_workspace_cleanup_lease(execution_root_id, None, || Ok(()))
     }
 
-    /// Matches the occupancy snapshot and performs the durable handoff while
-    /// admission to this execution root is excluded.
+    /// Legacy occupancy-checked cleanup lease preserved for deletion jobs
+    /// (#5841 keeps deletion-job policy unchanged; #5843 migrates deletion).
     pub(crate) fn reserve_workspace_cleanup_lease(
         &self,
         execution_root_id: &str,
@@ -423,15 +829,25 @@ impl RuntimeRegistry {
         handoff: impl FnOnce() -> Result<()>,
         reconcile_occupancy: bool,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
-        let mut cleanup_leases = self
+        let keys =
+            self.resolve_checkout_keys(&CheckoutFenceTarget::from_root_id(execution_root_id));
+        let mut fence = self
             .inner
-            .workspace_cleanup_leases
+            .checkout_fence
             .lock()
-            .expect("workspace cleanup lease set poisoned");
-        if cleanup_leases.contains(execution_root_id) {
+            .expect("checkout fence poisoned");
+        if fence.has_overlapping_cleanup(&keys, true) {
             return Err(anyhow!(
                 "execution root {} already has an active cleanup lease",
                 execution_root_id
+            ));
+        }
+        if fence.has_overlapping_admission(&keys) {
+            return Err(crate::types::deletion_failure::mark_ownership_unresolved(
+                anyhow!(
+                    "execution root {} has an active admission in progress",
+                    execution_root_id
+                ),
             ));
         }
         if !reconcile_occupancy {
@@ -446,19 +862,22 @@ impl RuntimeRegistry {
             }
         }
         handoff()?;
-        cleanup_leases.insert(execution_root_id.to_string());
+        let lease_id = fence.allocate_id();
+        fence.cleanup_leases.insert(lease_id, keys);
         Ok(WorkspaceCleanupLeaseGuard {
             registry: self.clone(),
+            lease_id,
             execution_root_id: execution_root_id.to_string(),
         })
     }
 
-    fn release_workspace_cleanup_lease(&self, execution_root_id: &str) {
+    fn release_workspace_cleanup_lease(&self, lease_id: u64) {
         self.inner
-            .workspace_cleanup_leases
+            .checkout_fence
             .lock()
-            .expect("workspace cleanup lease set poisoned")
-            .remove(execution_root_id);
+            .expect("checkout fence poisoned")
+            .cleanup_leases
+            .remove(&lease_id);
     }
 
     pub(crate) fn release_workspace_occupancy(
@@ -605,6 +1024,12 @@ impl RuntimeRegistry {
 }
 
 pub(crate) use holon_domain::ids::validate_agent_id_format;
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
 
 #[cfg(holon_lib_test_shard = "c")]
 #[cfg(test)]

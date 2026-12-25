@@ -137,6 +137,34 @@ impl RuntimeHandle {
         resolved_workdir: Option<&Path>,
         always_targets_active_root: bool,
     ) -> Result<()> {
+        let _guard = self
+            .admit_project_execution_root(
+                requested_workdir,
+                resolved_workdir,
+                always_targets_active_root,
+                "execution_preflight",
+                crate::system::WorkspaceUsageIntent::Read,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Admit a project execution targeting a registered linked worktree under
+    /// the per-real-checkout fence (including symlink aliases).
+    ///
+    /// Rejects immediately if a destructive cleanup lease is active or if the
+    /// target root is removed, has a pending removal intent, or fails live
+    /// verification. When admitted on a linked worktree, registers a live
+    /// `WorkspaceExecutionObservation` that protects the checkout even if the
+    /// agent switches roots while the execution is still running or cancelling.
+    pub(crate) async fn admit_project_execution_root(
+        &self,
+        requested_workdir: Option<&str>,
+        resolved_workdir: Option<&Path>,
+        always_targets_active_root: bool,
+        execution_kind: &str,
+        intent: crate::system::WorkspaceUsageIntent,
+    ) -> Result<Option<crate::host_registry::CheckoutExecutionGuard>> {
         let state = self.agent_state().await?;
 
         // 1. After missing-root fallback to AgentHome, refuse implicit default-cwd
@@ -149,8 +177,9 @@ impl RuntimeHandle {
             let targets_unavailable = always_targets_active_root
                 || requested_workdir.is_none()
                 || requested_workdir.is_some_and(|value| !Path::new(value).is_absolute())
-                || resolved_workdir
-                    .is_some_and(|dir| path_targets_root(dir, &notice.old_execution_root));
+                || resolved_workdir.is_some_and(|dir| {
+                    super::workspace::path_matches_checkout(dir, &notice.old_execution_root)
+                });
             if targets_unavailable {
                 let root = self
                     .inner
@@ -221,8 +250,10 @@ impl RuntimeHandle {
             }
         }
 
-        // 2. Active GitWorktreeRoot must be live and identity-verified before
-        //    executing commands or patches targeting it.
+        let mut admitted_guard: Option<crate::host_registry::CheckoutExecutionGuard> = None;
+
+        // 2. Active GitWorktreeRoot must be live, unfenced, and identity-verified
+        //    before executing commands or patches targeting it.
         let active_worktree_id = if let Some(active) = state
             .active_workspace_entry
             .as_ref()
@@ -231,8 +262,9 @@ impl RuntimeHandle {
             let targets_active = always_targets_active_root
                 || requested_workdir.is_none()
                 || requested_workdir.is_some_and(|value| !Path::new(value).is_absolute())
-                || resolved_workdir
-                    .is_some_and(|dir| path_targets_root(dir, &active.execution_root));
+                || resolved_workdir.is_some_and(|dir| {
+                    super::workspace::path_matches_checkout(dir, &active.execution_root)
+                });
             if targets_active {
                 let root = self
                     .inner
@@ -240,6 +272,47 @@ impl RuntimeHandle {
                     .execution_root_entries()
                     .get(&active.execution_root_id)?;
                 let workspace = self.workspace_entry_for_use(&active.workspace_id).await?;
+                if let Some(bridge) = self.inner.host_bridge.as_ref() {
+                    let mut fence_target =
+                        crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                            &active.execution_root_id,
+                            &active.execution_root,
+                        );
+                    if let Some(dir) = resolved_workdir {
+                        fence_target = fence_target.with_path(dir);
+                    }
+                    let observation = crate::runtime::workspace::WorkspaceExecutionObservation {
+                        execution_id: format!(
+                            "{execution_kind}:{}",
+                            crate::ids::runtime_id("exec")
+                        ),
+                        holder_agent_id: state.id.clone(),
+                        holder_incarnation: Some(self.instance_incarnation()),
+                        workspace_id: Some(active.workspace_id.clone()),
+                        execution_root_id: Some(active.execution_root_id.clone()),
+                        root_generation: root
+                            .as_ref()
+                            .and_then(|r| r.worktree.as_ref())
+                            .and_then(|w| w.generation.as_ref())
+                            .map(|g| g.token.clone()),
+                        execution_root_path: Some(active.execution_root.clone()),
+                        intent: Some(intent),
+                        state: crate::runtime::workspace::WorkspaceExecutionState::Running,
+                    };
+                    admitted_guard = Some(
+                        bridge
+                            .admit_checkout_execution(&fence_target, observation)
+                            .map_err(|error| {
+                                self.build_removal_in_progress_error(
+                                    workspace.as_ref(),
+                                    root.as_ref(),
+                                    Some(active),
+                                    &state,
+                                    error.to_string(),
+                                )
+                            })?,
+                    );
+                }
                 self.verify_worktree_target_for_execution(
                     workspace.as_ref(),
                     root.as_ref(),
@@ -254,8 +327,8 @@ impl RuntimeHandle {
             None
         };
 
-        // 3. Explicit workdir targeting another registered linked worktree that
-        //    is removed or unavailable must also fail explicitly with last-known info.
+        // 3. Explicit workdir targeting another registered linked worktree
+        //    (including via symlink alias) must also be fenced and verified.
         if let Some(dir) = resolved_workdir {
             let all_roots = self
                 .inner
@@ -275,7 +348,7 @@ impl RuntimeHandle {
                                     && tree.registered_by_incarnation
                                         == Some(self.instance_incarnation())
                             }))
-                        && path_targets_root(dir, &entry.filesystem_path)
+                        && super::workspace::path_matches_checkout(dir, &entry.filesystem_path)
                 })
                 .collect::<Vec<_>>();
             matching.sort_by(|left, right| {
@@ -293,6 +366,43 @@ impl RuntimeHandle {
             if let Some(entry) = matching.into_iter().next() {
                 if active_worktree_id != Some(entry.execution_root_id.as_str()) {
                     let workspace = self.workspace_entry_for_use(&entry.workspace_id).await?;
+                    if let Some(bridge) = self.inner.host_bridge.as_ref() {
+                        let fence_target =
+                            crate::host_registry::CheckoutFenceTarget::from_root_entry(&entry)
+                                .with_path(dir);
+                        let observation =
+                            crate::runtime::workspace::WorkspaceExecutionObservation {
+                                execution_id: format!(
+                                    "{execution_kind}:{}",
+                                    crate::ids::runtime_id("exec")
+                                ),
+                                holder_agent_id: state.id.clone(),
+                                holder_incarnation: Some(self.instance_incarnation()),
+                                workspace_id: Some(entry.workspace_id.clone()),
+                                execution_root_id: Some(entry.execution_root_id.clone()),
+                                root_generation: entry
+                                    .worktree
+                                    .as_ref()
+                                    .and_then(|w| w.generation.as_ref())
+                                    .map(|g| g.token.clone()),
+                                execution_root_path: Some(entry.filesystem_path.clone()),
+                                intent: Some(intent),
+                                state: crate::runtime::workspace::WorkspaceExecutionState::Running,
+                            };
+                        admitted_guard = Some(
+                            bridge
+                                .admit_checkout_execution(&fence_target, observation)
+                                .map_err(|error| {
+                                    self.build_removal_in_progress_error(
+                                        workspace.as_ref(),
+                                        Some(&entry),
+                                        None,
+                                        &state,
+                                        error.to_string(),
+                                    )
+                                })?,
+                        );
+                    }
                     self.verify_worktree_target_for_execution(
                         workspace.as_ref(),
                         Some(&entry),
@@ -305,7 +415,53 @@ impl RuntimeHandle {
             }
         }
 
-        Ok(())
+        Ok(admitted_guard)
+    }
+
+    fn build_removal_in_progress_error(
+        &self,
+        workspace: Option<&WorkspaceEntry>,
+        root: Option<&ExecutionRootEntry>,
+        active: Option<&ActiveWorkspaceEntry>,
+        state: &AgentState,
+        detail: String,
+    ) -> anyhow::Error {
+        let execution_root_id = root
+            .map(|entry| entry.execution_root_id.as_str())
+            .or_else(|| active.map(|entry| entry.execution_root_id.as_str()))
+            .unwrap_or("unknown");
+        let execution_root = root
+            .map(|entry| entry.filesystem_path.as_path())
+            .or_else(|| active.map(|entry| entry.execution_root.as_path()))
+            .unwrap_or_else(|| Path::new(""));
+        let workspace_id = root
+            .map(|entry| entry.workspace_id.as_str())
+            .or_else(|| active.map(|entry| entry.workspace_id.as_str()));
+        let worktree = root.and_then(|entry| entry.worktree.as_ref());
+        let repo_path = workspace
+            .map(|ws| ws.workspace_anchor.as_path())
+            .or_else(|| active.map(|entry| entry.workspace_anchor.as_path()));
+        let branch = active
+            .and_then(|entry| super::workspace_recovery::last_known_branch_for(state, entry, root))
+            .or_else(|| worktree.and_then(|tree| tree.branch.clone()));
+        let branch_ref = worktree
+            .and_then(|tree| tree.branch_ref.clone())
+            .or_else(|| branch.as_ref().map(|b| format!("refs/heads/{b}")));
+        let head_commit = super::workspace_recovery::last_known_head_commit_for(root);
+        build_unavailable_execution_root_error(UnavailableRootContext {
+            status: "unavailable",
+            reason: "removal_in_progress",
+            detail: Some(detail),
+            execution_root_id,
+            execution_root,
+            workspace_id,
+            repo_path,
+            repo_name: workspace.and_then(|ws| ws.repo_name.as_deref()),
+            branch: branch.as_deref(),
+            branch_ref: branch_ref.as_deref(),
+            head_commit: head_commit.as_deref(),
+            detached: worktree.is_some_and(|tree| tree.detached),
+        })
     }
 
     async fn verify_worktree_target_for_execution(
@@ -378,6 +534,18 @@ impl RuntimeHandle {
                 return fail("unavailable", "root_present_but_registered_removed", None);
             }
             return fail("removed", "root_removed", None);
+        }
+        if root.is_some_and(|entry| {
+            entry.worktree.as_ref().is_some_and(|tree| {
+                tree.removal_intent.is_some()
+                    || super::worktree_evidence::has_legacy_removal_intent(tree)
+            })
+        }) {
+            return fail(
+                "unavailable",
+                "removal_pending",
+                Some("worktree has an unsettled removal intent; revalidate before use".into()),
+            );
         }
 
         match super::worktree_evidence::ordinary_directory(execution_root) {
@@ -997,13 +1165,30 @@ impl RuntimeHandle {
             let can_no_op = match projection_kind {
                 WorkspaceProjectionKind::CanonicalRoot => true,
                 WorkspaceProjectionKind::GitWorktreeRoot => {
+                    let fence_target =
+                        crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                            &execution_root_id,
+                            &execution_root,
+                        );
+                    let _checkout_admission = match self.inner.host_bridge.as_ref() {
+                        Some(bridge) => Some(bridge.enter_checkout_admission(&fence_target)?),
+                        None => None,
+                    };
                     let existing = self
                         .inner
                         .runtime_db
                         .execution_root_entries()
                         .get(&execution_root_id)?;
                     match existing {
-                        Some(entry) if entry.removed_at.is_none() => {
+                        Some(entry)
+                            if entry.removed_at.is_none()
+                                && entry.worktree.as_ref().is_none_or(|tree| {
+                                    tree.removal_intent.is_none()
+                                        && !super::worktree_evidence::has_legacy_removal_intent(
+                                            tree,
+                                        )
+                                }) =>
+                        {
                             let ws = workspace.clone();
                             let root = entry.clone();
                             if root
@@ -1049,6 +1234,18 @@ impl RuntimeHandle {
                 .await?;
             }
             WorkspaceProjectionKind::GitWorktreeRoot => {
+                let mut fence_target =
+                    crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                        &execution_root_id,
+                        &execution_root,
+                    );
+                if let Some(dir) = cwd.as_deref() {
+                    fence_target = fence_target.with_path(dir);
+                }
+                let _checkout_admission = match self.inner.host_bridge.as_ref() {
+                    Some(bridge) => Some(bridge.enter_checkout_admission(&fence_target)?),
+                    None => None,
+                };
                 let records = self.git_worktree_records(&workspace).await?;
                 let record = records
                     .iter()
@@ -1509,28 +1706,61 @@ impl RuntimeHandle {
         workspace: &WorkspaceEntry,
         execution_root_id: &str,
     ) -> Result<()> {
-        let _lease = match self.inner.host_bridge.as_ref() {
-            Some(bridge) => Some(
-                bridge
-                    .acquire_workspace_cleanup_lease(execution_root_id)
-                    .await?,
-            ),
-            None => None,
-        };
         let db = &self.inner.runtime_db;
         let root = db
             .execution_root_entries()
             .get(execution_root_id)?
             .context("unactivated worktree registration is missing")?;
+        let fence_target = crate::host_registry::CheckoutFenceTarget::from_root_entry(&root);
+        let _lease = match self.inner.host_bridge.as_ref() {
+            Some(bridge) => Some(bridge.reserve_real_reference_cleanup_lease(
+                &fence_target,
+                |live_executions| {
+                    db.execution_root_entries().check_worktree_real_references(
+                        &root,
+                        live_executions,
+                        super::workspace::WorktreeCleanupAllowance::None,
+                    )
+                },
+            )?),
+            None => None,
+        };
+        let live_executions = self
+            .inner
+            .host_bridge
+            .as_ref()
+            .map(|bridge| bridge.live_execution_observations())
+            .transpose()?
+            .unwrap_or_default();
         let evidence =
-            &super::worktree_evidence::prepare_physical_removal(db, workspace, &root, false)?;
+            &super::worktree_evidence::prepare_physical_removal_with_task_real_references(
+                db,
+                workspace,
+                &root,
+                false,
+                None,
+                &live_executions,
+            )?;
         let path = root
             .filesystem_path
             .to_str()
             .context("worktree path is not UTF-8")?;
         self.git_stdout(workspace, &["worktree", "remove", path])
             .await?;
-        super::worktree_evidence::archive_absent(db, workspace, evidence)
+        let live_executions = self
+            .inner
+            .host_bridge
+            .as_ref()
+            .map(|bridge| bridge.live_execution_observations())
+            .transpose()?
+            .unwrap_or_default();
+        super::worktree_evidence::archive_absent_with_task_real_references(
+            db,
+            workspace,
+            evidence,
+            None,
+            &live_executions,
+        )
     }
 
     async fn explicit_removal_record(
@@ -1559,12 +1789,22 @@ impl RuntimeHandle {
         Ok(record)
     }
 
+    fn current_live_executions(
+        &self,
+    ) -> Result<Vec<super::workspace::WorkspaceExecutionObservation>> {
+        match self.inner.host_bridge.as_ref() {
+            Some(bridge) => bridge.live_execution_observations(),
+            None => Ok(Vec::new()),
+        }
+    }
+
     async fn recheck_explicit_removal(
         &self,
         workspace: &WorkspaceEntry,
         entry: &ExecutionRootEntry,
         record: &GitWorktreeRecord,
         current: &CurrentCheckout,
+        caller_self_turn: Option<super::workspace::WorktreeCleanupSelfTurn<'_>>,
     ) -> Result<()> {
         #[cfg(all(test, holon_lib_test_shard = "a"))]
         let _ = BEFORE_REMOVAL_RECHECK.try_with(|hook| hook(entry));
@@ -1584,11 +1824,243 @@ impl RuntimeHandle {
         if live != *current {
             return Err(LifecycleRejection::WorktreeGenerationMismatch.into_error());
         }
+        let live_executions = self.current_live_executions()?;
+        let allowance = super::workspace::WorktreeCleanupAllowance::ExplicitRemove {
+            caller_self_turn,
+            allow_caller_active_selection: None,
+        };
         self.inner
             .runtime_db
             .execution_root_entries()
-            .check_worktree_retirable(entry)
+            .check_worktree_real_references(entry, &live_executions, allowance)
             .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())
+    }
+
+    async fn validate_return_to_preflight(
+        &self,
+        state: &AgentState,
+        removing_entry: &ExecutionRootEntry,
+        return_to: &str,
+    ) -> Result<WorkspaceSwitchTarget> {
+        if state.projection_recovery_pause.is_some() {
+            return Err(RuntimeError::policy(
+                "workspace_recovery_pause",
+                "select a valid project root with SwitchWorkspace in an operator turn after confirming AgentHome recovery",
+            )
+            .into());
+        }
+        if return_to == removing_entry.execution_root_id {
+            return Err(RuntimeError::validation(
+                "worktree_return_to_same_root",
+                "return_to must select a different execution root",
+            )
+            .into());
+        }
+        let target = match return_to {
+            "canonical" => {
+                if !state
+                    .attached_workspaces
+                    .contains(&removing_entry.workspace_id)
+                {
+                    return Err(RuntimeError::conflict(
+                        "workspace_not_attached",
+                        format!(
+                            "workspace `{}` is not attached",
+                            removing_entry.workspace_id
+                        ),
+                    )
+                    .into());
+                }
+                let _workspace = self
+                    .workspace_entry_for_use(&removing_entry.workspace_id)
+                    .await?
+                    .ok_or_else(|| {
+                        RuntimeError::not_found(
+                            "workspace_not_found",
+                            format!("workspace `{}` was not found", removing_entry.workspace_id),
+                        )
+                    })?;
+                WorkspaceSwitchTarget::WorkspaceId(removing_entry.workspace_id.clone())
+            }
+            "agent_home" => {
+                super::workspace_recovery::checked_agent_home(
+                    self.inner.storage.data_dir(),
+                    &state.id,
+                )?;
+                WorkspaceSwitchTarget::WorkspaceId(AGENT_HOME_WORKSPACE_ID.into())
+            }
+            return_to => {
+                if let Some(return_entry) = self
+                    .inner
+                    .runtime_db
+                    .execution_root_entries()
+                    .get(return_to)?
+                {
+                    if return_entry.removed_at.is_some() {
+                        return Err(RuntimeError::not_found(
+                            "execution_root_removed",
+                            format!("return_to execution root `{return_to}` was removed"),
+                        )
+                        .into());
+                    }
+                    if return_entry.execution_root_id == removing_entry.execution_root_id
+                        || super::workspace::path_matches_checkout(
+                            &return_entry.filesystem_path,
+                            &removing_entry.filesystem_path,
+                        )
+                    {
+                        return Err(RuntimeError::validation(
+                            "worktree_return_to_same_root",
+                            "return_to must select a different execution root",
+                        )
+                        .into());
+                    }
+                    if !state
+                        .attached_workspaces
+                        .contains(&return_entry.workspace_id)
+                    {
+                        return Err(RuntimeError::conflict(
+                            "workspace_not_attached",
+                            format!(
+                                "workspace `{}` is not attached; attach it before switching",
+                                return_entry.workspace_id
+                            ),
+                        )
+                        .into());
+                    }
+                    let return_workspace = self
+                        .workspace_entry_for_use(&return_entry.workspace_id)
+                        .await?
+                        .ok_or_else(|| {
+                            RuntimeError::not_found(
+                                "workspace_not_found",
+                                format!("workspace `{}` was not found", return_entry.workspace_id),
+                            )
+                        })?;
+                    if return_entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot {
+                        if return_entry.worktree.as_ref().is_some_and(|tree| {
+                            tree.removal_intent.is_some()
+                                || super::worktree_evidence::has_legacy_removal_intent(tree)
+                        }) {
+                            return Err(RuntimeError::conflict(
+                                "worktree_return_to_removing",
+                                format!(
+                                    "return_to execution root `{return_to}` has a pending removal"
+                                ),
+                            )
+                            .into());
+                        }
+                        if let Some(bridge) = self.inner.host_bridge.as_ref() {
+                            if bridge.has_active_cleanup_lease(
+                                &crate::host_registry::CheckoutFenceTarget::from_root_entry(
+                                    &return_entry,
+                                ),
+                            )? {
+                                return Err(RuntimeError::conflict(
+                                    "worktree_return_to_removing",
+                                    format!(
+                                        "return_to execution root `{return_to}` is being removed"
+                                    ),
+                                )
+                                .into());
+                            }
+                        }
+                        let records = self.git_worktree_records(&return_workspace).await?;
+                        if !records
+                            .iter()
+                            .any(|record| record.path == return_entry.filesystem_path)
+                        {
+                            return Err(RuntimeError::conflict(
+                                "worktree_return_to_unavailable",
+                                format!(
+                                    "return_to worktree `{return_to}` is missing from live git state"
+                                ),
+                            )
+                            .into());
+                        }
+                    }
+                    WorkspaceSwitchTarget::ExecutionRootId(return_entry.execution_root_id)
+                } else {
+                    let (return_workspace, discovery) = self
+                        .resolve_attached_workspace_path(Path::new(return_to), state)
+                        .await?;
+                    if super::workspace::path_matches_checkout(
+                        &discovery.execution_root,
+                        &removing_entry.filesystem_path,
+                    ) {
+                        return Err(RuntimeError::validation(
+                            "worktree_return_to_same_root",
+                            "return_to must select a different execution root",
+                        )
+                        .into());
+                    }
+                    match discovery.projection_kind {
+                        WorkspaceProjectionKind::CanonicalRoot => {
+                            WorkspaceSwitchTarget::WorkspaceId(return_workspace.workspace_id)
+                        }
+                        WorkspaceProjectionKind::GitWorktreeRoot => {
+                            let return_entry = self
+                                .resolve_registered_execution_root_path(Path::new(return_to), state)
+                                .await?;
+                            if return_entry.execution_root_id == removing_entry.execution_root_id
+                                || super::workspace::path_matches_checkout(
+                                    &return_entry.filesystem_path,
+                                    &removing_entry.filesystem_path,
+                                )
+                            {
+                                return Err(RuntimeError::validation(
+                                    "worktree_return_to_same_root",
+                                    "return_to must select a different execution root",
+                                )
+                                .into());
+                            }
+                            if return_entry.worktree.as_ref().is_some_and(|tree| {
+                                tree.removal_intent.is_some()
+                                    || super::worktree_evidence::has_legacy_removal_intent(tree)
+                            }) {
+                                return Err(RuntimeError::conflict(
+                                    "worktree_return_to_removing",
+                                    format!(
+                                        "return_to worktree `{return_to}` has a pending removal"
+                                    ),
+                                )
+                                .into());
+                            }
+                            if let Some(bridge) = self.inner.host_bridge.as_ref() {
+                                if bridge.has_active_cleanup_lease(
+                                    &crate::host_registry::CheckoutFenceTarget::from_root_entry(
+                                        &return_entry,
+                                    ),
+                                )? {
+                                    return Err(RuntimeError::conflict(
+                                        "worktree_return_to_removing",
+                                        format!(
+                                            "return_to worktree `{return_to}` is being removed"
+                                        ),
+                                    )
+                                    .into());
+                                }
+                            }
+                            let records = self.git_worktree_records(&return_workspace).await?;
+                            if !records
+                                .iter()
+                                .any(|record| record.path == return_entry.filesystem_path)
+                            {
+                                return Err(RuntimeError::conflict(
+                                    "worktree_return_to_unavailable",
+                                    format!(
+                                        "return_to worktree `{return_to}` is missing from live git state"
+                                    ),
+                                )
+                                .into());
+                            }
+                            WorkspaceSwitchTarget::ExecutionRootId(return_entry.execution_root_id)
+                        }
+                    }
+                }
+            }
+        };
+        Ok(target)
     }
 
     pub(crate) async fn remove_registered_worktree_selector(
@@ -1599,8 +2071,57 @@ impl RuntimeHandle {
         branch_policy: WorktreeBranchPolicy,
         merged_into: Option<&str>,
     ) -> Result<RemoveWorktreeResult> {
+        self.remove_registered_worktree_selector_inner(
+            execution_root_id,
+            path,
+            return_to,
+            branch_policy,
+            merged_into,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn remove_registered_worktree_for_self_tool(
+        &self,
+        execution_root_id: Option<&str>,
+        path: Option<&Path>,
+        return_to: Option<&str>,
+        branch_policy: WorktreeBranchPolicy,
+        merged_into: Option<&str>,
+    ) -> Result<RemoveWorktreeResult> {
+        self.remove_registered_worktree_selector_inner(
+            execution_root_id,
+            path,
+            return_to,
+            branch_policy,
+            merged_into,
+            true,
+        )
+        .await
+    }
+
+    async fn remove_registered_worktree_selector_inner(
+        &self,
+        execution_root_id: Option<&str>,
+        path: Option<&Path>,
+        return_to: Option<&str>,
+        branch_policy: WorktreeBranchPolicy,
+        merged_into: Option<&str>,
+        from_self_tool: bool,
+    ) -> Result<RemoveWorktreeResult> {
         let _admission = self.execution_admission_lease()?;
         let state = self.agent_state().await?;
+        let caller_incarnation = self.instance_incarnation();
+        let caller_self_turn = from_self_tool.then(|| super::workspace::WorktreeCleanupSelfTurn {
+            agent_id: state.id.as_str(),
+            incarnation: caller_incarnation,
+            run_id: state.current_run_id.as_deref(),
+            turn_id: state
+                .current_execution_binding
+                .as_ref()
+                .map(|binding| binding.turn_id.as_str()),
+        });
         let resolved_execution_root_id = match (execution_root_id, path) {
             (Some(execution_root_id), None) => execution_root_id.to_string(),
             (None, Some(path)) => {
@@ -1684,6 +2205,11 @@ impl RuntimeHandle {
                     format!("workspace `{}` was not found", entry.workspace_id),
                 )
             })?;
+        let fence_target = crate::host_registry::CheckoutFenceTarget::from_root_entry(&entry);
+        let post_switch_allowance = super::workspace::WorktreeCleanupAllowance::ExplicitRemove {
+            caller_self_turn,
+            allow_caller_active_selection: None,
+        };
         if super::worktree_evidence::path_is_absent(&entry)
             .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?
         {
@@ -1704,12 +2230,28 @@ impl RuntimeHandle {
             let _lease = match self.inner.host_bridge.as_ref() {
                 Some(bridge) => Some(
                     bridge
-                        .acquire_workspace_cleanup_lease(&resolved_execution_root_id)
-                        .await?,
+                        .reserve_real_reference_cleanup_lease(&fence_target, |live_executions| {
+                            self.inner
+                                .runtime_db
+                                .execution_root_entries()
+                                .check_worktree_real_references(
+                                    &entry,
+                                    live_executions,
+                                    post_switch_allowance,
+                                )
+                        })
+                        .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())?,
                 ),
                 None => None,
             };
-            super::worktree_evidence::archive_absent(&self.inner.runtime_db, &workspace, &entry)?;
+            let live_executions = self.current_live_executions()?;
+            super::worktree_evidence::archive_absent_explicit_real_references(
+                &self.inner.runtime_db,
+                &workspace,
+                &entry,
+                &live_executions,
+                post_switch_allowance,
+            )?;
             return Ok(RemoveWorktreeResult {
                 execution_root_id: resolved_execution_root_id,
                 disposition: "retired_registration".into(),
@@ -1726,97 +2268,42 @@ impl RuntimeHandle {
         }
         let current = CurrentCheckout::inspect(&workspace, &entry)
             .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?;
-        let active_target = state
-            .active_workspace_entry
-            .as_ref()
-            .is_some_and(|active| active.execution_root_id == resolved_execution_root_id);
+        let active_target = state.active_workspace_entry.as_ref().is_some_and(|active| {
+            active.execution_root_id == resolved_execution_root_id
+                || super::workspace::path_matches_checkout(
+                    &active.execution_root,
+                    &entry.filesystem_path,
+                )
+                || super::workspace::path_matches_checkout(&active.cwd, &entry.filesystem_path)
+        });
         let return_target = if active_target {
             let return_to =
                 return_to.ok_or_else(|| LifecycleRejection::ReturnToRequired.into_error())?;
-            if return_to == resolved_execution_root_id {
-                return Err(RuntimeError::validation(
-                    "worktree_return_to_same_root",
-                    "return_to must select a different execution root",
-                )
-                .into());
-            }
-            let target = match return_to {
-                "canonical" => WorkspaceSwitchTarget::WorkspaceId(entry.workspace_id.clone()),
-                "agent_home" => WorkspaceSwitchTarget::WorkspaceId(AGENT_HOME_WORKSPACE_ID.into()),
-                return_to => {
-                    let is_registered_id = self
-                        .inner
-                        .runtime_db
-                        .execution_root_entries()
-                        .get(return_to)?
-                        .is_some();
-                    if is_registered_id {
-                        WorkspaceSwitchTarget::ExecutionRootId(return_to.to_string())
-                    } else {
-                        let (return_workspace, discovery) = self
-                            .resolve_attached_workspace_path(Path::new(return_to), &state)
-                            .await?;
-                        match discovery.projection_kind {
-                            WorkspaceProjectionKind::CanonicalRoot => {
-                                WorkspaceSwitchTarget::WorkspaceId(return_workspace.workspace_id)
-                            }
-                            WorkspaceProjectionKind::GitWorktreeRoot => {
-                                let return_entry = self
-                                    .resolve_registered_execution_root_path(
-                                        Path::new(return_to),
-                                        &state,
-                                    )
-                                    .await?;
-                                if return_entry.execution_root_id == resolved_execution_root_id {
-                                    return Err(RuntimeError::validation(
-                                        "worktree_return_to_same_root",
-                                        "return_to must select a different execution root",
-                                    )
-                                    .into());
-                                }
-                                WorkspaceSwitchTarget::ExecutionRootId(
-                                    return_entry.execution_root_id,
-                                )
-                            }
-                        }
-                    }
-                }
-            };
-            Some(target)
+            Some(
+                self.validate_return_to_preflight(&state, &entry, return_to)
+                    .await?,
+            )
         } else {
             None
         };
 
-        let occupancies = match self.inner.host_bridge.as_ref() {
-            Some(bridge) => bridge.workspace_occupancies().await?,
-            None => self.inner.storage.latest_workspace_occupancies()?,
+        // Read-only reference preflight using `#5840`'s internal `WorkspaceUsageView`
+        // (never consulting legacy `workspace_occupancies`). Fails before any
+        // `return_to` switch when another holder, nonterminal task, switched-away
+        // execution, cancelling/exit-unknown execution, or incomplete reference exists.
+        let preflight_live_executions = self.current_live_executions()?;
+        let preflight_allowance = super::workspace::WorktreeCleanupAllowance::ExplicitRemove {
+            caller_self_turn,
+            allow_caller_active_selection: active_target.then_some((
+                state.id.as_str(),
+                caller_incarnation,
+                resolved_execution_root_id.as_str(),
+            )),
         };
-        let active_occupancy_id = active_target
-            .then(|| {
-                state
-                    .active_workspace_entry
-                    .as_ref()
-                    .and_then(|active| active.occupancy_id.as_deref())
-            })
-            .flatten();
-        let blocking_holders = occupancies
-            .into_iter()
-            .filter(|record| {
-                record.execution_root_id == resolved_execution_root_id
-                    && record.released_at.is_none()
-                    && Some(record.occupancy_id.as_str()) != active_occupancy_id
-            })
-            .collect::<Vec<_>>();
-        if !blocking_holders.is_empty() {
-            return Err(LifecycleRejection::WorktreeOccupied.into_error());
-        }
         self.inner
             .runtime_db
             .execution_root_entries()
-            .check_worktree_retirable_before_switch(
-                &entry,
-                active_target.then_some((state.id.as_str(), active_occupancy_id)),
-            )
+            .check_worktree_real_references(&entry, &preflight_live_executions, preflight_allowance)
             .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())?;
 
         let record = self.explicit_removal_record(&workspace, &entry).await?;
@@ -1898,20 +2385,32 @@ impl RuntimeHandle {
         } else {
             false
         };
+        let rows = self.inner.runtime_db.execution_root_entries();
         let _cleanup_lease = match self.inner.host_bridge.as_ref() {
             Some(bridge) => Some(
                 bridge
-                    .acquire_workspace_cleanup_lease(&resolved_execution_root_id)
-                    .await
+                    .reserve_real_reference_cleanup_lease(&fence_target, |live_executions| {
+                        rows.check_worktree_real_references(
+                            &entry,
+                            live_executions,
+                            post_switch_allowance,
+                        )
+                    })
                     .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())?,
             ),
             None => None,
         };
-        let rows = self.inner.runtime_db.execution_root_entries();
-        self.recheck_explicit_removal(&workspace, &entry, &record, &current)
+        self.recheck_explicit_removal(&workspace, &entry, &record, &current, caller_self_turn)
             .await?;
-        let intent = rows.begin_explicit_worktree_removal(&entry)?;
-        self.recheck_explicit_removal(&workspace, &intent, &record, &current)
+        let live_executions = self.current_live_executions()?;
+        let intent = rows
+            .begin_explicit_worktree_removal_with_real_references(
+                &entry,
+                &live_executions,
+                post_switch_allowance,
+            )
+            .map_err(|_| LifecycleRejection::WorktreeOccupied.into_error())?;
+        self.recheck_explicit_removal(&workspace, &intent, &record, &current, caller_self_turn)
             .await?;
         let remove = self
             .run_git(
@@ -1940,7 +2439,14 @@ impl RuntimeHandle {
             });
         }
 
-        current.archive_removed(&self.inner.runtime_db, &workspace, &intent)?;
+        let live_executions = self.current_live_executions()?;
+        current.archive_removed_with_real_references(
+            &self.inner.runtime_db,
+            &workspace,
+            &intent,
+            &live_executions,
+            post_switch_allowance,
+        )?;
         let mut branch_deleted = false;
         if branch_policy == WorktreeBranchPolicy::DeleteIfMerged && branch_retained_reason.is_none()
         {
