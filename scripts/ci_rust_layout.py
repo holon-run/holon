@@ -2,7 +2,7 @@
 
 import re
 import subprocess
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 
@@ -76,20 +76,19 @@ MODULE = re.compile(
 )
 
 
-def parent_module(source, src):
-    """Find one unambiguous edge in the Rust module tree."""
-    module = source.parent if source.name == "mod.rs" else source.with_suffix("")
-    directory = module.parent
-    parents = [directory / "mod.rs", directory.with_suffix(".rs")]
-    if directory == src:
-        parents = [src / "lib.rs"]
-    if module.name.endswith("_tests") and module.name != "_tests":
-        parents.append(directory / (module.name.removesuffix("_tests") + ".rs"))
-    found = []
-    for parent in parents:
-        if not parent.is_file():
+def module_parents(src):
+    """Follow external modules from lib.rs. An alias need not resemble its filename."""
+    parents = defaultdict(list)
+    pending = [(src / "lib.rs", src)]
+    visited = set()
+    while pending:
+        parent, directory = pending.pop()
+        if parent in visited or not parent.is_file() or parent.resolve() != parent:
             continue
+        visited.add(parent)
         body = parent.read_text(encoding="utf-8")
+        if "mod " not in body and "include!" not in body:
+            continue
         code = mask_literals(body)
         for match in MODULE.finditer(body):
             if code[match.start("name")] == " ":
@@ -97,21 +96,28 @@ def parent_module(source, src):
             attrs = match["attrs"]
             override = re.search(r'#\[path\s*=\s*"([^"]+)"\]', attrs)
             if override:
-                target = parent.parent / override[1]
+                target = (parent.parent / override[1]).resolve()
+                if not target.is_relative_to(src):
+                    continue
+                # A path-loaded file resolves its own children beside that file.
+                child_dir = target.parent
             elif "path" in attrs:
                 continue
             else:
-                if match["name"] != module.name:
-                    continue
-                target = source
-                if parent.parent == directory and parent.name not in ("mod.rs", "lib.rs"):
-                    continue
-            if target == source:
-                found.append((parent, attrs))
-    return found[0] if len(found) == 1 else None
+                child_dir = directory / match["name"]
+                target = child_dir.with_suffix(".rs")
+                if not target.is_file():
+                    target = child_dir / "mod.rs"
+            parents[target].append((parent, attrs))
+            pending.append((target, child_dir))
+        # A file spliced into another scope cannot be attributed by a mod declaration.
+        for match in re.finditer(r'\binclude!\s*\(\s*"([^"]+)"', body):
+            if code[match.start()] != " ":
+                parents[(parent.parent / match[1]).resolve()].append(None)
+    return parents
 
 
-def runtime_group(source, src, core_by_group):
+def runtime_group(source, src, core_by_group, parents):
     """Require both a test gate and a single shard along one module chain."""
     if not source.is_file() or source.name == "mod.rs":
         return None
@@ -124,15 +130,20 @@ def runtime_group(source, src, core_by_group):
 
     owner = None
     test = False
+    seen = set()
     while source != src / "lib.rs":
-        edge = parent_module(source, src)
-        if not edge:
+        edges = parents.get(source, ())
+        if len(edges) != 1 or edges[0] is None or source in seen:
             return None
-        source, attrs = edge
+        seen.add(source)
+        source, attrs = edges[0]
         for attr in re.findall(r'#\[([^\]]+)\]', attrs):
             cfg = re.sub(r'\s+', '', attr)
             if cfg == "cfg(test)":
                 test = True
+            elif re.fullmatch(r'cfg\(any\(test,feature="[^"]+"\)\)', cfg):
+                # Active for every test build, but cannot establish test-only ownership.
+                continue
             elif cfg in gates:
                 group, gated = gates[cfg]
                 if owner and group != owner:
@@ -141,6 +152,4 @@ def runtime_group(source, src, core_by_group):
                 test |= gated
             elif cfg.startswith("cfg"):
                 return None
-        if test and owner:
-            return owner
-    return None
+    return owner if test else None

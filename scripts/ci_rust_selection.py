@@ -164,22 +164,27 @@ def cli_source(path):
     )
 
 
-def runtime_test_group(path):
-    """Recognize an existing test file with a single explicit module gate."""
-    if str(path) == SESSION_EVENTS:
-        return "c"
-    if path.parts[:2] != ("crates", "holon-runtime"):
-        return None
-    relative = PurePosixPath(*path.parts[2:])
-    if relative.suffix != ".rs" or relative.name == "mod.rs" or not test_only(relative):
-        return None
-    if relative.parts[0] != "src":
-        return None
-    return ci_rust_layout.runtime_group(
-        ROOT / path, ROOT / "crates/holon-runtime/src",
-        {group: test_shards.CORE_BUILDS[job]
-         for job, groups in LIB_COMPILE_GROUPS.items() for group in groups},
-    )
+def runtime_test_groups(paths):
+    """Map dedicated runtime tests to their unambiguous compile groups."""
+    src = (ROOT / "crates/holon-runtime/src").resolve()
+    cores = {group: test_shards.CORE_BUILDS[job]
+             for job, groups in LIB_COMPILE_GROUPS.items() for group in groups}
+    parents = None
+    groups = {}
+    for path in map(PurePosixPath, paths):
+        if str(path) == SESSION_EVENTS:
+            groups[path] = "c"
+            continue
+        if path.parts[:3] != ("crates", "holon-runtime", "src"):
+            continue
+        relative = PurePosixPath(*path.parts[2:])
+        if path.suffix != ".rs" or path.name == "mod.rs" or not test_only(relative):
+            continue
+        if parents is None:
+            parents = ci_rust_layout.module_parents(src)
+        source = src.joinpath(*path.parts[3:])
+        groups[path] = ci_rust_layout.runtime_group(source, src, cores, parents)
+    return groups
 
 
 def build_checks(paths):
@@ -222,12 +227,14 @@ def check_diagnostics(lines):
         sys.exit("Rust compiler warnings in all-target Clippy check")
 
 
-def plan_outputs(paths, manifests, dependency_graph):
+def plan_outputs(paths, manifests, dependency_graph, owners_by_path=None):
     rust_paths = [
         path for path in map(PurePosixPath, paths) if rust_input(path)
     ]
     cli_only = bool(rust_paths) and all(map(cli_source, rust_paths))
-    groups = [runtime_test_group(path) for path in rust_paths]
+    if owners_by_path is None:
+        owners_by_path = runtime_test_groups(rust_paths)
+    groups = [owners_by_path.get(path) for path in rust_paths]
     runtime_tests_only = bool(groups) and all(groups)
     # Root support modules are compiled by integration targets, including concurrent.
     if rust_paths and all(p.parts[:2] == ("tests", "support") and p.suffix == ".rs"
@@ -304,8 +311,10 @@ def changed_test_functions(source, diff):
             yield match["name"]
 
 
-def runtime_changed_tests(base, paths):
+def runtime_changed_tests(base, paths, owners_by_path=None):
     changed = defaultdict(set)
+    if owners_by_path is None:
+        owners_by_path = runtime_test_groups(paths)
     if SESSION_EVENTS in paths:
         changed["c"].add("web_gui_supports_current_runtime_event_contract")
     for path in paths:
@@ -322,7 +331,7 @@ def runtime_changed_tests(base, paths):
             cwd=ROOT, text=True, timeout=15,
         )
         relative = PurePosixPath(path).relative_to("crates/holon-runtime/src").with_suffix("")
-        group = runtime_test_group(PurePosixPath(path)) or test_shards.lib_compile_group(
+        group = owners_by_path.get(PurePosixPath(path)) or test_shards.lib_compile_group(
             "::".join((*relative.parts, "test"))
         )
         for name in changed_test_functions(source, diff):
@@ -386,13 +395,16 @@ def plan(base):
     manifests = crate_manifests()
     try:
         paths = changed_paths(base)
+        owners_by_path = runtime_test_groups(paths)
         outputs = plan_outputs(
             paths, manifests,
             lambda: reverse_dependencies({"holon": ROOT / "Cargo.toml", **manifests}),
+            owners_by_path,
         )
     except (subprocess.SubprocessError, ValueError, KeyError, OSError) as error:
         print(f"::warning::Rust selection fell back to all checks ({type(error).__name__})")
         paths = []
+        owners_by_path = {}
         outputs = plan_outputs(paths, manifests, None)
     if os.environ.get("GITHUB_EVENT_NAME") in (None, "pull_request"):
         if os.environ.get("CI_FORCE_FULL") == "true":
@@ -403,7 +415,7 @@ def plan(base):
         ]
         if outputs["runtime_core_groups"]:
             try:
-                outputs["runtime_changed_tests"] = runtime_changed_tests(base, paths)
+                outputs["runtime_changed_tests"] = runtime_changed_tests(base, paths, owners_by_path)
             except (OSError, UnicodeError, subprocess.SubprocessError) as error:
                 print(f"::warning::Cannot identify edited tests ({type(error).__name__}), running Full")
                 tiers = runtime_tiers([], outputs)
