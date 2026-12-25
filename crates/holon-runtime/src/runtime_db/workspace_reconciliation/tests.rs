@@ -207,3 +207,67 @@ fn finishing_task_exception_requires_exact_owner_root_and_generation() -> Result
         .is_some());
     Ok(())
 }
+
+#[test]
+fn reconciliation_references_distinguish_competing_registration_pending_disposal_and_live_execution(
+) -> Result<()> {
+    use crate::runtime::workspace::{WorkspaceExecutionObservation, WorkspaceExecutionState};
+    use crate::system::WorkspaceUsageIntent;
+
+    let (_temp, db, workspace, root) = fixture()?;
+
+    // 1. Live execution (Running or ExitUnknown) blocks even with zero occupancy and zero projection.
+    let live = [WorkspaceExecutionObservation {
+        execution_id: "exec-1".into(),
+        holder_agent_id: "holder-a".into(),
+        holder_incarnation: Some(1),
+        workspace_id: Some(workspace.workspace_id.clone()),
+        execution_root_id: Some(root.execution_root_id.clone()),
+        root_generation: Some("current-generation".into()),
+        execution_root_path: Some(root.filesystem_path.clone()),
+        intent: Some(WorkspaceUsageIntent::Write),
+        state: WorkspaceExecutionState::ExitUnknown,
+    }];
+    assert!(matches!(
+        db.preview_reconciliation_references_with_live_executions(&workspace, &root, &live, |_| false)?,
+        ReconciliationReferences::Blocked(reason) if reason.contains("live reference")
+    ));
+
+    // 2. Pending/checking deletion_resources row reports PendingOperation.
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO deletion_handoffs
+                 (deletion_id, incarnation, agent_id, policy_version, handed_off_at, completed_at)
+             VALUES ('del-1', 1, 'deleted-agent', 2, '2026-12-25T00:00:00Z', '2026-12-25T00:00:01Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deletion_resources
+                 (deletion_id, incarnation, execution_root_id, status, version, updated_at)
+             VALUES ('del-1', 1, ?1, 'checking', 1, '2026-12-25T00:00:02Z')",
+            [&root.execution_root_id],
+        )?;
+        Ok(())
+    })?;
+    assert!(matches!(
+        db.preview_reconciliation_references(&workspace, &root)?,
+        ReconciliationReferences::PendingOperation(reason) if reason.starts_with("pending_operation:")
+    ));
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM deletion_resources WHERE execution_root_id = ?1",
+            [&root.execution_root_id],
+        )?;
+        Ok(())
+    })?;
+
+    // 3. Competing active registration at the same checkout path reports Ambiguous.
+    let mut sibling = root.clone();
+    sibling.execution_root_id = "root-sibling".into();
+    db.execution_root_entries().upsert(&sibling)?;
+    assert!(matches!(
+        db.preview_reconciliation_references(&workspace, &root)?,
+        ReconciliationReferences::Ambiguous(reason) if reason.starts_with("ambiguous_registration:")
+    ));
+    Ok(())
+}

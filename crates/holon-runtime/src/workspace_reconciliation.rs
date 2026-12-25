@@ -10,10 +10,15 @@ use serde_json::json;
 
 use crate::{
     host::RuntimeHost,
-    runtime::worktree_evidence::{
-        archive_absent, checkout_mismatch, has_registered_repository_identity, path_is_absent,
-        require_double_absent, require_legacy_absence, PreviewWorktreeEvidence,
-        REPOSITORY_IDENTITY_UNPROVEN,
+    host_registry::CheckoutFenceTarget,
+    runtime::{
+        workspace::WorktreeCleanupAllowance,
+        worktree_evidence::{
+            archive_absent_with_real_references, archive_legacy_absent_with_real_references,
+            classify_evidence_error, has_registered_repository_identity,
+            ordinary_directory_classified, probe_worktree, require_legacy_absence, PathProbeError,
+            PreviewWorktreeEvidence, WorktreeProbe, REPOSITORY_IDENTITY_UNPROVEN,
+        },
     },
     runtime_db::workspace_reconciliation::ReconciliationReferences,
     system::WorkspaceProjectionKind,
@@ -143,22 +148,36 @@ impl RuntimeHost {
     ) -> Result<()> {
         let db = self.runtime_db();
         // The apply path reads the root and all evidence from scratch, under
-        // the same per-ID fence used by workspace switching and removal.
-        let _lease = if apply {
-            match self.acquire_workspace_reconciliation_lease(&item.execution_root_id) {
-                Ok(lease) => Some(lease),
+        // `#5841`'s per-real-checkout fence (including symlink aliases), and
+        // snapshots live executions atomically under that fence.
+        let (_lease, live_executions) = if apply {
+            match self.acquire_workspace_reconciliation_lease_with_live_executions(
+                &item.execution_root_id,
+            ) {
+                Ok((lease, live_executions)) => (Some(lease), live_executions),
                 Err(error) => {
                     report(
                         item,
                         Outcome::Referenced,
-                        error.to_string(),
-                        "Wait for the other cleanup to finish, then retry.",
+                        format!("pending_operation: {error}"),
+                        "Wait for the other cleanup or admission to finish, then retry.",
                     );
                     return Ok(());
                 }
             }
         } else {
-            None
+            if self.has_active_cleanup_lease(&CheckoutFenceTarget::from_root_id(
+                &item.execution_root_id,
+            )) {
+                report(
+                    item,
+                    Outcome::Referenced,
+                    "pending_operation: execution root has an active cleanup lease in progress",
+                    "Wait for the other cleanup to finish, then retry.",
+                );
+                return Ok(());
+            }
+            (None, self.live_execution_observations())
         };
         let root = db
             .execution_root_entries()
@@ -174,55 +193,56 @@ impl RuntimeHost {
             report(
                 item,
                 Outcome::AlreadyRemoved,
-                format!("registry tombstone written at {removed_at}"),
+                format!(
+                    "registry tombstone written at {removed_at}; archival does not attest physical removal"
+                ),
                 "No action.",
             );
             return Ok(());
         }
         let legacy = !has_registered_repository_identity(&root);
-        if legacy && !matches!(path_is_absent(&root), Ok(true)) {
-            report(
-                item,
-                Outcome::RepositoryIdentityUnproven,
-                REPOSITORY_IDENTITY_UNPROVEN,
-                "Do not remove the checkout. For a blocked deletion ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.",
-            );
-            return Ok(());
-        }
         let inspection_hint = "Inspect the registered path and repository identity; do not prune or force removal based on this report.";
-        match path_is_absent(&root) {
-            Ok(true) => {}
-            Ok(false) => {
-                let mismatch = if let Some(cache) = preview_evidence.as_deref_mut() {
-                    cache.checkout_mismatch(workspace, &root)?
-                } else {
-                    checkout_mismatch(workspace, &root)?
-                };
-                if let Some(mismatch) = mismatch {
-                    report(item, Outcome::Uncertain, format!("checkout_identity_mismatch: {mismatch}"),
-                        "Preserve the checkout. For a deleted holder ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.");
+        if legacy {
+            match ordinary_directory_classified(&root.filesystem_path) {
+                Ok(Some(_)) => {
+                    report(
+                        item,
+                        Outcome::RepositoryIdentityUnproven,
+                        REPOSITORY_IDENTITY_UNPROVEN,
+                        "Do not remove the checkout. For a blocked deletion ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.",
+                    );
                     return Ok(());
                 }
-                report(
-                    item,
-                    Outcome::Present,
-                    "the registered directory still exists",
-                    "Leave this registration alone or use the normal worktree removal workflow.",
-                );
-                return Ok(());
+                Err(PathProbeError::PermissionDenied(detail)) => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("permission_denied: {detail}"),
+                        "Restore filesystem permissions and rerun reconciliation; do not infer absence from permission errors.",
+                    );
+                    return Ok(());
+                }
+                Err(PathProbeError::NotDirectory(detail)) => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("path_not_directory: {detail}"),
+                        inspection_hint,
+                    );
+                    return Ok(());
+                }
+                Err(PathProbeError::Io(detail)) => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("mount_or_repository_uncertain: {detail}"),
+                        "Verify that the registered path and mountpoint are reachable, then rerun reconciliation.",
+                    );
+                    return Ok(());
+                }
+                Ok(None) => {}
             }
-            Err(error) => {
-                report(
-                    item,
-                    Outcome::Uncertain,
-                    format!("{error:#}"),
-                    inspection_hint,
-                );
-                return Ok(());
-            }
-        }
-        let absence_result = if let Some(cache) = preview_evidence.as_deref_mut() {
-            if legacy {
+            let absence_result = if let Some(cache) = preview_evidence.as_deref_mut() {
                 let workspaces = match preview_workspaces.as_deref_mut() {
                     Some(slot) => {
                         if slot.is_none() {
@@ -234,21 +254,135 @@ impl RuntimeHost {
                 };
                 cache.require_legacy_absence(workspaces, &root)
             } else {
-                cache.require_double_absent(workspace, &root)
+                require_legacy_absence(&db.workspace_entries().latest_all()?, &root)
+            };
+            if let Err(error) = absence_result {
+                let detail = format!("{error:#}");
+                let classified = if detail.contains("still lists this checkout")
+                    || detail.contains("worktree administration still exists")
+                {
+                    format!("path_absent_git_listed: {detail}")
+                } else if detail.contains("incomplete generation or removal intent") {
+                    format!("pending_operation: {detail}")
+                } else {
+                    match classify_evidence_error(&error) {
+                        WorktreeProbe::PermissionDenied { detail } => {
+                            format!("permission_denied: {detail}")
+                        }
+                        WorktreeProbe::MountOrRepositoryUncertain { detail } => {
+                            format!("mount_or_repository_uncertain: {detail}")
+                        }
+                        WorktreeProbe::NotDirectory { detail } => {
+                            format!("path_not_directory: {detail}")
+                        }
+                        WorktreeProbe::GitProbeFailed { detail } => {
+                            format!("git_probe_failed: {detail}")
+                        }
+                        _ => detail,
+                    }
+                };
+                report(item, Outcome::Uncertain, classified, inspection_hint);
+                return Ok(());
             }
-        } else if legacy {
-            require_legacy_absence(&db.workspace_entries().latest_all()?, &root)
         } else {
-            require_double_absent(workspace, &root)
-        };
-        if let Err(error) = absence_result {
-            report(
-                item,
-                Outcome::Uncertain,
-                format!("{error:#}"),
-                inspection_hint,
-            );
-            return Ok(());
+            let probe = if let Some(cache) = preview_evidence.as_deref_mut() {
+                cache.probe_worktree(workspace, &root)
+            } else {
+                probe_worktree(workspace, &root)
+            };
+            match probe {
+                WorktreeProbe::DoubleAbsent => {}
+                WorktreeProbe::Verified => {
+                    report(
+                        item,
+                        Outcome::Present,
+                        "the registered directory still exists",
+                        "Leave this registration alone or use the normal worktree removal workflow.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::PathAbsentGitListed { detail } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("path_absent_git_listed: {detail}"),
+                        "Preserve evidence; do not prune or delete branches automatically. Inspect Git worktree state and switch or detach before manual cleanup.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::Moved { detail, .. } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("worktree_moved: {detail}"),
+                        "Do not follow or archive the moved worktree automatically; inspect the new location and explicitly switch or re-register if intended.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::ReplacedOrMismatched { kind, detail, .. } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("checkout_identity_mismatch ({kind}): {detail}"),
+                        "Preserve the checkout at the registered path; do not follow or archive under the old identity. For a deleted holder ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::NotDirectory { detail } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("path_not_directory: {detail}"),
+                        inspection_hint,
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::PermissionDenied { detail } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("permission_denied: {detail}"),
+                        "Restore filesystem/repository permissions and rerun reconciliation; do not infer absence from permission errors.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::MountOrRepositoryUncertain { detail } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("mount_or_repository_uncertain: {detail}"),
+                        "Verify that the original repository and mountpoint are reachable and unchanged, then rerun reconciliation.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::GitProbeFailed { detail } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("git_probe_failed: {detail}"),
+                        "Resolve the Git inspection failure and rerun reconciliation; do not infer absence from a failed probe.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::PendingOperation { detail } => {
+                    report(
+                        item,
+                        Outcome::Uncertain,
+                        format!("pending_operation: {detail}"),
+                        "Wait for or resolve the pending removal operation, then rerun reconciliation.",
+                    );
+                    return Ok(());
+                }
+                WorktreeProbe::RepositoryIdentityUnproven => {
+                    report(
+                        item,
+                        Outcome::RepositoryIdentityUnproven,
+                        REPOSITORY_IDENTITY_UNPROVEN,
+                        "Do not remove the checkout. For a blocked deletion ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.",
+                    );
+                    return Ok(());
+                }
+            }
         }
         let absence_evidence = if legacy {
             "legacy registration: no directory entry and no matching path in any registered repository inventory"
@@ -257,16 +391,18 @@ impl RuntimeHost {
         };
         let runtime_absent = |agent_id: &str| self.deletion_runtime_absent_try(agent_id);
         let references = if apply {
-            db.release_reconciliation_occupancies_with_runtime_check(
+            db.release_reconciliation_occupancies_with_live_executions(
                 workspace,
                 &root,
                 batch_id,
+                &live_executions,
                 runtime_absent,
             )?
         } else {
-            db.preview_reconciliation_references_with_runtime_check(
+            db.preview_reconciliation_references_with_live_executions(
                 workspace,
                 &root,
+                &live_executions,
                 runtime_absent,
             )?
         };
@@ -279,6 +415,22 @@ impl RuntimeHost {
                     RESOLVE_REFERENCES,
                 );
             }
+            ReconciliationReferences::PendingOperation(reason) => {
+                report(
+                    item,
+                    Outcome::Referenced,
+                    format!("{absence_evidence}; {reason}"),
+                    "Wait for the pending operation to settle, then retry.",
+                );
+            }
+            ReconciliationReferences::Ambiguous(reason) => {
+                report(
+                    item,
+                    Outcome::Uncertain,
+                    format!("{absence_evidence}; {reason}"),
+                    "Resolve the competing active registration explicitly before archiving; do not guess ownership from the path.",
+                );
+            }
             ReconciliationReferences::Quiet {
                 occupancies: proven,
                 deleting_projections,
@@ -287,14 +439,17 @@ impl RuntimeHost {
                     .into_iter()
                     .map(|proof| proof.record.occupancy_id)
                     .collect();
-                // Archive has its own double-absence recheck and atomic
-                // stale-registration/live-reference guards.
+                // Archive re-verifies fresh double-absence and atomic `#5841`
+                // real-reference/stale-registration guards under the cleanup lease.
                 if legacy {
-                    require_legacy_absence(&db.workspace_entries().latest_all()?, &root)?;
-                    db.execution_root_entries()
-                        .archive_worktree_if_current_with_task(&root, None)?;
+                    archive_legacy_absent_with_real_references(
+                        db,
+                        &db.workspace_entries().latest_all()?,
+                        &root,
+                        &live_executions,
+                    )?;
                 } else {
-                    archive_absent(db, workspace, &root)?;
+                    archive_absent_with_real_references(db, workspace, &root, &live_executions)?;
                 }
                 let next_step = if let Some(holder) = deleting_projections.first() {
                     format!(
@@ -308,7 +463,9 @@ impl RuntimeHost {
                 report(
                     item,
                     Outcome::Archived,
-                    format!("{absence_evidence}; only the registry was changed"),
+                    format!(
+                        "{absence_evidence}; only the registry was changed (does not attest physical removal or mutate Git/filesystem)"
+                    ),
                     &next_step,
                 );
             }
@@ -317,8 +474,11 @@ impl RuntimeHost {
                 deleting_projections,
             } => {
                 if proven.is_empty() && deleting_projections.is_empty() {
-                    db.execution_root_entries()
-                        .check_worktree_retirable(&root)?;
+                    db.execution_root_entries().check_worktree_real_references(
+                        &root,
+                        &live_executions,
+                        WorktreeCleanupAllowance::None,
+                    )?;
                 }
                 let evidence = if proven.is_empty() && deleting_projections.is_empty() {
                     format!("{absence_evidence}; no live references")

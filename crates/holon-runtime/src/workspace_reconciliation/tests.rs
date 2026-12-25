@@ -1073,3 +1073,659 @@ async fn preview_is_conservative_on_errors_and_apply_rejects_drift_with_fresh_ev
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn external_git_remove_and_rm_prune_archive_with_5841_protection_and_restart_tombstone(
+) -> Result<()> {
+    use crate::provider::StubProvider;
+    use crate::runtime::{
+        workspace::{WorkspaceExecutionObservation, WorkspaceExecutionState},
+        worktree_evidence::{capture_generation, test_hooks::GitCallRecorder},
+    };
+    use crate::system::WorkspaceUsageIntent;
+    use chrono::Duration as ChronoDuration;
+    use std::sync::Arc;
+
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )?;
+    let open_host = || -> Result<RuntimeHost> {
+        let mut config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        config.user_home_dir = None;
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))
+    };
+    let host = open_host()?;
+    let db = host.runtime_db();
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let repo = base.join("repo");
+    init_git_repo(&repo)?;
+    let workspace = host.ensure_workspace_entry(repo.clone())?;
+    let common = repo.join(".git");
+    let t0 = Utc::now();
+
+    // Create two worktrees: one removed via `git worktree remove`, one via `rm -rf` + `git worktree prune`.
+    let wt_remove = base.join("wt-git-remove");
+    let wt_rm_prune = base.join("wt-rm-prune");
+    let wt_pending_intent = base.join("wt-pending-intent");
+    let wt_ambiguous_a = base.join("wt-ambiguous");
+    for (path, branch) in [
+        (&wt_remove, "feat-git-remove"),
+        (&wt_rm_prune, "feat-rm-prune"),
+        (&wt_pending_intent, "feat-pending-intent"),
+        (&wt_ambiguous_a, "feat-ambiguous"),
+    ] {
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                path.to_str().context("wt path")?,
+            ],
+        )?;
+    }
+
+    let make = |id: &str, path: &Path, branch: &str, seq: i64| -> Result<ExecutionRootEntry> {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let admin = common.join("worktrees").join(name);
+        let generation = capture_generation(path, &common, &admin)?;
+        Ok(make_normal_root(
+            id,
+            &workspace.workspace_id,
+            path.to_path_buf(),
+            &common,
+            admin,
+            branch,
+            generation,
+            t0 + ChronoDuration::milliseconds(seq),
+        ))
+    };
+    let root_remove = make("root-git-remove", &wt_remove, "feat-git-remove", 1)?;
+    let root_rm_prune = make("root-rm-prune", &wt_rm_prune, "feat-rm-prune", 2)?;
+    let mut root_pending_intent = make(
+        "root-pending-intent",
+        &wt_pending_intent,
+        "feat-pending-intent",
+        3,
+    )?;
+    root_pending_intent
+        .worktree
+        .as_mut()
+        .unwrap()
+        .removal_intent = Some("explicit:unsettled-op".into());
+    let root_ambiguous_a = make("root-ambiguous-a", &wt_ambiguous_a, "feat-ambiguous", 4)?;
+    let mut root_ambiguous_b = root_ambiguous_a.clone();
+    root_ambiguous_b.execution_root_id = "root-ambiguous-b".into();
+    root_ambiguous_b.created_at = t0 + ChronoDuration::milliseconds(5);
+
+    for root in [
+        &root_remove,
+        &root_rm_prune,
+        &root_pending_intent,
+        &root_ambiguous_a,
+        &root_ambiguous_b,
+    ] {
+        db.execution_root_entries().upsert(root)?;
+    }
+    // Guarantee occupancy table is completely empty (no occupancy or prior Holon removal intent required).
+    assert!(db.workspace_occupancies().latest_all()?.is_empty());
+
+    // External removals:
+    // 1) `git worktree remove`
+    git(
+        &repo,
+        &["worktree", "remove", wt_remove.to_str().context("path")?],
+    )?;
+    // 2) manual `rm -rf` followed by `git worktree prune`
+    std::fs::remove_dir_all(&wt_rm_prune)?;
+    git(&repo, &["worktree", "prune"])?;
+    // 3) remove pending-intent & ambiguous checkouts externally too
+    git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            wt_pending_intent.to_str().context("path")?,
+        ],
+    )?;
+    git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            wt_ambiguous_a.to_str().context("path")?,
+        ],
+    )?;
+
+    let git_inventory_before = git(&repo, &["worktree", "list", "--porcelain"])?;
+    let git_branches_before = git(&repo, &["show-ref", "--heads"])?;
+
+    fn item_of<'a>(report: &'a WorkspaceReconcileReport, id: &str) -> &'a WorkspaceReconcileRoot {
+        report
+            .roots
+            .iter()
+            .find(|r| r.execution_root_id == id)
+            .unwrap()
+    }
+
+    // #5841 protection: live executions (`Running` and `ExitUnknown`) protect both roots even
+    // with zero active projections and zero occupancy rows.
+    for (exec_id, root, state) in [
+        (
+            "exec-live-running",
+            &root_remove,
+            WorkspaceExecutionState::Running,
+        ),
+        (
+            "exec-live-exit-unknown",
+            &root_rm_prune,
+            WorkspaceExecutionState::ExitUnknown,
+        ),
+    ] {
+        let obs = WorkspaceExecutionObservation {
+            execution_id: exec_id.into(),
+            holder_agent_id: "exec-holder".into(),
+            holder_incarnation: Some(1),
+            workspace_id: Some(workspace.workspace_id.clone()),
+            execution_root_id: Some(root.execution_root_id.clone()),
+            root_generation: root
+                .worktree
+                .as_ref()
+                .and_then(|w| w.generation.as_ref())
+                .map(|g| g.token.clone()),
+            execution_root_path: Some(root.filesystem_path.clone()),
+            intent: Some(WorkspaceUsageIntent::Write),
+            state,
+        };
+        host.registry_for_test()
+            .register_live_execution_observation(obs);
+    }
+    for apply in [false, true] {
+        let report = host
+            .reconcile_workspace_roots(workspace.workspace_id.clone(), apply, "op".into())
+            .await?;
+        for id in ["root-git-remove", "root-rm-prune"] {
+            assert_eq!(
+                item_of(&report, id).outcome,
+                Outcome::Referenced,
+                "live execution must block archival for {id} on apply={apply}"
+            );
+            assert!(db
+                .execution_root_entries()
+                .get(id)?
+                .unwrap()
+                .removed_at
+                .is_none());
+        }
+    }
+    host.registry_for_test()
+        .clear_live_execution_observation("exec-live-running");
+    host.registry_for_test()
+        .clear_live_execution_observation("exec-live-exit-unknown");
+
+    // Preview (apply=false): strictly zero writes and reuses per-repo Git inventory.
+    let audit_seq_before = db.audit_events().latest_event_seq(None)?;
+    let recorder = GitCallRecorder::under(&base);
+    let preview = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), false, "op".into())
+        .await?;
+    let preview_calls = recorder.snapshot();
+    assert!(!preview.applied);
+    assert_eq!(
+        item_of(&preview, "root-git-remove").outcome,
+        Outcome::Eligible
+    );
+    assert_eq!(
+        item_of(&preview, "root-rm-prune").outcome,
+        Outcome::Eligible
+    );
+    assert_eq!(
+        item_of(&preview, "root-pending-intent").outcome,
+        Outcome::Uncertain
+    );
+    assert!(item_of(&preview, "root-pending-intent")
+        .evidence
+        .starts_with("pending_operation:"));
+    assert_eq!(
+        item_of(&preview, "root-ambiguous-a").outcome,
+        Outcome::Uncertain
+    );
+    assert!(item_of(&preview, "root-ambiguous-a")
+        .evidence
+        .contains("ambiguous_registration:"));
+    assert_eq!(
+        item_of(&preview, "root-ambiguous-b").outcome,
+        Outcome::Uncertain
+    );
+    // Zero DB/audit writes on preview.
+    assert!(!db.audit_events().has_event_by_id(&preview.batch_id)?);
+    assert_eq!(db.audit_events().latest_event_seq(None)?, audit_seq_before);
+    for id in ["root-git-remove", "root-rm-prune"] {
+        assert!(db
+            .execution_root_entries()
+            .get(id)?
+            .unwrap()
+            .removed_at
+            .is_none());
+    }
+    // Single-repo preview reuses inventory (at most 1 worktree list call across 5 roots).
+    let preview_list_calls = preview_calls
+        .iter()
+        .filter(|c| c.args.first().map(String::as_str) == Some("worktree"))
+        .count();
+    assert!(
+        preview_list_calls <= 2,
+        "preview must reuse repo worktree list across roots, got {preview_list_calls}: {preview_calls:?}"
+    );
+
+    // Explicit apply: fresh recheck + archive ONLY the two eligible generations.
+    recorder.clear();
+    let applied = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), true, "op".into())
+        .await?;
+    let apply_calls = recorder.snapshot();
+    assert!(applied.applied);
+    assert_eq!(applied.summary.archived, 2);
+    for id in ["root-git-remove", "root-rm-prune"] {
+        let item = item_of(&applied, id);
+        assert_eq!(item.outcome, Outcome::Archived);
+        assert!(
+            item.evidence.contains("does not attest physical removal"),
+            "archived evidence must not claim physical removal: {}",
+            item.evidence
+        );
+    }
+    assert_eq!(
+        item_of(&applied, "root-pending-intent").outcome,
+        Outcome::Uncertain
+    );
+    assert_eq!(
+        item_of(&applied, "root-ambiguous-a").outcome,
+        Outcome::Uncertain
+    );
+    let apply_list_calls = apply_calls
+        .iter()
+        .filter(|c| c.args.first().map(String::as_str) == Some("worktree"))
+        .count();
+    assert!(
+        apply_list_calls >= 4,
+        "apply must freshly re-verify before and during archive for each root, got {apply_list_calls}"
+    );
+
+    let archived_remove = db.execution_root_entries().get("root-git-remove")?.unwrap();
+    let archived_rm_prune = db.execution_root_entries().get("root-rm-prune")?.unwrap();
+    assert!(archived_remove.removed_at.is_some());
+    assert!(archived_rm_prune.removed_at.is_some());
+    assert!(db
+        .execution_root_entries()
+        .get("root-pending-intent")?
+        .unwrap()
+        .removed_at
+        .is_none());
+    assert!(db
+        .execution_root_entries()
+        .get("root-ambiguous-a")?
+        .unwrap()
+        .removed_at
+        .is_none());
+    // Git inventory and branches are untouched.
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])?,
+        git_inventory_before
+    );
+    assert_eq!(git(&repo, &["show-ref", "--heads"])?, git_branches_before);
+
+    // Repeat apply on same host -> same tombstone, AlreadyRemoved, never claims physical deletion.
+    let repeated = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), true, "op".into())
+        .await?;
+    for (id, expected) in [
+        ("root-git-remove", &archived_remove),
+        ("root-rm-prune", &archived_rm_prune),
+    ] {
+        let item = item_of(&repeated, id);
+        assert_eq!(item.outcome, Outcome::AlreadyRemoved);
+        assert!(item.evidence.contains("does not attest physical removal"));
+        assert_eq!(
+            db.execution_root_entries().get(id)?.as_ref(),
+            Some(expected)
+        );
+    }
+
+    // Restart (reopen a fresh RuntimeHost on the same home_dir / SQLite DB) -> exact same tombstones.
+    drop(host);
+    let restarted = open_host()?;
+    let after_restart = restarted
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), true, "op".into())
+        .await?;
+    for (id, expected) in [
+        ("root-git-remove", &archived_remove),
+        ("root-rm-prune", &archived_rm_prune),
+    ] {
+        let item = item_of(&after_restart, id);
+        assert_eq!(item.outcome, Outcome::AlreadyRemoved);
+        assert!(item.evidence.contains("does not attest physical removal"));
+        assert_eq!(
+            restarted
+                .runtime_db()
+                .execution_root_entries()
+                .get(id)?
+                .as_ref(),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_change_taxonomy_is_distinguishable_preserves_evidence_and_rejects_preview_to_apply_drift(
+) -> Result<()> {
+    use crate::runtime::{
+        http_test_support::test_host,
+        worktree_evidence::{capture_generation, test_hooks::GitCallRecorder, with_git_budget},
+    };
+    use chrono::Duration as ChronoDuration;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let repo = base.join("repo");
+    init_git_repo(&repo)?;
+    let workspace = host.ensure_workspace_entry(repo.clone())?;
+    let common = repo.join(".git");
+    let t0 = Utc::now();
+
+    let wt_lingering = base.join("wt-lingering");
+    let wt_moved_orig = base.join("wt-moved-orig");
+    let wt_moved_dest = base.join("wt-moved-dest");
+    let wt_recreated = base.join("wt-recreated");
+    let wt_plain_replaced = base.join("wt-plain-replaced");
+    let wt_drift = base.join("wt-drift");
+    let perm_parent = base.join("perm-parent");
+    std::fs::create_dir_all(&perm_parent)?;
+    let wt_perm = perm_parent.join("wt-perm");
+
+    for (path, branch) in [
+        (&wt_lingering, "br-lingering"),
+        (&wt_moved_orig, "br-moved"),
+        (&wt_recreated, "br-recreated"),
+        (&wt_plain_replaced, "br-plain"),
+        (&wt_drift, "br-drift"),
+        (&wt_perm, "br-perm"),
+    ] {
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                path.to_str().context("wt path")?,
+            ],
+        )?;
+    }
+
+    let register = |id: &str, path: &Path, branch: &str, seq: i64| -> Result<ExecutionRootEntry> {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let admin = common.join("worktrees").join(name);
+        let generation = capture_generation(path, &common, &admin)?;
+        let root = make_normal_root(
+            id,
+            &workspace.workspace_id,
+            path.to_path_buf(),
+            &common,
+            admin,
+            branch,
+            generation,
+            t0 + ChronoDuration::milliseconds(seq),
+        );
+        db.execution_root_entries().upsert(&root)?;
+        Ok(root)
+    };
+    let r_lingering = register("r-lingering", &wt_lingering, "br-lingering", 1)?;
+    let r_moved = register("r-moved", &wt_moved_orig, "br-moved", 2)?;
+    let r_recreated = register("r-recreated", &wt_recreated, "br-recreated", 3)?;
+    let r_plain = register("r-plain", &wt_plain_replaced, "br-plain", 4)?;
+    let r_drift = register("r-drift", &wt_drift, "br-drift", 5)?;
+    let r_perm = register("r-perm", &wt_perm, "br-perm", 6)?;
+
+    // 1. Path absent, Git still lists (rm -rf without prune).
+    std::fs::remove_dir_all(&wt_lingering)?;
+
+    // 2. Moved via `git worktree move` + file sentinel.
+    std::fs::write(wt_moved_orig.join("sentinel-moved.txt"), "moved-sentinel")?;
+    git(
+        &repo,
+        &[
+            "worktree",
+            "move",
+            wt_moved_orig.to_str().context("orig")?,
+            wt_moved_dest.to_str().context("dest")?,
+        ],
+    )?;
+
+    // 3. Recreated worktree at same path with same branch + file sentinel.
+    git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            wt_recreated.to_str().context("recreated")?,
+        ],
+    )?;
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            wt_recreated.to_str().context("recreated")?,
+            "br-recreated",
+        ],
+    )?;
+    std::fs::write(
+        wt_recreated.join("sentinel-recreated.txt"),
+        "recreated-sentinel",
+    )?;
+
+    // 4. Replaced with plain non-Git directory at same path + file sentinel.
+    git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            wt_plain_replaced.to_str().context("plain")?,
+        ],
+    )?;
+    std::fs::create_dir(&wt_plain_replaced)?;
+    std::fs::write(
+        wt_plain_replaced.join("sentinel-plain.txt"),
+        "plain-sentinel",
+    )?;
+
+    // 5. Externally removed drift target (initially Eligible on preview).
+    git(
+        &repo,
+        &["worktree", "remove", wt_drift.to_str().context("drift")?],
+    )?;
+
+    let git_inventory_snapshot = git(&repo, &["worktree", "list", "--porcelain"])?;
+    let git_branches_snapshot = git(&repo, &["show-ref", "--heads"])?;
+
+    fn item_of<'a>(report: &'a WorkspaceReconcileReport, id: &str) -> &'a WorkspaceReconcileRoot {
+        report
+            .roots
+            .iter()
+            .find(|r| r.execution_root_id == id)
+            .unwrap()
+    }
+
+    // Preview distinguishes every external-change class and reuses Git inventory.
+    let recorder = GitCallRecorder::under(&base);
+    let preview = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), false, "op".into())
+        .await?;
+    let preview_calls = recorder.snapshot();
+    assert_eq!(
+        preview.summary.failed, 0,
+        "taxonomy must not surface as Failed: {:?}",
+        preview.roots
+    );
+    assert_eq!(item_of(&preview, "r-lingering").outcome, Outcome::Uncertain);
+    assert!(
+        item_of(&preview, "r-lingering")
+            .evidence
+            .starts_with("path_absent_git_listed:"),
+        "lingering evidence: {}",
+        item_of(&preview, "r-lingering").evidence
+    );
+    assert_eq!(item_of(&preview, "r-moved").outcome, Outcome::Uncertain);
+    assert!(
+        item_of(&preview, "r-moved")
+            .evidence
+            .starts_with("worktree_moved:")
+            && item_of(&preview, "r-moved")
+                .evidence
+                .contains(&wt_moved_dest.display().to_string()),
+        "moved evidence: {}",
+        item_of(&preview, "r-moved").evidence
+    );
+    assert_eq!(item_of(&preview, "r-recreated").outcome, Outcome::Uncertain);
+    assert!(
+        item_of(&preview, "r-recreated")
+            .evidence
+            .starts_with("checkout_identity_mismatch"),
+        "recreated evidence: {}",
+        item_of(&preview, "r-recreated").evidence
+    );
+    assert_eq!(item_of(&preview, "r-plain").outcome, Outcome::Uncertain);
+    assert!(
+        item_of(&preview, "r-plain")
+            .evidence
+            .starts_with("checkout_identity_mismatch (path_replaced_unregistered):"),
+        "plain replaced evidence: {}",
+        item_of(&preview, "r-plain").evidence
+    );
+    assert_eq!(item_of(&preview, "r-drift").outcome, Outcome::Eligible);
+    assert_eq!(item_of(&preview, "r-perm").outcome, Outcome::Present);
+    let preview_worktree_lists = preview_calls
+        .iter()
+        .filter(|c| c.args.first().map(String::as_str) == Some("worktree"))
+        .count();
+    assert!(
+        preview_worktree_lists <= 3,
+        "preview must reuse inventory for same repo, got {preview_worktree_lists}"
+    );
+
+    // 6. Permission denied (Unix, non-root) is distinguishable from missing & Git failure.
+    #[cfg(unix)]
+    {
+        let _chmod = ChmodGuard::set(&perm_parent, 0o000)?;
+        if std::fs::read_dir(&perm_parent).is_err() {
+            let perm_preview = host
+                .reconcile_workspace_roots(workspace.workspace_id.clone(), false, "op".into())
+                .await?;
+            assert_eq!(item_of(&perm_preview, "r-perm").outcome, Outcome::Uncertain);
+            assert!(
+                item_of(&perm_preview, "r-perm")
+                    .evidence
+                    .starts_with("permission_denied:"),
+                "permission denied evidence: {}",
+                item_of(&perm_preview, "r-perm").evidence
+            );
+        }
+    }
+
+    // 7. Mount / repository uncertain (repo displaced) is distinguishable.
+    let displaced = base.join("repo-displaced");
+    std::fs::rename(&repo, &displaced)?;
+    let mount_preview = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), false, "op".into())
+        .await?;
+    assert_eq!(mount_preview.summary.failed, 0);
+    assert_eq!(
+        item_of(&mount_preview, "r-drift").outcome,
+        Outcome::Uncertain
+    );
+    assert!(
+        item_of(&mount_preview, "r-drift")
+            .evidence
+            .starts_with("mount_or_repository_uncertain:"),
+        "mount uncertain evidence: {}",
+        item_of(&mount_preview, "r-drift").evidence
+    );
+    std::fs::rename(&displaced, &repo)?;
+
+    // 8. Git probe failure (timeout) is distinguishable and never archives.
+    let git_fail = with_git_budget(std::time::Duration::ZERO, || {
+        host.reconcile_workspace_roots_blocking(&workspace.workspace_id, false, "op")
+    })?;
+    assert_eq!(git_fail.summary.failed, 0);
+    assert_eq!(item_of(&git_fail, "r-drift").outcome, Outcome::Uncertain);
+    assert!(
+        item_of(&git_fail, "r-drift")
+            .evidence
+            .starts_with("git_probe_failed:"),
+        "git failure evidence: {}",
+        item_of(&git_fail, "r-drift").evidence
+    );
+
+    // 9. Drift between preview (r-drift was Eligible) and apply: plain directory appears at wt_drift.
+    std::fs::create_dir(&wt_drift)?;
+    std::fs::write(wt_drift.join("sentinel-drift.txt"), "drift-sentinel")?;
+
+    let applied = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), true, "op".into())
+        .await?;
+    assert_eq!(applied.summary.archived, 0);
+    assert_eq!(applied.summary.failed, 0);
+    assert_eq!(item_of(&applied, "r-drift").outcome, Outcome::Uncertain);
+    assert!(item_of(&applied, "r-drift")
+        .evidence
+        .starts_with("checkout_identity_mismatch (path_replaced_unregistered):"));
+
+    // All sentinels, original registrations, Git inventory, and branches remain completely intact.
+    assert_eq!(
+        std::fs::read_to_string(wt_moved_dest.join("sentinel-moved.txt"))?,
+        "moved-sentinel"
+    );
+    assert!(!wt_moved_orig.exists());
+    assert_eq!(
+        std::fs::read_to_string(wt_recreated.join("sentinel-recreated.txt"))?,
+        "recreated-sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_plain_replaced.join("sentinel-plain.txt"))?,
+        "plain-sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_drift.join("sentinel-drift.txt"))?,
+        "drift-sentinel"
+    );
+    for (id, original) in [
+        ("r-lingering", &r_lingering),
+        ("r-moved", &r_moved),
+        ("r-recreated", &r_recreated),
+        ("r-plain", &r_plain),
+        ("r-drift", &r_drift),
+        ("r-perm", &r_perm),
+    ] {
+        assert_eq!(
+            db.execution_root_entries().get(id)?.as_ref(),
+            Some(original)
+        );
+    }
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])?,
+        git_inventory_snapshot
+    );
+    assert_eq!(git(&repo, &["show-ref", "--heads"])?, git_branches_snapshot);
+    Ok(())
+}

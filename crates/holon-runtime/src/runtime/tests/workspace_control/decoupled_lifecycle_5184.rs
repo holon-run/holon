@@ -1045,3 +1045,298 @@ async fn external_deleted_branch_does_not_guess_default_and_detach_boundary_hold
         .is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_root_allows_inspect_detach_switch_keeps_selection_on_target_failure_and_protects_live_execution(
+) -> Result<()> {
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let repo = init_git_repo();
+    let workspace = runtime
+        .attach_workspace_path(repo.path().to_path_buf())
+        .await?
+        .workspace;
+
+    // Create three worktrees:
+    // - wt_moved: becomes active, then externally moved via `git worktree move`
+    // - wt_replaced: externally removed and replaced with a plain directory (invalid switch target)
+    // - wt_valid: stays healthy (valid switch target + live-execution protection test)
+    let wt_moved_res = runtime
+        .create_worktree_for_workspace(
+            &workspace.workspace_id,
+            "br-5842-moved",
+            "main",
+            None,
+            true,
+            ExistingWorktreePolicy::Error,
+            None,
+        )
+        .await?;
+    let wt_moved_id = wt_moved_res.execution_root_id.unwrap();
+    let wt_moved_path = wt_moved_res.worktree_path.unwrap();
+    let wt_moved_tip = wt_moved_res.branch_tip.unwrap();
+
+    let wt_replaced_res = runtime
+        .create_worktree_for_workspace(
+            &workspace.workspace_id,
+            "br-5842-replaced",
+            "main",
+            None,
+            false,
+            ExistingWorktreePolicy::Error,
+            None,
+        )
+        .await?;
+    let wt_replaced_id = wt_replaced_res.execution_root_id.unwrap();
+    let wt_replaced_path = wt_replaced_res.worktree_path.unwrap();
+
+    let wt_valid_res = runtime
+        .create_worktree_for_workspace(
+            &workspace.workspace_id,
+            "br-5842-valid",
+            "main",
+            None,
+            false,
+            ExistingWorktreePolicy::Error,
+            None,
+        )
+        .await?;
+    let wt_valid_id = wt_valid_res.execution_root_id.unwrap();
+    let wt_valid_path = wt_valid_res.worktree_path.unwrap();
+
+    // Clear workspace_occupancies so inspect, switch, detach, and reconciliation are verified
+    // without relying on occupancy rows.
+    host.runtime_db().transaction(|tx| {
+        tx.execute("DELETE FROM workspace_occupancies", [])?;
+        Ok(())
+    })?;
+
+    // Externally move active worktree wt_moved and replace wt_replaced with a plain dir.
+    let moved_dest = wt_moved_path.with_file_name("moved-target-5842");
+    std::fs::write(wt_moved_path.join("moved-sentinel.txt"), "keep-me")?;
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "move",
+            wt_moved_path.to_str().unwrap(),
+            moved_dest.to_str().unwrap(),
+        ],
+    );
+    git(
+        repo.path(),
+        &["worktree", "remove", wt_replaced_path.to_str().unwrap()],
+    );
+    std::fs::create_dir_all(&wt_replaced_path)?;
+    std::fs::write(wt_replaced_path.join("impostor.txt"), "keep-impostor")?;
+
+    let active_on_moved = runtime.agent_state().await?.active_workspace_entry.unwrap();
+    assert_eq!(active_on_moved.execution_root_id, wt_moved_id);
+
+    // 1. Invalid root remains inspectable via GetWorkspaceState without mutating active projection.
+    let inspected = runtime.workspace_state_result().await?;
+    assert_eq!(
+        runtime.agent_state().await?.active_workspace_entry.as_ref(),
+        Some(&active_on_moved)
+    );
+    let moved_entry = inspected
+        .execution_roots
+        .iter()
+        .find(|e| e.execution_root_id == wt_moved_id)
+        .unwrap();
+    let moved_wt = moved_entry.worktree.as_ref().unwrap();
+    assert_eq!(
+        moved_wt.availability,
+        Some(WorktreeAvailability::Unavailable)
+    );
+    assert!(
+        moved_wt
+            .last_cleanup
+            .as_ref()
+            .and_then(|c| c.error.as_deref())
+            .is_some_and(|err| err.starts_with("worktree_moved:")),
+        "GetWorkspaceState must distinguish moved worktree: {:?}",
+        moved_wt.last_cleanup
+    );
+    assert_eq!(moved_wt.branch.as_deref(), Some("br-5842-moved"));
+
+    // 2. Project I/O on moved root refuses explicitly without following moved_dest or replaying in canonical/AgentHome.
+    let exec_err = run_exec_command(&runtime, "pwd", None).await.unwrap_err();
+    assert_unavailable_error(
+        &exec_err,
+        "unavailable",
+        "worktree_moved",
+        repo.path(),
+        "br-5842-moved",
+        &wt_moved_tip,
+    );
+    let patch_err = run_apply_patch(&runtime).await.unwrap_err();
+    assert_unavailable_error(
+        &patch_err,
+        "unavailable",
+        "worktree_moved",
+        repo.path(),
+        "br-5842-moved",
+        &wt_moved_tip,
+    );
+    assert!(!moved_dest.join("probe_5184.txt").exists());
+    assert!(!repo.path().join("probe_5184.txt").exists());
+    assert!(!runtime.agent_home().join("probe_5184.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(moved_dest.join("moved-sentinel.txt"))?,
+        "keep-me"
+    );
+
+    // 3. Switching from invalid root to an invalid target (replaced worktree) fails with target & recovery hint
+    //    AND keeps the original selection unchanged.
+    let bad_switch = runtime
+        .switch_workspace_target(
+            WorkspaceSwitchTarget::ExecutionRootId(wt_replaced_id.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    let bad_tool_err = tool_error_from_anyhow(&bad_switch);
+    assert_eq!(bad_tool_err.kind, "execution_root_unavailable");
+    assert_eq!(
+        bad_tool_err.details.as_ref().unwrap()["execution_root_id"],
+        wt_replaced_id
+    );
+    assert_eq!(
+        bad_tool_err.details.as_ref().unwrap()["reason"],
+        "identity_mismatch"
+    );
+    assert!(bad_tool_err
+        .recovery_hint
+        .as_deref()
+        .is_some_and(|h| h.contains("SwitchWorkspace") && h.contains("DetachWorkspace")));
+    assert_eq!(
+        runtime.agent_state().await?.active_workspace_entry.as_ref(),
+        Some(&active_on_moved),
+        "failed switch must preserve original selection"
+    );
+
+    // 4. Explicit switch from invalid root into a valid verified target succeeds.
+    let switched = runtime
+        .switch_workspace_target(
+            WorkspaceSwitchTarget::ExecutionRootId(wt_valid_id.clone()),
+            None,
+        )
+        .await?;
+    assert_eq!(switched.disposition, "switched");
+    assert_eq!(switched.execution_root_id, wt_valid_id);
+
+    // 5. Original live execution stays protected across switching away AND external removal.
+    let live_guard = runtime
+        .admit_project_execution_root(
+            None,
+            Some(&wt_valid_path),
+            true,
+            "test_live_exec",
+            crate::system::WorkspaceUsageIntent::Write,
+        )
+        .await?
+        .expect("live execution guard admitted on wt_valid");
+    // Switch away to canonical root while execution is still running on wt_valid.
+    let to_canonical = runtime
+        .switch_workspace_target(
+            WorkspaceSwitchTarget::WorkspaceId(workspace.workspace_id.clone()),
+            None,
+        )
+        .await?;
+    assert_eq!(to_canonical.disposition, "switched");
+    // Externally remove wt_valid while live_guard is still held.
+    git(
+        repo.path(),
+        &["worktree", "remove", wt_valid_path.to_str().unwrap()],
+    );
+    let protected_report = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), true, "op".into())
+        .await?;
+    let valid_item = protected_report
+        .roots
+        .iter()
+        .find(|r| r.execution_root_id == wt_valid_id)
+        .unwrap();
+    assert_eq!(
+        valid_item.outcome,
+        holon_domain::WorkspaceReconcileOutcome::Referenced,
+        "live execution must protect original root even after switch-away"
+    );
+    assert!(host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&wt_valid_id)?
+        .unwrap()
+        .removed_at
+        .is_none());
+    // Once the live execution ends, explicit apply archives wt_valid cleanly.
+    drop(live_guard);
+    let archived_report = host
+        .reconcile_workspace_roots(workspace.workspace_id.clone(), true, "op".into())
+        .await?;
+    let valid_after = archived_report
+        .roots
+        .iter()
+        .find(|r| r.execution_root_id == wt_valid_id)
+        .unwrap();
+    assert_eq!(
+        valid_after.outcome,
+        holon_domain::WorkspaceReconcileOutcome::Archived
+    );
+    // Moved and replaced roots were NOT archived.
+    assert!(host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&wt_moved_id)?
+        .unwrap()
+        .removed_at
+        .is_none());
+    assert!(host
+        .runtime_db()
+        .execution_root_entries()
+        .get(&wt_replaced_id)?
+        .unwrap()
+        .removed_at
+        .is_none());
+
+    // 6. Detach on invalid root follows original detach rules (switches to agent_home, retains artifacts,
+    //    and AgentHome remains non-detachable).
+    let wt_detach_res = runtime
+        .create_worktree_for_workspace(
+            &workspace.workspace_id,
+            "br-5842-detach",
+            "main",
+            None,
+            true,
+            ExistingWorktreePolicy::Error,
+            None,
+        )
+        .await?;
+    let wt_detach_path = wt_detach_res.worktree_path.unwrap();
+    git(
+        repo.path(),
+        &["worktree", "remove", wt_detach_path.to_str().unwrap()],
+    );
+    assert!(runtime
+        .detach_workspace_with_fallback(AGENT_HOME_WORKSPACE_ID)
+        .await
+        .is_err());
+    let detached = runtime
+        .detach_workspace_with_fallback(&workspace.workspace_id)
+        .await?;
+    assert!(detached.detached && detached.switched_to_agent_home);
+    assert_eq!(
+        runtime
+            .agent_state()
+            .await?
+            .active_workspace_entry
+            .unwrap()
+            .workspace_id,
+        crate::types::agent_home_workspace_id(&runtime.agent_id().await?)
+    );
+    assert!(
+        !detached.retained_execution_roots.is_empty(),
+        "detach must retain worktree registrations"
+    );
+    Ok(())
+}

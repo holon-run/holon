@@ -230,8 +230,10 @@ impl super::RuntimeDb {
             )?;
             anyhow::ensure!(
                 matches!(
-                    std::fs::symlink_metadata(&old.execution_root),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    crate::runtime::worktree_evidence::ordinary_directory_classified(
+                        &old.execution_root
+                    ),
+                    Ok(None)
                 ),
                 "registered root is no longer confirmed absent before projection recovery commit"
             );
