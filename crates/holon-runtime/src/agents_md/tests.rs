@@ -488,21 +488,6 @@ fn oversized_agent_and_user_global_sources_are_not_truncated_and_shared_oversize
 
 #[test]
 fn budget_warnings_are_deduplicated_by_agent_id_and_warning_fingerprint() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use tracing::Level;
-    use tracing_subscriber::layer::{Context, SubscriberExt};
-    use tracing_subscriber::Layer;
-
-    struct WarnCounter(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> Layer<S> for WarnCounter {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            if *event.metadata().level() == Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
     let dir = tempdir().unwrap();
     let agent_a = dir.path().join("agent-a");
     let agent_b = dir.path().join("agent-b");
@@ -514,41 +499,49 @@ fn budget_warnings_are_deduplicated_by_agent_id_and_warning_fingerprint() {
     std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
     std::fs::write(agent_b.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
 
-    let count = Arc::new(AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&count)));
     let deduper = AgentsMdWarningDeduper::default();
+    let load = |agent_id: &str, home: &Path, emitted: &mut Vec<(String, usize)>| {
+        load_agents_md_with_warning_sink(agent_id, None, home, None, &deduper, |key, warnings| {
+            emitted.push((key.to_string(), warnings.len()));
+        })
+        .unwrap()
+    };
+    let mut emitted: Vec<(String, usize)> = Vec::new();
 
-    tracing::subscriber::with_default(subscriber, || {
-        // First load for agent-a emits 1 WARN.
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+    // First load for agent-a emits 1 WARN batch.
+    load("agent-a", &agent_a, &mut emitted);
+    assert_eq!(emitted, vec![("agent-a".to_string(), 1)]);
 
-        // Repeated loads for agent-a with unchanged content emit 0 additional WARNs.
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+    // Repeated loads for agent-a with unchanged content emit 0 additional WARNs.
+    load("agent-a", &agent_a, &mut emitted);
+    load("agent-a", &agent_a, &mut emitted);
+    assert_eq!(emitted.len(), 1);
 
-        // Different agent_id with identical oversized content emits its own WARN.
-        load_agents_md_with_deduper("agent-b", None, &agent_b, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 2);
-        load_agents_md_with_deduper("agent-b", None, &agent_b, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+    // Different agent_id with identical oversized content emits its own WARN.
+    load("agent-b", &agent_b, &mut emitted);
+    assert_eq!(
+        emitted,
+        vec![("agent-a".to_string(), 1), ("agent-b".to_string(), 1)]
+    );
+    load("agent-b", &agent_b, &mut emitted);
+    assert_eq!(emitted.len(), 2);
 
-        // Changing oversized content changes the warning fingerprint and emits once.
-        std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v2).unwrap();
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 3);
+    // Changing oversized content changes the warning fingerprint and emits once.
+    std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v2).unwrap();
+    load("agent-a", &agent_a, &mut emitted);
+    assert_eq!(emitted.len(), 3);
+    assert_eq!(emitted[2], ("agent-a".to_string(), 1));
+    load("agent-a", &agent_a, &mut emitted);
+    assert_eq!(emitted.len(), 3);
 
-        // Compacting back under budget clears dedup state with 0 WARNs.
-        std::fs::write(agent_a.join(AGENTS_MD_FILENAME), "compact rules").unwrap();
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 3);
+    // Compacting back under budget clears dedup state with 0 WARNs.
+    std::fs::write(agent_a.join(AGENTS_MD_FILENAME), "compact rules").unwrap();
+    load("agent-a", &agent_a, &mut emitted);
+    assert_eq!(emitted.len(), 3);
 
-        // Growing over budget again later re-emits WARN.
-        std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
-        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 4);
-    });
+    // Growing over budget again later re-emits WARN.
+    std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
+    load("agent-a", &agent_a, &mut emitted);
+    assert_eq!(emitted.len(), 4);
+    assert_eq!(emitted[3], ("agent-a".to_string(), 1));
 }

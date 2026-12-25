@@ -104,6 +104,39 @@ pub(crate) fn load_agents_md_with_deduper(
     workspace_anchor: Option<&Path>,
     deduper: &AgentsMdWarningDeduper,
 ) -> Result<LoadedAgentsMd> {
+    load_agents_md_with_warning_sink(
+        dedup_key,
+        user_home,
+        agent_home,
+        workspace_anchor,
+        deduper,
+        emit_budget_warning_logs,
+    )
+}
+
+fn emit_budget_warning_logs(dedup_key: &str, warnings: &[AgentsMdBudgetWarning]) {
+    for warning in warnings {
+        tracing::warn!(
+            agent_id = %dedup_key,
+            kind = %warning.kind,
+            scope = ?warning.scope,
+            path = ?warning.path,
+            char_count = warning.char_count,
+            threshold_chars = warning.threshold_chars,
+            "{}",
+            warning.message
+        );
+    }
+}
+
+pub(crate) fn load_agents_md_with_warning_sink(
+    dedup_key: &str,
+    user_home: Option<&Path>,
+    agent_home: &Path,
+    workspace_anchor: Option<&Path>,
+    deduper: &AgentsMdWarningDeduper,
+    mut on_emit: impl FnMut(&str, &[AgentsMdBudgetWarning]),
+) -> Result<LoadedAgentsMd> {
     let (user_global_source, user_global_status) = load_user_global_agents_md(user_home)?;
     let (agent_source, agent_status) = load_agent_agents_md(agent_home)?;
     let (mut workspace_source, mut workspace_status) = load_workspace_agents_md(workspace_anchor)?;
@@ -130,18 +163,7 @@ pub(crate) fn load_agents_md_with_deduper(
     };
     let warnings = loaded.budget_warnings();
     if deduper.should_emit(dedup_key, &warnings) {
-        for warning in &warnings {
-            tracing::warn!(
-                agent_id = %dedup_key,
-                kind = %warning.kind,
-                scope = ?warning.scope,
-                path = ?warning.path,
-                char_count = warning.char_count,
-                threshold_chars = warning.threshold_chars,
-                "{}",
-                warning.message
-            );
-        }
+        on_emit(dedup_key, &warnings);
     }
     Ok(loaded)
 }
