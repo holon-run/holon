@@ -60,10 +60,7 @@ pub(crate) struct RuntimeDbSidecarGuard {
 
 #[cfg(target_os = "linux")]
 impl RuntimeDbSidecarGuard {
-    pub(crate) fn acquire(path: &Path) -> Result<Self> {
-        let canonical_path = path.canonicalize().with_context(|| {
-            format!("resolving runtime db sidecar guard path {}", path.display())
-        })?;
+    pub(crate) fn acquire_bound(canonical_path: PathBuf) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .open(&canonical_path)
@@ -126,34 +123,11 @@ impl RuntimeDbSidecarGuard {
         })
     }
 
-    /// Re-resolve `raw_path` and verify it has not drifted from the canonical
-    /// target bound when protection was activated (catching ancestor-symlink
-    /// retargeting across hardlinked main DB files with distinct WALs), then
-    /// verify `-wal`/`-shm` identities using this guard's instance-local cache.
-    pub(crate) fn ensure_consistent(
-        &self,
-        raw_path: &Path,
-        diagnostics: &StorageDiagnostics,
-    ) -> Result<()> {
+    /// Verify `-wal`/`-shm` sidecar identities against the canonical path bound
+    /// for this instance's lifecycle, skipping `/proc/self/fd` scanning only
+    /// while both identities match this guard's verified instance cache.
+    pub(crate) fn ensure_consistent(&self, diagnostics: &StorageDiagnostics) -> Result<()> {
         let _timer = diagnostics.start(StorageStage::Sidecar);
-        let resolved_path = resolve_runtime_db_canonical_path(raw_path).map_err(|error| {
-            RuntimeDbProtectionError::new(
-                raw_path,
-                format!("cannot resolve runtime db canonical path: {error:#}"),
-            )
-        })?;
-        if resolved_path != self.bound_canonical_path {
-            return Err(RuntimeDbProtectionError::new(
-                raw_path,
-                format!(
-                    "runtime db canonical path drifted from bound protection target: bound={}, resolved={}",
-                    self.bound_canonical_path.display(),
-                    resolved_path.display()
-                ),
-            )
-            .into());
-        }
-
         let identities = RuntimeDbSidecarIdentities {
             wal: runtime_db_sidecar_identity(&self.bound_wal_path)?,
             shm: runtime_db_sidecar_identity(&self.bound_shm_path)?,
@@ -188,13 +162,17 @@ pub fn open_connection(path: &Path, diagnostics: &StorageDiagnostics) -> Result<
     (diagnostics.record_open_attempt)();
     let _attempt = diagnostics.start(StorageStage::Connection);
     let started_at = Instant::now();
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         holon_domain::private_fs::create_private_dir_all(parent)
             .with_context(|| format!("creating runtime db directory {}", parent.display()))?;
     }
-    ensure_runtime_db_sidecars_are_consistent(path, diagnostics)?;
-    open_connection_inner(path, diagnostics, started_at, || {
-        ensure_runtime_db_sidecars_are_consistent(path, diagnostics)
+    let canonical_path = resolve_runtime_db_canonical_path(path)?;
+    ensure_runtime_db_sidecars_are_consistent_for_canonical(&canonical_path, diagnostics)?;
+    open_connection_inner(&canonical_path, diagnostics, started_at, || {
+        ensure_runtime_db_sidecars_are_consistent_for_canonical(&canonical_path, diagnostics)
     })
 }
 
@@ -292,21 +270,14 @@ fn bail_persistent_wal_not_enabled(path: &Path, current: i32) -> Result<()> {
     )
 }
 
-#[cfg(target_os = "linux")]
-pub fn ensure_runtime_db_sidecars_are_consistent(
-    path: &Path,
-    diagnostics: &StorageDiagnostics,
-) -> Result<()> {
-    ensure_runtime_db_sidecars_are_consistent_with(path, diagnostics, inspect_runtime_db_sidecar_fd)
-}
-
-#[cfg(target_os = "linux")]
-fn resolve_runtime_db_canonical_path(path: &Path) -> Result<PathBuf> {
+#[cfg(unix)]
+pub(crate) fn resolve_runtime_db_canonical_path(path: &Path) -> Result<PathBuf> {
     match path.canonicalize() {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path
                 .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
                 .canonicalize()
                 .with_context(|| {
@@ -332,17 +303,50 @@ fn resolve_runtime_db_canonical_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn resolve_runtime_db_canonical_path(path: &Path) -> Result<PathBuf> {
+    Ok(path.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_runtime_db_sidecars_are_consistent(
+    path: &Path,
+    diagnostics: &StorageDiagnostics,
+) -> Result<()> {
+    ensure_runtime_db_sidecars_are_consistent_with(path, diagnostics, inspect_runtime_db_sidecar_fd)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_runtime_db_sidecars_are_consistent_for_canonical(
+    canonical_db_path: &Path,
+    diagnostics: &StorageDiagnostics,
+) -> Result<()> {
+    ensure_runtime_db_sidecars_are_consistent_for_canonical_with(
+        canonical_db_path,
+        diagnostics,
+        inspect_runtime_db_sidecar_fd,
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn ensure_runtime_db_sidecars_are_consistent_with(
     path: &Path,
     diagnostics: &StorageDiagnostics,
     inspect_fd: impl Fn(&Path, &Path, &str) -> Result<Option<RuntimeDbSidecarOpen>>,
 ) -> Result<()> {
-    let _timer = diagnostics.start(StorageStage::Sidecar);
     let db_path = resolve_runtime_db_canonical_path(path)?;
+    ensure_runtime_db_sidecars_are_consistent_for_canonical_with(&db_path, diagnostics, inspect_fd)
+}
 
-    let identities = runtime_db_sidecar_identities(&db_path)?;
-    if verified_runtime_db_sidecars(&db_path)
+#[cfg(target_os = "linux")]
+fn ensure_runtime_db_sidecars_are_consistent_for_canonical_with(
+    db_path: &Path,
+    diagnostics: &StorageDiagnostics,
+    inspect_fd: impl Fn(&Path, &Path, &str) -> Result<Option<RuntimeDbSidecarOpen>>,
+) -> Result<()> {
+    let _timer = diagnostics.start(StorageStage::Sidecar);
+    let identities = runtime_db_sidecar_identities(db_path)?;
+    if verified_runtime_db_sidecars(db_path)
         .is_some_and(|verified| verified.identities == identities)
     {
         return Ok(());
@@ -350,10 +354,10 @@ fn ensure_runtime_db_sidecars_are_consistent_with(
 
     let scan_start = Instant::now();
     for suffix in ["-wal", "-shm"] {
-        ensure_runtime_db_sidecar_is_consistent_with(&db_path, suffix, &inspect_fd)?;
+        ensure_runtime_db_sidecar_is_consistent_with(db_path, suffix, &inspect_fd)?;
     }
     (diagnostics.record_sidecar_scan)(scan_start.elapsed());
-    remember_verified_runtime_db_sidecars(&db_path, identities);
+    remember_verified_runtime_db_sidecars(db_path, identities);
     Ok(())
 }
 
@@ -617,6 +621,14 @@ fn runtime_db_sidecar_divergence(
 #[cfg(not(target_os = "linux"))]
 pub fn ensure_runtime_db_sidecars_are_consistent(
     _path: &Path,
+    _diagnostics: &StorageDiagnostics,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ensure_runtime_db_sidecars_are_consistent_for_canonical(
+    _canonical_db_path: &Path,
     _diagnostics: &StorageDiagnostics,
 ) -> Result<()> {
     Ok(())

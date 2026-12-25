@@ -22,9 +22,10 @@ use crate::connection::open_connection;
 #[cfg(target_os = "linux")]
 use crate::connection::RuntimeDbSidecarGuard;
 use crate::connection::{
-    ensure_runtime_db_sidecars_are_consistent, is_retryable_transaction_error,
+    ensure_runtime_db_sidecars_are_consistent_for_canonical, is_retryable_transaction_error,
     next_runtime_db_retry_delay, open_existing_writer_peer_connection,
-    run_transaction_on_connection_with_readers, ActiveReaderLeaseSnapshot,
+    resolve_runtime_db_canonical_path, run_transaction_on_connection_with_readers,
+    ActiveReaderLeaseSnapshot,
 };
 use crate::persistence::{mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase};
 use crate::{
@@ -355,6 +356,7 @@ impl RuntimeDbWriter {
         connection: Connection,
         diagnostics: &'static StorageDiagnostics,
     ) -> Result<Self> {
+        let bound_path = resolve_runtime_db_canonical_path(&path)?;
         // Connection-local page cache budget applies immediately without writing
         // page 1 before `configure_new_database_auto_vacuum` can run on fresh DBs.
         connection.pragma_update(
@@ -363,8 +365,22 @@ impl RuntimeDbWriter {
             crate::connection::RUNTIME_DB_WRITER_CACHE_SIZE_KIB,
         )?;
         #[cfg(unix)]
-        let database_identity = RuntimeDbFileIdentity::bind(&path, &connection)?;
-        let queue = runtime_db_write_queue(&path)?;
+        let database_identity = RuntimeDbFileIdentity::bind(&bound_path, &connection)?;
+        #[cfg(unix)]
+        if let Some(opened) = connection.path().filter(|opened| !opened.is_empty()) {
+            if Path::new(opened) != bound_path {
+                return Err(RuntimeDbProtectionError::new(
+                    &bound_path,
+                    format!(
+                        "runtime db writer connection path {} differs from bound canonical path {}",
+                        opened,
+                        bound_path.display()
+                    ),
+                )
+                .into());
+            }
+        }
+        let queue = runtime_db_write_queue(&bound_path)?;
         queue
             .activity_seq_head
             .store(UNSEEDED_ACTIVITY_SEQ, Ordering::Release);
@@ -373,7 +389,7 @@ impl RuntimeDbWriter {
             database_identity,
         )?;
         let state = Arc::new(RuntimeDbWriterState {
-            path,
+            path: bound_path,
             connection: Mutex::new(connection),
             diagnostics,
             workspace_context,
@@ -479,6 +495,10 @@ impl RuntimeDbWriter {
 
     pub fn state(&self) -> &Arc<RuntimeDbWriterState> {
         &self.state
+    }
+
+    pub fn bound_path(&self) -> &Path {
+        &self.state.path
     }
 
     pub fn active_reader_lease_snapshot(&self) -> ActiveReaderLeaseSnapshot {
@@ -699,8 +719,8 @@ impl RuntimeDbWriterState {
         }
         #[cfg(target_os = "linux")]
         let guard = {
-            let guard = RuntimeDbSidecarGuard::acquire(&self.path)?;
-            guard.ensure_consistent(&self.path, self.diagnostics)?;
+            let guard = RuntimeDbSidecarGuard::acquire_bound(self.path.clone())?;
+            guard.ensure_consistent(self.diagnostics)?;
             guard
         };
         let mut protection = self
@@ -788,7 +808,7 @@ impl RuntimeDbWriterState {
         {
             let check = match self.sidecar_guard.read() {
                 Ok(guard) => match guard.as_ref() {
-                    Some(guard) => guard.ensure_consistent(&self.path, self.diagnostics),
+                    Some(guard) => guard.ensure_consistent(self.diagnostics),
                     None => Err(anyhow!(
                         "runtime db sidecar protection is active without a bound guard"
                     )),
@@ -800,7 +820,8 @@ impl RuntimeDbWriterState {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        if let Err(error) = ensure_runtime_db_sidecars_are_consistent(&self.path, self.diagnostics)
+        if let Err(error) =
+            ensure_runtime_db_sidecars_are_consistent_for_canonical(&self.path, self.diagnostics)
         {
             return Err(self.quarantine(error));
         }
@@ -847,7 +868,7 @@ impl RuntimeDbWriterState {
         self.ensure_protected()?;
         #[cfg(target_os = "linux")]
         if state != PROTECTION_STATE_PROTECTED {
-            ensure_runtime_db_sidecars_are_consistent(&self.path, self.diagnostics)?;
+            ensure_runtime_db_sidecars_are_consistent_for_canonical(&self.path, self.diagnostics)?;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = state;
@@ -1414,8 +1435,8 @@ impl RuntimeDbWriterState {
     }
 }
 
-fn runtime_db_write_queue(path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
-    let key = runtime_db_write_queue_key(path);
+fn runtime_db_write_queue(bound_canonical_path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
+    let key = bound_canonical_path.to_path_buf();
     let queues = RUNTIME_DB_WRITE_QUEUES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut queues = queues
         .lock()
@@ -1431,19 +1452,6 @@ fn runtime_db_write_queue(path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
             workspace_context: Mutex::default(),
         })
     })))
-}
-
-fn runtime_db_write_queue_key(path: &Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return canonical;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(file_name)) => parent
-            .canonicalize()
-            .map(|parent| parent.join(file_name))
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
-    }
 }
 
 #[cfg(test)]

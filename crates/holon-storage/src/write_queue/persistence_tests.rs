@@ -6,7 +6,7 @@ use crate::persistence::{persistence_certainty, PersistenceFailure};
 
 fn writer_with_locked_commit() -> Result<(tempfile::TempDir, RuntimeDbWriter, Connection)> {
     let temp = tempfile::tempdir()?;
-    let path = temp.path().join("runtime.sqlite");
+    let path = temp.path().canonicalize()?.join("runtime.sqlite");
     let connection = Connection::open(&path)?;
     connection.busy_timeout(Duration::from_millis(1))?;
     // A rollback-journal reader allows BEGIN IMMEDIATE and blocks COMMIT.
@@ -91,7 +91,7 @@ fn persistence_background_commit_busy_is_not_retried() -> Result<()> {
 #[test]
 fn persistence_active_transaction_quarantines_writer_and_preserves_error() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let path = temp.path().join("runtime.sqlite");
+    let path = temp.path().canonicalize()?.join("runtime.sqlite");
     let connection = Connection::open(&path)?;
     let writer =
         RuntimeDbWriter::open_starting(path, connection, &crate::diagnostics::NO_DIAGNOSTICS)?;
@@ -150,7 +150,7 @@ fn persistence_active_transaction_quarantines_writer_and_preserves_error() -> Re
 #[test]
 fn persistence_queue_rejection_happens_before_callback() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let path = temp.path().join("runtime.sqlite");
+    let path = temp.path().canonicalize()?.join("runtime.sqlite");
     let connection = Connection::open(&path)?;
     let writer =
         RuntimeDbWriter::open_starting(path, connection, &crate::diagnostics::NO_DIAGNOSTICS)?;
