@@ -4,7 +4,7 @@ use holon::{
     client::{
         local_config::LocalConfigClient,
         wire::{RuntimeConfigReloadState, SetRuntimeCredentialRequest},
-        ConnectionConfig,
+        ConnectionConfig, LocalClient,
     },
     config::{
         credential_store_path, http_auth_templates, list_credential_profiles_at,
@@ -34,8 +34,23 @@ struct ProfileInput {
     http_binding: Option<HttpCredentialBinding>,
 }
 
-pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> Result<()> {
+pub(super) async fn handle(
+    remote_client: Option<LocalClient>,
+    offline: bool,
+    command: ConfigCredentialCommands,
+) -> Result<()> {
     let caller = super::control_caller()?;
+    if let Some(remote_client) = remote_client {
+        if offline {
+            bail!("--offline is not supported with a remote `--profile`");
+        }
+        return handle_remote(
+            remote_client.with_caller_agent_id(caller.clone())?,
+            caller,
+            command,
+        )
+        .await;
+    }
     let home = super::credential_home()?;
     let path = credential_store_path(&home);
     if let ConfigCredentialCommands::Oauth { command } = command {
@@ -253,6 +268,128 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
     }).await.context("credential committed; reload still pending")??;
     super::print_json(
         &json!({"applied_via":"daemon_api", "credential":response.profile,"reload_generation":generation}),
+    )
+}
+
+async fn handle_remote(
+    client: LocalClient,
+    caller: Option<String>,
+    command: ConfigCredentialCommands,
+) -> Result<()> {
+    let (profile, entry) = match command {
+        ConfigCredentialCommands::Oauth { .. } => {
+            bail!("OAuth credential management is local-only and not supported with a remote `--profile`")
+        }
+        ConfigCredentialCommands::Import { .. } => {
+            bail!("`config credentials import` reads local `gh` credentials and is not supported with a remote `--profile`")
+        }
+        ConfigCredentialCommands::List => {
+            let profiles = client.list_runtime_credentials().await?;
+            tracing::debug!(
+                ?caller,
+                remote = true,
+                count = profiles.len(),
+                "remote credential profiles listed"
+            );
+            return super::print_json(&serde_json::to_value(profiles)?);
+        }
+        ConfigCredentialCommands::Remove { profile } => (profile, None),
+        ConfigCredentialCommands::Set {
+            profile,
+            kind,
+            stdin,
+            material,
+            username,
+            password,
+            fields,
+            fields_json_stdin,
+            package,
+            confirm_binding: _,
+            headers,
+        } => {
+            if package.is_some() {
+                bail!("`--package` credential binding requires local `--offline` mode");
+            }
+            let profile = normalize_credential_profile_id(&profile)?;
+            let kind = CredentialKind::parse(&kind)?;
+            let input = if fields_json_stdin {
+                read_profile_json(std::io::stdin().lock())?
+            } else {
+                let material = if stdin {
+                    if std::io::stdin().is_terminal() {
+                        eprint!("Enter credential material and press Enter: ");
+                        std::io::stderr().flush()?;
+                    }
+                    let mut value = String::new();
+                    std::io::stdin()
+                        .read_line(&mut value)
+                        .context("could not read credential material")?;
+                    Some(value)
+                } else {
+                    material
+                };
+                ProfileInput {
+                    material,
+                    username,
+                    password,
+                    fields: key_value_pairs(fields, "--field")?,
+                    headers: key_value_pairs(headers, "--header")?,
+                    http_binding: None,
+                }
+            };
+            let entry = build_profile(kind, input)?;
+            if entry.http_binding.is_some() {
+                bail!("HTTP binding requires local `--offline` mode and is not supported remotely");
+            }
+            (profile, Some(entry))
+        }
+    };
+
+    let operation = if entry.is_some() { "put" } else { "delete" };
+    tracing::debug!(?caller, remote = true, operation, %profile, "remote credential mutation");
+    let response = match entry {
+        Some(entry) => {
+            client
+                .set_runtime_credential(
+                    &profile,
+                    &SetRuntimeCredentialRequest {
+                        kind: entry.kind.as_str().into(),
+                        material: entry.material,
+                        username: entry.username,
+                        password: entry.password,
+                        fields: entry.fields,
+                        headers: entry.headers,
+                    },
+                )
+                .await?
+        }
+        None => client.remove_runtime_credential(&profile).await?,
+    };
+    let generation = response.reload_generation;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let reload = client
+                .runtime_config()
+                .await
+                .context("credential committed; reload outcome unknown")?
+                .reload;
+            if reload.completed_generation >= generation {
+                return Ok::<_, anyhow::Error>(());
+            }
+            if reload.state == RuntimeConfigReloadState::Failed
+                && reload.requested_generation >= generation
+            {
+                bail!(
+                    "credential committed but not applied: runtime reload failed (generation {generation})"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("credential committed; reload still pending")??;
+    super::print_json(
+        &json!({"applied_via":"daemon_api", "credential":response.profile, "reload_generation":generation}),
     )
 }
 

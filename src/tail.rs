@@ -449,26 +449,52 @@ async fn observe_inner<W: AsyncWrite + Unpin>(
     if !options.follow {
         return Ok("snapshot");
     }
-    let mut stream = client
-        .stream_read_path(&read_path(
-            agent_id,
-            "conversation/stream",
-            &[
-                (
-                    "after",
-                    state.cursor.clone().context("tail stream cursor missing")?,
-                ),
-                ("limit", "100".into()),
-                ("activity_limit", "64".into()),
-            ],
-        ))
-        .await?;
+    let open_stream = |cursor: String| async move {
+        client
+            .stream_read_path(&read_path(
+                agent_id,
+                "conversation/stream",
+                &[
+                    ("after", cursor),
+                    ("limit", "100".into()),
+                    ("activity_limit", "64".into()),
+                ],
+            ))
+            .await
+    };
+    let mut stream =
+        open_stream(state.cursor.clone().context("tail stream cursor missing")?).await?;
     let mut projection = StreamProjection {
         binding: snapshot.binding,
         batch: None,
     };
+    let mut consecutive_reconnects = 0usize;
+    const MAX_REMOTE_RECONNECTS: usize = 3;
     loop {
-        let frame = stream.next_json().await?;
+        let frame = match stream.next_json().await {
+            Ok(frame) => {
+                consecutive_reconnects = 0;
+                frame
+            }
+            Err(error)
+                if client.is_remote()
+                    && crate::remote_cli::is_transient_stream_disconnect(&error)
+                    && consecutive_reconnects < MAX_REMOTE_RECONNECTS =>
+            {
+                // Drop any incomplete batch so only fully emitted checkpoints advance the cursor.
+                projection.batch = None;
+                consecutive_reconnects += 1;
+                let backoff_ms = 100u64 * (1u64 << (consecutive_reconnects - 1).min(3));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                let resume_cursor = state
+                    .cursor
+                    .clone()
+                    .context("tail stream cursor missing on reconnect")?;
+                stream = open_stream(resume_cursor).await?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if frame["type"] == "reset_required" {
             state.reset_reason = Some(frame["reason"].as_str().unwrap_or("unknown").into());
             return Ok(RESET_REQUIRED);

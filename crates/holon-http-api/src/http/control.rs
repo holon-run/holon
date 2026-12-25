@@ -4055,7 +4055,9 @@ pub async fn control_send_agent_message(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ControlAgentSendMessageRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    let control_principal = operator_principal(admission);
     let (declared_caller, authority_class) = resolve_control_agent_authority(
         &headers,
         request.authority_class,
@@ -4132,6 +4134,7 @@ pub async fn control_send_agent_message(
                 "invocation_context": request.invocation_context,
                 "authority_class": authority_class,
                 "admission_context": admission_context,
+                "control_principal": control_principal,
             }),
         )
         .await
@@ -4152,7 +4155,9 @@ pub async fn control_invoke_agent(
     headers: HeaderMap,
     ApiJson(raw_body): ApiJson<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    let control_principal = operator_principal(admission);
     reject_legacy_agent_invocation_value(&raw_body)?;
     let request: ControlAgentInvokeRequest = serde_json::from_value(raw_body)
         .map_err(|error| bad_request(format!("invalid invoke request: {error}")))?;
@@ -4257,6 +4262,7 @@ pub async fn control_invoke_agent(
                 "invocation_context": request.invocation_context,
                 "authority_class": authority_class,
                 "admission_context": admission_context,
+                "control_principal": control_principal,
             }),
         )
         .await
@@ -4277,7 +4283,9 @@ pub async fn control_enqueue_agent(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ControlAgentEnqueueRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    let control_principal = operator_principal(admission);
     let (declared_caller, authority_class) = resolve_control_agent_authority(
         &headers,
         request.authority_class,
@@ -4363,6 +4371,7 @@ pub async fn control_enqueue_agent(
                 "provided_authority": authority_class,
                 "effective_authority": effective_authority,
                 "admission_context": admission_context,
+                "control_principal": control_principal,
             }),
         )
         .await

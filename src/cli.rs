@@ -679,7 +679,17 @@ Connection profiles:
   Manage profiles with `holon profile add|list|show|check|remove|pair`.
   Profiles are stored in `$HOLON_HOME/profiles.toml` (connection metadata and optional `credentials.json` references only; no secrets).
   Shared Holon Sessions prefer system secure storage by default; opt in to the restricted 0600 file store explicitly (`--session-store file` during `pair`, `[session_store] backend = \"file\"`, or `HOLON_SESSION_STORE=file`).
-  Same-user operators and agents with access to the session store share login per profile without copying secrets to env, AgentHome, or workspace.")]
+  Same-user operators and agents with access to the session store share login per profile without copying secrets to env, AgentHome, or workspace.
+  Remote examples:
+    holon --profile lab agent list
+    holon --profile lab agent get <AGENT_ID>
+    holon --profile lab tail --agent <AGENT_ID> --include-progress --follow
+    holon --profile lab events stream --agent <AGENT_ID> --after-seq 0
+    holon --profile lab prompt --agent <AGENT_ID> \"Summarize status\"
+    holon --profile lab agent send --from <SENDER> <TARGET> \"Check status\"
+    holon --profile lab agent invoke --from <CALLER> --agent <TARGET> \"Run checks\"
+    holon --profile lab agent enqueue --agent <TARGET> \"Continue\"
+  Single-agent remote commands require an explicit target (`--agent` / `<AGENT_ID>` / `--from`) and never map local defaults or `self`. Local-only modes (`serve`, `daemon start|logs`, `events tail --offline`, `debug runtime-db`, `memory-index rebuild`) are rejected before side effects.")]
 pub struct Cli {
     /// Request machine-readable JSON output for the selected command
     #[arg(long, global = true)]
