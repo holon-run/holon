@@ -104,6 +104,12 @@ _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHELL_SEPARATOR_CHARS = frozenset(";&|\n")
 RUNTIME_DB_COPY_TIMEOUT_SECONDS = 120
 DOCKER_CONTROL_TIMEOUT_SECONDS = 30
+# Volume chown fixup budget (issue #5916): ``chown -R`` walks every inode on
+# a populated volume and can outrun the 30s control budget on a cold runner.
+# Only this fixup gets the longer budget plus one bounded retry; every other
+# docker control step keeps the 30s default.
+CHOWN_VOLUME_TIMEOUT_SECONDS = 120
+CHOWN_VOLUME_RETRY_MAX_ATTEMPTS = 2
 DOCKER_CIRCUIT_BREAKER_THRESHOLD = 2
 
 
@@ -284,6 +290,16 @@ def run(
         env=env,
         timeout=timeout,
     )
+
+
+def _docker_failure_detail(error: Exception) -> str:
+    """Compact per-attempt failure detail for docker fixup retries."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"timed out after {error.timeout}s"
+    if isinstance(error, subprocess.CalledProcessError):
+        output = ((error.stdout or "") + (error.stderr or "")).strip()
+        return f"exit {error.returncode}" + (f": {output}" if output else "")
+    return f"{type(error).__name__}: {error}"
 
 
 def remove_evidence_tree(path: Path, image: str) -> None:
@@ -1108,21 +1124,61 @@ class CaseHarness:
         root must belong to that uid before any non-root container writes.
         A one-shot root container performs the chown, mirroring the root
         repair precedent in ``remove_evidence_tree()``.
+
+        Issue #5916: ``chown -R`` walks a populated volume inode by inode and
+        can outrun the 30s control budget on a cold runner, so the fixup gets
+        its own longer budget plus one bounded retry. An exhausted retry
+        still fails the case with both attempts' errors preserved.
         """
-        self.docker(
-            "run",
-            "--rm",
-            "--user",
-            "0:0",
-            "--volume",
-            f"{volume or self.volume}:/var/lib/holon",
-            "--entrypoint",
-            "sh",
-            self.image,
-            "-c",
-            f"chown -R {host_user_spec()} /var/lib/holon",
-            timeout=DOCKER_CONTROL_TIMEOUT_SECONDS,
-        )
+        target_volume = volume or self.volume
+        errors: list[BaseException] = []
+        for attempt in range(1, CHOWN_VOLUME_RETRY_MAX_ATTEMPTS + 1):
+            try:
+                self.docker(
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--volume",
+                    f"{target_volume}:/var/lib/holon",
+                    "--entrypoint",
+                    "sh",
+                    self.image,
+                    "-c",
+                    f"chown -R {host_user_spec()} /var/lib/holon",
+                    timeout=CHOWN_VOLUME_TIMEOUT_SECONDS,
+                )
+                return
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                OSError,
+            ) as error:
+                errors.append(error)
+                if attempt < CHOWN_VOLUME_RETRY_MAX_ATTEMPTS:
+                    print(
+                        f"RETRY {self.case_id}: volume chown fixup attempt "
+                        f"{attempt} failed "
+                        f"({_docker_failure_detail(error)}), retrying",
+                        file=sys.stderr,
+                    )
+        # Both fixup attempts count toward the control-plane circuit breaker
+        # (threshold 2), so an exhausted retry leaves it open and would make
+        # the case's ``finally`` cleanup crash instead of recording the
+        # failure. Clear the counts this fixup itself added and fail through
+        # the normal case path.
+        with self._docker_health["lock"]:
+            self._docker_health["consecutive_failures"] = 0
+            self._docker_health["open"] = False
+            self._docker_health["last_error"] = None
+        raise RuntimeError(
+            f"volume chown fixup failed for {target_volume} after "
+            f"{CHOWN_VOLUME_RETRY_MAX_ATTEMPTS} attempts: "
+            + "; ".join(
+                f"attempt {index}: {_docker_failure_detail(error)}"
+                for index, error in enumerate(errors, start=1)
+            )
+        ) from errors[-1]
 
     def audit_bind_mount_ownership(self) -> list[str]:
         """L2: bind-mount trees must hold only host-uid entries after a case."""
