@@ -155,8 +155,11 @@ CORE_CONTRACTS = {
         "runtime_db::dispatch_memory::tests::binding_tests",
         "runtime_db::provider_admission::recovery::tests::auth_contract",
         "runtime_db::tests::tests::agent_bootstrap_repository_round_trips_across_reopen",
+        "runtime_db::tests::tests::deletion_upgrade_preserves_legacy_replay_and_only_pins_new_jobs",
         "runtime_db::tests::tests::queue_and_wait_terminal_state_survive_restart_and_second_db_handle",
         "runtime_db::tests::tests::queue_head_no_progress_budget_is_atomic_and_survives_restart",
+        "runtime_db::agent_deletion_cleanup::tests::migrated_schema_has_explicit_deletion_ownership",
+        "runtime_db::evidence::standalone_evidence_tests::standalone_brief_linkage_is_exact_and_projection_mismatch_rolls_back",
     ),
     # Provider wiring, authentication, template loading and capability policy.
     "c": (
@@ -187,6 +190,7 @@ CORE_CONTRACTS = {
         "host::tests::first_public_named_agent_becomes_default_after_restart",
         "host::tests::bootstrap_admission_retry_does_not_duplicate_an_already_enqueued_intro",
         "host::tests::control_startup_recovery_uses_the_real_exclusive_lease_before_activation",
+        "host::tests::agent_message_wait_returns_request_bound_final_without_explicit_reply",
     ),
     # Atomic transitions, replay and settlement fences.
     "e": (
@@ -198,6 +202,7 @@ CORE_CONTRACTS = {
         "runtime_db::control_transition::tests::complete_stop_commits_all_segments_and_exact_original_obligations",
         "runtime_db::control_transition::tests::each_intermediate_write_rolls_back_the_whole_stop",
         "runtime_db::control_transition::tests::lost_ack_and_later_start_replay_keep_the_original_stop_outcome",
+        "runtime_db::transitions::prepared_input::tests::prepared_live_input_tests::dependencies::prepared_live_input_dependency_probe_rejects_uncovered_selectors_and_recovery",
     ),
 }
 

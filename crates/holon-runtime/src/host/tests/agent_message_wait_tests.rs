@@ -408,7 +408,7 @@ async fn agent_message_wait_preserves_caller_attribution_with_late_status() {
     }
 }
 
-#[cfg(holon_lib_test_shard = "d")]
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[tokio::test]
 async fn agent_message_wait_returns_request_bound_final_without_explicit_reply() {
     let (_home, host) = test_host();
