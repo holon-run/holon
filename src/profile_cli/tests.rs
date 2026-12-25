@@ -313,18 +313,32 @@ fn root_profile_parsing_preserves_credential_positionals_and_enforces_conflicts(
         vec!["holon", "tui", "--token-file", "/nonexistent"],
         vec!["holon", "--profile", "lab", "profile", "list"],
         vec!["holon", "--profile", "local", "profile", "list"],
-        vec!["holon", "--profile", "lab", "agent", "list"],
         vec!["holon", "--profile", "lab", "serve"],
-        vec!["holon", "--profile", "lab", "daemon", "status"],
+        vec!["holon", "--profile", "lab", "daemon", "start"],
+        vec![
+            "holon",
+            "--profile",
+            "lab",
+            "events",
+            "tail",
+            "--agent",
+            "a",
+            "--offline",
+        ],
     ] {
         let parsed = Cli::try_parse_from(&conflicting).unwrap();
         assert!(
-            validate_cli_profile_matrix(parsed.profile.as_deref(), &parsed.command).is_err(),
+            validate_cli_profile_matrix_with_caller(
+                parsed.profile.as_deref(),
+                &parsed.command,
+                None,
+            )
+            .is_err(),
             "expected conflict rejection for {conflicting:?}"
         );
     }
 
-    // 5. Legacy direct TUI with a single credential option remains valid.
+    // 5. Legacy direct TUI with a single credential option remains valid, and adapted remote commands pass.
     for valid_legacy in [
         vec![
             "holon",
@@ -351,9 +365,12 @@ fn root_profile_parsing_preserves_credential_positionals_and_enforces_conflicts(
             "p",
         ],
         vec!["holon", "--profile", "local", "agent", "list"],
+        vec!["holon", "--profile", "lab", "agent", "list"],
+        vec!["holon", "--profile", "lab", "daemon", "status"],
     ] {
         let parsed = Cli::try_parse_from(&valid_legacy).unwrap();
-        validate_cli_profile_matrix(parsed.profile.as_deref(), &parsed.command).unwrap();
+        validate_cli_profile_matrix_with_caller(parsed.profile.as_deref(), &parsed.command, None)
+            .unwrap();
     }
 
     // 6. Help text documents profiles, legacy direct connect, and shared session permissions.

@@ -27,11 +27,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use url::Url;
 
-pub(super) async fn handle(command: ConfigConnectorCommands, json: bool) -> Result<()> {
+pub(super) async fn handle(
+    remote_client: Option<LocalClient>,
+    command: ConfigConnectorCommands,
+    json: bool,
+) -> Result<()> {
     // Fail closed on a malformed ambient caller context before any request
     // leaves this process; the declaration itself never authorizes.
     let caller = super::control_caller()?;
-    let client = LocalClient::new(AppConfig::load()?)?.with_caller_agent_id(caller.clone())?;
+    let client = match remote_client {
+        Some(client) => client.with_caller_agent_id(caller.clone())?,
+        None => LocalClient::new(AppConfig::load()?)?.with_caller_agent_id(caller.clone())?,
+    };
     if let ConfigConnectorCommands::Catalog {
         id,
         category,

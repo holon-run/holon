@@ -5,14 +5,13 @@ use holon::{
         InboxSubscribeArgs, InboxWebhookCommands, InboxWebhookPolicy,
     },
     client::LocalClient,
-    config::AppConfig,
 };
 use serde_json::{json, Map, Value};
 use url::Url;
 
-pub(super) async fn handle(config: AppConfig, json: bool, command: InboxCommands) -> Result<()> {
+pub(super) async fn handle(client: LocalClient, json: bool, command: InboxCommands) -> Result<()> {
     let caller = super::control_caller()?;
-    let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
+    let client = client.with_caller_agent_id(caller.clone())?;
     let explicit_agent = match &command {
         InboxCommands::Status { agent }
         | InboxCommands::Read { agent, .. }

@@ -148,6 +148,37 @@ fn read_line_no_echo() -> Result<String> {
 /// secret file/credential/session, acquiring any daemon lease, or opening any network connection.
 pub fn validate_cli_profile_matrix(profile: Option<&str>, command: &Commands) -> Result<()> {
     let normalized_profile = profile.map(normalize_profile_name).transpose()?;
+    let is_remote = normalized_profile
+        .as_deref()
+        .is_some_and(|name| name != LOCAL_PROFILE_NAME);
+    let is_static_local = matches!(
+        command,
+        Commands::Docs { .. }
+            | Commands::Commands
+            | Commands::Config {
+                command: crate::cli::ConfigCommands::Schema,
+            }
+    );
+    let caller_context = if is_remote
+        && !is_static_local
+        && !matches!(
+            command,
+            Commands::Profile { .. } | Commands::Whoami | Commands::Logout | Commands::Tui { .. }
+        ) {
+        crate::remote_cli::validate_remote_caller_context_from_env()?
+    } else {
+        None
+    };
+    validate_cli_profile_matrix_with_caller(profile, command, caller_context.as_ref())
+}
+
+/// Pure, env-independent variant of [`validate_cli_profile_matrix`] for deterministic testing.
+pub fn validate_cli_profile_matrix_with_caller(
+    profile: Option<&str>,
+    command: &Commands,
+    caller_context: Option<&AgentInvocationContext>,
+) -> Result<()> {
+    let normalized_profile = profile.map(normalize_profile_name).transpose()?;
 
     match command {
         Commands::Profile { .. } => {
@@ -207,55 +238,13 @@ pub fn validate_cli_profile_matrix(profile: Option<&str>, command: &Commands) ->
         other => {
             if let Some(name) = normalized_profile.as_deref() {
                 if name != LOCAL_PROFILE_NAME {
-                    bail!(
-                        "remote profile `{name}` is not supported for `holon {}` yet; \
-                         per-command remote routing is tracked in #5820 \
-                         (supported now: `whoami`, `logout`, `tui`, and `holon profile ...`)",
-                        command_display_name(other)
-                    );
+                    crate::remote_cli::validate_remote_command(name, other, caller_context)?;
                 }
             }
         }
     }
 
     Ok(())
-}
-
-fn command_display_name(command: &Commands) -> &'static str {
-    match command {
-        Commands::Context => "context",
-        Commands::Commands => "commands",
-        Commands::Profile { .. } => "profile",
-        Commands::Whoami => "whoami",
-        Commands::Logout => "logout",
-        Commands::Docs { .. } => "docs",
-        Commands::Onboard => "onboard",
-        Commands::Serve { .. } => "serve",
-        Commands::Daemon { .. } => "daemon",
-        Commands::Config { .. } => "config",
-        Commands::Prompt { .. } => "prompt",
-        Commands::Tail { .. } => "tail",
-        Commands::Transcript { .. } => "transcript",
-        Commands::Events { .. } => "events",
-        Commands::Queue { .. } => "queue",
-        Commands::Task { .. } => "task",
-        Commands::WorkItem { .. } => "work-item",
-        Commands::Memory { .. } => "memory",
-        Commands::MemoryIndex { .. } => "memory-index",
-        Commands::Timer { .. } => "timer",
-        Commands::Control { .. } => "control",
-        Commands::Agent { .. } => "agent",
-        Commands::Inbox { .. } => "inbox",
-        Commands::Connector { .. } => "connector",
-        Commands::Skills { .. } => "skills",
-        Commands::Template { .. } => "template",
-        Commands::Run { .. } => "run",
-        Commands::Solve { .. } => "solve",
-        Commands::Workspace { .. } => "workspace",
-        Commands::Tui { .. } => "tui",
-        Commands::Debug { .. } => "debug",
-        Commands::ModelsDev { .. } => "models-dev",
-    }
 }
 
 /// Resolve valid ambient caller agent ID for tracing only (never used for authorization).
