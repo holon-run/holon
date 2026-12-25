@@ -9285,6 +9285,14 @@ impl RuntimeHandle {
                     self.0.store(false, Ordering::Release);
                 }
             }
+            // Test seam (#4988): prove the operator prompt receipt only
+            // needs the durable enqueue commit, not bootstrap completion.
+            #[cfg(any(test, feature = "http-test-support"))]
+            if let Some(bridge) = self.inner.host_bridge.as_ref() {
+                bridge
+                    .wait_for_runtime_bootstrap_hold_for_test(self.instance_agent_id())
+                    .await;
+            }
             if let Some(bridge) = self.inner.host_bridge.as_ref() {
                 observe_startup_phase(
                     observation,

@@ -1140,3 +1140,181 @@ async fn unified_5xx_logging_covers_non_prompt_routes_without_double_logging_or_
     drop(reservations);
     host.shutdown().await.unwrap();
 }
+
+/// The mobile client's POST /prompt receipt budget (#4988): the receipt
+/// must arrive after the durable enqueue commit, never after bootstrap.
+const PROMPT_RECEIPT_BUDGET: Duration = Duration::from_secs(20);
+
+/// Cold target (#4988): the first prompt receipt must return while the
+/// target's runtime bootstrap is blocked well beyond the receipt budget.
+#[tokio::test]
+async fn prompt_receipt_returns_while_cold_bootstrap_is_blocked() {
+    let (_home, host) = test_host();
+    let agent_id = "cold-receipt-target";
+    host.create_named_agent(agent_id, None).await.unwrap();
+    // create_named_agent activates and bootstraps the runtime; unload it so
+    // the prompt exercises the cold activation path.
+    host.unload_runtime(agent_id).await;
+    assert!(host.try_get_loaded_runtime(agent_id).await.is_none());
+    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+
+    let hold = host.hold_runtime_bootstrap_for_test(agent_id);
+
+    let receipt = tokio::time::timeout(
+        PROMPT_RECEIPT_BUDGET,
+        post_prompt(
+            &app,
+            agent_id,
+            json!({
+                "text": "prompt while cold bootstrap is blocked",
+                "client_request_id": "cold-blocked-req",
+            }),
+        ),
+    )
+    .await
+    .expect("prompt receipt exceeded the budget while bootstrap was blocked");
+    let (status, body) = receipt;
+    assert_eq!(status, StatusCode::OK, "cold prompt failed: {body}");
+    let message_id = body["message_id"].as_str().unwrap().to_owned();
+
+    // Durable admission before the hold releases: queue entry and
+    // delivery record are committed without bootstrap completion.
+    let queue = host
+        .agent_storage(agent_id)
+        .unwrap()
+        .latest_queue_entries()
+        .unwrap();
+    let entry = queue
+        .iter()
+        .find(|entry| entry.message_id == message_id)
+        .unwrap_or_else(|| panic!("queue entry for {message_id} not committed: {queue:?}"));
+    assert_eq!(entry.status, QueueEntryStatus::Queued);
+    let delivery = host
+        .runtime_db()
+        .agent_message_deliveries()
+        .latest_for_message(&message_id)
+        .unwrap();
+    assert!(
+        delivery
+            .as_ref()
+            .is_some_and(|record| record.state == AgentMessageDeliveryState::Queued),
+        "delivery record not durably admitted: {delivery:?}"
+    );
+
+    hold.release();
+    wait_for_turn_completion(&host, agent_id, &message_id).await;
+    assert_eq!(get_detail(&app, agent_id).await, StatusCode::OK);
+    host.shutdown().await.unwrap();
+}
+
+/// Warm target (#4988): the prompt receipt must return while the agent is
+/// mid-turn and the provider call is held open beyond the receipt budget.
+#[tokio::test]
+async fn prompt_receipt_returns_while_warm_turn_is_held_in_provider() {
+    let provider = fixture::HeldTurnProvider::default();
+    let (_home, host) = fixture::test_host_with_provider(Arc::new(provider.clone()));
+    let agent_id = "warm-receipt-target";
+    host.create_named_agent(agent_id, None).await.unwrap();
+    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+
+    // Warm the target: one full turn completes before any hold.
+    let (status, body) = post_prompt(
+        &app,
+        agent_id,
+        json!({
+            "text": "warm up turn",
+            "client_request_id": "warm-1-req",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "warm-up prompt failed: {body}");
+    let warmup_id = body["message_id"].as_str().unwrap().to_owned();
+    wait_for_turn_completion(&host, agent_id, &warmup_id).await;
+
+    provider.hold_turns();
+    let (status, body) = post_prompt(
+        &app,
+        agent_id,
+        json!({
+            "text": "turn held in provider",
+            "client_request_id": "warm-2-req",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "held-turn prompt failed: {body}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while provider.request_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("held provider turn never started");
+
+    let receipt = tokio::time::timeout(
+        PROMPT_RECEIPT_BUDGET,
+        post_prompt(
+            &app,
+            agent_id,
+            json!({
+                "text": "prompt while provider turn is held",
+                "client_request_id": "warm-3-req",
+            }),
+        ),
+    )
+    .await
+    .expect("prompt receipt exceeded the budget while a provider turn was held");
+    let (status, body) = receipt;
+    assert_eq!(status, StatusCode::OK, "busy-agent prompt failed: {body}");
+    let queued_id = body["message_id"].as_str().unwrap().to_owned();
+
+    let queue = host
+        .agent_storage(agent_id)
+        .unwrap()
+        .latest_queue_entries()
+        .unwrap();
+    assert!(
+        queue.iter().any(|entry| entry.message_id == queued_id),
+        "queue entry for {queued_id} not committed: {queue:?}"
+    );
+
+    // The interjected prompt joins the in-flight turn instead of waiting for
+    // its own queue slot, so completion means the turn consumed it.
+    provider.release_turns();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let storage = host.agent_storage(agent_id).unwrap();
+            let queue = storage.latest_queue_entries().unwrap();
+            let entry_status = queue
+                .iter()
+                .find(|entry| entry.message_id == queued_id)
+                .map(|entry| entry.status.clone());
+            let completed = storage.read_recent_turns(20).unwrap().iter().any(|turn| {
+                turn.input_message_ids.iter().any(|id| id == &queued_id)
+                    && turn
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|t| t.kind == TurnTerminalKind::Completed)
+            });
+            let delivery = host
+                .runtime_db()
+                .agent_message_deliveries()
+                .latest_for_message(&queued_id)
+                .unwrap();
+            if matches!(
+                entry_status,
+                Some(QueueEntryStatus::Processed | QueueEntryStatus::Interjected)
+            ) && completed
+                && delivery
+                    .as_ref()
+                    .is_some_and(|d| d.state == AgentMessageDeliveryState::Consumed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("interjected prompt was not consumed after the provider turn was released");
+    assert_eq!(get_detail(&app, agent_id).await, StatusCode::OK);
+    host.shutdown().await.unwrap();
+}

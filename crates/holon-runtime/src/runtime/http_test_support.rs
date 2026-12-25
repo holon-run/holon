@@ -13,6 +13,8 @@ use crate::{
 };
 use anyhow::Result;
 
+pub use crate::host::RuntimeBootstrapHold;
+
 /// Keep the published runtime and parent tasks intact while simulating deletion
 /// of the previous identity's private projections.
 pub fn clear_private_projection_fixture(host: &RuntimeHost, agent_id: &str) -> Result<()> {
@@ -169,6 +171,66 @@ pub fn test_host_with_provider(
     let host = RuntimeHost::new_with_provider(config, provider).unwrap();
     host.ensure_default_agent_identity().unwrap();
     (home, host)
+}
+
+/// Provider whose turns block until released, for POST /prompt receipt
+/// contract tests (#4988): the durable admission must not wait for the
+/// provider.
+#[derive(Clone, Default)]
+pub struct HeldTurnProvider {
+    holding: Arc<std::sync::atomic::AtomicBool>,
+    released: Arc<tokio::sync::Notify>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HeldTurnProvider {
+    /// Hold every subsequent provider turn until [`Self::release_turns`].
+    pub fn hold_turns(&self) {
+        self.holding
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn release_turns(&self) {
+        self.holding
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.released.notify_waiters();
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::provider::AgentProvider for HeldTurnProvider {
+    async fn complete_turn(
+        &self,
+        _request: crate::provider::ProviderTurnRequest,
+    ) -> anyhow::Result<crate::provider::ProviderTurnResponse> {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.holding.load(std::sync::atomic::Ordering::SeqCst) {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.holding.load(std::sync::atomic::Ordering::SeqCst) {
+                notified.await;
+            }
+        }
+        Ok(crate::provider::ProviderTurnResponse {
+            blocks: vec![crate::provider::ModelBlock::Text {
+                text: "done".into(),
+            }],
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_usage: None,
+            normalized_token_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
 }
 
 pub fn mutation_owner(runtime: &RuntimeHandle) -> &super::mutation_owner::MutationOwner {
