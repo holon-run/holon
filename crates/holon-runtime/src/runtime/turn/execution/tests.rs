@@ -819,3 +819,1190 @@ fn empty_length_truncation_only_matches_empty_agent_response_with_length() {
         );
     }
 }
+
+fn tool_round_with_output_ref(
+    round: usize,
+    output_ref_chars: usize,
+    stdout_repeats: usize,
+) -> TurnRoundRecord {
+    use crate::provider::ToolResultBlock;
+    use crate::tool::spec::{ToolResultEnvelope, ToolResultStatus};
+    use crate::tool::ToolCall;
+
+    let call = ToolCall {
+        id: format!("call_r{round}"),
+        name: names::EXEC_COMMAND.to_string(),
+        input: json!({ "cmd": format!("echo round-{round}") }),
+    };
+    let output_ref = format!("artifact://r{round}/{}", "p".repeat(output_ref_chars));
+    let stdout_preview = "STDOUT_SEGMENT_".repeat(stdout_repeats);
+    let envelope = ToolResultEnvelope {
+        tool_name: names::EXEC_COMMAND.to_string(),
+        status: ToolResultStatus::Success,
+        summary_text: Some(format!("command round-{round} exited with status 0")),
+        input_coercion: None,
+        result: Some(json!({
+            "outcome": "completed",
+            "exit_status": 0,
+            "truncated": true,
+            "output_ref": output_ref,
+            "stdout_preview": stdout_preview,
+            "stderr_preview": "",
+        })),
+        error: None,
+    };
+    let rendered = serde_json::to_string(&envelope).unwrap();
+    let assistant_blocks = vec![
+        ModelBlock::Text {
+            text: format!("Running round {round}"),
+        },
+        ModelBlock::ToolUse {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            input: call.input.clone(),
+            kind: ModelToolCallKind::Function,
+            provider_data: None,
+        },
+    ];
+    let tool_results = vec![ToolResultBlock {
+        tool_use_id: call.id.clone(),
+        content: rendered,
+        is_error: false,
+        error: None,
+    }];
+    TurnRoundRecord {
+        inference_time: None,
+        round,
+        estimated_tokens: build_round_estimated_tokens(&assistant_blocks, &tool_results, &[]),
+        assistant_blocks,
+        text_blocks: vec![format!("Running round {round}")],
+        tool_calls: vec![call],
+        tool_results,
+        tool_result_envelopes: vec![envelope],
+        follow_up_user_texts: Vec::new(),
+        runtime_control_texts: Vec::new(),
+    }
+}
+
+async fn build_prompt_with_reducible_recent_turns(
+    provider: std::sync::Arc<dyn crate::provider::AgentProvider>,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    crate::runtime::RuntimeHandle,
+    crate::prompt::EffectivePrompt,
+    Vec<holon_tools::ToolSpec>,
+) {
+    use crate::runtime::tests::support::context_config;
+    use crate::runtime::tests::turns::publish_committed_history_fixture;
+    use crate::runtime::RuntimeHandle;
+    use crate::types::AuthorityClass;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider,
+        "default".into(),
+        ContextConfig {
+            prompt_budget_estimated_tokens: 128_000,
+            turn_projection_budget_ratio: 1.0,
+            turn_projection_min_budget: 0,
+            turn_projection_max_budget: 6_000,
+            recent_messages: 30,
+            callback_base_url: String::new(),
+            ..context_config()
+        },
+    )
+    .unwrap();
+    let (_, available_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
+    for index in 1..=28 {
+        publish_committed_history_fixture(
+            &runtime,
+            &format!("turn-stage3-history-{index}"),
+            index,
+            None,
+            format!(
+                "historical context {index} {}",
+                "stage3-history-token ".repeat(600)
+            ),
+        )
+        .await;
+    }
+    let prompt = runtime
+        .preview_prompt(
+            "continue after large history".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap();
+    (dir, workspace, runtime, prompt, available_tools)
+}
+
+#[tokio::test]
+async fn pre_send_stage2_composes_valid_512_cap_with_stage3_and_falls_back_when_all_unfit() {
+    use super::super::input_budget::PreSendInputBudgetEvaluation;
+    use super::{
+        build_continuation_request, build_provider_prompt_frame,
+        prepare_pre_send_continuation_compaction,
+    };
+    use crate::provider::{
+        ContinuationScopeId, ProviderInputTokenCount, ProviderInputTokenCountOutcome,
+        ProviderInputTokenCountSource, ProviderSessionId,
+    };
+    use crate::runtime::tests::support::StubProvider;
+    use holon_context::turn_local_projection::{
+        build_turn_local_projection_with_hysteresis, recovery_tool_output_budget_ladder,
+        ActiveCompactionCut, ProjectionInputEstimate, TurnLocalProjectionOptions,
+        TurnLocalProjectionOutcome,
+    };
+
+    let (_dir, _ws, _runtime, prompt, tools) =
+        build_prompt_with_reducible_recent_turns(std::sync::Arc::new(StubProvider::new("unused")))
+            .await;
+    let reduced_zero = prompt
+        .reproject_recent_turns(0, &tools)
+        .expect("fixture must have removable recent_turns");
+    let session_id = ProviderSessionId::from_runtime_identity("test-rt", "default", 1);
+    let inference_time = "Current time: 2026-12-25T05:00:00Z (UTC)";
+    let effective_prompt_budget = 57_344usize;
+    let effective_trigger_budget = 44_000usize;
+    let keep_recent_budget = 16_720usize;
+    let default_tool_budget = 2_500usize;
+
+    // Subcase A: 512 fits minimum receipt while 256/128/64 fail structural projection;
+    // neither 512 alone nor recent_turns=0 alone clears headroom ceiling, only combined passes.
+    {
+        let r1 = tool_round_with_output_ref(1, 40, 60);
+        let r2 = tool_round_with_output_ref(2, 1_280, 560);
+        let rounds = vec![r1, r2];
+        let mut base_constraints = TurnLocalCompactionConstraints::default();
+        base_constraints.min_compacted_rounds = 1;
+        base_constraints.max_exact_tail_rounds = Some(1);
+        let ladder =
+            recovery_tool_output_budget_ladder(&rounds, 1, default_tool_budget, &base_constraints);
+        assert_eq!(ladder, vec![512, 256, 128, 64]);
+
+        let project_tokens = |p: &crate::prompt::EffectivePrompt,
+                              c: &TurnLocalCompactionConstraints|
+         -> Option<usize> {
+            let frame = build_provider_prompt_frame(p);
+            let mut cut = ActiveCompactionCut::default();
+            let TurnLocalProjectionOutcome::Projection(proj) =
+                build_turn_local_projection_with_hysteresis(
+                    &frame,
+                    &rounds,
+                    &tools,
+                    TurnLocalProjectionOptions {
+                        request_prompt_budget: effective_prompt_budget,
+                        compaction_trigger_budget: effective_trigger_budget,
+                        keep_recent_budget,
+                        tool_output_budget: default_tool_budget,
+                        active_tail_tool_output_trigger: Some(usize::MAX),
+                        remote_window_effective_tokens: None,
+                    },
+                    None,
+                    Some(inference_time),
+                    c,
+                    &mut cut,
+                    |est, _| est.original_tokens,
+                )
+            else {
+                return None;
+            };
+            let req = build_continuation_request(
+                ContinuationScopeId::new("default"),
+                Some(session_id.clone()),
+                frame,
+                proj.conversation,
+                tools.clone(),
+                None,
+            );
+            Some(
+                ProjectionInputEstimate::new(&req.prompt_frame, &req.conversation, &req.tools)
+                    .original_tokens,
+            )
+        };
+
+        let initial_orig = project_tokens(&prompt, &base_constraints).expect("initial projection");
+        let mut cap_512 = base_constraints.clone();
+        cap_512.round_tool_output_budgets.insert(2, 512);
+        let orig_512_only = project_tokens(&prompt, &cap_512).expect("512 must be projectable");
+        for tight in [256usize, 128, 64] {
+            let mut tight_c = base_constraints.clone();
+            tight_c.round_tool_output_budgets.insert(2, tight);
+            assert!(
+                project_tokens(&prompt, &tight_c).is_none(),
+                "tool_budget={tight} must fail minimum_compact_tool_receipt_unfit"
+            );
+        }
+        let orig_hist_only =
+            project_tokens(&reduced_zero, &base_constraints).expect("history-only projection");
+        let orig_combined =
+            project_tokens(&reduced_zero, &cap_512).expect("combined 512 + history=0 projection");
+
+        let savings_512 = initial_orig.checked_sub(orig_512_only).unwrap();
+        let savings_hist = initial_orig.checked_sub(orig_hist_only).unwrap();
+        let savings_combined = initial_orig.checked_sub(orig_combined).unwrap();
+        assert!(
+            savings_512 > 500,
+            "512 cap must yield real savings: {savings_512}"
+        );
+        assert!(
+            savings_hist > 500,
+            "history=0 must yield real savings: {savings_hist}"
+        );
+        let single_max = savings_512.max(savings_hist);
+        assert!(
+            savings_combined > single_max + 400,
+            "combined savings ({savings_combined}) must exceed single-stage max ({single_max})"
+        );
+
+        let deficit = single_max + 200;
+        let server_counted = effective_prompt_budget + deficit;
+        let initial_frame = build_provider_prompt_frame(&prompt);
+        let mut initial_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(initial_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &initial_frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: default_tool_budget,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &base_constraints,
+                &mut initial_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("initial projection must succeed");
+        };
+        let initial_req = build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            initial_frame,
+            initial_proj.conversation,
+            tools.clone(),
+            None,
+        );
+        let initial_est = ProjectionInputEstimate::new(
+            &initial_req.prompt_frame,
+            &initial_req.conversation,
+            &initial_req.tools,
+        );
+        let tokenized = ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+            input_tokens: server_counted,
+            source: ProviderInputTokenCountSource::LlamaCppTokenize,
+            template_applied: true,
+        });
+        let eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            effective_trigger_budget,
+            initial_est.original_tokens,
+            initial_est.estimate(None).0,
+            "unknown_tokenizer_text_margin",
+            None,
+            &tokenized,
+        );
+        assert!(eval.output_headroom_insufficient);
+
+        let compacted = prepare_pre_send_continuation_compaction(
+            "default",
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &base_constraints,
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &eval,
+        )
+        .expect("combined Stage 2 (512) + Stage 3 (recent_turns) must recover");
+
+        assert!(
+            compacted.recent_turns_reprojected.is_some(),
+            "Stage 3 recent_turns reprojection must run and compose with Stage 2"
+        );
+        assert_eq!(
+            compacted
+                .committed_constraints
+                .round_tool_output_budgets
+                .get(&2),
+            Some(&512),
+            "Stage 2 valid 512 cap must not be overwritten by failing 256/128/64 steps"
+        );
+        let anchor = holon_context::turn_local_projection::TurnInputCalibration::new(
+            initial_est,
+            eval.effective_input_tokens,
+        );
+        let final_est = ProjectionInputEstimate::new(
+            &compacted.request.prompt_frame,
+            &compacted.request.conversation,
+            &compacted.request.tools,
+        )
+        .estimate(Some(anchor))
+        .0;
+        assert!(
+            final_est <= effective_prompt_budget,
+            "combined candidate ({final_est}) must clear headroom ceiling ({effective_prompt_budget})"
+        );
+    }
+
+    // Subcase B: No valid Stage 2 ladder step (even 512 fails minimum receipt) falls back
+    // to baseline constraints without per-round tool caps so Stage 3 still recovers.
+    {
+        let r1 = tool_round_with_output_ref(1, 40, 60);
+        let r2 = tool_round_with_output_ref(2, 2_250, 560);
+        let rounds = vec![r1, r2];
+        let mut base_constraints = TurnLocalCompactionConstraints::default();
+        base_constraints.min_compacted_rounds = 1;
+        base_constraints.max_exact_tail_rounds = Some(1);
+
+        let initial_frame = build_provider_prompt_frame(&prompt);
+        let mut initial_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(initial_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &initial_frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: default_tool_budget,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &base_constraints,
+                &mut initial_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("initial projection must succeed");
+        };
+        let initial_req = build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            initial_frame,
+            initial_proj.conversation,
+            tools.clone(),
+            None,
+        );
+        let initial_est = ProjectionInputEstimate::new(
+            &initial_req.prompt_frame,
+            &initial_req.conversation,
+            &initial_req.tools,
+        );
+        let tokenized = ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+            input_tokens: effective_prompt_budget + 500,
+            source: ProviderInputTokenCountSource::LlamaCppTokenize,
+            template_applied: true,
+        });
+        let eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            effective_trigger_budget,
+            initial_est.original_tokens,
+            initial_est.estimate(None).0,
+            "unknown_tokenizer_text_margin",
+            None,
+            &tokenized,
+        );
+        let compacted = prepare_pre_send_continuation_compaction(
+            "default",
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &base_constraints,
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &eval,
+        )
+        .expect(
+            "Stage 3 must fall back to unpoisoned baseline constraints when all Stage 2 steps fail",
+        );
+        assert!(compacted.recent_turns_reprojected.is_some());
+        assert!(
+            compacted
+                .committed_constraints
+                .round_tool_output_budgets
+                .is_empty(),
+            "no invalid Stage 2 tool cap may leak when all ladder steps fail"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reactive_context_retry_stage2_composes_with_stage3_and_rejects_unverified_preview_with_zero_retries(
+) {
+    use super::{
+        build_continuation_request, build_provider_prompt_frame,
+        prepare_continuation_context_recovery_candidate, ContextRetryPath, LoopControlOptions,
+    };
+    use crate::provider::{
+        AgentProvider, ContinuationScopeId, ProviderSessionId, ProviderTurnRequest,
+        ProviderTurnResponse,
+    };
+    use crate::types::{AuthorityClass, TurnTerminalKind};
+    use async_trait::async_trait;
+    use holon_context::turn_local_projection::{
+        build_turn_local_projection_with_hysteresis, ActiveCompactionCut, ProjectionInputEstimate,
+        TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
+    };
+    use holon_provider::provider::ContextRetryPreview;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct WireCeilingPreviewProvider {
+        ceiling: AtomicUsize,
+        mismatch_previous_wire: AtomicBool,
+    }
+
+    impl WireCeilingPreviewProvider {
+        fn estimate(req: &ProviderTurnRequest) -> usize {
+            ProjectionInputEstimate::new(&req.prompt_frame, &req.conversation, &req.tools)
+                .original_tokens
+        }
+    }
+
+    #[async_trait]
+    impl AgentProvider for WireCeilingPreviewProvider {
+        fn preview_context_retry(
+            &self,
+            previous: &ProviderTurnRequest,
+            candidate: &ProviderTurnRequest,
+        ) -> Option<ContextRetryPreview> {
+            let prev = Self::estimate(previous);
+            let cand = Self::estimate(candidate);
+            let reported_prev = if self.mismatch_previous_wire.load(Ordering::SeqCst) {
+                prev + 77
+            } else {
+                prev
+            };
+            let ceiling = self.ceiling.load(Ordering::SeqCst);
+            Some(ContextRetryPreview {
+                previous_input_tokens: reported_prev,
+                candidate_input_tokens: cand,
+                requested_output_tokens: 1_024,
+                effective_output_tokens: 1_024,
+                fits: cand <= ceiling,
+                smaller: cand < prev,
+            })
+        }
+
+        async fn complete_turn(
+            &self,
+            _request: ProviderTurnRequest,
+        ) -> anyhow::Result<ProviderTurnResponse> {
+            unreachable!("direct helper test does not invoke complete_turn")
+        }
+    }
+
+    let preview_provider = Arc::new(WireCeilingPreviewProvider {
+        ceiling: AtomicUsize::new(0),
+        mismatch_previous_wire: AtomicBool::new(false),
+    });
+    let (_dir, _ws, runtime, prompt, tools) =
+        build_prompt_with_reducible_recent_turns(preview_provider.clone()).await;
+    let reduced_zero = prompt.reproject_recent_turns(0, &tools).unwrap();
+    let cfg = runtime.current_context_config().await;
+    let session_id = ProviderSessionId::from_runtime_identity("reactive-rt", "default", 1);
+    let inference_time = "Current time: 2026-12-25T05:00:00Z (UTC)";
+    let default_tool_budget = 2_500usize;
+
+    // Subcase A: 512 is structurally projectable (smaller, but preview.fits=false alone),
+    // 256/128/64 fail structural projection, history=0 alone also has preview.fits=false,
+    // and combined 512 + Stage 3 recent_turns passes preview verification.
+    {
+        let rounds = vec![
+            tool_round_with_output_ref(1, 40, 60),
+            tool_round_with_output_ref(2, 1_280, 560),
+        ];
+        let project_req = |p: &crate::prompt::EffectivePrompt,
+                           c: &TurnLocalCompactionConstraints| {
+            let frame = build_provider_prompt_frame(p);
+            let mut cut = ActiveCompactionCut::default();
+            let TurnLocalProjectionOutcome::Projection(proj) =
+                build_turn_local_projection_with_hysteresis(
+                    &frame,
+                    &rounds,
+                    &tools,
+                    TurnLocalProjectionOptions {
+                        request_prompt_budget: cfg.prompt_budget_estimated_tokens,
+                        compaction_trigger_budget: cfg.compaction_trigger_estimated_tokens,
+                        keep_recent_budget: cfg.compaction_keep_recent_estimated_tokens,
+                        tool_output_budget: default_tool_budget,
+                        active_tail_tool_output_trigger: Some(usize::MAX),
+                        remote_window_effective_tokens: None,
+                    },
+                    None,
+                    Some(inference_time),
+                    c,
+                    &mut cut,
+                    |est, _| est.original_tokens,
+                )
+            else {
+                panic!("expected projectable fixture");
+            };
+            build_continuation_request(
+                ContinuationScopeId::new("default"),
+                Some(session_id.clone()),
+                frame,
+                proj.conversation,
+                tools.clone(),
+                None,
+            )
+        };
+
+        let previous_req = project_req(&prompt, &TurnLocalCompactionConstraints::default());
+        let prev_wire = WireCeilingPreviewProvider::estimate(&previous_req);
+
+        let mut strict_no_tool = TurnLocalCompactionConstraints::default();
+        strict_no_tool.min_compacted_rounds = 1;
+        strict_no_tool.max_exact_tail_rounds = Some(1);
+        let mut strict_512 = strict_no_tool.clone();
+        strict_512.round_tool_output_budgets.insert(2, 512);
+
+        let wire_512_only =
+            WireCeilingPreviewProvider::estimate(&project_req(&prompt, &strict_512));
+        let wire_hist_only =
+            WireCeilingPreviewProvider::estimate(&project_req(&reduced_zero, &strict_no_tool));
+        let wire_combined =
+            WireCeilingPreviewProvider::estimate(&project_req(&reduced_zero, &strict_512));
+        let single_best_wire = wire_512_only.min(wire_hist_only);
+        assert!(
+            wire_combined + 400 < single_best_wire,
+            "combined wire ({wire_combined}) must sit well below best single-stage wire ({single_best_wire})"
+        );
+
+        // Set ceiling strictly below both single-stage candidates, above combined.
+        let ceiling = single_best_wire - 200;
+        assert!(wire_combined <= ceiling);
+        preview_provider.ceiling.store(ceiling, Ordering::SeqCst);
+        preview_provider
+            .mismatch_previous_wire
+            .store(false, Ordering::SeqCst);
+
+        let (reprojected, retry) = prepare_continuation_context_recovery_candidate(
+            "default",
+            preview_provider.as_ref(),
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            &cfg,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            &previous_req,
+            prev_wire,
+            Some(prev_wire),
+            anyhow!("context_length_exceeded"),
+        )
+        .expect("reactive Stage 2 (512) + Stage 3 (recent_turns) must compose and verify");
+
+        assert!(matches!(retry.path, ContextRetryPath::RecentTurns { .. }));
+        assert_eq!(
+            retry
+                .committed_constraints
+                .round_tool_output_budgets
+                .get(&2),
+            Some(&512),
+            "reactive Stage 2 must pass structurally projectable 512 cap to Stage 3"
+        );
+        assert!(retry.preview.fits && retry.preview.smaller);
+        assert!(reprojected.recent_turns_initial_budget() < prompt.recent_turns_initial_budget());
+
+        // Subcase C1: When preview mismatches previous wire (or does not fit), candidate is rejected.
+        preview_provider
+            .mismatch_previous_wire
+            .store(true, Ordering::SeqCst);
+        let Err((_, err_reason)) = prepare_continuation_context_recovery_candidate(
+            "default",
+            preview_provider.as_ref(),
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            &cfg,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            &previous_req,
+            prev_wire,
+            Some(prev_wire),
+            anyhow!("context_length_exceeded"),
+        ) else {
+            panic!("mismatched previous_wire_input_tokens must fail preview verification");
+        };
+        assert_eq!(err_reason, "no smaller request could be verified to fit");
+    }
+
+    // Subcase B: No valid Stage 2 ladder step (output_ref > 512 tokens) falls back to
+    // unpoisoned baseline constraints so Stage 3 recent_turns recovery still succeeds.
+    {
+        let rounds = vec![
+            tool_round_with_output_ref(1, 40, 60),
+            tool_round_with_output_ref(2, 2_250, 560),
+        ];
+        let frame = build_provider_prompt_frame(&prompt);
+        let mut cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: cfg.prompt_budget_estimated_tokens,
+                    compaction_trigger_budget: cfg.compaction_trigger_estimated_tokens,
+                    keep_recent_budget: cfg.compaction_keep_recent_estimated_tokens,
+                    tool_output_budget: default_tool_budget,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &TurnLocalCompactionConstraints::default(),
+                &mut cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("initial projection");
+        };
+        let previous_req = build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            frame,
+            proj.conversation,
+            tools.clone(),
+            None,
+        );
+        let prev_wire = WireCeilingPreviewProvider::estimate(&previous_req);
+
+        // Allow history=0 + strict fold (without tool cap) to fit, while Stage 1 alone does not.
+        let mut strict_no_tool = TurnLocalCompactionConstraints::default();
+        strict_no_tool.min_compacted_rounds = 1;
+        strict_no_tool.max_exact_tail_rounds = Some(1);
+        let frame_s1 = build_provider_prompt_frame(&prompt);
+        let mut cut_s1 = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(proj_s1) =
+            build_turn_local_projection_with_hysteresis(
+                &frame_s1,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: cfg.prompt_budget_estimated_tokens,
+                    compaction_trigger_budget: cfg.compaction_trigger_estimated_tokens,
+                    keep_recent_budget: cfg.compaction_keep_recent_estimated_tokens,
+                    tool_output_budget: default_tool_budget,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &strict_no_tool,
+                &mut cut_s1,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("stage1 projection");
+        };
+        let s1_wire = WireCeilingPreviewProvider::estimate(&build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            frame_s1,
+            proj_s1.conversation,
+            tools.clone(),
+            None,
+        ));
+        preview_provider
+            .ceiling
+            .store(s1_wire - 400, Ordering::SeqCst);
+        preview_provider
+            .mismatch_previous_wire
+            .store(false, Ordering::SeqCst);
+
+        let (_reprojected, retry) = prepare_continuation_context_recovery_candidate(
+            "default",
+            preview_provider.as_ref(),
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            &cfg,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            &previous_req,
+            prev_wire,
+            Some(prev_wire),
+            anyhow!("context_length_exceeded"),
+        )
+        .expect("Stage 3 must recover when all Stage 2 steps fail structural projection");
+        assert!(matches!(retry.path, ContextRetryPath::RecentTurns { .. }));
+        assert!(retry
+            .committed_constraints
+            .round_tool_output_budgets
+            .is_empty());
+    }
+
+    // Subcase C2: End-to-end run_agent_loop zero-retry guarantee when preview does not fit.
+    {
+        struct UnfitPreviewOverflowProvider {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AgentProvider for UnfitPreviewOverflowProvider {
+            fn preview_context_retry(
+                &self,
+                previous: &ProviderTurnRequest,
+                candidate: &ProviderTurnRequest,
+            ) -> Option<ContextRetryPreview> {
+                let prev = WireCeilingPreviewProvider::estimate(previous);
+                let cand = WireCeilingPreviewProvider::estimate(candidate);
+                Some(ContextRetryPreview {
+                    previous_input_tokens: prev,
+                    candidate_input_tokens: cand,
+                    requested_output_tokens: 1_024,
+                    effective_output_tokens: 1_024,
+                    fits: false,
+                    smaller: cand < prev,
+                })
+            }
+
+            async fn complete_turn(
+                &self,
+                _request: ProviderTurnRequest,
+            ) -> anyhow::Result<ProviderTurnResponse> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    Ok(ProviderTurnResponse {
+                        normalized_token_usage: None,
+                        blocks: vec![ModelBlock::ToolUse {
+                            id: "call_1".into(),
+                            name: names::MEMORY_SEARCH.into(),
+                            input: json!({ "query": "overflow test" }),
+                            kind: ModelToolCallKind::Function,
+                            provider_data: None,
+                        }],
+                        stop_reason: Some("tool_calls".into()),
+                        input_tokens: 1_000,
+                        output_tokens: 32,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    })
+                } else {
+                    use holon_provider::provider::{
+                        provider_transport_error_with_code, ProviderFailureClassification,
+                        ProviderFailureKind, RetryDisposition,
+                    };
+                    let now = Utc::now();
+                    let diagnostics = ProviderTransportDiagnostics {
+                        stage: "response_status".into(),
+                        streaming: Some(false),
+                        response_stream_started: Some(false),
+                        provider: Some("test".into()),
+                        model_ref: Some("test/model".into()),
+                        url: None,
+                        status: Some(400),
+                        stream_read_error: None,
+                        stream_body_bytes_received: None,
+                        stream_chunk_count: None,
+                        sse_event_count: None,
+                        reqwest: None,
+                        context_budget: None,
+                        http_trace: None,
+                        quota_identity: None,
+                        retry_after_not_before: None,
+                        throttle: None,
+                        source_chain: Vec::new(),
+                    };
+                    Err(provider_turn_error(
+                        "context_length_exceeded",
+                        ProviderAttemptTimeline {
+                            attempts: vec![ProviderAttemptRecord {
+                                provider: "test".into(),
+                                model_ref: "test/model".into(),
+                                attempt: 1,
+                                max_attempts: 1,
+                                started_at: Some(now),
+                                completed_at: Some(now),
+                                duration_ms: Some(1),
+                                failure_kind: Some("context_length_exceeded".into()),
+                                disposition: Some("fail_fast".into()),
+                                outcome: ProviderAttemptOutcome::FailFastAborted,
+                                advanced_to_fallback: false,
+                                backoff_ms: None,
+                                backoff_source: None,
+                                token_usage: None,
+                                cache_usage: None,
+                                normalized_token_usage: None,
+                                provider_message_id: None,
+                                provider_request_id: None,
+                                provider_http_trace_id: None,
+                                transport_timeline: Some(ProviderTransportTimeline {
+                                    request_started_at: now,
+                                    response_headers_at: now,
+                                    response_body_completed_at: Some(now),
+                                    parse_completed_at: now,
+                                    streaming: false,
+                                }),
+                                transport_diagnostics: Some(diagnostics.clone()),
+                                transport: None,
+                                served_service_tier: None,
+                            }],
+                            requested_model_ref: "test/model".into(),
+                            active_model_ref: None,
+                            winning_model_ref: None,
+                            pending_fallback_model_ref: None,
+                            pending_fallback_disposition: None,
+                            aggregated_token_usage: None,
+                        },
+                        provider_transport_error_with_code(
+                            ProviderFailureClassification {
+                                kind: ProviderFailureKind::ContractError,
+                                disposition: RetryDisposition::FailFast,
+                            },
+                            Some("context_length_exceeded"),
+                            Some(400),
+                            Some(diagnostics),
+                            "context_length_exceeded",
+                        ),
+                    ))
+                }
+            }
+        }
+
+        let provider = Arc::new(UnfitPreviewOverflowProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (_d2, _w2, loop_runtime, loop_prompt, _) =
+            build_prompt_with_reducible_recent_turns(provider.clone()).await;
+        let outcome = loop_runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                loop_prompt,
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            2,
+            "failed preview verification must dispatch zero retry requests on the overflowing round"
+        );
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::Aborted);
+        let events = loop_runtime.storage().read_recent_events(100).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == "turn_context_length_recovery"),
+            "unverified preview must not record or commit a context retry"
+        );
+        let exceeded = events
+            .iter()
+            .find(|event| event.kind == "turn_context_length_exceeded")
+            .expect("must emit turn_context_length_exceeded");
+        assert_eq!(exceeded.data["recovery_phase"], "not_retried");
+        assert_eq!(
+            exceeded.data["reason"],
+            "no smaller request could be verified to fit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn output_recovery_counter_resets_after_normal_tool_execution_and_exhausts_when_consecutive()
+{
+    use super::LoopControlOptions;
+    use crate::provider::{AgentProvider, ProviderTurnRequest, ProviderTurnResponse};
+    use crate::runtime::tests::support::context_config;
+    use crate::runtime::RuntimeHandle;
+    use crate::types::{AuthorityClass, BriefKind, TurnTerminalKind};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    struct ScriptedRecoveryProvider {
+        responses: Mutex<std::collections::VecDeque<ProviderTurnResponse>>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for ScriptedRecoveryProvider {
+        async fn complete_turn(
+            &self,
+            _request: ProviderTurnRequest,
+        ) -> anyhow::Result<ProviderTurnResponse> {
+            self.responses
+                .lock()
+                .await
+                .pop_front()
+                .ok_or_else(|| anyhow!("unexpected extra provider round"))
+        }
+    }
+
+    let empty_length_round = || ProviderTurnResponse {
+        normalized_token_usage: None,
+        blocks: vec![ModelBlock::ReasoningText {
+            text: "thinking without visible output".into(),
+        }],
+        stop_reason: Some("length".into()),
+        input_tokens: 4_000,
+        output_tokens: 8_192,
+        cache_usage: None,
+        provider_message_id: None,
+        provider_request_id: None,
+        request_diagnostics: None,
+    };
+    let normal_tool_round = |id: &str| ProviderTurnResponse {
+        normalized_token_usage: None,
+        blocks: vec![ModelBlock::ToolUse {
+            id: id.into(),
+            name: names::MEMORY_SEARCH.into(),
+            input: json!({ "query": "inbox ledger" }),
+            kind: ModelToolCallKind::Function,
+            provider_data: None,
+        }],
+        stop_reason: Some("tool_calls".into()),
+        input_tokens: 4_100,
+        output_tokens: 64,
+        cache_usage: None,
+        provider_message_id: None,
+        provider_request_id: None,
+        request_diagnostics: None,
+    };
+    let truncated_mutation_round = || ProviderTurnResponse {
+        normalized_token_usage: None,
+        blocks: vec![ModelBlock::ToolUse {
+            id: "call_trunc_patch".into(),
+            name: names::APPLY_PATCH.into(),
+            input: json!({ "patch": "*** Begin Patch\n" }),
+            kind: ModelToolCallKind::Function,
+            provider_data: None,
+        }],
+        stop_reason: Some("max_tokens".into()),
+        input_tokens: 4_100,
+        output_tokens: 8_192,
+        cache_usage: None,
+        provider_message_id: None,
+        provider_request_id: None,
+        request_diagnostics: None,
+    };
+    let visible_final_round = |text: &str| ProviderTurnResponse {
+        normalized_token_usage: None,
+        blocks: vec![ModelBlock::Text { text: text.into() }],
+        stop_reason: Some("stop".into()),
+        input_tokens: 4_200,
+        output_tokens: 48,
+        cache_usage: None,
+        provider_message_id: None,
+        provider_request_id: None,
+        request_diagnostics: None,
+    };
+
+    // Case 1: empty x2 -> normal tool execution -> empty x2 -> visible text succeeds.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedRecoveryProvider {
+            responses: Mutex::new(std::collections::VecDeque::from(vec![
+                empty_length_round(),
+                empty_length_round(),
+                normal_tool_round("call_ok_1"),
+                empty_length_round(),
+                empty_length_round(),
+                visible_final_round("Delivered after tool progress reset"),
+            ])),
+        });
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            ws.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider,
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                test_effective_prompt(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
+        assert_eq!(outcome.final_text, "Delivered after tool progress reset");
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        let attempts: Vec<u64> = events
+            .iter()
+            .filter(|event| event.kind == "max_output_tokens_recovery")
+            .filter_map(|event| event.data["attempt"].as_u64())
+            .collect();
+        assert_eq!(
+            attempts,
+            vec![1, 2, 1, 2],
+            "normal tool execution must reset consecutive output recovery counter back to 0"
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "max_output_tokens_recovery_exhausted"));
+    }
+
+    // Case 2: empty x2 -> rejected truncated mutation tool call (not executed) -> empty exhausts.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedRecoveryProvider {
+            responses: Mutex::new(std::collections::VecDeque::from(vec![
+                empty_length_round(),
+                empty_length_round(),
+                truncated_mutation_round(),
+                empty_length_round(),
+            ])),
+        });
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            ws.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider,
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                test_effective_prompt(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::Aborted);
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.kind == "truncated_mutation_tool_call_rejected"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
+                .count(),
+            1,
+            "rejected truncated mutation tool call must not reset output recovery counter"
+        );
+    }
+
+    // Case 3: empty x2 -> normal tool execution -> consecutive empty x3 still exhausts cleanly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedRecoveryProvider {
+            responses: Mutex::new(std::collections::VecDeque::from(vec![
+                empty_length_round(),
+                empty_length_round(),
+                normal_tool_round("call_ok_2"),
+                empty_length_round(),
+                empty_length_round(),
+                empty_length_round(),
+            ])),
+        });
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            ws.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider,
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                test_effective_prompt(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::Aborted);
+        let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+        assert_eq!(briefs[0].kind, BriefKind::Failure);
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "max_output_tokens_recovery")
+                .count(),
+            4
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
+                .count(),
+            1
+        );
+    }
+}

@@ -761,17 +761,18 @@ fn prepare_continuation_context_recovery_candidate(
     previous_wire_input_tokens: Option<usize>,
     rejection: anyhow::Error,
 ) -> std::result::Result<(EffectivePrompt, PendingContextRetry), (anyhow::Error, &'static str)> {
-    let evaluate = |prompt: &EffectivePrompt,
-                    candidate_constraints: &TurnLocalCompactionConstraints,
-                    trigger_budget: usize,
-                    keep_recent_budget: usize|
-     -> Option<(
-        ProviderTurnRequest,
-        holon_provider::provider::ContextRetryPreview,
-        Option<TurnLocalCompactionStats>,
-        TurnLocalCompactionConstraints,
-        ActiveCompactionCut,
-    )> {
+    struct ProjectedContinuationRecoveryCandidate {
+        request: ProviderTurnRequest,
+        projection_compaction: Option<TurnLocalCompactionStats>,
+        committed_constraints: TurnLocalCompactionConstraints,
+        committed_cut: ActiveCompactionCut,
+    }
+
+    let project_candidate = |prompt: &EffectivePrompt,
+                             candidate_constraints: &TurnLocalCompactionConstraints,
+                             trigger_budget: usize,
+                             keep_recent_budget: usize|
+     -> Option<ProjectedContinuationRecoveryCandidate> {
         let prompt_frame = build_provider_prompt_frame(prompt);
         let mut candidate_cut = current_cut.clone();
         let outcome = build_turn_local_projection_with_hysteresis(
@@ -804,12 +805,6 @@ fn prepare_continuation_context_recovery_candidate(
             request_tools.to_vec(),
             native_web_search.cloned(),
         );
-        let preview = verify_context_retry_preview(
-            provider,
-            previous_request,
-            previous_wire_input_tokens,
-            &candidate_request,
-        )?;
         let mut committed = candidate_constraints.clone();
         if let Some(stats) = projection.compaction.as_ref() {
             if stats.compacted_rounds > 0 {
@@ -823,12 +818,33 @@ fn prepare_continuation_context_recovery_candidate(
                 );
             }
         }
+        Some(ProjectedContinuationRecoveryCandidate {
+            request: candidate_request,
+            projection_compaction: projection.compaction,
+            committed_constraints: committed,
+            committed_cut: candidate_cut,
+        })
+    };
+
+    let verify_candidate = |projected: ProjectedContinuationRecoveryCandidate| -> Option<(
+        ProviderTurnRequest,
+        holon_provider::provider::ContextRetryPreview,
+        Option<TurnLocalCompactionStats>,
+        TurnLocalCompactionConstraints,
+        ActiveCompactionCut,
+    )> {
+        let preview = verify_context_retry_preview(
+            provider,
+            previous_request,
+            previous_wire_input_tokens,
+            &projected.request,
+        )?;
         Some((
-            candidate_request,
+            projected.request,
             preview,
-            projection.compaction,
-            committed,
-            candidate_cut,
+            projected.projection_compaction,
+            projected.committed_constraints,
+            projected.committed_cut,
         ))
     };
 
@@ -865,7 +881,9 @@ fn prepare_continuation_context_recovery_candidate(
             ),
         ] {
             saw_any_projection_attempt = true;
-            if let Some(candidate) = evaluate(effective_prompt, &constraints, trigger, keep_recent)
+            if let Some(candidate) =
+                project_candidate(effective_prompt, &constraints, trigger, keep_recent)
+                    .and_then(&verify_candidate)
             {
                 let reduction_tokens = candidate
                     .1
@@ -917,32 +935,32 @@ fn prepare_continuation_context_recovery_candidate(
         default_tool_output_budget,
         current_constraints,
     );
-    let mut best_tool_constraints = current_constraints.clone();
+    let mut baseline_stage2_constraints = current_constraints.clone();
     if tail_start > 0 {
-        best_tool_constraints.min_compacted_rounds =
-            best_tool_constraints.min_compacted_rounds.max(tail_start);
-        best_tool_constraints.max_exact_tail_rounds = Some(1);
+        baseline_stage2_constraints.min_compacted_rounds = baseline_stage2_constraints
+            .min_compacted_rounds
+            .max(tail_start);
+        baseline_stage2_constraints.max_exact_tail_rounds = Some(1);
     }
+    let mut best_tool_constraints = baseline_stage2_constraints.clone();
     for tool_budget in tool_budget_ladder {
         saw_any_projection_attempt = true;
-        let mut candidate_constraints = current_constraints.clone();
-        if tail_start > 0 {
-            candidate_constraints.min_compacted_rounds =
-                candidate_constraints.min_compacted_rounds.max(tail_start);
-            candidate_constraints.max_exact_tail_rounds = Some(1);
-        }
+        let mut candidate_constraints = baseline_stage2_constraints.clone();
         for round in &completed_rounds[tail_start..] {
             candidate_constraints
                 .round_tool_output_budgets
                 .insert(round.round, tool_budget);
         }
-        best_tool_constraints = candidate_constraints.clone();
-        if let Some(candidate) = evaluate(
+        let Some(projected) = project_candidate(
             effective_prompt,
             &candidate_constraints,
             context_config.compaction_trigger_estimated_tokens,
             context_config.compaction_keep_recent_estimated_tokens,
-        ) {
+        ) else {
+            continue;
+        };
+        best_tool_constraints = candidate_constraints;
+        if let Some(candidate) = verify_candidate(projected) {
             let compacted_rounds = candidate
                 .2
                 .as_ref()
@@ -999,12 +1017,14 @@ fn prepare_continuation_context_recovery_candidate(
                 continue;
             };
             saw_any_projection_attempt = true;
-            if let Some(candidate) = evaluate(
+            if let Some(candidate) = project_candidate(
                 &reprojected,
                 &best_tool_constraints,
                 context_config.compaction_trigger_estimated_tokens,
                 context_config.compaction_keep_recent_estimated_tokens,
-            ) {
+            )
+            .and_then(&verify_candidate)
+            {
                 return Ok((
                     reprojected,
                     PendingContextRetry {
@@ -1294,13 +1314,13 @@ fn prepare_pre_send_continuation_compaction(
                 .round_tool_output_budgets
                 .insert(round.round, tool_budget);
         }
-        best_tool_constraints = candidate_constraints.clone();
         if let Some((tokens, fits, candidate)) = evaluate_candidate(
             effective_prompt,
             &candidate_constraints,
             effective_trigger_budget,
             None,
         ) {
+            best_tool_constraints = candidate_constraints;
             if fits {
                 return Some(candidate);
             }
@@ -5336,26 +5356,29 @@ impl RuntimeHandle {
                         "Read the new operator message in the next model round, then choose whether to wait, complete, or switch work",
                     )
                     .into())
-                } else if let Some(snapshot) = runtime.current_run_abort_token().await {
-                    tokio::select! {
-                        result = runtime.inner.tools.execute_with_context(runtime, agent_id, &authority_class, &call, &tool_execution_context) => result,
-                        _ = snapshot.token.cancelled() => Err(CurrentRunAborted {
-                            run_id: snapshot.run_id.clone(),
-                            reason: snapshot.reason(),
-                        }.into()),
-                    }
                 } else {
-                    runtime
-                        .inner
-                        .tools
-                        .execute_with_context(
-                            runtime,
-                            agent_id,
-                            &authority_class,
-                            &call,
-                            &tool_execution_context,
-                        )
-                        .await
+                    *max_output_recovery_count = 0;
+                    if let Some(snapshot) = runtime.current_run_abort_token().await {
+                        tokio::select! {
+                            result = runtime.inner.tools.execute_with_context(runtime, agent_id, &authority_class, &call, &tool_execution_context) => result,
+                            _ = snapshot.token.cancelled() => Err(CurrentRunAborted {
+                                run_id: snapshot.run_id.clone(),
+                                reason: snapshot.reason(),
+                            }.into()),
+                        }
+                    } else {
+                        runtime
+                            .inner
+                            .tools
+                            .execute_with_context(
+                                runtime,
+                                agent_id,
+                                &authority_class,
+                                &call,
+                                &tool_execution_context,
+                            )
+                            .await
+                    }
                 };
                 crate::diagnostics::record_turn_tool_execution(tool_exec_started.elapsed());
                 if let (Some(parent), Some(tool_context)) = (
