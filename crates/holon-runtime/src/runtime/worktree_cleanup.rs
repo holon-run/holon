@@ -276,36 +276,48 @@ impl FrozenWorktreeCleanup<'_> {
             );
             return Ok(None);
         }
+        let target = crate::host_registry::CheckoutFenceTarget::from_root_entry(root);
         if let Some(WorktreeCleanupTask::OriginalStop { record, exit }) = self.finishing_task {
-            if let Some(expected) = registry
-                .db
-                .workspace_occupancies()
-                .sole_active_for_root(execution_root_id)?
-            {
-                use crate::runtime::worktree_evidence as evidence;
-                if evidence::path_is_absent(root)? {
-                    evidence::require_double_absent(workspace, root)?;
-                } else {
-                    evidence::verify_live_generation(workspace, root)?;
-                }
-                let host = registry
-                    .host
-                    .as_ref()
-                    .context("missing original Stop host")?;
-                let lease = host.reserve_task_worktree_cleanup_lease(
-                    execution_root_id,
-                    Some(&expected),
-                    || {
-                        registry
-                            .db
-                            .execution_root_entries()
-                            .handoff_original_stop_with_occupancy(root, record, exit, &expected)
-                    },
-                )?;
-                return Ok(Some(lease));
+            use crate::runtime::worktree_evidence as evidence;
+            if evidence::path_is_absent(root)? {
+                evidence::require_double_absent(workspace, root)?;
+            } else {
+                evidence::verify_live_generation(workspace, root)?;
+            }
+            let host = registry
+                .host
+                .as_ref()
+                .context("missing original Stop host")?;
+            let lease = host.reserve_real_reference_cleanup_lease(&target, |live_executions| {
+                registry
+                    .db
+                    .execution_root_entries()
+                    .handoff_original_stop_real_references(root, record, exit, live_executions)
+            })?;
+            return Ok(Some(lease));
+        }
+        let allowance = self.finishing_task.map_or(
+            crate::runtime::workspace::WorktreeCleanupAllowance::None,
+            |task| task.real_reference_allowance(root, None),
+        );
+        match registry.host.as_ref() {
+            Some(host) => Ok(Some(host.reserve_real_reference_cleanup_lease(
+                &target,
+                |live_executions| {
+                    registry
+                        .db
+                        .execution_root_entries()
+                        .check_worktree_real_references(root, live_executions, allowance)
+                },
+            )?)),
+            None => {
+                registry
+                    .db
+                    .execution_root_entries()
+                    .check_worktree_real_references(root, &[], allowance)?;
+                Ok(None)
             }
         }
-        registry.acquire_lease(execution_root_id).await
     }
 
     fn audit(&mut self, event: &AuditEvent) -> Result<()> {
@@ -351,14 +363,22 @@ impl FrozenWorktreeCleanup<'_> {
     ) -> Result<TaskOwnedWorktreeRemoveOutcome> {
         let (registry, workspace, root) = self.registered_root(artifact)?;
         let db = registry.db.clone();
+        let host = registry.host.clone();
         let _lease = self.acquire_lease(registry, &workspace, &root).await?;
-        let intent = crate::runtime::worktree_evidence::prepare_physical_removal_with_task(
-            &db,
-            &workspace,
-            &root,
-            false,
-            self.finishing_task,
-        )?;
+        let live_executions = host
+            .as_ref()
+            .map(|host| host.live_execution_observations())
+            .transpose()?
+            .unwrap_or_default();
+        let intent =
+            crate::runtime::worktree_evidence::prepare_physical_removal_with_task_real_references(
+                &db,
+                &workspace,
+                &root,
+                false,
+                self.finishing_task,
+                &live_executions,
+            )?;
         let repo = workspace.workspace_anchor.clone();
         let path = artifact
             .worktree_path
@@ -371,11 +391,17 @@ impl FrozenWorktreeCleanup<'_> {
             ProcessPurpose::WorktreeSetup,
         )
         .await?;
-        crate::runtime::worktree_evidence::archive_absent_with_task(
+        let live_executions = host
+            .as_ref()
+            .map(|host| host.live_execution_observations())
+            .transpose()?
+            .unwrap_or_default();
+        crate::runtime::worktree_evidence::archive_absent_with_task_real_references(
             &db,
             &workspace,
             &intent,
             self.finishing_task,
+            &live_executions,
         )?;
         let branch_ref = format!("refs/heads/{}", artifact.worktree_branch);
         let output = match self
@@ -451,16 +477,12 @@ impl FrozenWorktreeCleanup<'_> {
 }
 
 impl CleanupRegistry {
-    async fn acquire_lease(
+    fn live_executions(
         &self,
-        execution_root_id: &str,
-    ) -> Result<Option<WorkspaceCleanupLeaseGuard>> {
+    ) -> Result<Vec<crate::runtime::workspace::WorkspaceExecutionObservation>> {
         match self.host.as_ref() {
-            Some(host) => Ok(Some(
-                host.acquire_workspace_cleanup_lease(execution_root_id)
-                    .await?,
-            )),
-            None => Ok(None),
+            Some(host) => host.live_execution_observations(),
+            None => Ok(Vec::new()),
         }
     }
 }
@@ -507,11 +529,13 @@ async fn cleanup_metadata(
         }
         if evidence::path_is_absent(&root)? {
             let _lease = adapter.acquire_lease(registry, &workspace, &root).await?;
-            evidence::archive_absent_with_task(
+            let live_executions = registry.live_executions()?;
+            evidence::archive_absent_with_task_real_references(
                 &registry.db,
                 &workspace,
                 &root,
                 adapter.finishing_task,
+                &live_executions,
             )?;
             return Ok::<_, anyhow::Error>(true);
         }

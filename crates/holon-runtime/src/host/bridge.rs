@@ -11,17 +11,48 @@ impl RuntimeHostBridge {
             .await
     }
 
-    pub(crate) fn reserve_task_worktree_cleanup_lease(
+    pub(crate) fn reserve_real_reference_cleanup_lease(
         &self,
-        execution_root_id: &str,
-        expected_occupancy: Option<&WorkspaceOccupancyRecord>,
-        handoff: impl FnOnce() -> Result<()>,
+        target: &crate::host_registry::CheckoutFenceTarget,
+        verify_and_handoff: impl FnOnce(
+            &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        ) -> Result<()>,
     ) -> Result<WorkspaceCleanupLeaseGuard> {
-        self.host()?.inner.registry.reserve_workspace_cleanup_lease(
-            execution_root_id,
-            expected_occupancy,
-            handoff,
-        )
+        self.host()?
+            .inner
+            .registry
+            .reserve_real_reference_cleanup_lease(target, verify_and_handoff)
+    }
+
+    pub(crate) fn enter_checkout_admission(
+        &self,
+        target: &crate::host_registry::CheckoutFenceTarget,
+    ) -> Result<crate::host_registry::CheckoutAdmissionGuard> {
+        self.host()?.inner.registry.enter_checkout_admission(target)
+    }
+
+    pub(crate) fn admit_checkout_execution(
+        &self,
+        target: &crate::host_registry::CheckoutFenceTarget,
+        observation: crate::runtime::workspace::WorkspaceExecutionObservation,
+    ) -> Result<crate::host_registry::CheckoutExecutionGuard> {
+        self.host()?
+            .inner
+            .registry
+            .admit_checkout_execution(target, observation)
+    }
+
+    pub(crate) fn live_execution_observations(
+        &self,
+    ) -> Result<Vec<crate::runtime::workspace::WorkspaceExecutionObservation>> {
+        Ok(self.host()?.inner.registry.live_execution_observations())
+    }
+
+    pub(crate) fn has_active_cleanup_lease(
+        &self,
+        target: &crate::host_registry::CheckoutFenceTarget,
+    ) -> Result<bool> {
+        Ok(self.host()?.inner.registry.has_active_cleanup_lease(target))
     }
 
     #[cfg(all(test, holon_lib_test_shard = "a"))]

@@ -46,8 +46,9 @@ pub(crate) async fn execute(
     let removal = match (execution_root_id.as_deref(), path.as_deref()) {
         (Some(execution_root_id), None) => {
             runtime
-                .remove_registered_worktree(
-                    execution_root_id,
+                .remove_registered_worktree_for_self_tool(
+                    Some(execution_root_id),
+                    None,
                     return_to.as_deref(),
                     branch_policy,
                     merged_into.as_deref(),
@@ -56,7 +57,7 @@ pub(crate) async fn execute(
         }
         (None, Some(path)) => {
             runtime
-                .remove_registered_worktree_selector(
+                .remove_registered_worktree_for_self_tool(
                     None,
                     Some(path),
                     return_to.as_deref(),

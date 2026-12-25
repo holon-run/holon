@@ -980,3 +980,63 @@ async fn live_child_stop_drains_original_loop_before_metadata_recovery() -> Resu
     f.host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn original_stop_handoff_detaches_child_projection_without_legacy_occupancy() -> Result<()> {
+    let f = Fixture::new().await?;
+    let child = f.original.intent.child.as_ref().unwrap();
+    let db = f.host.runtime_db();
+    let root = db
+        .execution_root_entries()
+        .get("original-stop-checkout")?
+        .unwrap();
+
+    // Project the drained child onto the worktree with NO `workspace_occupancies`
+    // rows at all (`occupancy_id: None`, empty `workspace_occupancies` table).
+    let mut child_state = db
+        .agent_states()
+        .latest(&child.scope.agent_id)?
+        .unwrap_or_else(|| AgentState::new(&child.scope.agent_id));
+    child_state.attached_workspaces = vec![root.workspace_id.clone()];
+    child_state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
+        workspace_id: root.workspace_id.clone(),
+        workspace_anchor: f.repo.canonicalize()?,
+        execution_root_id: root.execution_root_id.clone(),
+        execution_root: root.filesystem_path.clone(),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        access_mode: crate::system::WorkspaceAccessMode::ExclusiveWrite,
+        cwd: root.filesystem_path.clone(),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.transaction(|tx| {
+        tx.execute("DELETE FROM workspace_occupancies", [])?;
+        upsert_agent_state_tx(tx, &child_state)?;
+        Ok(())
+    })?;
+
+    f.host
+        .bridge()
+        .finish_original_task_stop_worktree(f.original.clone(), f.exit.clone(), request())
+        .await?;
+
+    assert!(!f.path.exists());
+    assert_eq!(
+        f.current()?.0.progress.worktree,
+        TaskStopWorktreeState::Removed
+    );
+    assert!(db
+        .agent_states()
+        .latest(&child.scope.agent_id)?
+        .unwrap()
+        .active_workspace_entry
+        .is_none());
+    assert!(db
+        .execution_root_entries()
+        .get("original-stop-checkout")?
+        .unwrap()
+        .removed_at
+        .is_some());
+    f.host.shutdown().await?;
+    Ok(())
+}

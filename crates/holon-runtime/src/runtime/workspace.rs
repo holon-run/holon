@@ -23,11 +23,14 @@ pub(crate) mod usage;
 
 #[allow(unused_imports)]
 pub(crate) use usage::{
-    query_workspace_usage, query_workspace_usage_on, WorkspaceExecutionObservation,
-    WorkspaceExecutionSource, WorkspaceExecutionState, WorkspaceUsageCompleteness,
-    WorkspaceUsageDisplayHolder, WorkspaceUsageDisplayPolicy, WorkspaceUsageDisplayReason,
-    WorkspaceUsageDisplayView, WorkspaceUsageHolder, WorkspaceUsageHolderIdentity,
-    WorkspaceUsageQuery, WorkspaceUsageReason, WorkspaceUsageUncertainty, WorkspaceUsageView,
+    canonicalize_with_ancestor, check_worktree_real_references_on, normalize_or_raw,
+    path_matches_checkout, query_workspace_usage, query_workspace_usage_on,
+    WorkspaceExecutionObservation, WorkspaceExecutionSource, WorkspaceExecutionState,
+    WorkspaceUsageCompleteness, WorkspaceUsageDisplayHolder, WorkspaceUsageDisplayPolicy,
+    WorkspaceUsageDisplayReason, WorkspaceUsageDisplayView, WorkspaceUsageHolder,
+    WorkspaceUsageHolderIdentity, WorkspaceUsageQuery, WorkspaceUsageReason,
+    WorkspaceUsageUncertainty, WorkspaceUsageView, WorktreeCleanupAllowance,
+    WorktreeCleanupChildDetach, WorktreeCleanupSelfTurn,
 };
 
 /// Resolve effective workspace access from the agent's current active binding

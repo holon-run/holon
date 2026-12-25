@@ -1,14 +1,17 @@
 //! Qualified original association and execution facts for the held FS interval.
 use super::*;
 use crate::{
-    runtime_db::{
-        evidence::{upsert_agent_state_at_tx, upsert_workspace_occupancy_tx},
-        repositories::projected_agent_state_on,
-        task_snapshot,
-        task_worktree_settlement::ensure_unique_active_occupancy_on,
+    runtime::workspace::{
+        effective_access_for_active_entry, path_matches_checkout, WorktreeCleanupChildDetach,
     },
-    system::{EffectiveExecution, ExecutionScopeKind, WorkspaceProjectionKind},
-    types::{ExecutionRootEntry, TaskTargetKind, WorkspaceOccupancyRecord},
+    runtime_db::{
+        evidence::upsert_agent_state_at_tx, repositories::projected_agent_state_on, task_snapshot,
+        task_worktree_settlement::release_matching_legacy_occupancy_on,
+    },
+    system::{
+        EffectiveExecution, ExecutionScopeKind, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+    },
+    types::{ExecutionRootEntry, TaskTargetKind},
 };
 use std::path::PathBuf;
 
@@ -54,14 +57,21 @@ pub(crate) fn require_original_stop_worktree_cleanup_tx(
     Ok(())
 }
 
-/// Transfer only the original, fully drained Stop child's checkout references.
-/// The caller holds root admission closed and rolls back on competing references.
-pub(crate) fn detach_original_stop_projection_tx(
+/// Transfer only the original, fully drained Stop child's checkout references
+/// without requiring or relying on legacy `workspace_occupancies`.
+///
+/// The caller holds the real-checkout cleanup lease and runs `verify_real_references`
+/// inside the same SQLite transaction before committing any state change so any
+/// failure rolls back atomically with zero partial transfer.
+pub(crate) fn detach_original_stop_projection_tx<'a>(
     tx: &Transaction<'_>,
-    original: &TaskStopRecord,
+    original: &'a TaskStopRecord,
     exit: &crate::host::TaskStopWorktreeProducerExit,
-    root: &ExecutionRootEntry,
-    expected: &WorkspaceOccupancyRecord,
+    root: &'a ExecutionRootEntry,
+    verify_real_references: impl FnOnce(
+        &Transaction<'_>,
+        Option<WorktreeCleanupChildDetach<'a>>,
+    ) -> Result<()>,
 ) -> Result<()> {
     require_original_stop_worktree_cleanup_tx(tx, original, exit, root)?;
     let child = original
@@ -74,48 +84,102 @@ pub(crate) fn detach_original_stop_projection_tx(
         root.worktree.as_ref().is_some_and(|worktree| {
             worktree.registered_by_agent_id.as_deref() == Some(owner.agent_id.as_str())
                 && worktree.registered_by_incarnation == Some(owner.identity_incarnation)
-        }) && expected.execution_root_id == root.execution_root_id
-            && expected.workspace_id == root.workspace_id
-            && expected.holder_agent_id == child.scope.agent_id
-            && expected.released_at.is_none(),
-        "Stop worktree occupancy does not belong to the original child and registration"
+                && worktree
+                    .authorized_agent_ids
+                    .iter()
+                    .any(|id| id == &owner.agent_id)
+                && worktree
+                    .authorized_agent_ids
+                    .iter()
+                    .all(|id| id == &owner.agent_id || id == &child.scope.agent_id)
+        }),
+        "Stop worktree registration authorization does not belong to the original owner"
     );
-    let mut state = projected_agent_state_on(tx, &child.scope.agent_id)?
-        .context("missing Stop child projection state")?;
-    ensure!(
-        state.id == child.scope.agent_id
-            && state.active_workspace_entry.as_ref().is_some_and(|entry| {
-                entry.execution_root_id == root.execution_root_id
-                    && entry.workspace_id == root.workspace_id
-                    && entry.execution_root == root.filesystem_path
-                    && entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot
-                    && entry.occupancy_id.as_deref() == Some(expected.occupancy_id.as_str())
-                    && entry.access_mode == expected.access_mode
-            }),
-        "original Stop child projection changed"
-    );
-    ensure_unique_active_occupancy_on(tx, expected)?;
-
-    let now = Utc::now();
-    state.active_workspace_entry = None;
-    // The global reference check still protects any other session, including
-    // one at a descendant path or for a different branch at this path.
     let target = original
         .intent
         .worktree
         .as_ref()
         .context("missing Stop worktree")?;
-    if state.worktree_session.as_ref().is_some_and(|session| {
-        session.worktree_path == root.filesystem_path
-            && session.worktree_path == target.path
-            && session.worktree_branch == target.branch
-    }) {
-        state.worktree_session = None;
+    let state_opt = projected_agent_state_on(tx, &child.scope.agent_id)?;
+    let child_projection_matches = state_opt
+        .as_ref()
+        .and_then(|state| state.active_workspace_entry.as_ref())
+        .is_some_and(|entry| {
+            entry.execution_root_id == root.execution_root_id
+                || path_matches_checkout(&entry.execution_root, &root.filesystem_path)
+                || path_matches_checkout(&entry.cwd, &root.filesystem_path)
+        });
+    let child_session_matches = state_opt
+        .as_ref()
+        .and_then(|state| state.worktree_session.as_ref())
+        .is_some_and(|session| {
+            session.worktree_path == root.filesystem_path
+                && session.worktree_path == target.path
+                && session.worktree_branch == target.branch
+        });
+
+    if child_projection_matches {
+        let state = state_opt
+            .as_ref()
+            .expect("child state present when projection matches");
+        let entry = state
+            .active_workspace_entry
+            .as_ref()
+            .expect("active projection present");
+        ensure!(
+            state.id == child.scope.agent_id
+                && entry.execution_root_id == root.execution_root_id
+                && entry.workspace_id == root.workspace_id
+                && entry.execution_root == root.filesystem_path
+                && entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot,
+            "original Stop child projection changed"
+        );
+        ensure!(
+            effective_access_for_active_entry(
+                &state.id,
+                &state.attached_workspaces,
+                Some(entry),
+                None,
+            ) == WorkspaceEffectiveAccess::ReadWrite,
+            "original Stop child write access is missing or revoked"
+        );
     }
-    upsert_agent_state_at_tx(tx, &state, now)?;
-    let mut released = expected.clone();
-    released.released_at = Some(now);
-    upsert_workspace_occupancy_tx(tx, &released)?;
+
+    let allow_child =
+        (child_projection_matches || child_session_matches).then_some(WorktreeCleanupChildDetach {
+            agent_id: child.scope.agent_id.as_str(),
+            incarnation: child.scope.identity_incarnation,
+            allow_active_selection: child_projection_matches,
+            allow_legacy_session_path: child_session_matches
+                .then_some(root.filesystem_path.as_path()),
+        });
+    verify_real_references(tx, allow_child)?;
+
+    if child_projection_matches || child_session_matches {
+        let mut state = state_opt.expect("child state present when detaching");
+        let now = Utc::now();
+        let legacy_occupancy_id = if child_projection_matches {
+            state
+                .active_workspace_entry
+                .take()
+                .and_then(|entry| entry.occupancy_id)
+        } else {
+            None
+        };
+        if child_session_matches {
+            state.worktree_session = None;
+        }
+        upsert_agent_state_at_tx(tx, &state, now)?;
+        if let Some(occupancy_id) = legacy_occupancy_id.as_deref() {
+            release_matching_legacy_occupancy_on(
+                tx,
+                occupancy_id,
+                &child.scope.agent_id,
+                &root.execution_root_id,
+                now,
+            )?;
+        }
+    }
     Ok(())
 }
 

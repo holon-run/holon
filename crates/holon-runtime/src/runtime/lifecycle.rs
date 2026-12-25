@@ -2069,6 +2069,16 @@ impl RuntimeHandle {
             projection_kind,
             &execution_root,
         )?;
+        let checkout_admission = if let Some(bridge) = self.inner.host_bridge.as_ref() {
+            let target = crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                &execution_root_id,
+                &execution_root,
+            )
+            .with_path(&selected_cwd);
+            Some(bridge.enter_checkout_admission(&target)?)
+        } else {
+            None
+        };
         if let Some(session) = worktree_session.as_ref() {
             let repository = self.inner.runtime_db.execution_root_entries();
             if let Some(previous) = repository.get(&execution_root_id)? {
@@ -2151,6 +2161,7 @@ impl RuntimeHandle {
         let write_result = self
             .persist_workspace_activation(&entry, worktree_session, explicit_project_switch)
             .await;
+        drop(checkout_admission);
         if let Err(error) = write_result {
             if crate::runtime_db::persistence_certainty(&error)
                 != Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
@@ -2302,6 +2313,28 @@ impl RuntimeHandle {
 
         let execution_root = crate::system::workspace::normalize_path(&worktree_root)?;
         let selected_cwd = resolve_enter_cwd(&execution_root, cwd.as_deref())?;
+        let _checkout_admission = if let Some(bridge) = self.inner.host_bridge.as_ref() {
+            let target = crate::host_registry::CheckoutFenceTarget::from_root_id_and_path(
+                &execution_root_id,
+                &execution_root,
+            )
+            .with_path(&selected_cwd);
+            Some(bridge.enter_checkout_admission(&target)?)
+        } else {
+            None
+        };
+        let execution_root_repo = self.inner.runtime_db.execution_root_entries();
+        let existing_execution_root = execution_root_repo.get(&execution_root_id)?;
+        if let Some(existing) = existing_execution_root.as_ref() {
+            anyhow::ensure!(
+                existing.removed_at.is_none()
+                    && existing.worktree.as_ref().is_none_or(|tree| {
+                        tree.removal_intent.is_none()
+                            && !super::worktree_evidence::has_legacy_removal_intent(tree)
+                    }),
+                "execution root {execution_root_id} is removed or has a pending removal"
+            );
+        }
         let occupancy = self
             .acquire_workspace_occupancy(
                 &workspace.workspace_id,
@@ -2332,8 +2365,6 @@ impl RuntimeHandle {
         let new_occupancy_id = entry.occupancy_id.clone();
 
         // Register the execution root in the durable registry.
-        let execution_root_repo = self.inner.runtime_db.execution_root_entries();
-        let existing_execution_root = execution_root_repo.get(&execution_root_id).ok().flatten();
         if let Err(error) = execution_root_repo.upsert(&ExecutionRootEntry {
             execution_root_id: execution_root_id.clone(),
             workspace_id: workspace.workspace_id.clone(),
@@ -2361,6 +2392,7 @@ impl RuntimeHandle {
         let write_result = self
             .persist_workspace_activation(&entry, None, explicit_project_switch)
             .await;
+        drop(_checkout_admission);
         if let Err(error) = write_result {
             if crate::runtime_db::persistence_certainty(&error)
                 != Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)

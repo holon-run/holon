@@ -486,3 +486,113 @@ fn ensure_workspace_entry_recognizes_agent_home_path() {
             .workspace_id
     );
 }
+
+#[test]
+fn real_checkout_fence_serializes_aliases_without_excluding_ordinary_users() -> Result<()> {
+    let (_home, registry) = test_registry();
+    let dir = tempdir()?;
+    let real_wt = dir.path().canonicalize()?.join("real-worktree");
+    let nested_cwd = real_wt.join("subdir");
+    std::fs::create_dir_all(&nested_cwd)?;
+    let alias_wt = dir.path().canonicalize()?.join("alias-worktree");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_wt, &alias_wt)?;
+    #[cfg(not(unix))]
+    let alias_wt = real_wt.clone();
+
+    let real_target = CheckoutFenceTarget::from_root_id_and_path("root-real", &real_wt);
+    let alias_target = CheckoutFenceTarget::from_root_id_and_path("root-alias", &alias_wt);
+    let nested_alias_target =
+        CheckoutFenceTarget::from_root_id_and_path("root-alias-sub", alias_wt.join("subdir"));
+
+    // 1. Ordinary users do NOT exclude each other (even on the same real checkout/alias).
+    let g1 = registry.enter_checkout_admission(&real_target)?;
+    let g2 = registry.enter_checkout_admission(&alias_target)?;
+    let g3 = registry.enter_checkout_admission(&nested_alias_target)?;
+
+    // 2. While any admission holds the checkout (even via nested symlink alias),
+    //    destructive cleanup MUST refuse.
+    drop(g1);
+    drop(g2);
+    let err = registry
+        .reserve_real_reference_cleanup_lease(&real_target, |_| Ok(()))
+        .err()
+        .expect("nested alias admission must block cleanup");
+    assert!(err.to_string().contains("active admission"));
+    drop(g3);
+
+    // 3. Stale/bare `workspace_occupancies` row must NOT block
+    //    `reserve_real_reference_cleanup_lease`.
+    registry.acquire_workspace_occupancy(
+        WS_ID,
+        "root-real",
+        "stale-agent",
+        WorkspaceAccessMode::ExclusiveWrite,
+    )?;
+
+    // 4. Failed handoff rolls back the cleanup lease cleanly (no stuck lock).
+    assert!(registry
+        .reserve_real_reference_cleanup_lease(&real_target, |_| anyhow::bail!("handoff failed"))
+        .is_err());
+    assert!(!registry.has_active_cleanup_lease(&real_target));
+
+    // 5. Active cleanup lease blocks admission, execution, and occupancy via
+    //    root ID, symlink alias, and nested alias cwd.
+    let lease = registry.reserve_real_reference_cleanup_lease(&real_target, |_| Ok(()))?;
+    assert!(registry.has_active_cleanup_lease(&alias_target));
+    assert!(registry.enter_checkout_admission(&real_target).is_err());
+    assert!(registry.enter_checkout_admission(&alias_target).is_err());
+    assert!(registry
+        .enter_checkout_admission(&nested_alias_target)
+        .is_err());
+    assert!(registry
+        .admit_checkout_execution(
+            &alias_target,
+            WorkspaceExecutionObservation {
+                execution_id: "exec-blocked".into(),
+                holder_agent_id: "agent-a".into(),
+                holder_incarnation: Some(1),
+                workspace_id: Some(WS_ID.into()),
+                execution_root_id: Some("root-alias".into()),
+                root_generation: None,
+                execution_root_path: Some(alias_wt.clone()),
+                intent: Some(crate::system::WorkspaceUsageIntent::Write),
+                state: WorkspaceExecutionState::Running,
+            },
+        )
+        .is_err());
+    drop(lease);
+    assert!(!registry.has_active_cleanup_lease(&real_target));
+
+    // 6. Live execution guard transitions and ExitUnknown persistence across drop.
+    let exec_guard = registry.admit_checkout_execution(
+        &alias_target,
+        WorkspaceExecutionObservation {
+            execution_id: "exec-unknown".into(),
+            holder_agent_id: "agent-a".into(),
+            holder_incarnation: Some(1),
+            workspace_id: Some(WS_ID.into()),
+            execution_root_id: Some("root-real".into()),
+            root_generation: None,
+            execution_root_path: Some(alias_wt),
+            intent: Some(crate::system::WorkspaceUsageIntent::Write),
+            state: WorkspaceExecutionState::Running,
+        },
+    )?;
+    exec_guard.set_state(WorkspaceExecutionState::Cancelling);
+    assert_eq!(registry.live_execution_observations().len(), 1);
+    assert_eq!(
+        registry.live_execution_observations()[0].state,
+        WorkspaceExecutionState::Cancelling
+    );
+    exec_guard.set_state(WorkspaceExecutionState::ExitUnknown);
+    drop(exec_guard);
+    assert_eq!(
+        registry.live_execution_observations().len(),
+        1,
+        "ExitUnknown must persist after guard drop until explicitly confirmed"
+    );
+    registry.clear_live_execution_observation("exec-unknown");
+    assert!(registry.live_execution_observations().is_empty());
+    Ok(())
+}

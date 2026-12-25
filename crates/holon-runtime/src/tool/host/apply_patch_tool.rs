@@ -25,11 +25,13 @@ pub async fn execute(
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
         .await?;
-    runtime
-        .ensure_project_execution_root_available(
+    let checkout_execution = runtime
+        .admit_project_execution_root(
             None,
             Some(execution.workspace.execution_root()),
             true,
+            "apply_patch",
+            crate::system::WorkspaceUsageIntent::Write,
         )
         .await?;
     let admission = runtime.execution_admission_lease()?;
@@ -38,6 +40,7 @@ pub async fn execute(
     runtime.spawn_owned_mutation(async move {
         let result = tokio::task::spawn_blocking(move || {
             let _admission = admission;
+            let _checkout_execution = checkout_execution;
             apply_patch::apply_patch_with_writer(
                 execution.workspace.execution_root(),
                 &patch_input,

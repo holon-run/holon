@@ -1068,17 +1068,27 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
                 rows.upsert(&entry)?;
             }
             "worktree_occupied" => {
-                runtime.inner.runtime_db.workspace_occupancies().upsert(
-                    &WorkspaceOccupancyRecord {
-                        occupancy_id: crate::ids::workspace_occupancy_id(),
-                        execution_root_id: root.clone(),
-                        workspace_id: workspace.workspace_id.clone(),
-                        holder_agent_id: runtime.agent_id().await?,
-                        access_mode: WorkspaceAccessMode::SharedRead,
-                        acquired_at: chrono::Utc::now(),
-                        released_at: None,
-                    },
-                )?;
+                // Protect the worktree with a real nonterminal task reference
+                // (no legacy occupancy row) so `#5841` real-reference checks
+                // reject removal cleanly.
+                let now = chrono::Utc::now();
+                let task = TaskRecord {
+                    id: "task-occupying-worktree".into(),
+                    agent_id: runtime.agent_id().await?,
+                    kind: TaskKind::CommandTask,
+                    status: TaskStatus::Running,
+                    created_at: now,
+                    updated_at: now,
+                    parent_message_id: None,
+                    work_item_id: None,
+                    summary: Some("live command referencing worktree".into()),
+                    detail: Some(json!({
+                        "execution_root_id": root,
+                        "workdir": path,
+                    })),
+                    recovery: None,
+                };
+                runtime.inner.runtime_db.tasks().upsert(&task)?;
             }
             "worktree_locked" => {
                 git(
@@ -1153,18 +1163,21 @@ async fn lifecycle_rejections_preserve_worktree_receipts_and_state() -> Result<(
 }
 
 #[tokio::test]
-async fn remove_worktree_rejects_extra_same_agent_occupancy() {
-    let (_home, _host, runtime) = host_backed_test_runtime().await;
+async fn remove_worktree_ignores_stale_occupancy_and_rejects_real_references() {
+    let (_home, host, runtime) = host_backed_test_runtime().await;
     let repo = init_git_repo();
     let workspace = runtime
         .attach_workspace_path(repo.path().to_path_buf())
         .await
         .unwrap()
         .workspace;
-    let created = runtime
+
+    // 1. A bare/stale `workspace_occupancies` row with no real selection, task,
+    //    or execution must NOT block explicit removal (#5841).
+    let stale_created = runtime
         .create_worktree_for_workspace(
             &workspace.workspace_id,
-            "feature/occupied",
+            "feature/stale-occupancy",
             "main",
             None,
             false,
@@ -1173,29 +1186,70 @@ async fn remove_worktree_rejects_extra_same_agent_occupancy() {
         )
         .await
         .unwrap();
-    let execution_root_id = created.execution_root_id.unwrap();
+    let stale_root_id = stale_created.execution_root_id.unwrap();
     runtime
         .inner
         .runtime_db
         .workspace_occupancies()
         .upsert(&WorkspaceOccupancyRecord {
             occupancy_id: crate::ids::workspace_occupancy_id(),
-            execution_root_id: execution_root_id.clone(),
-            workspace_id: workspace.workspace_id,
+            execution_root_id: stale_root_id.clone(),
+            workspace_id: workspace.workspace_id.clone(),
             holder_agent_id: runtime.agent_id().await.unwrap(),
             access_mode: WorkspaceAccessMode::SharedRead,
             acquired_at: chrono::Utc::now(),
             released_at: None,
         })
         .unwrap();
+    let removed = runtime
+        .remove_registered_worktree(&stale_root_id, None, WorktreeBranchPolicy::Keep, None)
+        .await
+        .unwrap();
+    assert!(removed.removed);
+    assert!(!stale_created.worktree_path.unwrap().exists());
+
+    // 2. A real active selection by another agent blocks removal even when
+    //    `workspace_occupancies` has NO rows for the root.
+    let active_created = runtime
+        .create_worktree_for_workspace(
+            &workspace.workspace_id,
+            "feature/peer-selected",
+            "main",
+            None,
+            false,
+            ExistingWorktreePolicy::Reuse,
+            None,
+        )
+        .await
+        .unwrap();
+    let active_root_id = active_created.execution_root_id.unwrap();
+    let active_path = active_created.worktree_path.unwrap();
+    host.create_named_agent("peer-holder", None).await.unwrap();
+    let peer = host.get_public_agent("peer-holder").await.unwrap();
+    peer.attach_workspace_path(repo.path().to_path_buf())
+        .await
+        .unwrap();
+    peer.switch_workspace_target(
+        WorkspaceSwitchTarget::ExecutionRootId(active_root_id.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    runtime
+        .inner
+        .runtime_db
+        .transaction(|tx| {
+            tx.execute("DELETE FROM workspace_occupancies", [])?;
+            Ok(())
+        })
+        .unwrap();
 
     let error = runtime
-        .remove_registered_worktree(&execution_root_id, None, WorktreeBranchPolicy::Keep, None)
+        .remove_registered_worktree(&active_root_id, None, WorktreeBranchPolicy::Keep, None)
         .await
         .unwrap_err();
-
     assert!(error.to_string().contains("active occupancy"));
-    assert!(created.worktree_path.unwrap().exists());
+    assert!(active_path.exists());
 }
 
 #[tokio::test]

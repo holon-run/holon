@@ -213,6 +213,9 @@ impl RuntimeHandle {
         use super::task_worktree_handoff::{
             validate_task_worktree_handoff, TaskWorktreeHandoff, TaskWorktreeHandoffSnapshot,
         };
+        use super::workspace::{
+            check_worktree_real_references_on, WorktreeCleanupAllowance, WorktreeCleanupChildDetach,
+        };
         let host = self
             .inner
             .host_bridge
@@ -231,71 +234,94 @@ impl RuntimeHandle {
             .execution_root_entries()
             .get(&binding.execution_root_id)?
             .context("task worktree root disappeared")?;
+        let parent_task = db
+            .tasks()
+            .latest(&binding.task_id)?
+            .context("task worktree parent task disappeared")?;
+        let parent_state = db
+            .agent_states()
+            .latest_for_incarnation(&binding.parent_id, binding.parent_incarnation)?
+            .context("task worktree parent incarnation is no longer active")?;
+        let child_identity = db
+            .agent_identities()
+            .latest(&binding.child_id)?
+            .context("task worktree child identity disappeared")?;
         let child = db
             .agent_states()
             .latest_for_incarnation(&binding.child_id, binding.child_incarnation)?
             .context("task worktree child incarnation is no longer active")?;
-        let occupancies = db
-            .workspace_occupancies()
-            .latest_all()?
-            .into_iter()
-            .filter(|occupancy| {
-                occupancy.execution_root_id == root.execution_root_id
-                    && occupancy.released_at.is_none()
-            })
-            .collect::<Vec<_>>();
+        let worktree_path = Path::new(
+            metadata["worktree_path"]
+                .as_str()
+                .context("missing task worktree path")?,
+        );
+        let worktree_branch = metadata["worktree_branch"]
+            .as_str()
+            .context("missing task worktree branch")?;
         let handoff = validate_task_worktree_handoff(
             generation,
             TaskWorktreeHandoffSnapshot {
-                parent_task_id: &binding.task_id,
+                parent_task: &parent_task,
                 parent: (&binding.parent_id, binding.parent_incarnation),
-                child_id: &binding.child_id,
-                child_incarnation: binding.child_incarnation,
-                worktree_path: Path::new(
-                    metadata["worktree_path"]
-                        .as_str()
-                        .context("missing task worktree path")?,
-                ),
-                worktree_branch: metadata["worktree_branch"]
-                    .as_str()
-                    .context("missing task worktree branch")?,
+                parent_attached_workspaces: &parent_state.attached_workspaces,
+                child_identity: &child_identity,
+                child_attached_workspaces: &child.attached_workspaces,
+                worktree_path,
+                worktree_branch,
                 root: &root,
                 child_projection: child.active_workspace_entry.as_ref(),
-                active_occupancies: &occupancies,
             },
         )?;
-        let expected = match handoff {
+        let expected_projection = match handoff {
             TaskWorktreeHandoff::Unprojected => None,
             TaskWorktreeHandoff::Detach {
                 expected_projection,
-                expected_occupancy,
-            } => Some((expected_projection, expected_occupancy)),
+            } => Some(expected_projection),
         };
         // An older child can have a session without a registered projection.
         // Retire only the drained child's session for this exact checkout.
         let legacy_session = child.worktree_session.as_ref().filter(|session| {
             session.worktree_path == root.filesystem_path
-                && Some(session.worktree_branch.as_str()) == metadata["worktree_branch"].as_str()
+                && session.worktree_branch == worktree_branch
         });
-        let lease = host.reserve_task_worktree_cleanup_lease(
-            &binding.execution_root_id,
-            expected.map(|(_, occupancy)| occupancy),
-            || {
+        let fence_target = crate::host_registry::CheckoutFenceTarget::from_root_entry(&root);
+        let lease =
+            host.reserve_real_reference_cleanup_lease(&fence_target, |live_executions| {
                 anyhow::ensure!(
                     !original_task_deletion_fenced(self, &binding.task_id)?,
                     "task worktree owner was deletion fenced before handoff"
                 );
-                self.ensure_task_worktree_has_no_competing_reference(binding, generation, &root)?;
-                if expected.is_some() || legacy_session.is_some() {
-                    db.task_worktree_settlements().detach_child_projection(
-                        binding,
-                        expected,
-                        legacy_session,
+                let allowance = WorktreeCleanupAllowance::FinishingTask {
+                    task_id: &binding.task_id,
+                    owner_agent_id: &binding.parent_id,
+                    owner_incarnation: Some(binding.parent_incarnation),
+                    expected_generation_token: generation.registration_token(),
+                    allow_child_projection_before_detach: (expected_projection.is_some()
+                        || legacy_session.is_some())
+                    .then_some(WorktreeCleanupChildDetach {
+                        agent_id: &binding.child_id,
+                        incarnation: binding.child_incarnation,
+                        allow_active_selection: expected_projection.is_some(),
+                        allow_legacy_session_path: legacy_session
+                            .map(|_| root.filesystem_path.as_path()),
+                    }),
+                    drained_aborted_child: None,
+                };
+                let check_in_tx = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+                    self.ensure_task_worktree_authority_and_child_tasks_on(
+                        tx, binding, generation, &root,
                     )?;
-                }
+                    check_worktree_real_references_on(tx, &root, live_executions, allowance)?;
+                    Ok(())
+                };
+                db.task_worktree_settlements().detach_child_projection(
+                    binding,
+                    expected_projection,
+                    legacy_session,
+                    check_in_tx,
+                )?;
                 Ok(())
-            },
-        )?;
+            })?;
         Ok((lease, root, verified))
     }
 
@@ -341,7 +367,14 @@ impl RuntimeHandle {
                     .workspace_entries()
                     .get(&root.workspace_id)?
                     .context("missing registered task workspace")?;
-                super::worktree_evidence::archive_absent_with_task(
+                let live_executions = self
+                    .inner
+                    .host_bridge
+                    .as_ref()
+                    .map(|host| host.live_execution_observations())
+                    .transpose()?
+                    .unwrap_or_default();
+                super::worktree_evidence::archive_absent_with_task_real_references(
                     db,
                     &workspace,
                     root,
@@ -349,6 +382,7 @@ impl RuntimeHandle {
                         task_id: &binding.task_id,
                         owner: &binding.parent_id,
                     }),
+                    &live_executions,
                 )?;
                 metadata["cleanup_status"] = serde_json::json!("already_removed");
                 metadata["cleanup_reason"] = serde_json::json!("worktree_path_missing");
@@ -373,93 +407,91 @@ impl RuntimeHandle {
         Ok(cleanup)
     }
 
+    fn ensure_task_worktree_authority_and_child_tasks_on(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        binding: &TaskWorktreeSettlementBinding,
+        generation: &TaskWorktreeGeneration,
+        root: &ExecutionRootEntry,
+    ) -> Result<()> {
+        let registration = root
+            .worktree
+            .as_ref()
+            .context("missing task worktree registration")?;
+        let parent_is_registrar = generation.matches_parent_registrar(
+            registration,
+            (&binding.parent_id, binding.parent_incarnation),
+        );
+        let required_registrar = if parent_is_registrar {
+            binding.parent_id.as_str()
+        } else {
+            binding.child_id.as_str()
+        };
+        anyhow::ensure!(
+            registration
+                .authorized_agent_ids
+                .iter()
+                .any(|id| id == required_registrar)
+                && registration.authorized_agent_ids.iter().all(|id| {
+                    id == &binding.child_id || (parent_is_registrar && id == &binding.parent_id)
+                }),
+            "task worktree authorization is revoked or shared with another agent"
+        );
+        let parent_state =
+            crate::runtime_db::repositories::projected_agent_state_on(tx, &binding.parent_id)?
+                .context("task worktree parent state disappeared")?;
+        anyhow::ensure!(
+            parent_state
+                .attached_workspaces
+                .iter()
+                .any(|ws| ws == &root.workspace_id),
+            "task worktree parent workspace access was revoked"
+        );
+        let child_has_live_task: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM tasks
+                WHERE task_id != ?1
+                  AND owner_agent_id = ?2
+                  AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+            )",
+            rusqlite::params![binding.task_id, binding.child_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !child_has_live_task,
+            "drained child still has another nonterminal task"
+        );
+        Ok(())
+    }
+
     fn ensure_task_worktree_has_no_competing_reference(
         &self,
         binding: &TaskWorktreeSettlementBinding,
         generation: &TaskWorktreeGeneration,
         root: &ExecutionRootEntry,
     ) -> Result<()> {
-        let db = &self.inner.runtime_db;
-        let path = root.filesystem_path.as_path();
-        let root_id = root.execution_root_id.as_str();
-        let registration = root
-            .worktree
-            .as_ref()
-            .context("missing task worktree registration")?;
-        // The parent is the registrar of a registry-backed checkout, not a
-        // competing user. Its live projections and tasks still block cleanup.
-        let parent_is_registrar = generation.matches_parent_registrar(
-            registration,
-            (&binding.parent_id, binding.parent_incarnation),
-        );
-        anyhow::ensure!(
-            registration
-                .authorized_agent_ids
-                .iter()
-                .all(|id| id == &binding.child_id
-                    || (parent_is_registrar && id == &binding.parent_id)),
-            "task worktree is shared with another agent"
-        );
-        let points_inside = |candidate: &Path| {
-            candidate.starts_with(path)
-                || std::fs::canonicalize(candidate).is_ok_and(|actual| actual.starts_with(path))
+        use super::workspace::{
+            check_worktree_real_references_on, WorktreeCleanupAllowance, WorktreeCleanupChildDetach,
         };
-        let current_root = db
-            .execution_root_entries()
-            .get(root_id)?
-            .context("task worktree registration missing")?;
-        anyhow::ensure!(current_root == *root, "task worktree registration changed");
-        for other in db.execution_root_entries().latest_all_file_roots()? {
-            if other.execution_root_id != root_id && !other.removed {
-                anyhow::ensure!(
-                    !points_inside(&other.filesystem_path),
-                    "competing execution root references the task worktree"
-                );
-            }
-        }
-        for state in db.agent_states().latest_all()? {
-            let Some(projection) = state.active_workspace_entry else {
-                continue;
-            };
-            if state.id != binding.child_id {
-                anyhow::ensure!(
-                    projection.execution_root_id != root_id
-                        && !points_inside(&projection.execution_root)
-                        && !points_inside(&projection.cwd),
-                    "another agent still references the task worktree"
-                );
-            }
-        }
-        for task in db.tasks().live_other_than(&binding.task_id)? {
-            anyhow::ensure!(
-                task.agent_id != binding.child_id
-                    && !task.detail.as_ref().is_some_and(|detail| references_root(
-                        detail,
-                        root_id,
-                        &points_inside
-                    )),
-                "another live task still references the task worktree"
-            );
-        }
-        Ok(())
-    }
-}
-
-fn references_root(
-    detail: &serde_json::Value,
-    root_id: &str,
-    points_inside: &impl Fn(&Path) -> bool,
-) -> bool {
-    match detail {
-        serde_json::Value::Object(fields) => fields
-            .values()
-            .any(|value| references_root(value, root_id, points_inside)),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .any(|value| references_root(value, root_id, points_inside)),
-        serde_json::Value::String(value) => {
-            value == root_id || (Path::new(value).is_absolute() && points_inside(Path::new(value)))
-        }
-        _ => false,
+        let live_executions = self
+            .inner
+            .host_bridge
+            .as_ref()
+            .map(|host| host.live_execution_observations())
+            .transpose()?
+            .unwrap_or_default();
+        let allowance = WorktreeCleanupAllowance::FinishingTask {
+            task_id: &binding.task_id,
+            owner_agent_id: &binding.parent_id,
+            owner_incarnation: Some(binding.parent_incarnation),
+            expected_generation_token: generation.registration_token(),
+            allow_child_projection_before_detach: None,
+            drained_aborted_child: None,
+        };
+        self.inner.runtime_db.transaction(|tx| {
+            self.ensure_task_worktree_authority_and_child_tasks_on(tx, binding, generation, root)?;
+            check_worktree_real_references_on(tx, root, &live_executions, allowance)?;
+            Ok(())
+        })
     }
 }

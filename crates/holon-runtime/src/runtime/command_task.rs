@@ -131,6 +131,7 @@ pub(super) struct ResolvedCommandTask {
     execution: ExecutionSnapshot,
     env: Vec<(String, String)>,
     output_policy: CommandTaskOutputPolicy,
+    _checkout_execution: Option<crate::host_registry::CheckoutExecutionGuard>,
     #[cfg(test)]
     output_open_errno: Option<i32>,
 }
@@ -978,12 +979,15 @@ impl RuntimeHandle {
             .transpose()?
             .unwrap_or_else(|| view.cwd().to_path_buf());
 
-        self.ensure_project_execution_root_available(
-            spec.workdir.as_deref(),
-            Some(&workdir),
-            false,
-        )
-        .await?;
+        let _checkout_execution = self
+            .admit_project_execution_root(
+                spec.workdir.as_deref(),
+                Some(&workdir),
+                false,
+                "command_task",
+                crate::system::WorkspaceUsageIntent::Write,
+            )
+            .await?;
 
         // Fail early with a clear error if the workdir does not exist.
         // Without this check, the error surfaces later as a generic
@@ -1087,6 +1091,7 @@ impl RuntimeHandle {
             execution: execution_snapshot,
             env,
             output_policy: self.inner.config_snapshot.load().command_task_output_policy,
+            _checkout_execution,
             #[cfg(test)]
             output_open_errno: None,
         })

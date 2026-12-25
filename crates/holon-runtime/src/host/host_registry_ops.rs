@@ -126,6 +126,11 @@ impl RuntimeHost {
             .acquire_workspace_reconciliation_lease(execution_root_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn registry_for_test(&self) -> &crate::host_registry::RuntimeRegistry {
+        &self.inner.registry
+    }
+
     pub fn ensure_workspace_entry(&self, workspace_anchor: PathBuf) -> Result<WorkspaceEntry> {
         self.inner.registry.ensure_workspace_entry(workspace_anchor)
     }

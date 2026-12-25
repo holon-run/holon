@@ -936,6 +936,47 @@ impl<'a> WorktreeCleanupTask<'a> {
             ),
         }
     }
+
+    pub(crate) fn real_reference_allowance(
+        self,
+        root: &'a ExecutionRootEntry,
+        allow_child_projection_before_detach: Option<
+            crate::runtime::workspace::WorktreeCleanupChildDetach<'a>,
+        >,
+    ) -> crate::runtime::workspace::WorktreeCleanupAllowance<'a> {
+        let expected_generation_token = root
+            .worktree
+            .as_ref()
+            .and_then(|w| w.generation.as_ref())
+            .map(|g| g.token.as_str());
+        match self {
+            Self::Completion { task_id, owner } => {
+                crate::runtime::workspace::WorktreeCleanupAllowance::FinishingTask {
+                    task_id,
+                    owner_agent_id: owner,
+                    owner_incarnation: None,
+                    expected_generation_token,
+                    allow_child_projection_before_detach,
+                    drained_aborted_child: None,
+                }
+            }
+            Self::OriginalStop { record, .. } => {
+                crate::runtime::workspace::WorktreeCleanupAllowance::FinishingTask {
+                    task_id: &record.intent.task.key.id,
+                    owner_agent_id: &record.intent.task.scope.agent_id,
+                    owner_incarnation: Some(record.intent.task.scope.identity_incarnation),
+                    expected_generation_token,
+                    allow_child_projection_before_detach,
+                    drained_aborted_child: record.intent.child.as_ref().map(|child| {
+                        (
+                            child.scope.agent_id.as_str(),
+                            child.scope.identity_incarnation,
+                        )
+                    }),
+                }
+            }
+        }
+    }
 }
 
 impl ExecutionRootEntryRepository<'_> {
@@ -953,12 +994,19 @@ impl ExecutionRootEntryRepository<'_> {
 
     /// A fresh explicit request supersedes any interrupted attempt. Its
     /// nonce cannot satisfy the generation check for historical cleanup.
-    pub(crate) fn begin_explicit_worktree_removal(
+    pub(crate) fn begin_explicit_worktree_removal_with_real_references(
         &self,
         expected: &ExecutionRootEntry,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        allowance: crate::runtime::workspace::WorktreeCleanupAllowance<'_>,
     ) -> Result<ExecutionRootEntry> {
         self.db.write_workspace_context(|tx, ready| {
-            Self::require_retirable_on(tx, expected, None)?;
+            crate::runtime::workspace::check_worktree_real_references_on(
+                tx,
+                expected,
+                live_executions,
+                allowance,
+            )?;
             let mut record = expected.clone();
             record
                 .worktree
@@ -966,6 +1014,58 @@ impl ExecutionRootEntryRepository<'_> {
                 .context("missing worktree metadata")?
                 .removal_intent = Some(format!("explicit:{}", uuid::Uuid::new_v4()));
             let previous = upsert_execution_root_entry_tx(tx, &record)?;
+            let change = ready
+                .then(|| {
+                    WorkspaceContextChange::roots(tx, &record.workspace_id, previous.as_deref())
+                })
+                .transpose()?;
+            Ok((record, change))
+        })
+    }
+
+    /// Begin removal using `#5840`'s shared real-reference check (no reliance
+    /// on legacy `workspace_occupancies`).
+    pub(crate) fn begin_worktree_removal_with_task_real_references(
+        &self,
+        expected: &ExecutionRootEntry,
+        deletion_job: bool,
+        finishing_task: Option<WorktreeCleanupTask<'_>>,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+    ) -> Result<ExecutionRootEntry> {
+        self.db.write_workspace_context(|tx, ready| {
+            Self::require_task_cleanup_authority(tx, expected, finishing_task)?;
+            let allowance = finishing_task.map_or(
+                crate::runtime::workspace::WorktreeCleanupAllowance::None,
+                |task| task.real_reference_allowance(expected, None),
+            );
+            crate::runtime::workspace::check_worktree_real_references_on(
+                tx,
+                expected,
+                live_executions,
+                allowance,
+            )?;
+            let mut record = expected.clone();
+            let worktree = record
+                .worktree
+                .as_mut()
+                .context("missing worktree metadata")?;
+            let token = &worktree
+                .generation
+                .as_ref()
+                .context("unknown worktree generation")?
+                .token;
+            match worktree.removal_intent.as_ref() {
+                Some(intent) => {
+                    anyhow::ensure!(intent == token, "removal intent generation mismatch");
+                    return Ok((record, None));
+                }
+                None => worktree.removal_intent = Some(token.clone()),
+            }
+            let previous = if deletion_job {
+                upsert_execution_root_entry_unchecked_tx(tx, &record)?
+            } else {
+                upsert_execution_root_entry_tx(tx, &record)?
+            };
             let change = ready
                 .then(|| {
                     WorkspaceContextChange::roots(tx, &record.workspace_id, previous.as_deref())
@@ -1023,77 +1123,87 @@ impl ExecutionRootEntryRepository<'_> {
             .with_read(|connection| Self::require_retirable_on(&connection, expected, None))
     }
 
-    /// Pre-switch retirement check for explicit `RemoveWorktree`. Blocks on
-    /// active tasks, other agents' projections/sessions, and any occupancy
-    /// outside the caller's own active projection before switching `return_to`.
-    pub(crate) fn check_worktree_retirable_before_switch(
+    pub(crate) fn check_worktree_real_references(
         &self,
         expected: &ExecutionRootEntry,
-        active_holder: Option<(&str, Option<&str>)>,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        allowance: crate::runtime::workspace::WorktreeCleanupAllowance<'_>,
     ) -> Result<()> {
         self.db.with_read(|connection| {
-            let current = Self::get_on(&connection, &expected.execution_root_id)?;
-            anyhow::ensure!(
-                current.as_ref() == Some(expected) && expected.removed_at.is_none(),
-                "execution root registration changed during cleanup"
-            );
-            let Some((caller_agent_id, active_occupancy_id)) = active_holder else {
-                return Self::require_retirable_on(&connection, expected, None);
-            };
-            let path = expected
-                .filesystem_path
-                .to_str()
-                .context("non-UTF-8 worktree path")?;
-            let blocked: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
-                     WHERE execution_root_id = ?1 AND released_at IS NULL
-                       AND (?3 IS NULL OR occupancy_id != ?3))
-                  OR EXISTS(SELECT 1 FROM agent_states
-                     WHERE agent_id != ?4
-                       AND (json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
-                        OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2
-                        OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
-                        OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1))
-                  OR EXISTS(SELECT 1 FROM tasks
-                     WHERE status NOT IN ('completed','failed','cancelled')
-                       AND (
-                         json_extract(payload_json, '$.detail.execution_root_id') = ?1
-                         OR json_extract(payload_json, '$.detail.workdir') = ?2
-                         OR instr(json_extract(payload_json, '$.detail.workdir'), ?2 || '/') = 1
-                         OR json_extract(payload_json, '$.detail.worktree.registration.execution_root_id') = ?1
-                         OR json_extract(payload_json, '$.detail.worktree.worktree_path') = ?2
-                         OR instr(json_extract(payload_json, '$.detail.worktree.worktree_path'), ?2 || '/') = 1
-                       ))",
-                params![
-                    expected.execution_root_id,
-                    path,
-                    active_occupancy_id,
-                    caller_agent_id,
-                ],
-                |row| row.get(0),
+            crate::runtime::workspace::check_worktree_real_references_on(
+                &connection,
+                expected,
+                live_executions,
+                allowance,
             )?;
-            anyhow::ensure!(
-                !blocked,
-                "execution root still has a live projection, task or occupancy"
-            );
             Ok(())
         })
     }
 
-    pub(crate) fn handoff_original_stop_with_occupancy(
+    pub(crate) fn handoff_original_stop_real_references(
         &self,
         root: &ExecutionRootEntry,
         record: &super::task_stop::TaskStopRecord,
         exit: &crate::host::TaskStopWorktreeProducerExit,
-        expected: &WorkspaceOccupancyRecord,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
     ) -> Result<()> {
+        let task = WorktreeCleanupTask::OriginalStop { record, exit };
         self.db.transaction(|tx| {
-            super::task_stop::detach_original_stop_projection_tx(tx, record, exit, root, expected)?;
-            Self::require_retirable_on(
+            super::task_stop::detach_original_stop_projection_tx(
+                tx,
+                record,
+                exit,
+                root,
+                |tx, allow_child| {
+                    crate::runtime::workspace::check_worktree_real_references_on(
+                        tx,
+                        root,
+                        live_executions,
+                        task.real_reference_allowance(root, allow_child),
+                    )?;
+                    Ok(())
+                },
+            )?;
+            crate::runtime::workspace::check_worktree_real_references_on(
                 tx,
                 root,
-                Some(WorktreeCleanupTask::OriginalStop { record, exit }.key()),
-            )
+                live_executions,
+                task.real_reference_allowance(root, None),
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn archive_worktree_if_current_with_real_references(
+        &self,
+        expected: &ExecutionRootEntry,
+        finishing_task: Option<WorktreeCleanupTask<'_>>,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        explicit_allowance: Option<crate::runtime::workspace::WorktreeCleanupAllowance<'_>>,
+    ) -> Result<()> {
+        self.db.write_workspace_context(|tx, ready| {
+            Self::require_task_cleanup_authority(tx, expected, finishing_task)?;
+            let allowance = explicit_allowance.unwrap_or_else(|| {
+                finishing_task.map_or(
+                    crate::runtime::workspace::WorktreeCleanupAllowance::None,
+                    |task| task.real_reference_allowance(expected, None),
+                )
+            });
+            crate::runtime::workspace::check_worktree_real_references_on(
+                tx,
+                expected,
+                live_executions,
+                allowance,
+            )?;
+            let mut archived = expected.clone();
+            archived.removed_at = Some(Utc::now());
+            let previous = upsert_execution_root_entry_tx(tx, &archived)?;
+            let change = ready
+                .then(|| {
+                    WorkspaceContextChange::roots(tx, &archived.workspace_id, previous.as_deref())
+                })
+                .transpose()?;
+            Ok(((), change))
         })
     }
 
@@ -1231,7 +1341,7 @@ impl ExecutionRootEntryRepository<'_> {
             .read_for_preparation(|tx| Self::get_on(tx, execution_root_id))
     }
 
-    pub(super) fn get_on(
+    pub(crate) fn get_on(
         connection: &Connection,
         execution_root_id: &str,
     ) -> Result<Option<ExecutionRootEntry>> {
@@ -9309,7 +9419,7 @@ pub(crate) fn timer_updated_at(record: &TimerRecord) -> DateTime<Utc> {
         .unwrap_or(record.created_at)
 }
 
-pub(super) fn projected_agent_state_on(
+pub(crate) fn projected_agent_state_on(
     connection: &Connection,
     agent_id: &str,
 ) -> Result<Option<AgentState>> {
