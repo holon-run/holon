@@ -24,7 +24,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use crate::{
@@ -2037,6 +2037,16 @@ impl WorktreeCleanupSelfTurn<'_> {
     }
 }
 
+/// Exact child references that an in-progress handoff transaction is about to
+/// detach atomically while holding the real-checkout cleanup lease.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorktreeCleanupChildDetach<'a> {
+    pub agent_id: &'a str,
+    pub incarnation: u64,
+    pub allow_active_selection: bool,
+    pub allow_legacy_session_path: Option<&'a Path>,
+}
+
 /// Narrow, explicit exemptions allowed when evaluating `#5840`'s internal
 /// `WorkspaceUsageView` for cleanup or handoff safety.
 #[derive(Debug, Clone, Copy)]
@@ -2056,8 +2066,15 @@ pub(crate) enum WorktreeCleanupAllowance<'a> {
         owner_incarnation: Option<u64>,
         expected_generation_token: Option<&'a str>,
         /// Before atomic handoff detaches the drained child, allow ONLY that
-        /// exact child incarnation's active selection / matching legacy session.
-        allow_child_projection_before_detach: Option<(&'a str, u64, &'a Path)>,
+        /// exact child incarnation's active selection / matching legacy session
+        /// being detached in this transaction.
+        allow_child_projection_before_detach: Option<WorktreeCleanupChildDetach<'a>>,
+        /// Only for `OriginalStop` after `require_original_stop_worktree_cleanup_tx`
+        /// verified `TaskStopWorktreeProducerExit` proving the tombstoned child
+        /// incarnation's runtime fleet and OS process groups have exited.
+        /// Never exempts `LiveObservation`, `ExecutionExitUnknown`, or
+        /// `DurablePendingTool`.
+        drained_aborted_child: Option<(&'a str, u64)>,
     },
 }
 
@@ -2139,6 +2156,64 @@ pub(crate) fn check_worktree_real_references_on(
         _ => false,
     };
 
+    let verified_drained_aborted_child = match allowance {
+        WorktreeCleanupAllowance::FinishingTask {
+            drained_aborted_child: Some((child_id, child_incarnation)),
+            ..
+        } => {
+            let is_deleted_same_incarnation: bool = connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM agent_identities
+                    WHERE agent_id = ?1
+                      AND status = 'deleted'
+                      AND COALESCE(json_extract(payload_json, '$.incarnation'), 1) = ?2
+                )",
+                params![child_id, child_incarnation],
+                |row| row.get(0),
+            )?;
+            let current_run_id: Option<String> = if is_deleted_same_incarnation {
+                connection
+                    .query_row(
+                        "SELECT current_run_id FROM agent_states WHERE agent_id = ?1",
+                        [child_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten()
+            } else {
+                None
+            };
+            is_deleted_same_incarnation.then_some((child_id, child_incarnation, current_run_id))
+        }
+        _ => None,
+    };
+
+    let allows_aborted_child_durable_exec = |holder_agent_id: &str,
+                                             holder_incarnation: Option<u64>,
+                                             execution_id: &str,
+                                             source: WorkspaceExecutionSource|
+     -> bool {
+        let Some((child_id, child_incarnation, current_run_id)) =
+            verified_drained_aborted_child.as_ref()
+        else {
+            return false;
+        };
+        if holder_agent_id != *child_id {
+            return false;
+        }
+        match source {
+            WorkspaceExecutionSource::DurableRun => {
+                current_run_id.as_deref() == Some(execution_id)
+                    && holder_incarnation.is_none_or(|inc| inc == *child_incarnation)
+            }
+            WorkspaceExecutionSource::DurableTurn | WorkspaceExecutionSource::DurableAttempt => {
+                holder_incarnation == Some(*child_incarnation)
+            }
+            WorkspaceExecutionSource::LiveObservation
+            | WorkspaceExecutionSource::DurablePendingTool => false,
+        }
+    };
+
     for uncertainty in &view.uncertainties {
         let allowed = match (allowance, uncertainty) {
             (
@@ -2159,10 +2234,24 @@ pub(crate) fn check_worktree_real_references_on(
                 *source,
             ),
             (
+                WorktreeCleanupAllowance::FinishingTask { .. },
+                WorkspaceUsageUncertainty::ExecutionAssociationUnknown {
+                    execution_id,
+                    source,
+                    holder_agent_id,
+                    holder_incarnation,
+                },
+            ) => allows_aborted_child_durable_exec(
+                holder_agent_id,
+                *holder_incarnation,
+                execution_id,
+                *source,
+            ),
+            (
                 WorktreeCleanupAllowance::FinishingTask {
                     task_id,
                     owner_agent_id,
-                    owner_incarnation: None,
+                    owner_incarnation,
                     ..
                 },
                 WorkspaceUsageUncertainty::HolderIncarnationUnknown {
@@ -2171,10 +2260,18 @@ pub(crate) fn check_worktree_real_references_on(
                     record_id,
                 },
             ) => {
-                exact_finishing_task_verified
+                (owner_incarnation.is_none()
+                    && exact_finishing_task_verified
                     && source == "tasks"
                     && holder_agent_id == owner_agent_id
-                    && record_id == task_id
+                    && record_id == task_id)
+                    || verified_drained_aborted_child.as_ref().is_some_and(
+                        |(child_id, _, current_run_id)| {
+                            source == "durable_execution"
+                                && holder_agent_id == *child_id
+                                && current_run_id.as_deref() == Some(record_id.as_str())
+                        },
+                    )
             }
             _ => false,
         };
@@ -2255,30 +2352,45 @@ pub(crate) fn check_worktree_real_references_on(
                         })
                 }
                 (
+                    WorktreeCleanupAllowance::FinishingTask { .. },
+                    WorkspaceUsageReason::InFlightExecution {
+                        execution_id,
+                        source,
+                        state: WorkspaceExecutionState::Running,
+                    },
+                ) => allows_aborted_child_durable_exec(
+                    &holder.holder.agent_id,
+                    holder.holder.incarnation,
+                    execution_id,
+                    *source,
+                ),
+                (
                     WorktreeCleanupAllowance::FinishingTask {
-                        allow_child_projection_before_detach: Some((child_id, child_inc, _)),
+                        allow_child_projection_before_detach: Some(child_detach),
                         ..
                     },
                     WorkspaceUsageReason::ActiveSelection {
                         execution_root_id, ..
                     },
                 ) => {
-                    holder.holder.agent_id == child_id
-                        && holder.holder.incarnation == Some(child_inc)
+                    child_detach.allow_active_selection
+                        && holder.holder.agent_id == child_detach.agent_id
+                        && holder.holder.incarnation == Some(child_detach.incarnation)
                         && execution_root_id == &expected.execution_root_id
                 }
                 (
                     WorktreeCleanupAllowance::FinishingTask {
-                        allow_child_projection_before_detach:
-                            Some((child_id, child_inc, expected_path)),
+                        allow_child_projection_before_detach: Some(child_detach),
                         ..
                     },
                     WorkspaceUsageReason::LegacyWorktreeSession { worktree_path },
-                ) => {
-                    holder.holder.agent_id == child_id
-                        && holder.holder.incarnation == Some(child_inc)
-                        && normalize_or_raw(worktree_path) == normalize_or_raw(expected_path)
-                }
+                ) => child_detach
+                    .allow_legacy_session_path
+                    .is_some_and(|expected_path| {
+                        holder.holder.agent_id == child_detach.agent_id
+                            && holder.holder.incarnation == Some(child_detach.incarnation)
+                            && normalize_or_raw(worktree_path) == normalize_or_raw(expected_path)
+                    }),
                 _ => false,
             };
             if !allowed {

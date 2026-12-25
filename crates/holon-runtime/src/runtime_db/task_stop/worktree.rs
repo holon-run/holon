@@ -1,7 +1,9 @@
 //! Qualified original association and execution facts for the held FS interval.
 use super::*;
 use crate::{
-    runtime::workspace::{effective_access_for_active_entry, path_matches_checkout},
+    runtime::workspace::{
+        effective_access_for_active_entry, path_matches_checkout, WorktreeCleanupChildDetach,
+    },
     runtime_db::{
         evidence::upsert_agent_state_at_tx, repositories::projected_agent_state_on, task_snapshot,
         task_worktree_settlement::release_matching_legacy_occupancy_on,
@@ -61,12 +63,15 @@ pub(crate) fn require_original_stop_worktree_cleanup_tx(
 /// The caller holds the real-checkout cleanup lease and runs `verify_real_references`
 /// inside the same SQLite transaction before committing any state change so any
 /// failure rolls back atomically with zero partial transfer.
-pub(crate) fn detach_original_stop_projection_tx(
+pub(crate) fn detach_original_stop_projection_tx<'a>(
     tx: &Transaction<'_>,
-    original: &TaskStopRecord,
+    original: &'a TaskStopRecord,
     exit: &crate::host::TaskStopWorktreeProducerExit,
-    root: &ExecutionRootEntry,
-    verify_real_references: impl FnOnce(&Transaction<'_>, Option<(&str, u64)>) -> Result<()>,
+    root: &'a ExecutionRootEntry,
+    verify_real_references: impl FnOnce(
+        &Transaction<'_>,
+        Option<WorktreeCleanupChildDetach<'a>>,
+    ) -> Result<()>,
 ) -> Result<()> {
     require_original_stop_worktree_cleanup_tx(tx, original, exit, root)?;
     let child = original
@@ -140,10 +145,14 @@ pub(crate) fn detach_original_stop_projection_tx(
         );
     }
 
-    let allow_child = (child_projection_matches || child_session_matches).then_some((
-        child.scope.agent_id.as_str(),
-        child.scope.identity_incarnation,
-    ));
+    let allow_child =
+        (child_projection_matches || child_session_matches).then_some(WorktreeCleanupChildDetach {
+            agent_id: child.scope.agent_id.as_str(),
+            incarnation: child.scope.identity_incarnation,
+            allow_active_selection: child_projection_matches,
+            allow_legacy_session_path: child_session_matches
+                .then_some(root.filesystem_path.as_path()),
+        });
     verify_real_references(tx, allow_child)?;
 
     if child_projection_matches || child_session_matches {

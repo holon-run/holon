@@ -185,21 +185,35 @@ impl TaskWorktreeSettlementRepository<'_> {
             );
             let mut state = projected_agent_state_on(tx, &binding.child_id)?
                 .context("task worktree handoff child state is missing")?;
-            ensure!(
-                state.id == binding.child_id
-                    && state.active_workspace_entry.as_ref() == expected_projection,
-                "task worktree handoff child projection changed"
-            );
-            if let Some(projection) = expected_projection {
-                ensure!(
-                    crate::runtime::workspace::effective_access_for_active_entry(
-                        &state.id,
-                        &state.attached_workspaces,
-                        Some(projection),
-                        None,
-                    ) == crate::system::WorkspaceEffectiveAccess::ReadWrite,
-                    "task worktree handoff child write access was revoked"
-                );
+            match expected_projection {
+                Some(projection) => {
+                    ensure!(
+                        state.id == binding.child_id
+                            && state.active_workspace_entry.as_ref() == Some(projection),
+                        "task worktree handoff child projection changed"
+                    );
+                    ensure!(
+                        crate::runtime::workspace::effective_access_for_active_entry(
+                            &state.id,
+                            &state.attached_workspaces,
+                            Some(projection),
+                            None,
+                        ) == crate::system::WorkspaceEffectiveAccess::ReadWrite,
+                        "task worktree handoff child write access was revoked"
+                    );
+                }
+                None => {
+                    ensure!(
+                        state.id == binding.child_id
+                            && state
+                                .active_workspace_entry
+                                .as_ref()
+                                .is_none_or(
+                                    |entry| entry.execution_root_id != binding.execution_root_id
+                                ),
+                        "task worktree handoff child projection changed"
+                    );
+                }
             }
             if let Some(session) = legacy_session {
                 ensure!(

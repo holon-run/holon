@@ -213,7 +213,9 @@ impl RuntimeHandle {
         use super::task_worktree_handoff::{
             validate_task_worktree_handoff, TaskWorktreeHandoff, TaskWorktreeHandoffSnapshot,
         };
-        use super::workspace::{check_worktree_real_references_on, WorktreeCleanupAllowance};
+        use super::workspace::{
+            check_worktree_real_references_on, WorktreeCleanupAllowance, WorktreeCleanupChildDetach,
+        };
         let host = self
             .inner
             .host_bridge
@@ -294,11 +296,16 @@ impl RuntimeHandle {
                     owner_agent_id: &binding.parent_id,
                     owner_incarnation: Some(binding.parent_incarnation),
                     expected_generation_token: generation.registration_token(),
-                    allow_child_projection_before_detach: Some((
-                        &binding.child_id,
-                        binding.child_incarnation,
-                        root.filesystem_path.as_path(),
-                    )),
+                    allow_child_projection_before_detach: (expected_projection.is_some()
+                        || legacy_session.is_some())
+                    .then_some(WorktreeCleanupChildDetach {
+                        agent_id: &binding.child_id,
+                        incarnation: binding.child_incarnation,
+                        allow_active_selection: expected_projection.is_some(),
+                        allow_legacy_session_path: legacy_session
+                            .map(|_| root.filesystem_path.as_path()),
+                    }),
+                    drained_aborted_child: None,
                 };
                 let check_in_tx = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                     self.ensure_task_worktree_authority_and_child_tasks_on(
@@ -463,7 +470,9 @@ impl RuntimeHandle {
         generation: &TaskWorktreeGeneration,
         root: &ExecutionRootEntry,
     ) -> Result<()> {
-        use super::workspace::{check_worktree_real_references_on, WorktreeCleanupAllowance};
+        use super::workspace::{
+            check_worktree_real_references_on, WorktreeCleanupAllowance, WorktreeCleanupChildDetach,
+        };
         let live_executions = self
             .inner
             .host_bridge
@@ -477,6 +486,7 @@ impl RuntimeHandle {
             owner_incarnation: Some(binding.parent_incarnation),
             expected_generation_token: generation.registration_token(),
             allow_child_projection_before_detach: None,
+            drained_aborted_child: None,
         };
         self.inner.runtime_db.transaction(|tx| {
             self.ensure_task_worktree_authority_and_child_tasks_on(tx, binding, generation, root)?;

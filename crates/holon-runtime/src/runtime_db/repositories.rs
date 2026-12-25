@@ -940,7 +940,9 @@ impl<'a> WorktreeCleanupTask<'a> {
     pub(crate) fn real_reference_allowance(
         self,
         root: &'a ExecutionRootEntry,
-        allow_child_projection_before_detach: Option<(&'a str, u64, &'a std::path::Path)>,
+        allow_child_projection_before_detach: Option<
+            crate::runtime::workspace::WorktreeCleanupChildDetach<'a>,
+        >,
     ) -> crate::runtime::workspace::WorktreeCleanupAllowance<'a> {
         let expected_generation_token = root
             .worktree
@@ -955,6 +957,7 @@ impl<'a> WorktreeCleanupTask<'a> {
                     owner_incarnation: None,
                     expected_generation_token,
                     allow_child_projection_before_detach,
+                    drained_aborted_child: None,
                 }
             }
             Self::OriginalStop { record, .. } => {
@@ -964,6 +967,12 @@ impl<'a> WorktreeCleanupTask<'a> {
                     owner_incarnation: Some(record.intent.task.scope.identity_incarnation),
                     expected_generation_token,
                     allow_child_projection_before_detach,
+                    drained_aborted_child: record.intent.child.as_ref().map(|child| {
+                        (
+                            child.scope.agent_id.as_str(),
+                            child.scope.identity_incarnation,
+                        )
+                    }),
                 }
             }
         }
@@ -1146,14 +1155,11 @@ impl ExecutionRootEntryRepository<'_> {
                 exit,
                 root,
                 |tx, allow_child| {
-                    let allow = allow_child.map(|(child_id, child_inc)| {
-                        (child_id, child_inc, root.filesystem_path.as_path())
-                    });
                     crate::runtime::workspace::check_worktree_real_references_on(
                         tx,
                         root,
                         live_executions,
-                        task.real_reference_allowance(root, allow),
+                        task.real_reference_allowance(root, allow_child),
                     )?;
                     Ok(())
                 },

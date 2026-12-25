@@ -253,7 +253,9 @@ fn handoff_rejects_wrong_task_incarnation_root_generation_and_revoked_access() {
 fn handoff_has_no_unprotected_gap_between_child_projection_and_cleanup_lease() -> Result<()> {
     use crate::config::AppConfig;
     use crate::host_registry::{CheckoutFenceTarget, RuntimeRegistry};
-    use crate::runtime::workspace::{check_worktree_real_references_on, WorktreeCleanupAllowance};
+    use crate::runtime::workspace::{
+        check_worktree_real_references_on, WorktreeCleanupAllowance, WorktreeCleanupChildDetach,
+    };
     use crate::runtime_db::{task_worktree_settlement::TaskWorktreeSettlementBinding, RuntimeDb};
     use crate::types::AgentState;
     use std::sync::{Arc, Barrier};
@@ -352,11 +354,13 @@ fn handoff_has_no_unprotected_gap_between_child_projection_and_cleanup_lease() -
                 owner_agent_id: &binding.parent_id,
                 owner_incarnation: Some(binding.parent_incarnation),
                 expected_generation_token: fx.generation.registration_token(),
-                allow_child_projection_before_detach: Some((
-                    &binding.child_id,
-                    binding.child_incarnation,
-                    fx.root.filesystem_path.as_path(),
-                )),
+                allow_child_projection_before_detach: Some(WorktreeCleanupChildDetach {
+                    agent_id: &binding.child_id,
+                    incarnation: binding.child_incarnation,
+                    allow_active_selection: true,
+                    allow_legacy_session_path: None,
+                }),
+                drained_aborted_child: None,
             };
             db.task_worktree_settlements().detach_child_projection(
                 &binding,
@@ -398,5 +402,152 @@ fn handoff_has_no_unprotected_gap_between_child_projection_and_cleanup_lease() -
             &alias_wt,
         ))
         .is_ok());
+    Ok(())
+}
+
+#[test]
+fn drained_aborted_child_only_exempts_tombstoned_same_incarnation_durable_loop_state() -> Result<()>
+{
+    use crate::runtime::workspace::{
+        check_worktree_real_references_on, WorkspaceExecutionObservation, WorkspaceExecutionState,
+        WorktreeCleanupAllowance,
+    };
+    use crate::runtime_db::temp_fixture::TempRuntimeDb;
+    use crate::types::AgentState;
+
+    let fixture = TempRuntimeDb::new()?;
+    let db = &fixture.db;
+    let mut fx = HandoffFixture::new();
+
+    let mut parent_identity = AgentIdentityRecord::new(
+        "parent_1",
+        AgentKind::Default,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    parent_identity.incarnation = 2;
+    db.agent_identities().upsert(&parent_identity)?;
+
+    // Child is Active at incarnation 3 with a residual open run + open turn
+    // (simulating an aborted mid-turn Stop before/after tombstone).
+    db.agent_identities().upsert(&fx.child_identity)?;
+    db.execution_root_entries().upsert(&fx.root)?;
+    db.tasks().upsert(&fx.parent_task)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE tasks SET identity_incarnation = ?2, task_publication_revision = 1 WHERE task_id = ?1",
+            rusqlite::params![&fx.parent_task.id, 2i64],
+        )?;
+        Ok(())
+    })?;
+
+    let mut child_state = AgentState::new("child_1");
+    child_state.attached_workspaces = fx.child_attached.clone();
+    child_state.active_workspace_entry = None;
+    child_state.current_run_id = Some("run_aborted_1".into());
+    db.agent_states().upsert_for_fixture(&child_state)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO turn_records (
+                turn_id, turn_index, agent_id, identity_incarnation, input_evidence_revision,
+                terminal_kind, created_at, payload_json
+             ) VALUES (?1, 1, ?2, ?3, 1, NULL, '2026-01-01T00:00:00Z', '{}')",
+            rusqlite::params!["turn_aborted_1", "child_1", 3i64],
+        )?;
+        Ok(())
+    })?;
+
+    let with_proof = WorktreeCleanupAllowance::FinishingTask {
+        task_id: &fx.parent_task.id,
+        owner_agent_id: "parent_1",
+        owner_incarnation: Some(2),
+        expected_generation_token: fx.generation.registration_token(),
+        allow_child_projection_before_detach: None,
+        drained_aborted_child: Some(("child_1", 3)),
+    };
+    let without_proof = WorktreeCleanupAllowance::FinishingTask {
+        task_id: &fx.parent_task.id,
+        owner_agent_id: "parent_1",
+        owner_incarnation: Some(2),
+        expected_generation_token: fx.generation.registration_token(),
+        allow_child_projection_before_detach: None,
+        drained_aborted_child: None,
+    };
+
+    // While child identity is still Active, even `drained_aborted_child` MUST fail.
+    assert!(db
+        .with_read(|conn| check_worktree_real_references_on(conn, &fx.root, &[], with_proof))
+        .is_err());
+
+    // Tombstone child at incarnation 3 (matching OriginalStop teardown).
+    fx.child_identity.status = AgentRegistryStatus::Deleted;
+    db.agent_identities().upsert(&fx.child_identity)?;
+
+    // Without the sealed OriginalStop proof, durable open run/turn MUST still block.
+    assert!(db
+        .with_read(|conn| check_worktree_real_references_on(conn, &fx.root, &[], without_proof))
+        .is_err());
+
+    // Wrong incarnation proof MUST still block.
+    let wrong_incarnation = WorktreeCleanupAllowance::FinishingTask {
+        task_id: &fx.parent_task.id,
+        owner_agent_id: "parent_1",
+        owner_incarnation: Some(2),
+        expected_generation_token: fx.generation.registration_token(),
+        allow_child_projection_before_detach: None,
+        drained_aborted_child: Some(("child_1", 4)),
+    };
+    assert!(db
+        .with_read(|conn| {
+            check_worktree_real_references_on(conn, &fx.root, &[], wrong_incarnation)
+        })
+        .is_err());
+
+    // Exact tombstoned incarnation proof allows residual aborted DurableRun/DurableTurn.
+    db.with_read(|conn| check_worktree_real_references_on(conn, &fx.root, &[], with_proof))?;
+
+    // Any LiveObservation for that child MUST still block even with the proof!
+    let live = vec![WorkspaceExecutionObservation {
+        execution_id: "exec_still_live".into(),
+        holder_agent_id: "child_1".into(),
+        holder_incarnation: Some(3),
+        workspace_id: Some(fx.root.workspace_id.clone()),
+        execution_root_id: Some(fx.root.execution_root_id.clone()),
+        root_generation: fx.generation.registration_token().map(str::to_owned),
+        execution_root_path: Some(fx.root.filesystem_path.clone()),
+        intent: None,
+        state: WorkspaceExecutionState::Running,
+    }];
+    assert!(db
+        .with_read(|conn| check_worktree_real_references_on(conn, &fx.root, &live, with_proof))
+        .is_err());
+
+    // Any DurablePendingTool for that child MUST still block even with the proof!
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO tool_executions (
+                evidence_id, agent_id, turn_id, created_at, kind, payload_json
+             ) VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', 'tool', ?4)",
+            rusqlite::params![
+                "tool_pending_1",
+                "child_1",
+                "turn_aborted_1",
+                serde_json::json!({
+                    "status": "pending",
+                    "call_binding": { "incarnation": 3 },
+                    "input": { "workdir": fx.root.filesystem_path },
+                })
+                .to_string(),
+            ],
+        )?;
+        Ok(())
+    })?;
+    assert!(db
+        .with_read(|conn| check_worktree_real_references_on(conn, &fx.root, &[], with_proof))
+        .is_err());
+
     Ok(())
 }

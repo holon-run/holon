@@ -30,7 +30,7 @@ pub(crate) use usage::{
     WorkspaceUsageDisplayReason, WorkspaceUsageDisplayView, WorkspaceUsageHolder,
     WorkspaceUsageHolderIdentity, WorkspaceUsageQuery, WorkspaceUsageReason,
     WorkspaceUsageUncertainty, WorkspaceUsageView, WorktreeCleanupAllowance,
-    WorktreeCleanupSelfTurn,
+    WorktreeCleanupChildDetach, WorktreeCleanupSelfTurn,
 };
 
 /// Resolve effective workspace access from the agent's current active binding
