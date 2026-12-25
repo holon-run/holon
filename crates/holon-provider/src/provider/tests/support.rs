@@ -6,6 +6,7 @@ use crate::config::{
 use axum::Router;
 use base64::Engine;
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -110,6 +111,17 @@ pub async fn spawn_test_server(router: Router) -> String {
         axum::serve(listener, router).await.unwrap();
     });
     format!("http://{}", addr)
+}
+
+/// Credential for a test whose server rejects an auxiliary route that the provider
+/// remembers process-wide, such as the `/responses/compact` unsupported-endpoint
+/// cache keyed by provider, URL, model and credential scope. Ephemeral test server
+/// ports are handed out again once an earlier server is gone, so a literal credential
+/// shared by two such tests lets one test's cached route skip the other test's first
+/// probe.
+pub fn unique_test_credential(label: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("{label}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 pub async fn spawn_raw_http_server_bytes_sequence(responses: Vec<Vec<u8>>) -> String {
