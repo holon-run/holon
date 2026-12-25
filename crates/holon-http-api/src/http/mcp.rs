@@ -77,6 +77,14 @@ fn mcp_error(error: McpHostError) -> (StatusCode, Json<Value>) {
                 HttpErrorEnvelope::new("mcp_dependency_launch_failed", message),
             ),
         },
+        McpHostError::UpstreamHttpStatus { status } => http_error(
+            StatusCode::BAD_GATEWAY,
+            HttpErrorEnvelope::new(
+                "connector_upstream_http_error",
+                format!("Upstream HTTP {status}"),
+            )
+            .extension("upstream_status", status),
+        ),
         ref err @ McpHostError::Client(_) => {
             let message = err.to_string();
             match err.client_error_kind() {
@@ -440,3 +448,6 @@ pub(super) async fn connector_sessions_restart(
         result,
     }))
 }
+
+#[cfg(test)]
+mod tests;

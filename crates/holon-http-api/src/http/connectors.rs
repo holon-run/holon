@@ -1635,6 +1635,7 @@ pub(super) fn connector_sync_error(connector_id: &str, error: &McpHostError) -> 
             }
         }
         McpHostError::Storage(_)
+        | McpHostError::UpstreamHttpStatus { .. }
         | McpHostError::AmbiguousSource { .. }
         | McpHostError::SourceConflict(_)
         | McpHostError::GrantDenied(_)

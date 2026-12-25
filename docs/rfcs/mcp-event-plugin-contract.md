@@ -10,6 +10,7 @@ issue:
   - 5582
   - 5609
   - 5632
+  - 5903
 ---
 
 # RFC: MCP Event Plugin Contract and UXC Embedded Host
@@ -633,6 +634,35 @@ ability to configure a local schema file. GraphQL calls require a grant for
 the named operation and accept structured variables, not raw selection
 overrides.
 Only MCP installations support inbox event subscriptions.
+
+#### OpenAPI tool invocation upstream HTTP error contract (`#5903`)
+
+For `openapi3` tool invocations (both direct-configured and package-installed),
+when `uxc-client` returns `ClientError::Upstream { status: Some(300..=599), .. }`
+(including blocked `3xx` redirects under origin-bound transport, without
+following redirects), Holon preserves the failure channel (`Err`, outer HTTP
+`502` on `POST /api/control/agents/:id/connectors/:connector_id/tools/call`,
+not the `is_error` tool-result channel) and emits a dedicated error category
+carrying only the numeric `u16` status:
+
+```json
+{"ok":false,"code":"connector_upstream_http_error","error":"Upstream HTTP 500","upstream_status":500}
+```
+
+- `upstream_status` is a top-level JSON integer, and `error` contains only the
+  sanitized `"Upstream HTTP <code>"` string. The CLI exits non-zero and prints
+  the outer `HTTP 502`, `"Upstream HTTP <code>"`, and
+  `[connector_upstream_http_error]`.
+- The no-body-leak boundary remains strict: upstream response bodies, API
+  business `code` fields, headers, credentials, upstream URLs, caller inputs,
+  and raw transport diagnostics are never forwarded, and a response body's
+  `code` field never overrides HTTP status classification.
+- Discovery, success responses, GraphQL, JSON-RPC, genuine MCP transport
+  failures (`502 mcp_transport_error`, no `upstream_status`), statusless or
+  out-of-range upstream errors, and existing `Configuration`, `Authentication`,
+  `Timeout`, and `RateLimited` mappings are unchanged; Holon never infers
+  `401`/`403`, `408`/`504`, or `429` back into `upstream_status`, and never
+  adds retries or retryability hints.
 
 ---
 
