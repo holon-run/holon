@@ -24,7 +24,6 @@ pub(in crate::runtime_db) fn resident_is_current_tx(
             .required_keys
             .is_subset(&coverage.required_keys)
         && query.required_keys.is_subset(&coverage.required_keys)
-        && query.output_task_ids.is_empty()
         && query
             .reply_message_ids
             .iter()

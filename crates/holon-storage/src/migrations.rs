@@ -5401,7 +5401,7 @@ pub const QUEUE_INJECTION_REQUESTS_NAME: &str = "queue_injection_requests";
 /// turn the request targeted; attachment flips the derived state to
 /// `received` via the queue entry status.
 const QUEUE_INJECTION_REQUESTS: &str = r#"
-CREATE TABLE queue_injection_requests (
+CREATE TABLE IF NOT EXISTS queue_injection_requests (
     agent_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
