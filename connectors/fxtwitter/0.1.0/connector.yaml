@@ -1,0 +1,15 @@
+formatVersion: 1
+id: fxtwitter
+version: 0.1.0
+name: FxTwitter
+summary: Read-only X/Twitter posts, threads, conversations, profiles, and trends via the public FxTwitter (FxEmbed) API, no authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.fxtwitter.com
+apiSchema: openapi.yaml
+auth:
+  type: none
+requires:
+  capabilities:
+    - http
+    - openapi3

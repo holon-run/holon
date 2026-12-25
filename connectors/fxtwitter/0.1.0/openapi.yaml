@@ -1,0 +1,362 @@
+openapi: 3.0.3
+info:
+  title: FxTwitter API (Curated Read-Only Surface)
+  version: 2.0.0
+  description: 'Curated subset of the public FxTwitter API v2 (FxEmbed). Read-only X/Twitter posts, threads, conversations, profiles, and trends. No authentication; JSON responses carry a code field mirroring the HTTP status.'
+servers:
+  - url: https://api.fxtwitter.com
+paths:
+  /2/status/{id}:
+    get:
+      operationId: getPost
+      summary: Get a post by snowflake ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 'Post snowflake ID (numeric string)'
+          schema:
+            type: string
+        - name: lang
+          in: query
+          required: false
+          description: 'Target language (ISO 639-1 or 639-5, e.g. en, es, zh-cn) for inline X translations when available'
+          schema:
+            type: string
+        - name: about_account
+          in: query
+          required: false
+          description: 'If truthy, include about_account stats on the author when available'
+          schema:
+            type: string
+        - name: captions
+          in: query
+          required: false
+          description: 'If truthy, add caption tracks (WebVTT) to videos; costs extra upstream requests'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Post payload; the JSON body carries a code field mirroring the HTTP status'
+  /2/status/{id}/reposts:
+    get:
+      operationId: listPostReposts
+      summary: List accounts that reposted a post
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 'Post snowflake ID (numeric string)'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Page size (default 20)'
+          schema:
+            type: integer
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Reposter list plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/thread/{id}:
+    get:
+      operationId: getThread
+      summary: Get a thread unrolled into an ordered list of posts
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 'Post snowflake ID (numeric string)'
+          schema:
+            type: string
+        - name: lang
+          in: query
+          required: false
+          description: 'Target language (ISO 639-1 or 639-5, e.g. en, es, zh-cn) for inline X translations when available'
+          schema:
+            type: string
+        - name: about_account
+          in: query
+          required: false
+          description: 'If truthy, include about_account stats on the author when available'
+          schema:
+            type: string
+        - name: captions
+          in: query
+          required: false
+          description: 'If truthy, add caption tracks (WebVTT) to videos; costs extra upstream requests'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Unrolled thread; the JSON body carries a code field mirroring the HTTP status'
+  /2/conversation/{id}:
+    get:
+      operationId: getConversation
+      summary: Get a thread plus ranked replies
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 'Post snowflake ID (numeric string)'
+          schema:
+            type: string
+        - name: ranking_mode
+          in: query
+          required: false
+          description: 'How replies are ranked (default: likes)'
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+        - name: lang
+          in: query
+          required: false
+          description: 'Target language (ISO 639-1 or 639-5, e.g. en, es, zh-cn) for inline X translations when available'
+          schema:
+            type: string
+        - name: about_account
+          in: query
+          required: false
+          description: 'If truthy, include about_account stats on the author when available'
+          schema:
+            type: string
+        - name: captions
+          in: query
+          required: false
+          description: 'If truthy, add caption tracks (WebVTT) to videos; costs extra upstream requests'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Thread and replies plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}:
+    get:
+      operationId: getUserProfile
+      summary: Get a user profile
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+        - name: about_account
+          in: query
+          required: false
+          description: 'If truthy, include about_account stats when available'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Profile payload; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}/about:
+    get:
+      operationId: getProfileAbout
+      summary: Get About Account stats for a user
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'About Account stats; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}/articles:
+    get:
+      operationId: listProfileArticles
+      summary: List a user's X Articles
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Page size (default 20)'
+          schema:
+            type: integer
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+        - name: lang
+          in: query
+          required: false
+          description: 'Target language (ISO 639-1 or 639-5, e.g. en, es, zh-cn) for inline X translations when available'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Article list plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}/followers:
+    get:
+      operationId: listProfileFollowers
+      summary: List a user's followers
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Page size (default 20)'
+          schema:
+            type: integer
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Follower list plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}/following:
+    get:
+      operationId: listProfileFollowing
+      summary: List accounts a user follows
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Page size (default 20)'
+          schema:
+            type: integer
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Following list plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}/media:
+    get:
+      operationId: listProfileMedia
+      summary: List a user's posts that carry media
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Page size (default 20)'
+          schema:
+            type: integer
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+        - name: lang
+          in: query
+          required: false
+          description: 'Target language (ISO 639-1 or 639-5, e.g. en, es, zh-cn) for inline X translations when available'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Media post list plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/profile/{handle}/statuses:
+    get:
+      operationId: listProfileStatuses
+      summary: List a user's posts
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: 'Username without @, or numeric user id as id:<rest_id> (e.g. id:783214); case-insensitive'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Page size (default 20)'
+          schema:
+            type: integer
+        - name: cursor
+          in: query
+          required: false
+          description: 'Pagination cursor from a prior response'
+          schema:
+            type: string
+        - name: since
+          in: query
+          required: false
+          description: 'Unix timestamp in seconds (or milliseconds if at least 1e12); without cursor, 204 when no post is strictly newer'
+          schema:
+            type: number
+        - name: with_replies
+          in: query
+          required: false
+          description: 'If truthy, include replies using an alternate upstream timeline'
+          schema:
+            type: string
+        - name: groupthreads
+          in: query
+          required: false
+          description: 'If truthy, return results as a mix of status and thread entries'
+          schema:
+            type: string
+        - name: lang
+          in: query
+          required: false
+          description: 'Target language (ISO 639-1 or 639-5, e.g. en, es, zh-cn) for inline X translations when available'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Status list plus cursor; the JSON body carries a code field mirroring the HTTP status'
+  /2/trends:
+    get:
+      operationId: getTrendingTopics
+      summary: Get current trending topics
+      parameters:
+        - name: type
+          in: query
+          required: false
+          description: 'Explore timeline kind; supported value: trending'
+          schema:
+            type: string
+        - name: count
+          in: query
+          required: false
+          description: 'Number of trends (default 20, max 50)'
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 'Trending topic list; the JSON body carries a code field mirroring the HTTP status'
