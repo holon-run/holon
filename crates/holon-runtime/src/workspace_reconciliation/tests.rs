@@ -1087,6 +1087,10 @@ async fn external_git_remove_and_rm_prune_archive_with_5841_protection_and_resta
     use std::sync::Arc;
 
     let home = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )?;
     let open_host = || -> Result<RuntimeHost> {
         let mut config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
         config.user_home_dir = None;
