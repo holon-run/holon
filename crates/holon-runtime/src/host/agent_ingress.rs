@@ -49,12 +49,21 @@ impl RuntimeHost {
         agent_id: &str,
     ) -> std::result::Result<RuntimeHandle, PublicAgentError> {
         let identity = self.active_agent_identity(agent_id)?;
-        self.get_active_agent_for_message_ingress(
+        // Durable admission only (#4988): a POST /prompt receipt is issued
+        // once the message and its recoverable scheduling intent are
+        // committed. The receipt therefore must not wait for agent
+        // activation bootstrap or the provider; the activated runtime task
+        // settles bootstrap failures (including quarantine fencing) in the
+        // background while the queued message remains recoverable.
+        self.ensure_agent_not_stopped(agent_id)?;
+        self.activate_agent_observed_for_incarnation(
             agent_id,
             RuntimeActivationReason::OperatorControl,
-            identity.incarnation,
+            None,
+            Some(identity.incarnation),
         )
         .await
+        .map_err(Self::public_activation_error)
     }
 
     async fn get_active_agent_for_message_ingress(
@@ -63,6 +72,22 @@ impl RuntimeHost {
         reason: RuntimeActivationReason,
         incarnation: u64,
     ) -> std::result::Result<RuntimeHandle, PublicAgentError> {
+        self.ensure_agent_not_stopped(agent_id)?;
+        let runtime = self
+            .activate_agent_observed_for_incarnation(agent_id, reason, None, Some(incarnation))
+            .await
+            .map_err(Self::public_activation_error)?;
+        let instance_incarnation = runtime.instance_incarnation();
+        self.await_bootstrap_isolating_local_failure(&runtime, agent_id, instance_incarnation)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        Ok(runtime)
+    }
+
+    fn ensure_agent_not_stopped(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<(), PublicAgentError> {
         let state = self
             .agent_storage(agent_id)
             .map_err(PublicAgentError::Runtime)?
@@ -74,15 +99,7 @@ impl RuntimeHost {
                 agent_id: agent_id.to_string(),
             });
         }
-        let runtime = self
-            .activate_agent_observed_for_incarnation(agent_id, reason, None, Some(incarnation))
-            .await
-            .map_err(Self::public_activation_error)?;
-        let instance_incarnation = runtime.instance_incarnation();
-        self.await_bootstrap_isolating_local_failure(&runtime, agent_id, instance_incarnation)
-            .await
-            .map_err(PublicAgentError::Runtime)?;
-        Ok(runtime)
+        Ok(())
     }
 
     pub async fn control_public_agent(

@@ -370,7 +370,10 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 
 **`POST /api/control/agents/:id/prompt`** — 发送 operator 提示词
 
-发送一个以 `trusted_operator` 分类进入 agent 队列的 operator 消息。
+发送一个以 `trusted_operator` 分类进入 agent 队列的 operator 消息。`200` 回执在
+消息与其可恢复调度意图持久提交后立即返回，不等待激活、bootstrap 或 provider，
+受理不代表已执行：激活与回合处理异步继续，激活失败在后台收敛，入队消息保持
+可恢复。
 
 ```json
 { "text": "What is the current status?" }

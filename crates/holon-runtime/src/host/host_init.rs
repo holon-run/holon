@@ -515,6 +515,8 @@ impl RuntimeHost {
                 post_commit_fault_hooks: Mutex::new(BTreeMap::new()),
                 #[cfg(any(test, feature = "http-test-support"))]
                 post_commit_quarantine_fencing_faults: Mutex::new(BTreeMap::new()),
+                #[cfg(any(test, feature = "http-test-support"))]
+                runtime_bootstrap_hold_gates: Mutex::new(BTreeMap::new()),
                 bootstrap_provider_active: AtomicBool::new(bootstrap_provider_active),
                 bootstrap_ready_notify: Notify::new(),
                 runtimes: RwLock::new(HostRuntimeRegistry {

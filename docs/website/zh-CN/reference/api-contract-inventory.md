@@ -251,7 +251,7 @@ SSE 连接，而不是跨越隐藏的间隙继续；客户端从每个 agent 最
 
 | 方法 | 路径 | 请求体 | 成功响应 | 稳定性 | 备注 |
 |--------|------|--------------|------------------|-----------|-------|
-| `POST` | `/api/control/agents/:agent_id/prompt` | `{ text, client_request_id?, expected_incarnation?, work_item_id?, attachments? }` | `{ ok, agent_id, message_id, disposition? }` | 候选稳定 | 以 `interject` 优先级入队可信 operator 提示；按类型化提交事实区分未提交瞬态冲突（`409` 可重试）、前序可恢复对账（`503` 可重试）、已提交仅派生发布失败（`200` + 脱敏 `WARN`）与未知/不变量失败（`500` 不可盲重试）。 |
+| `POST` | `/api/control/agents/:agent_id/prompt` | `{ text, client_request_id?, expected_incarnation?, work_item_id?, attachments? }` | `{ ok, agent_id, message_id, disposition? }` | 候选稳定 | 以 `interject` 优先级入队可信 operator 提示；按类型化提交事实区分未提交瞬态冲突（`409` 可重试）、前序可恢复对账（`503` 可重试）、已提交仅派生发布失败（`200` + 脱敏 `WARN`）与未知/不变量失败（`500` 不可盲重试）。`200` 回执在持久受理后立即返回，受理不代表已执行（激活与 bootstrap 异步继续）。 |
 | `POST` | `/api/control/agents/:agent_id/wake` | `{ reason, source?, correlation_id?, causation_id? }` | `{ ok, agent_id, disposition }` | 候选稳定 | 空 `reason` 会被拒绝。不会启动已停止的 agent。 |
 | `POST` | `/api/control/agents/:agent_id/control` | `{ action, authority_class? }`；`action` 为 `start` 或 `stop`。 | `{ ok }` | 候选稳定 | `authority_class` 当前仅为审计/来源元数据。 |
 | `POST` | `/api/control/agents/:agent_id/current-run/abort` | `{ run_id?, mode?, authority_class? }` | `{ ok, aborted, agent_id, run_id, mode, admission_context, provided_trust }` | 候选稳定 | `mode` 默认为 `stop_after_abort`；接受已废弃别名 `pause_after_abort`。 |

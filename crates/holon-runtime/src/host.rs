@@ -565,6 +565,8 @@ pub(crate) struct HostInner {
     >,
     #[cfg(any(test, feature = "http-test-support"))]
     post_commit_quarantine_fencing_faults: Mutex<BTreeMap<String, String>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    runtime_bootstrap_hold_gates: Mutex<BTreeMap<String, Arc<BootstrapHoldGate>>>,
     bootstrap_provider_active: AtomicBool,
     bootstrap_ready_notify: Notify,
     runtimes: RwLock<HostRuntimeRegistry>,
@@ -1490,8 +1492,90 @@ impl RuntimeHost {
     }
 }
 
+/// Holds a target agent's runtime bootstrap open before any bootstrap
+/// mutation starts, for the POST /prompt durable-admission contract tests
+/// (#4988).
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Default)]
+pub struct BootstrapHoldGate {
+    released: AtomicBool,
+    notify: Notify,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl BootstrapHoldGate {
+    async fn wait(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Test-issued handle for a parked runtime bootstrap (#4988 contract
+/// tests). Releasing it lets the runtime proceed with startup recovery and
+/// message processing.
+#[cfg(any(test, feature = "http-test-support"))]
+pub struct RuntimeBootstrapHold {
+    host: RuntimeHost,
+    agent_id: String,
+    gate: Arc<BootstrapHoldGate>,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl RuntimeBootstrapHold {
+    pub fn release(self) {
+        self.gate.release();
+        self.host
+            .inner
+            .runtime_bootstrap_hold_gates
+            .lock()
+            .unwrap()
+            .remove(&self.agent_id);
+    }
+}
+
 #[cfg(any(test, feature = "http-test-support"))]
 impl RuntimeHost {
+    /// Park the target agent's runtime bootstrap so a prompt receipt test
+    /// can prove durable admission does not wait for bootstrap completion
+    /// (#4988). The hold applies from the next cold activation until
+    /// [`RuntimeBootstrapHold::release`].
+    pub fn hold_runtime_bootstrap_for_test(&self, agent_id: &str) -> RuntimeBootstrapHold {
+        let gate = Arc::new(BootstrapHoldGate::default());
+        self.inner
+            .runtime_bootstrap_hold_gates
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_owned(), gate.clone());
+        RuntimeBootstrapHold {
+            host: self.clone(),
+            agent_id: agent_id.to_owned(),
+            gate,
+        }
+    }
+
+    pub(crate) async fn wait_for_runtime_bootstrap_hold_for_test(&self, agent_id: &str) {
+        let gate = self
+            .inner
+            .runtime_bootstrap_hold_gates
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .cloned();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+    }
+
     pub fn set_post_commit_fault_hooks_for_test(
         &self,
         agent_id: &str,

@@ -238,6 +238,16 @@ impl RuntimeHostBridge {
         self.host()?.wait_for_bootstrap_ready().await
     }
 
+    /// Test seam (#4988): park a runtime bootstrap before any bootstrap
+    /// mutation starts. Missing hosts are not a bootstrap failure.
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub(crate) async fn wait_for_runtime_bootstrap_hold_for_test(&self, agent_id: &str) {
+        if let Ok(host) = self.host() {
+            host.wait_for_runtime_bootstrap_hold_for_test(agent_id)
+                .await;
+        }
+    }
+
     pub(crate) async fn wait_for_startup_dispatch(&self) -> Result<bool> {
         self.host()?.inner.startup_dispatch.wait().await
     }

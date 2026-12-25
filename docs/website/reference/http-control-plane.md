@@ -427,7 +427,12 @@ mode.
 **`POST /api/control/agents/:id/prompt`** — Send an operator prompt
 
 Sends a prompt that enters the agent queue as an operator message with
-`trusted_operator` classification.
+`trusted_operator` classification. The `200` receipt is issued once the message
+and its recoverable scheduling intent are durably committed; it does not wait
+for agent activation, runtime bootstrap, or the provider, and admission does
+not mean execution. Activation and turn processing continue asynchronously,
+and a failed activation settles in the background while the queued message
+stays recoverable.
 
 ```json
 { "text": "What is the current status?" }
