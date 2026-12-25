@@ -8298,6 +8298,51 @@ code {
   line-height: 1.4;
 }
 
+.device-auth-review,
+.device-auth-result {
+  display: grid;
+  gap: 1rem;
+}
+
+.device-auth-details {
+  display: grid;
+  gap: 0.65rem;
+  margin: 0;
+  padding: 0.9rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle, var(--surface));
+}
+
+.device-auth-details dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.device-auth-details dd {
+  margin: 0.15rem 0 0;
+  font-size: 13px;
+  word-break: break-word;
+}
+
+.device-auth-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 45%, var(--line));
+  background: color-mix(in srgb, var(--warning, #d97706) 10%, var(--surface));
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.device-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
 @media (max-width: 480px) {
   .login-card {
     padding: 24px 20px;

@@ -65,18 +65,116 @@ pub fn app_sdk_response(version: &'static str) -> Option<AxumResponse> {
 }
 
 pub fn login_page_response(head_only: bool) -> AxumResponse {
-    let body = r#"<!doctype html>
+    login_page_response_with_return_to(head_only, false)
+}
+
+pub fn login_page_response_with_return_to(head_only: bool, return_to_device: bool) -> AxumResponse {
+    let oidc_href = if return_to_device {
+        "/api/auth/oidc/start?return_to=%2Fdevice"
+    } else {
+        "/api/auth/oidc/start"
+    };
+    let body = format!(
+        r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Holon login</title>
-  <style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:1.5rem;line-height:1.5}a{display:inline-block;background:#111;color:#fff;padding:.65rem 1rem;border-radius:.5rem;text-decoration:none}.hint{color:#666}</style>
+  <style>body{{font-family:system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:1.5rem;line-height:1.5}}a{{display:inline-block;background:#111;color:#fff;padding:.65rem 1rem;border-radius:.5rem;text-decoration:none}}.hint{{color:#666}}</style>
 </head>
 <body>
   <h1>Sign in to Holon</h1>
   <p class="hint">Continue with the configured Holon authentication method.</p>
-  <p><a href="/api/auth/oidc/start">Continue with organization login</a></p>
+  <p><a href="{oidc_href}">Continue with organization login</a></p>
+</body>
+</html>"#
+    );
+    let body = if head_only {
+        Body::empty()
+    } else {
+        Body::from(body)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CACHE_CONTROL, "no-cache")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub fn device_page_response(head_only: bool) -> AxumResponse {
+    let body = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Holon device authorization</title>
+  <style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:8vh auto;padding:1.5rem;line-height:1.5}input{font-size:1.1rem;padding:.5rem .75rem;width:100%;box-sizing:border-box;text-transform:uppercase;letter-spacing:.08em}button{margin-top:.75rem;padding:.6rem 1rem;border-radius:.4rem;border:1px solid #111;background:#111;color:#fff;cursor:pointer}button.secondary{background:#fff;color:#111;margin-left:.5rem}.warn{background:#fff7ed;border:1px solid #fdba74;padding:.75rem;border-radius:.4rem;margin:1rem 0}.err{color:#b91c1c}</style>
+</head>
+<body>
+  <h1>Authorize Holon CLI</h1>
+  <p>Enter the verification code shown in your terminal. Only approve requests you initiated yourself.</p>
+  <form id="lookup-form">
+    <label for="user-code">Verification code</label>
+    <input id="user-code" name="user_code" autocomplete="off" required placeholder="XXXX-XXXX">
+    <button type="submit">Continue</button>
+  </form>
+  <div id="review" hidden>
+    <dl id="details"></dl>
+    <p class="warn">Warning: Only approve if you started this CLI login yourself. Same-user CLI, TUI, and agents that can read that profile's session store will share this session.</p>
+    <button id="approve-btn" type="button">Approve</button>
+    <button id="deny-btn" type="button" class="secondary">Deny</button>
+  </div>
+  <p id="status" role="status"></p>
+  <p id="error" class="err" role="alert"></p>
+  <script>
+    const lookupForm = document.getElementById('lookup-form');
+    const codeInput = document.getElementById('user-code');
+    const review = document.getElementById('review');
+    const details = document.getElementById('details');
+    const statusEl = document.getElementById('status');
+    const errorEl = document.getElementById('error');
+    let pending = null;
+    lookupForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errorEl.textContent = '';
+      statusEl.textContent = '';
+      const userCode = codeInput.value.trim();
+      const resp = await fetch('/api/auth/device/lookup', {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ user_code: userCode })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) { errorEl.textContent = data.error || data.message || 'Verification failed'; return; }
+      pending = { userCode, confirmationToken: data.confirmation_token };
+      details.textContent = '';
+      for (const [k, v] of [['Node', data.node_origin], ['Signed in as', data.display_name ? `${data.display_name} (${data.user_id})` : data.user_id], ['Pending CLI (self-reported)', data.client_label], ['Shared permissions', data.shared_permissions_summary], ['Expires at', data.expires_at]]) {
+        const dt = document.createElement('dt'); dt.textContent = k;
+        const dd = document.createElement('dd'); dd.textContent = v || '';
+        details.append(dt, dd);
+      }
+      lookupForm.hidden = true;
+      review.hidden = false;
+    });
+    async function decide(decision) {
+      if (!pending) return;
+      errorEl.textContent = '';
+      const resp = await fetch('/api/auth/device/decision', {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ user_code: pending.userCode, confirmation_token: pending.confirmationToken, decision })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) { errorEl.textContent = data.error || data.message || 'Decision failed'; return; }
+      review.hidden = true;
+      statusEl.textContent = decision === 'approve' ? 'CLI login approved. You may return to your terminal.' : 'CLI login denied.';
+      pending = null;
+    }
+    document.getElementById('approve-btn').addEventListener('click', () => decide('approve'));
+    document.getElementById('deny-btn').addEventListener('click', () => decide('deny'));
+  </script>
 </body>
 </html>"#;
     let body = if head_only {
@@ -87,7 +185,7 @@ pub fn login_page_response(head_only: bool) -> AxumResponse {
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(CACHE_CONTROL, "no-cache")
+        .header(CACHE_CONTROL, "no-store")
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

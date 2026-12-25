@@ -32,6 +32,8 @@ import kotlinx.serialization.Contextual
  *
  *
  * @param credential
+ * @param callbackPort
+ * @param client
  * @param nativeVerifier
  */
 @Serializable
@@ -40,6 +42,12 @@ data class SessionExchangeRequest (
 
     @SerialName(value = "credential")
     val credential: kotlin.String,
+
+    @SerialName(value = "callback_port")
+    val callbackPort: kotlin.Int? = null,
+
+    @SerialName(value = "client")
+    val client: kotlin.String? = null,
 
     @SerialName(value = "native_verifier")
     val nativeVerifier: kotlin.String? = null

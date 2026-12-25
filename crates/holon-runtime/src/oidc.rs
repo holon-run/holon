@@ -448,6 +448,10 @@ pub fn issue_session(
     Ok(IssuedSession { credential, record })
 }
 
+pub fn cli_native_ticket_scope(callback_port: u16, code_challenge: &str) -> String {
+    format!("native-session-cli:http://127.0.0.1:{callback_port}/oidc/callback:{code_challenge}")
+}
+
 pub fn exchange_bootstrap(
     db: &RuntimeDb,
     config: &AuthConfig,
@@ -455,6 +459,17 @@ pub fn exchange_bootstrap(
     now: DateTime<Utc>,
 ) -> Result<IssuedSession> {
     exchange_bootstrap_with_native_verifier(db, config, credential, None, now)
+}
+
+fn validate_pkce_verifier(verifier: &str) -> Result<()> {
+    if !(43..=128).contains(&verifier.len())
+        || !verifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+    {
+        bail!("invalid native verifier");
+    }
+    Ok(())
 }
 
 pub fn exchange_bootstrap_with_native_verifier(
@@ -466,14 +481,8 @@ pub fn exchange_bootstrap_with_native_verifier(
 ) -> Result<IssuedSession> {
     let native_scope = native_verifier
         .map(|verifier| {
-            if !(43..=128).contains(&verifier.len())
-                || !verifier
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
-            {
-                bail!("invalid native verifier");
-            }
-            Ok(format!("native-session:{}", pkce_challenge(verifier)))
+            validate_pkce_verifier(verifier)?;
+            Ok::<_, anyhow::Error>(format!("native-session:{}", pkce_challenge(verifier)))
         })
         .transpose()?;
     let mut scopes = vec!["session", "recovery"];
@@ -490,11 +499,42 @@ pub fn exchange_bootstrap_with_native_verifier(
     issue_session(db, config, &user_id, "bootstrap", now)
 }
 
+pub fn exchange_cli_native_bootstrap(
+    db: &RuntimeDb,
+    config: &AuthConfig,
+    credential: &str,
+    callback_port: u16,
+    native_verifier: &str,
+    now: DateTime<Utc>,
+) -> Result<IssuedSession> {
+    if callback_port == 0 {
+        bail!("CLI callback port must be non-zero");
+    }
+    validate_pkce_verifier(native_verifier)?;
+    let cli_scope = cli_native_ticket_scope(callback_port, &pkce_challenge(native_verifier));
+    let scopes = [cli_scope.as_str()];
+    let bootstrap = db
+        .authentication()
+        .consume_bootstrap_credential_for_scopes(&digest_secret(credential), now, Some(&scopes))?
+        .context("CLI native login ticket is invalid or expired")?;
+    let user_id = bootstrap
+        .user_id
+        .context("CLI native login ticket has no user")?;
+    let user = db
+        .authentication()
+        .find_user_by_id(&user_id)?
+        .context("authenticated user was not found")?;
+    if user.disabled_at.is_some() {
+        bail!("authenticated user is disabled");
+    }
+    issue_session(db, config, &user_id, "oidc_native_cli", now)
+}
+
 fn random_secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn pkce_challenge(verifier: &str) -> String {
+pub fn pkce_challenge(verifier: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(digest.finalize())

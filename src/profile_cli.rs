@@ -2,15 +2,19 @@
 //! `whoami`, `logout`, and profile-aware TUI / conflict validation.
 
 use std::{
+    future::Future,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
+    process::Command as ProcessCommand,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use holon_runtime::{
     client::{
+        oidc_login::{run_cli_device_login, run_cli_native_loopback_login, DeviceLoginPrompt},
         profile_auth::{
             check_local_profile, check_remote_profile, discover_auth_method, fetch_remote_whoami,
             logout_remote_session, redeem_pairing_ticket_native,
@@ -201,7 +205,7 @@ pub fn validate_cli_profile_matrix(profile: Option<&str>, command: &Commands) ->
             }
             return Ok(());
         }
-        Commands::Whoami | Commands::Logout => {
+        Commands::Login { .. } | Commands::Whoami | Commands::Logout => {
             return Ok(());
         }
         other => {
@@ -210,7 +214,7 @@ pub fn validate_cli_profile_matrix(profile: Option<&str>, command: &Commands) ->
                     bail!(
                         "remote profile `{name}` is not supported for `holon {}` yet; \
                          per-command remote routing is tracked in #5820 \
-                         (supported now: `whoami`, `logout`, `tui`, and `holon profile ...`)",
+                         (supported now: `login`, `whoami`, `logout`, `tui`, and `holon profile ...`)",
                         command_display_name(other)
                     );
                 }
@@ -226,6 +230,7 @@ fn command_display_name(command: &Commands) -> &'static str {
         Commands::Context => "context",
         Commands::Commands => "commands",
         Commands::Profile { .. } => "profile",
+        Commands::Login { .. } => "login",
         Commands::Whoami => "whoami",
         Commands::Logout => "logout",
         Commands::Docs { .. } => "docs",
@@ -831,6 +836,276 @@ pub async fn handle_profile_command_with(
             Ok(true)
         }
     }
+}
+
+const DEFAULT_LOOPBACK_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Secret-free summary returned by `holon --profile <NAME> login [--device]`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LoginReport {
+    pub ok: bool,
+    pub profile: String,
+    pub target: String,
+    pub method: &'static str,
+    pub user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub auth_method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<Utc>>,
+    pub session_store_backend: String,
+}
+
+fn open_browser_best_effort(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn default_device_client_label() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("HOST").ok())
+        .filter(|value| !value.trim().is_empty());
+    match host {
+        Some(host) => format!("holon CLI ({})", host.trim()),
+        None => "holon CLI".to_string(),
+    }
+}
+
+/// Top-level handler for `holon --profile <NAME> login [--device]`.
+pub async fn handle_login_command(
+    config: &AppConfig,
+    profile: Option<&str>,
+    device: bool,
+    session_store: Option<SessionStoreArg>,
+    json_mode: bool,
+) -> Result<()> {
+    let mut io = TerminalInteraction;
+    let resolver = SystemHostResolver;
+    let cancel = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let report = handle_login_command_with(
+        config,
+        profile,
+        device,
+        session_store,
+        &mut io,
+        &resolver,
+        None,
+        DEFAULT_LOOPBACK_LOGIN_TIMEOUT,
+        None,
+        cancel,
+        |start_url| {
+            let opened = open_browser_best_effort(start_url);
+            if opened {
+                eprintln!(
+                    "Opened your browser to complete OIDC login. If it did not open, visit:\n  {start_url}"
+                );
+            } else {
+                eprintln!(
+                    "Open the following URL in your browser to complete OIDC login:\n  {start_url}"
+                );
+            }
+            eprintln!("Waiting for loopback callback (press Ctrl-C to cancel)...");
+            Ok(())
+        },
+        |prompt| {
+            eprintln!("To authorize this CLI, open the verification URL in another browser signed in with OIDC:");
+            eprintln!("  Verification URL: {}", prompt.verification_uri);
+            eprintln!("  User code:        {}", prompt.user_code);
+            eprintln!("  Expires in:       {}s", prompt.expires_in);
+            eprintln!("Waiting for explicit confirmation in the browser (press Ctrl-C to cancel)...");
+            Ok(())
+        },
+    )
+    .await?;
+
+    if json_mode {
+        print_json_value(&serde_json::to_value(&report)?)?;
+    } else {
+        println!("Logged in to `{}` ({})", report.profile, report.target);
+        println!("  method: {}", report.method);
+        println!("  user_id: {}", report.user_id);
+        if let Some(name) = report.display_name.as_deref() {
+            println!("  display_name: {name}");
+        }
+        println!("  auth_method: {}", report.auth_method);
+        if let Some(expires_at) = report.expires_at {
+            println!("  expires_at: {expires_at}");
+        }
+        println!("  session_store: {}", report.session_store_backend);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_login_command_with<C, FL, FD>(
+    config: &AppConfig,
+    profile: Option<&str>,
+    device: bool,
+    session_store: Option<SessionStoreArg>,
+    io: &mut dyn ProfileInteraction,
+    resolver: &dyn HostResolver,
+    custom_store: Option<ProfileSessionStore>,
+    loopback_timeout: Duration,
+    device_poll_interval_override: Option<Duration>,
+    cancel: C,
+    on_start_url: FL,
+    on_device_prompt: FD,
+) -> Result<LoginReport>
+where
+    C: Future<Output = ()>,
+    FL: FnMut(&str) -> Result<()>,
+    FD: FnMut(&DeviceLoginPrompt) -> Result<()>,
+{
+    let profile_name = match profile {
+        Some(raw) => normalize_profile_name(raw)?,
+        None => LOCAL_PROFILE_NAME.to_string(),
+    };
+    if profile_name == LOCAL_PROFILE_NAME {
+        bail!(
+            "built-in `local` uses local daemon trust; \
+             specify a named remote OIDC profile with `holon --profile <NAME> login`"
+        );
+    }
+
+    let caller = ambient_tracing_caller()?;
+    let profiles_path = profiles_config_path(&config.home_dir);
+    let mut doc = load_profiles_config_at(&profiles_path)?;
+    let entry = doc
+        .profiles
+        .get(&profile_name)
+        .cloned()
+        .ok_or_else(|| anyhow!("profile `{profile_name}` was not found"))?;
+    if let Some(cred) = entry.credential.as_deref() {
+        bail!(
+            "profile `{profile_name}` uses static token credential `{cred}`; \
+             `login` is for OIDC session profiles and will not modify or replace static credentials"
+        );
+    }
+
+    let origin = entry.normalized_origin()?;
+    let target = evaluate_origin_transport(&origin, resolver).await?;
+    let lan_confirmed = ensure_lan_http_confirmed_and_persist(
+        &profiles_path,
+        &profile_name,
+        &mut doc,
+        &entry,
+        &target,
+        io,
+    )?;
+
+    // Check session storage availability BEFORE opening a browser or creating a device transaction.
+    let store = match custom_store {
+        Some(store) => store,
+        None => resolve_session_store(&config.home_dir, &doc, session_store)?,
+    };
+    store.check_available()?;
+
+    let completed = if device {
+        let client_label = default_device_client_label();
+        run_cli_device_login(
+            &origin,
+            lan_confirmed,
+            Some(&client_label),
+            resolver,
+            TUI_REMOTE_NETWORK_POLICY,
+            caller.as_deref(),
+            device_poll_interval_override,
+            cancel,
+            on_device_prompt,
+        )
+        .await?
+    } else {
+        run_cli_native_loopback_login(
+            &origin,
+            lan_confirmed,
+            resolver,
+            TUI_REMOTE_NETWORK_POLICY,
+            caller.as_deref(),
+            loopback_timeout,
+            cancel,
+            on_start_url,
+        )
+        .await?
+    };
+
+    // Re-read the profile entry before saving so a concurrent profile edit/remove/recreate
+    // never binds the new session to a stale profile instance or origin.
+    let current_doc = load_profiles_config_at(&profiles_path)?;
+    let current_entry = current_doc.profiles.get(&profile_name).ok_or_else(|| {
+        anyhow!("profile `{profile_name}` was removed while login was in progress")
+    })?;
+    if current_entry.instance_id != entry.instance_id
+        || current_entry.normalized_origin()?.canonical != origin.canonical
+    {
+        bail!(
+            "profile `{profile_name}` changed while login was in progress; \
+             refusing to store session under a mismatched target or instance"
+        );
+    }
+
+    let stored_session = StoredProfileSession {
+        profile: profile_name.clone(),
+        origin: origin.canonical.clone(),
+        profile_instance_id: entry.instance_id.clone(),
+        credential: completed.session.credential,
+        user_id: completed.session.user_id.clone(),
+        display_name: completed.display_name.clone(),
+        auth_method: completed.auth_method.clone(),
+        created_at: Utc::now(),
+        expires_at: completed.session.expires_at,
+    };
+    store.save(&stored_session)?;
+
+    if let Some(requested_backend) = session_store {
+        let tx = ProfilesConfigTransaction::begin(&profiles_path)?;
+        let mut latest = tx.load()?;
+        latest.session_store.backend = match requested_backend {
+            SessionStoreArg::File => SessionStoreBackendMode::File,
+            SessionStoreArg::System => SessionStoreBackendMode::System,
+        };
+        tx.save(&latest)?;
+    }
+
+    Ok(LoginReport {
+        ok: true,
+        profile: profile_name,
+        target: origin.canonical,
+        method: if device {
+            "device_login"
+        } else {
+            "native_oidc_loopback"
+        },
+        user_id: completed.session.user_id,
+        display_name: completed.display_name,
+        auth_method: completed.auth_method,
+        expires_at: completed.session.expires_at,
+        session_store_backend: store.mode().as_str().to_string(),
+    })
 }
 
 /// Top-level handler for `holon [--profile NAME] whoami`.

@@ -17,13 +17,16 @@ use crate::http::inbox::{
 use crate::http::{
     AgentCleanupPreflightResponse, AgentDeletionListResponse, AgentDeletionRecordResponse,
     AgentDeletionResolveResponse, AgentDeletionResponse, AgentDeletionStatusResponse,
-    BatchGetBriefsRequest, BatchGetMessagesRequest, BatchGetTranscriptEntriesRequest,
-    CancelTimerRequest, CompleteWorkItemRequest, ControlPromptRequest,
-    ConversationActivityResponse, ConversationLocateRequest, ConversationLocateResponse,
-    ConversationReadQuery, ConversationShadowQuery, ConversationStreamMessage,
-    ConversationSummaryResponse, CreateContentReportRequest, CreateContentReportResponse,
-    CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest,
-    DeletionPolicyMigrationPreflightResponse, DesktopCapabilities, EnqueueResponse,
+    AuthMethodResponse, BatchGetBriefsRequest, BatchGetMessagesRequest,
+    BatchGetTranscriptEntriesRequest, CancelTimerRequest, CompleteWorkItemRequest,
+    ControlPromptRequest, ConversationActivityResponse, ConversationLocateRequest,
+    ConversationLocateResponse, ConversationReadQuery, ConversationShadowQuery,
+    ConversationStreamMessage, ConversationSummaryResponse, CreateContentReportRequest,
+    CreateContentReportResponse, CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest,
+    DeletionPolicyMigrationPreflightResponse, DesktopCapabilities, DeviceLoginCancelRequest,
+    DeviceLoginCancelResponse, DeviceLoginDecisionRequest, DeviceLoginDecisionResponse,
+    DeviceLoginLookupRequest, DeviceLoginLookupResponse, DeviceLoginPollRequest,
+    DeviceLoginStartRequest, DeviceLoginStartResponse, EnqueueResponse,
     ExternalTriggerEnsureResponse, ExternalTriggerListResponse, ExternalTriggerRevokeRequest,
     ExternalTriggerRevokeResponse, ForceDeletePreviewResponse, HandshakeResponse,
     MarkBriefReadRequest, MemoryGetRequest, ModelConfigMigrationRequest, NativeSessionResponse,
@@ -247,8 +250,48 @@ fn component_schemas() -> Map<String, Value> {
         component_schema_with_refs::<Vec<AgentListEntry>>(),
     );
     schemas.insert(
+        "AuthMethodResponse".into(),
+        component_schema_with_refs::<AuthMethodResponse>(),
+    );
+    schemas.insert(
         "CurrentUserResponse".into(),
         component_schema_with_refs::<CurrentUserResponse>(),
+    );
+    schemas.insert(
+        "DeviceLoginStartRequest".into(),
+        component_schema_with_refs::<DeviceLoginStartRequest>(),
+    );
+    schemas.insert(
+        "DeviceLoginStartResponse".into(),
+        component_schema_with_refs::<DeviceLoginStartResponse>(),
+    );
+    schemas.insert(
+        "DeviceLoginPollRequest".into(),
+        component_schema_with_refs::<DeviceLoginPollRequest>(),
+    );
+    schemas.insert(
+        "DeviceLoginCancelRequest".into(),
+        component_schema_with_refs::<DeviceLoginCancelRequest>(),
+    );
+    schemas.insert(
+        "DeviceLoginCancelResponse".into(),
+        component_schema_with_refs::<DeviceLoginCancelResponse>(),
+    );
+    schemas.insert(
+        "DeviceLoginLookupRequest".into(),
+        component_schema_with_refs::<DeviceLoginLookupRequest>(),
+    );
+    schemas.insert(
+        "DeviceLoginLookupResponse".into(),
+        component_schema_with_refs::<DeviceLoginLookupResponse>(),
+    );
+    schemas.insert(
+        "DeviceLoginDecisionRequest".into(),
+        component_schema_with_refs::<DeviceLoginDecisionRequest>(),
+    );
+    schemas.insert(
+        "DeviceLoginDecisionResponse".into(),
+        component_schema_with_refs::<DeviceLoginDecisionResponse>(),
     );
     schemas.insert(
         "SessionExchangeRequest".into(),

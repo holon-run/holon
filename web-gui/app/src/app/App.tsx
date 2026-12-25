@@ -56,6 +56,7 @@ import { setConversationNavigationActive } from "../runtime/conversation-scope-s
 import { OnboardingModal } from "../features/onboarding/OnboardingModal";
 import { setupIsReady } from "../features/onboarding/SetupStatusCard";
 import { FilePreviewPage } from "../features/right-panel/FilePreviewPage";
+import { DeviceAuthPage } from "../features/auth/DeviceAuthPage";
 import { LoginPage } from "../features/auth/LoginPage";
 import { Button } from "../components/ui/Button";
 import { AgentAvatar } from "../components/ui/AgentAvatar";
@@ -1187,6 +1188,7 @@ export function App() {
     return <LoginPage />;
   }
 
+  if (route === "device") return <DeviceAuthPage />;
   if (route === "files") return <FilePreviewPage />;
 
   const attentionKindLabel = (kind: NonNullable<AgentSummary["operatorAttention"]>["kind"]): string => {

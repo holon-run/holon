@@ -155,6 +155,95 @@ to an unbound bearer callback. In-flight native transactions created by an old
 daemon are rejected and restarted. This does not impose HTTPS-only on LANs
 or bypass TLS certificate validation.
 
+### Capability discovery and CLI OIDC login
+
+`GET /api/auth/method` retains `mode` and incrementally advertises two
+independent boolean capabilities:
+
+- `native_oidc_loopback`: true only in OIDC mode when the daemon supports the
+  CLI loopback extension on `/api/auth/oidc/native/start` and
+  `/api/auth/session/exchange/native`.
+- `device_login`: true only in OIDC mode when the daemon supports Holon-side
+  cross-device authorization on `/api/auth/device/*` and `/device`.
+
+CLI login (`holon --profile <NAME> login` and `holon --profile <NAME> login
+--device`) proceeds only when `mode` is `oidc` and the exact chosen capability
+is explicitly `true`. Missing, unknown, `false`, `local`, or legacy `404`
+responses fail before launching a browser or creating a transaction, without
+version guessing, automatic mode switching, pairing/token attempts, static
+credential mutation, or local fallback. Both paths store only the issued
+revocable Holon Session in the shared profile session store; normal commands
+and agent invocations never auto-trigger login.
+
+#### CLI Native OIDC loopback extension (`holon --profile <NAME> login`)
+
+1. The CLI exclusively binds an OS-assigned ephemeral port on `127.0.0.1`,
+   generates a fresh random `state` and S256 PKCE verifier/challenge, and opens
+   `GET /api/auth/oidc/native/start?client=cli&callback_port=<port>&state=<state>&code_challenge=<challenge>&code_challenge_method=S256`.
+2. The daemon accepts only a non-zero decimal `callback_port` for `client=cli`,
+   constructs `http://127.0.0.1:<port>/oidc/callback` itself, rejects custom
+   callback URLs, unknown/duplicate query parameters, and any `callback_port`
+   supplied by mobile clients (`android`, `ios`, or omitted `client`).
+3. After independent upstream OIDC validation, the daemon issues a 2-minute
+   single-use bootstrap ticket scoped to
+   `native-session-cli:http://127.0.0.1:<port>/oidc/callback:<challenge>` and
+   redirects to the loopback callback with only `state`, `ticket`, and
+   `code_challenge_method=S256` (no session cookie or upstream tokens).
+4. The CLI strictly verifies `GET`, exact `Host: 127.0.0.1:<port>`, exact path
+   `/oidc/callback`, non-duplicate parameters, matching `state`, and
+   `code_challenge_method=S256`, releases the listener on completion,
+   cancellation, or timeout, and never logs the full callback URL.
+5. `POST /api/auth/session/exchange/native` accepts `credential` (ticket),
+   `native_verifier`, `client=cli`, and `callback_port`. Validation and
+   consumption are atomic via `consume_bootstrap_credential_for_scopes`. The
+   CLI branch rejects static tokens, normal bootstrap/recovery credentials, and
+   mobile tickets; mobile and generic branches cannot redeem CLI tickets even
+   with the verifier. Success returns `NativeSessionResponse` and issues an
+   independent session (`auth_method = "oidc_native_cli"`).
+
+#### Holon-side cross-device authorization (`holon --profile <NAME> login --device`)
+
+Cross-device login reuses the node's existing Web OIDC flow without changing
+upstream OIDC configuration, enabling upstream OAuth Device Grant, or adding
+database tables/migrations:
+
+1. `POST /api/auth/device/start` (OIDC mode only; `403` in `local` mode)
+   creates a bounded in-memory transaction storing only SHA-256 digests of the
+   high-entropy `device_code` and normalized `user_code`. It returns
+   `verification_uri` (same-origin `/device` derived from the configured OIDC
+   redirect origin), `user_code`, `device_code`, `expires_in`, and `interval`
+   (seconds). The CLI verifies `verification_uri` is exact same-origin
+   `/device` before displaying only `verification_uri`, `user_code`, and expiry;
+   `device_code` stays only in initiating-process memory.
+2. Visiting `/device` in a browser requires an authenticated Web OIDC session;
+   unauthenticated OIDC requests redirect to `/login?return_to=%2Fdevice`, and
+   `GET /api/auth/oidc/start?return_to=%2Fdevice` preserves only the fixed
+   `/device` return target in the OIDC login transaction.
+3. Entering `user_code` sends `POST /api/auth/device/lookup` with an
+   authenticated Web OIDC browser session cookie (`auth_method == "oidc"`) and
+   unconditional same-origin anti-CSRF verification (enforced even when
+   `api.csrf.trusted_origins` is empty). The page displays node origin,
+   authenticated identity, self-reported CLI label, shared session permissions,
+   expiry, and an explicit warning. Visiting `/device`, completing login, or
+   possessing `user_code` alone never auto-approves.
+4. Explicit approval or denial sends `POST /api/auth/device/decision` carrying
+   the session-bound `confirmation_token` returned by `lookup` plus the same
+   Web OIDC cookie and anti-CSRF checks. Decisions bind only to the verified
+   browser identity and never deliver any CLI credential to the browser.
+5. The CLI polls `POST /api/auth/device/poll` with `device_code` in the JSON
+   body, obeying `interval` and server-enforced `slow_down` backoff. Approval
+   atomically transitions the transaction to `Consumed` once and issues an
+   independent Holon Session (`auth_method = "oidc_device"`,
+   `NativeSessionResponse`) without copying browser cookies. Denied, expired,
+   cancelled, invalid, or already-consumed states terminate polling.
+6. Cancellation stops polling and sends `POST /api/auth/device/cancel` with
+   `device_code`; if unreachable, the CLI reports that the pending code will
+   expire automatically rather than claiming revocation.
+7. Pending and approved-unclaimed transactions share the same expiry, are lost
+   on daemon restart, enforce creation/lookup/poll rate limits without exposing
+   valid codes or accounts, and serialize concurrent approve/deny/cancel/claim
+   outcomes atomically. Local pairing endpoints remain forbidden in OIDC mode.
+
 ## Runtime database boundary
 
 The runtime database contains:

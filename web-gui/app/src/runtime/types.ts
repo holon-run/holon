@@ -11,7 +11,7 @@ export type AcpModelView = NonNullable<
 
 export type DisplayLevel = "info" | "verbose" | "debug";
 
-export type RouteKey = "files" | "dashboard" | "agent" | "search" | "skills" | "skillDetail" | "templates" | "templateDetail" | "connectorCatalog" | "settings";
+export type RouteKey = "files" | "device" | "dashboard" | "agent" | "search" | "skills" | "skillDetail" | "templates" | "templateDetail" | "connectorCatalog" | "settings";
 
 export interface RuntimeConnection {
   mode: "local" | "remote";

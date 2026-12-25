@@ -881,6 +881,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/device/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Holon cross-device CLI login
+         * @description Cancel a pending or unclaimed cross-device CLI authorization transaction using its private device_code.
+         */
+        post: operations["deviceLoginCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or deny cross-device CLI login
+         * @description Explicitly approve or deny a previously inspected cross-device CLI authorization using an authenticated Web OIDC browser session, same-origin anti-CSRF headers, and the session-bound confirmation_token.
+         */
+        post: operations["deviceLoginDecision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/lookup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inspect cross-device CLI login request
+         * @description Look up a pending cross-device CLI authorization by user_code using an authenticated Web OIDC browser session and same-origin anti-CSRF headers.
+         */
+        post: operations["deviceLoginLookup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Poll Holon cross-device CLI login
+         * @description Poll a pending cross-device CLI authorization with the private device_code. Returns pending/slow_down status or atomically claims one independent Holon Session (`NativeSessionResponse`) once approved.
+         */
+        post: operations["deviceLoginPoll"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/device/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Holon cross-device CLI login
+         * @description Create a short-lived in-memory cross-device CLI authorization transaction in OIDC mode. Returns same-origin `/device` verification_uri, user_code, private device_code, expires_in, and interval.
+         */
+        post: operations["deviceLoginStart"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/method": {
         parameters: {
             query?: never;
@@ -890,7 +990,7 @@ export interface paths {
         };
         /**
          * Authentication method
-         * @description Return the configured authentication mode used by the Web login page.
+         * @description Return the configured authentication mode and independent CLI OIDC login capabilities (`native_oidc_loopback`, `device_login`).
          */
         get: operations["authMethod"];
         put?: never;
@@ -8553,6 +8653,12 @@ export interface components {
         AttachWorkspaceRequest: {
             [key: string]: unknown;
         };
+        /** AuthMethodResponse */
+        AuthMethodResponse: {
+            device_login: boolean;
+            mode: string;
+            native_oidc_loopback: boolean;
+        };
         /** @enum {string} */
         AuthorityClass: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence";
         /** BatchGetBriefsRequest */
@@ -11630,6 +11736,63 @@ export interface components {
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         DetachWorkspaceRequest: {
             [key: string]: unknown;
+        };
+        /** DeviceLoginCancelRequest */
+        DeviceLoginCancelRequest: {
+            device_code: string;
+        };
+        /** DeviceLoginCancelResponse */
+        DeviceLoginCancelResponse: {
+            cancelled: boolean;
+            ok: boolean;
+        };
+        /** @enum {string} */
+        DeviceLoginDecision: "approve" | "deny";
+        /** DeviceLoginDecisionRequest */
+        DeviceLoginDecisionRequest: {
+            confirmation_token: string;
+            decision: components["schemas"]["DeviceLoginDecision"];
+            user_code: string;
+        };
+        /** DeviceLoginDecisionResponse */
+        DeviceLoginDecisionResponse: {
+            ok: boolean;
+            status: string;
+        };
+        /** DeviceLoginLookupRequest */
+        DeviceLoginLookupRequest: {
+            user_code: string;
+        };
+        /** DeviceLoginLookupResponse */
+        DeviceLoginLookupResponse: {
+            client_label: string;
+            confirmation_token: string;
+            display_name?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            node_origin: string;
+            ok: boolean;
+            shared_permissions_summary: string;
+            user_id: string;
+        };
+        /** DeviceLoginPollRequest */
+        DeviceLoginPollRequest: {
+            device_code: string;
+        };
+        /** DeviceLoginStartRequest */
+        DeviceLoginStartRequest: {
+            /** @default null */
+            client_name: string | null;
+        };
+        /** DeviceLoginStartResponse */
+        DeviceLoginStartResponse: {
+            device_code: string;
+            /** Format: uint64 */
+            expires_in: number;
+            /** Format: uint64 */
+            interval: number;
+            user_code: string;
+            verification_uri: string;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         DisableSkillRequest: {
@@ -15887,6 +16050,13 @@ export interface components {
         ServiceTier: "default" | "fast" | "ultrafast";
         /** SessionExchangeRequest */
         SessionExchangeRequest: {
+            /**
+             * Format: uint16
+             * @default null
+             */
+            callback_port: number | null;
+            /** @default null */
+            client: string | null;
             credential: string;
             /** @default null */
             native_verifier: string | null;
@@ -19255,6 +19425,216 @@ export interface operations {
             };
         };
     };
+    deviceLoginCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginCancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginCancelResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginDecision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginDecisionResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginLookup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginLookupRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginLookupResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginPoll: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginPollRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deviceLoginStart: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceLoginStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceLoginStartResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     authMethod: {
         parameters: {
             query?: never;
@@ -19264,13 +19644,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["AuthMethodResponse"];
                 };
             };
             /** @description Client error JSON response. */

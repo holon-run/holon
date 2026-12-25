@@ -230,6 +230,20 @@ async fn run(
             }
             Ok(())
         }
+        Commands::Login {
+            device,
+            session_store,
+        } => {
+            let config = AppConfig::load_for_config_inspection()?;
+            holon::profile_cli::handle_login_command(
+                &config,
+                profile.as_deref(),
+                device,
+                session_store,
+                json,
+            )
+            .await
+        }
         Commands::Whoami => {
             let config = AppConfig::load_for_config_inspection()?;
             holon::profile_cli::handle_whoami_command(&config, profile.as_deref(), json).await
@@ -517,8 +531,8 @@ async fn run_runtime_command(
         Commands::Solve { .. } => unreachable!("solve command is handled separately"),
         Commands::Debug { command } => handle_debug_command(config, json, command).await,
         Commands::ModelsDev { command } => handle_models_dev_command(json, command).await,
-        Commands::Profile { .. } | Commands::Whoami | Commands::Logout => {
-            unreachable!("profile/whoami/logout are handled before runtime load")
+        Commands::Profile { .. } | Commands::Login { .. } | Commands::Whoami | Commands::Logout => {
+            unreachable!("profile/login/whoami/logout are handled before runtime load")
         }
         Commands::Onboard { .. } => unreachable!("onboard command is handled before runtime load"),
         Commands::Config { .. } => unreachable!("config commands are handled separately"),

@@ -118,8 +118,12 @@ pub use unread::MarkBriefReadRequest;
 
 // Re-export shared helpers used across submodules.
 pub use auth::{
-    CurrentUserResponse, NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest,
-    SessionExchangeRequest, SessionResponse,
+    AuthMethodResponse, CurrentUserResponse, DeviceLoginCancelRequest, DeviceLoginCancelResponse,
+    DeviceLoginDecision, DeviceLoginDecisionRequest, DeviceLoginDecisionResponse,
+    DeviceLoginLookupRequest, DeviceLoginLookupResponse, DeviceLoginPollPendingResponse,
+    DeviceLoginPollRequest, DeviceLoginStartRequest, DeviceLoginStartResponse,
+    NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest, SessionExchangeRequest,
+    SessionResponse,
 };
 pub use content_reports::{CreateContentReportRequest, CreateContentReportResponse};
 pub use conversation::{
@@ -176,6 +180,7 @@ pub struct AppState {
     pub host: RuntimeHost,
     pub require_control_token: bool,
     pairing_tickets: Arc<std::sync::Mutex<auth::PairingTickets>>,
+    device_logins: Arc<std::sync::Mutex<auth::DeviceLoginStore>>,
     tailscale_serve_change: Arc<std::sync::Mutex<()>>,
     loopback_http_addr: Option<std::net::SocketAddr>,
     transport: ControlTransportKind,
@@ -224,6 +229,7 @@ pub use holon_domain::MAX_EVENT_STREAM_WINDOW;
 impl AppState {
     pub fn share_listener_state_from(mut self, other: &Self) -> Self {
         self.pairing_tickets = other.pairing_tickets.clone();
+        self.device_logins = other.device_logins.clone();
         self.tailscale_serve_change = other.tailscale_serve_change.clone();
         self.loopback_http_addr = other.loopback_http_addr;
         self.projection_gate = other.projection_gate.clone();
@@ -281,6 +287,7 @@ impl AppState {
             host,
             require_control_token,
             pairing_tickets: Arc::new(std::sync::Mutex::new(auth::PairingTickets::default())),
+            device_logins: Arc::new(std::sync::Mutex::new(auth::DeviceLoginStore::default())),
             tailscale_serve_change: Arc::new(std::sync::Mutex::new(())),
             loopback_http_addr: None,
             transport: ControlTransportKind::Tcp,
@@ -326,6 +333,7 @@ impl AppState {
             host,
             require_control_token: false,
             pairing_tickets: Arc::new(std::sync::Mutex::new(auth::PairingTickets::default())),
+            device_logins: Arc::new(std::sync::Mutex::new(auth::DeviceLoginStore::default())),
             tailscale_serve_change: Arc::new(std::sync::Mutex::new(())),
             loopback_http_addr: None,
             transport: ControlTransportKind::Unix,
@@ -1059,6 +1067,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/auth/oidc/callback", get(auth::complete_oidc_login))
         .route("/auth/method", get(auth::auth_method))
+        .route("/auth/device/start", post(auth::start_device_login))
+        .route("/auth/device/poll", post(auth::poll_device_login))
+        .route("/auth/device/cancel", post(auth::cancel_device_login))
+        .route("/auth/device/lookup", post(auth::lookup_device_login))
+        .route("/auth/device/decision", post(auth::decide_device_login))
         .route("/auth/session/exchange", post(auth::exchange_session))
         .route("/auth/pairing/issue", post(auth::issue_pairing_ticket))
         .route("/auth/pairing/redeem", post(auth::redeem_pairing_ticket))
@@ -1587,7 +1600,7 @@ fn authenticate_session_credentials(
     Err(last_error)
 }
 
-fn authenticate_session_credential(
+pub(crate) fn authenticate_session_credential(
     credential: &str,
     state: &AppState,
 ) -> AuthenticationResult<crate::authentication::AuthSessionRecord> {
@@ -1745,6 +1758,9 @@ async fn session_auth_middleware(
             | "/auth/oidc/native/start"
             | "/auth/oidc/callback"
             | "/auth/method"
+            | "/auth/device/start"
+            | "/auth/device/poll"
+            | "/auth/device/cancel"
             | "/auth/session/exchange"
             | "/auth/session/exchange/native"
             | "/auth/pairing/redeem"
@@ -1794,7 +1810,12 @@ async fn bootstrap_guard_middleware(
     ) || path.starts_with("/auth/session/")
         || matches!(
             path,
-            "/auth/pairing/issue"
+            "/auth/device/start"
+                | "/auth/device/poll"
+                | "/auth/device/cancel"
+                | "/auth/device/lookup"
+                | "/auth/device/decision"
+                | "/auth/pairing/issue"
                 | "/auth/pairing/redeem"
                 | "/auth/pairing/redeem/native"
                 | "/models/refresh"

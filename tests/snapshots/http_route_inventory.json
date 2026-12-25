@@ -2896,6 +2896,80 @@
   },
   {
     "method": "post",
+    "path": "/api/auth/device/cancel",
+    "handler": "cancel_device_login",
+    "operation_id": "deviceLoginCancel",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginCancelRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/decision",
+    "handler": "decide_device_login",
+    "operation_id": "deviceLoginDecision",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginDecisionRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/lookup",
+    "handler": "lookup_device_login",
+    "operation_id": "deviceLoginLookup",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginLookupRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/poll",
+    "handler": "poll_device_login",
+    "operation_id": "deviceLoginPoll",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginPollRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
+    "path": "/api/auth/device/start",
+    "handler": "start_device_login",
+    "operation_id": "deviceLoginStart",
+    "tag": "auth",
+    "parameters": [],
+    "request_schema": "DeviceLoginStartRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": []
+  },
+  {
+    "method": "post",
     "path": "/api/auth/pairing/issue",
     "handler": "issue_pairing_ticket",
     "operation_id": "pairingIssue",
