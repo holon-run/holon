@@ -234,7 +234,10 @@ pub(crate) use waiting::{
     PrepareWaitForOutcome, PreparedWaitForSettlement, WaitForBriefPublicationScope,
     WaitForContinuation, WaitForRegistrationOutcome, WaitForScope, WaitForWakeKind,
 };
-pub use workspace_control::{ExistingWorktreePolicy, WorkspaceSwitchTarget, WorktreeBranchPolicy};
+pub use workspace_control::{
+    ExistingWorktreePolicy, WorkspaceSwitchAccessRequest, WorkspaceSwitchTarget,
+    WorktreeBranchPolicy,
+};
 pub(crate) use worktree::format_worktree_task_summary;
 
 #[cfg(test)]

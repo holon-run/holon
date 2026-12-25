@@ -2918,7 +2918,7 @@ export interface paths {
         };
         /**
          * Workspace state
-         * @description Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and occupancy. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.
+         * @description Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and non-exclusive usage (`intent: read|write`, `exclusive: false`, independent `effective_access`). Concurrent writers on the same root can interfere; create a separate worktree when isolation matters. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.
          */
         get: operations["workspaceState"];
         put?: never;
@@ -2940,7 +2940,7 @@ export interface paths {
         put?: never;
         /**
          * Switch workspace
-         * @description Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.
+         * @description Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd and non-exclusive intent (`read` or `write`). Explicit `exclusive: true` or legacy `access_mode: exclusive_write` is rejected before mutation; concurrent writers on the same root can interfere, so create a separate worktree when isolation matters. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.
          */
         post: operations["switchWorkspace"];
         delete?: never;
@@ -2960,7 +2960,7 @@ export interface paths {
         put?: never;
         /**
          * Create worktree
-         * @description Create or safely reuse a managed worktree from an attached workspace. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.
+         * @description Create or safely reuse a managed worktree from an attached workspace when filesystem isolation from concurrent writers matters. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.
          */
         post: operations["createWorktree"];
         delete?: never;
@@ -2980,7 +2980,7 @@ export interface paths {
         put?: never;
         /**
          * Remove worktree
-         * @description Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or occupied roots and keeps unmerged branches; the built-in tool is not removed.
+         * @description Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or live-referenced roots and keeps unmerged branches; the built-in tool is not removed.
          */
         post: operations["removeWorktree"];
         delete?: never;
@@ -7662,11 +7662,32 @@ export interface components {
                         thinking_source?: "agent" | "profile" | "harness" | null;
                     } | null;
                     active_workspace_entry?: {
-                        /** @enum {string} */
-                        access_mode: "shared_read" | "exclusive_write";
+                        /**
+                         * @description Legacy compatibility field: emitted only as `shared_read` for read-only
+                         *      selections; never emitted as `exclusive_write` by non-exclusive servers.
+                         * @enum {string|null}
+                         */
+                        access_mode?: "shared_read" | "exclusive_write" | null;
                         cwd: string;
+                        /**
+                         * @description Effective workspace access derived from current grants and execution policy.
+                         *
+                         *      Missing authorization (`Unauthorized`) never defaults to write, and intent
+                         *      can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+                         * @enum {string|null}
+                         */
+                        effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+                        exclusive?: boolean | null;
                         execution_root: string;
                         execution_root_id: string;
+                        /**
+                         * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                         *
+                         *      Intent describes what a holder plans to do on a root; it never grants access
+                         *      and never elevates a read-only or missing authorization.
+                         * @enum {string|null}
+                         */
+                        intent?: "read" | "write" | null;
                         /** @enum {string} */
                         projection_kind: "canonical_root" | "git_worktree_root";
                         workspace_anchor: string;
@@ -8202,8 +8223,25 @@ export interface components {
                     /** @enum {string|null} */
                     access_mode?: "shared_read" | "exclusive_write" | null;
                     cwd?: string | null;
+                    /**
+                     * @description Effective workspace access derived from current grants and execution policy.
+                     *
+                     *      Missing authorization (`Unauthorized`) never defaults to write, and intent
+                     *      can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+                     * @enum {string|null}
+                     */
+                    effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+                    exclusive?: boolean | null;
                     execution_root?: string | null;
                     execution_root_id?: string | null;
+                    /**
+                     * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                     *
+                     *      Intent describes what a holder plans to do on a root; it never grants access
+                     *      and never elevates a read-only or missing authorization.
+                     * @enum {string|null}
+                     */
+                    intent?: "read" | "write" | null;
                     is_active: boolean;
                     /** @enum {string|null} */
                     projection_kind?: "canonical_root" | "git_worktree_root" | null;
@@ -16685,19 +16723,60 @@ export interface components {
          *      exactly one of `workspace_id`, `execution_root_id`, or `path`.
          */
         SwitchWorkspaceRequest: {
+            /**
+             * @description Legacy compatibility field: `shared_read` remains read-only;
+             *      `exclusive_write` is rejected before mutation with upgrade guidance.
+             * @enum {string|null}
+             */
+            access_mode?: "shared_read" | "exclusive_write" | null;
             cwd?: string | null;
+            /**
+             * @description Exclusivity flag: `Some(true)` is rejected before mutation;
+             *      `Some(false)` explicitly requests non-exclusive semantics.
+             */
+            exclusive?: boolean | null;
             execution_root_id?: string | null;
+            /**
+             * @description Desired non-exclusive usage intent (`read` or `write`). Writes are
+             *      non-exclusive and can interfere across concurrent writers; create a
+             *      separate worktree when isolation matters.
+             * @enum {string|null}
+             */
+            intent?: "read" | "write" | null;
             path?: string | null;
             workspace_id?: string | null;
         };
         /** SwitchWorkspaceResult */
         SwitchWorkspaceResult: {
-            /** @enum {string} */
-            access_mode: "shared_read" | "exclusive_write";
+            /**
+             * @description Legacy compatibility field: emitted only as `shared_read` for read-only
+             *      selections; never emitted as `exclusive_write` by non-exclusive servers.
+             * @enum {string|null}
+             */
+            access_mode?: "shared_read" | "exclusive_write" | null;
+            /** @description Advisory warning when another writer already shares this root. */
+            concurrent_write_warning?: string | null;
             cwd: string;
             disposition: string;
+            /**
+             * @description Effective workspace access derived from current grants and policy,
+             *      independent of usage intent.
+             * @enum {string|null}
+             */
+            effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+            /**
+             * @description Explicitly `Some(false)` from non-exclusive servers. Absent when
+             *      decoding a response from a legacy server.
+             */
+            exclusive?: boolean | null;
             execution_root: string;
             execution_root_id: string;
+            /**
+             * @description Non-exclusive usage intent (`read` or `write`). Absent only when
+             *      decoding a response from a legacy server.
+             * @enum {string|null}
+             */
+            intent?: "read" | "write" | null;
             /** @enum {string} */
             projection_kind: "canonical_root" | "git_worktree_root";
             summary_text?: string | null;
@@ -17829,12 +17908,41 @@ export interface components {
         };
         /** WorkspaceStateResult */
         WorkspaceStateResult: {
+            /**
+             * @description Public wire/tool view of an agent's active workspace projection.
+             *
+             *      Exposes `intent: read|write`, `exclusive: false`, and independent
+             *      `effective_access` without advertising legacy `exclusive_write` as a new
+             *      write response, while still decoding legacy server payloads that only sent
+             *      `access_mode`.
+             */
             active?: {
-                /** @enum {string} */
-                access_mode: "shared_read" | "exclusive_write";
+                /**
+                 * @description Legacy compatibility field: emitted only as `shared_read` for read-only
+                 *      selections; never emitted as `exclusive_write` by non-exclusive servers.
+                 * @enum {string|null}
+                 */
+                access_mode?: "shared_read" | "exclusive_write" | null;
                 cwd: string;
+                /**
+                 * @description Effective workspace access derived from current grants and execution policy.
+                 *
+                 *      Missing authorization (`Unauthorized`) never defaults to write, and intent
+                 *      can only narrow access — never elevate `Unauthorized` or `ReadOnly`.
+                 * @enum {string|null}
+                 */
+                effective_access?: "unauthorized" | "read_only" | "read_write" | null;
+                exclusive?: boolean | null;
                 execution_root: string;
                 execution_root_id: string;
+                /**
+                 * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                 *
+                 *      Intent describes what a holder plans to do on a root; it never grants access
+                 *      and never elevates a read-only or missing authorization.
+                 * @enum {string|null}
+                 */
+                intent?: "read" | "write" | null;
                 occupancy_id?: string | null;
                 /** @enum {string} */
                 projection_kind: "canonical_root" | "git_worktree_root";
@@ -17913,6 +18021,11 @@ export interface components {
                     resolved_base_commit?: string | null;
                 } | null;
             }[];
+            /**
+             * @description Legacy occupancy list retained empty by non-exclusive servers for wire
+             *      compatibility during rollout.
+             * @default []
+             */
             occupancies: {
                 /** @enum {string} */
                 access_mode: "shared_read" | "exclusive_write";
@@ -17926,6 +18039,104 @@ export interface components {
                 workspace_id: string;
             }[];
             summary_text?: string | null;
+            /**
+             * @description Derived non-exclusive usage view for visible workspaces/roots
+             *      (`intent: read|write`, `exclusive: false`, completeness, and concurrent
+             *      writer warnings), filtered by display visibility.
+             */
+            usage?: {
+                /** @enum {string} */
+                completeness: "complete" | "incomplete";
+                /**
+                 * @description Advisory warning when multiple writers share this root; never blocks
+                 *      or requires confirmation.
+                 */
+                concurrent_write_warning?: string | null;
+                /** @description Always `false` under non-exclusive multi-writer semantics. */
+                exclusive: boolean;
+                execution_root_id?: string | null;
+                /** @default false */
+                has_redacted_write_intent: boolean;
+                holders: {
+                    agent_id: string;
+                    /**
+                     * @description Always `false`: writes are non-exclusive and concurrent authorized
+                     *      writers may interfere; use separate worktrees when isolation matters.
+                     */
+                    exclusive: boolean;
+                    execution_root_id?: string | null;
+                    execution_root_path?: string | null;
+                    /** Format: uint64 */
+                    incarnation?: number | null;
+                    /**
+                     * @description Non-exclusive usage intent (`read` or `write`). Never grants access.
+                     * @enum {string}
+                     */
+                    intent: "read" | "write";
+                    reasons: ({
+                        exclusive: boolean;
+                        execution_root_id: string;
+                        /**
+                         * @description Non-exclusive usage intent derived from a workspace selection, task, or execution.
+                         *
+                         *      Intent describes what a holder plans to do on a root; it never grants access
+                         *      and never elevates a read-only or missing authorization.
+                         * @enum {string}
+                         */
+                        intent: "read" | "write";
+                        /** @constant */
+                        kind: "active_selection";
+                        /** @enum {string} */
+                        projection_kind: "canonical_root" | "git_worktree_root";
+                    } | {
+                        /** @constant */
+                        kind: "legacy_worktree_session";
+                        worktree_path?: string | null;
+                    } | {
+                        /** @constant */
+                        kind: "nonterminal_task";
+                        status: string;
+                        task_id: string;
+                        task_kind: string;
+                    } | {
+                        execution_id: string;
+                        /** @constant */
+                        kind: "in_flight_execution";
+                        source: string;
+                        state: string;
+                    })[];
+                    root_generation?: string | null;
+                    workspace_id: string;
+                }[];
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                redacted_holder_count: number;
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                uncertainty_count: number;
+                uncertainty_kinds?: string[];
+                workspace_id: string;
+            }[];
+            /**
+             * @description Explicit server capability proof for non-exclusive multi-writer
+             *      semantics (#5844). Absent on older servers.
+             */
+            workspace_capabilities?: {
+                /**
+                 * @description True when multiple authorized writers may concurrently select and write
+                 *      to the same execution root without write-lock exclusion.
+                 */
+                non_exclusive_write: boolean;
+                /**
+                 * @description True when usage views expose `intent: read|write`, `exclusive: false`,
+                 *      and independent `effective_access`.
+                 */
+                usage_intent_surface: boolean;
+            } | null;
             workspaces: {
                 /** Format: date-time */
                 created_at: string;

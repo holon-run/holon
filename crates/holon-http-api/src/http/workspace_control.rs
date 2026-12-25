@@ -26,7 +26,8 @@ use holon_domain::{
     CreateWorktreeResult, RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceStateResult,
 };
 use holon_runtime::runtime::{
-    ExistingWorktreePolicy, RuntimeHandle, WorkspaceSwitchTarget, WorktreeBranchPolicy,
+    ExistingWorktreePolicy, RuntimeHandle, WorkspaceSwitchAccessRequest, WorkspaceSwitchTarget,
+    WorktreeBranchPolicy,
 };
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
@@ -59,7 +60,9 @@ pub async fn workspace_state(
 ///
 /// Switch the target agent's active workspace projection. Request body is
 /// aligned with `SwitchWorkspaceArgs`: exactly one of `workspace_id`,
-/// `execution_root_id`, or `path`, with optional `cwd`.
+/// `execution_root_id`, or `path`, with optional `cwd`, non-exclusive `intent`
+/// (`read` or `write`), and `exclusive: false`. Explicit `exclusive: true` or
+/// legacy `access_mode: "exclusive_write"` is rejected before any mutation.
 pub async fn workspace_switch(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -68,6 +71,12 @@ pub async fn workspace_switch(
 ) -> HttpResult<Json<SwitchWorkspaceResult>> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let declared_caller = declared_control_caller(&headers)?;
+    let access = WorkspaceSwitchAccessRequest {
+        intent: request.intent,
+        exclusive: request.exclusive,
+        legacy_access_mode: request.access_mode,
+    };
+    access.validate_before_mutation().map_err(error_response)?;
     let workspace_id = normalize_optional_non_empty(request.workspace_id);
     let execution_root_id = normalize_optional_non_empty(request.execution_root_id);
     let path = normalize_optional_non_empty(request.path);
@@ -105,7 +114,7 @@ pub async fn workspace_switch(
     // (peer control-plane matrix). This matches the operator semantics of
     // `workspace/exit` with `confirm_agent_home_recovery`.
     let result = runtime
-        .switch_workspace(target, cwd, true)
+        .switch_workspace_with_access(target, cwd, access, true)
         .await
         .map_err(error_response)?;
     append_workspace_control_audit(
@@ -118,6 +127,9 @@ pub async fn workspace_switch(
             "workspace_id": result.workspace_id,
             "execution_root_id": result.execution_root_id,
             "disposition": result.disposition,
+            "intent": result.intent,
+            "exclusive": result.exclusive,
+            "effective_access": result.effective_access,
         }),
     )
     .await?;

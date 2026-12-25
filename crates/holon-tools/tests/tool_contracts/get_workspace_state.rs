@@ -1,8 +1,11 @@
 use super::serialize_success;
 use chrono::{Duration, Utc};
-use holon_domain::execution_types::{WorkspaceAccessMode, WorkspaceProjectionKind};
+use holon_domain::execution_types::{
+    WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind, WorkspaceUsageIntent,
+};
 use holon_domain::{
-    ActiveWorkspaceEntry, ExecutionRootEntry, WorkspaceOccupancyRecord, WorkspaceStateResult,
+    ExecutionRootEntry, WorkspaceActiveProjection, WorkspaceCapabilities, WorkspaceOccupancyRecord,
+    WorkspaceStateResult,
 };
 use holon_tools::builtins::{get_workspace_state::*, ToolModelRenderContext};
 use holon_tools::spec::ToolResultStatus;
@@ -46,18 +49,23 @@ fn renderer_bounds_large_execution_root_history_and_preserves_selection_order() 
         agent_id: "agent-1".into(),
         attached_workspace_ids: vec!["workspace-1".into()],
         workspaces: vec![],
-        active: Some(ActiveWorkspaceEntry {
+        active: Some(WorkspaceActiveProjection {
             workspace_id: "workspace-1".into(),
             workspace_anchor: "/tmp/repo".into(),
             execution_root_id: active_root_id.clone(),
             execution_root: "/tmp/active".into(),
             projection_kind: WorkspaceProjectionKind::CanonicalRoot,
-            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+            intent: Some(WorkspaceUsageIntent::Write),
+            exclusive: Some(false),
+            effective_access: Some(WorkspaceEffectiveAccess::ReadWrite),
+            access_mode: None,
             cwd: "/tmp/active".into(),
             occupancy_id: None,
             projection_metadata: None,
         }),
         execution_roots,
+        usage: vec![],
+        workspace_capabilities: Some(WorkspaceCapabilities::current()),
         occupancies: vec![WorkspaceOccupancyRecord {
             occupancy_id: "occupancy-1".into(),
             execution_root_id: occupied_root_id.clone(),

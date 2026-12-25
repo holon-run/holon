@@ -1803,6 +1803,7 @@ fn status_from_metadata(metadata: RuntimeServiceMetadata) -> RuntimeStatusRespon
         startup: None,
         disk_monitor: None,
         exclusive_event_sources: None,
+        workspace_capabilities: None,
     }
 }
 

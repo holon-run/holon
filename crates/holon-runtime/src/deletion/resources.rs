@@ -392,7 +392,10 @@ impl Attempt {
         if !claimed {
             return Ok(());
         }
-        let lease = host.acquire_workspace_cleanup_lease(&self.root);
+        let lease = host.reserve_real_reference_cleanup_lease(
+            &crate::host_registry::CheckoutFenceTarget::from_root_id(&self.root),
+            |_| Ok(()),
+        );
         let outcome = match (&self.reason, &lease) {
             (Some(reason), _) => Err(InspectError::Reason(reason.as_str())),
             (_, Err(_)) => Err(InspectError::Reason("in_use")),

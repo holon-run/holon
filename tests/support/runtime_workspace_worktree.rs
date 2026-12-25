@@ -280,7 +280,10 @@ pub async fn enter_workspace_conflict_preserves_existing_occupancy() -> Result<(
         )
         .await?;
 
-    let error = default_runtime
+    // #5844 cutover: write exclusivity is removed; a second authorized writer
+    // entering the same root succeeds concurrently without writing legacy
+    // workspace_occupancies rows.
+    default_runtime
         .enter_workspace(
             &workspace_entry,
             WorkspaceProjectionKind::CanonicalRoot,
@@ -288,24 +291,21 @@ pub async fn enter_workspace_conflict_preserves_existing_occupancy() -> Result<(
             Some(workspace.clone()),
             None,
         )
-        .await
-        .expect_err("exclusive_write conflict should fail");
-    assert!(error
-        .to_string()
-        .contains("already has an exclusive_write holder"));
+        .await?;
 
     let state = default_runtime.agent_state().await?;
     let active_entry = state
         .active_workspace_entry
-        .expect("shared_read entry should still be active");
-    assert_eq!(active_entry.access_mode, WorkspaceAccessMode::SharedRead);
+        .expect("second writer entry should be active");
+    assert_eq!(
+        active_entry.usage_intent(),
+        holon::types::WorkspaceUsageIntent::Write
+    );
+    assert!(active_entry.occupancy_id.is_none());
+    assert!(host.workspace_occupancies()?.is_empty());
 
     let summary = ready_agent_summary(&default_runtime).await?;
-    let occupancy = summary
-        .active_workspace_occupancy
-        .as_ref()
-        .expect("shared_read occupancy should still be held");
-    assert_eq!(occupancy.access_mode, WorkspaceAccessMode::SharedRead);
+    assert!(summary.active_workspace_occupancy.is_none());
     Ok(())
 }
 

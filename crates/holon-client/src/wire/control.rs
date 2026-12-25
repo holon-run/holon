@@ -486,7 +486,7 @@ pub struct DetachWorkspaceRequest {
 
 /// Workspace switch request aligned with the `SwitchWorkspaceArgs` contract:
 /// exactly one of `workspace_id`, `execution_root_id`, or `path`.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchWorkspaceRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +497,19 @@ pub struct SwitchWorkspaceRequest {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Desired non-exclusive usage intent (`read` or `write`). Writes are
+    /// non-exclusive and can interfere across concurrent writers; create a
+    /// separate worktree when isolation matters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<holon_domain::WorkspaceUsageIntent>,
+    /// Exclusivity flag: `Some(true)` is rejected before mutation;
+    /// `Some(false)` explicitly requests non-exclusive semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    /// Legacy compatibility field: `shared_read` remains read-only;
+    /// `exclusive_write` is rejected before mutation with upgrade guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<holon_domain::execution_types::WorkspaceAccessMode>,
 }
 
 /// Existing-worktree policy aligned with `CreateWorktreeArgs.on_existing`.

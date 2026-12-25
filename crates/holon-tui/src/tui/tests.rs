@@ -392,7 +392,10 @@ fn build_workspace_snapshot_from_active(
             execution_root: Some(entry.execution_root.display().to_string()),
             cwd: Some(entry.cwd.display().to_string()),
             projection_kind: Some(entry.projection_kind),
-            access_mode: Some(entry.access_mode),
+            intent: Some(entry.usage_intent()),
+            exclusive: Some(false),
+            effective_access: None,
+            access_mode: entry.usage_intent().to_wire_legacy_access_mode(),
             worktree: entry.projection_metadata.as_ref().map(|m| {
                 let (branch, path) = match m {
                     crate::types::WorkspaceProjectionMetadata::ManagedWorktree(metadata) => (
@@ -426,6 +429,9 @@ fn build_workspace_snapshot_from_active(
                 execution_root: None,
                 cwd: None,
                 projection_kind: None,
+                intent: None,
+                exclusive: None,
+                effective_access: None,
                 access_mode: None,
                 worktree: None,
             });

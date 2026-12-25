@@ -1599,7 +1599,10 @@ fn sample_snapshot() -> AgentStateSnapshot {
                 execution_root: Some("/tmp/ws-boot".into()),
                 cwd: Some("/tmp/ws-boot/wt".into()),
                 projection_kind: Some(WorkspaceProjectionKind::CanonicalRoot),
-                access_mode: Some(WorkspaceAccessMode::ExclusiveWrite),
+                intent: Some(crate::system::WorkspaceUsageIntent::Write),
+                exclusive: Some(false),
+                effective_access: Some(crate::system::WorkspaceEffectiveAccess::ReadWrite),
+                access_mode: None,
                 worktree: Some(crate::types::WorktreeInfo {
                     branch: Some("feature/demo".into()),
                     path: Some("/tmp/ws-boot/wt".into()),

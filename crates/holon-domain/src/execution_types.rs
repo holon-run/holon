@@ -134,12 +134,72 @@ pub enum WorkspaceAccessMode {
     ExclusiveWrite,
 }
 
+/// Advisory warning emitted when multiple writers share the same execution root.
+///
+/// Writes are non-exclusive and can interfere; callers that need filesystem
+/// isolation should create a separate worktree.
+pub const WORKSPACE_CONCURRENT_WRITE_WARNING: &str =
+    "multiple writers share this execution root; writes are non-exclusive and can interfere—create a separate worktree with CreateWorktree (or `holon workspace worktree create`) when isolation matters";
+
+/// Guidance returned when an online caller requests exclusive write semantics.
+pub const WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE: &str =
+    "exclusive write locking is no longer supported; use non-exclusive write (`intent: \"write\"`, `exclusive: false`) — noting that concurrent writers can interfere — or create a separate worktree with `CreateWorktree` (`holon workspace worktree create`) when isolation matters";
+
+/// Explicit capability proof advertised by a Holon server that implements
+/// non-exclusive multi-writer workspace semantics (#5844).
+///
+/// Clients must never infer non-exclusive multi-writer support from the
+/// absence of this object or from route existence alone.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceCapabilities {
+    /// True when multiple authorized writers may concurrently select and write
+    /// to the same execution root without write-lock exclusion.
+    pub non_exclusive_write: bool,
+    /// True when usage views expose `intent: read|write`, `exclusive: false`,
+    /// and independent `effective_access`.
+    pub usage_intent_surface: bool,
+}
+
+impl WorkspaceCapabilities {
+    pub const fn current() -> Self {
+        Self {
+            non_exclusive_write: true,
+            usage_intent_surface: true,
+        }
+    }
+}
+
+/// Client-side classification of a server's workspace write-exclusivity semantics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceServerSemantics {
+    /// Server explicitly proved `workspace_capabilities.non_exclusive_write == true`.
+    NonExclusiveMultiWriter,
+    /// Server omitted non-exclusive capability proof (or advertised `false`) and
+    /// exposed legacy exclusive/occupancy semantics.
+    LegacyExclusive,
+    /// Server omitted non-exclusive capability proof and its write semantics
+    /// cannot be verified.
+    Unknown,
+}
+
 /// Non-exclusive usage intent derived from a workspace selection, task, or execution.
 ///
 /// Intent describes what a holder plans to do on a root; it never grants access
 /// and never elevates a read-only or missing authorization.
 #[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    ValueEnum,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceUsageIntent {
@@ -153,6 +213,29 @@ impl WorkspaceUsageIntent {
         match (self, other) {
             (Self::Write, _) | (_, Self::Write) => Self::Write,
             (Self::Read, Self::Read) => Self::Read,
+        }
+    }
+
+    /// Map usage intent to the zero-schema-change persisted `WorkspaceAccessMode`
+    /// storage representation (`agent_states.payload_json`).
+    ///
+    /// Never emit `ExclusiveWrite` in new online write responses; use
+    /// `intent: read|write` with `exclusive: false` and independent
+    /// `effective_access` instead.
+    pub fn to_persisted_access_mode(self) -> WorkspaceAccessMode {
+        match self {
+            Self::Read => WorkspaceAccessMode::SharedRead,
+            Self::Write => WorkspaceAccessMode::ExclusiveWrite,
+        }
+    }
+
+    /// Legacy compatibility `access_mode` value for online responses:
+    /// preserves `shared_read` for read-only selections and omits the legacy
+    /// `exclusive_write` enum for write selections.
+    pub fn to_wire_legacy_access_mode(self) -> Option<WorkspaceAccessMode> {
+        match self {
+            Self::Read => Some(WorkspaceAccessMode::SharedRead),
+            Self::Write => None,
         }
     }
 }
@@ -268,6 +351,21 @@ pub fn workspace_access_mode_label(value: Option<WorkspaceAccessMode>) -> &'stat
     value
         .map(workspace_access_mode_kind_label)
         .unwrap_or("none")
+}
+
+pub fn workspace_usage_intent_label(value: WorkspaceUsageIntent) -> &'static str {
+    match value {
+        WorkspaceUsageIntent::Read => "read",
+        WorkspaceUsageIntent::Write => "write",
+    }
+}
+
+pub fn workspace_effective_access_label(value: WorkspaceEffectiveAccess) -> &'static str {
+    match value {
+        WorkspaceEffectiveAccess::Unauthorized => "unauthorized",
+        WorkspaceEffectiveAccess::ReadOnly => "read_only",
+        WorkspaceEffectiveAccess::ReadWrite => "read_write",
+    }
 }
 
 pub fn execution_guarantee_label(value: ExecutionGuaranteeLevel) -> &'static str {

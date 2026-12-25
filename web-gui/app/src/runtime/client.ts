@@ -265,7 +265,10 @@ interface AgentListEntryDto {
     execution_root?: string;
     cwd?: string;
     projection_kind?: string;
-    access_mode?: string;
+    intent?: string | null;
+    exclusive?: boolean | null;
+    effective_access?: string | null;
+    access_mode?: string | null;
     projection_metadata?: {
       worktree_branch?: string;
       worktree_path?: string;
@@ -3875,6 +3878,20 @@ export function projectRosterAgents(snapshot: AgentRosterSnapshotDto): AgentSumm
   });
 }
 
+function formatWorkspaceModeDisplay(
+  intent?: string | null,
+  exclusive?: boolean | null,
+  accessMode?: string | null,
+): string | undefined {
+  if (intent && exclusive === false) {
+    return `${intent} (non-exclusive)`;
+  }
+  if (accessMode) {
+    return `legacy:${accessMode}`;
+  }
+  return intent ?? undefined;
+}
+
 function projectWorkspaceFromInfo(ws: AgentStateDto["workspace"]["workspaces"][number]): WorkspaceSummary {
   const anchor = ws.workspace_anchor ?? ws.execution_root ?? ws.cwd ?? "—";
   const name = ws.workspace_alias ?? basename(anchor) ?? ws.workspace_id ?? "not bound";
@@ -3885,7 +3902,10 @@ function projectWorkspaceFromInfo(ws: AgentStateDto["workspace"]["workspaces"][n
     anchor,
     executionRootId: ws.execution_root_id ?? undefined,
     projectionKind: ws.projection_kind ?? undefined,
-    accessMode: ws.access_mode ?? undefined,
+    intent: ws.intent ?? undefined,
+    exclusive: ws.exclusive ?? undefined,
+    effectiveAccess: ws.effective_access ?? undefined,
+    accessMode: formatWorkspaceModeDisplay(ws.intent, ws.exclusive, ws.access_mode),
     executionRoot: ws.execution_root ?? undefined,
     cwd: ws.cwd ?? undefined,
     worktree: wt
@@ -3909,7 +3929,10 @@ function projectWorkspaceFromListEntry(entry: NonNullable<AgentListEntryDto["act
     anchor,
     executionRootId: entry.execution_root_id,
     projectionKind: entry.projection_kind,
-    accessMode: entry.access_mode,
+    intent: entry.intent ?? undefined,
+    exclusive: entry.exclusive ?? undefined,
+    effectiveAccess: entry.effective_access ?? undefined,
+    accessMode: formatWorkspaceModeDisplay(entry.intent, entry.exclusive, entry.access_mode),
     executionRoot: entry.execution_root,
     cwd: entry.cwd,
     worktree: metadata?.worktree_branch || metadata?.worktree_path

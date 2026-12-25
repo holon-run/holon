@@ -522,6 +522,109 @@ pub(crate) fn execution_root_sync(storage: &AppStorage) -> PathBuf {
         .unwrap_or_else(|| detached_execution_root(storage))
 }
 
+pub(crate) fn display_usage_to_wire(
+    display: WorkspaceUsageDisplayView,
+) -> crate::types::WorkspaceRootUsageView {
+    let completeness = match display.completeness {
+        WorkspaceUsageCompleteness::Complete => {
+            crate::types::WorkspaceUsageCompletenessKind::Complete
+        }
+        WorkspaceUsageCompleteness::Incomplete => {
+            crate::types::WorkspaceUsageCompletenessKind::Incomplete
+        }
+    };
+    let visible_writers = display
+        .holders
+        .iter()
+        .filter(|holder| holder.intent == WorkspaceUsageIntent::Write)
+        .count();
+    let total_writer_signals = visible_writers + usize::from(display.has_redacted_write_intent);
+    let concurrent_write_warning = (total_writer_signals >= 2)
+        .then(|| crate::types::WORKSPACE_CONCURRENT_WRITE_WARNING.to_string());
+    let holders = display
+        .holders
+        .into_iter()
+        .map(|holder| crate::types::WorkspaceUsageHolderView {
+            agent_id: holder.holder.agent_id,
+            incarnation: holder.holder.incarnation,
+            workspace_id: holder.workspace_id,
+            execution_root_id: holder.execution_root_id,
+            execution_root_path: holder.execution_root_path,
+            root_generation: holder.root_generation,
+            intent: holder.intent,
+            exclusive: false,
+            reasons: holder
+                .reasons
+                .into_iter()
+                .map(|reason| match reason {
+                    WorkspaceUsageDisplayReason::ActiveSelection {
+                        execution_root_id,
+                        projection_kind,
+                        intent,
+                    } => crate::types::WorkspaceUsageReasonView::ActiveSelection {
+                        execution_root_id,
+                        projection_kind,
+                        intent,
+                        exclusive: false,
+                    },
+                    WorkspaceUsageDisplayReason::LegacyWorktreeSession { worktree_path } => {
+                        crate::types::WorkspaceUsageReasonView::LegacyWorktreeSession {
+                            worktree_path,
+                        }
+                    }
+                    WorkspaceUsageDisplayReason::NonterminalTask {
+                        task_id,
+                        kind,
+                        status,
+                    } => crate::types::WorkspaceUsageReasonView::NonterminalTask {
+                        task_id,
+                        task_kind: kind,
+                        status,
+                    },
+                    WorkspaceUsageDisplayReason::InFlightExecution {
+                        execution_id,
+                        source,
+                        state,
+                    } => crate::types::WorkspaceUsageReasonView::InFlightExecution {
+                        execution_id,
+                        source: match source {
+                            WorkspaceExecutionSource::LiveObservation => "live_observation",
+                            WorkspaceExecutionSource::DurableRun => "durable_run",
+                            WorkspaceExecutionSource::DurableTurn => "durable_turn",
+                            WorkspaceExecutionSource::DurableAttempt => "durable_attempt",
+                            WorkspaceExecutionSource::DurablePendingTool => "durable_pending_tool",
+                        }
+                        .to_string(),
+                        state: match state {
+                            WorkspaceExecutionState::Running => "running",
+                            WorkspaceExecutionState::Cancelling => "cancelling",
+                            WorkspaceExecutionState::ExitUnknown => "exit_unknown",
+                            WorkspaceExecutionState::Exited => "exited",
+                        }
+                        .to_string(),
+                    },
+                })
+                .collect(),
+        })
+        .collect();
+    crate::types::WorkspaceRootUsageView {
+        workspace_id: display.workspace_id,
+        execution_root_id: display.execution_root_id,
+        completeness,
+        exclusive: false,
+        holders,
+        redacted_holder_count: display.redacted_holder_count,
+        has_redacted_write_intent: display.has_redacted_write_intent,
+        uncertainty_count: display.uncertainty_count,
+        uncertainty_kinds: display
+            .uncertainty_kinds
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        concurrent_write_warning,
+    }
+}
+
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod tests;
@@ -529,3 +632,7 @@ mod tests;
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod usage_tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+mod multi_writer_tests;

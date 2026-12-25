@@ -5,7 +5,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use holon_domain::{
-    execution_types::{WorkspaceAccessMode, WorkspaceProjectionKind},
+    execution_types::{
+        WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind,
+        WorkspaceUsageIntent,
+    },
     work_item_scheduling::{
         WorkItemCandidateClass, WorkItemFocus, WorkItemSchedulingProjection,
         WorkItemSchedulingReasonCode,
@@ -116,6 +119,12 @@ pub struct SlimWorkspaceDto {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_kind: Option<WorkspaceProjectionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<WorkspaceUsageIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_access: Option<WorkspaceEffectiveAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<WorkspaceAccessMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +264,9 @@ impl From<SlimWorkspaceDto> for holon_domain::AgentWorkspaceInfo {
             execution_root: workspace.execution_root,
             cwd: workspace.cwd,
             projection_kind: workspace.projection_kind,
+            intent: workspace.intent,
+            exclusive: workspace.exclusive,
+            effective_access: workspace.effective_access,
             access_mode: workspace.access_mode,
             worktree: workspace.worktree.map(Into::into),
         }
@@ -273,6 +285,9 @@ impl From<holon_domain::AgentWorkspaceInfo> for SlimWorkspaceDto {
             execution_root: workspace.execution_root,
             cwd: workspace.cwd,
             projection_kind: workspace.projection_kind,
+            intent: workspace.intent,
+            exclusive: workspace.exclusive,
+            effective_access: workspace.effective_access,
             access_mode: workspace.access_mode,
             worktree: workspace.worktree.map(Into::into),
         }

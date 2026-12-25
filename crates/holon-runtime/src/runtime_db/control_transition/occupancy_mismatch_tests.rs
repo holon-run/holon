@@ -5,6 +5,7 @@
 //! redacted, classified reason.
 
 use super::*;
+use crate::runtime_db::evidence::upsert_workspace_occupancy_tx;
 
 const DAMAGES: [(&str, ControlOccupancyMismatch); 4] = [
     ("holder", ControlOccupancyMismatch::Holder),
@@ -175,6 +176,8 @@ fn non_stop_actions_fail_closed_with_the_classified_mismatch() {
 
 #[test]
 fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
+    // #5844 cutover: Stop clears active_workspace_entry cleanly while stopping all
+    // writes/updates to the legacy `workspace_occupancies` table.
     let running = Fixture::new();
     running.seed_all();
     let command = running.command(ControlAction::Stop);
@@ -184,16 +187,8 @@ fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
     };
     assert_eq!(delta.state.status, AgentStatus::Stopped);
     assert!(delta.state.active_workspace_entry.is_none());
-    assert_eq!(
-        receipt.outcome.released_occupancy_id.as_deref(),
-        Some("occupancy-1")
-    );
-    assert!(delta
-        .workspace_occupancy
-        .as_ref()
-        .unwrap()
-        .released_at
-        .is_some());
+    assert!(receipt.outcome.released_occupancy_id.is_none());
+    assert!(delta.workspace_occupancy.is_none());
 
     let idle = Fixture::new();
     seed_occupied_idle(&idle);
@@ -204,11 +199,9 @@ fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
     };
     assert_eq!(delta.state.status, AgentStatus::Stopped);
     assert!(delta.state.active_workspace_entry.is_none());
-    assert_eq!(
-        receipt.outcome.released_occupancy_id.as_deref(),
-        Some("occupancy-1")
-    );
-    // The Stop cleared the entry, so the released row is checked directly.
+    assert!(receipt.outcome.released_occupancy_id.is_none());
+    assert!(delta.workspace_occupancy.is_none());
+    // Pre-existing legacy row remains untouched (neither mutated nor deleted).
     let stored: WorkspaceOccupancyRecord = idle
         .db
         .connection()
@@ -223,5 +216,5 @@ fn normal_running_and_idle_stop_release_a_consistent_occupancy() {
             },
         )
         .unwrap();
-    assert!(stored.released_at.is_some());
+    assert!(stored.released_at.is_none());
 }

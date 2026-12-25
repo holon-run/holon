@@ -1218,8 +1218,9 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
                 col_released,
                 payload_json,
             });
-            occupancy_evidence.push(occ.clone());
-            occupancies_to_release.push(occ);
+            occupancy_evidence.push(occ);
+            // #5844: Policy v2 deletion handoff does not mutate the legacy
+            // `workspace_occupancies` table (existing rows remain untouched).
         }
     }
 

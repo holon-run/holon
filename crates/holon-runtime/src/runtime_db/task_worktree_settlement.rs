@@ -13,7 +13,7 @@ use crate::types::{
 };
 
 use super::{
-    evidence::{upsert_agent_state_at_tx, upsert_workspace_occupancy_tx},
+    evidence::upsert_agent_state_at_tx,
     repositories::{decode_workspace_occupancy_payload, projected_agent_state_on},
     RuntimeDb,
 };
@@ -226,20 +226,8 @@ impl TaskWorktreeSettlementRepository<'_> {
             verify_real_references(tx)?;
 
             let now = Utc::now();
-            if let Some(projection) = expected_projection {
+            if expected_projection.is_some() {
                 state.active_workspace_entry = None;
-                // Best-effort housekeeping for any matching legacy occupancy
-                // record while occupancy writes remain enabled until #5844;
-                // missing or unrelated legacy rows never gate the handoff.
-                if let Some(occupancy_id) = projection.occupancy_id.as_deref() {
-                    release_matching_legacy_occupancy_on(
-                        tx,
-                        occupancy_id,
-                        &binding.child_id,
-                        &binding.execution_root_id,
-                        now,
-                    )?;
-                }
             }
             if expected_projection.is_some() || legacy_session.is_some() {
                 upsert_agent_state_at_tx(tx, &state, now)?;
@@ -299,35 +287,6 @@ impl TaskWorktreeSettlementRepository<'_> {
             Ok(())
         })
     }
-}
-
-pub(super) fn release_matching_legacy_occupancy_on(
-    tx: &rusqlite::Transaction<'_>,
-    occupancy_id: &str,
-    holder_agent_id: &str,
-    execution_root_id: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<()> {
-    let payload: Option<String> = tx
-        .query_row(
-            "SELECT payload_json FROM workspace_occupancies
-             WHERE occupancy_id = ?1 AND released_at IS NULL",
-            [occupancy_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(payload) = payload else {
-        return Ok(());
-    };
-    let mut record = decode_workspace_occupancy_payload(&payload)?;
-    if record.holder_agent_id == holder_agent_id
-        && record.execution_root_id == execution_root_id
-        && record.released_at.is_none()
-    {
-        record.released_at = Some(now);
-        upsert_workspace_occupancy_tx(tx, &record)?;
-    }
-    Ok(())
 }
 
 #[allow(dead_code)]

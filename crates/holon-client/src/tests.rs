@@ -635,3 +635,396 @@ fn parse_sse_frame_ignores_comments_and_multiline_data() {
     assert_eq!(parsed.data.event_type, "message_admitted");
     assert_eq!(parsed.data.agent_id, "default");
 }
+
+async fn spawn_workspace_compat_mock_server(
+    status_body: Option<serde_json::Value>,
+    switch_body: serde_json::Value,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_task = recorded.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(n) = socket.read(&mut buf).await else {
+                break;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or_default().to_string();
+            recorded_task.lock().unwrap().push(first_line.clone());
+
+            let (status_line, body_str) = if first_line
+                .starts_with("GET /api/control/runtime/status ")
+            {
+                match &status_body {
+                    Some(body) => ("HTTP/1.1 200 OK", serde_json::to_string(body).unwrap()),
+                    None => (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({
+                            "error": {
+                                "code": "not_found",
+                                "message": "legacy server has no status endpoint"
+                            }
+                        })
+                        .to_string(),
+                    ),
+                }
+            } else if first_line.starts_with("POST /api/control/agents/agent-a/workspace/switch ") {
+                (
+                    "HTTP/1.1 200 OK",
+                    serde_json::to_string(&switch_body).unwrap(),
+                )
+            } else {
+                (
+                    "HTTP/1.1 404 Not Found",
+                    serde_json::json!({"error":{"code":"not_found","message":"unexpected route"}})
+                        .to_string(),
+                )
+            };
+
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                body_str.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}"), recorded, server)
+}
+
+fn minimal_runtime_status_json(
+    workspace_capabilities: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "ok": true,
+        "healthy": true,
+        "pid": 42,
+        "home_dir": "/tmp/holon-home",
+        "socket_path": "/tmp/holon.sock",
+        "http_addr": "127.0.0.1:7878",
+        "started_at": "2026-04-19T08:00:00Z",
+        "config_fingerprint": "fp_test",
+        "product_version": "0.64.0",
+        "control_protocol_version": 1
+    });
+    if let Some(caps) = workspace_capabilities {
+        obj.as_object_mut()
+            .unwrap()
+            .insert("workspace_capabilities".to_string(), caps);
+    }
+    obj
+}
+
+fn minimal_switch_workspace_result_json() -> serde_json::Value {
+    serde_json::json!({
+        "disposition": "switched",
+        "workspace_id": "ws_1",
+        "workspace_anchor": "/tmp/repo",
+        "execution_root_id": "er_1",
+        "execution_root": "/tmp/repo",
+        "cwd": "/tmp/repo",
+        "projection_kind": "canonical_root",
+        "intent": "write",
+        "exclusive": false,
+        "effective_access": "read_write"
+    })
+}
+
+fn test_http_client(base_url: String) -> super::LocalClient {
+    let config = super::ConnectionConfig {
+        home_dir: std::path::PathBuf::from("/tmp/holon-test-home"),
+        default_agent_id: "default".to_string(),
+        socket_path: std::path::PathBuf::from("/tmp/holon-test-nonexistent.sock"),
+        control_token: Some("test-token".to_string()),
+        http_addr: "127.0.0.1:0".to_string(),
+    };
+    super::LocalClient::remote(config, base_url, "test-token").unwrap()
+}
+
+#[test]
+fn workspace_server_semantics_distinguishes_new_legacy_and_unknown_servers() {
+    use super::LocalClient;
+    use crate::wire::RuntimeStatusResponse;
+    use holon_domain::execution_types::WorkspaceProjectionKind;
+    use holon_domain::{
+        WorkspaceActiveProjection, WorkspaceCapabilities, WorkspaceServerSemantics,
+        WorkspaceStateResult, WorkspaceUsageIntent,
+    };
+
+    // 1. New server explicitly proving non_exclusive_write: true.
+    let new_status: RuntimeStatusResponse = serde_json::from_value(minimal_runtime_status_json(
+        Some(serde_json::to_value(WorkspaceCapabilities::current()).unwrap()),
+    ))
+    .unwrap();
+    assert_eq!(
+        LocalClient::classify_workspace_server_semantics(Some(&new_status), None),
+        WorkspaceServerSemantics::NonExclusiveMultiWriter
+    );
+
+    // 2. Server explicitly advertising non_exclusive_write: false -> LegacyExclusive.
+    let legacy_caps_status: RuntimeStatusResponse =
+        serde_json::from_value(minimal_runtime_status_json(Some(serde_json::json!({
+            "non_exclusive_write": false,
+            "usage_intent_surface": false
+        }))))
+        .unwrap();
+    assert_eq!(
+        LocalClient::classify_workspace_server_semantics(Some(&legacy_caps_status), None),
+        WorkspaceServerSemantics::LegacyExclusive
+    );
+
+    // 3. Old server omitting workspace_capabilities -> Unknown when status alone.
+    let missing_caps_status: RuntimeStatusResponse =
+        serde_json::from_value(minimal_runtime_status_json(None)).unwrap();
+    assert_eq!(
+        LocalClient::classify_workspace_server_semantics(Some(&missing_caps_status), None),
+        WorkspaceServerSemantics::Unknown
+    );
+
+    // 4. Old server omitting workspace_capabilities in state but returning legacy
+    // exclusive_write active access_mode -> LegacyExclusive.
+    let legacy_state: WorkspaceStateResult = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-a",
+        "attached_workspace_ids": ["ws_1"],
+        "workspaces": [],
+        "active": {
+            "workspace_id": "ws_1",
+            "workspace_anchor": "/tmp/repo",
+            "execution_root_id": "er_1",
+            "execution_root": "/tmp/repo",
+            "projection_kind": "canonical_root",
+            "cwd": "/tmp/repo",
+            "access_mode": "exclusive_write",
+            "occupancy_id": "occ_legacy"
+        },
+        "execution_roots": [],
+        "occupancies": []
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_state.server_semantics(),
+        WorkspaceServerSemantics::LegacyExclusive
+    );
+    assert_eq!(
+        LocalClient::classify_workspace_server_semantics(
+            Some(&missing_caps_status),
+            Some(&legacy_state)
+        ),
+        WorkspaceServerSemantics::LegacyExclusive
+    );
+
+    // 5. Unknown server omitting both workspace_capabilities and legacy exclusive signals.
+    let unknown_state = WorkspaceStateResult {
+        agent_id: "agent-a".to_string(),
+        attached_workspace_ids: vec!["ws_1".to_string()],
+        workspaces: Vec::new(),
+        active: Some(WorkspaceActiveProjection {
+            workspace_id: "ws_1".to_string(),
+            workspace_anchor: std::path::PathBuf::from("/tmp/repo"),
+            execution_root_id: "er_1".to_string(),
+            execution_root: std::path::PathBuf::from("/tmp/repo"),
+            projection_kind: WorkspaceProjectionKind::CanonicalRoot,
+            projection_metadata: None,
+            cwd: std::path::PathBuf::from("/tmp/repo"),
+            intent: Some(WorkspaceUsageIntent::Read),
+            exclusive: Some(false),
+            effective_access: None,
+            access_mode: None,
+            occupancy_id: None,
+        }),
+        execution_roots: Vec::new(),
+        usage: Vec::new(),
+        occupancies: Vec::new(),
+        workspace_capabilities: None,
+        summary_text: None,
+    };
+    assert_eq!(
+        unknown_state.server_semantics(),
+        WorkspaceServerSemantics::Unknown
+    );
+}
+
+#[tokio::test]
+async fn new_client_refuses_shared_write_against_old_server_with_zero_side_effects() {
+    use crate::wire::SwitchWorkspaceRequest;
+    use holon_domain::execution_types::WorkspaceAccessMode;
+    use holon_domain::WorkspaceUsageIntent;
+
+    // Case A: Old server omits `workspace_capabilities` in /api/control/runtime/status.
+    let (base_url, recorded, server) = spawn_workspace_compat_mock_server(
+        Some(minimal_runtime_status_json(None)),
+        minimal_switch_workspace_result_json(),
+    )
+    .await;
+    let client = test_http_client(base_url);
+
+    // Explicit non-exclusive write must fail BEFORE issuing any POST mutation.
+    let err = client
+        .switch_workspace(
+            "agent-a",
+            SwitchWorkspaceRequest {
+                workspace_id: Some("ws_1".to_string()),
+                intent: Some(WorkspaceUsageIntent::Write),
+                exclusive: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("old server without capability proof must refuse shared write");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("lacks non-exclusive workspace capability proof")
+            && msg.contains("legacy or unknown")
+            && msg.contains("without side effects"),
+        "unexpected error: {msg}"
+    );
+
+    // Default switch (omitting intent/access_mode) must also fail BEFORE POST.
+    let default_err = client
+        .switch_workspace(
+            "agent-a",
+            SwitchWorkspaceRequest {
+                workspace_id: Some("ws_1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("default write switch against unproven server must fail closed");
+    assert!(format!("{default_err:#}").contains("without side effects"));
+
+    // Strictly read-only request (`intent: read` or legacy `shared_read`) is still permitted.
+    let read_res = client
+        .switch_workspace(
+            "agent-a",
+            SwitchWorkspaceRequest {
+                workspace_id: Some("ws_1".to_string()),
+                access_mode: Some(WorkspaceAccessMode::SharedRead),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("read-only switch remains compatible with old server");
+    assert_eq!(read_res.workspace_id, "ws_1");
+
+    let requests = recorded.lock().unwrap().clone();
+    let post_count = requests
+        .iter()
+        .filter(|line| line.starts_with("POST "))
+        .count();
+    assert_eq!(
+        post_count, 1,
+        "only the read-only switch should issue a POST; write/default attempts must have zero POST side effects: {requests:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn new_client_refuses_shared_write_when_capability_false_or_status_missing_with_zero_posts() {
+    use crate::wire::SwitchWorkspaceRequest;
+    use holon_domain::WorkspaceUsageIntent;
+
+    // Case B: Server explicitly advertises non_exclusive_write: false.
+    let (base_url, recorded, server) = spawn_workspace_compat_mock_server(
+        Some(minimal_runtime_status_json(Some(serde_json::json!({
+            "non_exclusive_write": false,
+            "usage_intent_surface": true
+        })))),
+        minimal_switch_workspace_result_json(),
+    )
+    .await;
+    let client = test_http_client(base_url);
+    let err = client
+        .switch_workspace(
+            "agent-a",
+            SwitchWorkspaceRequest {
+                workspace_id: Some("ws_1".to_string()),
+                intent: Some(WorkspaceUsageIntent::Write),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("non_exclusive_write=false must block shared write");
+    assert!(format!("{err:#}").contains("legacy exclusive workspace semantics"));
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| !line.starts_with("POST ")),
+        "zero POSTs expected when non_exclusive_write is false"
+    );
+    server.abort();
+
+    // Case C: Old server returns 404 on /api/control/runtime/status.
+    let (base_url, recorded, server) =
+        spawn_workspace_compat_mock_server(None, minimal_switch_workspace_result_json()).await;
+    let client = test_http_client(base_url);
+    let err = client
+        .switch_workspace(
+            "agent-a",
+            SwitchWorkspaceRequest {
+                workspace_id: Some("ws_1".to_string()),
+                intent: Some(WorkspaceUsageIntent::Write),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unverifiable status probe must block shared write");
+    assert!(format!("{err:#}").contains("without side effects"));
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| !line.starts_with("POST ")),
+        "zero POSTs expected when status probe fails"
+    );
+    server.abort();
+
+    // Case D: New server proves non_exclusive_write: true -> shared write succeeds.
+    let (base_url, recorded, server) = spawn_workspace_compat_mock_server(
+        Some(minimal_runtime_status_json(Some(serde_json::json!({
+            "non_exclusive_write": true,
+            "usage_intent_surface": true
+        })))),
+        minimal_switch_workspace_result_json(),
+    )
+    .await;
+    let client = test_http_client(base_url);
+    let result = client
+        .switch_workspace(
+            "agent-a",
+            SwitchWorkspaceRequest {
+                workspace_id: Some("ws_1".to_string()),
+                intent: Some(WorkspaceUsageIntent::Write),
+                exclusive: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("new server with capability proof must allow non-exclusive write");
+    assert_eq!(result.intent, Some(WorkspaceUsageIntent::Write));
+    assert_eq!(result.exclusive, Some(false));
+    assert!(result.access_mode.is_none());
+    assert_eq!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("POST "))
+            .count(),
+        1
+    );
+    server.abort();
+}

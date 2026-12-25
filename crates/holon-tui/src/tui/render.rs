@@ -139,10 +139,20 @@ pub(super) fn render_agent_state_text(app: &TuiApp) -> String {
     lines.push("Workspace".into());
     if let Some(ws) = projection.workspace.active_workspace() {
         lines.push(format!("  Id: {}", ws.workspace_id));
+        let mode_label = match (ws.intent, ws.exclusive) {
+            (Some(intent), Some(false)) => format!(
+                "{} (non-exclusive)",
+                crate::system::workspace_usage_intent_label(intent)
+            ),
+            _ => match ws.access_mode {
+                Some(mode) => format!("legacy:{}", workspace_access_mode_label(Some(mode))),
+                None => "unknown".to_string(),
+            },
+        };
         lines.push(format!(
             "  Mode: {}/{}",
             workspace_projection_label(ws.projection_kind),
-            workspace_access_mode_label(ws.access_mode)
+            mode_label
         ));
         lines.push(format!(
             "  Cwd: {}",
@@ -983,8 +993,8 @@ pub(super) fn render_summary(agent: &AgentSummary) -> String {
             workspace_projection_label(Some(entry.projection_kind))
         ));
         lines.push(format!(
-            "Access mode: {}",
-            workspace_access_mode_label(Some(entry.access_mode))
+            "Intent: {} (non-exclusive)",
+            crate::system::workspace_usage_intent_label(entry.usage_intent())
         ));
         lines.push(format!("Cwd: {}", entry.cwd.display()));
     } else if !agent.agent.attached_workspaces.is_empty() {

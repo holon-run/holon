@@ -11099,20 +11099,56 @@
                   "active_workspace_entry": {
                     "properties": {
                       "access_mode": {
+                        "description": "Legacy compatibility field: emitted only as `shared_read` for read-only\n selections; never emitted as `exclusive_write` by non-exclusive servers.",
                         "enum": [
                           "shared_read",
-                          "exclusive_write"
+                          "exclusive_write",
+                          null
                         ],
-                        "type": "string"
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "cwd": {
                         "type": "string"
+                      },
+                      "effective_access": {
+                        "description": "Effective workspace access derived from current grants and execution policy.\n\n Missing authorization (`Unauthorized`) never defaults to write, and intent\n can only narrow access — never elevate `Unauthorized` or `ReadOnly`.",
+                        "enum": [
+                          "unauthorized",
+                          "read_only",
+                          "read_write",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "exclusive": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
                       },
                       "execution_root": {
                         "type": "string"
                       },
                       "execution_root_id": {
                         "type": "string"
+                      },
+                      "intent": {
+                        "description": "Non-exclusive usage intent derived from a workspace selection, task, or execution.\n\n Intent describes what a holder plans to do on a root; it never grants access\n and never elevates a read-only or missing authorization.",
+                        "enum": [
+                          "read",
+                          "write",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       },
                       "projection_kind": {
                         "enum": [
@@ -11134,7 +11170,6 @@
                       "execution_root_id",
                       "execution_root",
                       "projection_kind",
-                      "access_mode",
                       "cwd"
                     ],
                     "type": [
@@ -13084,6 +13119,25 @@
                         "null"
                       ]
                     },
+                    "effective_access": {
+                      "description": "Effective workspace access derived from current grants and execution policy.\n\n Missing authorization (`Unauthorized`) never defaults to write, and intent\n can only narrow access — never elevate `Unauthorized` or `ReadOnly`.",
+                      "enum": [
+                        "unauthorized",
+                        "read_only",
+                        "read_write",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "exclusive": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
                     "execution_root": {
                       "type": [
                         "string",
@@ -13091,6 +13145,18 @@
                       ]
                     },
                     "execution_root_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "intent": {
+                      "description": "Non-exclusive usage intent derived from a workspace selection, task, or execution.\n\n Intent describes what a holder plans to do on a root; it never grants access\n and never elevates a read-only or missing authorization.",
+                      "enum": [
+                        "read",
+                        "write",
+                        null
+                      ],
                       "type": [
                         "string",
                         "null"
@@ -42050,13 +42116,44 @@
         "additionalProperties": false,
         "description": "Workspace switch request aligned with the `SwitchWorkspaceArgs` contract:\n exactly one of `workspace_id`, `execution_root_id`, or `path`.",
         "properties": {
+          "access_mode": {
+            "description": "Legacy compatibility field: `shared_read` remains read-only;\n `exclusive_write` is rejected before mutation with upgrade guidance.",
+            "enum": [
+              "shared_read",
+              "exclusive_write",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "cwd": {
             "type": [
               "string",
               "null"
             ]
           },
+          "exclusive": {
+            "description": "Exclusivity flag: `Some(true)` is rejected before mutation;\n `Some(false)` explicitly requests non-exclusive semantics.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "execution_root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "intent": {
+            "description": "Desired non-exclusive usage intent (`read` or `write`). Writes are\n non-exclusive and can interfere across concurrent writers; create a\n separate worktree when isolation matters.",
+            "enum": [
+              "read",
+              "write",
+              null
+            ],
             "type": [
               "string",
               "null"
@@ -42081,11 +42178,23 @@
       "SwitchWorkspaceResult": {
         "properties": {
           "access_mode": {
+            "description": "Legacy compatibility field: emitted only as `shared_read` for read-only\n selections; never emitted as `exclusive_write` by non-exclusive servers.",
             "enum": [
               "shared_read",
-              "exclusive_write"
+              "exclusive_write",
+              null
             ],
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concurrent_write_warning": {
+            "description": "Advisory warning when another writer already shares this root.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "cwd": {
             "type": "string"
@@ -42093,11 +42202,43 @@
           "disposition": {
             "type": "string"
           },
+          "effective_access": {
+            "description": "Effective workspace access derived from current grants and policy,\n independent of usage intent.",
+            "enum": [
+              "unauthorized",
+              "read_only",
+              "read_write",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclusive": {
+            "description": "Explicitly `Some(false)` from non-exclusive servers. Absent when\n decoding a response from a legacy server.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "execution_root": {
             "type": "string"
           },
           "execution_root_id": {
             "type": "string"
+          },
+          "intent": {
+            "description": "Non-exclusive usage intent (`read` or `write`). Absent only when\n decoding a response from a legacy server.",
+            "enum": [
+              "read",
+              "write",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "projection_kind": {
             "enum": [
@@ -42126,8 +42267,7 @@
           "execution_root_id",
           "execution_root",
           "cwd",
-          "projection_kind",
-          "access_mode"
+          "projection_kind"
         ],
         "title": "SwitchWorkspaceResult",
         "type": "object"
@@ -46660,22 +46800,59 @@
       "WorkspaceStateResult": {
         "properties": {
           "active": {
+            "description": "Public wire/tool view of an agent's active workspace projection.\n\n Exposes `intent: read|write`, `exclusive: false`, and independent\n `effective_access` without advertising legacy `exclusive_write` as a new\n write response, while still decoding legacy server payloads that only sent\n `access_mode`.",
             "properties": {
               "access_mode": {
+                "description": "Legacy compatibility field: emitted only as `shared_read` for read-only\n selections; never emitted as `exclusive_write` by non-exclusive servers.",
                 "enum": [
                   "shared_read",
-                  "exclusive_write"
+                  "exclusive_write",
+                  null
                 ],
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "cwd": {
                 "type": "string"
+              },
+              "effective_access": {
+                "description": "Effective workspace access derived from current grants and execution policy.\n\n Missing authorization (`Unauthorized`) never defaults to write, and intent\n can only narrow access — never elevate `Unauthorized` or `ReadOnly`.",
+                "enum": [
+                  "unauthorized",
+                  "read_only",
+                  "read_write",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "exclusive": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
               },
               "execution_root": {
                 "type": "string"
               },
               "execution_root_id": {
                 "type": "string"
+              },
+              "intent": {
+                "description": "Non-exclusive usage intent derived from a workspace selection, task, or execution.\n\n Intent describes what a holder plans to do on a root; it never grants access\n and never elevates a read-only or missing authorization.",
+                "enum": [
+                  "read",
+                  "write",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "occupancy_id": {
                 "type": [
@@ -46749,7 +46926,6 @@
               "execution_root_id",
               "execution_root",
               "projection_kind",
-              "access_mode",
               "cwd"
             ],
             "type": [
@@ -46971,6 +47147,8 @@
             "type": "array"
           },
           "occupancies": {
+            "default": [],
+            "description": "Legacy occupancy list retained empty by non-exclusive servers for wire\n compatibility during rollout.",
             "items": {
               "properties": {
                 "access_mode": {
@@ -47019,6 +47197,260 @@
           "summary_text": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "usage": {
+            "description": "Derived non-exclusive usage view for visible workspaces/roots\n (`intent: read|write`, `exclusive: false`, completeness, and concurrent\n writer warnings), filtered by display visibility.",
+            "items": {
+              "properties": {
+                "completeness": {
+                  "enum": [
+                    "complete",
+                    "incomplete"
+                  ],
+                  "type": "string"
+                },
+                "concurrent_write_warning": {
+                  "description": "Advisory warning when multiple writers share this root; never blocks\n or requires confirmation.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "exclusive": {
+                  "description": "Always `false` under non-exclusive multi-writer semantics.",
+                  "type": "boolean"
+                },
+                "execution_root_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "has_redacted_write_intent": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "holders": {
+                  "items": {
+                    "properties": {
+                      "agent_id": {
+                        "type": "string"
+                      },
+                      "exclusive": {
+                        "description": "Always `false`: writes are non-exclusive and concurrent authorized\n writers may interfere; use separate worktrees when isolation matters.",
+                        "type": "boolean"
+                      },
+                      "execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "execution_root_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "intent": {
+                        "description": "Non-exclusive usage intent (`read` or `write`). Never grants access.",
+                        "enum": [
+                          "read",
+                          "write"
+                        ],
+                        "type": "string"
+                      },
+                      "reasons": {
+                        "items": {
+                          "oneOf": [
+                            {
+                              "properties": {
+                                "exclusive": {
+                                  "type": "boolean"
+                                },
+                                "execution_root_id": {
+                                  "type": "string"
+                                },
+                                "intent": {
+                                  "description": "Non-exclusive usage intent derived from a workspace selection, task, or execution.\n\n Intent describes what a holder plans to do on a root; it never grants access\n and never elevates a read-only or missing authorization.",
+                                  "enum": [
+                                    "read",
+                                    "write"
+                                  ],
+                                  "type": "string"
+                                },
+                                "kind": {
+                                  "const": "active_selection",
+                                  "type": "string"
+                                },
+                                "projection_kind": {
+                                  "enum": [
+                                    "canonical_root",
+                                    "git_worktree_root"
+                                  ],
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "execution_root_id",
+                                "projection_kind",
+                                "intent",
+                                "exclusive"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "kind": {
+                                  "const": "legacy_worktree_session",
+                                  "type": "string"
+                                },
+                                "worktree_path": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "kind"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "kind": {
+                                  "const": "nonterminal_task",
+                                  "type": "string"
+                                },
+                                "status": {
+                                  "type": "string"
+                                },
+                                "task_id": {
+                                  "type": "string"
+                                },
+                                "task_kind": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "task_id",
+                                "task_kind",
+                                "status"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "execution_id": {
+                                  "type": "string"
+                                },
+                                "kind": {
+                                  "const": "in_flight_execution",
+                                  "type": "string"
+                                },
+                                "source": {
+                                  "type": "string"
+                                },
+                                "state": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "execution_id",
+                                "source",
+                                "state"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "type": "array"
+                      },
+                      "root_generation": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "workspace_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "agent_id",
+                      "workspace_id",
+                      "intent",
+                      "exclusive",
+                      "reasons"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "redacted_holder_count": {
+                  "default": 0,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "uncertainty_count": {
+                  "default": 0,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "uncertainty_kinds": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "workspace_id",
+                "completeness",
+                "exclusive",
+                "holders"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "workspace_capabilities": {
+            "description": "Explicit server capability proof for non-exclusive multi-writer\n semantics (#5844). Absent on older servers.",
+            "properties": {
+              "non_exclusive_write": {
+                "description": "True when multiple authorized writers may concurrently select and write\n to the same execution root without write-lock exclusion.",
+                "type": "boolean"
+              },
+              "usage_intent_surface": {
+                "description": "True when usage views expose `intent: read|write`, `exclusive: false`,\n and independent `effective_access`.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "non_exclusive_write",
+              "usage_intent_surface"
+            ],
+            "type": [
+              "object",
               "null"
             ]
           },
@@ -47079,8 +47511,7 @@
           "agent_id",
           "attached_workspace_ids",
           "workspaces",
-          "execution_roots",
-          "occupancies"
+          "execution_roots"
         ],
         "title": "WorkspaceStateResult",
         "type": "object"
@@ -57462,7 +57893,7 @@
     },
     "/api/control/agents/{agent_id}/workspace/state": {
       "get": {
-        "description": "Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and occupancy. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.",
+        "description": "Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and non-exclusive usage (`intent: read|write`, `exclusive: false`, independent `effective_access`). Concurrent writers on the same root can interfere; create a separate worktree when isolation matters. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.",
         "operationId": "workspaceState",
         "parameters": [
           {
@@ -57520,7 +57951,7 @@
     },
     "/api/control/agents/{agent_id}/workspace/switch": {
       "post": {
-        "description": "Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.",
+        "description": "Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd and non-exclusive intent (`read` or `write`). Explicit `exclusive: true` or legacy `access_mode: exclusive_write` is rejected before mutation; concurrent writers on the same root can interfere, so create a separate worktree when isolation matters. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.",
         "operationId": "switchWorkspace",
         "parameters": [
           {
@@ -57588,7 +58019,7 @@
     },
     "/api/control/agents/{agent_id}/worktrees": {
       "post": {
-        "description": "Create or safely reuse a managed worktree from an attached workspace. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.",
+        "description": "Create or safely reuse a managed worktree from an attached workspace when filesystem isolation from concurrent writers matters. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.",
         "operationId": "createWorktree",
         "parameters": [
           {
@@ -57656,7 +58087,7 @@
     },
     "/api/control/agents/{agent_id}/worktrees/remove": {
       "post": {
-        "description": "Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or occupied roots and keeps unmerged branches; the built-in tool is not removed.",
+        "description": "Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or live-referenced roots and keeps unmerged branches; the built-in tool is not removed.",
         "operationId": "removeWorktree",
         "parameters": [
           {

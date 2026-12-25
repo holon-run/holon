@@ -355,6 +355,7 @@ impl RuntimeServiceHandle {
             startup: Some(self.inner.startup.snapshot()),
             disk_monitor: self.disk_monitor_status(),
             exclusive_event_sources: None,
+            workspace_capabilities: Some(holon_domain::WorkspaceCapabilities::current()),
         }
     }
 
@@ -402,6 +403,7 @@ impl RuntimeServiceHandle {
             startup: Some(self.inner.startup.snapshot()),
             disk_monitor: self.disk_monitor_status(),
             exclusive_event_sources: None,
+            workspace_capabilities: Some(holon_domain::WorkspaceCapabilities::current()),
         }
     }
 

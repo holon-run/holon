@@ -13,8 +13,9 @@ use crate::system::{
 use crate::tool::error::LifecycleRejection;
 use crate::types::{
     AttachWorkspaceResult, CreateWorktreeResult, DetachWorkspaceResult, ExecutionRootEntry,
-    RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceStateResult, WorktreeArtifactMetadata,
-    WorktreeAvailability, WorktreeCleanupEvidence, WorktreeProvenance,
+    RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceActiveProjection, WorkspaceCapabilities,
+    WorkspaceRootUsageView, WorkspaceStateResult, WorktreeArtifactMetadata, WorktreeAvailability,
+    WorktreeCleanupEvidence, WorktreeProvenance, WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE,
 };
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -27,6 +28,61 @@ pub enum WorkspaceSwitchTarget {
     WorkspaceId(String),
     ExecutionRootId(String),
     Path(PathBuf),
+}
+
+/// Optional intent and exclusivity parameters accepted by `SwitchWorkspace`
+/// and control-plane workspace switch requests (#5844).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceSwitchAccessRequest {
+    pub intent: Option<crate::system::WorkspaceUsageIntent>,
+    pub exclusive: Option<bool>,
+    pub legacy_access_mode: Option<WorkspaceAccessMode>,
+}
+
+impl WorkspaceSwitchAccessRequest {
+    /// Reject explicit exclusivity requests or conflicting legacy read/write
+    /// parameters before any state mutation or target lookup.
+    pub fn validate_before_mutation(&self) -> Result<()> {
+        if self.exclusive == Some(true) {
+            return Err(RuntimeError::validation(
+                "exclusivity_not_supported",
+                format!(
+                    "exclusive workspace access is not supported: {WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE}"
+                ),
+            )
+            .into());
+        }
+        if self.legacy_access_mode == Some(WorkspaceAccessMode::ExclusiveWrite) {
+            return Err(RuntimeError::validation(
+                "exclusivity_not_supported",
+                format!(
+                    "access_mode `exclusive_write` is not supported: {WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE}"
+                ),
+            )
+            .into());
+        }
+        if self.legacy_access_mode == Some(WorkspaceAccessMode::SharedRead)
+            && self.intent == Some(crate::system::WorkspaceUsageIntent::Write)
+        {
+            return Err(RuntimeError::validation(
+                "conflicting_workspace_intent",
+                "cannot combine legacy `shared_read` with write intent; use `intent: \"write\"` with `exclusive: false` for non-exclusive writes or omit write intent for read-only access",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub fn resolve_intent(
+        &self,
+        default_intent: crate::system::WorkspaceUsageIntent,
+    ) -> Result<crate::system::WorkspaceUsageIntent> {
+        self.validate_before_mutation()?;
+        if self.legacy_access_mode == Some(WorkspaceAccessMode::SharedRead) {
+            return Ok(crate::system::WorkspaceUsageIntent::Read);
+        }
+        Ok(self.intent.unwrap_or(default_intent))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,9 +157,28 @@ impl RuntimeHandle {
         requested_cwd: Option<PathBuf>,
         operator_instruction: bool,
     ) -> Result<SwitchWorkspaceResult> {
-        self.switch_workspace_target_with_project_recovery(
+        self.switch_workspace_with_access(
             target,
             requested_cwd,
+            WorkspaceSwitchAccessRequest::default(),
+            operator_instruction,
+        )
+        .await
+    }
+
+    /// Control-plane workspace switch with explicit non-exclusive intent or
+    /// legacy access_mode validation.
+    pub async fn switch_workspace_with_access(
+        &self,
+        target: WorkspaceSwitchTarget,
+        requested_cwd: Option<PathBuf>,
+        access: WorkspaceSwitchAccessRequest,
+        operator_instruction: bool,
+    ) -> Result<SwitchWorkspaceResult> {
+        self.switch_workspace_target_with_access_and_project_recovery(
+            target,
+            requested_cwd,
+            access,
             operator_instruction,
         )
         .await
@@ -1115,33 +1190,72 @@ impl RuntimeHandle {
                 .then_with(|| left.execution_root_id.cmp(&right.execution_root_id))
         });
 
-        let mut occupancies = {
+        let usage = {
             let mut timer = attribution::WORKSPACE_STATE_OCCUPANCIES.start();
-            let records = match self.inner.host_bridge.as_ref() {
-                Some(bridge) => bridge.workspace_occupancies().await?,
-                None => self.inner.storage.latest_workspace_occupancies()?,
-            };
-            timer.rows(records.len());
-            records
+            let live_executions = self.current_live_executions()?;
+            let policy = super::workspace::WorkspaceUsageDisplayPolicy::for_agent(
+                &state.id,
+                state.attached_workspaces.iter().cloned(),
+            );
+            let mut queried_roots = Vec::<(String, String)>::new();
+            let mut seen_roots = HashSet::<(String, String)>::new();
+            if let Some(active) = state.active_workspace_entry.as_ref() {
+                let key = (
+                    active.workspace_id.clone(),
+                    active.execution_root_id.clone(),
+                );
+                if seen_roots.insert(key.clone()) {
+                    queried_roots.push(key);
+                }
+            }
+            for entry in &execution_roots {
+                if entry.removed_at.is_some() {
+                    continue;
+                }
+                let key = (entry.workspace_id.clone(), entry.execution_root_id.clone());
+                if seen_roots.insert(key.clone()) {
+                    queried_roots.push(key);
+                }
+            }
+            let mut usage_views = Vec::<WorkspaceRootUsageView>::with_capacity(queried_roots.len());
+            for (workspace_id, execution_root_id) in queried_roots {
+                let query = super::workspace::WorkspaceUsageQuery::for_workspace(&workspace_id)
+                    .with_execution_root(&execution_root_id);
+                let display = super::workspace::query_workspace_usage(
+                    &self.inner.runtime_db,
+                    &query,
+                    &live_executions,
+                )?
+                .project_for_display(&policy);
+                usage_views.push(super::workspace::display_usage_to_wire(display));
+            }
+            usage_views.sort_by(|left, right| {
+                left.workspace_id
+                    .cmp(&right.workspace_id)
+                    .then_with(|| left.execution_root_id.cmp(&right.execution_root_id))
+            });
+            timer.rows(usage_views.len());
+            usage_views
         };
-        let root_ids = execution_roots
-            .iter()
-            .map(|entry| entry.execution_root_id.as_str())
-            .collect::<HashSet<_>>();
-        occupancies.retain(|record| {
-            record.released_at.is_none() && root_ids.contains(record.execution_root_id.as_str())
+
+        let active_effective_access =
+            super::workspace::resolve_effective_workspace_access(&state, None);
+        let active = state.active_workspace_entry.as_ref().map(|entry| {
+            WorkspaceActiveProjection::from_active_entry(entry, active_effective_access)
         });
-        occupancies.sort_by(|left, right| left.occupancy_id.cmp(&right.occupancy_id));
 
         Ok(WorkspaceStateResult {
             agent_id: state.id,
             attached_workspace_ids: state.attached_workspaces,
             workspaces,
-            active: state.active_workspace_entry,
+            active,
             execution_roots,
-            occupancies,
+            usage,
+            workspace_capabilities: Some(WorkspaceCapabilities::current()),
+            occupancies: Vec::new(),
             summary_text: Some(
-                "workspace bindings, active projection, and worktree artifacts".into(),
+                "workspace bindings, active projection, worktree artifacts, and non-exclusive usage (concurrent writers can interfere; use separate worktrees when isolation matters)"
+                    .into(),
             ),
         })
     }
@@ -1305,6 +1419,25 @@ impl RuntimeHandle {
         requested_cwd: Option<PathBuf>,
         operator_instruction: bool,
     ) -> Result<SwitchWorkspaceResult> {
+        self.switch_workspace_target_with_access_and_project_recovery(
+            target,
+            requested_cwd,
+            WorkspaceSwitchAccessRequest::default(),
+            operator_instruction,
+        )
+        .await
+    }
+
+    pub(crate) async fn switch_workspace_target_with_access_and_project_recovery(
+        &self,
+        target: WorkspaceSwitchTarget,
+        requested_cwd: Option<PathBuf>,
+        access: WorkspaceSwitchAccessRequest,
+        operator_instruction: bool,
+    ) -> Result<SwitchWorkspaceResult> {
+        // Reject explicit exclusivity requests or conflicting legacy/new
+        // access parameters before any admission, recovery check, or mutation.
+        access.validate_before_mutation()?;
         let _admission = self.execution_admission_lease()?;
         let state = self.agent_state().await?;
         if state.projection_recovery_pause.is_some() {
@@ -1324,8 +1457,10 @@ impl RuntimeHandle {
                     if workspace_id == AGENT_HOME_WORKSPACE_ID
                         || workspace_id == crate::types::agent_home_workspace_id(&state.id)
                     {
+                        let resolved_intent =
+                            access.resolve_intent(crate::system::WorkspaceUsageIntent::Read)?;
                         self.activate_agent_home(
-                            WorkspaceAccessMode::SharedRead,
+                            resolved_intent.to_persisted_access_mode(),
                             requested_cwd.clone(),
                         )
                         .await?;
@@ -1433,6 +1568,12 @@ impl RuntimeHandle {
                 }
             };
 
+        let default_intent = match projection_kind {
+            WorkspaceProjectionKind::CanonicalRoot => crate::system::WorkspaceUsageIntent::Read,
+            WorkspaceProjectionKind::GitWorktreeRoot => crate::system::WorkspaceUsageIntent::Write,
+        };
+        let resolved_intent = access.resolve_intent(default_intent)?;
+        let persisted_access_mode = resolved_intent.to_persisted_access_mode();
         let cwd = requested_cwd.or(Some(default_cwd));
         let execution_root_id = match selected_root_id.as_ref() {
             Some(id) => id.clone(),
@@ -1444,6 +1585,7 @@ impl RuntimeHandle {
         };
         if state.active_workspace_entry.as_ref().is_some_and(|entry| {
             entry.execution_root_id == execution_root_id
+                && entry.usage_intent() == resolved_intent
                 && cwd.as_ref().is_none_or(|requested| requested == &entry.cwd)
         }) {
             let can_no_op = match projection_kind {
@@ -1506,7 +1648,7 @@ impl RuntimeHandle {
                 self.enter_workspace_with_project_switch(
                     &workspace,
                     WorkspaceProjectionKind::CanonicalRoot,
-                    WorkspaceAccessMode::SharedRead,
+                    persisted_access_mode,
                     cwd,
                     None,
                     operator_instruction,
@@ -1583,7 +1725,7 @@ impl RuntimeHandle {
                 self.enter_existing_git_worktree_with_project_switch(
                     &workspace,
                     execution_root,
-                    WorkspaceAccessMode::ExclusiveWrite,
+                    persisted_access_mode,
                     cwd,
                     registered.execution_root_id,
                     operator_instruction,
@@ -1596,9 +1738,42 @@ impl RuntimeHandle {
 
     async fn switch_workspace_result(&self, disposition: &str) -> Result<SwitchWorkspaceResult> {
         let state = self.agent_state().await?;
+        let effective_access = super::workspace::resolve_effective_workspace_access(&state, None);
         let active = state
             .active_workspace_entry
             .ok_or_else(|| anyhow!("agent has no active workspace"))?;
+        let intent = active.usage_intent();
+        let concurrent_write_warning = if intent == crate::system::WorkspaceUsageIntent::Write {
+            let live_executions = self.current_live_executions().unwrap_or_default();
+            let policy = super::workspace::WorkspaceUsageDisplayPolicy::for_agent(
+                &state.id,
+                state.attached_workspaces.iter().cloned(),
+            );
+            let query = super::workspace::WorkspaceUsageQuery::for_workspace(&active.workspace_id)
+                .with_execution_root(&active.execution_root_id);
+            super::workspace::query_workspace_usage(
+                &self.inner.runtime_db,
+                &query,
+                &live_executions,
+            )
+            .ok()
+            .and_then(|view| {
+                super::workspace::display_usage_to_wire(view.project_for_display(&policy))
+                    .concurrent_write_warning
+            })
+        } else {
+            None
+        };
+        let summary_text = match concurrent_write_warning.as_deref() {
+            Some(warning) => format!(
+                "{disposition} active workspace projection (intent={}, exclusive=false); {warning}",
+                crate::system::workspace_usage_intent_label(intent)
+            ),
+            None => format!(
+                "{disposition} active workspace projection (intent={}, exclusive=false)",
+                crate::system::workspace_usage_intent_label(intent)
+            ),
+        };
         Ok(SwitchWorkspaceResult {
             disposition: disposition.to_string(),
             workspace_id: active.workspace_id,
@@ -1607,8 +1782,12 @@ impl RuntimeHandle {
             execution_root: active.execution_root,
             cwd: active.cwd,
             projection_kind: active.projection_kind,
-            access_mode: active.access_mode,
-            summary_text: Some(format!("{disposition} active workspace projection")),
+            intent: Some(intent),
+            exclusive: Some(false),
+            effective_access: Some(effective_access),
+            access_mode: intent.to_wire_legacy_access_mode(),
+            concurrent_write_warning,
+            summary_text: Some(summary_text),
         })
     }
 

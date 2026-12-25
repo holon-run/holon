@@ -6697,6 +6697,16 @@
     "positionals": [],
     "flags": [
       {
+        "long": "access-mode",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "shared-read",
+          "exclusive-write"
+        ],
+        "required": false
+      },
+      {
         "long": "agent",
         "short": null,
         "default_value": null,
@@ -6711,10 +6721,30 @@
         "required": false
       },
       {
+        "long": "exclusive",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "execution-root-id",
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "intent",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "read",
+          "write"
+        ],
         "required": false
       },
       {

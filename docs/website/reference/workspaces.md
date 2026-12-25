@@ -57,19 +57,30 @@ view. Listing neither grants workspace access nor depends on the memory index.
 target agent's workspace state through
 `GET /api/control/agents/{agent_id}/workspace/state`. It returns the same
 `WorkspaceStateResult` payload as the `GetWorkspaceState` built-in tool: the
-active workspace projection, execution root and cwd, attached workspaces,
-registered worktrees, and occupancy. The built-in tool is not removed.
+active workspace projection (`intent: read|write`, `exclusive: false`, and
+independent `effective_access`), execution root and cwd, attached workspaces,
+registered worktrees, and derived non-exclusive usage (`usage`, including
+concurrent-writer warnings and completeness). When connected to an older
+server lacking `workspace_capabilities.non_exclusive_write`, the CLI marks
+legacy or unknown semantics instead of assuming shared writes. The built-in
+tool is not removed.
 
 ### Switch
 
 `holon workspace switch [--agent <id>] (--workspace-id <id> |
---execution-root-id <id> | --path <dir>) [--cwd <dir>]` activates an attached
-workspace, a registered execution root, or a path inside an attached
-workspace through `POST /api/control/agents/{agent_id}/workspace/switch`.
+--execution-root-id <id> | --path <dir>) [--cwd <dir>] [--intent read|write]
+[--exclusive false]` activates an attached workspace, a registered execution
+root, or a path inside an attached workspace through
+`POST /api/control/agents/{agent_id}/workspace/switch`.
 Exactly one selector is required, and the runtime validation of the
 `SwitchWorkspace` tool applies unchanged: the target must already be attached
-or registered; switch never attaches a repository. Use
-`--workspace-id agent_home` to return focus to the agent home workspace.
+or registered; switch never attaches a repository. Writes are non-exclusive
+(`exclusive: false`): multiple authorized writers can share the same root and
+changes can interfere—use a separate worktree via `holon workspace worktree
+create` when isolation matters. Requests asking for exclusivity
+(`--exclusive true` or legacy `access_mode: "exclusive_write"`) are rejected
+before any state mutation. Use `--workspace-id agent_home` to return focus to
+the agent home workspace.
 
 ### Worktree list, create, and remove
 
@@ -79,7 +90,8 @@ route `GET /api/agents/{agent_id}/worktree-summary`.
 `holon workspace worktree create [--agent <id>] --workspace-id <id> --branch
 <name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate]
 [--on-existing reuse|error]` mirrors the `CreateWorktree` tool over
-`POST /api/control/agents/{agent_id}/worktrees`. Creation activates the
+`POST /api/control/agents/{agent_id}/worktrees`. Use separate worktrees when
+filesystem isolation from concurrent writers matters. Creation activates the
 worktree by default; `--on-existing reuse` (the default) reuses one
 unambiguous live worktree for the branch without resetting it.
 
@@ -87,7 +99,7 @@ unambiguous live worktree for the branch without resetting it.
 --path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged]
 [--merged-into <ref>]` mirrors the `RemoveWorktree` tool over
 `POST /api/control/agents/{agent_id}/worktrees/remove`. The
-registered-worktree validation, occupancy checks, and unmerged-branch
+registered-worktree validation, live-reference checks, and unmerged-branch
 protection of the shared removal path apply unchanged.
 
 ### Attach

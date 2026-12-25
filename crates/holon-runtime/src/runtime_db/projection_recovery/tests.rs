@@ -148,8 +148,9 @@ fn commit_releases_own_occupancy_without_pausing() -> Result<()> {
         root
     );
     assert!(stored.worktree_session.is_none());
-    assert!(released(&db, "occupancy-own").is_some());
-    // Only this holder's matching active occupancy moved.
+    // #5844 cutover: projection_recovery stops mutating legacy workspace_occupancies
+    // rows; pre-existing rows remain untouched.
+    assert!(released(&db, "occupancy-own").is_none());
     assert!(released(&db, "occupancy-foreign").is_none());
     let already = released(&db, "occupancy-released").expect("prior release preserved");
     assert!(!already.is_empty());
@@ -291,22 +292,18 @@ fn commit_rechecks_home_and_occupancy_after_preflight() -> Result<()> {
     assert_eq!(read_state(&db, &state.id), state);
 
     std::fs::create_dir(&home)?;
+    // #5844 cutover: legacy workspace_occupancies rows no longer gate or get
+    // mutated by projection recovery.
     db.workspace_occupancies().upsert(&occupancy(
         "new-occupancy",
         &state.id,
         &before.old_execution_root_id,
     ))?;
-    assert!(db
-        .commit_projection_recovery(&before)
-        .unwrap_err()
-        .to_string()
-        .contains("occupancy changed"));
-    assert_eq!(read_state(&db, &state.id), state);
-    assert!(released(&db, "new-occupancy").is_none());
-    db.commit_projection_recovery(&recovery_command(&db, &home, state.clone())?)?;
+    db.commit_projection_recovery(&before)?;
     assert!(read_state(&db, &state.id)
         .projection_recovery_notice
         .is_some());
+    assert!(released(&db, "new-occupancy").is_none());
     Ok(())
 }
 

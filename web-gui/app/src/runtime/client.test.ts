@@ -2914,4 +2914,57 @@ describe("connector and credential control client methods", () => {
       expect(normalizeOptionalRfc3339Timestamp(bad)).toBeNull();
     }
   });
+
+  it("projects non-exclusive workspace intent and marks legacy exclusive_write payloads explicitly", async () => {
+    const modernState = agentStateFixture("agent-modern");
+    modernState.workspace.workspaces = [
+      {
+        workspace_id: "ws_1",
+        workspace_anchor: "/repo",
+        execution_root_id: "er_1",
+        execution_root: "/repo",
+        projection_kind: "canonical_root",
+        is_active: true,
+        intent: "write",
+        exclusive: false,
+        effective_access: "read_write",
+        cwd: "/repo",
+      },
+    ];
+    const legacyState = agentStateFixture("agent-legacy");
+    legacyState.workspace.workspaces = [
+      {
+        workspace_id: "ws_1",
+        workspace_anchor: "/repo",
+        execution_root_id: "er_1",
+        execution_root: "/repo",
+        projection_kind: "canonical_root",
+        is_active: true,
+        access_mode: "exclusive_write",
+        cwd: "/repo",
+      },
+    ];
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const body = url.includes("agent-modern") ? modernState : legacyState;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = createRuntimeClient({ mode: "remote", baseUrl: "http://example.test:7878", fetchImpl });
+
+    const modern = await client.getAgentState("agent-modern");
+    expect(modern.workspaceSummary?.intent).toBe("write");
+    expect(modern.workspaceSummary?.exclusive).toBe(false);
+    expect(modern.workspaceSummary?.effectiveAccess).toBe("read_write");
+    expect(modern.workspaceSummary?.accessMode).toBe("write (non-exclusive)");
+
+    const legacy = await client.getAgentState("agent-legacy");
+    expect(legacy.workspaceSummary?.intent).toBeUndefined();
+    expect(legacy.workspaceSummary?.exclusive).toBeUndefined();
+    expect(legacy.workspaceSummary?.accessMode).toBe("legacy:exclusive_write");
+  });
 });

@@ -208,14 +208,13 @@ async fn workspace_activation_known_publication_failure_preserves_root_and_occup
         )
         .await
         .unwrap();
-    let previous_occupancy = runtime
+    let previous_entry = runtime
         .agent_state()
         .await
         .unwrap()
         .active_workspace_entry
-        .unwrap()
-        .occupancy_id
         .unwrap();
+    assert!(previous_entry.occupancy_id.is_none());
     let mutations_before = runtime
         .storage()
         .read_recent_events(100)
@@ -245,20 +244,8 @@ async fn workspace_activation_known_publication_failure_preserves_root_and_occup
         workspace_test_git(&repo, &["rev-parse", "known-publication"]),
         workspace_test_git(&worktree.worktree_path, &["rev-parse", "HEAD"])
     );
-    let occupancy_id = entry.occupancy_id.as_deref().unwrap();
-    let occupancies = host.workspace_occupancies().unwrap();
-    assert!(occupancies
-        .iter()
-        .find(|record| record.occupancy_id == occupancy_id)
-        .unwrap()
-        .released_at
-        .is_none());
-    assert!(occupancies
-        .iter()
-        .find(|record| record.occupancy_id == previous_occupancy)
-        .unwrap()
-        .released_at
-        .is_some());
+    assert!(entry.occupancy_id.is_none());
+    assert!(host.workspace_occupancies().unwrap().is_empty());
     assert!(runtime.inner.mutation_owner.capture().is_ok());
     assert_eq!(
         runtime
@@ -322,13 +309,8 @@ async fn existing_worktree_activation_known_publication_failure_preserves_occupa
     let entry = state.active_workspace_entry.as_ref().unwrap();
     assert_eq!(entry.execution_root, worktree);
     assert!(worktree.join(".git").is_file());
-    let occupancies = host.workspace_occupancies().unwrap();
-    assert!(occupancies
-        .iter()
-        .find(|record| Some(&record.occupancy_id) == entry.occupancy_id.as_ref())
-        .unwrap()
-        .released_at
-        .is_none());
+    assert!(entry.occupancy_id.is_none());
+    assert!(host.workspace_occupancies().unwrap().is_empty());
     assert!(runtime.inner.mutation_owner.capture().is_ok());
     assert_eq!(
         runtime

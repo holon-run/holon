@@ -34,7 +34,7 @@ use crate::{
     queue::RuntimeQueue,
     runtime_db::RuntimeDb,
     storage::{AppStorage, EventBus},
-    system::{LocalSystem, WorkspaceAccessMode, WorkspaceProjectionKind},
+    system::{LocalSystem, WorkspaceProjectionKind},
     tool::{apply_patch::ApplyPatchSurface, ToolRegistry},
     types::{
         ActiveWorkspaceEntry, AgentState, AuditEvent, ResolvedModelAvailability,
@@ -3136,7 +3136,9 @@ fn prepare_runtime_storage_owned(
                 )?,
                 execution_root: workspace.workspace_anchor.clone(),
                 projection_kind: WorkspaceProjectionKind::CanonicalRoot,
-                access_mode: WorkspaceAccessMode::ExclusiveWrite,
+                // Non-exclusive write intent stored in the zero-schema-change
+                // persisted slot; bootstrap never acquires an occupancy lock.
+                access_mode: crate::system::WorkspaceUsageIntent::Write.to_persisted_access_mode(),
                 cwd: workspace.workspace_anchor.clone(),
                 occupancy_id: None,
                 projection_metadata: None,

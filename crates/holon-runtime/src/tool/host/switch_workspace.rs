@@ -1,5 +1,5 @@
 use super::serialize_success;
-use crate::runtime::workspace_control::WorkspaceSwitchTarget;
+use crate::runtime::workspace_control::{WorkspaceSwitchAccessRequest, WorkspaceSwitchTarget};
 use crate::runtime::RuntimeHandle;
 use crate::tool::helpers::invalid_tool_input;
 use crate::tool::helpers::normalize_optional_non_empty;
@@ -19,6 +19,24 @@ pub(crate) async fn execute(
     input: &Value,
 ) -> Result<crate::tool::ToolResult> {
     let args: SwitchWorkspaceArgs = parse_tool_args(NAME, input)?;
+    let access = WorkspaceSwitchAccessRequest {
+        intent: args.intent,
+        exclusive: args.exclusive,
+        legacy_access_mode: args.access_mode,
+    };
+    if let Err(error) = access.validate_before_mutation() {
+        return Err(invalid_tool_input(
+            NAME,
+            error.to_string(),
+            json!({
+                "reason": "exclusivity_not_supported",
+                "intent": args.intent,
+                "exclusive": args.exclusive,
+                "access_mode": args.access_mode,
+            }),
+            crate::types::WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE,
+        ));
+    }
     let workspace_id = normalize_optional_non_empty(args.workspace_id);
     let execution_root_id = normalize_optional_non_empty(args.execution_root_id);
     let path = normalize_optional_non_empty(args.path);
@@ -59,9 +77,10 @@ pub(crate) async fn execute(
     serialize_success(
         NAME,
         &runtime
-            .switch_workspace_target_with_project_recovery(
+            .switch_workspace_target_with_access_and_project_recovery(
                 target,
                 cwd,
+                access,
                 *authority_class == AuthorityClass::OperatorInstruction,
             )
             .await?,

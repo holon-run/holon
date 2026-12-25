@@ -295,6 +295,25 @@ pub struct RuntimeStatusResponse {
     pub disk_monitor: Option<DaemonDiskMonitorStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive_event_sources: Option<ExclusiveEventSourcesStatus>,
+    /// Explicit server capability proof for non-exclusive multi-writer
+    /// workspace semantics (#5844). Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_capabilities: Option<holon_domain::WorkspaceCapabilities>,
+}
+
+impl RuntimeStatusResponse {
+    /// Classify the server's workspace write-exclusivity semantics from
+    /// explicit capability proof. Missing capability metadata never implies
+    /// non-exclusive multi-writer support.
+    pub fn workspace_server_semantics(&self) -> holon_domain::WorkspaceServerSemantics {
+        match self.workspace_capabilities {
+            Some(caps) if caps.non_exclusive_write => {
+                holon_domain::WorkspaceServerSemantics::NonExclusiveMultiWriter
+            }
+            Some(_) => holon_domain::WorkspaceServerSemantics::LegacyExclusive,
+            None => holon_domain::WorkspaceServerSemantics::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

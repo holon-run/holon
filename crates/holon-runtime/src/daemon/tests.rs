@@ -243,6 +243,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         runtime_db_protection: None,
         disk_monitor: None,
         exclusive_event_sources: None,
+        workspace_capabilities: Some(crate::types::WorkspaceCapabilities::current()),
         startup: None,
         startup_queue_failure: None,
     };

@@ -244,20 +244,12 @@ async fn projection_recovery_and_workspace_reconciliation_write_canonical_releas
     };
     let commit = db.commit_projection_recovery(&cmd).unwrap();
     assert!(commit.applied);
-    let raw_col = raw_occupancy_released_col(db, "occ-proj-recovery").expect("released_at written");
-    let decoded = db
-        .workspace_occupancies()
-        .latest_all()
-        .unwrap()
-        .into_iter()
-        .find(|o| o.occupancy_id == "occ-proj-recovery")
-        .unwrap();
-    assert_eq!(
-        raw_col,
-        canonical_timestamp(decoded.released_at.unwrap()),
-        "projection_recovery must write canonical codec::timestamp millisecond Z"
+    // #5844 cutover: projection_recovery stops mutating legacy workspace_occupancies
+    // rows while still recovering the agent projection cleanly.
+    assert!(
+        raw_occupancy_released_col(db, "occ-proj-recovery").is_none(),
+        "projection_recovery must leave legacy workspace_occupancies rows untouched"
     );
-    assert!(raw_col.ends_with('Z'));
 
     // 2) workspace_reconciliation writer path.
     let dead_agent = "reconcile-dead-holder";

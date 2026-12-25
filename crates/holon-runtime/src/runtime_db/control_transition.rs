@@ -20,7 +20,6 @@ use crate::{
     runtime_db::{
         evidence::{
             append_audit_event_tx, insert_runtime_index_changes_at_tx, upsert_agent_state_at_tx,
-            upsert_workspace_occupancy_tx,
         },
         repositories::{
             compare_and_set_queue_entry_tx, decode_wait_condition_row,
@@ -730,14 +729,7 @@ pub(crate) fn prepare_control_with_state_audit(
             .iter()
             .find(|target| target.target_kind == ControlCancellationKind::Run)
             .map(|target| target.target_identity.clone()),
-        released_occupancy_id: is_stop
-            .then(|| {
-                snapshot
-                    .workspace_occupancy
-                    .as_ref()
-                    .map(|record| record.occupancy_id.clone())
-            })
-            .flatten(),
+        released_occupancy_id: None,
         interrupted_task_ids: if is_stop {
             snapshot.tasks.iter().map(|task| task.id.clone()).collect()
         } else {
@@ -1536,11 +1528,10 @@ impl RuntimeDb {
                 }
             }
             #[cfg(test)] inject_fault(command, ControlFaultPoint::AfterQueueTriggerWrites)?;
-            let mut occupancy = command.expected.workspace_occupancy.clone();
+            // #5844: Stop never writes or updates the legacy `workspace_occupancies`
+            // table (existing rows remain untouched for backward compatibility).
+            let occupancy: Option<WorkspaceOccupancyRecord> = None;
             if is_stop {
-                if let Some(record) = &mut occupancy {
-                    record.released_at = Some(command.prepared_at); upsert_workspace_occupancy_tx(tx, record)?;
-                }
                 for turn in &command.interrupted_turns {
                     scoped_writer.upsert_turn_record(tx, turn)?;
                 }

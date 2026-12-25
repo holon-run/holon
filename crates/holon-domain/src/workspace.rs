@@ -1,4 +1,6 @@
-use crate::execution_types::{WorkspaceAccessMode, WorkspaceProjectionKind};
+use crate::execution_types::{
+    WorkspaceAccessMode, WorkspaceEffectiveAccess, WorkspaceProjectionKind, WorkspaceUsageIntent,
+};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -83,6 +85,20 @@ pub struct AgentWorkspaceInfo {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_kind: Option<WorkspaceProjectionKind>,
+    /// Non-exclusive usage intent (`read` or `write`). Absent only on legacy
+    /// server payloads or inactive workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<WorkspaceUsageIntent>,
+    /// Explicitly `Some(false)` for active projections on non-exclusive
+    /// servers. Absent on legacy servers or inactive workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    /// Effective workspace access derived from current grants and policy,
+    /// independent of usage intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_access: Option<WorkspaceEffectiveAccess>,
+    /// Legacy compatibility field: emitted only as `shared_read` for read-only
+    /// selections; never emitted as `exclusive_write` by non-exclusive servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<WorkspaceAccessMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +138,143 @@ impl ActiveWorkspaceEntry {
         self.projection_metadata = None;
         self
     }
+
+    pub fn usage_intent(&self) -> WorkspaceUsageIntent {
+        self.access_mode.usage_intent()
+    }
+}
+
+/// Public wire/tool view of an agent's active workspace projection.
+///
+/// Exposes `intent: read|write`, `exclusive: false`, and independent
+/// `effective_access` without advertising legacy `exclusive_write` as a new
+/// write response, while still decoding legacy server payloads that only sent
+/// `access_mode`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceActiveProjection {
+    pub workspace_id: String,
+    pub workspace_anchor: PathBuf,
+    pub execution_root_id: String,
+    pub execution_root: PathBuf,
+    pub projection_kind: WorkspaceProjectionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<WorkspaceUsageIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_access: Option<WorkspaceEffectiveAccess>,
+    /// Legacy compatibility field: emitted only as `shared_read` for read-only
+    /// selections; never emitted as `exclusive_write` by non-exclusive servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<WorkspaceAccessMode>,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupancy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_metadata: Option<WorkspaceProjectionMetadata>,
+}
+
+impl WorkspaceActiveProjection {
+    pub fn from_active_entry(
+        entry: &ActiveWorkspaceEntry,
+        effective_access: WorkspaceEffectiveAccess,
+    ) -> Self {
+        let intent = entry.usage_intent();
+        Self {
+            workspace_id: entry.workspace_id.clone(),
+            workspace_anchor: entry.workspace_anchor.clone(),
+            execution_root_id: entry.execution_root_id.clone(),
+            execution_root: entry.execution_root.clone(),
+            projection_kind: entry.projection_kind,
+            intent: Some(intent),
+            exclusive: Some(false),
+            effective_access: Some(effective_access),
+            access_mode: intent.to_wire_legacy_access_mode(),
+            cwd: entry.cwd.clone(),
+            occupancy_id: entry.occupancy_id.clone(),
+            projection_metadata: entry.projection_metadata.clone(),
+        }
+    }
+
+    pub fn resolved_intent(&self) -> Option<WorkspaceUsageIntent> {
+        self.intent
+            .or_else(|| self.access_mode.map(WorkspaceAccessMode::usage_intent))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceUsageCompletenessKind {
+    Complete,
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceUsageReasonView {
+    ActiveSelection {
+        execution_root_id: String,
+        projection_kind: WorkspaceProjectionKind,
+        intent: WorkspaceUsageIntent,
+        exclusive: bool,
+    },
+    LegacyWorktreeSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<PathBuf>,
+    },
+    NonterminalTask {
+        task_id: String,
+        task_kind: String,
+        status: String,
+    },
+    InFlightExecution {
+        execution_id: String,
+        source: String,
+        state: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceUsageHolderView {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_generation: Option<String>,
+    /// Non-exclusive usage intent (`read` or `write`). Never grants access.
+    pub intent: WorkspaceUsageIntent,
+    /// Always `false`: writes are non-exclusive and concurrent authorized
+    /// writers may interfere; use separate worktrees when isolation matters.
+    pub exclusive: bool,
+    pub reasons: Vec<WorkspaceUsageReasonView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceRootUsageView {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_id: Option<String>,
+    pub completeness: WorkspaceUsageCompletenessKind,
+    /// Always `false` under non-exclusive multi-writer semantics.
+    pub exclusive: bool,
+    pub holders: Vec<WorkspaceUsageHolderView>,
+    #[serde(default)]
+    pub redacted_holder_count: usize,
+    #[serde(default)]
+    pub has_redacted_write_intent: bool,
+    #[serde(default)]
+    pub uncertainty_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertainty_kinds: Vec<String>,
+    /// Advisory warning when multiple writers share this root; never blocks
+    /// or requires confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_write_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
