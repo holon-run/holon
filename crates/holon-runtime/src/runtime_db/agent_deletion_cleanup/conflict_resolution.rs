@@ -1676,15 +1676,267 @@ pub(crate) fn enrich_unversioned_workspace_diagnostic_on(
     });
 }
 
-pub(crate) fn enrich_unversioned_workspace_diagnostic(
+fn read_only_table_exists_on(connection: &Connection, table: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+enum ReadOnlyProofState {
+    Missing,
+    Corrupt,
+    Present(super::CleanupProof),
+}
+
+fn read_only_cleanup_proof_on(connection: &Connection, agent_id: &str) -> ReadOnlyProofState {
+    let Ok(Some(raw)) = connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [super::proof_key(agent_id)],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    else {
+        return ReadOnlyProofState::Missing;
+    };
+    match serde_json::from_str::<super::CleanupProof>(&raw) {
+        Ok(proof) => ReadOnlyProofState::Present(proof),
+        Err(_) => ReadOnlyProofState::Corrupt,
+    }
+}
+
+fn read_only_proof_blocks_repair(
+    proof: &ReadOnlyProofState,
+    expected_incarnation: Option<u64>,
+    phase: AgentDeletionPhase,
+    handoff_settled: bool,
+) -> bool {
+    match proof {
+        ReadOnlyProofState::Missing => false,
+        ReadOnlyProofState::Corrupt => true,
+        ReadOnlyProofState::Present(p) => {
+            if expected_incarnation.is_some_and(|inc| p.incarnation != inc) {
+                return phase > AgentDeletionPhase::Quiesce || handoff_settled;
+            }
+            if p.purged && !p.settled {
+                return true;
+            }
+            if p.purge_started && !p.purged {
+                return phase != AgentDeletionPhase::Index;
+            }
+            if p.settled && !p.purged {
+                return phase > AgentDeletionPhase::Index
+                    || (phase <= AgentDeletionPhase::Quiesce && handoff_settled);
+            }
+            if p.settled && p.purged && p.purge_started {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn read_only_handoff_settled_on(connection: &Connection, job: &AgentDeletionJob) -> bool {
+    if job.phase > AgentDeletionPhase::Workspace {
+        if !read_only_table_exists_on(connection, "deletion_handoffs") {
+            return true;
+        }
+        let handed_off: Option<Option<String>> = connection
+            .query_row(
+                "SELECT handed_off_at FROM deletion_handoffs WHERE deletion_id = ?1",
+                [job.deletion_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        return !matches!(handed_off, Some(None));
+    }
+    if !read_only_table_exists_on(connection, "deletion_handoffs") {
+        return false;
+    }
+    let handed_off: Option<Option<String>> = connection
+        .query_row(
+            "SELECT handed_off_at FROM deletion_handoffs WHERE deletion_id = ?1",
+            [job.deletion_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    matches!(handed_off, Some(Some(_)))
+}
+
+fn read_only_has_residual_work_on(connection: &Connection, agent_id: &str) -> bool {
+    let active_tasks: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE owner_agent_id = ?1 AND status IN ('queued','running','cancelling','interrupted')",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if active_tasks > 0 {
+        return true;
+    }
+    let queue_table = if read_only_table_exists_on(connection, "queue_entries_v2") {
+        "queue_entries_v2"
+    } else if read_only_table_exists_on(connection, "queue_entries") {
+        "queue_entries"
+    } else {
+        return false;
+    };
+    let active_queue: i64 = connection
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM {queue_table} WHERE agent_id = ?1 AND status IN ('queued','dequeued','interjected','interrupted')"
+            ),
+            [agent_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    active_queue > 0
+}
+
+/// Pure read-only reconciliation so list, single-record detail, and per-agent
+/// status never advertise a `required_input` that control-plane admission
+/// rejects (including historical rows persisted before this fix). Never writes.
+pub(crate) fn reconcile_stopped_job_required_input_on(
+    connection: &Connection,
+    job: &mut AgentDeletionJob,
+) {
+    if !matches!(
+        job.status,
+        AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+    ) {
+        return;
+    }
+    let identity: Option<AgentIdentityRecord> = connection
+        .query_row(
+            "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+            [&job.agent_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let identity_status = identity.as_ref().map(|id| id.status);
+    let expected_incarnation = identity.as_ref().map(|id| id.incarnation);
+
+    if job.mode == AgentDeletionMode::CleanupRepair
+        || identity_status == Some(AgentRegistryStatus::Deleted)
+    {
+        if matches!(
+            job.required_input,
+            Some(
+                AgentDeletionRequiredInput::RetryQuarantined
+                    | AgentDeletionRequiredInput::RepairReconcile
+                    | AgentDeletionRequiredInput::AbandonDecision
+            )
+        ) {
+            job.required_input = Some(AgentDeletionRequiredInput::ManualIntervention);
+        }
+        return;
+    }
+
+    if job.status != AgentDeletionStatus::NeedsAttention {
+        return;
+    }
+
+    let proof = read_only_cleanup_proof_on(connection, &job.agent_id);
+    let private_history_cleanup_started = matches!(
+        &proof,
+        ReadOnlyProofState::Present(p) if p.purge_started || p.purged
+    );
+    let irreversible =
+        job.phase.is_irreversible_cleanup_started() || private_history_cleanup_started;
+    let handoff_settled = read_only_handoff_settled_on(connection, job);
+    let proof_blocks_repair =
+        read_only_proof_blocks_repair(&proof, expected_incarnation, job.phase, handoff_settled);
+    let repairable_in_db = handoff_settled
+        && !proof_blocks_repair
+        && !read_only_has_residual_work_on(connection, &job.agent_id);
+
+    match job.required_input {
+        Some(AgentDeletionRequiredInput::RetryQuarantined) => {
+            job.required_input = Some(
+                if !irreversible && identity_status == Some(AgentRegistryStatus::Deleting) {
+                    AgentDeletionRequiredInput::AbandonDecision
+                } else if repairable_in_db {
+                    AgentDeletionRequiredInput::RepairReconcile
+                } else {
+                    AgentDeletionRequiredInput::ManualIntervention
+                },
+            );
+        }
+        Some(AgentDeletionRequiredInput::RepairReconcile) if !repairable_in_db => {
+            job.required_input = Some(
+                if !irreversible
+                    && job.failure_kind == Some(AgentDeletionFailureKind::RetryBudgetExhausted)
+                    && identity_status == Some(AgentRegistryStatus::Deleting)
+                {
+                    AgentDeletionRequiredInput::AbandonDecision
+                } else {
+                    AgentDeletionRequiredInput::ManualIntervention
+                },
+            );
+        }
+        Some(AgentDeletionRequiredInput::AbandonDecision) if irreversible => {
+            job.required_input = Some(if repairable_in_db {
+                AgentDeletionRequiredInput::RepairReconcile
+            } else {
+                AgentDeletionRequiredInput::ManualIntervention
+            });
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn enrich_deletion_job_diagnostics_on(
+    connection: &Connection,
+    job: &mut AgentDeletionJob,
+) {
+    enrich_unversioned_workspace_diagnostic_on(connection, job);
+    reconcile_stopped_job_required_input_on(connection, job);
+}
+
+pub(crate) fn enrich_deletion_job_diagnostics(
     db: &crate::runtime_db::RuntimeDb,
     job: &mut AgentDeletionJob,
 ) {
-    if job.workspace_conflict.is_some() || !is_unversioned_missing_worktree_job(job) {
+    let needs_workspace =
+        job.workspace_conflict.is_none() && is_unversioned_missing_worktree_job(job);
+    let needs_required_input = matches!(
+        job.status,
+        AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+    );
+    if !needs_workspace && !needs_required_input {
         return;
     }
     let _ = db.with_read(|connection| {
-        enrich_unversioned_workspace_diagnostic_on(connection, job);
+        enrich_deletion_job_diagnostics_on(connection, job);
+        Ok(())
+    });
+}
+
+pub(crate) fn enrich_deletion_jobs_diagnostics(
+    db: &crate::runtime_db::RuntimeDb,
+    jobs: &mut [AgentDeletionJob],
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let _ = db.with_read(|connection| {
+        for job in jobs {
+            enrich_deletion_job_diagnostics_on(connection, job);
+        }
         Ok(())
     });
 }

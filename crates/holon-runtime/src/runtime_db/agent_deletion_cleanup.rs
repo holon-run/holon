@@ -1172,6 +1172,48 @@ fn optional_identity_tx(
     Ok(Ok(Some(identity)))
 }
 
+/// Read-only inspection of private-history cleanup proof and residual rows for
+/// diagnostic surfaces (such as `deletion-repair` on a `Deleted` identity).
+/// Uses the exact same ownership and table checks as
+/// [`assert_private_history_cleared_tx`] without mutating state or forging proof.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PrivateHistoryCleanupDiagnostic {
+    pub(crate) proof_missing: bool,
+    pub(crate) proof_incomplete: bool,
+    pub(crate) residual_table: Option<String>,
+    pub(crate) verification_blocker: Option<String>,
+}
+
+pub(crate) fn inspect_private_history_cleanup_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+) -> Result<PrivateHistoryCleanupDiagnostic> {
+    let mut diag = PrivateHistoryCleanupDiagnostic::default();
+    match proof_tx(tx, &identity.agent_id)? {
+        None => diag.proof_missing = true,
+        Some(proof)
+            if proof.incarnation != identity.incarnation
+                || !proof.settled
+                || !proof.purged
+                || proof.purge_started =>
+        {
+            diag.proof_incomplete = true;
+        }
+        Some(_) => {}
+    }
+    if let Err(err) = assert_private_history_cleared_after_proof_tx(tx, &identity.agent_id, None) {
+        let msg = format!("{err:#}");
+        if let Some(table) = msg.strip_prefix("private history remains in ") {
+            diag.residual_table = Some(table.trim().to_owned());
+        } else if msg.contains("private scheduler conflict history remains") {
+            diag.residual_table = Some("scheduler_protocol_command_conflict_attempts".to_owned());
+        } else {
+            diag.verification_blocker = Some("private_history_verification_failed".to_owned());
+        }
+    }
+    Ok(diag)
+}
+
 /// Reincarnation must call this inside its identity replacement writer transaction.
 /// A completed legacy job alone is not proof that content was erased.
 pub(crate) fn assert_private_history_cleared_tx(

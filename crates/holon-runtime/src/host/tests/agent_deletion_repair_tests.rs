@@ -2575,3 +2575,678 @@ async fn post_purge_recovery_and_worker_fail_closed_on_missing_state_bad_proofs_
     read_host.shutdown().await.unwrap();
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn parent_cleanup_quiesce_budget_exhausted_guidance_matches_control_plane_admission() {
+    use crate::types::{
+        AgentDeletionFailureKind, AgentDeletionRequiredInput, AgentDeletionResolution,
+        AgentForceDeleteAudit, ForceDeleteDispositionSummary,
+    };
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let parent = host.default_runtime().await.unwrap();
+    let now = Utc::now();
+
+    // Case 1: Normal parent_cleanup + phase=quiesce + status=needs_attention +
+    // retry_budget_exhausted (unknown_runtime_state) after completed post-purge
+    // cleanup (exact 0.64.0 production case, even when a pre-upgrade row
+    // persisted `required_input = retry_quarantined`).
+    let repairable_agent = "parent-cleanup-quiesce-repairable";
+    let repairable_id = retained_cleanup_fixture(&host, repairable_agent);
+    let tmp_checkout = host.agent_data_dir(repairable_agent).join("tmp/linked");
+    fs::create_dir_all(&tmp_checkout).unwrap();
+    fs::write(tmp_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n").unwrap();
+    let job = host
+        .begin_parent_agent_deletion(&parent, repairable_agent, repairable_id.incarnation)
+        .await
+        .unwrap();
+    assert!(host.execute_deletion_job(job.clone()).await.is_err());
+    fs::remove_dir_all(&tmp_checkout).unwrap();
+
+    let mut repairable_job = db
+        .agent_deletions()
+        .latest_for_agent(repairable_agent)
+        .unwrap()
+        .unwrap();
+    repairable_job.mode = AgentDeletionMode::ParentCleanup;
+    repairable_job.status = AgentDeletionStatus::NeedsAttention;
+    repairable_job.phase = AgentDeletionPhase::Quiesce;
+    repairable_job.attempts = 52;
+    repairable_job.failure_kind = Some(AgentDeletionFailureKind::RetryBudgetExhausted);
+    repairable_job.required_input = Some(AgentDeletionRequiredInput::RetryQuarantined);
+    repairable_job.last_error = Some("agent_cleanup_blocked: unknown_runtime_state".into());
+    db.agent_deletions().update(&repairable_job).unwrap();
+
+    // List, single-record detail, and per-agent status all report RepairReconcile
+    // (never RetryQuarantined) without mutating the persisted DB row on read.
+    let listed = host.operator_agent_deletions_needing_attention().unwrap();
+    let listed_job = listed
+        .iter()
+        .find(|j| j.deletion_id == repairable_job.deletion_id)
+        .expect("repairable parent_cleanup job must appear in needs_attention list");
+    assert_eq!(
+        listed_job.required_input,
+        Some(AgentDeletionRequiredInput::RepairReconcile)
+    );
+    let record = db
+        .agent_deletions()
+        .record_by_deletion_id(&repairable_job.deletion_id)
+        .unwrap()
+        .expect("single deletion record must exist");
+    assert_eq!(
+        record.job.as_ref().unwrap().required_input,
+        Some(AgentDeletionRequiredInput::RepairReconcile)
+    );
+    let (_, status_job) = host
+        .operator_agent_deletion_status(repairable_agent)
+        .unwrap();
+    assert_eq!(
+        status_job.as_ref().unwrap().required_input,
+        Some(AgentDeletionRequiredInput::RepairReconcile)
+    );
+
+    // Control plane rejects force-only retry-quarantined and post-boundary abandon,
+    // and accepts the suggested deletion-repair path.
+    assert!(
+        host.resolve_agent_deletion(
+            repairable_agent,
+            AgentDeletionResolution::RetryQuarantined {
+                incarnation: repairable_id.incarnation,
+                deletion_id: repairable_job.deletion_id.clone(),
+            },
+            "operator",
+        )
+        .await
+        .is_err(),
+        "force-only retry-quarantined must reject non-force parent_cleanup NeedsAttention job"
+    );
+    assert!(
+        host.resolve_agent_deletion(
+            repairable_agent,
+            AgentDeletionResolution::Abandon,
+            "operator",
+        )
+        .await
+        .is_err(),
+        "abandon must reject job after irreversible private history cleanup started"
+    );
+    let inspect = host
+        .inspect_deletion_repair(repairable_agent)
+        .await
+        .unwrap();
+    assert!(
+        inspect.diagnostic.safe_to_repair,
+        "expected safe_to_repair=true, blockers={:?}",
+        inspect.diagnostic.blockers
+    );
+    assert_eq!(
+        inspect.diagnostic.next_action,
+        AgentDeletionRepairNextAction::RepairReconcile
+    );
+    assert_eq!(
+        inspect.before.deletion_status,
+        Some(AgentDeletionStatus::NeedsAttention)
+    );
+    assert_eq!(
+        inspect.after.deletion_status,
+        Some(AgentDeletionStatus::Pending)
+    );
+    let applied = host
+        .apply_deletion_repair(
+            repairable_agent,
+            "operator",
+            &repair_request_from(&inspect, true),
+        )
+        .await
+        .unwrap();
+    assert!(applied.applied);
+    assert_eq!(
+        applied.after.deletion_status,
+        Some(AgentDeletionStatus::Pending)
+    );
+
+    // Case 2: Normal parent_cleanup + phase=quiesce + retry_budget_exhausted BEFORE
+    // irreversible cleanup started (only reversible settlement proof, no purge).
+    // Must guide to AbandonDecision, and abandon succeeds.
+    let abandonable_agent = "parent-cleanup-quiesce-abandonable";
+    let mut abandonable_id = seed_ephemeral_limbo_child(&host, abandonable_agent, 2);
+    abandonable_id.status = AgentRegistryStatus::Deleting;
+    abandonable_id.revision = abandonable_id.revision.saturating_add(1);
+    host.append_agent_identity(&abandonable_id).unwrap();
+
+    let mut abandonable_job = insert_deletion_job(
+        &host,
+        abandonable_agent,
+        "del-pc-quiesce-abandonable",
+        AgentDeletionStatus::NeedsAttention,
+        AgentDeletionPhase::Quiesce,
+        abandonable_id.revision,
+        52,
+    );
+    abandonable_job.mode = AgentDeletionMode::ParentCleanup;
+    abandonable_job.requested_by = "agent:parent".into();
+    abandonable_job.failure_kind = Some(AgentDeletionFailureKind::RetryBudgetExhausted);
+    abandonable_job.required_input = Some(AgentDeletionRequiredInput::RetryQuarantined);
+    abandonable_job.last_error = Some("agent_cleanup_blocked: unknown_runtime_state".into());
+    db.agent_deletions().update(&abandonable_job).unwrap();
+    db.transaction(|tx| {
+        // Reversible settlement proof (neither `purge_started` nor `purged`).
+        tx.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                format!("agent_deletion_cleanup:{abandonable_agent}"),
+                serde_json::json!({
+                    "incarnation": abandonable_id.incarnation,
+                    "settled": true,
+                    "purged": false,
+                    "purge_started": false
+                })
+                .to_string(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let listed = host.operator_agent_deletions_needing_attention().unwrap();
+    let listed_abandonable = listed
+        .iter()
+        .find(|j| j.deletion_id == abandonable_job.deletion_id)
+        .unwrap();
+    assert_eq!(
+        listed_abandonable.required_input,
+        Some(AgentDeletionRequiredInput::AbandonDecision)
+    );
+    let record_abandonable = db
+        .agent_deletions()
+        .record_by_deletion_id(&abandonable_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record_abandonable.job.as_ref().unwrap().required_input,
+        Some(AgentDeletionRequiredInput::AbandonDecision)
+    );
+    let (abandoned_id, abandoned_job, _) = host
+        .resolve_agent_deletion(
+            abandonable_agent,
+            AgentDeletionResolution::Abandon,
+            "operator",
+        )
+        .await
+        .expect("pre-irreversible parent_cleanup job must accept abandon");
+    assert_eq!(abandoned_id.status, AgentRegistryStatus::Active);
+    assert_eq!(abandoned_job.status, AgentDeletionStatus::Abandoned);
+
+    // Case 3: Post-irreversible parent_cleanup + phase=quiesce with incomplete purge
+    // (`purge_started=true, purged=false`) and unsettled handoff: neither abandon nor
+    // deletion-repair apply is admitted; list, single detail, and repair dry-run agree
+    // on ManualIntervention with explicit blockers.
+    let blocked_agent = "parent-cleanup-quiesce-blocked";
+    let mut blocked_id = seed_ephemeral_limbo_child(&host, blocked_agent, 2);
+    blocked_id.status = AgentRegistryStatus::Deleting;
+    blocked_id.revision = blocked_id.revision.saturating_add(1);
+    host.append_agent_identity(&blocked_id).unwrap();
+
+    let mut blocked_job = insert_deletion_job(
+        &host,
+        blocked_agent,
+        "del-pc-quiesce-blocked",
+        AgentDeletionStatus::NeedsAttention,
+        AgentDeletionPhase::Quiesce,
+        blocked_id.revision,
+        52,
+    );
+    blocked_job.mode = AgentDeletionMode::ParentCleanup;
+    blocked_job.failure_kind = Some(AgentDeletionFailureKind::RetryBudgetExhausted);
+    blocked_job.required_input = Some(AgentDeletionRequiredInput::RetryQuarantined);
+    blocked_job.last_error = Some("agent_cleanup_blocked: unknown_runtime_state".into());
+    db.agent_deletions().update(&blocked_job).unwrap();
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                format!("agent_deletion_cleanup:{blocked_agent}"),
+                serde_json::json!({
+                    "incarnation": blocked_id.incarnation,
+                    "settled": true,
+                    "purged": false,
+                    "purge_started": true
+                })
+                .to_string(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let blocked_record = db
+        .agent_deletions()
+        .record_by_deletion_id(&blocked_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        blocked_record.job.as_ref().unwrap().required_input,
+        Some(AgentDeletionRequiredInput::ManualIntervention)
+    );
+    let blocked_inspect = host.inspect_deletion_repair(blocked_agent).await.unwrap();
+    assert!(!blocked_inspect.diagnostic.safe_to_repair);
+    assert_eq!(
+        blocked_inspect.diagnostic.verdict,
+        AgentDeletionRepairVerdict::BlockedWorkspaceHandoff
+    );
+    assert_eq!(
+        blocked_inspect.diagnostic.next_action,
+        AgentDeletionRepairNextAction::ManualIntervention
+    );
+    assert!(blocked_inspect
+        .diagnostic
+        .blockers
+        .iter()
+        .any(|b| b == "workspace_handoff_unsettled"));
+    assert!(blocked_inspect
+        .diagnostic
+        .blockers
+        .iter()
+        .any(|b| b == "private_history_purge_incomplete"));
+
+    // Case 4: Truly quarantined force-delete job past the irreversible boundary must
+    // keep RetryQuarantined guidance and still be accepted by retry-quarantined.
+    let force_agent = "force-delete-quarantined-home";
+    let mut force_id = seed_ephemeral_limbo_child(&host, force_agent, 2);
+    force_id.status = AgentRegistryStatus::Deleting;
+    force_id.revision = force_id.revision.saturating_add(1);
+    host.append_agent_identity(&force_id).unwrap();
+
+    let mut force_job = insert_deletion_job(
+        &host,
+        force_agent,
+        "del-force-quarantined-home",
+        AgentDeletionStatus::Pending,
+        AgentDeletionPhase::Home,
+        force_id.revision,
+        DELETION_MAX_ATTEMPTS,
+    );
+    force_job.force_delete_audit = Some(AgentForceDeleteAudit {
+        command_leases: Default::default(),
+        event_kind: "agent_force_delete_committed".into(),
+        deletion_id: force_job.deletion_id.clone(),
+        control_principal: "operator".into(),
+        declared_caller_agent_id: None,
+        target_agent_id: force_agent.into(),
+        target_incarnation: force_id.incarnation,
+        reason: "quarantine recovery check".into(),
+        requested_at: now,
+        original_sleeping_until: None,
+        cascade_supervised_children: false,
+        cascade_descendants: Vec::new(),
+        disposition_summary: ForceDeleteDispositionSummary::default(),
+    });
+    force_job.quarantine_force_delete_with_cleanup_state(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "home removal failed".into(),
+        now,
+        None,
+        true,
+    );
+    db.agent_deletions().update(&force_job).unwrap();
+
+    let force_listed = host.operator_agent_deletions_needing_attention().unwrap();
+    let force_listed_job = force_listed
+        .iter()
+        .find(|j| j.deletion_id == force_job.deletion_id)
+        .unwrap();
+    assert_eq!(
+        force_listed_job.required_input,
+        Some(AgentDeletionRequiredInput::RetryQuarantined)
+    );
+    let force_record = db
+        .agent_deletions()
+        .record_by_deletion_id(&force_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        force_record.job.as_ref().unwrap().required_input,
+        Some(AgentDeletionRequiredInput::RetryQuarantined)
+    );
+    let (_, retried_job, _) = host
+        .resolve_agent_deletion(
+            force_agent,
+            AgentDeletionResolution::RetryQuarantined {
+                incarnation: force_id.incarnation,
+                deletion_id: force_job.deletion_id.clone(),
+            },
+            "operator",
+        )
+        .await
+        .expect("truly quarantined force-delete job must still accept retry-quarantined");
+    assert_eq!(retried_job.status, AgentDeletionStatus::Pending);
+
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_finalize_diagnostics_explain_missing_proof_and_residue() {
+    use crate::types::{AgentDeletionFailureKind, AgentDeletionRequiredInput};
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let now = Utc::now();
+
+    let seed_deleted_tombstone = |agent_id: &str| {
+        let mut identity = AgentIdentityRecord::new(
+            agent_id,
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some("parent".into()),
+            Some(format!("task:spawn:{agent_id}")),
+        );
+        identity.durability = Some(AgentDurability::Ephemeral);
+        identity.incarnation = 1;
+        identity.status = AgentRegistryStatus::Deleted;
+        identity.deleted_at = Some(now);
+        host.append_agent_identity(&identity).unwrap();
+        db.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM agent_episode_continuity WHERE agent_id = ?1",
+                [agent_id],
+            )?;
+            tx.execute(
+                "DELETE FROM episode_continuity_seeds WHERE agent_id = ?1",
+                [agent_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        identity
+    };
+
+    // 1. Deleted + cleanup_repair stalled at Finalize with MISSING private history proof
+    //    (even when persisted row carried legacy `required_input = repair_reconcile`).
+    let missing_proof_agent = "deleted-finalize-missing-proof";
+    let missing_proof_id = seed_deleted_tombstone(missing_proof_agent);
+
+    let mut missing_proof_job = insert_deletion_job(
+        &host,
+        missing_proof_agent,
+        "del-cleanup-repair-missing-proof",
+        AgentDeletionStatus::NeedsAttention,
+        AgentDeletionPhase::Finalize,
+        missing_proof_id.revision,
+        1,
+    );
+    missing_proof_job.mode = AgentDeletionMode::CleanupRepair;
+    missing_proof_job.requested_by = "legacy_residue_scanner".into();
+    missing_proof_job.failure_kind = Some(AgentDeletionFailureKind::TerminalInvariant);
+    missing_proof_job.required_input = Some(AgentDeletionRequiredInput::RepairReconcile);
+    missing_proof_job.last_error = Some("private history cleanup proof is missing".into());
+    db.agent_deletions().update(&missing_proof_job).unwrap();
+
+    // List, single detail, and per-agent status reconcile to ManualIntervention without writes.
+    let listed = host.operator_agent_deletions_needing_attention().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|j| j.deletion_id == missing_proof_job.deletion_id)
+            .unwrap()
+            .required_input,
+        Some(AgentDeletionRequiredInput::ManualIntervention)
+    );
+    let detail = db
+        .agent_deletions()
+        .record_by_deletion_id(&missing_proof_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail.job.as_ref().unwrap().required_input,
+        Some(AgentDeletionRequiredInput::ManualIntervention)
+    );
+    let (_, status_job) = host
+        .operator_agent_deletion_status(missing_proof_agent)
+        .unwrap();
+    assert_eq!(
+        status_job.unwrap().required_input,
+        Some(AgentDeletionRequiredInput::ManualIntervention)
+    );
+
+    // Dry-run inspect returns structured read-only diagnostic (not 409 not_in_historical_limbo).
+    let inspect_missing = host
+        .inspect_deletion_repair(missing_proof_agent)
+        .await
+        .expect("Deleted + cleanup_repair Finalize missing proof must return read-only diagnostic");
+    assert!(inspect_missing.dry_run && !inspect_missing.applied);
+    assert!(!inspect_missing.diagnostic.safe_to_repair);
+    assert_eq!(
+        inspect_missing.diagnostic.verdict,
+        AgentDeletionRepairVerdict::ManualIntervention
+    );
+    assert_eq!(
+        inspect_missing.diagnostic.next_action,
+        AgentDeletionRepairNextAction::ManualIntervention
+    );
+    assert!(inspect_missing.diagnostic.confirmation_token.is_none());
+    assert_eq!(inspect_missing.before, inspect_missing.after);
+    assert!(inspect_missing
+        .diagnostic
+        .blockers
+        .iter()
+        .any(|b| b == "identity_already_deleted"));
+    assert!(
+        inspect_missing
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "private_history_cleanup_proof_missing"),
+        "expected private_history_cleanup_proof_missing blocker, got {:?}",
+        inspect_missing.diagnostic.blockers
+    );
+    assert!(
+        !inspect_missing
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b.starts_with("private_history_residue:")),
+        "pure missing-proof fixture must not report residual private history, got {:?}",
+        inspect_missing.diagnostic.blockers
+    );
+    assert!(inspect_missing
+        .diagnostic
+        .missing_evidence
+        .iter()
+        .any(|m| m == "private_history_cleanup_proof_missing"));
+
+    // Apply fails closed with explicit blockers; never forges proof or mutates identity/job.
+    let apply_missing_err = host
+        .apply_deletion_repair(
+            missing_proof_agent,
+            "operator",
+            &repair_request_from(&inspect_missing, true),
+        )
+        .await
+        .expect_err("apply must fail closed on Deleted cleanup_repair missing proof");
+    match apply_missing_err {
+        PublicAgentError::DeletionRepairBlocked { blockers, .. } => {
+            assert!(blockers.iter().any(|b| b == "identity_already_deleted"));
+            assert!(blockers
+                .iter()
+                .any(|b| b == "private_history_cleanup_proof_missing"));
+        }
+        other => panic!("expected DeletionRepairBlocked, got {other:?}"),
+    }
+    assert_eq!(
+        host.agent_identity_record(missing_proof_agent)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    assert_eq!(
+        db.agent_deletions()
+            .latest_for_agent(missing_proof_agent)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentDeletionStatus::NeedsAttention
+    );
+    assert_eq!(repair_audit_count(&host, missing_proof_agent), 0);
+
+    // 2. Deleted + cleanup_repair stalled at Finalize with RESIDUAL private history
+    //    (proof exists for current incarnation, but residual message row remains).
+    let residue_agent = "deleted-finalize-residual-history";
+    let residue_id = seed_deleted_tombstone(residue_agent);
+
+    let mut residue_job = insert_deletion_job(
+        &host,
+        residue_agent,
+        "del-cleanup-repair-residue",
+        AgentDeletionStatus::NeedsAttention,
+        AgentDeletionPhase::Finalize,
+        residue_id.revision,
+        1,
+    );
+    residue_job.mode = AgentDeletionMode::CleanupRepair;
+    residue_job.requested_by = "legacy_residue_scanner".into();
+    residue_job.failure_kind = Some(AgentDeletionFailureKind::TerminalInvariant);
+    residue_job.required_input = Some(AgentDeletionRequiredInput::RepairReconcile);
+    residue_job.last_error = Some("private history remains in messages".into());
+    db.agent_deletions().update(&residue_job).unwrap();
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                format!("agent_deletion_cleanup:{residue_agent}"),
+                serde_json::json!({
+                    "incarnation": residue_id.incarnation,
+                    "settled": true,
+                    "purged": true,
+                    "purge_started": false
+                })
+                .to_string(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        let mut msg = MessageEnvelope::new(
+            residue_agent,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("operator".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "residual history".into(),
+            },
+        );
+        msg.id = "msg-deleted-residue-1".into();
+        msg.created_at = now;
+        tx.execute(
+            "INSERT INTO messages (
+                evidence_id, message_id, agent_id, created_at, kind, payload_json,
+                identity_incarnation, input_evidence_revision
+             ) VALUES (?1, ?1, ?2, ?3, 'operator_prompt', ?4, ?5, 1)",
+            rusqlite::params![
+                &msg.id,
+                residue_agent,
+                now.to_rfc3339(),
+                serde_json::to_string(&msg)?,
+                residue_id.incarnation,
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let inspect_residue = host
+        .inspect_deletion_repair(residue_agent)
+        .await
+        .expect("Deleted + cleanup_repair Finalize residue must return read-only diagnostic");
+    assert!(inspect_residue.dry_run && !inspect_residue.applied);
+    assert!(!inspect_residue.diagnostic.safe_to_repair);
+    assert_eq!(
+        inspect_residue.diagnostic.verdict,
+        AgentDeletionRepairVerdict::ManualIntervention
+    );
+    assert_eq!(
+        inspect_residue.diagnostic.next_action,
+        AgentDeletionRepairNextAction::ManualIntervention
+    );
+    assert!(inspect_residue
+        .diagnostic
+        .blockers
+        .iter()
+        .any(|b| b == "identity_already_deleted"));
+    assert!(
+        inspect_residue
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "private_history_residue:messages"),
+        "expected private_history_residue:messages blocker, got {:?}",
+        inspect_residue.diagnostic.blockers
+    );
+    assert!(
+        !inspect_residue
+            .diagnostic
+            .missing_evidence
+            .iter()
+            .any(|m| m == "private_history_cleanup_proof_missing"),
+        "residual history case with valid proof must not falsely claim proof is missing"
+    );
+
+    let apply_residue_err = host
+        .apply_deletion_repair(
+            residue_agent,
+            "operator",
+            &repair_request_from(&inspect_residue, true),
+        )
+        .await
+        .expect_err("apply must fail closed on Deleted cleanup_repair residue");
+    match apply_residue_err {
+        PublicAgentError::DeletionRepairBlocked { blockers, .. } => {
+            assert!(blockers
+                .iter()
+                .any(|b| b == "private_history_residue:messages"));
+        }
+        other => panic!("expected DeletionRepairBlocked, got {other:?}"),
+    }
+    assert_eq!(
+        host.agent_identity_record(residue_agent)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    assert_eq!(repair_audit_count(&host, residue_agent), 0);
+
+    // 3. Normal Completed Deleted identity still returns not_in_historical_limbo.
+    let completed_agent = "deleted-completed-tombstone";
+    let completed_id = seed_deleted_tombstone(completed_agent);
+    insert_deletion_job(
+        &host,
+        completed_agent,
+        "del-completed-tombstone",
+        AgentDeletionStatus::Completed,
+        AgentDeletionPhase::Finalize,
+        completed_id.revision,
+        1,
+    );
+    match host.inspect_deletion_repair(completed_agent).await {
+        Err(PublicAgentError::DeletionRepairBlocked { blockers, .. }) => {
+            assert!(blockers.iter().any(|b| b == "not_in_historical_limbo"));
+        }
+        other => panic!("expected not_in_historical_limbo for completed tombstone, got {other:?}"),
+    }
+
+    host.shutdown().await.unwrap();
+}

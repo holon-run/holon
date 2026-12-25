@@ -3396,7 +3396,7 @@ impl AgentDeletionRepository<'_> {
                 })
                 .transpose()?;
             if let Some(job) = current_job.as_mut() {
-                super::agent_deletion_cleanup::conflict_resolution::enrich_unversioned_workspace_diagnostic_on(
+                super::agent_deletion_cleanup::conflict_resolution::enrich_deletion_job_diagnostics_on(
                     connection, job,
                 );
             }
