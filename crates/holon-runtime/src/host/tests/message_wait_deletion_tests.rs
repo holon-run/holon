@@ -3,7 +3,9 @@
 //! child-task receipts, plus explicit recovery of parked Index deletion jobs.
 
 use super::*;
-use crate::runtime_db::agent_deletion_cleanup::{assert_private_history_cleared, settle_execution};
+use crate::runtime_db::agent_deletion_cleanup::{
+    assert_private_history_cleared, handoff, settle_execution,
+};
 use crate::runtime_db::input_mutation_receipts::{
     lookup_input_mutation_receipt_tx, InputMutationReceipt, InputMutationResult,
     PreparedInputMutation,
@@ -611,6 +613,7 @@ async fn parked_index_peer_message_wait_job_stays_parked_on_restart_and_recovers
             .unwrap();
     let db = host_restarted.runtime_db();
     settle_execution(db, &target_id, target_identity.incarnation, now).unwrap();
+    handoff::transfer_fixture(db, &job).unwrap();
     let parked_job = {
         let mut current = db
             .agent_deletions()
@@ -639,10 +642,6 @@ async fn parked_index_peer_message_wait_job_stays_parked_on_restart_and_recovers
                 parked_job.updated_at.to_rfc3339(),
                 serde_json::to_string(&parked_job)?,
             ],
-        )?;
-        tx.execute(
-            "UPDATE deletion_handoffs SET handed_off_at = ?2 WHERE deletion_id = ?1",
-            rusqlite::params![parked_job.deletion_id, now.to_rfc3339()],
         )?;
         Ok(())
     })
@@ -855,6 +854,7 @@ async fn parked_index_job_with_residual_interrupted_tasks_still_blocks_repair() 
         .unwrap();
     let now = Utc::now();
     settle_execution(db, &fixture.target_id, target_identity.incarnation, now).unwrap();
+    handoff::transfer_fixture(db, &job).unwrap();
 
     // Park at Index with a settled handoff PLUS a residual interrupted task
     // (mirroring the production observation where repair refuses with residual_tasks).
@@ -893,10 +893,6 @@ async fn parked_index_job_with_residual_interrupted_tasks_still_blocks_repair() 
                 parked.updated_at.to_rfc3339(),
                 serde_json::to_string(&parked)?,
             ],
-        )?;
-        tx.execute(
-            "UPDATE deletion_handoffs SET handed_off_at = ?2 WHERE deletion_id = ?1",
-            rusqlite::params![parked.deletion_id, now.to_rfc3339()],
         )?;
         Ok(())
     })

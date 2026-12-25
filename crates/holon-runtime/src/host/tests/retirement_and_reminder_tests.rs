@@ -1000,7 +1000,31 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                 .execution_root_entries()
                 .upsert(&root)
                 .unwrap();
-            if case == "occupied" {
+            // V2 checks live checkout fences, not legacy occupancy rows.
+            let _lease = (!legacy && case == "occupied").then(|| {
+                host.reserve_real_reference_cleanup_lease(
+                    &crate::host_registry::CheckoutFenceTarget::from_root_id(&root.execution_root_id),
+                    |_| Ok(()),
+                )
+                .unwrap()
+            });
+            if !legacy && case == "foreign" {
+                // Historical authorization alone does not associate a peer root with this job.
+                let states = host.runtime_db().agent_states();
+                let mut state = states.latest(&child.agent_id).unwrap().unwrap();
+                state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
+                    workspace_id: root.workspace_id.clone(),
+                    workspace_anchor: repo.canonicalize().unwrap(),
+                    execution_root_id: root.execution_root_id.clone(),
+                    execution_root: root.filesystem_path.clone(),
+                    projection_kind: root.root_kind,
+                    access_mode: crate::system::WorkspaceAccessMode::SharedRead,
+                    cwd: root.filesystem_path.clone(),
+                    occupancy_id: None,
+                    projection_metadata: None,
+                });
+                states.upsert_for_fixture(&state).unwrap();
+            } else if legacy && case == "occupied" {
                 host.runtime_db()
                     .workspace_occupancies()
                     .upsert(&crate::types::WorkspaceOccupancyRecord {
