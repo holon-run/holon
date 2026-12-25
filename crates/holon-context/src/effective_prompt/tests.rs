@@ -136,12 +136,16 @@ fn prompt_dump_includes_topology_and_ids() {
                 kind: AgentsMdKind::AgentsMd,
                 path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
                 content: "agent guidance".into(),
+                truncated: false,
+                total_chars: "agent guidance".chars().count(),
             }),
             workspace_source: Some(AgentsMdSource {
                 scope: holon_domain::AgentsMdScope::Workspace,
                 kind: AgentsMdKind::ClaudeMdFallback,
                 path: PathBuf::from("/repo/CLAUDE.md"),
                 content: "workspace guidance".into(),
+                truncated: false,
+                total_chars: "workspace guidance".chars().count(),
             }),
             ..LoadedAgentsMd::default()
         }
@@ -549,16 +553,21 @@ fn projection_manifest_uses_unified_weighted_token_estimator_for_system_and_cont
 }
 
 #[test]
-fn oversized_agents_md_emits_diagnostic_warnings_without_truncating_content() {
+fn oversized_agents_md_truncates_workspace_with_notice_and_prompts_agent_compaction() {
     let single_oversized_tail = "SINGLE_FILE_TAIL_SENTINEL";
     let single_oversized = format!("{}{single_oversized_tail}", "a".repeat(16_100));
+    let single_total_chars = single_oversized.chars().count();
+    let mut workspace_source = AgentsMdSource {
+        scope: holon_domain::AgentsMdScope::Workspace,
+        kind: AgentsMdKind::AgentsMd,
+        path: PathBuf::from("/repo/AGENTS.md"),
+        content: single_oversized.clone(),
+        truncated: false,
+        total_chars: single_total_chars,
+    };
+    workspace_source.truncate_to_budget(holon_domain::AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
     let single_loaded = LoadedAgentsMd {
-        workspace_source: Some(AgentsMdSource {
-            scope: holon_domain::AgentsMdScope::Workspace,
-            kind: AgentsMdKind::AgentsMd,
-            path: PathBuf::from("/repo/AGENTS.md"),
-            content: single_oversized.clone(),
-        }),
+        workspace_source: Some(workspace_source),
         workspace_status: holon_domain::AgentsMdLoadStatus::Loaded,
         ..LoadedAgentsMd::default()
     };
@@ -584,12 +593,22 @@ fn oversized_agents_md_emits_diagnostic_warnings_without_truncating_content() {
         single_prompt.agents_md_warnings[0].kind,
         "file_soft_limit_exceeded"
     );
-    assert!(
-        single_prompt
-            .rendered_system_prompt
-            .contains(&single_oversized),
-        "oversized AGENTS.md content must NOT be truncated"
+    assert_eq!(
+        single_prompt.agents_md_warnings[0].char_count,
+        single_total_chars
     );
+    assert!(
+        !single_prompt
+            .rendered_system_prompt
+            .contains(single_oversized_tail),
+        "oversized workspace AGENTS.md tail must be truncated on injection"
+    );
+    assert!(single_prompt
+        .rendered_system_prompt
+        .contains("truncated at the auto-load budget"));
+    assert!(single_prompt
+        .rendered_system_prompt
+        .contains(&format!("of {single_total_chars} characters")));
     let dump = single_prompt.render_dump(
         Path::new("/tmp/agent-home"),
         &sample_identity(),
@@ -598,6 +617,7 @@ fn oversized_agents_md_emits_diagnostic_warnings_without_truncating_content() {
     );
     assert!(dump.contains("AGENTS.md budget warnings:"));
     assert!(dump.contains("file_soft_limit_exceeded"));
+    assert!(dump.contains(&format!("total_chars={single_total_chars}, truncated=true")));
 
     // Three layers each under 16,000 chars (12,000 each = 36,000 > 32,000 combined)
     let make_layer = |marker: &str| format!("{}{marker}", "b".repeat(12_000));
@@ -609,21 +629,27 @@ fn oversized_agents_md_emits_diagnostic_warnings_without_truncating_content() {
             scope: holon_domain::AgentsMdScope::UserGlobal,
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/home/user/.agents/AGENTS.md"),
+            total_chars: user_body.chars().count(),
             content: user_body.clone(),
+            truncated: false,
         }),
         user_global_status: holon_domain::AgentsMdLoadStatus::Loaded,
         agent_source: Some(AgentsMdSource {
             scope: holon_domain::AgentsMdScope::Agent,
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
+            total_chars: agent_body.chars().count(),
             content: agent_body.clone(),
+            truncated: false,
         }),
         agent_status: holon_domain::AgentsMdLoadStatus::Loaded,
         workspace_source: Some(AgentsMdSource {
             scope: holon_domain::AgentsMdScope::Workspace,
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/repo/AGENTS.md"),
+            total_chars: ws_body.chars().count(),
             content: ws_body.clone(),
+            truncated: false,
         }),
         workspace_status: holon_domain::AgentsMdLoadStatus::Loaded,
     };
@@ -651,4 +677,13 @@ fn oversized_agents_md_emits_diagnostic_warnings_without_truncating_content() {
     assert!(combined_prompt.rendered_system_prompt.contains(&user_body));
     assert!(combined_prompt.rendered_system_prompt.contains(&agent_body));
     assert!(combined_prompt.rendered_system_prompt.contains(&ws_body));
+    assert!(combined_prompt
+        .rendered_system_prompt
+        .contains("[budget notice:"));
+    assert!(combined_prompt
+        .rendered_system_prompt
+        .contains("32000-character combined budget"));
+    assert!(combined_prompt
+        .rendered_system_prompt
+        .contains("memory/operator.md"));
 }

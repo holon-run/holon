@@ -235,6 +235,8 @@ fn loaded_agents_md_does_not_serialize_content() {
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/tmp/agent/AGENTS.md"),
             content: "secret agent content".into(),
+            truncated: false,
+            total_chars: "secret agent content".chars().count(),
         }),
         agent_status: AgentsMdLoadStatus::Loaded,
         workspace_source: None,
@@ -243,6 +245,11 @@ fn loaded_agents_md_does_not_serialize_content() {
 
     let json = serde_json::to_value(&loaded).unwrap();
     assert_eq!(json["agent_source"]["path"], "/tmp/agent/AGENTS.md");
+    assert_eq!(json["agent_source"]["truncated"], false);
+    assert_eq!(
+        json["agent_source"]["total_chars"],
+        "secret agent content".chars().count()
+    );
     assert!(json["agent_source"]["content"].is_null());
 }
 
@@ -368,4 +375,180 @@ fn user_global_and_agent_guidance_survive_workspace_switches() {
             .map(|source| &source.path),
         Some(&workspace_b_path)
     );
+}
+
+#[test]
+fn oversized_workspace_agents_md_and_claude_md_truncate_without_mutating_file() {
+    for (filename, expected_kind) in [
+        (AGENTS_MD_FILENAME, AgentsMdKind::AgentsMd),
+        (CLAUDE_MD_FILENAME, AgentsMdKind::ClaudeMdFallback),
+    ] {
+        let dir = tempdir().unwrap();
+        let agent_home = dir.path().join("agent");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&agent_home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let line = "规则说明：workspace rule line with UTF-8 字符\n";
+        let mut raw = String::new();
+        while raw.chars().count() <= AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 500 {
+            raw.push_str(line);
+        }
+        raw.push_str("WORKSPACE_TAIL_SENTINEL\n");
+        let expected_total = raw.chars().count();
+        let file_path = workspace.join(filename);
+        std::fs::write(&file_path, &raw).unwrap();
+
+        let deduper = AgentsMdWarningDeduper::default();
+        let loaded = load_agents_md_with_deduper(
+            "agent-ws-trunc",
+            None,
+            &agent_home,
+            Some(&workspace),
+            &deduper,
+        )
+        .unwrap();
+
+        let ws = loaded.workspace_source.as_ref().expect("workspace source");
+        assert_eq!(ws.kind, expected_kind);
+        assert!(ws.truncated);
+        assert_eq!(ws.total_chars, expected_total);
+        assert!(ws.content.chars().count() <= AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
+        assert!(ws.content.chars().count() > AGENTS_MD_FILE_SOFT_LIMIT_CHARS / 2);
+        assert!(!ws.content.contains("WORKSPACE_TAIL_SENTINEL"));
+
+        let view = crate::types::LoadedAgentsMdView::from(&loaded);
+        let ws_view = view.workspace_source.expect("workspace view");
+        assert!(ws_view.truncated);
+        assert_eq!(ws_view.total_chars, expected_total);
+
+        let warnings = loaded.budget_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, "file_soft_limit_exceeded");
+        assert_eq!(warnings[0].char_count, expected_total);
+        assert!(warnings[0].message.contains("truncated to"));
+
+        // Source file on disk must remain untouched.
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), raw);
+    }
+}
+
+#[test]
+fn oversized_agent_and_user_global_sources_are_not_truncated_and_shared_oversized_file_deduplicates(
+) {
+    let dir = tempdir().unwrap();
+    let user_home = dir.path().join("user");
+    let agent_home = dir.path().join("agent");
+    std::fs::create_dir_all(user_home.join(".agents")).unwrap();
+    std::fs::create_dir_all(&agent_home).unwrap();
+
+    let user_raw = format!(
+        "{}USER_TAIL",
+        "u".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 100)
+    );
+    let agent_raw = format!(
+        "{}AGENT_TAIL",
+        "a".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 200)
+    );
+    std::fs::write(
+        user_home.join(".agents").join(AGENTS_MD_FILENAME),
+        &user_raw,
+    )
+    .unwrap();
+    std::fs::write(agent_home.join(AGENTS_MD_FILENAME), &agent_raw).unwrap();
+
+    // Passing agent_home as workspace_anchor with an oversized file must still
+    // deduplicate workspace against agent_source BEFORE workspace truncation.
+    let deduper = AgentsMdWarningDeduper::default();
+    let loaded = load_agents_md_with_deduper(
+        "agent-shared-oversized",
+        Some(&user_home),
+        &agent_home,
+        Some(&agent_home),
+        &deduper,
+    )
+    .unwrap();
+
+    let user_src = loaded.user_global_source.as_ref().unwrap();
+    assert!(!user_src.truncated);
+    assert_eq!(user_src.total_chars, user_raw.chars().count());
+    assert!(user_src.content.ends_with("USER_TAIL"));
+
+    let agent_src = loaded.agent_source.as_ref().unwrap();
+    assert!(!agent_src.truncated);
+    assert_eq!(agent_src.total_chars, agent_raw.chars().count());
+    assert!(agent_src.content.ends_with("AGENT_TAIL"));
+
+    assert!(loaded.workspace_source.is_none());
+    assert_eq!(
+        loaded.workspace_status,
+        AgentsMdLoadStatus::DuplicateOfAgentScope
+    );
+}
+
+#[test]
+fn budget_warnings_are_deduplicated_by_agent_id_and_warning_fingerprint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tracing::Level;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::Layer;
+
+    struct WarnCounter(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for WarnCounter {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let agent_a = dir.path().join("agent-a");
+    let agent_b = dir.path().join("agent-b");
+    std::fs::create_dir_all(&agent_a).unwrap();
+    std::fs::create_dir_all(&agent_b).unwrap();
+
+    let oversized_v1 = "a".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 50);
+    let oversized_v2 = "a".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 120);
+    std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
+    std::fs::write(agent_b.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&count)));
+    let deduper = AgentsMdWarningDeduper::default();
+
+    tracing::subscriber::with_default(subscriber, || {
+        // First load for agent-a emits 1 WARN.
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // Repeated loads for agent-a with unchanged content emit 0 additional WARNs.
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // Different agent_id with identical oversized content emits its own WARN.
+        load_agents_md_with_deduper("agent-b", None, &agent_b, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        load_agents_md_with_deduper("agent-b", None, &agent_b, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // Changing oversized content changes the warning fingerprint and emits once.
+        std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v2).unwrap();
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        // Compacting back under budget clears dedup state with 0 WARNs.
+        std::fs::write(agent_a.join(AGENTS_MD_FILENAME), "compact rules").unwrap();
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        // Growing over budget again later re-emits WARN.
+        std::fs::write(agent_a.join(AGENTS_MD_FILENAME), &oversized_v1).unwrap();
+        load_agents_md_with_deduper("agent-a", None, &agent_a, None, &deduper).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+    });
 }

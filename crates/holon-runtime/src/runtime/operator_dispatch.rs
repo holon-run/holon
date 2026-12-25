@@ -459,6 +459,7 @@ impl RuntimeHandle {
                     "context_section_count": built.context_sections.len(),
                     "rendered_context_chars": built.rendered_context_attachment.chars().count(),
                     "rendered_system_chars": built.rendered_system_prompt.chars().count(),
+                    "loaded_agents_md": crate::types::LoadedAgentsMdView::from(&*built.loaded_agents_md),
                     "agents_md_warnings": built.rendered.agents_md_warnings.clone(),
                 }),
             );

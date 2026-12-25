@@ -1088,7 +1088,8 @@ impl RuntimeHandle {
                 plans.insert(plan.work_item_id.clone(), observed);
             }
             self.trace_resource_refresh("guidance_start");
-            let guidance = load_agents_md(
+            let guidance = crate::agents_md::load_agents_md_for_agent(
+                &source.scope.agent_id,
                 source.user_home.as_deref(),
                 &source.agent_home,
                 source.workspace_anchor.as_deref(),

@@ -1327,3 +1327,136 @@ async fn loaded_context_re_prepares_after_the_published_source_moves_before_the_
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn oversized_agents_md_surfaces_turn_context_built_metadata_and_clears_notice_after_compaction(
+) -> Result<()> {
+    let (home, host, runtime) = fixture().await?;
+    let ws_root = home.path().join("oversized-workspace");
+    std::fs::create_dir_all(&ws_root)?;
+    let ws_raw = format!("{}WS_TAIL_SENTINEL\n", "workspace rule line\n".repeat(900));
+    let ws_total = ws_raw.chars().count();
+    assert!(ws_total > crate::types::AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
+    std::fs::write(ws_root.join("AGENTS.md"), &ws_raw)?;
+
+    let agent_raw = format!("{}AGENT_TAIL_SENTINEL\n", "agent rule line\n".repeat(1100));
+    let agent_total = agent_raw.chars().count();
+    assert!(agent_total > crate::types::AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
+    {
+        let _writer = runtime.begin_context_resource_write()?;
+        std::fs::write(runtime.agent_home().join("AGENTS.md"), &agent_raw)?;
+    }
+    let workspace = crate::types::WorkspaceEntry::new("oversized-ws", ws_root.clone(), None);
+    runtime.attach_workspace(&workspace).await?;
+    runtime
+        .enter_workspace(
+            &workspace,
+            crate::system::WorkspaceProjectionKind::CanonicalRoot,
+            crate::system::WorkspaceAccessMode::ExclusiveWrite,
+            None,
+            None,
+        )
+        .await?;
+    runtime.refresh_context_resources().await?;
+
+    let preview_before = runtime
+        .preview_prompt(
+            "check oversized guidance".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await?;
+    assert!(!preview_before
+        .rendered_system_prompt
+        .contains("WS_TAIL_SENTINEL"));
+    assert!(preview_before
+        .rendered_system_prompt
+        .contains("truncated at the auto-load budget"));
+    assert!(preview_before
+        .rendered_system_prompt
+        .contains("AGENT_TAIL_SENTINEL"));
+    assert!(preview_before
+        .rendered_system_prompt
+        .contains("[budget notice:"));
+    let dump = preview_before.render_dump();
+    assert!(dump.contains(&format!("total_chars={ws_total}, truncated=true")));
+    assert!(dump.contains(&format!("total_chars={agent_total}, truncated=false")));
+
+    let message = runtime
+        .enqueue(
+            MessageEnvelope::new(
+                runtime.instance_agent_id(),
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "run turn to emit turn_context_built".into(),
+                },
+            )
+            .with_admission(
+                crate::types::MessageDeliverySurface::HttpControlPrompt,
+                crate::types::AdmissionContext::ControlAuthenticated,
+            ),
+        )
+        .await?;
+    let event = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let events = runtime.storage().read_recent_events(50)?;
+            if let Some(found) = events.into_iter().find(|event| {
+                event.kind == "turn_context_built"
+                    && event.data.get("message_id").and_then(|v| v.as_str())
+                        == Some(message.id.as_str())
+            }) {
+                return Ok::<_, anyhow::Error>(found);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    assert_eq!(
+        event.data["loaded_agents_md"]["workspace_source"]["truncated"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        event.data["loaded_agents_md"]["workspace_source"]["total_chars"],
+        serde_json::json!(ws_total)
+    );
+    assert_eq!(
+        event.data["loaded_agents_md"]["agent_source"]["truncated"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        event.data["loaded_agents_md"]["agent_source"]["total_chars"],
+        serde_json::json!(agent_total)
+    );
+
+    // Compacting agent_home/AGENTS.md below budget clears the self-compaction
+    // notice on the next hot refresh.
+    {
+        let _writer = runtime.begin_context_resource_write()?;
+        std::fs::write(
+            runtime.agent_home().join("AGENTS.md"),
+            "# Compact Agent Contract\nConcise rules.\n",
+        )?;
+    }
+    let preview_after = runtime
+        .preview_prompt(
+            "check compacted guidance".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await?;
+    assert!(!preview_after
+        .rendered_system_prompt
+        .contains("[budget notice:"));
+    // Workspace truncation notice remains because workspace file was not edited.
+    assert!(preview_after
+        .rendered_system_prompt
+        .contains("truncated at the auto-load budget"));
+
+    host.shutdown().await?;
+    Ok(())
+}

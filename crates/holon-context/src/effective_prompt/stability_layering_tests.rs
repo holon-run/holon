@@ -102,18 +102,24 @@ fn sample_agents_md() -> LoadedAgentsMd {
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/home/operator/.agents/AGENTS.md"),
             content: "Prefer concise answers.".into(),
+            truncated: false,
+            total_chars: "Prefer concise answers.".chars().count(),
         }),
         agent_source: Some(AgentsMdSource {
             scope: AgentsMdScope::Agent,
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/agent-home/AGENTS.md"),
             content: "Keep edits minimal.".into(),
+            truncated: false,
+            total_chars: "Keep edits minimal.".chars().count(),
         }),
         workspace_source: Some(AgentsMdSource {
             scope: AgentsMdScope::Workspace,
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/workspace/repo/AGENTS.md"),
             content: "Run cargo check before opening a PR.".into(),
+            truncated: false,
+            total_chars: "Run cargo check before opening a PR.".chars().count(),
         }),
         ..LoadedAgentsMd::default()
     }

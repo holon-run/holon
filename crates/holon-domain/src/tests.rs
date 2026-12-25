@@ -319,6 +319,8 @@ fn agents_md_duplicate_status_round_trips_without_content() {
             kind: AgentsMdKind::AgentsMd,
             path: PathBuf::from("/agent/AGENTS.md"),
             content: "private guidance".into(),
+            truncated: false,
+            total_chars: "private guidance".chars().count(),
         }),
         agent_status: AgentsMdLoadStatus::Loaded,
         workspace_status: AgentsMdLoadStatus::DuplicateOfAgentScope,
@@ -336,6 +338,11 @@ fn agents_md_duplicate_status_round_trips_without_content() {
         serde_json::to_value(&view).unwrap(),
     ] {
         assert_eq!(json["workspace_status"], "duplicate_of_agent_scope");
+        assert_eq!(json["agent_source"]["truncated"], false);
+        assert_eq!(
+            json["agent_source"]["total_chars"],
+            "private guidance".chars().count()
+        );
         assert!(!json.to_string().contains("private guidance"));
         let decoded: LoadedAgentsMd = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(
@@ -347,6 +354,45 @@ fn agents_md_duplicate_status_round_trips_without_content() {
     }
     let legacy: LoadedAgentsMdView = serde_json::from_str("{}").unwrap();
     assert_eq!(legacy.workspace_status, AgentsMdLoadStatus::NotEvaluated);
+}
+
+#[test]
+fn truncate_agents_md_content_respects_utf8_and_line_boundaries() {
+    let under = "line 1\nline 2";
+    let (out, truncated) = truncate_agents_md_content(under, 50);
+    assert!(!truncated);
+    assert_eq!(out, under);
+
+    // Multi-line text snaps back to a clean newline in the trailing half.
+    let multiline = "header line\nsecond line\nthird line that overflows";
+    let (out, truncated) = truncate_agents_md_content(multiline, 30);
+    assert!(truncated);
+    assert_eq!(out, "header line\nsecond line");
+    assert!(out.chars().count() <= 30);
+
+    // Single dense line with multi-byte UTF-8 (CJK + emoji) cuts cleanly at char boundary.
+    let dense = "中文测试🚀".repeat(10); // 50 chars
+    let (out, truncated) = truncate_agents_md_content(&dense, 12);
+    assert!(truncated);
+    assert_eq!(out.chars().count(), 12);
+    assert_eq!(out, "中文测试🚀中文测试🚀中文");
+
+    // Truncated workspace metadata propagates to AgentsMdSourceView.
+    let mut source = AgentsMdSource {
+        scope: AgentsMdScope::Workspace,
+        kind: AgentsMdKind::AgentsMd,
+        path: PathBuf::from("/repo/AGENTS.md"),
+        content: dense.clone(),
+        truncated: false,
+        total_chars: dense.chars().count(),
+    };
+    source.truncate_to_budget(12);
+    assert!(source.truncated);
+    assert_eq!(source.total_chars, 50);
+    assert_eq!(source.loaded_chars(), 12);
+    let view = AgentsMdSourceView::from(&source);
+    assert!(view.truncated);
+    assert_eq!(view.total_chars, 50);
 }
 
 #[test]

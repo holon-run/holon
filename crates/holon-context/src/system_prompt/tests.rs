@@ -168,11 +168,16 @@ fn shared_contract_bytes_survive_independent_agent_workspace_task_and_source_inp
         message.body = MessageBody::Text {
             text: input.clone(),
         };
-        let source = |scope, name: &str| AgentsMdSource {
-            scope,
-            kind: AgentsMdKind::AgentsMd,
-            path: PathBuf::from(format!("/sources/{unique}/{name}/AGENTS.md")),
-            content: format!("{name}-guidance-{unique}"),
+        let source = |scope, name: &str| {
+            let content = format!("{name}-guidance-{unique}");
+            AgentsMdSource {
+                scope,
+                kind: AgentsMdKind::AgentsMd,
+                path: PathBuf::from(format!("/sources/{unique}/{name}/AGENTS.md")),
+                total_chars: content.chars().count(),
+                content,
+                truncated: false,
+            }
         };
         let loaded = LoadedAgentsMd {
             user_global_source: Some(source(AgentsMdScope::UserGlobal, "global")),
@@ -346,6 +351,8 @@ fn prefix_observation_tracks_contracts_and_tool_surfaces_but_not_scoped_content(
                 kind: AgentsMdKind::AgentsMd,
                 path: PathBuf::from("/different-agent/AGENTS.md"),
                 content: String::new(),
+                truncated: false,
+                total_chars: 0,
             }),
             ..LoadedAgentsMd::default()
         },
@@ -427,6 +434,8 @@ fn prompt_cache_key_changes_when_user_global_agents_md_changes() {
         kind: AgentsMdKind::AgentsMd,
         path: PathBuf::from("/tmp/user/.agents/AGENTS.md"),
         content: "first user-global guidance".into(),
+        truncated: false,
+        total_chars: "first user-global guidance".chars().count(),
     });
     let mut second_loaded = first_loaded.clone();
     second_loaded
@@ -434,6 +443,11 @@ fn prompt_cache_key_changes_when_user_global_agents_md_changes() {
         .as_mut()
         .expect("test source")
         .content = "second user-global guidance".into();
+    second_loaded
+        .user_global_source
+        .as_mut()
+        .expect("test source")
+        .total_chars = "second user-global guidance".chars().count();
     let first_system_sections = build_system_sections(
         &sample_identity(),
         &sample_message(),
@@ -921,18 +935,24 @@ fn system_sections_share_tools_before_guidance_without_changing_guidance_order()
                 kind: AgentsMdKind::AgentsMd,
                 path: PathBuf::from("/tmp/user/.agents/AGENTS.md"),
                 content: "user-global guidance".into(),
+                truncated: false,
+                total_chars: "user-global guidance".chars().count(),
             }),
             agent_source: Some(AgentsMdSource {
                 scope: holon_domain::AgentsMdScope::Agent,
                 kind: AgentsMdKind::AgentsMd,
                 path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
                 content: "agent guidance".into(),
+                truncated: false,
+                total_chars: "agent guidance".chars().count(),
             }),
             workspace_source: Some(AgentsMdSource {
                 scope: holon_domain::AgentsMdScope::Workspace,
                 kind: AgentsMdKind::AgentsMd,
                 path: PathBuf::from("/repo/AGENTS.md"),
                 content: "workspace guidance".into(),
+                truncated: false,
+                total_chars: "workspace guidance".chars().count(),
             }),
             ..LoadedAgentsMd::default()
         },
@@ -1147,4 +1167,174 @@ fn skills_usage_contract_appears_when_skills_are_discoverable() {
     assert!(section
         .content
         .contains("do not substitute manual directory copying"));
+}
+
+#[test]
+fn oversized_workspace_agents_md_injects_truncated_slice_with_inline_notice() {
+    let raw = format!(
+        "{}TAIL_SHOULD_NOT_BE_INJECTED",
+        "workspace rule line\n".repeat(900)
+    );
+    let total_chars = raw.chars().count();
+    assert!(total_chars > AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
+
+    let mut ws = AgentsMdSource {
+        scope: holon_domain::AgentsMdScope::Workspace,
+        kind: AgentsMdKind::ClaudeMdFallback,
+        path: PathBuf::from("/repo/CLAUDE.md"),
+        content: raw,
+        truncated: false,
+        total_chars,
+    };
+    ws.truncate_to_budget(AGENTS_MD_FILE_SOFT_LIMIT_CHARS);
+    let loaded_chars = ws.loaded_chars();
+
+    let loaded = LoadedAgentsMd {
+        workspace_source: Some(ws),
+        workspace_status: AgentsMdLoadStatus::Loaded,
+        ..LoadedAgentsMd::default()
+    };
+    let sections = build_system_sections(
+        &sample_identity(),
+        &sample_message(),
+        Path::new("/repo"),
+        &loaded,
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &[],
+        ToolPromptContext::default(),
+    );
+    let ws_section = sections
+        .iter()
+        .find(|s| s.name == "workspace_agents_md")
+        .expect("workspace section");
+    assert_eq!(ws_section.stability, PromptStability::AgentScoped);
+    assert!(!ws_section.content.contains("TAIL_SHOULD_NOT_BE_INJECTED"));
+    assert!(ws_section
+        .content
+        .contains("truncated at the auto-load budget"));
+    assert!(ws_section
+        .content
+        .contains(&format!("{loaded_chars} of {total_chars} characters")));
+    assert!(ws_section.content.contains("/repo/CLAUDE.md"));
+    assert!(ws_section.content.contains("file-reading tool"));
+    assert!(ws_section
+        .content
+        .contains("Do not edit or trim this project workspace instruction file"));
+}
+
+#[test]
+fn oversized_agent_and_user_global_agents_md_emit_deterministic_notices_and_clear_on_compaction() {
+    let session = AgentState::new("default");
+    let execution = sample_execution_snapshot();
+    let agent_body = format!(
+        "{}AGENT_TAIL_MUST_STAY",
+        "a".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 250)
+    );
+    let user_body = format!(
+        "{}USER_TAIL_MUST_STAY",
+        "u".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 100)
+    );
+    let oversized = LoadedAgentsMd {
+        user_global_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::UserGlobal,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/home/user/.agents/AGENTS.md"),
+            total_chars: user_body.chars().count(),
+            content: user_body.clone(),
+            truncated: false,
+        }),
+        user_global_status: AgentsMdLoadStatus::Loaded,
+        agent_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::Agent,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
+            total_chars: agent_body.chars().count(),
+            content: agent_body.clone(),
+            truncated: false,
+        }),
+        agent_status: AgentsMdLoadStatus::Loaded,
+        ..LoadedAgentsMd::default()
+    };
+
+    let build = |loaded: &LoadedAgentsMd| {
+        build_system_sections(
+            &sample_identity(),
+            &sample_message(),
+            Path::new("/repo"),
+            loaded,
+            &LoadedAgentMemory::default(),
+            &SkillsRuntimeView::default(),
+            &[],
+            ToolPromptContext::default(),
+        )
+    };
+    let turn1 = build(&oversized);
+    let turn2 = build(&oversized);
+
+    // Determinism across turns preserves Prompt Cache key while file is unchanged.
+    let scope1 = prompt_cache_scope_fingerprint(&session, &execution, &turn1, &[], &[]);
+    let scope2 = prompt_cache_scope_fingerprint(&session, &execution, &turn2, &[], &[]);
+    assert_eq!(scope1, scope2);
+    assert_eq!(
+        prompt_cache_key(&session.id, &scope1),
+        prompt_cache_key(&session.id, &scope2)
+    );
+
+    let agent_section = turn1
+        .iter()
+        .find(|s| s.name == "agent_agents_md")
+        .expect("agent section");
+    assert_eq!(agent_section.stability, PromptStability::AgentScoped);
+    assert!(agent_section.content.contains("AGENT_TAIL_MUST_STAY"));
+    assert!(agent_section.content.contains("[budget notice:"));
+    assert!(agent_section
+        .content
+        .contains(&agent_body.chars().count().to_string()));
+    assert!(agent_section
+        .content
+        .contains(&AGENTS_MD_FILE_SOFT_LIMIT_CHARS.to_string()));
+    assert!(agent_section
+        .content
+        .contains(&AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS.to_string()));
+    assert!(agent_section.content.contains("memory/operator.md"));
+    assert!(agent_section.content.contains("memory/self.md"));
+    assert!(agent_section.content.contains("agent_home/skills/"));
+    assert!(agent_section.content.contains("notes/"));
+    assert!(agent_section.content.contains("work/"));
+
+    let user_section = turn1
+        .iter()
+        .find(|s| s.name == "user_global_agents_md")
+        .expect("user global section");
+    assert_eq!(user_section.stability, PromptStability::AgentScoped);
+    assert!(user_section.content.contains("USER_TAIL_MUST_STAY"));
+    assert!(user_section.content.contains("[budget notice:"));
+    assert!(user_section
+        .content
+        .contains("operator's user-global layer; do not modify it"));
+
+    // Once agent_home/AGENTS.md is compacted below budget (and combined <= 32,000),
+    // the self-compaction reminder disappears on the next reload.
+    let compacted = LoadedAgentsMd {
+        agent_source: Some(AgentsMdSource {
+            scope: holon_domain::AgentsMdScope::Agent,
+            kind: AgentsMdKind::AgentsMd,
+            path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
+            content: "concise agent contract".into(),
+            truncated: false,
+            total_chars: "concise agent contract".chars().count(),
+        }),
+        agent_status: AgentsMdLoadStatus::Loaded,
+        ..LoadedAgentsMd::default()
+    };
+    let after_compaction = build(&compacted);
+    let compacted_section = after_compaction
+        .iter()
+        .find(|s| s.name == "agent_agents_md")
+        .expect("compacted agent section");
+    assert!(!compacted_section.content.contains("[budget notice:"));
+    let scope_after =
+        prompt_cache_scope_fingerprint(&session, &execution, &after_compaction, &[], &[]);
+    assert_ne!(scope1, scope_after);
 }
