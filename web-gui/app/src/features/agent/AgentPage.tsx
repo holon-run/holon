@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type ClipboardEvent, type CSSProperties, type DragEvent, type FormEvent, type KeyboardEvent, type MouseEvent, type MutableRefObject,
+  type ClipboardEvent, type CSSProperties, type DragEvent, type FormEvent, type MouseEvent, type MutableRefObject,
 } from "react";
 import { createPortal } from "react-dom";
 
@@ -23,6 +23,7 @@ import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { compactModelRouteDisplay } from "../../lib/model-route-ref";
 import { ComposerOptionPicker } from "./ComposerOptionPicker";
+import { ComposerTextarea } from "./ComposerTextarea";
 import { CurrentWorkBar } from "./CurrentWorkBar";
 import { ProviderCooldownNotice } from "./ProviderCooldownNotice";
 import { isPlainLeftClick, pathForRoute } from "../../app/routes";
@@ -72,6 +73,7 @@ const ACP_THINKING_DEFAULT_VALUE = "__acp_default__";
 
 interface AgentPageProps {
   agent: AgentSummary;
+  agents?: AgentSummary[];
   parentAgentId?: string;
   parentAgentName?: string;
   parentTaskId?: string;
@@ -231,6 +233,7 @@ function ComposerInputNotice({ reason, onStart }: { reason: string; onStart?: ()
 
 export function AgentPage({
   agent,
+  agents = [],
   parentAgentId,
   parentAgentName,
   parentTaskId,
@@ -809,12 +812,6 @@ export function AgentPage({
     }
   }
 
-  async function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-    event.preventDefault();
-    await sendDraftPrompt();
-  }
-
   function handlePromptChange(value: string) {
     setPrompt(value);
     writeStoredComposerDraft(activeAgent.id, value);
@@ -1269,14 +1266,14 @@ export function AgentPage({
                 <span>{t("agent.dropImageHint")}</span>
               </div>
             ) : null}
-            <textarea
+            <ComposerTextarea
               ref={composerTextareaRef}
-              rows={1}
+              agents={agents}
               placeholder={t("agent.sendInputPlaceholder", { id: activeAgent.id })}
               value={prompt}
               disabled={sendingPrompt}
-              onChange={(event) => handlePromptChange(event.target.value)}
-              onKeyDown={handleComposerKeyDown}
+              onChange={handlePromptChange}
+              onSend={sendDraftPrompt}
               onPaste={handleComposerPaste}
             />
             <input
