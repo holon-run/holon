@@ -205,6 +205,13 @@ hierarchy, database, or user-managed tag store:
   ids are never backfilled; unmatched entries remain uncategorized and visible
   under "All". Fallbacks never mutate `/connectors/index.json`, package files,
   locks, or cached raw payloads.
+- **Display ordering (`displayOrder`)**: the registry's optional
+  `connectors/categories.json` `displayOrder` array ranks connector ids by
+  expected usage frequency for generated directory pages and the published
+  `/connectors/index.json` array. Ranked ids keep their relative position; ids
+  absent from the list stay sorted by `id` after the ranked block. The array is
+  validated (known ids only, no duplicates); omitting it keeps pure `id` order,
+  and third-party catalogs are never re-ranked by the official registry.
 - **Publication compatibility boundary**: pre-#5806 clients strictly reject
   unknown keys on `/connectors/index.json` connector entries (unknown-protocol
   skipping does not ignore new common keys). Therefore existing published

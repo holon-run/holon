@@ -395,45 +395,50 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(
             ids,
             [
-                "agentinbox-email-mcp",
-                "agentinbox-feishu-mcp",
-                "agentinbox-github-mcp",
-                "agentinbox-telegram-mcp",
-                "billing",
-                "bitget-public",
-                "blockscout",
-                "bybit-public",
-                "chainbase",
-                "chrome-devtools-mcp",
-                "coinapi",
+                "notion",
+                "slack",
                 "coingecko",
-                "context7-mcp",
-                "crypto-com-mcp",
-                "deepwiki-mcp",
                 "defillama",
                 "defillama-prices",
                 "defillama-yields",
-                "dexscreener",
-                "ethereum-jsonrpc",
                 "etherscan-mcp",
-                "goldrush-mcp",
-                "helius",
-                "hive-mcp",
+                "ethereum-jsonrpc",
+                "blockscout",
+                "mempool-space",
+                "dexscreener",
+                "playwright-mcp",
+                "chrome-devtools-mcp",
+                "context7-mcp",
+                "deepwiki-mcp",
+                "agentinbox-github-mcp",
+                "agentinbox-telegram-mcp",
+                "agentinbox-feishu-mcp",
+                "agentinbox-email-mcp",
+                "matrix",
+                "okx-mcp",
+                "bybit-public",
+                "bitget-public",
                 "kraken-public",
                 "kucoin-public",
-                "lifi-mcp",
-                "matrix",
-                "mempool-space",
-                "moralis",
-                "near-jsonrpc",
-                "nodit",
-                "notion",
-                "okx-mcp",
-                "playwright-mcp",
-                "slack",
                 "upbit-public",
+                "crypto-com-mcp",
+                "coinapi",
+                "helius",
+                "moralis",
+                "chainbase",
+                "nodit",
+                "goldrush-mcp",
+                "lifi-mcp",
+                "hive-mcp",
+                "near-jsonrpc",
+                "billing",
             ],
         )
+        # ids follow connectors/categories.json displayOrder, not directory
+        # alphabetical order; ranked entries keep their relative position.
+        registry = json.loads((real_repo / "connectors" / "categories.json").read_text())
+        self.assertEqual(ids[: len(registry["displayOrder"])], registry["displayOrder"])
+        self.assertEqual(sorted(ids), sorted(registry["displayOrder"]))
         by_id = {e["id"]: e for e in catalog["connectors"]}
         self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["version"], "0.2.0")
         self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["version"], "0.2.0")
@@ -669,6 +674,34 @@ requires:
         self.write(self.connectors / "future-mcp/1.0.0/README.md", DESCRIPTION)
         with self.assertRaisesRegex(ValueError, "unsupported transport 'future_transport'"):
             self.build()
+
+    def test_display_order_ranks_first_and_unranked_stay_alphabetical(self):
+        # displayOrder ranks known ids first; ids absent from the list keep
+        # alphabetical order after the ranked block. An empty list is a no-op.
+        categories_doc = json.loads(TEST_CATEGORIES_JSON)
+        categories_doc["displayOrder"] = ["demo-mcp"]
+        self.write(self.connectors / "categories.json", json.dumps(categories_doc, indent=2) + "\n")
+        catalog = self.build()
+        self.assertEqual(
+            [entry["id"] for entry in catalog["connectors"]],
+            ["demo-mcp", "billing"],
+        )
+
+        categories_doc["displayOrder"] = []
+        self.write(self.connectors / "categories.json", json.dumps(categories_doc, indent=2) + "\n")
+        catalog = self.build()
+        self.assertEqual(
+            [entry["id"] for entry in catalog["connectors"]],
+            ["billing", "demo-mcp"],
+        )
+
+        categories_doc.pop("displayOrder")
+        self.write(self.connectors / "categories.json", json.dumps(categories_doc, indent=2) + "\n")
+        catalog = self.build()
+        self.assertEqual(
+            [entry["id"] for entry in catalog["connectors"]],
+            ["billing", "demo-mcp"],
+        )
 
     def test_categories_precedence_version_changes_bilingual_rendering_and_dedup(self):
         # Set up isolated fixtures covering:

@@ -103,11 +103,27 @@ def version_files(version_dir: Path, connector_id: str, version: str) -> list:
 
 
 def display_connectors(catalog: dict) -> list:
-    """One record per connector id; the single index array is already merged."""
-    connectors = sorted(catalog["connectors"], key=lambda connector: connector["id"])
+    """One record per connector id; the single index array is already merged.
+
+    The array order follows catalog["connectors"], which read_catalog builds
+    alphabetically and build() reorders by the registry's displayOrder ranking
+    (ids absent from displayOrder stay alphabetical after the ranked ones).
+    """
+    connectors = list(catalog["connectors"])
     for connector in connectors:
         connector["versions"].sort(key=lambda version: version_key(version["version"]))
     return connectors
+
+
+def apply_display_order(catalog: dict, registry: dict | None) -> None:
+    if registry is None:
+        return
+    ranking = {connector_id: rank for rank, connector_id in enumerate(registry.get("display_order", []))}
+    if not ranking:
+        return
+    catalog["connectors"].sort(
+        key=lambda connector: (ranking.get(connector["id"], len(ranking)), connector["id"])
+    )
 
 
 def read_catalog(repo: Path, sha: str) -> dict:
@@ -599,6 +615,7 @@ def build(repo: Path, output: Path, sha: str):
         repo / "connectors",
         {entry["id"] for entry in catalog["connectors"]},
     )
+    apply_display_order(catalog, categories_registry)
     content = output
     for locale in ("en", "zh-CN"):
         prefix = content / "zh-CN" if locale == "zh-CN" else content
