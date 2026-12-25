@@ -3695,6 +3695,41 @@ code {
   color: var(--muted);
 }
 
+.composer-agents {
+  position: absolute;
+  z-index: 20;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(360px, 100%);
+  max-height: min(260px, 35dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.composer-agents [role="option"] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.composer-agents span {
+  color: var(--muted);
+}
+
+.composer-agents [aria-selected="true"],
+.composer-agents [role="option"]:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
 .composer-option-popover {
   width: max-content;
   max-width: min(280px, calc(100vw - 24px));
