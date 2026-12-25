@@ -1340,3 +1340,105 @@ async fn invalid_root_allows_inspect_detach_switch_keeps_selection_on_target_fai
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_nonexistent_workdir_vs_unavailable_execution_root_boundaries() -> Result<()> {
+    let (_home, _host, runtime) = host_backed_test_runtime().await;
+    let repo = init_git_repo();
+    let workspace = runtime
+        .attach_workspace_path(repo.path().to_path_buf())
+        .await?
+        .workspace;
+
+    // 1. Healthy linked worktree + explicit nonexistent workdir (absolute and relative)
+    //    reports `workdir_not_found`, not `execution_root_unavailable`.
+    let created = runtime
+        .create_worktree_for_workspace(
+            &workspace.workspace_id,
+            "br-5919-healthy",
+            "main",
+            None,
+            true,
+            ExistingWorktreePolicy::Error,
+            None,
+        )
+        .await?;
+    let wt_path = created.worktree_path.unwrap();
+    for explicit_missing in [
+        wt_path
+            .join("does")
+            .join("not")
+            .join("exist")
+            .display()
+            .to_string(),
+        "does/not/exist".to_string(),
+    ] {
+        let err = run_exec_command(&runtime, "pwd", Some(explicit_missing))
+            .await
+            .unwrap_err();
+        let tool_err = tool_error_from_anyhow(&err);
+        assert_eq!(tool_err.kind, "workdir_not_found");
+        assert!(
+            tool_err
+                .recovery_hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("existing directory")),
+            "expected existing-directory recovery hint, got: {tool_err:?}"
+        );
+    }
+
+    // 2. Healthy CanonicalRoot with a removed active cwd subdir:
+    //    implicit cwd (workdir=None) still reports `execution_root_unavailable` (`cwd_unavailable`),
+    //    while explicit nonexistent workdir reports `workdir_not_found`.
+    let sub_cwd = repo.path().join("ephemeral_cwd");
+    std::fs::create_dir_all(&sub_cwd)?;
+    runtime
+        .switch_workspace_target(
+            WorkspaceSwitchTarget::WorkspaceId(workspace.workspace_id.clone()),
+            Some(sub_cwd.clone()),
+        )
+        .await?;
+    std::fs::remove_dir_all(&sub_cwd)?;
+
+    let implicit_err = run_exec_command(&runtime, "pwd", None).await.unwrap_err();
+    let implicit_tool_err = tool_error_from_anyhow(&implicit_err);
+    assert_eq!(implicit_tool_err.kind, "execution_root_unavailable");
+    assert_eq!(
+        implicit_tool_err.details.as_ref().unwrap()["reason"],
+        "cwd_unavailable"
+    );
+
+    let explicit_err = run_exec_command(
+        &runtime,
+        "pwd",
+        Some(repo.path().join("missing_subdir").display().to_string()),
+    )
+    .await
+    .unwrap_err();
+    let explicit_tool_err = tool_error_from_anyhow(&explicit_err);
+    assert_eq!(explicit_tool_err.kind, "workdir_not_found");
+
+    // 3. Externally removed CanonicalRoot itself + explicit nonexistent workdir
+    //    still reports `execution_root_unavailable` (`directory_missing`), not `workdir_not_found`.
+    let canonical_root_path = repo.path().to_path_buf();
+    std::fs::remove_dir_all(&canonical_root_path)?;
+    let removed_root_err = run_exec_command(
+        &runtime,
+        "pwd",
+        Some(
+            canonical_root_path
+                .join("missing_subdir")
+                .display()
+                .to_string(),
+        ),
+    )
+    .await
+    .unwrap_err();
+    let removed_root_tool_err = tool_error_from_anyhow(&removed_root_err);
+    assert_eq!(removed_root_tool_err.kind, "execution_root_unavailable");
+    assert_eq!(
+        removed_root_tool_err.details.as_ref().unwrap()["reason"],
+        "directory_missing"
+    );
+    Ok(())
+}
