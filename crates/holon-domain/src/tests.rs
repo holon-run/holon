@@ -396,6 +396,102 @@ fn truncate_agents_md_content_respects_utf8_and_line_boundaries() {
 }
 
 #[test]
+fn agent_home_exceeds_file_budget_strictly_checks_home_chars_only() {
+    let make_source = |scope: AgentsMdScope, path: &str, content: String| AgentsMdSource {
+        scope,
+        kind: AgentsMdKind::AgentsMd,
+        path: PathBuf::from(path),
+        total_chars: content.chars().count(),
+        content,
+        truncated: false,
+    };
+
+    // Unknown / absent AgentHome file does not trigger.
+    for status in [
+        AgentsMdLoadStatus::NotEvaluated,
+        AgentsMdLoadStatus::NotFound,
+        AgentsMdLoadStatus::RootUnavailable,
+    ] {
+        let loaded = LoadedAgentsMd {
+            agent_status: status,
+            ..LoadedAgentsMd::default()
+        };
+        assert!(!loaded.agent_home_exceeds_file_budget());
+    }
+
+    // Strict > 16,000 boundary for both ASCII and multi-byte Unicode scalar values.
+    for (ch, label) in [('a', "ascii"), ('中', "cjk_3byte"), ('🚀', "emoji_4byte")] {
+        let at_15999 = LoadedAgentsMd {
+            agent_source: Some(make_source(
+                AgentsMdScope::Agent,
+                "/home/agent/AGENTS.md",
+                ch.to_string().repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS - 1),
+            )),
+            agent_status: AgentsMdLoadStatus::Loaded,
+            ..LoadedAgentsMd::default()
+        };
+        assert!(
+            !at_15999.agent_home_exceeds_file_budget(),
+            "{label}: 15,999 chars must not trigger"
+        );
+
+        let at_16000 = LoadedAgentsMd {
+            agent_source: Some(make_source(
+                AgentsMdScope::Agent,
+                "/home/agent/AGENTS.md",
+                ch.to_string().repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS),
+            )),
+            agent_status: AgentsMdLoadStatus::Loaded,
+            ..LoadedAgentsMd::default()
+        };
+        assert!(
+            !at_16000.agent_home_exceeds_file_budget(),
+            "{label}: exact 16,000 chars must not trigger (bytes={})",
+            at_16000.agent_source.as_ref().unwrap().content.len()
+        );
+
+        let at_16001 = LoadedAgentsMd {
+            agent_source: Some(make_source(
+                AgentsMdScope::Agent,
+                "/home/agent/AGENTS.md",
+                ch.to_string().repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 1),
+            )),
+            agent_status: AgentsMdLoadStatus::Loaded,
+            ..LoadedAgentsMd::default()
+        };
+        assert!(
+            at_16001.agent_home_exceeds_file_budget(),
+            "{label}: 16,001 chars must trigger"
+        );
+    }
+
+    // Other layers over 16,000 or combined total > 32,000 must not trigger when
+    // AgentHome itself is <= 16,000 chars.
+    let other_layers_and_combined_over = LoadedAgentsMd {
+        user_global_source: Some(make_source(
+            AgentsMdScope::UserGlobal,
+            "/user/.agents/AGENTS.md",
+            "g".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 5_000),
+        )),
+        user_global_status: AgentsMdLoadStatus::Loaded,
+        agent_source: Some(make_source(
+            AgentsMdScope::Agent,
+            "/home/agent/AGENTS.md",
+            "中".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS),
+        )),
+        agent_status: AgentsMdLoadStatus::Loaded,
+        workspace_source: Some(make_source(
+            AgentsMdScope::Workspace,
+            "/repo/AGENTS.md",
+            "w".repeat(AGENTS_MD_FILE_SOFT_LIMIT_CHARS + 5_000),
+        )),
+        workspace_status: AgentsMdLoadStatus::Loaded,
+    };
+    assert!(other_layers_and_combined_over.total_chars() > AGENTS_MD_TOTAL_SOFT_LIMIT_CHARS);
+    assert!(!other_layers_and_combined_over.agent_home_exceeds_file_budget());
+}
+
+#[test]
 fn message_envelope_authority_class_wire_and_legacy_trust_compat() {
     let message = MessageEnvelope::new(
         "default",

@@ -360,6 +360,7 @@ use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod access_matrix_tests;
+mod agents_md_reminder_tests;
 mod authenticate_tests;
 mod continuity_tests;
 mod model_tests;
@@ -484,6 +485,7 @@ static TEST_PEER_SESSION_SEQ: AtomicUsize = AtomicUsize::new(0);
 struct TestPeerLogState {
     handshakes: usize,
     methods: Vec<String>,
+    requests: Vec<(String, Option<Value>)>,
     prompts: Vec<(String, String)>,
     prompt_blocks: Vec<Vec<Value>>,
     new_sessions: Vec<String>,
@@ -515,6 +517,14 @@ impl TestPeerLog {
             .iter()
             .filter(|seen| *seen == method)
             .count()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.state.lock().unwrap().methods.clone()
+    }
+
+    fn requests(&self) -> Vec<(String, Option<Value>)> {
+        self.state.lock().unwrap().requests.clone()
     }
 
     fn prompts(&self) -> Vec<(String, String)> {
@@ -791,6 +801,7 @@ async fn run_test_peer(
         {
             let mut state = log.state.lock().unwrap();
             state.methods.push(method.clone());
+            state.requests.push((method.clone(), params.clone()));
             if matches!(
                 method.as_str(),
                 "session/new" | "session/load" | "session/resume"
@@ -1042,10 +1053,6 @@ async fn run_test_peer(
                 .await;
             }
             "session/prompt" => {
-                if let Some(error) = config.prompt_error.clone() {
-                    write_peer_frame(&mut write_half, Frame::Error { id, error }).await;
-                    continue;
-                }
                 let session_id = param_session_id(&params);
                 let text = prompt_text(&params);
                 let blocks = params
@@ -1060,6 +1067,10 @@ async fn run_test_peer(
                     state.prompt_blocks.push(blocks);
                     state.prompts.len()
                 };
+                if let Some(error) = config.prompt_error.clone() {
+                    write_peer_frame(&mut write_half, Frame::Error { id, error }).await;
+                    continue;
+                }
                 write_peer_frame(
                     &mut write_half,
                     Frame::Notification {
@@ -3655,6 +3666,7 @@ fn oversized_acp_image_degrades_to_resource_link_without_failing() {
         &caps,
         8,
         10,
+        false,
     );
 
     assert_eq!(blocks.len(), 3);
