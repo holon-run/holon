@@ -1358,6 +1358,11 @@ pub struct AgentDeletionJob {
     pub workspace_conflict: Option<WorkspaceConflictDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
+    /// Additional audited conflict-root retention receipts when multiple
+    /// conflicting registrations are isolated sequentially on the same job
+    /// (#5843). Single-root jobs keep this empty for wire compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_conflict_resolutions: Vec<RetainedConflictRootDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_reverify: Option<WorkspaceReverifyDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1411,6 +1416,8 @@ struct AgentDeletionJobSer<'a> {
     workspace_conflict: &'a Option<WorkspaceConflictDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_conflict_resolution: &'a Option<RetainedConflictRootDecision>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workspace_conflict_resolutions: &'a Vec<RetainedConflictRootDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_reverify: &'a Option<WorkspaceReverifyDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1465,6 +1472,8 @@ struct AgentDeletionJobDe {
     #[serde(default)]
     workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
     #[serde(default)]
+    workspace_conflict_resolutions: Vec<RetainedConflictRootDecision>,
+    #[serde(default)]
     workspace_reverify: Option<WorkspaceReverifyDecision>,
     #[serde(default)]
     policy_migration: Option<DeletionPolicyMigrationDecision>,
@@ -1504,6 +1513,7 @@ impl Serialize for AgentDeletionJob {
             workspace_resume: &self.workspace_resume,
             workspace_conflict: &self.workspace_conflict,
             workspace_conflict_resolution: &self.workspace_conflict_resolution,
+            workspace_conflict_resolutions: &self.workspace_conflict_resolutions,
             workspace_reverify: &self.workspace_reverify,
             policy_migration: &self.policy_migration,
             force_delete_audit: &self.force_delete_audit,
@@ -1553,6 +1563,7 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             workspace_resume: raw.workspace_resume,
             workspace_conflict: raw.workspace_conflict,
             workspace_conflict_resolution: raw.workspace_conflict_resolution,
+            workspace_conflict_resolutions: raw.workspace_conflict_resolutions,
             workspace_reverify: raw.workspace_reverify,
             policy_migration: raw.policy_migration,
             force_delete_audit: raw.force_delete_audit,
@@ -1564,6 +1575,77 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
 }
 
 impl AgentDeletionJob {
+    /// All recorded conflict-root retention decisions (primary single-root slot
+    /// plus any sequential multi-root decisions).
+    pub fn workspace_conflict_resolutions_iter(
+        &self,
+    ) -> impl Iterator<Item = &RetainedConflictRootDecision> {
+        self.workspace_conflict_resolution
+            .iter()
+            .chain(self.workspace_conflict_resolutions.iter())
+    }
+
+    /// Record one approved conflict-root retention receipt while preserving the
+    /// single-root `workspace_conflict_resolution` slot for compatibility.
+    pub fn record_workspace_conflict_resolution(&mut self, decision: RetainedConflictRootDecision) {
+        if self.workspace_conflict_resolution.is_none()
+            || (self.workspace_conflict_resolutions.is_empty()
+                && self
+                    .workspace_conflict_resolution
+                    .as_ref()
+                    .is_some_and(|existing| {
+                        existing.invalidated_at.is_some()
+                            || existing.execution_root_id == decision.execution_root_id
+                    }))
+        {
+            self.workspace_conflict_resolution = Some(decision);
+            return;
+        }
+        if let Some(existing) = self.workspace_conflict_resolution.as_mut() {
+            if existing.execution_root_id == decision.execution_root_id {
+                *existing = decision;
+                return;
+            }
+        }
+        if let Some(existing) = self
+            .workspace_conflict_resolutions
+            .iter_mut()
+            .find(|r| r.execution_root_id == decision.execution_root_id)
+        {
+            *existing = decision;
+        } else {
+            self.workspace_conflict_resolutions.push(decision);
+        }
+    }
+
+    /// Mark every active unconsumed conflict-root retention receipt as consumed.
+    pub fn mark_unconsumed_conflict_resolutions_consumed(&mut self, now: DateTime<Utc>) {
+        if let Some(receipt) = &mut self.workspace_conflict_resolution {
+            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                receipt.consumed_at = Some(now);
+            }
+        }
+        for receipt in &mut self.workspace_conflict_resolutions {
+            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                receipt.consumed_at = Some(now);
+            }
+        }
+    }
+
+    /// Invalidate every active unconsumed conflict-root retention receipt.
+    pub fn invalidate_unconsumed_conflict_resolutions(&mut self, now: DateTime<Utc>) {
+        if let Some(receipt) = &mut self.workspace_conflict_resolution {
+            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                receipt.invalidated_at = Some(now);
+            }
+        }
+        for receipt in &mut self.workspace_conflict_resolutions {
+            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                receipt.invalidated_at = Some(now);
+            }
+        }
+    }
+
     /// Park this job for operator attention: stop automatic `due`
     /// scheduling, keep the diagnostic message, and record the required
     /// operator input. Single source shared by the settle path and the

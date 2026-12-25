@@ -1188,10 +1188,15 @@ impl RuntimeHost {
             Ok(registry) => registry.has_live_or_constructing(&identity.agent_id),
             Err(_) => true,
         };
+        let live_executions = self.live_execution_observations();
         let (mut deletion, history_limbo, snapshot_relations) = self
             .runtime_db()
             .agent_deletions()
-            .detail_deletion_and_limbo_snapshot(&identity.agent_id, runtime_present)?;
+            .detail_deletion_and_limbo_snapshot_with_live_executions(
+                &identity.agent_id,
+                runtime_present,
+                &live_executions,
+            )?;
         if let Some(job) = deletion.as_mut() {
             crate::runtime_db::agent_deletion_cleanup::conflict_resolution::enrich_deletion_job_diagnostics(
                 self.runtime_db(),

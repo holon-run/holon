@@ -934,10 +934,15 @@ impl RuntimeHost {
         self.validate_agent_id(agent_id)
             .map_err(PublicAgentError::Runtime)?;
         let runtime_present = !self.deletion_runtime_absent(agent_id).await;
+        let live_executions = self.live_execution_observations();
         let result = self
             .runtime_db()
             .agent_deletions()
-            .inspect_deletion_repair(agent_id, runtime_present);
+            .inspect_deletion_repair_with_live_executions(
+                agent_id,
+                runtime_present,
+                &live_executions,
+            );
         match result {
             Ok(Some(response)) => Ok(response),
             Ok(None) => Err(PublicAgentError::DeletionRepairBlocked {
@@ -968,11 +973,18 @@ impl RuntimeHost {
             .await
             .map_err(PublicAgentError::Runtime)?;
         let runtime_present = !self.deletion_runtime_absent(agent_id).await;
+        let live_executions = self.live_execution_observations();
         if !request.apply {
             return self
                 .runtime_db()
                 .agent_deletions()
-                .apply_deletion_repair(agent_id, operator, runtime_present, request)
+                .apply_deletion_repair_with_live_executions(
+                    agent_id,
+                    operator,
+                    runtime_present,
+                    &live_executions,
+                    request,
+                )
                 .map_err(|error| self.map_deletion_repair_error(agent_id, error));
         }
         let mut facts = self
@@ -984,7 +996,13 @@ impl RuntimeHost {
                 let response = self
                     .runtime_db()
                     .agent_deletions()
-                    .apply_deletion_repair(agent_id, operator, runtime_present, request)
+                    .apply_deletion_repair_with_live_executions(
+                        agent_id,
+                        operator,
+                        runtime_present,
+                        &live_executions,
+                        request,
+                    )
                     .map_err(|error| {
                         if crate::runtime_db::agent_deletion_repair::deletion_repair_error(&error)
                             .is_some()
@@ -1194,8 +1212,10 @@ impl RuntimeHost {
                             &operator,
                         )
                         .map_err(|error| {
+                            let detail =
+                                crate::types::deletion_failure::deletion_failure_message(&error);
                             anyhow::anyhow!(
-                                "workspace_resume: {error:#}; inspect deletion status, registered roots, \
+                                "workspace_resume: {detail}; inspect deletion status, registered roots, \
                                  occupancies and `git worktree list --porcelain` read-only"
                             )
                         }),
@@ -1247,7 +1267,7 @@ impl RuntimeHost {
             .map_err(|error| PublicAgentError::Runtime(error.into()))?
             .map_err(|error| PublicAgentError::DeleteForbidden {
                 agent_id: agent,
-                reason: format!("{error:#}"),
+                reason: crate::types::deletion_failure::deletion_failure_message(&error),
             })?;
             if result.1.status == AgentDeletionStatus::Pending {
                 self.notify_deletion_coordinator();

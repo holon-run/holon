@@ -5,10 +5,11 @@
 //! or disk. Only proven references belonging to the stopped target are released
 //! during handoff, and only when all remaining resources can be safely handed off.
 use super::handoff::{
-    classify_occupancy_released_at, conflict_evidence_digest, plan_handoff_tx,
-    policy_migration_evidence_digest, policy_tx, reverify_evidence_digest,
-    sync_handoff_identity_state_tx, CURRENT_DELETION_HANDOFF_POLICY_VERSION,
-    LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+    check_live_execution_exit_for_deletion, classify_occupancy_released_at,
+    conflict_evidence_digest, is_resolvable_root_conflict_type,
+    plan_handoff_collecting_conflicts_tx, plan_handoff_tx, policy_migration_evidence_digest,
+    policy_tx, reverify_evidence_digest, sync_handoff_identity_state_tx,
+    CURRENT_DELETION_HANDOFF_POLICY_VERSION, LEGACY_DELETION_HANDOFF_POLICY_VERSION,
 };
 use super::*;
 use crate::host::RuntimeHost;
@@ -22,7 +23,7 @@ use crate::runtime_db::{
     ExecutionRootEntryRepository,
 };
 use crate::system::WorkspaceProjectionKind;
-use crate::types::deletion_failure::mark_workspace_conflict;
+use crate::types::deletion_failure::{deletion_failure_message, mark_workspace_conflict};
 use holon_domain::{
     AgentDeletionAbandonCleanup, AgentDeletionFailureKind, AgentDeletionMode,
     AgentDeletionRequiredInput, AuditEvent, DeletionPolicyMigrationDecision,
@@ -33,6 +34,7 @@ use holon_domain::{
 use rusqlite::Connection;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 pub(crate) const UNVERSIONED_MISSING_WORKTREE_CONFLICT_TYPE: &str = "unversioned_missing_worktree";
 pub(crate) const UNVERSIONED_MISSING_WORKTREE_AMBIGUOUS_CONFLICT_TYPE: &str =
@@ -168,19 +170,46 @@ impl RuntimeHost {
         let job = db.transaction(|tx| exact_job(tx, agent, deletion_id))?;
 
         // Idempotent replay for the exact same (incarnation, deletion_id, root),
-        // only while the decision is still active (already consumed or job is
-        // actively Pending/Running/Completed, never silently re-returning a
-        // re-parked NeedsAttention/Quarantined job with an unconsumed receipt).
-        if let Some(previous) = &job.workspace_conflict_resolution {
-            let receipt_active = previous.invalidated_at.is_none()
-                && (previous.consumed_at.is_some() || !is_operator_stopped_status(job.status));
-            if receipt_active {
-                if previous.incarnation == incarnation
-                    && previous.execution_root_id == execution_root_id
-                {
-                    let report = db.transaction(|tx| cleanup_summary(tx, &job))?;
-                    return Ok((job, report));
-                }
+        // only while that root's decision is still active:
+        // - already consumed, OR
+        // - job is actively Pending/Running/Completed, OR
+        // - job is still parked in a multi-root sequence advancing to a DIFFERENT
+        //   active workspace conflict root (#5843).
+        // Never silently re-return a re-parked job whose active conflict is the
+        // same root with an unconsumed receipt.
+        let matching_previous = job
+            .workspace_conflict_resolutions_iter()
+            .find(|r| {
+                r.invalidated_at.is_none()
+                    && r.execution_root_id == execution_root_id
+                    && (r.consumed_at.is_some()
+                        || !is_operator_stopped_status(job.status)
+                        || job
+                            .workspace_conflict
+                            .as_ref()
+                            .and_then(|c| c.execution_root_id.as_deref())
+                            != Some(execution_root_id))
+            })
+            .cloned();
+        if let Some(previous) = matching_previous {
+            if previous.incarnation == incarnation {
+                let report = db.transaction(|tx| cleanup_summary(tx, &job))?;
+                return Ok((job, report));
+            }
+            bail!(
+                "conflicting previous retained-conflict decision recorded for root {} (incarnation {}); inspect job {} before retrying",
+                previous.execution_root_id,
+                previous.incarnation,
+                job.deletion_id
+            );
+        }
+        // Reject if the job already moved past Workspace or has a conflicting
+        // active single-root decision while not parked on a new conflict root.
+        if !is_operator_stopped_status(job.status) {
+            if let Some(previous) = job
+                .workspace_conflict_resolutions_iter()
+                .find(|r| r.invalidated_at.is_none())
+            {
                 bail!(
                     "conflicting previous retained-conflict decision recorded for root {}; inspect job {} before retrying",
                     previous.execution_root_id,
@@ -215,6 +244,12 @@ impl RuntimeHost {
                 && job.completed_at.is_none(),
             "requires an active Deleting incarnation on a non-repair job"
         );
+        check_live_execution_exit_for_deletion(
+            &self.live_execution_observations(),
+            agent,
+            incarnation,
+            deletion_id,
+        )?;
 
         let stop = job.updated_at;
 
@@ -248,30 +283,67 @@ impl RuntimeHost {
                 bail!(
                     "cannot safely separate root {execution_root_id}: missing_evidence=[root_registration_undecodable]; \
                      read-only checks: run `holon agent status {agent}` and inspect workspace registrations without mutating Git or disk; \
-                     once registration evidence is restored/verified, re-verify the original job {deletion_id} with \
-                     `holon agent delete {agent} --resolve retain-conflicting-root --expected-incarnation {incarnation} --deletion-id {deletion_id} --execution-root-id {execution_root_id}`"
+                     do not repeatedly retry retain-conflicting-root for {execution_root_id} until registration evidence is restored/verified"
                 );
             }
 
-            // Validate full handoff assuming ONLY this conflicting row is isolated.
-            // If any occupancy is inconsistent/unproven or any other conflicting/undecodable
-            // row remains, this fails cleanly with structured missing-evidence details
-            // and keeps the job parked.
-            let plan = plan_handoff_tx(tx, &current_identity, &current_job, None, Some(execution_root_id))
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "cannot safely separate root {execution_root_id} while remaining evidence is unresolved ({error:#}); \
-                         read-only checks: run `holon agent status {agent}` and `holon workspace reconcile`; \
-                         supply/verify missing evidence and re-verify original job {deletion_id}"
-                    )
-                })?;
+            let prior_approved: Vec<&RetainedConflictRootDecision> = current_job
+                .workspace_conflict_resolutions_iter()
+                .filter(|r| {
+                    r.incarnation == incarnation
+                        && r.consumed_at.is_none()
+                        && r.invalidated_at.is_none()
+                        && r.execution_root_id != execution_root_id
+                })
+                .collect();
+            let pending_isolation = BTreeSet::from([execution_root_id.to_owned()]);
 
-            let Some(isolated) = plan.isolated_conflict_row.as_ref() else {
+            // Validate full handoff isolating previously approved roots plus this
+            // root. Non-resolvable blockers (undecodable rows, occupancy
+            // conflicts, unproven occupancy incarnations, drifted prior receipts)
+            // fail closed immediately with deduplicated missing-evidence details
+            // and keep the job parked untouched.
+            let (plan, remaining_conflicts) = plan_handoff_collecting_conflicts_tx(
+                tx,
+                &current_identity,
+                &current_job,
+                &prior_approved,
+                &pending_isolation,
+            )
+            .map_err(|error| {
+                let detail = deletion_failure_message(&error);
+                anyhow::anyhow!(
+                    "cannot safely separate root {execution_root_id} while remaining evidence is unresolved ({detail}); \
+                     read-only checks: run `holon agent status {agent}` and `holon workspace reconcile`; \
+                     resolve missing or unresolvable evidence before re-verifying original job {deletion_id} (do not repeatedly retry {execution_root_id})"
+                )
+            })?;
+
+            let Some(isolated) = plan
+                .isolated_conflict_rows
+                .iter()
+                .find(|row| row.raw.col_id == execution_root_id)
+            else {
                 bail!(
                     "root {execution_root_id} is not an active registration conflict for job {deletion_id}; \
                      existing healthy registrations must use normal handoff, quarantine-worktree, or resume-workspace"
                 );
             };
+
+            if let Some(unresolvable) = remaining_conflicts
+                .iter()
+                .find(|c| {
+                    !is_resolvable_root_conflict_type(&c.diagnostic.conflict_type)
+                        || c.diagnostic.execution_root_id.is_none()
+                })
+            {
+                bail!(
+                    "cannot safely separate root {execution_root_id} while remaining evidence is unresolved ({}); \
+                     read-only checks: run `holon agent status {agent}` and `holon workspace reconcile`; \
+                     resolve missing or unresolvable evidence before re-verifying original job {deletion_id} (do not repeatedly retry {execution_root_id})",
+                    unresolvable.message
+                );
+            }
 
             let conflict_type = if isolated.associated {
                 isolated.conflict_type().to_owned()
@@ -298,15 +370,33 @@ impl RuntimeHost {
                 consumed_at: None,
                 invalidated_at: None,
             };
-            next.workspace_conflict_resolution = Some(decision.clone());
-            next.workspace_conflict = None;
-            next.status = AgentDeletionStatus::Pending;
-            next.failure_kind = None;
-            next.required_input = None;
-            next.last_error = None;
-            next.next_attempt_at = None;
-            next.attempts = 0;
-            next.updated_at = now;
+            next.record_workspace_conflict_resolution(decision.clone());
+            let next_conflict_root_id = remaining_conflicts
+                .first()
+                .and_then(|c| c.diagnostic.execution_root_id.clone());
+            if let Some(next_conflict) = remaining_conflicts.first() {
+                // Additional decodable root conflicts remain: record this root's
+                // approved retention receipt, keep the job parked in its current
+                // stopped status, and advance `workspace_conflict` to the next
+                // unresolved root so the operator can resolve each root in turn
+                // without editing the DB (#5843).
+                next.workspace_conflict = Some(next_conflict.diagnostic.clone());
+                next.last_error = Some(next_conflict.message.clone());
+                if let Some(quarantine) = &mut next.quarantine {
+                    quarantine.reason = next_conflict.message.clone();
+                    quarantine.next_action = next_conflict.diagnostic.next_step.clone();
+                }
+                next.updated_at = now;
+            } else {
+                next.workspace_conflict = None;
+                next.status = AgentDeletionStatus::Pending;
+                next.failure_kind = None;
+                next.required_input = None;
+                next.last_error = None;
+                next.next_attempt_at = None;
+                next.attempts = 0;
+                next.updated_at = now;
+            }
             checkpoint_job_tx(tx, &next)?;
 
             append_audit_event_tx(
@@ -322,6 +412,8 @@ impl RuntimeHost {
                         "execution_root_id": execution_root_id,
                         "conflict_type": conflict_type,
                         "decision": decision,
+                        "remaining_conflict_count": remaining_conflicts.len(),
+                        "next_conflict_root_id": next_conflict_root_id,
                         "disposition": "retain_conflicting_registration_untouched",
                         "git_mutated": false,
                         "disk_mutated": false,
@@ -377,6 +469,12 @@ impl RuntimeHost {
             let current_job = exact_job(&tx, agent, deletion_id)?;
             Ok(policy_tx(&tx, &current_job)?.is_some())
         })?;
+        check_live_execution_exit_for_deletion(
+            &self.live_execution_observations(),
+            agent,
+            incarnation,
+            deletion_id,
+        )?;
         if !has_versioned_policy {
             return self.reverify_unversioned_missing_worktree(
                 identity,
@@ -438,6 +536,14 @@ impl RuntimeHost {
                     .workspace_conflict
                     .as_ref()
                     .is_some_and(|c| c.conflict_type == "workspace_occupancy_conflict");
+            let is_execution_exit_unknown_class = current_job.failure_kind
+                == Some(AgentDeletionFailureKind::TerminalInvariant)
+                && current_job.required_input
+                    == Some(AgentDeletionRequiredInput::OwnershipResolution)
+                && current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .is_some_and(|c| c.conflict_type == "execution_exit_unknown");
             let is_reverify_drift_repark_class = current_job.failure_kind
                 == Some(AgentDeletionFailureKind::TerminalInvariant)
                 && current_job.required_input
@@ -454,8 +560,9 @@ impl RuntimeHost {
             ensure!(
                 is_legacy_retry_exhausted_class
                     || is_marked_occupancy_conflict_class
+                    || is_execution_exit_unknown_class
                     || is_reverify_drift_repark_class,
-                "job {} is not eligible for reverify_workspace (requires Workspace needs_attention in legacy RetryBudgetExhausted/AbandonDecision occupancy class, TerminalInvariant/OwnershipResolution workspace_occupancy_conflict class, or an invalidated workspace_reverify_evidence_changed re-park); \
+                "job {} is not eligible for reverify_workspace (requires Workspace needs_attention in legacy RetryBudgetExhausted/AbandonDecision occupancy class, TerminalInvariant/OwnershipResolution workspace_occupancy_conflict or execution_exit_unknown class, or an invalidated workspace_reverify_evidence_changed re-park); \
                  use the matching recovery action for worktree or root-registration stops",
                 current_job.deletion_id
             );
@@ -482,25 +589,39 @@ impl RuntimeHost {
             // exemptions. Any real occupancy mismatch, undecodable payload,
             // unproven active occupancy, or root conflict rejects here and
             // leaves the original job parked untouched.
-            let plan = plan_handoff_tx(tx, &current_identity, &current_job, None, None).map_err(
-                |error| {
+            let empty_pending = BTreeSet::new();
+            let plan = plan_handoff_tx(tx, &current_identity, &current_job, &[], &empty_pending)
+                .map_err(|error| {
+                    let detail = deletion_failure_message(&error);
                     anyhow::anyhow!(
-                        "reverify_workspace preflight failed for job {} ({error:#}); \
+                        "reverify_workspace preflight failed for job {} ({detail}); \
                          inspect read-only (`holon agent deletions --deletion-id {deletion_id}`, `holon agent status {agent}`, `holon workspace reconcile`)",
                         current_job.deletion_id
                     )
-                },
-            )?;
+                })?;
 
-            // Positively reconstruct the legacy released_at format false-positive
-            // from persisted occupancy evidence; never rely on last_error alone.
-            ensure!(
-                !plan.legacy_released_at_occupancy_ids.is_empty(),
-                "cannot reconstruct legacy released_at format false-positive for job {}: \
-                 no persisted workspace_occupancies row for agent {agent} uses the legacy full-precision UTC format; \
-                 refusing unconditional retry",
-                current_job.deletion_id
-            );
+            // For #5597 occupancy classes (and drift re-parks originating from
+            // them), positively reconstruct the legacy released_at format
+            // false-positive from persisted occupancy evidence; never rely on
+            // last_error alone. For #5836 `execution_exit_unknown` stops (where
+            // live execution exit has now been confirmed above), no legacy
+            // occupancy row is required.
+            let requires_legacy_occupancy_reconstruction = is_legacy_retry_exhausted_class
+                || is_marked_occupancy_conflict_class
+                || (is_reverify_drift_repark_class
+                    && current_job
+                        .workspace_reverify
+                        .as_ref()
+                        .is_some_and(|r| !r.legacy_occupancy_ids.is_empty()));
+            if requires_legacy_occupancy_reconstruction {
+                ensure!(
+                    !plan.legacy_released_at_occupancy_ids.is_empty(),
+                    "cannot reconstruct legacy released_at format false-positive for job {}: \
+                     no persisted workspace_occupancies row for agent {agent} uses the legacy full-precision UTC format; \
+                     refusing unconditional retry",
+                    current_job.deletion_id
+                );
+            }
 
             let stop = current_job.updated_at;
             let digest = reverify_evidence_digest(&current_identity, &current_job, stop, &plan)?;
@@ -885,23 +1006,42 @@ impl RuntimeHost {
                     vec![format!("inspect `holon agent status {agent}` read-only")],
                 ));
             }
+            if let Err(error) = check_live_execution_exit_for_deletion(
+                &self.live_execution_observations(),
+                agent,
+                incarnation,
+                deletion_id,
+            ) {
+                let detail = deletion_failure_message(&error);
+                return Ok(reject(
+                    "execution_exit_unknown",
+                    format!("policy migration refused for job {deletion_id}: {detail}"),
+                    vec!["confirmed_execution_exit".into()],
+                    vec![format!(
+                        "inspect `holon agent status {agent}` and confirm live execution exit read-only"
+                    )],
+                ));
+            }
             if let Err(error) = assert_execution_settled_tx(&tx, agent) {
+                let detail = deletion_failure_message(&error);
                 return Ok(reject(
                     "execution_not_settled",
-                    format!("policy migration refused for job {deletion_id}: {error:#}"),
+                    format!("policy migration refused for job {deletion_id}: {detail}"),
                     vec!["settled_execution_state".into()],
                     vec![format!("inspect `holon agent status {agent}` read-only")],
                 ));
             }
-            let plan = match plan_handoff_tx(&tx, &current_identity, &job, None, None) {
+            let empty_pending = BTreeSet::new();
+            let plan = match plan_handoff_tx(&tx, &current_identity, &job, &[], &empty_pending) {
                 Ok(plan) => plan,
                 Err(error) => {
+                    let detail = deletion_failure_message(&error);
                     return Ok(reject(
                         "handoff_evidence_unresolved",
                         format!(
-                            "policy migration refused for job {deletion_id}: workspace handoff preflight failed ({error:#})"
+                            "policy migration refused for job {deletion_id}: workspace handoff preflight failed ({detail})"
                         ),
-                        vec![format!("{error:#}")],
+                        vec![detail],
                         vec![
                             format!("inspect `holon agent deletions --deletion-id {deletion_id}` and `holon workspace reconcile` read-only"),
                             "resolve missing or conflicting evidence before re-running policy migration preflight".into(),
@@ -1077,16 +1217,23 @@ impl RuntimeHost {
                     .is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged),
                 "missing_settlement_evidence: missing current execution settlement proof for incarnation {incarnation}"
             );
+            check_live_execution_exit_for_deletion(
+                &self.live_execution_observations(),
+                agent,
+                incarnation,
+                deletion_id,
+            )?;
             assert_execution_settled_tx(tx, agent)?;
 
-            let plan = plan_handoff_tx(tx, &current_identity, &current_job, None, None).map_err(
-                |error| {
+            let empty_pending = BTreeSet::new();
+            let plan = plan_handoff_tx(tx, &current_identity, &current_job, &[], &empty_pending)
+                .map_err(|error| {
+                    let detail = deletion_failure_message(&error);
                     anyhow::anyhow!(
-                        "handoff_evidence_unresolved: policy migration preflight failed for job {} ({error:#})",
+                        "handoff_evidence_unresolved: policy migration preflight failed for job {} ({detail})",
                         current_job.deletion_id
                     )
-                },
-            )?;
+                })?;
             ensure!(
                 !is_reverify_5597_recovery_candidate(&current_job, &plan),
                 "use_reverify_workspace_5597: job {} belongs to the #5597 legacy released_at recovery flow; use reverify-workspace instead of policy migration",

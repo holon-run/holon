@@ -896,46 +896,558 @@ async fn handoff_conflict_repark_invalidates_unconsumed_receipt_and_allows_recov
         "{replay_a_err}"
     );
 
-    // While BOTH A and B remain conflicting, retaining only B must fail cleanly (multi-conflict).
+    // Sequential multi-root recovery (#5843): isolating B while A is also a
+    // decodable registration conflict records B's receipt, keeps the job parked
+    // in NeedsAttention (NOT Pending), and advances active `workspace_conflict`
+    // to A so the operator can resolve A next without editing SQLite.
     let decision_b = AgentDeletionResolution::RetainConflictingRoot {
         incarnation: target.incarnation,
         deletion_id: reparked_b.deletion_id.clone(),
         execution_root_id: "conflict-root-b".into(),
     };
-    assert!(
-        host.resolve_agent_deletion(
+    let (_, stepped_b, _) = host
+        .resolve_agent_deletion(
             &target.agent_id,
             decision_b.clone(),
-            "trusted_local_operator"
+            "trusted_local_operator",
         )
         .await
-        .is_err(),
-        "cannot isolate only B while A is still an unresolved conflict"
+        .unwrap();
+    assert_eq!(stepped_b.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(
+        stepped_b
+            .workspace_conflict
+            .as_ref()
+            .and_then(|c| c.execution_root_id.as_deref()),
+        Some("conflict-root-a")
     );
 
-    // Fix A externally so ONLY B remains conflicting; then retain-conflicting-root
-    // on B succeeds and completes the job cleanly!
+    // Replaying B while parked waiting for A is idempotent with zero duplicate audits.
+    let (_, replayed_b, _) = host
+        .resolve_agent_deletion(&target.agent_id, decision_b, "trusted_local_operator")
+        .await
+        .unwrap();
+    assert_eq!(replayed_b.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(
+        replayed_b
+            .workspace_conflict
+            .as_ref()
+            .and_then(|c| c.execution_root_id.as_deref()),
+        Some("conflict-root-a")
+    );
+
+    // Now retain A sequentially -> transitions to Pending and completes with
+    // BOTH A and B preserved untouched in execution_root_entries!
+    let decision_a_second = AgentDeletionResolution::RetainConflictingRoot {
+        incarnation: target.incarnation,
+        deletion_id: reparked_b.deletion_id.clone(),
+        execution_root_id: "conflict-root-a".into(),
+    };
+    let (_, resumed_both, _) = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            decision_a_second,
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_both.status, AgentDeletionStatus::Pending);
+    host.execute_deletion_job(resumed_both).await.unwrap();
+    let final_job = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(final_job.status, AgentDeletionStatus::Completed);
+    let resources = host
+        .operator_deletion_resources(Some((&final_job.deletion_id, target.incarnation)))
+        .unwrap();
+    for root_id in ["conflict-root-a", "conflict-root-b"] {
+        assert!(
+            resources.iter().any(|r| {
+                r.execution_root_id == root_id
+                    && r.status == "retained"
+                    && r.reason.as_deref() == Some("registration_conflict_retained")
+                    && !r.retryable
+            }),
+            "expected {root_id} retained in deletion_resources: {resources:?}"
+        );
+    }
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_and_409_dedup() {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let target = retained_cleanup_fixture(&host, "multi-canonical-target");
+    let peer = retained_cleanup_fixture(&host, "multi-canonical-peer");
+    let now = Utc::now();
+    let now_ts = now.to_rfc3339();
+
+    // Seed TWO historical canonical_root rows both with `removed_at_mismatch`
+    // (the exact holon-ops counterexample from #5843 comments), plus an
+    // unrelated peer canonical root that must remain untouched.
+    for (root_id, ws_id, path) in [
+        ("canonical_root:ws-a", "ws-a", "/tmp/ws-a"),
+        ("canonical_root:ws-b", "ws-b", "/tmp/ws-b"),
+    ] {
+        let entry = ExecutionRootEntry {
+            execution_root_id: root_id.into(),
+            workspace_id: ws_id.into(),
+            filesystem_path: PathBuf::from(path),
+            root_kind: WorkspaceProjectionKind::CanonicalRoot,
+            created_at: now - chrono::Duration::seconds(30),
+            removed_at: None,
+            worktree: None,
+        };
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO execution_root_entries
+                 (execution_root_id, workspace_id, filesystem_path, root_kind, created_at, removed_at, payload_json)
+                 VALUES (?1, ?2, ?3, 'canonical_root', ?4, ?5, ?6)",
+                rusqlite::params![
+                    root_id,
+                    ws_id,
+                    path,
+                    entry.created_at.to_rfc3339(),
+                    &now_ts,
+                    serde_json::to_string(&entry)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Attach both workspaces to target (simulating historical workspace bindings
+    // whose workspace_entries were removed).
+    db.transaction(|tx| {
+        let mut state = db
+            .agent_states()
+            .latest(&target.agent_id)?
+            .unwrap_or_else(|| crate::types::AgentState::new(target.agent_id.clone()));
+        state.attached_workspaces = vec!["ws-a".into(), "ws-b".into()];
+        crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)
+    })
+    .unwrap();
+
+    // Seed a shared worktree with peer so we verify peer stays untouched.
+    seed_worktree_row(
+        db,
+        "shared-wt-peer",
+        "shared-wt-peer",
+        "ws-shared",
+        Path::new("/tmp/shared-wt-peer"),
+        None,
+        None,
+        Some((&peer.agent_id, Some(peer.incarnation))),
+        vec![peer.agent_id.clone(), target.agent_id.clone()],
+    );
+
+    let before_a = raw_root_row(db, "canonical_root:ws-a");
+    let before_b = raw_root_row(db, "canonical_root:ws-b");
+
+    // Force-delete target -> parks in Quarantined / Workspace / OwnershipResolution on root A.
+    let preview = host
+        .preview_force_delete_agent(&target.agent_id, Some(target.incarnation), false, false)
+        .await
+        .unwrap();
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &target.agent_id,
+            crate::host::ForceDeleteSubmitOptions {
+                expected_incarnation: target.incarnation,
+                reason: "multi-root-counterexample".into(),
+                confirm: true,
+                cascade_supervised_children: false,
+                archive: false,
+                confirmation_token: preview.confirmation_token,
+                control_principal: "operator".into(),
+                declared_caller_agent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(host.execute_deletion_job(job.clone()).await.is_err());
+
+    let (_, parked) = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap();
+    let parked = parked.unwrap();
+    assert_eq!(parked.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(parked.phase, AgentDeletionPhase::Workspace);
+    assert_eq!(
+        parked
+            .workspace_conflict
+            .as_ref()
+            .and_then(|c| c.execution_root_id.as_deref()),
+        Some("canonical_root:ws-a")
+    );
+
+    // Inject a 3rd UNRESOLVABLE (undecodable) root first to verify:
+    // (1) retain-conflicting-root on A fails closed (409) with zero side effects,
+    // (2) error message is NOT duplicated 3x, and does not advise blindly retrying A.
     db.transaction(|tx| {
         tx.execute(
-            "DELETE FROM execution_root_entries WHERE execution_root_id = 'conflict-root-a'",
+            "INSERT INTO execution_root_entries
+             (execution_root_id, workspace_id, filesystem_path, root_kind, created_at, removed_at, payload_json)
+             VALUES ('bad-undecodable-root', 'ws-bad', '/tmp/ws-bad', 'git_worktree_root', ?1, NULL, '{broken-json')",
+            rusqlite::params![&now_ts],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let unresolvable_err = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation,
+                deletion_id: parked.deletion_id.clone(),
+                execution_root_id: "canonical_root:ws-a".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("must reject when undecodable evidence remains");
+    let err_text = unresolvable_err.to_string();
+    assert!(
+        err_text.contains("bad-undecodable-root") && err_text.contains("undecodable"),
+        "{err_text}"
+    );
+    assert_eq!(
+        err_text.matches("cannot safely separate root").count(),
+        1,
+        "409 error text must not repeat the same wrapper multiple times: {err_text}"
+    );
+    // Zero side effects while blocked.
+    let (_, still_parked) = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap();
+    let still_parked = still_parked.unwrap();
+    assert_eq!(still_parked.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(still_parked.updated_at, parked.updated_at);
+    assert!(still_parked.workspace_conflict_resolution.is_none());
+
+    // Remove the undecodable row so ONLY the two `removed_at_mismatch` canonical roots remain.
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM execution_root_entries WHERE execution_root_id = 'bad-undecodable-root'",
             [],
         )?;
         Ok(())
     })
     .unwrap();
-    let (_, resumed_b, _) = host
-        .resolve_agent_deletion(&target.agent_id, decision_b, "trusted_local_operator")
+
+    // Calling B out of order while active conflict is A still rejects cleanly (non-duplicated).
+    let wrong_order_err = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation,
+                deletion_id: parked.deletion_id.clone(),
+                execution_root_id: "canonical_root:ws-b".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("out-of-order root B must reject while active conflict is A");
+    assert_eq!(
+        wrong_order_err
+            .to_string()
+            .matches("does not match the active workspace conflict root")
+            .count(),
+        1
+    );
+
+    // Step 1: retain-conflicting-root on A -> keeps job Quarantined and advances active conflict to B!
+    let (_, after_a, _) = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation,
+                deletion_id: parked.deletion_id.clone(),
+                execution_root_id: "canonical_root:ws-a".into(),
+            },
+            "trusted_local_operator",
+        )
         .await
         .unwrap();
-    assert_eq!(resumed_b.status, AgentDeletionStatus::Pending);
-    host.execute_deletion_job(resumed_b).await.unwrap();
+    assert_eq!(after_a.status, AgentDeletionStatus::Quarantined);
     assert_eq!(
-        host.operator_agent_deletion_status(&target.agent_id)
-            .unwrap()
-            .1
-            .unwrap()
-            .status,
-        AgentDeletionStatus::Completed
+        after_a
+            .workspace_conflict
+            .as_ref()
+            .and_then(|c| c.execution_root_id.as_deref()),
+        Some("canonical_root:ws-b")
+    );
+    assert!(
+        after_a
+            .quarantine
+            .as_ref()
+            .is_some_and(|q| q.next_action.contains("canonical_root:ws-b")),
+        "quarantine next_action must advance to root B: {:?}",
+        after_a.quarantine
+    );
+
+    // Step 2: retain-conflicting-root on B -> transitions original job to Pending!
+    let (_, after_b, _) = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation,
+                deletion_id: parked.deletion_id.clone(),
+                execution_root_id: "canonical_root:ws-b".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_b.status, AgentDeletionStatus::Pending);
+    assert!(after_b.workspace_conflict.is_none());
+
+    // Execute original job -> completes identity deletion, revokes target from shared root,
+    // preserves peer and both canonical_root rows untouched!
+    host.execute_deletion_job(after_b).await.unwrap();
+    let (final_id, final_job) = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap();
+    assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+    let final_job = final_job.unwrap();
+    assert_eq!(final_job.deletion_id, parked.deletion_id);
+    assert_eq!(final_job.status, AgentDeletionStatus::Completed);
+
+    assert_eq!(raw_root_row(db, "canonical_root:ws-a"), before_a);
+    assert_eq!(raw_root_row(db, "canonical_root:ws-b"), before_b);
+    let shared_after = db
+        .execution_root_entries()
+        .get("shared-wt-peer")
+        .unwrap()
+        .unwrap();
+    let shared_auth = &shared_after.worktree.unwrap().authorized_agent_ids;
+    assert!(!shared_auth.contains(&target.agent_id));
+    assert!(shared_auth.contains(&peer.agent_id));
+
+    let resources = host
+        .operator_deletion_resources(Some((&final_job.deletion_id, target.incarnation)))
+        .unwrap();
+    for root_id in ["canonical_root:ws-a", "canonical_root:ws-b"] {
+        assert!(
+            resources.iter().any(|r| {
+                r.execution_root_id == root_id
+                    && r.status == "retained"
+                    && r.reason.as_deref() == Some("registration_conflict_retained")
+            }),
+            "missing retained resource for {root_id}: {resources:?}"
+        );
+    }
+
+    // Handoff audit emitted exactly once with isolated_conflict_count == 2.
+    let handoff_audits: Vec<_> = db
+        .audit_events()
+        .recent(None, 200)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == "agent_deletion_workspace_handed_off"
+                && e.data["deletion_id"].as_str() == Some(final_job.deletion_id.as_str())
+        })
+        .collect();
+    assert_eq!(handoff_audits.len(), 1);
+    assert_eq!(handoff_audits[0].data["isolated_conflict_count"], 2);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_and_repair_fail_closed_on_5836_stopped_schedule_with_exit_unknown() {
+    use crate::runtime::workspace::{WorkspaceExecutionObservation, WorkspaceExecutionState};
+    use crate::system::WorkspaceUsageIntent;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let target = retained_cleanup_fixture(&host, "stop-exit-unknown-target");
+    let peer = retained_cleanup_fixture(&host, "stop-exit-unknown-peer");
+    let bystander = retained_cleanup_fixture(&host, "stop-exit-unknown-bystander");
+
+    // Seed shared worktree with target + peer.
+    seed_worktree_row(
+        db,
+        "wt-exit-unknown",
+        "wt-exit-unknown",
+        "ws-exit-unknown",
+        Path::new("/tmp/wt-exit-unknown"),
+        None,
+        None,
+        Some((&peer.agent_id, Some(peer.incarnation))),
+        vec![peer.agent_id.clone(), target.agent_id.clone()],
+    );
+
+    // Park a bystander deletion job to confirm single-job recovery never bulk-resumes others.
+    let (_, mut bystander_job, _) = host
+        .begin_public_agent_deletion(&bystander.agent_id, false, "operator")
+        .await
+        .unwrap();
+    bystander_job.phase = AgentDeletionPhase::Workspace;
+    bystander_job.park_for_attention(
+        AgentDeletionFailureKind::TerminalInvariant,
+        "bystander parked".into(),
+        Utc::now(),
+    );
+    db.agent_deletions().update(&bystander_job).unwrap();
+
+    // Simulate #5836 Stop: scheduling stopped, active_workspace_entry cleared, runtime unloaded,
+    // BUT a live ExitUnknown execution observation persists in HostRegistry!
+    host.inner
+        .registry
+        .register_live_execution_observation(WorkspaceExecutionObservation {
+            execution_id: "exec-stop-unknown-1".into(),
+            holder_agent_id: target.agent_id.clone(),
+            holder_incarnation: Some(target.incarnation),
+            workspace_id: Some("ws-exit-unknown".into()),
+            execution_root_id: Some("wt-exit-unknown".into()),
+            root_generation: None,
+            execution_root_path: Some(PathBuf::from("/tmp/wt-exit-unknown")),
+            intent: Some(WorkspaceUsageIntent::Write),
+            state: WorkspaceExecutionState::ExitUnknown,
+        });
+
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&target.agent_id, false, "operator")
+        .await
+        .unwrap();
+    let deletion_id = job.deletion_id.clone();
+
+    // Executing the deletion job MUST park in NeedsAttention / Workspace on execution_exit_unknown
+    // with zero revocation of peer or target and zero handoff side effects.
+    assert!(host.execute_deletion_job(job).await.is_err());
+    let parked = assert_parked_conflict_parity(
+        &host,
+        &target.agent_id,
+        "wt-exit-unknown",
+        "execution_exit_unknown",
+    );
+    assert!(
+        parked
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("execution_exit_proof:exec-stop-unknown-1")),
+        "missing evidence must name the unconfirmed execution: {:?}",
+        parked.last_error
+    );
+    assert!(db.deletion_resource_counts(&deletion_id).unwrap().is_none());
+    let shared_while_blocked = db
+        .execution_root_entries()
+        .get("wt-exit-unknown")
+        .unwrap()
+        .unwrap();
+    let auth_while_blocked = &shared_while_blocked.worktree.unwrap().authorized_agent_ids;
+    assert!(auth_while_blocked.contains(&peer.agent_id));
+    assert!(auth_while_blocked.contains(&target.agent_id));
+
+    // Read-only single-job inspection via agent_deletion_repair surfaces execution_exit_unknown!
+    let repair_inspect = host
+        .inspect_deletion_repair(&target.agent_id)
+        .await
+        .unwrap();
+    assert!(!repair_inspect.diagnostic.safe_to_repair);
+    assert!(
+        repair_inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "execution_exit_unknown"),
+        "{:?}",
+        repair_inspect.diagnostic.blockers
+    );
+    assert!(
+        repair_inspect
+            .diagnostic
+            .missing_evidence
+            .iter()
+            .any(|m| m == "execution_exit_proof:exec-stop-unknown-1"),
+        "{:?}",
+        repair_inspect.diagnostic.missing_evidence
+    );
+
+    // Explicit reverify-workspace MUST reject while ExitUnknown persists (non-duplicated 409).
+    let blocked_reverify = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::ReverifyWorkspace {
+                incarnation: target.incarnation,
+                deletion_id: deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("reverify_workspace must reject while ExitUnknown persists");
+    assert_eq!(
+        blocked_reverify
+            .to_string()
+            .matches("execution exit unknown")
+            .count(),
+        1,
+        "{blocked_reverify}"
+    );
+
+    // Confirm exit -> clear ExitUnknown observation -> explicit single-job reverify-workspace
+    // resumes ONLY this original job (preserving attempts) and completes deletion cleanly!
+    host.inner
+        .registry
+        .clear_live_execution_observation("exec-stop-unknown-1");
+    let (_, resumed, _) = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::ReverifyWorkspace {
+                incarnation: target.incarnation,
+                deletion_id: deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, AgentDeletionStatus::Pending);
+    assert_eq!(resumed.phase, AgentDeletionPhase::Workspace);
+    assert_eq!(resumed.attempts, parked.attempts);
+
+    // Idempotent replay of reverify_workspace returns the same job without duplicating audits.
+    let (_, replayed, _) = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::ReverifyWorkspace {
+                incarnation: target.incarnation,
+                deletion_id: deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.deletion_id, deletion_id);
+
+    host.execute_deletion_job(resumed).await.unwrap();
+    let (final_id, final_job) = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap();
+    assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
+
+    // Target revoked from shared worktree while peer stays intact.
+    let shared_after = db
+        .execution_root_entries()
+        .get("wt-exit-unknown")
+        .unwrap()
+        .unwrap();
+    let auth_after = &shared_after.worktree.unwrap().authorized_agent_ids;
+    assert!(!auth_after.contains(&target.agent_id));
+    assert!(auth_after.contains(&peer.agent_id));
+
+    // Bystander parked job remains untouched (no bulk recovery).
+    let (_, bystander_after) = host
+        .operator_agent_deletion_status(&bystander.agent_id)
+        .unwrap();
+    assert_eq!(
+        bystander_after.unwrap().status,
+        AgentDeletionStatus::NeedsAttention
     );
     host.shutdown().await.unwrap();
 }

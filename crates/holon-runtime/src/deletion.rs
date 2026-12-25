@@ -1357,9 +1357,7 @@ impl RuntimeHost {
                     {
                         let mut updated = job.clone();
                         if let Some(consumed_at) = conflict_consumed_at {
-                            if let Some(receipt) = &mut updated.workspace_conflict_resolution {
-                                receipt.consumed_at = Some(consumed_at);
-                            }
+                            updated.mark_unconsumed_conflict_resolutions_consumed(consumed_at);
                         }
                         if let Some(consumed_at) = reverify_consumed_at {
                             if let Some(receipt) = &mut updated.workspace_reverify {
@@ -1472,11 +1470,7 @@ impl RuntimeHost {
                             || crate::types::deletion_failure::workspace_conflict_diagnostic(&err)
                                 .is_some())
                     {
-                        if let Some(receipt) = &mut job.workspace_conflict_resolution {
-                            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
-                                receipt.invalidated_at = Some(now);
-                            }
-                        }
+                        job.invalidate_unconsumed_conflict_resolutions(now);
                         if let Some(receipt) = &mut job.workspace_reverify {
                             if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
                                 receipt.invalidated_at = Some(now);
@@ -2284,6 +2278,15 @@ impl RuntimeHost {
         Option<chrono::DateTime<Utc>>,
     )> {
         let agent_id = job.agent_id.clone();
+        let live_executions = self.live_execution_observations();
+        if let Some(identity) = self.agent_identity_record(&agent_id)? {
+            crate::runtime_db::agent_deletion_cleanup::handoff::check_live_execution_exit_for_deletion(
+                &live_executions,
+                &agent_id,
+                identity.incarnation,
+                &job.deletion_id,
+            )?;
+        }
         if self.has_resource_policy(job)? {
             anyhow::ensure!(
                 self.deletion_runtime_absent(&agent_id).await,

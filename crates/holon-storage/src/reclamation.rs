@@ -77,10 +77,27 @@ pub(crate) fn ensure_tree_admission_for_root_tx(
                       AND r.status = 'retained'
                       AND r.reason = 'registration_conflict_retained'
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.execution_root_id') = ?2
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.incarnation') = h.incarnation
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.consumed_at') IS NOT NULL
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.invalidated_at') IS NULL
+                      AND (
+                        (
+                          json_extract(j.payload_json, '$.workspace_conflict_resolution.execution_root_id') = ?2
+                          AND json_extract(j.payload_json, '$.workspace_conflict_resolution.incarnation') = h.incarnation
+                          AND json_extract(j.payload_json, '$.workspace_conflict_resolution.consumed_at') IS NOT NULL
+                          AND json_extract(j.payload_json, '$.workspace_conflict_resolution.invalidated_at') IS NULL
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM json_each(
+                            CASE
+                              WHEN json_type(j.payload_json, '$.workspace_conflict_resolutions') = 'array'
+                              THEN json_extract(j.payload_json, '$.workspace_conflict_resolutions')
+                              ELSE '[]'
+                            END
+                          ) cr
+                          WHERE json_extract(cr.value, '$.execution_root_id') = ?2
+                            AND json_extract(cr.value, '$.incarnation') = h.incarnation
+                            AND json_extract(cr.value, '$.consumed_at') IS NOT NULL
+                            AND json_extract(cr.value, '$.invalidated_at') IS NULL
+                        )
+                      )
                 )",
                 rusqlite::params![agent_id, root_id],
                 |r| r.get::<_, bool>(0),

@@ -2485,6 +2485,7 @@ fn ensure_agent_deletion_inner_tx(
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
@@ -2647,6 +2648,7 @@ impl AgentDeletionRepository<'_> {
         super::agent_deletion_repair::history_limbo_diagnostic(self.db, agent_id, runtime_present)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn detail_deletion_and_limbo_snapshot(
         &self,
         agent_id: &str,
@@ -2656,21 +2658,51 @@ impl AgentDeletionRepository<'_> {
         Option<crate::types::AgentHistoryLimboDiagnostic>,
         Option<crate::types::AgentCanonicalRelationsProjection>,
     )> {
-        super::agent_deletion_repair::detail_deletion_and_limbo_snapshot(
+        self.detail_deletion_and_limbo_snapshot_with_live_executions(agent_id, runtime_present, &[])
+    }
+
+    pub(crate) fn detail_deletion_and_limbo_snapshot_with_live_executions(
+        &self,
+        agent_id: &str,
+        runtime_present: bool,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+    ) -> Result<(
+        Option<AgentDeletionJob>,
+        Option<crate::types::AgentHistoryLimboDiagnostic>,
+        Option<crate::types::AgentCanonicalRelationsProjection>,
+    )> {
+        super::agent_deletion_repair::detail_deletion_and_limbo_snapshot_with_live_executions(
             self.db,
             agent_id,
             runtime_present,
+            live_executions,
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn inspect_deletion_repair(
         &self,
         agent_id: &str,
         runtime_present: bool,
     ) -> Result<Option<crate::types::AgentDeletionRepairResponse>> {
-        super::agent_deletion_repair::inspect_deletion_repair(self.db, agent_id, runtime_present)
+        self.inspect_deletion_repair_with_live_executions(agent_id, runtime_present, &[])
     }
 
+    pub(crate) fn inspect_deletion_repair_with_live_executions(
+        &self,
+        agent_id: &str,
+        runtime_present: bool,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+    ) -> Result<Option<crate::types::AgentDeletionRepairResponse>> {
+        super::agent_deletion_repair::inspect_deletion_repair_with_live_executions(
+            self.db,
+            agent_id,
+            runtime_present,
+            live_executions,
+        )
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn apply_deletion_repair(
         &self,
         agent_id: &str,
@@ -2678,11 +2710,29 @@ impl AgentDeletionRepository<'_> {
         runtime_present: bool,
         request: &crate::types::AgentDeletionRepairRequest,
     ) -> Result<crate::types::AgentDeletionRepairResponse> {
-        super::agent_deletion_repair::apply_deletion_repair(
+        self.apply_deletion_repair_with_live_executions(
+            agent_id,
+            operator,
+            runtime_present,
+            &[],
+            request,
+        )
+    }
+
+    pub(crate) fn apply_deletion_repair_with_live_executions(
+        &self,
+        agent_id: &str,
+        operator: &str,
+        runtime_present: bool,
+        live_executions: &[crate::runtime::workspace::WorkspaceExecutionObservation],
+        request: &crate::types::AgentDeletionRepairRequest,
+    ) -> Result<crate::types::AgentDeletionRepairResponse> {
+        super::agent_deletion_repair::apply_deletion_repair_with_live_executions(
             self.db,
             agent_id,
             operator,
             runtime_present,
+            live_executions,
             request,
         )
     }

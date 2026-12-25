@@ -315,6 +315,7 @@ fn supervision_anomaly_rejects_missing_task_conflicts_interrupted_and_active_wor
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
