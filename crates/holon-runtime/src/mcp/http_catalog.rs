@@ -276,7 +276,7 @@ pub(super) async fn invoke(
     let outcome = client
         .invoke(tool, arguments)
         .await
-        .map_err(classify_error)?;
+        .map_err(|error| classify_invoke_error(client.protocol(), error))?;
     Ok(json!({
         "data": outcome.data,
         "status_code": outcome.status_code,
@@ -700,6 +700,21 @@ fn classify_error(error: ClientError) -> McpError {
             json_rpc_code: None,
         },
     }
+}
+
+fn classify_invoke_error(protocol: ClientProtocol, error: ClientError) -> McpHostError {
+    // Only OpenAPI tool invocations surface an observed upstream HTTP status
+    // code, keeping the no-body-leak boundary intact by carrying only the u16.
+    if protocol == ClientProtocol::OpenApi {
+        if let ClientError::Upstream {
+            status: Some(status @ 300..=599),
+            ..
+        } = error
+        {
+            return McpHostError::UpstreamHttpStatus { status };
+        }
+    }
+    classify_error(error).into()
 }
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]

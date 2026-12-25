@@ -5,6 +5,7 @@ use axum::{
     body::Bytes,
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -7064,5 +7065,276 @@ paths:
 
     server.abort();
     cat_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn openapi_connector_upstream_http_errors_surface_status_without_leaks() -> Result<()> {
+    const BODY_SENTINEL: &str = "cli-sentinel-body-secret";
+    const BIZ_CODE_SENTINEL: &str = "CLI_SENTINEL_BIZ_CODE_50042";
+    const HEADER_SENTINEL: &str = "cli-sentinel-header-value";
+    const URL_PATH_SENTINEL: &str = "cli-sentinel-path-seg";
+    const INPUT_SENTINEL: &str = "cli-sentinel-input-arg";
+    const DIAG_SENTINEL: &str = "cli-sentinel-diag-text";
+    const REDIRECT_SENTINEL: &str = "cli-sentinel-redirect-loc";
+
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_route = redirect_hits.clone();
+    let status_route = format!("/{URL_PATH_SENTINEL}/status/{{code}}");
+    let redirect_route = format!("/{REDIRECT_SENTINEL}");
+
+    let router = Router::new()
+        .route(
+            &status_route,
+            get(
+                move |headers: HeaderMap,
+                      AxumPath(code): AxumPath<u16>,
+                      Query(query): Query<HashMap<String, String>>| async move {
+                    if !has_upstream_auth(&headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let input = query.get("note").cloned().unwrap_or_default();
+                    let status = StatusCode::from_u16(code).unwrap();
+                    let body_code = if code == 500 { 404 } else { 500 };
+                    let payload = json!({
+                        "code": body_code,
+                        "business_code": BIZ_CODE_SENTINEL,
+                        "detail": BODY_SENTINEL,
+                        "diagnostic": DIAG_SENTINEL,
+                        "input": input,
+                    });
+                    let mut resp = (status, Json(payload)).into_response();
+                    resp.headers_mut().insert(
+                        "x-upstream-debug",
+                        axum::http::HeaderValue::from_static(HEADER_SENTINEL),
+                    );
+                    if code == 307 {
+                        resp.headers_mut().insert(
+                            header::LOCATION,
+                            axum::http::HeaderValue::from_str(&format!("/{REDIRECT_SENTINEL}"))
+                                .unwrap(),
+                        );
+                    }
+                    resp
+                },
+            ),
+        )
+        .route(
+            &redirect_route,
+            get(move || {
+                let redirect_hits_route = redirect_hits_route.clone();
+                async move {
+                    redirect_hits_route.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"redirected": true}))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_addr = listener.local_addr()?.to_string();
+    let upstream = format!("http://{upstream_addr}");
+    let mock = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    let operation = format!("get:/{URL_PATH_SENTINEL}/status/{{code}}");
+    let openapi_doc = json!({
+        "openapi": "3.0.3",
+        "info": {"title": "CLI Status Fixture", "version": "1"},
+        "paths": {
+            format!("/{URL_PATH_SENTINEL}/status/{{code}}"): {
+                "get": {
+                    "operationId": "probeStatus",
+                    "parameters": [
+                        {"name": "code", "in": "path", "required": true, "schema": {"type": "integer"}},
+                        {"name": "note", "in": "query", "required": false, "schema": {"type": "string"}}
+                    ],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            }
+        }
+    });
+    let schema_file = home.join("cli-status.openapi.json");
+    let schema_path = schema_file
+        .to_str()
+        .context("schema file path must be UTF-8")?;
+    fs::write(&schema_file, serde_json::to_vec(&openapi_doc)?)?;
+
+    // 1. Direct-configured OpenAPI connector.
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "openapi-direct",
+            "--openapi",
+            &upstream,
+            "--schema-url",
+            schema_path,
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "openapi-direct",
+        ],
+    )
+    .await?;
+
+    // 2. Package-installed openapi3 connector (installed into local store).
+    let pkg_dir = home.join("connector-packages/official/cli-status-pkg/1.0.0");
+    fs::create_dir_all(&pkg_dir)?;
+    let manifest_bytes = serde_json::to_vec(&json!({
+        "formatVersion": 1,
+        "id": "cli-status-pkg",
+        "version": "1.0.0",
+        "protocol": "openapi3",
+        "baseUrl": upstream,
+        "apiSchema": "openapi.json",
+        "auth": {"type": "bearer"}
+    }))?;
+    let schema_bytes = serde_json::to_vec(&openapi_doc)?;
+    fs::write(pkg_dir.join("connector.yaml"), &manifest_bytes)?;
+    fs::write(pkg_dir.join("openapi.json"), &schema_bytes)?;
+    let lock = json!({
+        "schema": 1,
+        "source": "official",
+        "origin": upstream,
+        "id": "cli-status-pkg",
+        "version": "1.0.0",
+        "name": "CLI Status Package",
+        "summary": "Fixture",
+        "protocol": "openapi3",
+        "base_url": upstream,
+        "auth_type": "bearer",
+        "capabilities": ["http", "openapi3"],
+        "files": [
+            {
+                "path": "cli-status-pkg/1.0.0/connector.yaml",
+                "bytes": manifest_bytes.len(),
+                "sha256": sha256_hex(&manifest_bytes),
+            },
+            {
+                "path": "cli-status-pkg/1.0.0/openapi.json",
+                "bytes": schema_bytes.len(),
+                "sha256": sha256_hex(&schema_bytes),
+            },
+        ],
+        "installed_at": "2026-01-01T00:00:00Z",
+    });
+    fs::write(
+        pkg_dir.join("package-lock.json"),
+        serde_json::to_vec(&lock)?,
+    )?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "openapi-pkg",
+            "--package",
+            "cli-status-pkg@1.0.0",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &["bind", "--agent", "default", "--connector", "openapi-pkg"],
+    )
+    .await?;
+
+    for connector_id in ["openapi-direct", "openapi-pkg"] {
+        // Normal 200 succeeds even when response JSON body has `"code": 500`.
+        let ok_args = json!({"code": 200, "note": INPUT_SENTINEL}).to_string();
+        let ok_out = cli(
+            home,
+            &[
+                "connector",
+                "call",
+                connector_id,
+                &operation,
+                "--agent",
+                "default",
+                "--args-json",
+                &ok_args,
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?;
+        let ok_data = call_data(ok_out)?;
+        assert_eq!(ok_data["code"], 500, "{connector_id}: expected 200 data");
+
+        // Upstream 404, 500, and blocked 307 exit non-zero with outer 502, upstream status,
+        // and connector_upstream_http_error, leaking zero sentinels.
+        for code in [404_u16, 500, 307] {
+            let args = json!({"code": code, "note": INPUT_SENTINEL}).to_string();
+            let output = cli(
+                home,
+                &[
+                    "connector",
+                    "call",
+                    connector_id,
+                    &operation,
+                    "--agent",
+                    "default",
+                    "--args-json",
+                    &args,
+                ],
+                Some(Control::Authenticated(&base)),
+            )
+            .await?;
+            assert!(
+                !output.status.success(),
+                "{connector_id} HTTP {code} must exit non-zero"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("HTTP 502")
+                    && stderr.contains(&format!("Upstream HTTP {code}"))
+                    && stderr.contains("connector_upstream_http_error"),
+                "{connector_id} HTTP {code}: unexpected CLI stderr: {stderr}"
+            );
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                check_no_credential_material(&text)?;
+                for sentinel in [
+                    BODY_SENTINEL,
+                    BIZ_CODE_SENTINEL,
+                    HEADER_SENTINEL,
+                    URL_PATH_SENTINEL,
+                    INPUT_SENTINEL,
+                    DIAG_SENTINEL,
+                    REDIRECT_SENTINEL,
+                    &upstream_addr,
+                ] {
+                    assert!(
+                        !text.contains(sentinel),
+                        "{connector_id} HTTP {code}: CLI output leaked `{sentinel}`: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "blocked 3xx redirects must never be followed"
+    );
+
+    mock.abort();
     Ok(())
 }

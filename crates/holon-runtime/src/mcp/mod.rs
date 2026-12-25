@@ -84,6 +84,8 @@ pub enum McpHostError {
         kind: StdioLaunchFailureKind,
         message: String,
     },
+    #[error("Upstream HTTP {status}")]
+    UpstreamHttpStatus { status: u16 },
     #[error("{0}")]
     Client(#[from] McpError),
     #[error("{0}")]

@@ -15,6 +15,7 @@ const PROFILE_ID: &str = "fixture-profile";
 
 mod header_tests;
 mod package_auth_tests;
+mod upstream_status_tests;
 
 fn write_profile(home: &Path, profile: holon_config::CredentialProfileFile) -> anyhow::Result<()> {
     holon_config::write_credential_profile_at(
@@ -419,7 +420,7 @@ async fn openapi_fetches_schema_anonymously_and_invokes_with_bearer_or_basic() -
     assert_eq!(call("get:/read").await?["data"]["ok"], true);
     assert!(matches!(
         call("get:/move").await,
-        Err(McpHostError::Client(McpError::Protocol { .. }))
+        Err(McpHostError::UpstreamHttpStatus { status: 307 })
     ));
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     server.abort();
