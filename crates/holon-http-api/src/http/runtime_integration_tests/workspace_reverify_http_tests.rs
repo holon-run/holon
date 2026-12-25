@@ -90,10 +90,19 @@ async fn reverify_workspace_http_resolve_returns_200_and_409_and_respects_peer_c
         })
         .unwrap();
 
-        let (_, _real_job, _) = host
+        let (_, real_job, _) = host
             .begin_public_agent_deletion(&agent_id, false, "operator")
             .await
             .unwrap();
+        // #5597 legacy released_at occupancy mismatch parking belongs to policy_version = 1.
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+                [&real_job.deletion_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         assert!(fixture::execute_deletion_job_for_agent(&host, &agent_id)
             .await
             .is_err());

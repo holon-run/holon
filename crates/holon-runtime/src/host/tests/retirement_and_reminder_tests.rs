@@ -32,6 +32,15 @@ fn register_deletion_worktree_fixture(
     .unwrap();
     let workspace = WorkspaceEntry::new("deletion fixture", repo.canonicalize().unwrap(), None);
     host.runtime_db().workspace_entries().upsert(&workspace).unwrap();
+    if child.status == AgentRegistryStatus::Active {
+        let db = host.runtime_db();
+        if let Ok(Some(mut state)) = db.agent_states().latest(&child.agent_id) {
+            if !state.attached_workspaces.contains(&workspace.workspace_id) {
+                state.attached_workspaces.push(workspace.workspace_id.clone());
+                db.agent_states().upsert_for_fixture(&state).unwrap();
+            }
+        }
+    }
     ExecutionRootEntry {
         execution_root_id: format!("root-{}", child.agent_id),
         workspace_id: workspace.workspace_id,

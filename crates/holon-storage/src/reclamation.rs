@@ -64,8 +64,17 @@ pub(crate) fn ensure_tree_admission_for_root_tx(
         // widen the narrow #5574 explicit-disposition exemption (#5602): require
         // a matching approved, consumed, non-invalidated conflict-resolution
         // receipt on the original deletion job alongside the retained record.
-        let isolated_for_root = if let Some(root_id) = root_id {
-            tx.query_row(
+        //
+        // Under the #5843 ruling ("verify effective permissions, do not scan or
+        // purge historical `authorized_agent_ids` lists"), a historical entry
+        // already persisted on an existing root for an agent whose deletion has
+        // COMPLETED (with `deletion_handoffs.completed_at IS NOT NULL` and empty
+        // `agent_states` bindings) no longer grants access and must not block
+        // shared peers from updating or using that existing root. Newly citing a
+        // deleted/deleting agent on a brand-new root or forging an incomplete
+        // handoff remains strictly fenced.
+        let allowed_historical_or_isolated = if let Some(root_id) = root_id {
+            let isolated_for_root: bool = tx.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM agent_deletion_jobs j
                     JOIN deletion_handoffs h ON h.deletion_id = j.deletion_id
@@ -77,18 +86,83 @@ pub(crate) fn ensure_tree_admission_for_root_tx(
                       AND r.status = 'retained'
                       AND r.reason = 'registration_conflict_retained'
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.execution_root_id') = ?2
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.incarnation') = h.incarnation
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.consumed_at') IS NOT NULL
-                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.invalidated_at') IS NULL
+                      AND (
+                        (
+                          json_extract(j.payload_json, '$.workspace_conflict_resolution.execution_root_id') = ?2
+                          AND json_extract(j.payload_json, '$.workspace_conflict_resolution.incarnation') = h.incarnation
+                          AND json_extract(j.payload_json, '$.workspace_conflict_resolution.consumed_at') IS NOT NULL
+                          AND json_extract(j.payload_json, '$.workspace_conflict_resolution.invalidated_at') IS NULL
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM json_each(
+                            CASE
+                              WHEN json_type(j.payload_json, '$.workspace_conflict_resolutions') = 'array'
+                              THEN json_extract(j.payload_json, '$.workspace_conflict_resolutions')
+                              ELSE '[]'
+                            END
+                          ) cr
+                          WHERE json_extract(cr.value, '$.execution_root_id') = ?2
+                            AND json_extract(cr.value, '$.incarnation') = h.incarnation
+                            AND json_extract(cr.value, '$.consumed_at') IS NOT NULL
+                            AND json_extract(cr.value, '$.invalidated_at') IS NULL
+                        )
+                      )
                 )",
                 rusqlite::params![agent_id, root_id],
                 |r| r.get::<_, bool>(0),
-            )?
+            )?;
+            if isolated_for_root {
+                true
+            } else {
+                let already_present_on_existing_root: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM execution_root_entries r,
+                        json_each(
+                            CASE
+                                WHEN json_valid(r.payload_json)
+                                 AND json_type(r.payload_json, '$.worktree.authorized_agent_ids') = 'array'
+                                THEN json_extract(r.payload_json, '$.worktree.authorized_agent_ids')
+                                ELSE '[]'
+                            END
+                        ) a
+                        WHERE r.execution_root_id = ?2 AND a.value = ?1
+                    )",
+                    rusqlite::params![agent_id, root_id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                already_present_on_existing_root
+                    && tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM agent_identities i
+                            JOIN deletion_handoffs h
+                              ON h.agent_id = i.agent_id
+                             AND h.incarnation = COALESCE(json_extract(i.payload_json, '$.incarnation'), 1)
+                            WHERE i.agent_id = ?1
+                              AND i.status = 'deleted'
+                              AND h.handed_off_at IS NOT NULL
+                              AND h.completed_at IS NOT NULL
+                        )
+                        AND NOT EXISTS(
+                            SELECT 1 FROM agent_states s
+                            WHERE s.agent_id = ?1
+                              AND (
+                                NOT json_valid(s.payload_json)
+                                OR json_array_length(s.payload_json, '$.attached_workspaces') > 0
+                                OR json_extract(s.payload_json, '$.active_workspace_entry') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.worktree_session') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.current_run_id') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.current_turn_id') IS NOT NULL
+                                OR json_extract(s.payload_json, '$.current_execution_binding') IS NOT NULL
+                              )
+                        )",
+                        rusqlite::params![agent_id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+            }
         } else {
             false
         };
-        if !isolated_for_root {
+        if !allowed_historical_or_isolated {
             ensure_work_admission_tx(tx, agent_id)?;
         }
     }

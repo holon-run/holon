@@ -92,7 +92,7 @@ async fn deletion_resources_http_contract_default_vs_incomplete_and_reincarnatio
     let agent_id = "subagent_http_5602".to_string();
     let child = fixture::seed_supervised_ephemeral_child(&host, &parent, &agent_id).unwrap();
 
-    // Seed an occupancy-only worktree root (missing worktree metadata -> ownership_unproven).
+    // Seed an active worktree selection with missing worktree metadata -> ownership_unproven.
     let root = ExecutionRootEntry {
         execution_root_id: "er-http-5602".into(),
         workspace_id: "ws-http-5602".into(),
@@ -103,6 +103,24 @@ async fn deletion_resources_http_contract_default_vs_incomplete_and_reincarnatio
         worktree: None,
     };
     db.execution_root_entries().upsert(&root).unwrap();
+    let mut state = db
+        .agent_states()
+        .latest(&agent_id)
+        .unwrap()
+        .unwrap_or_else(|| holon_domain::AgentState::new(agent_id.clone()));
+    state.attached_workspaces.push("ws-http-5602".into());
+    state.active_workspace_entry = Some(holon_domain::ActiveWorkspaceEntry {
+        workspace_id: "ws-http-5602".into(),
+        workspace_anchor: std::path::PathBuf::from("/tmp/ws-http-5602"),
+        execution_root_id: "er-http-5602".into(),
+        execution_root: std::path::PathBuf::from("/tmp/er-http-5602"),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        cwd: std::path::PathBuf::from("/tmp/er-http-5602"),
+        occupancy_id: Some("occ-http-5602".into()),
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&state).unwrap();
     db.workspace_occupancies()
         .upsert(&WorkspaceOccupancyRecord {
             occupancy_id: "occ-http-5602".into(),
@@ -558,6 +576,7 @@ async fn irreversible_abandon_and_deletion_repair_http_contracts() {
             workspace_resume: None,
             workspace_conflict: None,
             workspace_conflict_resolution: None,
+            workspace_conflict_resolutions: Vec::new(),
             workspace_reverify: None,
             policy_migration: None,
             force_delete_audit: None,
@@ -692,6 +711,7 @@ async fn irreversible_abandon_and_deletion_repair_http_contracts() {
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
@@ -809,6 +829,7 @@ async fn deletion_list_detail_repair_and_admission_stay_consistent_over_http() {
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
@@ -895,6 +916,7 @@ async fn deletion_list_detail_repair_and_admission_stay_consistent_over_http() {
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,

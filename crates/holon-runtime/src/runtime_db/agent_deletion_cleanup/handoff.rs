@@ -1,13 +1,17 @@
 //! One transaction owns both candidate discovery and revocation. No Git or
 //! filesystem queries here: a registration is evidence, not removal authority.
 use super::*;
+use crate::runtime::workspace::{
+    check_worktree_real_references_on, query_workspace_usage_on, WorkspaceExecutionObservation,
+    WorkspaceExecutionState, WorkspaceUsageQuery, WorktreeCleanupAllowance,
+};
 use crate::runtime_db::evidence::append_audit_event_tx;
-use crate::runtime_db::repositories::{enum_string, timestamp};
+use crate::runtime_db::repositories::{enum_string, timestamp, workspace_entries_on};
 use crate::types::deletion_failure::mark_workspace_conflict;
 use holon_domain::{
-    execution_types::WorkspaceProjectionKind, AuditEvent, DeletionPolicyMigrationDecision,
-    RetainedConflictRootDecision, WorkspaceConflictDiagnostic, WorkspaceOccupancyRecord,
-    WorktreeProvenance,
+    execution_types::WorkspaceProjectionKind, is_terminal_task_status, AuditEvent,
+    DeletionPolicyMigrationDecision, RetainedConflictRootDecision, TaskRecord,
+    WorkspaceConflictDiagnostic, WorkspaceOccupancyRecord, WorktreeProvenance,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -15,6 +19,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) const REGISTRATION_CONFLICT_RETAINED_REASON: &str = "registration_conflict_retained";
+
+pub(crate) const HANDOFF_SQL_AGENT_STATE_BY_PK: &str =
+    "SELECT payload_json FROM agent_states WHERE agent_id = ?1";
+pub(crate) const HANDOFF_SQL_OWNED_TASKS_BY_OWNER: &str =
+    "SELECT task_id, identity_incarnation, payload_json
+ FROM tasks
+ WHERE owner_agent_id = ?1
+ ORDER BY task_id";
+pub(crate) const HANDOFF_SQL_CHILD_TASKS_BY_CHILD: &str = "SELECT task_id, payload_json
+ FROM tasks
+ WHERE child_agent_id = ?1
+ ORDER BY task_id";
+pub(crate) const HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER: &str =
+    "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json
+ FROM workspace_occupancies
+ WHERE holder_agent_id = ?1 AND released_at IS NULL
+ ORDER BY occupancy_id";
+pub(crate) const HANDOFF_SQL_ROOTS_BY_PK_SET: &str =
+    "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
+ FROM execution_root_entries
+ WHERE execution_root_id IN (SELECT value FROM json_each(?1))
+ ORDER BY execution_root_id";
+pub(crate) const HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET: &str =
+    "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
+ FROM execution_root_entries
+ WHERE workspace_id IN (SELECT value FROM json_each(?1))
+ ORDER BY execution_root_id";
 pub(crate) const LEGACY_DELETION_HANDOFF_POLICY_VERSION: u32 = 1;
 pub(crate) const CURRENT_DELETION_HANDOFF_POLICY_VERSION: u32 = 2;
 
@@ -170,6 +201,83 @@ impl DecodedRootCandidate {
     }
 }
 
+pub(crate) struct RemainingRootConflict {
+    pub(crate) diagnostic: WorkspaceConflictDiagnostic,
+    pub(crate) message: String,
+}
+
+pub(crate) fn is_resolvable_root_conflict_type(conflict_type: &str) -> bool {
+    matches!(
+        conflict_type,
+        "removed_at_mismatch"
+            | "execution_root_id_mismatch"
+            | "root_id_and_removed_at_mismatch"
+            | "ambiguous_removed_at_mismatch"
+            | "ambiguous_execution_root_id_mismatch"
+            | "ambiguous_root_id_and_removed_at_mismatch"
+    )
+}
+
+/// Fail closed when live runtime execution observations for `(agent, incarnation)`
+/// still report `Running`, `Cancelling`, or `ExitUnknown` (#5836 / #5843).
+///
+/// A stopped schedule, cleared active binding, or unloaded runtime never proves
+/// exit while an `ExitUnknown` (or unknown-incarnation) observation persists.
+pub(crate) fn check_live_execution_exit_for_deletion(
+    live_executions: &[WorkspaceExecutionObservation],
+    agent: &str,
+    incarnation: u64,
+    deletion_id: &str,
+) -> Result<()> {
+    let mut active_non_unknown: Option<&WorkspaceExecutionObservation> = None;
+    for obs in live_executions {
+        if obs.holder_agent_id != agent || obs.state == WorkspaceExecutionState::Exited {
+            continue;
+        }
+        if obs
+            .holder_incarnation
+            .is_some_and(|recorded| recorded != incarnation)
+        {
+            continue;
+        }
+        if obs.state == WorkspaceExecutionState::ExitUnknown || obs.holder_incarnation.is_none() {
+            let root_hint = obs
+                .execution_root_id
+                .as_deref()
+                .map(|root| format!(", root {root}"))
+                .unwrap_or_default();
+            return Err(mark_workspace_conflict(
+                format!(
+                    "workspace handoff blocked for job {deletion_id} (phase workspace{root_hint}): \
+                     execution exit unknown for live execution {} (state={:?}, missing_evidence=[execution_exit_proof:{}])",
+                    obs.execution_id, obs.state, obs.execution_id
+                ),
+                WorkspaceConflictDiagnostic {
+                    conflict_type: "execution_exit_unknown".into(),
+                    execution_root_id: obs.execution_root_id.clone(),
+                    payload_execution_root_id: None,
+                    next_step: format!(
+                        "inspect agent {agent} (incarnation {incarnation}) and execution {} read-only \
+                         (`holon agent status {agent}`, `holon agent deletions --deletion-id {deletion_id}`); \
+                         confirm the original execution exited before resuming the original job with \
+                         `holon agent delete {agent} --resolve reverify-workspace --expected-incarnation {incarnation} --deletion-id {deletion_id}`",
+                        obs.execution_id
+                    ),
+                },
+            ));
+        }
+        active_non_unknown.get_or_insert(obs);
+    }
+    if let Some(obs) = active_non_unknown {
+        anyhow::bail!(
+            "agent exit not confirmed for job {deletion_id}: live execution {} is {:?} for incarnation {incarnation}",
+            obs.execution_id,
+            obs.state
+        );
+    }
+    Ok(())
+}
+
 pub(crate) struct HandoffPlan {
     pub(crate) state: Option<AgentState>,
     pub(crate) candidates: BTreeSet<String>,
@@ -180,7 +288,7 @@ pub(crate) struct HandoffPlan {
     pub(crate) skipped_historical_occupancy_count: u64,
     pub(crate) skipped_unrelated_root_count: u64,
     pub(crate) healthy_rows: Vec<DecodedRootCandidate>,
-    pub(crate) isolated_conflict_row: Option<DecodedRootCandidate>,
+    pub(crate) isolated_conflict_rows: Vec<DecodedRootCandidate>,
 }
 
 pub(crate) fn policy_migration_evidence_digest(
@@ -321,29 +429,16 @@ fn next_step_for_occupancy_conflict(
     )
 }
 
-pub(crate) fn assert_unused(tx: &Transaction<'_>, root: &ExecutionRootEntry) -> Result<()> {
-    crate::runtime_db::ExecutionRootEntryRepository::require_retirable_on(tx, root, None)?;
+pub(crate) fn assert_unused(
+    tx: &Transaction<'_>,
+    root: &ExecutionRootEntry,
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<()> {
+    // Consume #5841's real reference judgment (active selections, nonterminal
+    // tasks, in-flight/ExitUnknown executions, and sibling active registrations
+    // including symlink aliases) without consulting legacy workspace_occupancies.
+    check_worktree_real_references_on(tx, root, live_executions, WorktreeCleanupAllowance::None)?;
     ensure!(!task_retained(tx, root)?, "task retains worktree");
-    let path = root.filesystem_path.to_str().ok_or_else(|| {
-        mark_ownership_unresolved(anyhow::anyhow!(
-            "invalid checkout path for execution root {}",
-            root.execution_root_id
-        ))
-    })?;
-    let sibling_active_same_path: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM execution_root_entries
-            WHERE execution_root_id != ?1
-              AND removed_at IS NULL
-              AND filesystem_path = ?2
-        )",
-        params![root.execution_root_id, path],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        !sibling_active_same_path,
-        "execution root path is actively registered under another execution_root_id"
-    );
     Ok(())
 }
 
@@ -458,13 +553,14 @@ pub(crate) fn complete_tx(
                 && identity.status == AgentRegistryStatus::Deleting,
             "deletion requires the original incarnation's workspace handoff"
         );
-        let approved_conflict_root = approved_conflict_root_for_job(job, policy.incarnation);
+        let approved_conflict_roots = approved_conflict_roots_for_job(job, policy.incarnation);
         assert_revoked_for_deletion(
             tx,
             &job.agent_id,
             &job.deletion_id,
             policy.incarnation,
-            approved_conflict_root,
+            policy.policy_version,
+            &approved_conflict_roots,
         )?;
         ensure!(
             tx.execute(
@@ -482,119 +578,264 @@ pub(crate) fn complete_tx(
     Ok(())
 }
 
-fn approved_conflict_root_for_job<'a>(
+fn approved_conflict_roots_for_job<'a>(
     job: &'a AgentDeletionJob,
     incarnation: u64,
-) -> Option<&'a str> {
-    job.workspace_conflict_resolution
-        .as_ref()
-        .filter(|receipt| {
-            receipt.incarnation == incarnation
-                && receipt.consumed_at.is_some()
-                && receipt.invalidated_at.is_none()
-        })
-        .map(|receipt| receipt.execution_root_id.as_str())
+) -> Vec<&'a str> {
+    let mut roots = Vec::new();
+    for receipt in job.workspace_conflict_resolutions_iter() {
+        if receipt.incarnation == incarnation
+            && receipt.consumed_at.is_some()
+            && receipt.invalidated_at.is_none()
+            && !roots.contains(&receipt.execution_root_id.as_str())
+        {
+            roots.push(receipt.execution_root_id.as_str());
+        }
+    }
+    roots
 }
 
+/// Verify an already handed-off deletion still satisfies effective revocation
+/// before reusing `handed_off_at` in recovery/repair paths (#5843).
+pub(crate) fn verify_existing_handoff_revoked_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+) -> Result<bool> {
+    let Some(policy) = policy_tx(tx, job)? else {
+        return Ok(false);
+    };
+    if !policy.handed_off || policy.incarnation != identity.incarnation {
+        return Ok(false);
+    }
+    let approved_conflict_roots = approved_conflict_roots_for_job(job, policy.incarnation);
+    Ok(assert_revoked_for_deletion(
+        tx,
+        &job.agent_id,
+        &job.deletion_id,
+        policy.incarnation,
+        policy.policy_version,
+        &approved_conflict_roots,
+    )
+    .is_ok())
+}
+
+/// Target-scoped revocation proof (#5843):
+/// - Verifies old-generation identity fence (`agent_identities` PK lookup),
+/// - Verifies effective workspace grants (`attached_workspaces`), active
+///   selection, legacy `worktree_session`, and active execution bindings in
+///   `agent_states` (PK lookup; undecodable JSON fails closed),
+/// - Verifies zero active nonterminal tasks owned by the target (indexed by
+///   `owner_agent_id`),
+/// - Verifies every handed-off `deletion_resources` root for `(deletion_id,
+///   incarnation)` (PK lookup; undecodable root JSON fails closed) unless
+///   covered by an approved consumed conflict-retention receipt,
+/// - Never scans unrelated `execution_root_entries` or `workspace_occupancies`.
 fn assert_revoked_for_deletion(
     tx: &Transaction<'_>,
     agent: &str,
     deletion_id: &str,
     incarnation: u64,
-    approved_conflict_root: Option<&str>,
+    policy_version: u32,
+    approved_conflict_roots: &[&str],
 ) -> Result<()> {
-    let fenced: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM agent_identities
-            WHERE agent_id = ?1 AND status != 'active'
-        )",
-        [agent],
-        |row| row.get(0),
-    )?;
-    if !fenced {
+    let identity = fenced_identity_tx(tx, agent, incarnation).map_err(|_| {
+        mark_ownership_unresolved(anyhow::anyhow!(
+            "old-generation admission fence not active for agent {agent} incarnation {incarnation}"
+        ))
+    })?;
+    if identity.status == AgentRegistryStatus::Active {
         return Err(mark_ownership_unresolved(anyhow::anyhow!(
             "old-generation admission fence not active for agent {agent}"
         )));
     }
+
+    let raw_state: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+            [agent],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw_state) = raw_state {
+        let state: AgentState = serde_json::from_str(&raw_state).map_err(|_| {
+            mark_ownership_unresolved(anyhow::anyhow!(
+                "cannot prove workspace revocation for agent {agent}: agent_states payload is undecodable"
+            ))
+        })?;
+        if state.id != agent {
+            return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                "cannot prove workspace revocation for agent {agent}: agent_states identity mismatch"
+            )));
+        }
+        if !state.attached_workspaces.is_empty()
+            || state.active_workspace_entry.is_some()
+            || state.worktree_session.is_some()
+        {
+            return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                "workspace authorization still active for agent {agent}"
+            )));
+        }
+        if state.current_run_id.is_some()
+            || state.current_turn_id.is_some()
+            || state.current_execution_binding.is_some()
+        {
+            return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                "active execution binding remains in agent_states for agent {agent}"
+            )));
+        }
+    }
+
+    {
+        let mut owned_stmt = tx.prepare(
+            "SELECT task_id, identity_incarnation, status, payload_json
+             FROM tasks
+             WHERE owner_agent_id = ?1
+             ORDER BY task_id",
+        )?;
+        let mut owned_rows = owned_stmt.query([agent])?;
+        while let Some(row) = owned_rows.next()? {
+            let task_id: String = row.get(0)?;
+            let col_inc: Option<i64> = row.get(1)?;
+            let col_status: String = row.get(2)?;
+            let payload_json: String = row.get(3)?;
+            if let Some(recorded_inc) = col_inc.and_then(|v| u64::try_from(v).ok()) {
+                if recorded_inc != incarnation {
+                    continue;
+                }
+            }
+            if matches!(col_status.as_str(), "queued" | "running" | "cancelling") {
+                return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                    "nonterminal task {task_id} still active for agent {agent}"
+                )));
+            }
+            let task: TaskRecord = serde_json::from_str(&payload_json).map_err(|_| {
+                mark_ownership_unresolved(anyhow::anyhow!(
+                    "cannot prove task settlement for agent {agent}: task {task_id} payload is undecodable"
+                ))
+            })?;
+            if !is_terminal_task_status(&task.status) {
+                return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                    "nonterminal task {task_id} still active for agent {agent}"
+                )));
+            }
+        }
+    }
+
     // A bare `registration_conflict_retained` row in `deletion_resources` is
-    // NOT revocation proof on its own (#5602): only the exact root approved via
-    // `workspace_conflict_resolution` on the original job may retain the
-    // untouched conflicting `execution_root_entries` row.
-    let still_active: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM execution_root_entries r,
-            json_each(
-                CASE
-                    WHEN json_valid(r.payload_json)
-                     AND json_type(r.payload_json, '$.worktree.authorized_agent_ids') = 'array'
-                    THEN json_extract(r.payload_json, '$.worktree.authorized_agent_ids')
-                    ELSE '[]'
-                END
-            ) a
-            WHERE a.value = ?1
-              AND NOT (
-                  ?5 IS NOT NULL
-                  AND r.execution_root_id = ?5
-                  AND EXISTS(
-                      SELECT 1 FROM deletion_resources dr
-                      WHERE dr.deletion_id = ?2
-                        AND dr.incarnation = ?3
-                        AND dr.execution_root_id = r.execution_root_id
-                        AND dr.status = 'retained'
-                        AND dr.reason = ?4
-                  )
-              )
-        )
-        OR EXISTS(
-            SELECT 1 FROM workspace_occupancies
-            WHERE (holder_agent_id = ?1
-                   OR (json_valid(payload_json)
-                       AND json_extract(payload_json, '$.holder_agent_id') = ?1))
-              AND (released_at IS NULL
-                   OR (json_valid(payload_json)
-                       AND json_extract(payload_json, '$.released_at') IS NULL))
-        )
-        OR EXISTS(SELECT 1 FROM agent_states WHERE agent_id = ?1 AND
-          (json_array_length(payload_json,'$.attached_workspaces') > 0 OR
-           json_extract(payload_json,'$.active_workspace_entry') IS NOT NULL OR
-           json_extract(payload_json,'$.worktree_session') IS NOT NULL))",
-        params![
-            agent,
-            deletion_id,
-            incarnation,
-            REGISTRATION_CONFLICT_RETAINED_REASON,
-            approved_conflict_root,
-        ],
-        |row| row.get(0),
+    // NOT revocation proof on its own (#5602): only exact roots approved via
+    // `workspace_conflict_resolution(s)` on the original job may retain the
+    // untouched conflicting `execution_root_entries` rows.
+    let approved_set: BTreeSet<&str> = approved_conflict_roots.iter().copied().collect();
+    let mut res_stmt = tx.prepare(
+        "SELECT dr.execution_root_id, dr.status, dr.reason, r.payload_json
+         FROM deletion_resources dr
+         LEFT JOIN execution_root_entries r ON r.execution_root_id = dr.execution_root_id
+         WHERE dr.deletion_id = ?1 AND dr.incarnation = ?2
+         ORDER BY dr.execution_root_id",
     )?;
-    if still_active {
-        return Err(mark_ownership_unresolved(anyhow::anyhow!(
-            "workspace authorization still active for agent {agent}"
-        )));
+    let mut rows = res_stmt.query(params![deletion_id, incarnation])?;
+    while let Some(row) = rows.next()? {
+        let root_id: String = row.get(0)?;
+        let res_status: String = row.get(1)?;
+        let res_reason: Option<String> = row.get(2)?;
+        let raw_root: Option<String> = row.get(3)?;
+        let Some(raw_root) = raw_root else {
+            continue;
+        };
+        let is_approved_conflict = approved_set.contains(root_id.as_str())
+            && res_status == "retained"
+            && res_reason.as_deref() == Some(REGISTRATION_CONFLICT_RETAINED_REASON);
+        if is_approved_conflict {
+            continue;
+        }
+        let decoded = decode_execution_root_entry_payload(&raw_root).map_err(|_| {
+            mark_ownership_unresolved(anyhow::anyhow!(
+                "cannot prove revocation on handed-off root {root_id} for agent {agent}: root payload is undecodable"
+            ))
+        })?;
+        if decoded
+            .worktree
+            .as_ref()
+            .is_some_and(|w| w.authorized_agent_ids.iter().any(|a| a == agent))
+        {
+            return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                "workspace authorization still active for agent {agent} on handed-off root {root_id}"
+            )));
+        }
+    }
+
+    // Legacy v1 handoffs retain active-occupancy release verification strictly
+    // through `idx_workspace_occupancies_holder` (never scanning unrelated rows).
+    if policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION {
+        let has_active_occ: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM workspace_occupancies
+                WHERE holder_agent_id = ?1 AND released_at IS NULL
+            )",
+            [agent],
+            |row| row.get(0),
+        )?;
+        if has_active_occ {
+            return Err(mark_ownership_unresolved(anyhow::anyhow!(
+                "workspace authorization still active for agent {agent}"
+            )));
+        }
     }
     Ok(())
 }
 
-/// Evaluate all Workspace handoff candidates, occupancies, and root registrations
-/// without writing any database rows. Shared by `transfer()` and
-/// `retain_conflicting_root()` so conflict judgment stays identical across both.
+/// Evaluate target-scoped Workspace handoff candidates, bindings, tasks, and
+/// registered roots without writing any database rows and without scanning
+/// unrelated root or occupancy history (#5843).
 pub(crate) fn plan_handoff_tx(
     tx: &Transaction<'_>,
     identity: &AgentIdentityRecord,
     job: &AgentDeletionJob,
-    approved_conflict_resolution: Option<&RetainedConflictRootDecision>,
-    pending_isolation_root_id: Option<&str>,
+    policy_version: u32,
+    approved_conflict_resolutions: &[&RetainedConflictRootDecision],
+    pending_isolation_root_ids: &BTreeSet<String>,
 ) -> Result<HandoffPlan> {
+    let (plan, remaining_conflicts) = plan_handoff_collecting_conflicts_tx(
+        tx,
+        identity,
+        job,
+        policy_version,
+        approved_conflict_resolutions,
+        pending_isolation_root_ids,
+    )?;
+    if let Some(first) = remaining_conflicts.into_iter().next() {
+        return Err(mark_workspace_conflict(first.message, first.diagnostic));
+    }
+    Ok(plan)
+}
+
+/// Like [`plan_handoff_tx`], but collects all remaining resolvable root
+/// registration conflicts in Pass 3 instead of short-circuiting on the first
+/// one so sequential `retain_conflicting_root` can verify the target root and
+/// advance diagnostics to the next unresolved root (#5843).
+pub(crate) fn plan_handoff_collecting_conflicts_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+    policy_version: u32,
+    approved_conflict_resolutions: &[&RetainedConflictRootDecision],
+    pending_isolation_root_ids: &BTreeSet<String>,
+) -> Result<(HandoffPlan, Vec<RemainingRootConflict>)> {
     let agent = &job.agent_id;
     let incarnation = identity.incarnation;
+    let is_legacy_v1 = policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION;
     let mut candidates = BTreeSet::new();
+    let mut known_root_ids = BTreeSet::new();
+    let mut scoped_workspace_ids = BTreeSet::new();
     let mut active_projection_root_ids = BTreeSet::new();
     let mut active_projection_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut attached_workspaces = BTreeSet::new();
     let mut session_worktree_path: Option<PathBuf> = None;
 
+    // 1. Target current bindings and still-effective workspace grants (`agent_states` PK).
     let state = {
-        let mut stmt = tx.prepare("SELECT payload_json FROM agent_states WHERE agent_id = ?1")?;
+        let mut stmt = tx.prepare(HANDOFF_SQL_AGENT_STATE_BY_PK)?;
         let mut rows = stmt
             .query_map([agent], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -651,10 +892,13 @@ pub(crate) fn plan_handoff_tx(
         );
         for ws in &state.attached_workspaces {
             attached_workspaces.insert(ws.clone());
+            scoped_workspace_ids.insert(ws.clone());
         }
         if let Some(entry) = &state.active_workspace_entry {
             active_projection_root_ids.insert(entry.execution_root_id.clone());
             active_projection_paths.insert(entry.execution_root.clone());
+            known_root_ids.insert(entry.execution_root_id.clone());
+            scoped_workspace_ids.insert(entry.workspace_id.clone());
             if entry.projection_kind == WorkspaceProjectionKind::GitWorktreeRoot {
                 candidates.insert(entry.execution_root_id.clone());
             }
@@ -664,24 +908,176 @@ pub(crate) fn plan_handoff_tx(
         }
     }
 
-    // Scan workspace_occupancies safely without failing SQLite json_extract on
-    // corrupt JSON rows. Any undecodable or inconsistent occupancy that belongs
-    // to (or cannot be excluded from) this agent is a deterministic conflict.
+    // 2. Target-scoped tasks (`idx_tasks_owner_agent` + `idx_tasks_child_agent`).
+    //    Verifies target owns no nonterminal tasks and discovers any task-referenced
+    //    execution roots for this incarnation without scanning unrelated agents.
+    {
+        let mut owned_stmt = tx.prepare(HANDOFF_SQL_OWNED_TASKS_BY_OWNER)?;
+        let mut owned_rows = owned_stmt.query([agent])?;
+        while let Some(row) = owned_rows.next()? {
+            let task_id: String = row.get(0)?;
+            let col_inc: Option<i64> = row.get(1)?;
+            let payload_json: String = row.get(2)?;
+            if let Some(recorded_inc) = col_inc.and_then(|v| u64::try_from(v).ok()) {
+                if recorded_inc != incarnation {
+                    continue;
+                }
+            }
+            let task: TaskRecord = serde_json::from_str(&payload_json).map_err(|_| {
+                mark_workspace_conflict(
+                    format!(
+                        "workspace handoff blocked for job {} (phase workspace): task {} payload is undecodable",
+                        job.deletion_id, task_id
+                    ),
+                    WorkspaceConflictDiagnostic {
+                        conflict_type: "task_evidence_undecodable".into(),
+                        execution_root_id: None,
+                        payload_execution_root_id: None,
+                        next_step: next_step_for_unresolvable_conflict(
+                            agent,
+                            incarnation,
+                            &job.deletion_id,
+                            None,
+                        ),
+                    },
+                )
+            })?;
+            if !is_terminal_task_status(&task.status) {
+                return Err(mark_workspace_conflict(
+                    format!(
+                        "workspace handoff blocked for job {} (phase workspace): nonterminal task {} still active (status={:?})",
+                        job.deletion_id, task_id, task.status
+                    ),
+                    WorkspaceConflictDiagnostic {
+                        conflict_type: "nonterminal_task_active".into(),
+                        execution_root_id: None,
+                        payload_execution_root_id: None,
+                        next_step: next_step_for_unresolvable_conflict(
+                            agent,
+                            incarnation,
+                            &job.deletion_id,
+                            None,
+                        ),
+                    },
+                ));
+            }
+            if let Some(detail) = task.detail.as_ref() {
+                if let Some(root_id) = detail
+                    .pointer("/worktree/registration/execution_root_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        detail
+                            .get("execution_root_id")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                {
+                    known_root_ids.insert(root_id.to_owned());
+                }
+                if let Some(ws_id) = detail
+                    .pointer("/worktree/registration/workspace_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        detail
+                            .get("workspace_id")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                {
+                    scoped_workspace_ids.insert(ws_id.to_owned());
+                }
+            }
+        }
+
+        let mut child_stmt = tx.prepare(HANDOFF_SQL_CHILD_TASKS_BY_CHILD)?;
+        let mut child_rows = child_stmt.query([agent])?;
+        while let Some(row) = child_rows.next()? {
+            let task_id: String = row.get(0)?;
+            let payload_json: String = row.get(1)?;
+            let task: TaskRecord = serde_json::from_str(&payload_json).map_err(|_| {
+                mark_workspace_conflict(
+                    format!(
+                        "workspace handoff blocked for job {} (phase workspace): child-referencing task {} payload is undecodable",
+                        job.deletion_id, task_id
+                    ),
+                    WorkspaceConflictDiagnostic {
+                        conflict_type: "task_evidence_undecodable".into(),
+                        execution_root_id: None,
+                        payload_execution_root_id: None,
+                        next_step: next_step_for_unresolvable_conflict(
+                            agent,
+                            incarnation,
+                            &job.deletion_id,
+                            None,
+                        ),
+                    },
+                )
+            })?;
+            let matches_inc = task
+                .target()
+                .and_then(|t| t.incarnation)
+                .is_none_or(|t_inc| t_inc == incarnation);
+            if !matches_inc {
+                continue;
+            }
+            if let Some(detail) = task.detail.as_ref() {
+                if let Some(root_id) = detail
+                    .pointer("/worktree/registration/execution_root_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    known_root_ids.insert(root_id.to_owned());
+                }
+                if let Some(ws_id) = detail
+                    .pointer("/worktree/registration/workspace_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    scoped_workspace_ids.insert(ws_id.to_owned());
+                }
+            }
+        }
+    }
+
+    // 3. Approved/pending conflict roots and any already-recorded deletion_resources.
+    for decision in approved_conflict_resolutions {
+        known_root_ids.insert(decision.execution_root_id.clone());
+    }
+    for root_id in pending_isolation_root_ids {
+        known_root_ids.insert(root_id.clone());
+    }
+    {
+        let mut existing_res = tx.prepare(
+            "SELECT execution_root_id FROM deletion_resources
+             WHERE deletion_id = ?1 AND incarnation = ?2
+             ORDER BY execution_root_id",
+        )?;
+        for id in existing_res.query_map(params![job.deletion_id, incarnation], |r| {
+            r.get::<_, String>(0)
+        })? {
+            known_root_ids.insert(id?);
+        }
+    }
+
+    // 4. Target-indexed `workspace_occupancies` lookup (`idx_workspace_occupancies_holder`,
+    //    NEVER full-table scanning unrelated agents or decoding historical released rows in v2).
+    //
+    //    - Policy v2 (#5843): A stale or mismatched occupancy is neither an
+    //      entitlement nor a veto. Read only `holder_agent_id = ?1 AND released_at IS NULL`;
+    //      release consistent current-incarnation rows for pre-#5844 hygiene without
+    //      using occupancy to associate resources or block handoff.
+    //    - Policy v1 (legacy compatibility): Read `holder_agent_id = ?1` and preserve
+    //      legacy occupancy validation & #5597 `legacy_released_at_occupancy_ids`.
     let mut occupancies_to_release = Vec::new();
     let mut occupancy_evidence = Vec::new();
     let mut raw_occupancy_rows = Vec::new();
     let mut legacy_released_at_occupancy_ids = Vec::new();
     let mut skipped_historical_occupancy_count: u64 = 0;
-    {
+    if is_legacy_v1 {
+        let agent_home_root_id = format!("canonical_root:agent_home:{agent}");
         let mut select = tx.prepare(
             "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json
              FROM workspace_occupancies
-             WHERE holder_agent_id = ?1
-                OR NOT json_valid(payload_json)
-                OR json_extract(payload_json, '$.holder_agent_id') = ?1
+             WHERE holder_agent_id = ?1 OR execution_root_id = ?2
              ORDER BY occupancy_id",
         )?;
-        let mut rows = select.query([agent])?;
+        let mut rows = select.query(params![agent, agent_home_root_id])?;
         while let Some(row) = rows.next()? {
             let col_occ_id: String = row.get(0)?;
             let col_root_id: String = row.get(1)?;
@@ -709,6 +1105,9 @@ pub(crate) fn plan_handoff_tx(
                         },
                     )
                 })?;
+            if col_holder != *agent && occ.holder_agent_id != *agent {
+                continue;
+            }
             let released_at_match =
                 classify_occupancy_released_at(occ.released_at, col_released.as_deref());
             if occ.occupancy_id != col_occ_id
@@ -754,6 +1153,7 @@ pub(crate) fn plan_handoff_tx(
                 skipped_historical_occupancy_count += 1;
                 continue;
             }
+            known_root_ids.insert(occ.execution_root_id.clone());
             candidates.insert(occ.execution_root_id.clone());
             if occ.released_at.is_none() {
                 if occ.acquired_at < identity.created_at {
@@ -778,17 +1178,77 @@ pub(crate) fn plan_handoff_tx(
                 occupancies_to_release.push(occ);
             }
         }
+    } else {
+        // Policy v2 (#5843): only inspect active rows for this exact holder via
+        // `idx_workspace_occupancies_holder`. Historical released rows are NOT
+        // decoded, and stale/mismatched/prior-incarnation rows NEVER veto handoff
+        // or grant ownership/association.
+        let mut select = tx.prepare(HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER)?;
+        let mut rows = select.query([agent])?;
+        while let Some(row) = rows.next()? {
+            let col_occ_id: String = row.get(0)?;
+            let col_root_id: String = row.get(1)?;
+            let col_holder: String = row.get(2)?;
+            let col_acquired: String = row.get(3)?;
+            let col_released: Option<String> = row.get(4)?;
+            let payload_json: String = row.get(5)?;
+            let Ok(occ) = serde_json::from_str::<WorkspaceOccupancyRecord>(&payload_json) else {
+                skipped_historical_occupancy_count += 1;
+                continue;
+            };
+            let released_at_match =
+                classify_occupancy_released_at(occ.released_at, col_released.as_deref());
+            let consistent_current = occ.occupancy_id == col_occ_id
+                && occ.execution_root_id == col_root_id
+                && occ.holder_agent_id == *agent
+                && col_holder == *agent
+                && timestamp(occ.acquired_at) == col_acquired
+                && released_at_match.is_consistent()
+                && occ.released_at.is_none()
+                && occ.acquired_at >= identity.created_at;
+            if !consistent_current {
+                skipped_historical_occupancy_count += 1;
+                continue;
+            }
+            raw_occupancy_rows.push(RawOccupancyRow {
+                col_occ_id,
+                col_root_id,
+                col_holder,
+                col_acquired,
+                col_released,
+                payload_json,
+            });
+            occupancy_evidence.push(occ.clone());
+            occupancies_to_release.push(occ);
+        }
     }
 
-    // Pass 1: Read ALL execution_root_entries without single-column pre-filtering.
+    // If a legacy `worktree_session` path is present while `scoped_workspace_ids`
+    // is empty, check the small `workspace_entries` registry to include its workspace.
+    if let Some(session_path) = session_worktree_path.as_ref() {
+        if scoped_workspace_ids.is_empty() {
+            for ws in workspace_entries_on(tx)? {
+                if session_path.starts_with(&ws.workspace_anchor)
+                    || ws
+                        .workspace_anchor
+                        .parent()
+                        .is_some_and(|p| session_path.starts_with(p))
+                {
+                    scoped_workspace_ids.insert(ws.workspace_id);
+                }
+            }
+        }
+    }
+
+    // 5. Pass 1 (Target-Scoped Indexed Lookup — ZERO full-table scan of
+    //    `execution_root_entries`!): query ONLY by Primary Key (`known_root_ids`)
+    //    and `idx_execution_root_entries_workspace` (`scoped_workspace_ids`).
     let raw_rows = {
-        let mut select = tx.prepare(
-            "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
-             FROM execution_root_entries
-             ORDER BY execution_root_id",
-        )?;
-        let rows = select
-            .query_map([], |r| {
+        let mut by_id: BTreeMap<String, RawRootRow> = BTreeMap::new();
+        if !known_root_ids.is_empty() {
+            let ids_json = serde_json::to_string(&known_root_ids)?;
+            let mut select = tx.prepare(HANDOFF_SQL_ROOTS_BY_PK_SET)?;
+            let rows = select.query_map([ids_json], |r| {
                 Ok(RawRootRow {
                     col_id: r.get(0)?,
                     col_workspace_id: r.get(1)?,
@@ -797,9 +1257,31 @@ pub(crate) fn plan_handoff_tx(
                     col_removed_at: r.get(4)?,
                     payload_json: r.get(5)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
+            })?;
+            for row in rows {
+                let raw = row?;
+                by_id.insert(raw.col_id.clone(), raw);
+            }
+        }
+        if !scoped_workspace_ids.is_empty() {
+            let ws_json = serde_json::to_string(&scoped_workspace_ids)?;
+            let mut select = tx.prepare(HANDOFF_SQL_ROOTS_BY_WORKSPACE_SET)?;
+            let rows = select.query_map([ws_json], |r| {
+                Ok(RawRootRow {
+                    col_id: r.get(0)?,
+                    col_workspace_id: r.get(1)?,
+                    col_path: r.get(2)?,
+                    col_root_kind: r.get(3)?,
+                    col_removed_at: r.get(4)?,
+                    payload_json: r.get(5)?,
+                })
+            })?;
+            for row in rows {
+                let raw = row?;
+                by_id.entry(raw.col_id.clone()).or_insert(raw);
+            }
+        }
+        by_id.into_values().collect::<Vec<_>>()
     };
 
     let mut decoded_rows: Vec<DecodedRootCandidate> = Vec::with_capacity(raw_rows.len());
@@ -838,20 +1320,24 @@ pub(crate) fn plan_handoff_tx(
     }
 
     // Pass 2: Fixpoint association expansion across column ID, payload ID
-    // (including cross-references), registrar & incarnation, authorization,
-    // active projections, occupancies (including current-incarnation released
-    // occupancies), session path, and candidate set.
+    // (including cross-references), registrar & incarnation (kept separate from
+    // historical `authorized_agent_ids`), active projections, session path, and
+    // candidate set. Historical `authorized_agent_ids` alone does NOT grant
+    // access or associate an unrelated peer root (#5843).
     let mut associated_ids: BTreeSet<String> = candidates
         .iter()
         .chain(active_projection_root_ids.iter())
-        .chain(
-            occupancy_evidence
-                .iter()
-                .filter(|occ| occ.acquired_at >= identity.created_at)
-                .map(|occ| &occ.execution_root_id),
-        )
+        .chain(known_root_ids.iter())
         .cloned()
         .collect();
+    if is_legacy_v1 {
+        for occ in occupancy_evidence
+            .iter()
+            .filter(|occ| occ.acquired_at >= identity.created_at)
+        {
+            associated_ids.insert(occ.execution_root_id.clone());
+        }
+    }
     loop {
         let mut changed = false;
         for row in &mut decoded_rows {
@@ -868,12 +1354,13 @@ pub(crate) fn plan_handoff_tx(
                 *session_path == row.root.filesystem_path
                     || session_path.to_str() == Some(row.raw.col_path.as_str())
             });
-            let by_worktree = row.root.worktree.as_ref().is_some_and(|tree| {
+            // Check `registered_by_agent_id` + `registered_by_incarnation`
+            // separately from historical `authorized_agent_ids` (#5843).
+            let by_registrar = row.root.worktree.as_ref().is_some_and(|tree| {
                 let registrar = tree.registered_by_agent_id.as_deref() == Some(agent);
                 let owner = registrar && tree.registered_by_incarnation == Some(incarnation);
                 let legacy_registrar = registrar && tree.registered_by_incarnation.is_none();
-                let authorized = tree.authorized_agent_ids.iter().any(|a| a == agent);
-                authorized || owner || legacy_registrar
+                owner || legacy_registrar
             });
             let by_non_worktree_attachment = row.root.root_kind
                 != WorkspaceProjectionKind::GitWorktreeRoot
@@ -882,7 +1369,7 @@ pub(crate) fn plan_handoff_tx(
             if by_id
                 || by_active_path
                 || by_session_path
-                || by_worktree
+                || by_registrar
                 || by_non_worktree_attachment
             {
                 row.associated = true;
@@ -898,7 +1385,9 @@ pub(crate) fn plan_handoff_tx(
 
     // Pass 3: Decide on every inconsistent row BEFORE mutating any state.
     let mut healthy_rows = Vec::new();
-    let mut isolated_conflict_row = None;
+    let mut isolated_conflict_rows = Vec::new();
+    let mut matched_approved_ids = BTreeSet::new();
+    let mut remaining_conflicts = Vec::new();
     let mut skipped_unrelated_root_count: u64 = 0;
     for mut row in decoded_rows {
         if !row.inconsistent() {
@@ -936,43 +1425,44 @@ pub(crate) fn plan_handoff_tx(
         };
         let payload_root_id = row.id_mismatch.then(|| row.root.execution_root_id.clone());
 
-        if let Some(target_root_id) = pending_isolation_root_id {
-            if target_root_id == row.raw.col_id {
-                isolated_conflict_row = Some(row);
+        if pending_isolation_root_ids.contains(&row.raw.col_id) {
+            isolated_conflict_rows.push(row);
+            continue;
+        }
+        if let Some(decision) = approved_conflict_resolutions
+            .iter()
+            .copied()
+            .find(|d| d.execution_root_id == row.raw.col_id)
+        {
+            let live_digest = conflict_evidence_digest(
+                identity,
+                job,
+                decision.stopped_at,
+                &row.raw,
+                &occupancy_evidence,
+            )?;
+            if decision.incarnation == incarnation && live_digest == decision.evidence_sha256 {
+                matched_approved_ids.insert(decision.execution_root_id.clone());
+                isolated_conflict_rows.push(row);
                 continue;
             }
-        }
-        if let Some(decision) = approved_conflict_resolution {
-            if decision.execution_root_id == row.raw.col_id {
-                let live_digest = conflict_evidence_digest(
-                    identity,
-                    job,
-                    decision.stopped_at,
-                    &row.raw,
-                    &occupancy_evidence,
-                )?;
-                if decision.incarnation == incarnation && live_digest == decision.evidence_sha256 {
-                    isolated_conflict_row = Some(row);
-                    continue;
-                }
-                return Err(mark_workspace_conflict(
-                    format!(
-                        "workspace handoff blocked for job {} (phase workspace, root {}): retained-conflict resolution evidence changed before consumption",
-                        job.deletion_id, row.raw.col_id
+            return Err(mark_workspace_conflict(
+                format!(
+                    "workspace handoff blocked for job {} (phase workspace, root {}): retained-conflict resolution evidence changed before consumption",
+                    job.deletion_id, row.raw.col_id
+                ),
+                WorkspaceConflictDiagnostic {
+                    conflict_type: "conflict_resolution_evidence_changed".into(),
+                    execution_root_id: Some(row.raw.col_id.clone()),
+                    payload_execution_root_id: payload_root_id,
+                    next_step: next_step_for_resolvable_conflict(
+                        agent,
+                        incarnation,
+                        &job.deletion_id,
+                        &row.raw.col_id,
                     ),
-                    WorkspaceConflictDiagnostic {
-                        conflict_type: "conflict_resolution_evidence_changed".into(),
-                        execution_root_id: Some(row.raw.col_id.clone()),
-                        payload_execution_root_id: payload_root_id,
-                        next_step: next_step_for_resolvable_conflict(
-                            agent,
-                            incarnation,
-                            &job.deletion_id,
-                            &row.raw.col_id,
-                        ),
-                    },
-                ));
-            }
+                },
+            ));
         }
 
         let next_step = next_step_for_resolvable_conflict(
@@ -981,22 +1471,22 @@ pub(crate) fn plan_handoff_tx(
             &job.deletion_id,
             &row.raw.col_id,
         );
-        return Err(mark_workspace_conflict(
-            format!(
+        remaining_conflicts.push(RemainingRootConflict {
+            message: format!(
                 "workspace handoff blocked for job {} (phase workspace, root {}): inconsistent root registration ({conflict_type})",
                 job.deletion_id, row.raw.col_id
             ),
-            WorkspaceConflictDiagnostic {
+            diagnostic: WorkspaceConflictDiagnostic {
                 conflict_type,
                 execution_root_id: Some(row.raw.col_id.clone()),
                 payload_execution_root_id: payload_root_id,
                 next_step,
             },
-        ));
+        });
     }
 
-    if let Some(decision) = approved_conflict_resolution {
-        if isolated_conflict_row.is_none() {
+    for decision in approved_conflict_resolutions {
+        if !matched_approved_ids.contains(&decision.execution_root_id) {
             return Err(mark_workspace_conflict(
                 format!(
                     "workspace handoff blocked for job {} (phase workspace, root {}): approved conflict registration disappeared or changed before consumption",
@@ -1017,18 +1507,21 @@ pub(crate) fn plan_handoff_tx(
         }
     }
 
-    Ok(HandoffPlan {
-        state,
-        candidates,
-        occupancies_to_release,
-        occupancy_evidence,
-        raw_occupancy_rows,
-        legacy_released_at_occupancy_ids,
-        skipped_historical_occupancy_count,
-        skipped_unrelated_root_count,
-        healthy_rows,
-        isolated_conflict_row,
-    })
+    Ok((
+        HandoffPlan {
+            state,
+            candidates,
+            occupancies_to_release,
+            occupancy_evidence,
+            raw_occupancy_rows,
+            legacy_released_at_occupancy_ids,
+            skipped_historical_occupancy_count,
+            skipped_unrelated_root_count,
+            healthy_rows,
+            isolated_conflict_rows,
+        },
+        remaining_conflicts,
+    ))
 }
 
 fn confirmed_stale_tombstone_tx(
@@ -1125,12 +1618,13 @@ fn validate_post_commit_handoff_tx(
             job.deletion_id
         )));
     }
-    if let Some(receipt) = &job.workspace_conflict_resolution {
+    for receipt in job.workspace_conflict_resolutions_iter() {
         if receipt.invalidated_at.is_none() {
             if receipt.incarnation != policy.incarnation || receipt.consumed_at.is_none() {
                 return Err(mark_ownership_unresolved(anyhow::anyhow!(
-                    "workspace handoff marker contradiction for job {}: handed_off_at is set but workspace_conflict_resolution receipt is unconsumed or mismatched",
-                    job.deletion_id
+                    "workspace handoff marker contradiction for job {}: handed_off_at is set but workspace_conflict_resolution receipt for {} is unconsumed or mismatched",
+                    job.deletion_id,
+                    receipt.execution_root_id
                 )));
             }
             let retained_exists: bool = tx.query_row(
@@ -1169,13 +1663,14 @@ fn validate_post_commit_handoff_tx(
             )));
         }
     }
-    let approved_conflict_root = approved_conflict_root_for_job(job, policy.incarnation);
+    let approved_conflict_roots = approved_conflict_roots_for_job(job, policy.incarnation);
     assert_revoked_for_deletion(
         tx,
         &job.agent_id,
         &job.deletion_id,
         policy.incarnation,
-        approved_conflict_root,
+        policy.policy_version,
+        &approved_conflict_roots,
     )?;
     Ok(())
 }
@@ -1195,7 +1690,16 @@ pub(crate) fn transfer_fixture(db: &RuntimeDb, job: &AgentDeletionJob) -> Result
 ///
 /// `HandoffOutcome::Unversioned` means an unversioned checkpoint; only that
 /// case uses the legacy worker.
+#[allow(dead_code)]
 pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<HandoffOutcome> {
+    transfer_with_live_executions(db, job, &[])
+}
+
+pub(crate) fn transfer_with_live_executions(
+    db: &RuntimeDb,
+    job: &AgentDeletionJob,
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<HandoffOutcome> {
     db.transaction(|tx| {
         let Some(policy) = policy_tx(tx, job)? else {
             return Ok(HandoffOutcome::Unversioned);
@@ -1223,15 +1727,37 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
         assert_execution_settled_tx(tx, agent)?;
         let mut foreign_workspace = false;
         if let Some(audit) = &job.force_delete_audit {
-            for root in &audit.disposition_summary.external_root_ids {
-                if tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workspace_occupancies
-                     WHERE execution_root_id=?1 AND holder_agent_id<>?2 AND released_at IS NULL)",
-                    params![root, agent],
-                    |row| row.get::<_, bool>(0),
-                )? {
-                    foreign_workspace = true;
-                    break;
+            for root_id in &audit.disposition_summary.external_root_ids {
+                if let Some(root) =
+                    crate::runtime_db::ExecutionRootEntryRepository::get_on(tx, root_id)?
+                {
+                    let peer_authorized = root.worktree.as_ref().is_some_and(|w| {
+                        w.authorized_agent_ids.iter().any(|a| a != agent)
+                    });
+                    let peer_active_occ: bool = tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM workspace_occupancies
+                            WHERE execution_root_id = ?1
+                              AND released_at IS NULL
+                              AND holder_agent_id != ?2
+                        )",
+                        params![root_id, agent],
+                        |r| r.get(0),
+                    )?;
+                    if peer_authorized || peer_active_occ {
+                        foreign_workspace = true;
+                        break;
+                    }
+                    let usage = query_workspace_usage_on(
+                        tx,
+                        &WorkspaceUsageQuery::for_workspace(&root.workspace_id)
+                            .with_execution_root(&root.execution_root_id),
+                        live_executions,
+                    )?;
+                    if usage.has_other_holders(agent, Some(incarnation)) || !usage.is_complete() {
+                        foreign_workspace = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1254,10 +1780,10 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             });
         }
 
-        let active_resolution = job
-            .workspace_conflict_resolution
-            .as_ref()
-            .filter(|r| r.consumed_at.is_none() && r.invalidated_at.is_none());
+        let active_resolutions: Vec<&RetainedConflictRootDecision> = job
+            .workspace_conflict_resolutions_iter()
+            .filter(|r| r.consumed_at.is_none() && r.invalidated_at.is_none())
+            .collect();
         let active_reverify = job
             .workspace_reverify
             .as_ref()
@@ -1267,11 +1793,18 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             .as_ref()
             .filter(|r| r.consumed_at.is_none() && r.invalidated_at.is_none());
 
-        let mut plan = plan_handoff_tx(tx, &identity, job, active_resolution, None)?;
+        let empty_pending = BTreeSet::new();
+        let mut plan = plan_handoff_tx(
+            tx,
+            &identity,
+            job,
+            policy.policy_version,
+            &active_resolutions,
+            &empty_pending,
+        )?;
         if let Some(decision) = active_reverify {
             let live_digest = reverify_evidence_digest(&identity, job, decision.stopped_at, &plan)?;
             if decision.incarnation != incarnation
-                || plan.legacy_released_at_occupancy_ids.is_empty()
                 || plan.legacy_released_at_occupancy_ids != decision.legacy_occupancy_ids
                 || live_digest != decision.evidence_sha256
             {
@@ -1337,13 +1870,13 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             crate::runtime_db::evidence::upsert_workspace_occupancy_tx(tx, occ)?;
         }
 
-        // Preserve any isolated conflicting registration untouched in
-        // execution_root_entries and record it as a non-retryable retained
+        // Preserve every isolated conflicting registration untouched in
+        // execution_root_entries and record each as a non-retryable retained
         // resource so it is never misclassified as `registration_missing` and
         // never removed from Git or disk.
         let mut isolated_root_ids = BTreeMap::new();
         let mut handed_off_resource_count: u64 = 0;
-        if let Some(isolated) = &plan.isolated_conflict_row {
+        for isolated in &plan.isolated_conflict_rows {
             plan.candidates.remove(&isolated.raw.col_id);
             plan.candidates.remove(&isolated.root.execution_root_id);
             isolated_root_ids.insert(isolated.raw.col_id.clone(), isolated.conflict_type());
@@ -1364,13 +1897,31 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             handed_off_resource_count += 1;
         }
 
+        // Count active (non-removed) roots per filesystem path so multi-candidate
+        // paths are recorded for inspection without claiming a checkout by path (#5843).
+        let mut active_path_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        for entry in &plan.healthy_rows {
+            if !entry.raw.col_removed() {
+                *active_path_counts
+                    .entry(entry.root.filesystem_path.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+
         for entry in plan.healthy_rows {
             let removed = entry.raw.col_removed();
             let id = entry.raw.col_id;
             let mut root = entry.root;
-            // Historical occupancies released before `job.created_at` participate
-            // in Pass 2/3 conflict provenance (`entry.associated`), but must NOT
-            // add healthy cleanup targets here (#5597).
+            let multi_candidate_path = !removed
+                && active_path_counts
+                    .get(&root.filesystem_path)
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+            // Separate `registered_by_agent_id` + incarnation ownership from
+            // historical `authorized_agent_ids`: a historical list hit alone
+            // never proves ownership or associates a non-owned peer root into
+            // `deletion_resources` (#5843).
             let mut associated = plan.candidates.remove(&id)
                 || plan
                     .state
@@ -1382,13 +1933,20 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             if let Some(tree) = &mut root.worktree {
                 let registrar = tree.registered_by_agent_id.as_ref() == Some(agent);
                 let owner = registrar && tree.registered_by_incarnation == Some(incarnation);
+                let legacy_registrar = registrar && tree.registered_by_incarnation.is_none();
                 let authorized = tree.authorized_agent_ids.contains(agent);
-                associated |=
-                    authorized || owner || (registrar && tree.registered_by_incarnation.is_none());
-                if authorized {
+                associated |= owner || legacy_registrar;
+                // Only prune target's entry from `authorized_agent_ids` on roots
+                // already associated with this target's scoped handoff; leave
+                // unrelated/shared peer registrations untouched.
+                let prune_authorized = authorized && associated;
+                if prune_authorized {
                     tree.authorized_agent_ids.retain(|a| a != agent);
                 }
-                if owner
+                if multi_candidate_path {
+                    reason = Some("registration_changed");
+                    evidence_basis = "multiple_candidate_registrations_for_path";
+                } else if owner
                     && tree.provenance == WorktreeProvenance::RuntimeCreated
                     && tree.generation.is_some()
                 {
@@ -1399,13 +1957,28 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                         reason = Some("shared");
                         evidence_basis = "shared_with_other_authorized_holders";
                     } else {
-                        reason = None;
-                        evidence_basis = "owned_runtime_worktree_pending_reclaim";
+                        let usage = query_workspace_usage_on(
+                            tx,
+                            &WorkspaceUsageQuery::for_workspace(&root.workspace_id)
+                                .with_execution_root(&id),
+                            live_executions,
+                        )?;
+                        if usage.has_other_holders(agent, Some(incarnation)) || !usage.is_complete()
+                        {
+                            reason = Some("shared");
+                            evidence_basis = "shared_with_other_active_holders";
+                        } else {
+                            reason = None;
+                            evidence_basis = "owned_runtime_worktree_pending_reclaim";
+                        }
                     }
                 }
-                if authorized || entry.tombstone_payload_repair {
+                if prune_authorized || entry.tombstone_payload_repair {
                     holon_storage::evidence::upsert_execution_root_entry_unchecked_tx(tx, &root)?;
                 }
+            } else if multi_candidate_path {
+                reason = Some("registration_changed");
+                evidence_basis = "multiple_candidate_registrations_for_path";
             }
             if entry.tombstone_payload_repair && root.worktree.is_none() {
                 holon_storage::evidence::upsert_execution_root_entry_unchecked_tx(tx, &root)?;
@@ -1415,19 +1988,31 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                     reason = Some("task_retained");
                     evidence_basis = "task_retained_for_review";
                 }
+                let resource_status = if multi_candidate_path {
+                    "retained"
+                } else {
+                    "pending"
+                };
                 tx.execute(
                     "INSERT INTO deletion_resources(deletion_id,incarnation,execution_root_id,
                         registration_hash,generation_token,status,reason,evidence_basis,updated_at)
-                     VALUES (?1,?2,?3,?4,?5,'pending',?6,?7,?8)",
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     params![
                         job.deletion_id,
                         incarnation,
                         id,
-                        registration_hash(&root)?,
-                        root.worktree
-                            .as_ref()
-                            .and_then(|w| w.generation.as_ref())
-                            .map(|g| &g.token),
+                        (!multi_candidate_path)
+                            .then(|| registration_hash(&root))
+                            .transpose()?,
+                        (!multi_candidate_path)
+                            .then(|| {
+                                root.worktree
+                                    .as_ref()
+                                    .and_then(|w| w.generation.as_ref())
+                                    .map(|g| g.token.as_str())
+                            })
+                            .flatten(),
+                        resource_status,
                         reason,
                         evidence_basis,
                         timestamp(now)
@@ -1477,7 +2062,7 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             ),
         )?;
 
-        let record_conflict_consumed = !isolated_root_ids.is_empty() && active_resolution.is_some();
+        let record_conflict_consumed = !isolated_root_ids.is_empty() && !active_resolutions.is_empty();
         let record_reverify_consumed = active_reverify.is_some();
         let record_policy_migration_consumed = active_policy_migration.is_some();
         let mut updated_job_after_consumption = job.clone();
@@ -1487,11 +2072,7 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                 || record_policy_migration_consumed
             {
                 if record_conflict_consumed {
-                    if let Some(receipt) =
-                        &mut updated_job_after_consumption.workspace_conflict_resolution
-                    {
-                        receipt.consumed_at = Some(now);
-                    }
+                    updated_job_after_consumption.mark_unconsumed_conflict_resolutions_consumed(now);
                 }
                 if record_reverify_consumed {
                     if let Some(receipt) = &mut updated_job_after_consumption.workspace_reverify {
@@ -1526,14 +2107,15 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                 (None, None, None)
             };
 
-        let approved_conflict_root =
-            approved_conflict_root_for_job(&updated_job_after_consumption, incarnation);
+        let approved_conflict_roots =
+            approved_conflict_roots_for_job(&updated_job_after_consumption, incarnation);
         assert_revoked_for_deletion(
             tx,
             agent,
             &job.deletion_id,
             incarnation,
-            approved_conflict_root,
+            policy.policy_version,
+            &approved_conflict_roots,
         )?;
 
         // Mark `handed_off_at` LAST in the transaction after revocation,

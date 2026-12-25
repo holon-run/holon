@@ -23,6 +23,7 @@ use super::{
     },
     RuntimeDb,
 };
+use crate::runtime::workspace::{WorkspaceExecutionObservation, WorkspaceExecutionState};
 use crate::types::{
     AgentDeletionJob, AgentDeletionMode, AgentDeletionPhase, AgentDeletionRepairAudit,
     AgentDeletionRepairBeforeAfter, AgentDeletionRepairNextAction, AgentDeletionRepairRequest,
@@ -158,6 +159,7 @@ fn evidence_hash(
     runtime_present: bool,
     target_phase: Option<AgentDeletionPhase>,
     proven_legacy_audits: &[ProvenLegacyRepairAudit],
+    live_execution_blockers: &[String],
 ) -> String {
     let job_part = match job {
         Some(job) => format!(
@@ -182,10 +184,45 @@ fn evidence_hash(
         } else {
             String::new()
         };
+    let live_exec_suffix = if live_execution_blockers.is_empty() {
+        String::new()
+    } else {
+        format!("|live_exec={}", live_execution_blockers.join(","))
+    };
     sha256_hex(&format!(
-        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}{recovery_suffix}",
+        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}{recovery_suffix}{live_exec_suffix}",
         identity.incarnation, identity.revision, identity.status
     ))
+}
+
+fn live_execution_blockers_for_target(
+    live_executions: &[WorkspaceExecutionObservation],
+    agent_id: &str,
+    incarnation: u64,
+) -> (Vec<String>, Vec<String>) {
+    let mut blockers = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    for obs in live_executions {
+        if obs.holder_agent_id != agent_id || obs.state == WorkspaceExecutionState::Exited {
+            continue;
+        }
+        if obs
+            .holder_incarnation
+            .is_some_and(|recorded| recorded != incarnation)
+        {
+            continue;
+        }
+        if obs.state == WorkspaceExecutionState::ExitUnknown || obs.holder_incarnation.is_none() {
+            blockers.insert("execution_exit_unknown".to_owned());
+        } else {
+            blockers.insert("live_execution_active".to_owned());
+        }
+        missing.insert(format!("execution_exit_proof:{}", obs.execution_id));
+    }
+    (
+        blockers.into_iter().collect(),
+        missing.into_iter().collect(),
+    )
 }
 
 #[derive(Clone)]
@@ -552,6 +589,8 @@ struct RepairFacts {
     proof: CleanupProofRead,
     workspace_unsettled: bool,
     proof_blockers: Vec<String>,
+    live_execution_blockers: Vec<String>,
+    live_execution_missing_evidence: Vec<String>,
     target_phase: Option<AgentDeletionPhase>,
     proven_legacy_audits: Vec<ProvenLegacyRepairAudit>,
     post_purge_verified: bool,
@@ -607,6 +646,7 @@ fn is_irreversible_cleanup_started_tx(
     Ok((irreversible, proof))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_facts_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -616,6 +656,7 @@ fn finish_facts_tx(
     irreversible: bool,
     proof: CleanupProofRead,
     runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<RepairFacts> {
     let projection_present = scalar_tx(
         tx,
@@ -625,6 +666,8 @@ fn finish_facts_tx(
     let workspace_unsettled = workspace_handoff_unsettled_tx(tx, &identity, job.as_ref(), &proof)?;
     let assessment =
         assess_cleanup_proof_tx(tx, &identity, job.as_ref(), &proof, workspace_unsettled)?;
+    let (live_execution_blockers, live_execution_missing_evidence) =
+        live_execution_blockers_for_target(live_executions, agent_id, identity.incarnation);
     let job_revision = job.as_ref().map(job_revision).unwrap_or(0);
     let hash = evidence_hash(
         agent_id,
@@ -636,6 +679,7 @@ fn finish_facts_tx(
         runtime_present,
         assessment.target_phase,
         &assessment.proven_legacy_audits,
+        &live_execution_blockers,
     );
     Ok(RepairFacts {
         identity,
@@ -649,6 +693,8 @@ fn finish_facts_tx(
         proof,
         workspace_unsettled,
         proof_blockers: assessment.blockers,
+        live_execution_blockers,
+        live_execution_missing_evidence,
         target_phase: assessment.target_phase,
         proven_legacy_audits: assessment.proven_legacy_audits,
         post_purge_verified: assessment.post_purge_verified,
@@ -659,6 +705,7 @@ fn collect_facts_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<Option<RepairFacts>> {
     let Some(identity) = identity_tx(tx, agent_id)? else {
         return Ok(None);
@@ -678,6 +725,7 @@ fn collect_facts_tx(
         irreversible,
         proof,
         runtime_present,
+        live_executions,
     )?))
 }
 
@@ -714,7 +762,22 @@ fn workspace_handoff_unsettled_tx(
     if let Some((row_agent, row_incarnation, handed_off_at)) = handoff_row {
         let matches_identity = row_agent == identity.agent_id
             && u64::try_from(row_incarnation).ok() == Some(identity.incarnation);
-        return Ok(!matches_identity || handed_off_at.is_none());
+        if !matches_identity || handed_off_at.is_none() {
+            return Ok(true);
+        }
+        // Reuse an existing handoff only after verifying effective revocation (#5843).
+        if matches!(
+            identity.status,
+            AgentRegistryStatus::Deleting | AgentRegistryStatus::Deleted
+        ) && !same_incarnation_purged
+        {
+            let revoked =
+                super::agent_deletion_cleanup::handoff::verify_existing_handoff_revoked_tx(
+                    tx, identity, job,
+                )?;
+            return Ok(!revoked);
+        }
+        return Ok(false);
     }
     if job.phase > AgentDeletionPhase::Workspace || same_incarnation_purged {
         // Unversioned job past Workspace (or with a current same-incarnation
@@ -777,6 +840,8 @@ fn blockers_and_missing_evidence_tx(
     if facts.job.is_none() {
         blockers.push("deletion_job_missing".to_owned());
     }
+    blockers.extend(facts.live_execution_blockers.iter().cloned());
+    missing_evidence.extend(facts.live_execution_missing_evidence.iter().cloned());
     blockers.extend(facts.proof_blockers.iter().cloned());
     let _ = &facts.proof;
     if facts.identity.status == AgentRegistryStatus::Deleted {
@@ -881,8 +946,9 @@ fn build_diagnostic_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<Option<(AgentHistoryLimboDiagnostic, RepairFacts)>> {
-    let Some(facts) = collect_facts_tx(tx, agent_id, runtime_present)? else {
+    let Some(facts) = collect_facts_tx(tx, agent_id, runtime_present, live_executions)? else {
         return Ok(None);
     };
     build_diagnostic_from_facts_tx(tx, agent_id, runtime_present, facts)
@@ -1052,6 +1118,7 @@ fn evaluate_history_limbo_with_preloaded_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
     identity: AgentIdentityRecord,
     job: Option<AgentDeletionJob>,
     relations_present: bool,
@@ -1078,6 +1145,7 @@ fn evaluate_history_limbo_with_preloaded_tx(
         irreversible,
         proof,
         runtime_present,
+        live_executions,
     )?;
     let Some((diagnostic, facts)) =
         build_diagnostic_from_facts_tx(tx, agent_id, runtime_present, facts)?
@@ -1094,10 +1162,24 @@ fn evaluate_history_limbo_with_preloaded_tx(
     Ok(is_active_limbo.then_some(diagnostic))
 }
 
+#[allow(dead_code)]
 pub(crate) fn detail_deletion_and_limbo_snapshot(
     db: &RuntimeDb,
     agent_id: &str,
     runtime_present: bool,
+) -> Result<(
+    Option<AgentDeletionJob>,
+    Option<AgentHistoryLimboDiagnostic>,
+    Option<crate::types::AgentCanonicalRelationsProjection>,
+)> {
+    detail_deletion_and_limbo_snapshot_with_live_executions(db, agent_id, runtime_present, &[])
+}
+
+pub(crate) fn detail_deletion_and_limbo_snapshot_with_live_executions(
+    db: &RuntimeDb,
+    agent_id: &str,
+    runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<(
     Option<AgentDeletionJob>,
     Option<AgentHistoryLimboDiagnostic>,
@@ -1115,6 +1197,7 @@ pub(crate) fn detail_deletion_and_limbo_snapshot(
                 tx,
                 agent_id,
                 runtime_present,
+                live_executions,
                 identity,
                 job.clone(),
                 relations_present,
@@ -1146,6 +1229,7 @@ pub(crate) fn history_limbo_diagnostic(
             tx,
             agent_id,
             runtime_present,
+            &[],
             identity,
             job,
             relations_present,
@@ -1153,10 +1237,20 @@ pub(crate) fn history_limbo_diagnostic(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_deletion_repair(
     db: &RuntimeDb,
     agent_id: &str,
     runtime_present: bool,
+) -> Result<Option<AgentDeletionRepairResponse>> {
+    inspect_deletion_repair_with_live_executions(db, agent_id, runtime_present, &[])
+}
+
+pub(crate) fn inspect_deletion_repair_with_live_executions(
+    db: &RuntimeDb,
+    agent_id: &str,
+    runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<Option<AgentDeletionRepairResponse>> {
     read_deferred_tx(db, |tx| {
         let Some(identity) = identity_tx(tx, agent_id)? else {
@@ -1184,6 +1278,7 @@ pub(crate) fn inspect_deletion_repair(
             irreversible,
             proof,
             runtime_present,
+            live_executions,
         )?;
         let Some((diagnostic, _)) =
             build_diagnostic_from_facts_tx(tx, agent_id, runtime_present, facts)?
@@ -1381,11 +1476,30 @@ fn validate_evidence(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn apply_deletion_repair(
     db: &RuntimeDb,
     agent_id: &str,
     operator: &str,
     runtime_present: bool,
+    request: &AgentDeletionRepairRequest,
+) -> Result<AgentDeletionRepairResponse> {
+    apply_deletion_repair_with_live_executions(
+        db,
+        agent_id,
+        operator,
+        runtime_present,
+        &[],
+        request,
+    )
+}
+
+pub(crate) fn apply_deletion_repair_with_live_executions(
+    db: &RuntimeDb,
+    agent_id: &str,
+    operator: &str,
+    runtime_present: bool,
+    live_executions: &[WorkspaceExecutionObservation],
     request: &AgentDeletionRepairRequest,
 ) -> Result<AgentDeletionRepairResponse> {
     db.transaction(|tx| {
@@ -1427,7 +1541,7 @@ pub(crate) fn apply_deletion_repair(
             }
         }
         let Some((mut diagnostic, facts)) =
-            build_diagnostic_tx(tx, agent_id, runtime_present)?
+            build_diagnostic_tx(tx, agent_id, runtime_present, live_executions)?
         else {
             return Err(DeletionRepairError::NotFound {
                 agent_id: agent_id.to_owned(),

@@ -1334,6 +1334,19 @@ async fn deletion_handoff_rolls_back_and_restart_only_reconciles_old_intents() -
         }
         db.execution_root_entries().upsert(&root)?;
         if name == "sole-occupancy" {
+            let mut state = db.agent_states().latest(agent)?.unwrap();
+            state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
+                workspace_id: root.workspace_id.clone(),
+                workspace_anchor: repo.clone(),
+                execution_root_id: root.execution_root_id.clone(),
+                execution_root: root.filesystem_path.clone(),
+                projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+                access_mode: WorkspaceAccessMode::ExclusiveWrite,
+                cwd: root.filesystem_path.clone(),
+                occupancy_id: Some("only".into()),
+                projection_metadata: None,
+            });
+            db.agent_states().upsert_for_fixture(&state)?;
             db.workspace_occupancies().upsert(&crate::types::WorkspaceOccupancyRecord {
                 occupancy_id: "only".into(),
                 execution_root_id: root.execution_root_id,

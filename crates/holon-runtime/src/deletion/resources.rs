@@ -518,15 +518,15 @@ impl Attempt {
         {
             return Err("task_retained".into());
         }
-        roots
-            .check_worktree_retirable(&root)
+        let live_executions = host.live_execution_observations();
+        db.transaction(|tx| handoff::assert_unused(tx, &root, &live_executions))
             .map_err(|_| "in_use")?;
         if !self.intent {
             verify(&workspace, &root)?;
             // The intent is scoped to this immutable registration, attempt
             // and generation. Admission reads this same row, never a path.
             db.transaction(|tx| {
-                handoff::assert_unused(tx, &root)?;
+                handoff::assert_unused(tx, &root, &live_executions)?;
                 ensure!(
                     tx.execute(
                         "UPDATE deletion_resources SET intent_at=?5,updated_at=?5,version=version+1
@@ -550,7 +550,8 @@ impl Attempt {
             })
             .map_err(|_| "in_use")?;
             verify(&workspace, &root)?;
-            db.transaction(|tx| handoff::assert_unused(tx, &root))
+            let live_after_intent = host.live_execution_observations();
+            db.transaction(|tx| handoff::assert_unused(tx, &root, &live_after_intent))
                 .map_err(|_| "in_use")?;
             let path = root
                 .filesystem_path
@@ -576,6 +577,7 @@ impl Attempt {
                     // tree (including submodules). Only when all remain intact
                     // do we roll back `intent_at` at settlement and classify
                     // as retryable `git_failed`.
+                    let live_post_fail = host.live_execution_observations();
                     let registration_intact =
                         roots.get(&self.root).ok().flatten().is_some_and(|latest| {
                             latest.removed_at.is_none()
@@ -585,7 +587,11 @@ impl Attempt {
                                     tree.authorized_agent_ids.is_empty()
                                         && tree.removal_intent.is_none()
                                 })
-                                && roots.check_worktree_retirable(&latest).is_ok()
+                                && db
+                                    .transaction(|tx| {
+                                        handoff::assert_unused(tx, &latest, &live_post_fail)
+                                    })
+                                    .is_ok()
                                 && verify(&workspace, &latest).is_ok()
                         });
                     if registration_intact {

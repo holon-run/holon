@@ -457,32 +457,50 @@ fn collect_agent_facts_tx(
             external_roots.insert(id?);
         }
     }
+    // Discover target-scoped external worktree roots via indexed lookups only
+    // (`PK(execution_root_id)` + `idx_execution_root_entries_workspace`), never
+    // full-table scanning unrelated `execution_root_entries` or associating
+    // roots solely from historical `authorized_agent_ids` (#5843).
     {
-        let mut stmt = tx.prepare(
-            "SELECT execution_root_id, payload_json FROM execution_root_entries
-             WHERE removed_at IS NULL",
-        )?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (col_id, raw) in rows {
-            if let Ok(root) = super::repositories::decode_execution_root_entry_payload(&raw) {
-                if root.root_kind
-                    != holon_domain::execution_types::WorkspaceProjectionKind::GitWorktreeRoot
-                {
-                    continue;
-                }
-                let associated = root.worktree.as_ref().is_some_and(|w| {
-                    w.authorized_agent_ids.iter().any(|a| a == &agent_id)
-                        || (w.registered_by_agent_id.as_deref() == Some(&agent_id)
+        let mut scoped_workspaces = BTreeSet::new();
+        if let Some(state) = state.as_ref() {
+            for ws in &state.attached_workspaces {
+                scoped_workspaces.insert(ws.clone());
+            }
+            if let Some(entry) = state.active_workspace_entry.as_ref() {
+                scoped_workspaces.insert(entry.workspace_id.clone());
+            }
+        }
+        if !scoped_workspaces.is_empty() {
+            let ws_json = serde_json::to_string(&scoped_workspaces)?;
+            let mut stmt = tx.prepare(
+                "SELECT execution_root_id, payload_json FROM execution_root_entries
+                 WHERE workspace_id IN (SELECT value FROM json_each(?1))
+                   AND removed_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([ws_json], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (col_id, raw) in rows {
+                if let Ok(root) = super::repositories::decode_execution_root_entry_payload(&raw) {
+                    if root.root_kind
+                        != holon_domain::execution_types::WorkspaceProjectionKind::GitWorktreeRoot
+                    {
+                        continue;
+                    }
+                    let associated = root.worktree.as_ref().is_some_and(|w| {
+                        w.registered_by_agent_id.as_deref() == Some(&agent_id)
                             && w.registered_by_incarnation
-                                .is_none_or(|i| i == identity.incarnation))
-                }) || state
-                    .as_ref()
-                    .and_then(|s| s.worktree_session.as_ref())
-                    .is_some_and(|s| s.worktree_path == root.filesystem_path);
-                if associated {
-                    external_roots.insert(col_id);
+                                .is_none_or(|i| i == identity.incarnation)
+                    }) || state
+                        .as_ref()
+                        .and_then(|s| s.worktree_session.as_ref())
+                        .is_some_and(|s| s.worktree_path == root.filesystem_path);
+                    if associated {
+                        external_roots.insert(col_id);
+                    }
                 }
             }
         }
@@ -1311,6 +1329,7 @@ fn fence_single_force_delete_tx(
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: Some(audit.clone()),

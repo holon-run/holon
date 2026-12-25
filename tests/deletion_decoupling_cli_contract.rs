@@ -86,6 +86,23 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
         removed_at: None,
         worktree: None,
     })?;
+    let mut state = db
+        .agent_states()
+        .latest(agent_id)?
+        .unwrap_or_else(|| holon_domain::AgentState::new(agent_id.to_owned()));
+    state.attached_workspaces.push("ws-cli-5602".into());
+    state.active_workspace_entry = Some(holon_domain::ActiveWorkspaceEntry {
+        workspace_id: "ws-cli-5602".into(),
+        workspace_anchor: PathBuf::from("/tmp/ws-cli-5602"),
+        execution_root_id: "er-cli-5602".into(),
+        execution_root: PathBuf::from("/tmp/er-cli-5602"),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        cwd: PathBuf::from("/tmp/er-cli-5602"),
+        occupancy_id: Some("occ-cli-5602".into()),
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&state)?;
     db.workspace_occupancies()
         .upsert(&WorkspaceOccupancyRecord {
             occupancy_id: "occ-cli-5602".into(),

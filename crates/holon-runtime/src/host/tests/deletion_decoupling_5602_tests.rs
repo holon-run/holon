@@ -191,46 +191,46 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
             released_at: None,
         })?;
 
-    // 4. Occupancy-only root with worktree metadata missing -> retained as ownership_unproven
-    let occ_only_wt = dir.path().join("occ-only");
+    // 4. Legacy registrar without incarnation -> retained as ownership_unproven
+    //    (cannot claim by agent name alone; separate from historical authorized_agent_ids).
+    let legacy_reg_wt = dir.path().join("legacy-reg");
     git_in(
         &repo,
         &[
             "worktree",
             "add",
             "-b",
-            "occ-only-5602",
-            occ_only_wt.to_str().unwrap(),
+            "legacy-reg-5602",
+            legacy_reg_wt.to_str().unwrap(),
         ],
     );
-    let mut occ_only_root = register_deletion_worktree_fixture(&host, &child, &repo, &occ_only_wt);
-    occ_only_root.execution_root_id = "er-occ-only".into();
-    occ_only_root.worktree = None;
-    db.execution_root_entries().upsert(&occ_only_root)?;
-    db.workspace_occupancies()
-        .upsert(&WorkspaceOccupancyRecord {
-            occupancy_id: "occ-only-active".into(),
-            execution_root_id: "er-occ-only".into(),
-            workspace_id: occ_only_root.workspace_id.clone(),
-            holder_agent_id: agent.clone(),
-            access_mode: WorkspaceAccessMode::ExclusiveWrite,
-            acquired_at: Utc::now(),
-            released_at: None,
-        })?;
+    let mut legacy_reg_root =
+        register_deletion_worktree_fixture(&host, &child, &repo, &legacy_reg_wt);
+    legacy_reg_root.execution_root_id = "er-legacy-reg".into();
+    legacy_reg_root
+        .worktree
+        .as_mut()
+        .unwrap()
+        .registered_by_incarnation = None;
+    db.execution_root_entries().upsert(&legacy_reg_root)?;
 
-    // 5. Occupancy-only missing registration -> retained as registration_missing
-    db.workspace_occupancies()
-        .upsert(&WorkspaceOccupancyRecord {
-            occupancy_id: "occ-missing-reg".into(),
-            execution_root_id: "er-missing-reg".into(),
-            workspace_id: clean_root.workspace_id.clone(),
-            holder_agent_id: agent.clone(),
-            access_mode: WorkspaceAccessMode::ExclusiveWrite,
-            acquired_at: Utc::now(),
-            released_at: None,
-        })?;
+    // 5. Active workspace selection referencing a missing registration -> retained as registration_missing
+    let mut child_state = db.agent_states().latest(&agent)?.unwrap();
+    child_state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
+        workspace_id: clean_root.workspace_id.clone(),
+        workspace_anchor: repo.clone(),
+        execution_root_id: "er-missing-reg".into(),
+        execution_root: dir.path().join("missing-reg"),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        cwd: dir.path().join("missing-reg"),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&child_state)?;
 
-    // 6. Row 1: Historical released occupancy BEFORE job.created_at (must be counted, NOT added as candidate, NOT rewritten)
+    // 6. Row 1: Historical released occupancy & stale occupancy rows — under #5843
+    //    policy v2, stale/released occupancies neither associate resources nor veto handoff.
     let hist_acquired = child.created_at + chrono::Duration::milliseconds(1);
     let hist_released = hist_acquired + chrono::Duration::milliseconds(5);
     db.workspace_occupancies()
@@ -251,8 +251,8 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
         .await?;
     let deletion_id = job.deletion_id.clone();
 
-    // 7. Row 1 negative check: released occupancy with released_at >= job.created_at
-    // MUST NOT be excluded solely because released_at is present!
+    // 7. Row 1 negative check (#5843): released occupancy with released_at >= job.created_at
+    //    no longer invents a `deletion_resources` association on policy v2!
     db.workspace_occupancies()
         .upsert(&WorkspaceOccupancyRecord {
             occupancy_id: "occ-released-after-admit".into(),
@@ -290,20 +290,20 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
         "peer occupancy must remain untouched"
     );
 
-    // Minimal handoff audit recorded skipped historical occupancy count = 1, policy_version = 2.
+    // Minimal handoff audit recorded policy_version = 2 and git_mutated = false.
     let audits = handoff_audit_payloads(db, &deletion_id);
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0]["policy_version"], 2);
-    assert_eq!(audits[0]["skipped_historical_occupancy_count"], 1);
     assert_eq!(audits[0]["git_mutated"], false);
 
-    // All 6 handed-off roots settle properly (er-hist-unrelated is NOT in deletion_resources!).
-    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 6).await;
+    // All 5 target-associated roots settle properly; historical occupancy rows are NOT associated.
+    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 5).await;
     let by_root: std::collections::BTreeMap<_, _> = settled
         .iter()
         .map(|r| (r.execution_root_id.as_str(), r))
         .collect();
     assert!(!by_root.contains_key("er-hist-unrelated"));
+    assert!(!by_root.contains_key("er-released-after-admit"));
     assert_eq!(by_root["er-clean"].status, "removed");
     assert!(!clean_wt.exists());
     assert_eq!(by_root["er-dirty"].status, "retained");
@@ -314,31 +314,27 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
     assert_eq!(by_root["er-shared"].status, "retained");
     assert_eq!(by_root["er-shared"].reason.as_deref(), Some("shared"));
     assert!(shared_wt.exists());
-    assert_eq!(by_root["er-occ-only"].status, "retained");
+    assert_eq!(by_root["er-legacy-reg"].status, "retained");
     assert_eq!(
-        by_root["er-occ-only"].reason.as_deref(),
+        by_root["er-legacy-reg"].reason.as_deref(),
         Some("ownership_unproven")
     );
-    assert!(!by_root["er-occ-only"].retryable);
+    assert!(!by_root["er-legacy-reg"].retryable);
     assert_eq!(
-        by_root["er-occ-only"].evidence_basis.as_deref(),
-        Some("occupancy_only_missing_worktree_metadata")
+        by_root["er-legacy-reg"].evidence_basis.as_deref(),
+        Some("missing_registrar_incarnation")
     );
-    assert!(occ_only_wt.exists());
+    assert!(legacy_reg_wt.exists());
     assert_eq!(by_root["er-missing-reg"].status, "retained");
     assert_eq!(
         by_root["er-missing-reg"].reason.as_deref(),
         Some("registration_missing")
     );
     assert!(!by_root["er-missing-reg"].retryable);
-    assert_eq!(by_root["er-released-after-admit"].status, "retained");
-    assert_eq!(
-        by_root["er-released-after-admit"].reason.as_deref(),
-        Some("registration_missing")
-    );
 
-    // === Part B: Row 3 — Indistinguishable holder / single-sided released_at mismatch &
-    // unproven active occupancy & bare conflict-retention row non-widening ===
+    // === Part B: Row 3 — Legacy v1 occupancy mismatch still parks, while v2
+    //     fails closed on undecodable target `agent_states`, and bare
+    //     conflict-retention row never widens admission ===
     let blocked_mismatch = retained_cleanup_fixture(&host, "mismatch-occ-5602");
     let now_occ = Utc::now();
     let mismatch_occ = WorkspaceOccupancyRecord {
@@ -369,6 +365,13 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
     let (_, mismatch_job, _) = host
         .begin_public_agent_deletion(&blocked_mismatch.agent_id, false, "operator")
         .await?;
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+            [&mismatch_job.deletion_id],
+        )?;
+        Ok(())
+    })?;
     let _ = host.execute_deletion_job(mismatch_job).await;
     let (_, parked_inv) = host.operator_agent_deletion_status(&blocked_mismatch.agent_id)?;
     let parked_inv = parked_inv.unwrap();
@@ -555,45 +558,32 @@ async fn handoff_write_failure_injection_and_crash_recovery_both_sides_of_commit
         "post-commit recovery must not duplicate deletion_resources"
     );
 
-    // Post-commit contradiction check: if handed_off_at is set AND a live active occupancy
-    // contradicts it, recovery parks in NeedsAttention instead of silently continuing!
+    // Post-commit contradiction check: if handed_off_at is set AND live effective
+    // workspace grants (`attached_workspaces`) contradict it, recovery parks in
+    // NeedsAttention instead of silently continuing!
     // (Raw SQL simulates drift bypassing normal runtime admission fence.)
-    let contradiction_occ = WorkspaceOccupancyRecord {
-        occupancy_id: "occ-contradiction".into(),
-        execution_root_id: "er-crash-wt".into(),
-        workspace_id: root.workspace_id.clone(),
-        holder_agent_id: agent.clone(),
-        access_mode: WorkspaceAccessMode::ExclusiveWrite,
-        acquired_at: Utc::now(),
-        released_at: None,
-    };
+    let mut drifted = db2.agent_states().latest(&agent)?.unwrap();
+    let clean_payload = serde_json::to_string(&drifted)?;
+    drifted.attached_workspaces.push(root.workspace_id.clone());
+    let drifted_payload = serde_json::to_string(&drifted)?;
     db2.transaction(|tx| {
         tx.execute(
-            "INSERT INTO workspace_occupancies
-             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', ?5, NULL, ?6)",
-            rusqlite::params![
-                contradiction_occ.occupancy_id,
-                contradiction_occ.execution_root_id,
-                contradiction_occ.workspace_id,
-                contradiction_occ.holder_agent_id,
-                contradiction_occ.acquired_at.to_rfc3339(),
-                serde_json::to_string(&contradiction_occ)?,
-            ],
+            "UPDATE agent_states SET payload_json = ?2 WHERE agent_id = ?1",
+            rusqlite::params![&agent, &drifted_payload],
         )?;
         Ok(())
     })?;
     let contradiction_err = handoff::transfer_fixture(db2, &post_commit_job)
-        .expect_err("marker vs active occupancy contradiction must fail");
+        .expect_err("marker vs active attached_workspaces contradiction must fail");
     assert!(
         crate::types::deletion_failure::is_ownership_unresolved(&contradiction_err),
         "{contradiction_err:#}"
     );
-    // Clean up the injected contradiction row and test downstream phase failure:
+    // Clean up the injected contradiction and test downstream phase failure:
     db2.transaction(|tx| {
         tx.execute(
-            "DELETE FROM workspace_occupancies WHERE occupancy_id = 'occ-contradiction'",
-            [],
+            "UPDATE agent_states SET payload_json = ?2 WHERE agent_id = ?1",
+            rusqlite::params![&agent, &clean_payload],
         )?;
         Ok(())
     })?;
@@ -1655,6 +1645,213 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
         .unwrap()
         .removed_at
         .is_some());
+
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_retains_missing_dir_and_multi_candidate_paths_and_separately_reports_outcomes(
+) -> Result<()> {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let dir = tempdir()?;
+    let repo = init_temp_git_repo(dir.path());
+
+    let child = retained_cleanup_fixture(&host, "outcomes-5843");
+    let agent = child.agent_id.clone();
+    let peer = retained_cleanup_fixture(&host, "peer-5843");
+
+    // 1. Directory-missing owned worktree: directory manually removed from disk
+    //    (still listed by Git), must be retained as `path_missing` without claiming by path.
+    let missing_wt = dir.path().join("missing-dir-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "missing-dir-5843",
+            missing_wt.to_str().unwrap(),
+        ],
+    );
+    let mut missing_root = register_deletion_worktree_fixture(&host, &child, &repo, &missing_wt);
+    missing_root.execution_root_id = "er-missing-dir".into();
+    db.execution_root_entries().upsert(&missing_root)?;
+    fs::remove_dir_all(&missing_wt)?;
+    assert!(!missing_wt.exists());
+
+    // 2. Multi-candidate same-path active registrations: TWO active roots point
+    //    to the exact same checkout directory. Neither may be claimed by path or removed!
+    let multi_wt = dir.path().join("multi-cand-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "multi-cand-5843",
+            multi_wt.to_str().unwrap(),
+        ],
+    );
+    let multi_sentinel = multi_wt.join("keep-multi.txt");
+    fs::write(&multi_sentinel, "do-not-delete")?;
+    let mut multi_root_a = register_deletion_worktree_fixture(&host, &child, &repo, &multi_wt);
+    multi_root_a.execution_root_id = "er-multi-cand-a".into();
+    db.execution_root_entries().upsert(&multi_root_a)?;
+    let mut multi_root_b = multi_root_a.clone();
+    multi_root_b.execution_root_id = "er-multi-cand-b".into();
+    multi_root_b
+        .worktree
+        .as_mut()
+        .unwrap()
+        .registered_by_agent_id = Some(peer.agent_id.clone());
+    multi_root_b.worktree.as_mut().unwrap().authorized_agent_ids = vec![peer.agent_id.clone()];
+    db.execution_root_entries().upsert(&multi_root_b)?;
+
+    // 3. Clean owned worktree -> physically removed post-completion (`removed`).
+    let clean_wt = dir.path().join("clean-remove-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "clean-remove-5843",
+            clean_wt.to_str().unwrap(),
+        ],
+    );
+    let mut clean_root = register_deletion_worktree_fixture(&host, &child, &repo, &clean_wt);
+    clean_root.execution_root_id = "er-clean-remove".into();
+    db.execution_root_entries().upsert(&clean_root)?;
+
+    // 4. Worktree archived externally after handoff -> reported separately as
+    //    `resolved_elsewhere` (registry archival, NOT physical removal by deletion worker).
+    let archived_wt = dir.path().join("archived-elsewhere-wt");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "archived-elsewhere-5843",
+            archived_wt.to_str().unwrap(),
+        ],
+    );
+    let mut archived_root = register_deletion_worktree_fixture(&host, &child, &repo, &archived_wt);
+    archived_root.execution_root_id = "er-archived-elsewhere".into();
+    db.execution_root_entries().upsert(&archived_root)?;
+
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&agent, false, "operator")
+        .await?;
+    let deletion_id = job.deletion_id.clone();
+    settle_execution(db, &agent, child.incarnation, Utc::now())?;
+    handoff::transfer_fixture(db, &job)?;
+
+    // Immediately after handoff (before completion/disposal):
+    // - target's authorization is revoked from all roots (while peer on multi_root_b stays intact)
+    // - multi-candidate root `er-multi-cand-a` is ALREADY recorded `retained` without claiming path!
+    assert!(!db
+        .execution_root_entries()
+        .get("er-multi-cand-a")?
+        .unwrap()
+        .worktree
+        .unwrap()
+        .authorized_agent_ids
+        .contains(&agent));
+    assert!(db
+        .execution_root_entries()
+        .get("er-multi-cand-b")?
+        .unwrap()
+        .worktree
+        .unwrap()
+        .authorized_agent_ids
+        .contains(&peer.agent_id));
+    let pre_completion = host.operator_deletion_resources_filtered(&DeletionResourcesFilter {
+        original: Some((&deletion_id, child.incarnation)),
+        include_incomplete: true,
+        execution_root_id: Some("er-multi-cand-a"),
+    })?;
+    assert_eq!(pre_completion.len(), 1);
+    assert_eq!(pre_completion[0].status, "retained");
+    assert_eq!(
+        pre_completion[0].reason.as_deref(),
+        Some("registration_changed")
+    );
+    assert_eq!(
+        pre_completion[0].evidence_basis.as_deref(),
+        Some("multiple_candidate_registrations_for_path")
+    );
+    assert!(!pre_completion[0].retryable);
+    assert!(!pre_completion[0].disposal_allowed);
+
+    // Externally remove & archive `er-archived-elsewhere` before completion dispatches disposal.
+    git_in(
+        &repo,
+        &["worktree", "remove", archived_wt.to_str().unwrap()],
+    );
+    db.execution_root_entries()
+        .mark_removed("er-archived-elsewhere")?;
+
+    // Complete identity deletion.
+    purge_private_history(db, &agent, child.incarnation, Utc::now())?;
+    let mut fin_job = job.clone();
+    fin_job.phase = AgentDeletionPhase::Finalize;
+    fin_job.status = AgentDeletionStatus::Pending;
+    db.agent_deletions().update(&fin_job)?;
+    host.execute_deletion_job(fin_job).await?;
+
+    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 4).await;
+    let by_root: std::collections::BTreeMap<&str, &holon_client::wire::DeletionResource> = settled
+        .iter()
+        .map(|r| (r.execution_root_id.as_str(), r))
+        .collect();
+
+    // 1) Directory missing -> retained (`path_missing`), non-retryable, never archived as removed.
+    assert_eq!(by_root["er-missing-dir"].status, "retained");
+    assert_eq!(
+        by_root["er-missing-dir"].reason.as_deref(),
+        Some("path_missing")
+    );
+    assert!(!by_root["er-missing-dir"].retryable);
+    assert!(db
+        .execution_root_entries()
+        .get("er-missing-dir")?
+        .unwrap()
+        .removed_at
+        .is_none());
+
+    // 2) Multi-candidate path -> retained (`registration_changed`), checkout & sentinel intact!
+    assert_eq!(by_root["er-multi-cand-a"].status, "retained");
+    assert_eq!(
+        by_root["er-multi-cand-a"].reason.as_deref(),
+        Some("registration_changed")
+    );
+    assert!(!by_root["er-multi-cand-a"].retryable);
+    assert!(multi_sentinel.exists());
+
+    // 3) Registry archival elsewhere -> reported separately as `resolved_elsewhere`.
+    assert_eq!(
+        by_root["er-archived-elsewhere"].status,
+        "resolved_elsewhere"
+    );
+
+    // 4) Proven physical removal -> reported separately as `removed`.
+    assert_eq!(by_root["er-clean-remove"].status, "removed");
+    assert!(!clean_wt.exists());
+
+    // Aggregate counts separately report retained=2, resolved_elsewhere=1, removed=1.
+    let counts = db.deletion_resource_counts(&deletion_id)?.unwrap();
+    assert_eq!(counts.retained, 2);
+    assert_eq!(counts.resolved_elsewhere, 1);
+    assert_eq!(counts.removed, 1);
+    assert!(counts.operator_required);
+
+    // Completed identity MUST NOT be reopened by leftover retained resources.
+    let (final_id, final_job) = host.operator_agent_deletion_status(&agent)?;
+    assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
 
     host.shutdown().await?;
     Ok(())

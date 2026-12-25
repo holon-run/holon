@@ -121,6 +121,17 @@ async fn seed_deleting_agent_home_job(
         .begin_public_agent_deletion(agent_id, false, "operator")
         .await
         .unwrap();
+    // #5597 occupancy mismatch & legacy released_at reconstruction belong to
+    // legacy policy_version = 1 jobs (under #5843 policy v2, stale/mismatched
+    // occupancy never vetoes Workspace handoff).
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+            [&real_job.deletion_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     assert!(host.execute_deletion_job(real_job).await.is_err());
 
     let (cur_identity, cur_job) = host.operator_agent_deletion_status(agent_id).unwrap();
@@ -590,6 +601,15 @@ async fn handoff_accepts_legacy_and_canonical_released_at_preserving_boundaries_
             .begin_public_agent_deletion(agent_id, false, "operator")
             .await
             .unwrap();
+        // Legacy policy v1 retains prior-incarnation active-occupancy rejection.
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+                [&job.deletion_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         assert!(host.execute_deletion_job(job).await.is_err());
         let (_, parked) = host.operator_agent_deletion_status(agent_id).unwrap();
         let parked = parked.unwrap();
@@ -730,6 +750,15 @@ async fn handoff_rejects_true_occupancy_mismatches_on_first_attempt_without_part
             .begin_public_agent_deletion(&agent_id, false, "operator")
             .await
             .unwrap();
+        // Pin to legacy policy v1 to preserve #5597 occupancy-mismatch rejection.
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+                [&job.deletion_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         assert!(
             host.execute_deletion_job(job.clone()).await.is_err(),
             "{name}: must reject inconsistent occupancy"
@@ -795,6 +824,42 @@ async fn handoff_rejects_true_occupancy_mismatches_on_first_attempt_without_part
         .due_jobs(Utc::now() + chrono::Duration::hours(1), 64)
         .unwrap()
         .is_empty());
+
+    // Under #5843 policy v2 (default), mismatched/stale occupancy alone MUST NOT
+    // block Workspace handoff when effective permissions and exit are clean.
+    {
+        let v2_agent = "v2-ignores-mismatched-occupancy";
+        let _identity = retained_cleanup_fixture(&host, v2_agent);
+        let root_id = format!("canonical_root:agent_home:{v2_agent}");
+        let ws_id = format!("agent_home:{v2_agent}");
+        let bad_payload = WorkspaceOccupancyRecord {
+            occupancy_id: "occ-v2-stale-mismatch".into(),
+            execution_root_id: root_id.clone(),
+            workspace_id: ws_id.clone(),
+            holder_agent_id: "other-holder".into(),
+            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+            acquired_at: acquired,
+            released_at: None,
+        };
+        insert_raw_occupancy(
+            db,
+            "occ-v2-stale-mismatch",
+            &root_id,
+            &ws_id,
+            v2_agent,
+            &canonical_timestamp(acquired),
+            None,
+            &bad_payload,
+        );
+        let (_, v2_job, _) = host
+            .begin_public_agent_deletion(v2_agent, false, "operator")
+            .await
+            .unwrap();
+        host.execute_deletion_job(v2_job).await.unwrap();
+        let (final_id, final_job) = host.operator_agent_deletion_status(v2_agent).unwrap();
+        assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+        assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
+    }
 
     host.shutdown().await.unwrap();
 }

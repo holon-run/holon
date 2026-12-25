@@ -1815,6 +1815,60 @@
                     "null"
                   ]
                 },
+                "workspace_conflict_resolutions": {
+                  "description": "Additional audited conflict-root retention receipts when multiple\n conflicting registrations are isolated sequentially on the same job\n (#5843). Single-root jobs keep this empty for wire compatibility.",
+                  "items": {
+                    "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "conflict_type",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
                 "workspace_resume": {
                   "description": "Durable receipt, not authority to skip a root on any other job or stop.",
                   "properties": {
@@ -2689,6 +2743,60 @@
                         "object",
                         "null"
                       ]
+                    },
+                    "workspace_conflict_resolutions": {
+                      "description": "Additional audited conflict-root retention receipts when multiple\n conflicting registrations are isolated sequentially on the same job\n (#5843). Single-root jobs keep this empty for wire compatibility.",
+                      "items": {
+                        "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                        "properties": {
+                          "conflict_type": {
+                            "type": "string"
+                          },
+                          "consumed_at": {
+                            "format": "date-time",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "decided_at": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "evidence_sha256": {
+                            "type": "string"
+                          },
+                          "execution_root_id": {
+                            "type": "string"
+                          },
+                          "incarnation": {
+                            "format": "uint64",
+                            "minimum": 0.0,
+                            "type": "integer"
+                          },
+                          "invalidated_at": {
+                            "format": "date-time",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "stopped_at": {
+                            "format": "date-time",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "incarnation",
+                          "execution_root_id",
+                          "conflict_type",
+                          "stopped_at",
+                          "decided_at",
+                          "evidence_sha256"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     },
                     "workspace_resume": {
                       "description": "Durable receipt, not authority to skip a root on any other job or stop.",

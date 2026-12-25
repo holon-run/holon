@@ -941,6 +941,7 @@ fn retry_job(attempts: u32) -> AgentDeletionJob {
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_conflict_resolutions: Vec::new(),
         workspace_reverify: None,
         policy_migration: None,
         force_delete_audit: None,
