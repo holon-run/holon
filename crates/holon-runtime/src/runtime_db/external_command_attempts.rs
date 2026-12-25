@@ -119,7 +119,7 @@ fn assistant_round_tx(
         )
         .optional()?
         .context("external command attempt has no matching assistant tool call")?;
-    super::input_evidence_snapshot::validate_existing_input_evidence_tx(
+    super::input_evidence_snapshot::require_existing_owned_input_evidence_tx(
         tx,
         scope,
         &Key::new(Family::Transcript, &binding.assistant_round_id),
@@ -172,8 +172,8 @@ pub(super) fn recover_missing_results_tx(
     _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<Vec<crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta>> {
     use super::input_evidence_snapshot::{
-        native_birth::NativeInputWriteProof, register_committed_input_evidence_tx,
-        validate_existing_input_evidence_tx, CanonicalInputEvidence,
+        native_birth::NativeInputWriteProof, register_committed_input_evidence_with_mint_tx,
+        require_existing_owned_input_evidence_tx, CanonicalInputEvidence,
     };
     use crate::runtime::resident_input_evidence::{
         InputEvidenceFamily as Family, InputEvidenceKey as Key,
@@ -208,7 +208,7 @@ pub(super) fn recover_missing_results_tx(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut deltas = Vec::new();
     for id in ids {
-        validate_existing_input_evidence_tx(tx, scope, &Key::new(Family::ToolExecution, &id))?;
+        require_existing_owned_input_evidence_tx(tx, scope, &Key::new(Family::ToolExecution, &id))?;
         let record = committed_tool_tx(tx, &scope.agent_id, &id)?;
         let round = assistant_round_tx(tx, scope, &record)?;
         let binding = record
@@ -247,19 +247,20 @@ pub(super) fn recover_missing_results_tx(
         entry.created_at = record
             .completed_at
             .context("settled external command has no completion time")?;
-        validate_existing_input_evidence_tx(tx, scope, &Key::new(Family::Transcript, &entry.id))?;
         let native = NativeInputWriteProof::prepare_tx(tx, scope, |visit| {
             visit(Family::Transcript, &entry.id)
         })?;
-        let (entry, inserted) = super::evidence::append_transcript_entry_tx(tx, &entry)?;
+        let mut writer = super::scoped_input_writes::ScopedInputWriter::new(tx, Some(scope), None);
+        let (entry, inserted) = writer.append_transcript_entry(tx, &entry)?;
         ensure!(
             inserted,
             "recovered external command transcript already exists without its result"
         );
-        let mut delta = register_committed_input_evidence_tx(
+        let mut delta = register_committed_input_evidence_with_mint_tx(
             tx,
             scope,
             &[CanonicalInputEvidence::Transcript(entry)],
+            writer.mint_mut(),
         )?;
         if let Some(native) = native {
             native.finish_delta_tx(tx, &mut delta)?;

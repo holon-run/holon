@@ -261,7 +261,19 @@ async fn run(
                 json || output == holon::cli::DocsOutputFormat::Json,
             )
         }
-        Commands::Config { command } => handle_config_command(command, json).await,
+        Commands::Config { command } => {
+            let remote_client = if matches!(command, ConfigCommands::Schema) {
+                None
+            } else if let Some(profile_name) =
+                holon::remote_cli::remote_profile_name(profile.as_deref())
+            {
+                let config = AppConfig::load_for_config_inspection()?;
+                Some(holon::profile_cli::build_remote_profile_client(&config, profile_name).await?)
+            } else {
+                None
+            };
+            handle_config_command(remote_client, command, json).await
+        }
         Commands::Run {
             text,
             authority_class,
@@ -398,16 +410,39 @@ async fn run_runtime_command(
         }
     }
 
+    // Pure static output stays local and never touches profiles, config, or network.
+    if let Commands::Commands = &command {
+        return print_json(&serde_json::to_value(holon::cli::collect_snapshot())?);
+    }
+
     // Take ownership before the initial credential snapshot, not just before binding.
     if let Commands::Serve { options } = command {
         let lease = credential_maintenance_lease()
             .context("serve requires exclusive runtime database maintenance ownership")?;
         return serve(AppConfig::load()?, options, logs, lease).await;
     }
-    let config = if runtime_command_uses_config_inspection(&command) {
+    let remote_profile = holon::remote_cli::remote_profile_name(profile.as_deref());
+    let config = if remote_profile.is_some() || runtime_command_uses_config_inspection(&command) {
         AppConfig::load_for_config_inspection()?
     } else {
         AppConfig::load()?
+    };
+    let remote_client = match remote_profile {
+        Some(profile_name) => {
+            Some(holon::profile_cli::build_remote_profile_client(&config, profile_name).await?)
+        }
+        None => None,
+    };
+    let make_client = |caller: Option<String>| -> Result<LocalClient> {
+        let client = match &remote_client {
+            Some(client) => client.clone(),
+            None => LocalClient::new(config.clone())?,
+        };
+        if caller.is_some() {
+            client.with_caller_agent_id(caller)
+        } else {
+            Ok(client)
+        }
     };
     match command {
         Commands::Context => {
@@ -419,19 +454,36 @@ async fn run_runtime_command(
                 "authenticated": false,
             }))
         }
-        Commands::Commands => print_json(&serde_json::to_value(holon::cli::collect_snapshot())?),
+        Commands::Commands => unreachable!("commands is handled before config/profile load"),
         Commands::Serve { .. } => {
             unreachable!("serve acquires the maintenance lease before loading")
         }
-        Commands::Daemon { command } => handle_daemon_command(config, json, command).await,
+        Commands::Daemon { command } => {
+            handle_daemon_command(config, remote_client, json, command).await
+        }
         Commands::Prompt { text, agent } => {
-            let client = LocalClient::new(config)?;
+            let client = make_client(None)?;
             let agent = resolve_agent_id(&client, agent).await?;
-            let response = client.control_prompt(&agent, text).await?;
+            let response = client
+                .control_prompt(&agent, text)
+                .await
+                .map_err(|error| {
+                    annotate_remote_write_ambiguity(
+                        &client,
+                        "prompt",
+                        &format!("inspect `holon --profile <NAME> transcript --agent {agent}` before retrying"),
+                        error,
+                    )
+                })?;
             print_json(&serde_json::to_value(response)?)
         }
         Commands::Tail { options, agent } => {
-            let client = LocalClient::new(config)?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
             let agent = resolve_agent_id(&client, agent).await?;
             if !options.include_progress && !options.follow {
                 print_json(&serde_json::to_value(
@@ -454,17 +506,51 @@ async fn run_runtime_command(
             }
         }
         Commands::Transcript { limit, agent } => {
-            let client = LocalClient::new(config)?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
             let agent = resolve_agent_id(&client, agent).await?;
             print_json(&serde_json::to_value(
                 client.agent_transcript(&agent, limit).await?,
             )?)
         }
-        Commands::Events { command } => handle_events_command(&config, command).await,
-        Commands::Queue { command } => handle_queue_command(&config, command).await,
-        Commands::Task { command } => handle_task_command(&config, command).await,
-        Commands::WorkItem { command } => handle_work_item_command(&config, json, command).await,
-        Commands::Memory { command } => handle_memory_command(&config, json, command).await,
+        Commands::Events { command } => {
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
+            handle_events_command(&config, &client, command).await
+        }
+        Commands::Queue { command } => {
+            let client = make_client(control_caller()?)?;
+            handle_queue_command(&client, command).await
+        }
+        Commands::Task { command } => {
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
+            handle_task_command(&config, &client, command).await
+        }
+        Commands::WorkItem { command } => {
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
+            handle_work_item_command(&config, &client, json, command).await
+        }
+        Commands::Memory { command } => {
+            handle_memory_command(&config, remote_client.as_ref(), json, command).await
+        }
         Commands::MemoryIndex { command } => handle_memory_index_command(&config, command).await,
         Commands::Timer { command, legacy } => {
             let command = match command {
@@ -483,14 +569,19 @@ async fn run_runtime_command(
                     },
                 },
             };
-            handle_timer_command(&config, json, command).await
+            handle_timer_command(&config, remote_client.as_ref(), json, command).await
         }
         Commands::Control { action, agent } => {
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
             let agent = resolve_agent_id(&client, agent).await?;
             if action == ControlCommandAction::Abort {
                 return post_control_json(
-                    &config,
+                    &client,
                     &format!("/control/agents/{agent}/current-run/abort"),
                     &http::AbortCurrentRunRequest {
                         run_id: None,
@@ -501,7 +592,7 @@ async fn run_runtime_command(
                 .await;
             }
             post_control_json(
-                &config,
+                &client,
                 &format!("/control/agents/{agent}/control"),
                 &ControlRequest {
                     action: action
@@ -512,12 +603,33 @@ async fn run_runtime_command(
             )
             .await
         }
-        Commands::Agent { command } => handle_agent_command(&config, json, command).await,
-        Commands::Inbox { command } => inbox::handle(config, json, command).await,
-        Commands::Connector { command } => mcp::handle(config, command).await,
-        Commands::Skills { command } => handle_skills_command(&config, command).await,
-        Commands::Template { command } => handle_template_command(&config, command).await,
-        Commands::Workspace { command } => handle_workspace_command(&config, json, command).await,
+        Commands::Agent { command } => {
+            handle_agent_command(&config, remote_client.as_ref(), json, command).await
+        }
+        Commands::Inbox { command } => inbox::handle(make_client(None)?, json, command).await,
+        Commands::Connector { command } => mcp::handle(make_client(None)?, command).await,
+        Commands::Skills { command } => {
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
+            handle_skills_command(&config, &client, command).await
+        }
+        Commands::Template { command } => {
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = make_client(caller)?;
+            handle_template_command(&client, command).await
+        }
+        Commands::Workspace { command } => {
+            let client = make_client(control_caller()?)?;
+            handle_workspace_command(&config, &client, json, command).await
+        }
         Commands::Tui {
             agent,
             no_alt_screen,
@@ -529,7 +641,9 @@ async fn run_runtime_command(
         } => unreachable!("remote tui is handled before runtime config load"),
         Commands::Run { .. } => unreachable!("run command is handled separately"),
         Commands::Solve { .. } => unreachable!("solve command is handled separately"),
-        Commands::Debug { command } => handle_debug_command(config, json, command).await,
+        Commands::Debug { command } => {
+            handle_debug_command(config, remote_client, json, command).await
+        }
         Commands::ModelsDev { command } => handle_models_dev_command(json, command).await,
         Commands::Profile { .. } | Commands::Login { .. } | Commands::Whoami | Commands::Logout => {
             unreachable!("profile/login/whoami/logout are handled before runtime load")
@@ -537,6 +651,54 @@ async fn run_runtime_command(
         Commands::Onboard { .. } => unreachable!("onboard command is handled before runtime load"),
         Commands::Config { .. } => unreachable!("config commands are handled separately"),
         Commands::Docs { .. } => unreachable!("docs command is handled before runtime load"),
+    }
+}
+
+fn annotate_remote_write_ambiguity(
+    client: &LocalClient,
+    operation: &str,
+    inspect_hint: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if !client.is_remote() {
+        return error;
+    }
+    if error
+        .downcast_ref::<LocalHttpError>()
+        .is_some_and(|http| (400..500).contains(&http.status_code))
+        || holon::client::profile_auth::is_terminal_auth_error(&error)
+    {
+        return error;
+    }
+    error.context(format!(
+        "remote `{operation}` outcome is uncertain after transport error; do not blindly retry — {inspect_hint}"
+    ))
+}
+
+fn client_or_local(
+    config: &AppConfig,
+    remote_client: Option<&LocalClient>,
+    caller: Option<String>,
+) -> Result<LocalClient> {
+    let client = match remote_client {
+        Some(client) => client.clone(),
+        None => LocalClient::new(config.clone())?,
+    };
+    if caller.is_some() {
+        client.with_caller_agent_id(caller)
+    } else {
+        Ok(client)
+    }
+}
+
+fn invocation_context_for_client(
+    client: &LocalClient,
+    context: Option<AgentInvocationContext>,
+) -> Option<AgentInvocationContext> {
+    if client.is_remote() {
+        holon::remote_cli::sanitize_remote_invocation_context(context)
+    } else {
+        context
     }
 }
 
@@ -653,6 +815,7 @@ async fn handle_memory_index_command(
 
 async fn handle_memory_command(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     json: bool,
     command: MemoryCommands,
 ) -> Result<()> {
@@ -668,6 +831,7 @@ async fn handle_memory_command(
             let output = holon::cli::resolve_json_output(json, output)?;
             handle_memory_search(
                 config,
+                remote_client,
                 query,
                 limit,
                 include_all_workspaces,
@@ -684,7 +848,7 @@ async fn handle_memory_command(
             output,
         } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            handle_memory_get(config, source_ref, agent, max_chars, output).await
+            handle_memory_get(config, remote_client, source_ref, agent, max_chars, output).await
         }
     }
 }
@@ -692,6 +856,7 @@ async fn handle_memory_command(
 #[allow(clippy::too_many_arguments)]
 async fn handle_memory_search(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     query: String,
     limit: Option<usize>,
     include_all_workspaces: bool,
@@ -706,9 +871,7 @@ async fn handle_memory_search(
             return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
         }
     };
-    let client = match LocalClient::new(config.clone())
-        .and_then(|client| client.with_caller_agent_id(caller.clone()))
-    {
+    let client = match client_or_local(config, remote_client, caller.clone()) {
         Ok(client) => client,
         Err(error) => {
             return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
@@ -724,7 +887,15 @@ async fn handle_memory_search(
             &[("field", serde_json::json!("query"))],
         );
     }
-    let agent_ids = resolve_memory_search_agent_ids(caller.as_deref(), &agents);
+    let agent_ids = if client.is_remote() {
+        if agents.is_empty() {
+            None
+        } else {
+            Some(agents)
+        }
+    } else {
+        resolve_memory_search_agent_ids(caller.as_deref(), &agents)
+    };
     let request = SearchRequest {
         query: query.clone(),
         limit,
@@ -756,6 +927,7 @@ async fn handle_memory_search(
 
 async fn handle_memory_get(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     source_ref: String,
     explicit_agent: Option<String>,
     max_chars: Option<usize>,
@@ -768,9 +940,7 @@ async fn handle_memory_get(
             return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
         }
     };
-    let client = match LocalClient::new(config.clone())
-        .and_then(|client| client.with_caller_agent_id(caller.clone()))
-    {
+    let client = match client_or_local(config, remote_client, caller.clone()) {
         Ok(client) => client,
         Err(error) => {
             return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
@@ -786,13 +956,20 @@ async fn handle_memory_get(
             &[("field", serde_json::json!("source_ref"))],
         );
     }
-    // Explicit target wins; in agent mode the declared caller is the default
-    // target, while operator mode leaves the target unset so the route keeps
-    // its default-agent behavior.
-    let target_agent_id = explicit_agent
-        .as_deref()
-        .or(caller.as_deref())
-        .map(|agent_id| agent_id.trim().to_string());
+    // Explicit target wins; in local agent mode the declared caller is the
+    // default target. On remote profiles an explicit `--agent` is required.
+    let target_agent_id = if client.is_remote() {
+        let Some(agent_id) = explicit_agent.as_deref().map(str::trim) else {
+            let error = anyhow!("remote `memory get` requires explicit `--agent <AGENT_ID>`");
+            return report_memory_error(json_mode, "missing_agent", &error, &[]);
+        };
+        Some(agent_id.to_string())
+    } else {
+        explicit_agent
+            .as_deref()
+            .or(caller.as_deref())
+            .map(|agent_id| agent_id.trim().to_string())
+    };
     let request = MemoryGetRequest {
         source_ref: source_ref.clone(),
         max_chars,
@@ -991,6 +1168,16 @@ fn render_memory_get_text(response: &serde_json::Value) -> String {
 }
 
 async fn resolve_agent_id(client: &LocalClient, agent: Option<String>) -> Result<String> {
+    if client.is_remote() {
+        let agent = agent.ok_or_else(|| {
+            holon::remote_cli::usage_error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "remote profile requires an explicit `--agent <AGENT_ID>`",
+            )
+        })?;
+        holon::types::ids::validate_agent_id_format(&agent)?;
+        return Ok(agent);
+    }
     let context = cli_invocation_context()?;
     if let Some(agent) = agent {
         return Ok(agent);
@@ -1036,10 +1223,14 @@ fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands) -> Result<()> {
+async fn handle_agent_trigger(
+    config: &AppConfig,
+    remote_client: Option<&LocalClient>,
+    command: AgentTriggerCommands,
+) -> Result<()> {
     eprintln!("warning: `holon agent trigger` is deprecated; use `holon inbox webhook` instead.");
     let caller = control_caller()?;
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
+    let client = client_or_local(config, remote_client, caller.clone())?;
     match command {
         AgentTriggerCommands::Url { agent } => {
             let agent_id = control_target(&client, agent.as_deref(), caller.as_deref()).await?;
@@ -2528,12 +2719,43 @@ async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
 
 async fn dump_prompt(
     config: AppConfig,
+    remote_client: Option<LocalClient>,
     text: String,
     agent: Option<String>,
     authority_class: AuthorityClass,
     manifest: bool,
     budget: Option<usize>,
 ) -> Result<()> {
+    if let Some(client) = remote_client {
+        let caller = control_caller()?;
+        let client = client.with_caller_agent_id(caller)?;
+        let agent = resolve_agent_id(&client, agent).await?;
+        let response = client
+            .debug_prompt_with_options(
+                &agent,
+                &holon::client::wire::DebugPromptRequest {
+                    text,
+                    authority_class: Some(authority_class),
+                    manifest: Some(manifest),
+                    budget,
+                },
+            )
+            .await?;
+        if manifest {
+            let manifest_json = response
+                .get("manifest")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote debug-prompt response omitted manifest"))?;
+            print!("{manifest_json}");
+        } else {
+            let dump = response
+                .get("dump")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("remote debug-prompt response omitted dump"))?;
+            println!("{dump}");
+        }
+        return Ok(());
+    }
     let host = RuntimeHost::new(config.clone())?;
     let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
     let prompt = if let Some(budget) = budget {
@@ -2554,7 +2776,11 @@ async fn dump_prompt(
 #[cfg(test)]
 mod tests;
 
-async fn handle_events_command(config: &AppConfig, command: EventsCommands) -> Result<()> {
+async fn handle_events_command(
+    config: &AppConfig,
+    client: &LocalClient,
+    command: EventsCommands,
+) -> Result<()> {
     match command {
         EventsCommands::Tail {
             before_seq,
@@ -2565,6 +2791,10 @@ async fn handle_events_command(config: &AppConfig, command: EventsCommands) -> R
             offline,
         } => {
             if offline {
+                anyhow::ensure!(
+                    !client.is_remote(),
+                    "`events tail --offline` is local-only and cannot be used with a remote `--profile`"
+                );
                 let agent = agent.ok_or_else(|| {
                     anyhow!(
                         "--offline requires an explicit --agent when no configured default is available"
@@ -2574,8 +2804,7 @@ async fn handle_events_command(config: &AppConfig, command: EventsCommands) -> R
                     config, &agent, before_seq, after_seq, limit, order,
                 )?)?);
             }
-            let client = LocalClient::new(config.clone())?;
-            let agent = resolve_agent_id(&client, agent).await?;
+            let agent = resolve_agent_id(client, agent).await?;
             let page = client
                 .agent_events_page(
                     &agent,
@@ -2595,8 +2824,9 @@ async fn handle_events_command(config: &AppConfig, command: EventsCommands) -> R
             max_events,
             agent,
         } => {
-            let client = LocalClient::new(config.clone())?;
-            let agent = resolve_agent_id(&client, agent).await?;
+            let agent = resolve_agent_id(client, agent).await?;
+            let mut last_emitted_seq: Option<u64> = None;
+            let mut expected_epoch: Option<String> = None;
             let mut stream = client
                 .stream_agent_events(
                     &agent,
@@ -2604,9 +2834,64 @@ async fn handle_events_command(config: &AppConfig, command: EventsCommands) -> R
                 )
                 .await?;
             let mut seen = 0usize;
+            let mut consecutive_reconnects = 0usize;
+            const MAX_REMOTE_RECONNECTS: usize = 3;
+            let mut stdout = std::io::stdout();
             loop {
-                let event = stream.next_event().await?;
-                println!("{}", serde_json::to_string(&event.data)?);
+                let event = match stream.next_event().await {
+                    Ok(event) => {
+                        consecutive_reconnects = 0;
+                        event
+                    }
+                    Err(error)
+                        if client.is_remote()
+                            && holon::remote_cli::is_transient_stream_disconnect(&error)
+                            && consecutive_reconnects < MAX_REMOTE_RECONNECTS =>
+                    {
+                        consecutive_reconnects += 1;
+                        let backoff_ms = 100u64 * (1u64 << (consecutive_reconnects - 1).min(3));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        let resume_after = last_emitted_seq.or(after_seq);
+                        let resume_limit = if last_emitted_seq.is_some() {
+                            None
+                        } else {
+                            limit
+                        };
+                        stream = client
+                            .stream_agent_events(
+                                &agent,
+                                holon::client::EventStreamRequest {
+                                    after_seq: resume_after,
+                                    limit: resume_limit,
+                                },
+                            )
+                            .await?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(epoch) = event.data.event_log_epoch.as_deref() {
+                    if let Some(expected) = expected_epoch.as_deref() {
+                        anyhow::ensure!(
+                            epoch == expected,
+                            "event stream epoch changed from `{expected}` to `{epoch}` for agent `{agent}`; \
+                             refusing to silently restart or skip events"
+                        );
+                    } else {
+                        expected_epoch = Some(epoch.to_string());
+                    }
+                }
+                if let Some(prev_seq) = last_emitted_seq {
+                    anyhow::ensure!(
+                        event.data.event_seq > prev_seq,
+                        "event stream sequence regressed or duplicated after reconnect \
+                         (expected > {prev_seq}, got {}) for agent `{agent}`",
+                        event.data.event_seq
+                    );
+                }
+                writeln!(stdout, "{}", serde_json::to_string(&event.data)?)?;
+                stdout.flush()?;
+                last_emitted_seq = Some(event.data.event_seq);
                 seen += 1;
                 if max_events.is_some_and(|max| seen >= max) {
                     return Ok(());
@@ -2691,7 +2976,12 @@ fn offline_event_page(
     })
 }
 
-async fn handle_debug_command(config: AppConfig, json: bool, command: DebugCommands) -> Result<()> {
+async fn handle_debug_command(
+    config: AppConfig,
+    remote_client: Option<LocalClient>,
+    json: bool,
+    command: DebugCommands,
+) -> Result<()> {
     match command {
         DebugCommands::Prompt {
             text,
@@ -2699,15 +2989,30 @@ async fn handle_debug_command(config: AppConfig, json: bool, command: DebugComma
             authority_class,
             manifest,
             budget,
-        } => dump_prompt(config, text, agent, authority_class, manifest, budget).await,
+        } => {
+            dump_prompt(
+                config,
+                remote_client,
+                text,
+                agent,
+                authority_class,
+                manifest,
+                budget,
+            )
+            .await
+        }
         DebugCommands::Latency {
             agent,
             limit,
             events_limit,
         } => print_latency_diagnostics(&config, agent, limit, events_limit),
-        DebugCommands::Performance => print_performance_diagnostics(&config, json).await,
+        DebugCommands::Performance => {
+            let client = client_or_local(&config, remote_client.as_ref(), None)?;
+            print_performance_diagnostics(&client, json).await
+        }
         DebugCommands::Trace { trace_id, search } => {
-            print_trace_diagnostics(&config, trace_id, search, json).await
+            let client = client_or_local(&config, remote_client.as_ref(), None)?;
+            print_trace_diagnostics(&client, trace_id, search, json).await
         }
         DebugCommands::RuntimeDb { command } => {
             handle_runtime_db_debug_command(&config, json, command)
@@ -4347,8 +4652,7 @@ fn print_latency_diagnostics(
     Ok(())
 }
 
-async fn print_performance_diagnostics(config: &AppConfig, json: bool) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+async fn print_performance_diagnostics(client: &LocalClient, json: bool) -> Result<()> {
     let snapshot = client.performance_diagnostics().await?;
     if json {
         return print_json(&serde_json::to_value(snapshot)?);
@@ -4366,12 +4670,11 @@ async fn print_performance_diagnostics(config: &AppConfig, json: bool) -> Result
 }
 
 async fn print_trace_diagnostics(
-    config: &AppConfig,
+    client: &LocalClient,
     trace_id: Option<String>,
     search: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
     if let Some(query) = search {
         let traces = client.search_recent_traces(&query).await?;
         if json {
@@ -4683,11 +4986,12 @@ fn format_duration_ms(duration_ms: u64) -> String {
 
 async fn handle_daemon_command(
     config: AppConfig,
+    remote_client: Option<LocalClient>,
     json_mode: bool,
     command: DaemonCommands,
 ) -> Result<()> {
     let command_path = daemon_command_path(&command);
-    let envelope = match run_daemon_command(config, command).await {
+    let envelope = match run_daemon_command(config, remote_client, command).await {
         Ok(DaemonCommandPayload::Data(data)) => {
             holon::daemon_cli::DaemonEnvelope::ok(command_path, data)
         }
@@ -4743,8 +5047,12 @@ fn daemon_command_path(command: &DaemonCommands) -> &'static str {
 
 async fn run_daemon_command(
     config: AppConfig,
+    remote_client: Option<LocalClient>,
     command: DaemonCommands,
 ) -> Result<DaemonCommandPayload> {
+    if let Some(client) = remote_client {
+        return run_remote_daemon_command(client, command).await;
+    }
     Ok(match command {
         DaemonCommands::Start {
             options,
@@ -4849,6 +5157,59 @@ async fn run_daemon_command(
     })
 }
 
+async fn run_remote_daemon_command(
+    client: LocalClient,
+    command: DaemonCommands,
+) -> Result<DaemonCommandPayload> {
+    let caller = control_caller()?;
+    let client = client.with_caller_agent_id(caller)?;
+    Ok(match command {
+        DaemonCommands::Status => {
+            let status = client.runtime_status().await?;
+            let data = serde_json::to_value(&status)?;
+            if status.startup_queue_failure.is_some() {
+                DaemonCommandPayload::BlockedWithData(
+                    data,
+                    holon::daemon_cli::DaemonError::new(
+                        holon::daemon_cli::DaemonErrorKind::Precondition,
+                        "startup_queue_failure",
+                        "remote daemon reported a startup queue recovery failure",
+                        false,
+                    ),
+                )
+            } else if !status.healthy {
+                DaemonCommandPayload::BlockedWithData(
+                    data,
+                    holon::daemon_cli::DaemonError::new(
+                        holon::daemon_cli::DaemonErrorKind::DaemonUnavailable,
+                        "daemon_not_ready",
+                        "remote daemon is running but not yet healthy/ready",
+                        true,
+                    ),
+                )
+            } else {
+                DaemonCommandPayload::Data(data)
+            }
+        }
+        DaemonCommands::Stop => {
+            DaemonCommandPayload::Data(serde_json::to_value(client.runtime_shutdown().await?)?)
+        }
+        DaemonCommands::Quarantine {
+            retry: Some(agent_id),
+        } => DaemonCommandPayload::Data(client.retry_constructor_quarantine(&agent_id).await?),
+        DaemonCommands::Quarantine { retry: None }
+        | DaemonCommands::Start { .. }
+        | DaemonCommands::Restart { .. }
+        | DaemonCommands::PrepareUpdate
+        | DaemonCommands::ValidateStartup { .. }
+        | DaemonCommands::Logs { .. } => {
+            anyhow::bail!(
+                "this daemon subcommand is local-only and cannot run against a remote `--profile`"
+            )
+        }
+    })
+}
+
 fn daemon_launch_payload(
     result: holon::daemon::DaemonLifecycleResult,
 ) -> Result<DaemonCommandPayload> {
@@ -4942,18 +5303,26 @@ fn resolve_cli_workspace_selector_path(
 
 async fn handle_workspace_command(
     config: &AppConfig,
+    client: &LocalClient,
     json: bool,
     command: WorkspaceCommands,
 ) -> Result<()> {
     let caller = control_caller()?;
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
         WorkspaceCommands::Repair { path } => {
             anyhow::ensure!(
                 !path.as_os_str().is_empty(),
                 "workspace path must not be empty"
             );
-            let path = if path.is_absolute() {
+            let path = if client.is_remote() {
+                holon::remote_cli::validate_remote_daemon_path(
+                    client.profile_name().unwrap_or("remote"),
+                    "holon workspace repair",
+                    "<PATH>",
+                    &path,
+                )?;
+                path
+            } else if path.is_absolute() {
                 path
             } else {
                 std::env::current_dir()
@@ -4971,11 +5340,24 @@ async fn handle_workspace_command(
             Ok(())
         }
         WorkspaceCommands::List { agent, all } => {
-            let view = workspace_list_view(agent.as_deref(), all, caller.as_deref())?;
+            let list_caller = if client.is_remote() {
+                None
+            } else {
+                caller.as_deref()
+            };
+            let view = workspace_list_view(agent.as_deref(), all, list_caller)?;
             print_json(&serde_json::to_value(client.list_workspaces(view).await?)?)
         }
         WorkspaceCommands::Attach { agent, path } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(client, config, agent)?;
+            if client.is_remote() {
+                holon::remote_cli::validate_remote_daemon_path(
+                    client.profile_name().unwrap_or("remote"),
+                    "holon workspace attach",
+                    "<PATH>",
+                    &path,
+                )?;
+            }
             print_json(&serde_json::to_value(
                 client
                     .attach_workspace(&agent, path.display().to_string())
@@ -4986,7 +5368,7 @@ async fn handle_workspace_command(
             agent,
             confirm_agent_home_recovery,
         } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(client, config, agent)?;
             print_json(&serde_json::to_value(
                 client
                     .exit_workspace_with_recovery_confirmation(&agent, confirm_agent_home_recovery)
@@ -4998,7 +5380,7 @@ async fn handle_workspace_command(
             agent,
             workspace_id,
         } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = cli_target_agent(client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.detach_workspace(&agent, workspace_id).await?,
             )?)
@@ -5013,7 +5395,7 @@ async fn handle_workspace_command(
         )?),
         WorkspaceCommands::Status { agent, output } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             let state = client.workspace_state(&agent).await?;
             emit_workspace_command_output(
                 output,
@@ -5031,8 +5413,20 @@ async fn handle_workspace_command(
             output,
         } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            let agent = cli_target_agent(config, agent)?;
-            let resolved_path = resolve_cli_workspace_selector_path("workspace switch", path)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            let resolved_path = if client.is_remote() {
+                if let Some(ref p) = path {
+                    holon::remote_cli::validate_remote_daemon_path(
+                        client.profile_name().unwrap_or("remote"),
+                        "holon workspace switch",
+                        "--path",
+                        p,
+                    )?;
+                }
+                path
+            } else {
+                resolve_cli_workspace_selector_path("workspace switch", path)?
+            };
             let request = holon::client::wire::SwitchWorkspaceRequest {
                 workspace_id: workspace_id
                     .clone()
@@ -5063,23 +5457,22 @@ async fn handle_workspace_command(
             )
         }
         WorkspaceCommands::Worktree { command } => {
-            handle_worktree_command(config, json, command, caller.as_deref()).await
+            handle_worktree_command(config, client, json, command, caller.as_deref()).await
         }
     }
 }
 
 async fn handle_worktree_command(
     config: &AppConfig,
+    client: &LocalClient,
     json: bool,
     command: WorktreeCommands,
     caller: Option<&str>,
 ) -> Result<()> {
-    let client =
-        LocalClient::new(config.clone())?.with_caller_agent_id(caller.map(str::to_owned))?;
     match command {
         WorktreeCommands::List { agent, output } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             let summary = client.worktree_summary(&agent).await?;
             emit_workspace_command_output(
                 output,
@@ -5100,7 +5493,17 @@ async fn handle_worktree_command(
             output,
         } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            if client.is_remote() {
+                if let Some(ref p) = path {
+                    holon::remote_cli::validate_remote_daemon_path(
+                        client.profile_name().unwrap_or("remote"),
+                        "holon workspace worktree create",
+                        "--path",
+                        p,
+                    )?;
+                }
+            }
             let request = holon::client::wire::CreateWorktreeRequest {
                 workspace_id,
                 branch,
@@ -5135,8 +5538,20 @@ async fn handle_worktree_command(
             output,
         } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            let agent = cli_target_agent(config, agent)?;
-            let resolved_path = resolve_cli_workspace_selector_path("worktree remove", path)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            let resolved_path = if client.is_remote() {
+                if let Some(ref p) = path {
+                    holon::remote_cli::validate_remote_daemon_path(
+                        client.profile_name().unwrap_or("remote"),
+                        "holon workspace worktree remove",
+                        "--path",
+                        p,
+                    )?;
+                }
+                path
+            } else {
+                resolve_cli_workspace_selector_path("worktree remove", path)?
+            };
             ensure_exactly_one_selector(
                 "worktree remove",
                 &[execution_root_id.is_some(), resolved_path.is_some()],
@@ -5282,11 +5697,14 @@ fn workspace_list_view<'a>(
     }
 }
 
-async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+async fn handle_task_command(
+    config: &AppConfig,
+    client: &LocalClient,
+    command: TaskCommands,
+) -> Result<()> {
     match command {
         TaskCommands::List { limit, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.agent_tasks(&agent, limit).await?,
             )?)
@@ -5302,9 +5720,21 @@ async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Resul
             max_output_tokens,
             agent,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            if client.is_remote() {
+                if let Some(dir) = workdir.as_deref() {
+                    holon::remote_cli::validate_remote_daemon_path(
+                        client.profile_name().unwrap_or("remote"),
+                        "holon task run",
+                        "--workdir",
+                        Path::new(dir),
+                    )?;
+                }
+            }
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/tasks"),
                 &CreateCommandTaskRequest {
                     summary,
@@ -5317,13 +5747,21 @@ async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Resul
                     max_output_tokens,
                     accepts_input: Some(false),
                     authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
+                    invocation_context,
                 },
             )
             .await
+            .map_err(|error| {
+                annotate_remote_write_ambiguity(
+                    client,
+                    "task run",
+                    &format!("inspect `holon --profile <NAME> task list --agent {agent}` before retrying"),
+                    error,
+                )
+            })
         }
         TaskCommands::Status { task_id, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.task_status(&agent, &task_id).await?,
             )?)
@@ -5333,26 +5771,30 @@ async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Resul
             text,
             agent,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/tasks/{task_id}/input"),
                 &TaskInputRequest {
                     text,
                     authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
+                    invocation_context,
                 },
             )
             .await
         }
         TaskCommands::Stop { task_id, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/tasks/{task_id}/stop"),
                 &TaskStopRequest {
                     authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
+                    invocation_context,
                 },
             )
             .await
@@ -5362,6 +5804,7 @@ async fn handle_task_command(config: &AppConfig, command: TaskCommands) -> Resul
 
 async fn handle_timer_command(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     json: bool,
     command: TimerCommands,
 ) -> Result<()> {
@@ -5372,12 +5815,12 @@ async fn handle_timer_command(
     } = command
     {
         let output = holon::cli::resolve_json_output(json, output)?;
-        return handle_timer_get(config, &timer_id, agent, output).await;
+        return handle_timer_get(config, remote_client, &timer_id, agent, output).await;
     }
 
     let (invocation_context, authority_class) = control_caller_context()?;
     let caller = invocation_context.map(|context| context.caller_agent_id);
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller)?;
+    let client = client_or_local(config, remote_client, caller)?;
     match command {
         TimerCommands::Create { options } => {
             if options.calendar_expression.is_some() && options.every_ms.is_some() {
@@ -5387,7 +5830,7 @@ async fn handle_timer_command(
                 );
             }
             let duration_ms = options.resolve_duration_ms(chrono::Utc::now())?;
-            let agent = cli_target_agent(config, options.agent)?;
+            let agent = cli_target_agent(&client, config, options.agent)?;
             print_json(&serde_json::to_value(
                 client
                     .create_timer_with_request(
@@ -5403,11 +5846,19 @@ async fn handle_timer_command(
                             authority_class: Some(authority_class),
                         },
                     )
-                    .await?,
+                    .await
+                    .map_err(|error| {
+                        annotate_remote_write_ambiguity(
+                            &client,
+                            "timer create",
+                            &format!("inspect `holon --profile <NAME> timer list --agent {agent}` before retrying"),
+                            error,
+                        )
+                    })?,
             )?)
         }
         TimerCommands::List { limit, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(&client, config, agent)?;
             print_json(&serde_json::to_value(client.timers(&agent, limit).await?)?)
         }
         TimerCommands::Get { .. } => unreachable!("handled above"),
@@ -5416,7 +5867,7 @@ async fn handle_timer_command(
             agent,
             content,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(&client, config, agent)?;
             print_json(&serde_json::to_value(
                 client
                     .edit_timer_content(&agent, &timer_id, &content.into_patch())
@@ -5424,19 +5875,19 @@ async fn handle_timer_command(
             )?)
         }
         TimerCommands::Pause { timer_id, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(&client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.pause_timer(&agent, &timer_id).await?,
             )?)
         }
         TimerCommands::Resume { timer_id, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(&client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.resume_timer(&agent, &timer_id).await?,
             )?)
         }
         TimerCommands::Cancel { timer_id, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(&client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.cancel_timer(&agent, &timer_id).await?,
             )?)
@@ -5446,6 +5897,7 @@ async fn handle_timer_command(
 
 async fn handle_timer_get(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     timer_id: &str,
     explicit_agent: Option<String>,
     output: TimerOutputFormat,
@@ -5457,16 +5909,14 @@ async fn handle_timer_get(
             return report_timer_get_error(json_mode, "invalid_caller_context", &error, None);
         }
     };
-    let agent = match cli_target_agent(config, explicit_agent) {
-        Ok(agent) => agent,
+    let client = match client_or_local(config, remote_client, caller) {
+        Ok(client) => client,
         Err(error) => {
             return report_timer_get_error(json_mode, "invalid_caller_context", &error, None);
         }
     };
-    let client = match LocalClient::new(config.clone())
-        .and_then(|client| client.with_caller_agent_id(caller))
-    {
-        Ok(client) => client,
+    let agent = match cli_target_agent(&client, config, explicit_agent) {
+        Ok(agent) => agent,
         Err(error) => {
             return report_timer_get_error(json_mode, "invalid_caller_context", &error, None);
         }
@@ -5630,10 +6080,10 @@ fn render_timer_text(timer: &holon::types::TimerRecord) -> String {
 
 async fn handle_work_item_command(
     config: &AppConfig,
+    client: &LocalClient,
     json: bool,
     command: WorkItemCommands,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
     match command {
         WorkItemCommands::List {
             limit,
@@ -5642,7 +6092,7 @@ async fn handle_work_item_command(
             agent,
         } => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             let possible_filter = filter
                 .to_possible_value()
                 .expect("all WorkItemListFilter variants have a CLI value");
@@ -5684,20 +6134,22 @@ async fn handle_work_item_command(
             work_item_id,
             agent,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             print_json(&serde_json::to_value(
                 client.work_item(&agent, &work_item_id).await?,
             )?)
         }
         WorkItemCommands::Create { objective, agent } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/work-items"),
                 &CreateWorkItemRequest {
                     objective,
                     authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
+                    invocation_context,
                 },
             )
             .await
@@ -5708,15 +6160,17 @@ async fn handle_work_item_command(
             clear_blocker,
             agent,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/work-items/{work_item_id}/pick"),
                 &PickWorkItemRequest {
                     reason,
                     clear_blocker,
                     authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
+                    invocation_context,
                 },
             )
             .await
@@ -5730,7 +6184,7 @@ async fn handle_work_item_command(
             recheck_after,
             agent,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             let plan_status = plan_status
                 .map(|value| parse_work_item_plan_status(&value))
                 .transpose()?;
@@ -5742,20 +6196,23 @@ async fn handle_work_item_command(
                 .map(|value| serde_json::from_str::<serde_json::Value>(&value))
                 .transpose()
                 .context("--blocked-by-json must contain valid JSON")?;
-            post_control_json(
-                config,
-                &format!("/control/agents/{agent}/work-items/{work_item_id}"),
-                &UpdateWorkItemRequest {
-                    objective,
-                    plan_status,
-                    todo_list,
-                    blocked_by,
-                    recheck_after: recheck_after.map(Some),
-                    authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
-                },
-            )
-            .await
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
+            let value: serde_json::Value = client
+                .patch_control_json(
+                    &format!("/control/agents/{agent}/work-items/{work_item_id}"),
+                    &UpdateWorkItemRequest {
+                        objective,
+                        plan_status,
+                        todo_list,
+                        blocked_by,
+                        recheck_after: recheck_after.map(Some),
+                        authority_class: Some(cli_authority_class()?),
+                        invocation_context,
+                    },
+                )
+                .await?;
+            print_json(&value)
         }
         WorkItemCommands::Complete {
             work_item_id,
@@ -5763,15 +6220,17 @@ async fn handle_work_item_command(
             report_file,
             agent,
         } => {
-            let agent = cli_target_agent(config, agent)?;
+            let agent = cli_target_agent(client, config, agent)?;
             let report_text = read_report_input(report, report_file)?;
+            let invocation_context =
+                invocation_context_for_client(client, cli_invocation_context()?);
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/work-items/{work_item_id}/complete"),
                 &CompleteWorkItemRequest {
                     report_text,
                     authority_class: Some(cli_authority_class()?),
-                    invocation_context: cli_invocation_context()?,
+                    invocation_context,
                 },
             )
             .await
@@ -5779,7 +6238,21 @@ async fn handle_work_item_command(
     }
 }
 
-fn cli_target_agent(config: &AppConfig, explicit: Option<String>) -> Result<String> {
+fn cli_target_agent(
+    client: &LocalClient,
+    config: &AppConfig,
+    explicit: Option<String>,
+) -> Result<String> {
+    if client.is_remote() {
+        let agent = explicit.ok_or_else(|| {
+            holon::remote_cli::usage_error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "remote profile requires an explicit target agent ID",
+            )
+        })?;
+        holon::types::ids::validate_agent_id_format(&agent)?;
+        return Ok(agent);
+    }
     let context = cli_invocation_context()?;
     if let Some(agent) = explicit {
         return Ok(agent);
@@ -5789,8 +6262,19 @@ fn cli_target_agent(config: &AppConfig, explicit: Option<String>) -> Result<Stri
         .unwrap_or_else(|| config.default_agent_id.clone()))
 }
 
-fn cli_agent_list_selector(flag: &str, value: String, caller: Option<&str>) -> Result<String> {
+fn cli_agent_list_selector(
+    client: &LocalClient,
+    flag: &str,
+    value: String,
+    caller: Option<&str>,
+) -> Result<String> {
     if value == "self" {
+        if client.is_remote() {
+            return Err(holon::remote_cli::usage_error(
+                clap::error::ErrorKind::InvalidValue,
+                format!("remote profile does not resolve `{flag} self`; pass an explicit remote agent ID"),
+            ));
+        }
         return caller
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("{flag} self requires agent mode"));
@@ -5799,14 +6283,13 @@ fn cli_agent_list_selector(flag: &str, value: String, caller: Option<&str>) -> R
     Ok(value)
 }
 
-async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Result<()> {
+async fn handle_queue_command(client: &LocalClient, command: QueueCommands) -> Result<()> {
     use holon::client::wire::{
         DiscardQueueMessageRequest, InjectQueueMessageRequest, QueueDispositionsQuery,
         QueueMessagesQuery,
     };
     use holon::types::QueueDisposition;
 
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
     match command {
         QueueCommands::Messages {
             agent,
@@ -5847,7 +6330,17 @@ async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Res
             let request = InjectQueueMessageRequest { expected_turn_id };
             let response = client
                 .inject_queue_message(&agent, &message_id, &request)
-                .await?;
+                .await
+                .map_err(|error| {
+                    annotate_remote_write_ambiguity(
+                        client,
+                        "queue inject",
+                        &format!(
+                            "inspect `holon --profile <NAME> queue inspect --agent {agent} {message_id}` before retrying"
+                        ),
+                        error,
+                    )
+                })?;
             print_json(&serde_json::to_value(response)?)
         }
         QueueCommands::Discard {
@@ -5859,7 +6352,17 @@ async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Res
             let request = DiscardQueueMessageRequest { reason, confirm };
             let response = client
                 .discard_queue_message(&agent, &message_id, &request)
-                .await?;
+                .await
+                .map_err(|error| {
+                    annotate_remote_write_ambiguity(
+                        client,
+                        "queue discard",
+                        &format!(
+                            "inspect `holon --profile <NAME> queue inspect --agent {agent} {message_id}` before retrying"
+                        ),
+                        error,
+                    )
+                })?;
             print_json(&serde_json::to_value(response)?)
         }
         QueueCommands::Dispositions {
@@ -5902,34 +6405,59 @@ async fn control_target(
     explicit_agent: Option<&str>,
     caller: Option<&str>,
 ) -> Result<String> {
-    let agent_id = match explicit_agent.or(caller) {
-        Some(agent) => agent.to_owned(),
-        None => client
-            .configured_default_agent_id()
-            .await?
-            .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
+    let agent_id = if client.is_remote() {
+        explicit_agent
+            .ok_or_else(|| {
+                holon::remote_cli::usage_error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "remote profile requires an explicit `--agent <AGENT_ID>`",
+                )
+            })?
+            .to_owned()
+    } else {
+        match explicit_agent.or(caller) {
+            Some(agent) => agent.to_owned(),
+            None => client
+                .configured_default_agent_id()
+                .await?
+                .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
+        }
     };
     holon::types::ids::validate_agent_id_format(&agent_id)?;
     Ok(agent_id)
 }
 
 fn resolve_required_control_caller(
+    client: &LocalClient,
     command: &str,
     explicit_from: Option<&str>,
     caller: Option<&str>,
 ) -> Result<String> {
-    let agent_id = match explicit_from.or(caller) {
-        Some(agent) => agent.to_owned(),
-        None => {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::MissingRequiredArgument,
-                format!(
-                    "{command} requires an agent caller context ({}) or explicit --from <agent_id>; \
-                     to send an operator instruction from a terminal, use `holon prompt [--agent <target>]`",
-                    holon::types::HOLON_CALLER_AGENT_ID_ENV
-                ),
-            )
-            .into());
+    let agent_id = if client.is_remote() {
+        explicit_from
+            .ok_or_else(|| {
+                holon::remote_cli::usage_error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    format!(
+                        "{command} requires explicit --from <agent_id> when targeting a remote profile"
+                    ),
+                )
+            })?
+            .to_owned()
+    } else {
+        match explicit_from.or(caller) {
+            Some(agent) => agent.to_owned(),
+            None => {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    format!(
+                        "{command} requires an agent caller context ({}) or explicit --from <agent_id>; \
+                         to send an operator instruction from a terminal, use `holon prompt [--agent <target>]`",
+                        holon::types::HOLON_CALLER_AGENT_ID_ENV
+                    ),
+                )
+                .into());
+            }
         }
     };
     holon::types::ids::validate_agent_id_format(&agent_id)?;
@@ -6071,13 +6599,13 @@ fn agent_create_request(options: AgentCreateOptions) -> Result<http::CreateAgent
 
 async fn handle_agent_command(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     json: bool,
     command: Option<AgentCommands>,
 ) -> Result<()> {
     match command {
         None => {
-            let client =
-                LocalClient::new(config.clone())?.with_caller_agent_id(control_caller()?)?;
+            let client = client_or_local(config, remote_client, control_caller()?)?;
             print_json(&serde_json::to_value(client.list_agent_entries().await?)?)
         }
         Some(AgentCommands::List {
@@ -6089,13 +6617,15 @@ async fn handle_agent_command(
             let output = holon::cli::resolve_json_output(json, output)?;
             let caller = control_caller()?;
             let agent_mode = caller.is_some();
+            let client = client_or_local(config, remote_client, caller.clone())?;
             let lineage_parent = parent
-                .map(|value| cli_agent_list_selector("--parent", value, caller.as_deref()))
+                .map(|value| cli_agent_list_selector(&client, "--parent", value, caller.as_deref()))
                 .transpose()?;
             let supervisor_id = supervisor
-                .map(|value| cli_agent_list_selector("--supervisor", value, caller.as_deref()))
+                .map(|value| {
+                    cli_agent_list_selector(&client, "--supervisor", value, caller.as_deref())
+                })
                 .transpose()?;
-            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller)?;
             let entries = client
                 .list_agent_entries_filtered(
                     lineage_parent.as_deref(),
@@ -6115,15 +6645,20 @@ async fn handle_agent_command(
                     "holon agent tree is restricted to operator mode and cannot query the global agent tree in agent mode (caller `{caller_id}`); use `holon agent list --supervisor self` or `holon agent list --parent self` instead"
                 );
             }
-            let client = LocalClient::new(config.clone())?;
+            let client = client_or_local(config, remote_client, None)?;
             let tree = client.operator_agent_tree().await?;
             let value = serde_json::to_value(&tree)?;
             let rendered = format_agent_tree_text(&tree);
             emit_agent_command_output(output, false, &value, &rendered)
         }
         Some(AgentCommands::Get { agent_id, detail }) => {
-            let agent = cli_target_agent(config, agent_id)?;
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
+            let agent = cli_target_agent(&client, config, agent_id)?;
             match detail {
                 AgentDetailArg::Compact => print_json(&serde_json::to_value(
                     client.get_agent_compact(&agent).await?,
@@ -6136,8 +6671,17 @@ async fn handle_agent_command(
             }
         }
         Some(AgentCommands::Status { agent_id, detail }) => {
-            let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
+            let agent = if client.is_remote() {
+                cli_target_agent(&client, config, agent_id)?
+            } else {
+                agent_id.unwrap_or_else(|| config.default_agent_id.clone())
+            };
             let status = match detail {
                 AgentDetailArg::Compact => client
                     .agent_status_compact(&agent)
@@ -6188,6 +6732,7 @@ async fn handle_agent_command(
         }) => {
             handle_agent_delete(
                 config,
+                remote_client,
                 &agent_id,
                 yes,
                 dry_run,
@@ -6221,11 +6766,17 @@ async fn handle_agent_command(
         }) => {
             if !resources {
                 if let Some(deletion_id) = deletion_id {
-                    return handle_agent_deletion_record(config, &deletion_id, json).await;
+                    return handle_agent_deletion_record(config, remote_client, &deletion_id, json)
+                        .await;
                 }
-                return handle_agent_deletions(config, status, json).await;
+                return handle_agent_deletions(config, remote_client, status, json).await;
             }
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
             if let Some(execution_root_id) = retry_root {
                 let request = holon::client::wire::RetryDeletionResource {
                     deletion_id: deletion_id.context("missing original deletion id")?,
@@ -6276,15 +6827,36 @@ async fn handle_agent_command(
             Ok(())
         }
         Some(AgentCommands::Create { agent_id, options }) => {
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
             post_control_json(
-                config,
+                &client,
                 &format!("/control/agents/{agent_id}/create"),
                 &agent_create_request(options)?,
             )
             .await
+            .map_err(|error| {
+                annotate_remote_write_ambiguity(
+                    &client,
+                    "agent create",
+                    &format!(
+                        "inspect `holon --profile <NAME> agent get {agent_id}` before retrying"
+                    ),
+                    error,
+                )
+            })
         }
         Some(AgentCommands::Repair { agent_id }) => {
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
             let repair = client.repair_agent(&agent_id).await?;
             let detail = match repair.job_id {
                 Some(job_id) => client
@@ -6307,7 +6879,12 @@ async fn handle_agent_command(
             evidence_hash,
             confirmation_token,
         }) => {
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
             if !apply {
                 let response = client.inspect_agent_deletion_repair(&agent_id).await?;
                 return print_json(&serde_json::to_value(response)?);
@@ -6358,16 +6935,30 @@ async fn handle_agent_command(
             // keeps a caller trace (#5180); control auth stays the gate.
             let context = cli_invocation_context()?;
             let caller_agent_id = context.map(|context| context.caller_agent_id).or_else(|| {
-                std::env::var("HOLON_AGENT_ID")
-                    .ok()
-                    .filter(|id| !id.trim().is_empty())
+                if remote_client.is_some() {
+                    None
+                } else {
+                    std::env::var("HOLON_AGENT_ID")
+                        .ok()
+                        .filter(|id| !id.trim().is_empty())
+                }
             });
-            let agent_id = agent_id.filter(|id| id != "self");
-            if agent_id.is_none() && caller_agent_id.is_none() {
-                anyhow::bail!("agent rename requires an explicit Agent ID outside an Agent shell");
-            }
-            let agent_id = cli_target_agent(config, agent_id.or_else(|| caller_agent_id.clone()))?;
-            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_agent_id)?;
+            let client = client_or_local(config, remote_client, caller_agent_id.clone())?;
+            let agent_id = if client.is_remote() {
+                cli_target_agent(&client, config, agent_id)?
+            } else {
+                let agent_id = agent_id.filter(|id| id != "self");
+                if agent_id.is_none() && caller_agent_id.is_none() {
+                    anyhow::bail!(
+                        "agent rename requires an explicit Agent ID outside an Agent shell"
+                    );
+                }
+                cli_target_agent(
+                    &client,
+                    config,
+                    agent_id.or_else(|| caller_agent_id.clone()),
+                )?
+            };
             let detail = client.rename_agent(&agent_id, &name).await?;
             print_json(&serde_json::to_value(detail)?)
         }
@@ -6376,7 +6967,7 @@ async fn handle_agent_command(
             // declared caller context is trace-only and malformed declarations fail closed.
             let caller_agent_id = control_caller()?;
             holon::types::ids::validate_agent_id_format(&agent_id)?;
-            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_agent_id)?;
+            let client = client_or_local(config, remote_client, caller_agent_id)?;
             let response = client
                 .promote_agent(
                     &agent_id,
@@ -6390,15 +6981,25 @@ async fn handle_agent_command(
             print_json(&serde_json::to_value(response)?)
         }
         Some(AgentCommands::Start { agent_id }) => {
-            control_agent_lifecycle(config, agent_id, ControlAction::Start).await
+            control_agent_lifecycle(config, remote_client, agent_id, ControlAction::Start).await
         }
         Some(AgentCommands::Stop { agent_id }) => {
-            control_agent_lifecycle(config, agent_id, ControlAction::Stop).await
+            control_agent_lifecycle(config, remote_client, agent_id, ControlAction::Stop).await
         }
         Some(AgentCommands::Abort { agent_id }) => {
-            let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
+            let agent = if client.is_remote() {
+                cli_target_agent(&client, config, agent_id)?
+            } else {
+                agent_id.unwrap_or_else(|| config.default_agent_id.clone())
+            };
             post_control_json(
-                config,
+                &client,
                 &format!("/control/agents/{agent}/current-run/abort"),
                 &http::AbortCurrentRunRequest {
                     run_id: None,
@@ -6410,8 +7011,11 @@ async fn handle_agent_command(
         }
         Some(AgentCommands::Timezone { command }) => {
             let caller = control_caller()?;
-            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
+            let client = client_or_local(config, remote_client, caller.clone())?;
             let target = |explicit: Option<String>| -> Result<String> {
+                if client.is_remote() {
+                    return cli_target_agent(&client, config, explicit);
+                }
                 let id = explicit
                     .or_else(|| caller.clone())
                     .unwrap_or_else(|| config.default_agent_id.clone());
@@ -6434,10 +7038,22 @@ async fn handle_agent_command(
             }
         }
         Some(AgentCommands::Model { command }) => {
-            let client = LocalClient::new(config.clone())?;
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let client = client_or_local(config, remote_client, caller)?;
+            let target = |explicit: Option<String>| -> Result<String> {
+                if client.is_remote() {
+                    cli_target_agent(&client, config, explicit)
+                } else {
+                    Ok(explicit.unwrap_or_else(|| config.default_agent_id.clone()))
+                }
+            };
             match command {
                 AgentModelCommands::Get { agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     let model = client.agent_model(&agent).await?;
                     print_json(&serde_json::to_value(&model)?)
                 }
@@ -6447,7 +7063,7 @@ async fn handle_agent_command(
                     reasoning_effort,
                     service_tier,
                 } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     // Read-modify-write: omitted flags keep the current
                     // override values so switching models no longer silently
                     // clears them (#4363).
@@ -6473,15 +7089,18 @@ async fn handle_agent_command(
                     print_json(&result)
                 }
                 AgentModelCommands::Clear { agent_id } => {
-                    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
+                    let agent = target(agent_id)?;
                     print_json(&client.clear_agent_model_override(&agent).await?)
                 }
             }
         }
         Some(AgentCommands::AcpModel { command }) => {
             let caller = control_caller()?;
-            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
+            let client = client_or_local(config, remote_client, caller.clone())?;
             let target = |explicit: Option<String>| -> Result<String> {
+                if client.is_remote() {
+                    return cli_target_agent(&client, config, explicit);
+                }
                 let id = explicit
                     .or_else(|| caller.clone())
                     .unwrap_or_else(|| config.default_agent_id.clone());
@@ -6536,17 +7155,28 @@ async fn handle_agent_command(
                 }
             }
         }
-        Some(AgentCommands::Trigger { command }) => handle_agent_trigger(config, command).await,
+        Some(AgentCommands::Trigger { command }) => {
+            handle_agent_trigger(config, remote_client, command).await
+        }
         Some(AgentCommands::ResetCallback { agent }) => {
             eprintln!(
                 "warning: `holon agent reset-callback` is deprecated; use `holon inbox webhook rotate` instead."
             );
-            // Keep the legacy configured target for context-free invocations.
-            let agent = match cli_invocation_context()? {
-                None => Some(agent.unwrap_or_else(|| config.default_agent_id.clone())),
-                Some(_) => agent,
+            let agent = if remote_client.is_some() {
+                agent
+            } else {
+                // Keep the legacy configured target for context-free invocations.
+                match cli_invocation_context()? {
+                    None => Some(agent.unwrap_or_else(|| config.default_agent_id.clone())),
+                    Some(_) => agent,
+                }
             };
-            handle_agent_trigger(config, AgentTriggerCommands::Rotate { agent }).await
+            handle_agent_trigger(
+                config,
+                remote_client,
+                AgentTriggerCommands::Rotate { agent },
+            )
+            .await
         }
         Some(AgentCommands::Send {
             target_agent_id,
@@ -6562,6 +7192,7 @@ async fn handle_agent_command(
             let output = holon::cli::resolve_json_output(json, output)?;
             handle_agent_send(
                 config,
+                remote_client,
                 target_agent_id,
                 message,
                 stdin,
@@ -6594,6 +7225,7 @@ async fn handle_agent_command(
             let output = holon::cli::resolve_json_output(json, output)?;
             handle_agent_invoke(
                 config,
+                remote_client,
                 message,
                 stdin,
                 from,
@@ -6620,7 +7252,7 @@ async fn handle_agent_command(
             output,
         }) => {
             let output = holon::cli::resolve_json_output(json, output)?;
-            handle_agent_enqueue(config, text, stdin, agent, priority, output).await
+            handle_agent_enqueue(config, remote_client, text, stdin, agent, priority, output).await
         }
     }
 }
@@ -6821,6 +7453,7 @@ fn parse_invoke_model_spec(spec: &str) -> Result<holon::types::AgentModelRequest
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_send(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     target_agent_id: String,
     message: Option<String>,
     stdin: bool,
@@ -6835,26 +7468,40 @@ async fn handle_agent_send(
     let caller_id = invocation_context
         .as_ref()
         .map(|ctx| ctx.caller_agent_id.clone());
-    let sender_agent_id =
-        resolve_required_control_caller("holon agent send", from.as_deref(), caller_id.as_deref())?;
+    let client = client_or_local(config, remote_client, caller_id.clone())?;
+    let sender_agent_id = resolve_required_control_caller(
+        &client,
+        "holon agent send",
+        from.as_deref(),
+        caller_id.as_deref(),
+    )?;
     let message = read_cli_text_input(message, stdin, "message")?;
     holon::types::ids::validate_agent_id_format(&target_agent_id)?;
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
+    let wire_invocation_context =
+        invocation_context_for_client(&client, invocation_context.clone());
     let receipt = client
         .send_agent_message(
             &sender_agent_id,
             &holon::client::wire::ControlAgentSendMessageRequest {
-                target_agent_id,
+                target_agent_id: target_agent_id.clone(),
                 message,
                 forward,
                 reply_context_id,
                 correlation_id,
                 idempotency_key,
                 authority_class: Some(authority_class),
-                invocation_context: invocation_context.clone(),
+                invocation_context: wire_invocation_context,
             },
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            annotate_remote_write_ambiguity(
+                &client,
+                "agent send",
+                &format!("inspect `holon --profile <NAME> events tail --agent {sender_agent_id}` before retrying (or reuse `--idempotency-key`)"),
+                error,
+            )
+        })?;
     let summary = if receipt.idempotent_replay {
         format!(
             "replayed message delivery {} for agent {}",
@@ -6877,6 +7524,7 @@ async fn handle_agent_send(
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_invoke(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     message: Option<String>,
     stdin: bool,
     from: Option<String>,
@@ -6913,7 +7561,9 @@ async fn handle_agent_invoke(
         )
         .into());
     }
+    let client = client_or_local(config, remote_client, caller_id.clone())?;
     let caller_agent_id = resolve_required_control_caller(
+        &client,
         "holon agent invoke",
         from.as_deref(),
         caller_id.as_deref(),
@@ -6961,7 +7611,8 @@ async fn handle_agent_invoke(
             reply_timeout_ms,
         }
     };
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
+    let wire_invocation_context =
+        invocation_context_for_client(&client, invocation_context.clone());
     let receipt = client
         .invoke_agent(
             &caller_agent_id,
@@ -6969,10 +7620,18 @@ async fn handle_agent_invoke(
                 target,
                 initial_message,
                 authority_class: Some(authority_class),
-                invocation_context: invocation_context.clone(),
+                invocation_context: wire_invocation_context,
             },
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            annotate_remote_write_ambiguity(
+                &client,
+                "agent invoke",
+                &format!("inspect `holon --profile <NAME> task list --agent {caller_agent_id}` before retrying"),
+                error,
+            )
+        })?;
     let summary = format!(
         "invoked agent {}; task_id={}",
         receipt.agent_id, receipt.task_handle.task_id
@@ -6987,6 +7646,7 @@ async fn handle_agent_invoke(
 
 async fn handle_agent_enqueue(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     text: Option<String>,
     stdin: bool,
     agent: Option<String>,
@@ -7004,8 +7664,11 @@ async fn handle_agent_enqueue(
         AgentEnqueuePriorityArg::Normal => holon::types::Priority::Normal,
         AgentEnqueuePriorityArg::Background => holon::types::Priority::Background,
     };
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
+    let client = client_or_local(config, remote_client, caller_id.clone())?;
     let target_agent_id = control_target(&client, agent.as_deref(), caller_id.as_deref()).await?;
+    holon::remote_cli::verify_remote_control_enqueue_compatibility(&client).await?;
+    let wire_invocation_context =
+        invocation_context_for_client(&client, invocation_context.clone());
     let result = client
         .enqueue_agent_followup(
             &target_agent_id,
@@ -7013,10 +7676,18 @@ async fn handle_agent_enqueue(
                 text,
                 priority: Some(priority),
                 authority_class: Some(authority_class),
-                invocation_context: invocation_context.clone(),
+                invocation_context: wire_invocation_context,
             },
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            annotate_remote_write_ambiguity(
+                &client,
+                "agent enqueue",
+                &format!("inspect `holon --profile <NAME> events tail --agent {target_agent_id}` before retrying"),
+                error,
+            )
+        })?;
     let summary = result
         .summary_text
         .clone()
@@ -7031,17 +7702,28 @@ async fn handle_agent_enqueue(
 
 async fn control_agent_lifecycle(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     agent_id: Option<String>,
     action: ControlAction,
 ) -> Result<()> {
-    let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
-    let client = LocalClient::new(config.clone())?;
+    let caller = if remote_client.is_some() {
+        control_caller()?
+    } else {
+        None
+    };
+    let client = client_or_local(config, remote_client, caller)?;
+    let agent = if client.is_remote() {
+        cli_target_agent(&client, config, agent_id)?
+    } else {
+        agent_id.unwrap_or_else(|| config.default_agent_id.clone())
+    };
     print_json(&client.control_agent(&agent, action).await?)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_delete(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     agent_id: &str,
     yes: bool,
     dry_run: bool,
@@ -7064,6 +7746,7 @@ async fn handle_agent_delete(
     if let Some(decision) = resolve {
         return handle_agent_deletion_resolution(
             config,
+            remote_client,
             agent_id,
             decision,
             dry_run,
@@ -7087,7 +7770,9 @@ async fn handle_agent_delete(
     // request leaves this process (#4845). The declaration is advisory and
     // never authorizes; control-plane authentication stays the only source.
     let context = cli_invocation_context()?;
-    let client = LocalClient::new(config.clone())?.with_caller_agent_id(
+    let client = client_or_local(
+        config,
+        remote_client,
         context
             .as_ref()
             .map(|context| context.caller_agent_id.clone()),
@@ -7419,6 +8104,7 @@ async fn supervised_child_incarnation(client: &LocalClient, agent_id: &str) -> R
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_deletion_resolution(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     agent_id: &str,
     decision: DeletionResolveDecision,
     dry_run: bool,
@@ -7431,8 +8117,11 @@ async fn handle_agent_deletion_resolution(
     execution_root_id: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?
-        .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
+    let client = client_or_local(
+        config,
+        remote_client,
+        cli_invocation_context()?.map(|context| context.caller_agent_id),
+    )?;
     if dry_run && decision != DeletionResolveDecision::MigrateHandoffPolicy {
         anyhow::bail!("--dry-run with --resolve is only supported for migrate-handoff-policy");
     }
@@ -7654,10 +8343,16 @@ async fn handle_agent_deletion_resolution(
 
 async fn handle_agent_deletions(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     status: DeletionStatusFilter,
     json: bool,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+    let caller = if remote_client.is_some() {
+        control_caller()?
+    } else {
+        None
+    };
+    let client = client_or_local(config, remote_client, caller)?;
     let response = match status {
         DeletionStatusFilter::NeedsAttention => {
             client.list_agent_deletions_needing_attention().await?
@@ -7693,10 +8388,50 @@ async fn handle_agent_deletions(
             .required_input
             .map(|input| format!("{input:?}"))
             .unwrap_or_else(|| "unspecified".into());
-        eprintln!(
-            "  required input: {required_input}; cancel a pending deletion with: holon agent delete {} --resolve abandon",
-            job.agent_id
-        );
+        let guidance = match job.required_input {
+            Some(holon::types::AgentDeletionRequiredInput::AbandonDecision) => {
+                format!(
+                    "cancel a pending deletion with: holon agent delete {} --resolve abandon",
+                    job.agent_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::RetryQuarantined) => {
+                format!(
+                    "retry quarantined deletion with: holon agent delete {} --resolve retry-quarantined --expected-incarnation <n> --deletion-id {}",
+                    job.agent_id, job.deletion_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::RepairReconcile) => {
+                format!(
+                    "inspect deletion repair with: holon agent deletion-repair {}",
+                    job.agent_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::ManualIntervention) => {
+                format!(
+                    "manual intervention required; inspect read-only with: holon agent deletion-repair {}",
+                    job.agent_id
+                )
+            }
+            Some(holon::types::AgentDeletionRequiredInput::OwnershipResolution)
+            | Some(holon::types::AgentDeletionRequiredInput::Unclassified)
+            | None => {
+                if job.mode == holon::types::AgentDeletionMode::CleanupRepair
+                    || job.phase.is_irreversible_cleanup_started()
+                {
+                    format!(
+                        "inspect read-only with: holon agent deletion-repair {}",
+                        job.agent_id
+                    )
+                } else {
+                    format!(
+                        "cancel a pending deletion with: holon agent delete {} --resolve abandon",
+                        job.agent_id
+                    )
+                }
+            }
+        };
+        eprintln!("  required input: {required_input}; {guidance}");
         if let Some(conflict) = &job.workspace_conflict {
             eprintln!(
                 "  workspace conflict: type={}, root={}{}",
@@ -7820,11 +8555,15 @@ fn print_force_delete_preview(preview: &holon::types::ForceDeletePreview) {
 
 async fn handle_agent_deletion_record(
     config: &AppConfig,
+    remote_client: Option<&LocalClient>,
     deletion_id: &str,
     json: bool,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?
-        .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
+    let client = client_or_local(
+        config,
+        remote_client,
+        cli_invocation_context()?.map(|context| context.caller_agent_id),
+    )?;
     let response = client.get_agent_deletion_record(deletion_id).await?;
     if json {
         return print_json(&serde_json::to_value(&response)?);
@@ -7987,11 +8726,24 @@ async fn wait_for_deletion(
                         .required_input
                         .map(|input| format!("{input:?}"))
                         .unwrap_or_else(|| "unspecified".into());
+                    let next_step = match job.required_input {
+                        Some(holon::types::AgentDeletionRequiredInput::RepairReconcile) => {
+                            format!("Inspect deletion repair: holon agent deletion-repair {agent_id}")
+                        }
+                        Some(holon::types::AgentDeletionRequiredInput::ManualIntervention) => {
+                            format!(
+                                "Manual intervention required; inspect read-only: holon agent deletion-repair {agent_id}"
+                            )
+                        }
+                        _ => format!(
+                            "Cancel deletion: holon agent delete {agent_id} --resolve abandon\n\
+                             For an unowned worktree: holon agent delete {agent_id} --resolve quarantine-worktree --execution-root-id <id>"
+                        ),
+                    };
                     anyhow::bail!(
                         "deletion stopped and needs attention: {reason}\n\
                          Required operator input: {required_input}\n\
-                         Cancel deletion: holon agent delete {agent_id} --resolve abandon\n\
-                         For an unowned worktree: holon agent delete {agent_id} --resolve quarantine-worktree --execution-root-id <id>\n\
+                         {next_step}\n\
                          Inspect: holon agent status {agent_id}"
                     );
                 }
@@ -8049,16 +8801,27 @@ fn format_deletion_phase(phase: &AgentDeletionPhase) -> &'static str {
     }
 }
 
-async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> Result<()> {
+async fn handle_skills_command(
+    config: &AppConfig,
+    client: &LocalClient,
+    command: SkillsCommands,
+) -> Result<()> {
+    let target = |explicit: Option<String>| -> Result<String> {
+        if client.is_remote() {
+            cli_target_agent(client, config, explicit)
+        } else {
+            Ok(explicit.unwrap_or_else(|| config.default_agent_id.clone()))
+        }
+    };
     match command {
         SkillsCommands::List { agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = target(agent)?;
             let response: serde_json::Value =
-                get_json(config, &format!("/agents/{agent}/skills")).await?;
+                get_json(client, &format!("/agents/{agent}/skills")).await?;
             print_json(&response)
         }
         SkillsCommands::Catalog => {
-            let response: serde_json::Value = get_json(config, "/skills/catalog").await?;
+            let response: serde_json::Value = get_json(client, "/skills/catalog").await?;
             print_json(&response)
         }
         SkillsCommands::Add {
@@ -8067,9 +8830,9 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
             skill,
             copy,
         } => {
-            let kind = build_skill_add_kind(&source, remote, skill, copy)?;
+            let kind = build_skill_add_kind(client, &source, remote, skill, copy)?;
             post_control_json(
-                config,
+                client,
                 "/skills/catalog/add",
                 &holon::types::AddSkillRequest { kind },
             )
@@ -8077,7 +8840,7 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
         }
         SkillsCommands::Remove { name } => {
             post_control_json(
-                config,
+                client,
                 "/skills/catalog/remove",
                 &holon::types::RemoveSkillRequest { name },
             )
@@ -8085,7 +8848,7 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
         }
         SkillsCommands::Reconcile { name } => {
             post_control_json(
-                config,
+                client,
                 "/skills/catalog/reconcile",
                 &holon::types::ReconcileSkillRequest { name },
             )
@@ -8093,7 +8856,7 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
         }
         SkillsCommands::Refresh => {
             post_control_json(
-                config,
+                client,
                 "/skills/catalog/refresh",
                 &holon::types::RefreshCatalogRequest {},
             )
@@ -8101,7 +8864,7 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
         }
         SkillsCommands::Update { name } => {
             let response = post_control_json_value(
-                config,
+                client,
                 "/skills/catalog/update",
                 &holon::types::UpdateSkillRequest { name },
             )
@@ -8109,7 +8872,7 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
             let job_id = response["job"]["id"]
                 .as_str()
                 .ok_or_else(|| anyhow!("skill update response did not include a job id"))?;
-            let job = wait_for_job(config, job_id).await?;
+            let job = wait_for_job(client, job_id).await?;
             if job["status"] == "failed" {
                 return Err(anyhow!(
                     "{}",
@@ -8123,30 +8886,30 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
         }
         SkillsCommands::Check { name } => {
             post_control_json(
-                config,
+                client,
                 "/skills/catalog/check",
                 &holon::types::CheckSkillRequest { name },
             )
             .await
         }
         SkillsCommands::Enable { name, copy, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = target(agent)?;
             let mode = if copy {
                 holon::types::SkillInstallMode::Copied
             } else {
                 holon::types::SkillInstallMode::Linked
             };
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/skills/enable"),
                 &holon::types::EnableSkillRequest { name, mode },
             )
             .await
         }
         SkillsCommands::Disable { name, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = target(agent)?;
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/skills/disable"),
                 &holon::types::DisableSkillRequest { name },
             )
@@ -8159,7 +8922,7 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
             copy,
             agent,
         } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = target(agent)?;
             let kind = if remote {
                 let mode = if copy {
                     holon::types::SkillInstallMode::Copied
@@ -8175,19 +8938,19 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
                 if skill.is_some() {
                     anyhow::bail!("--skill requires --remote");
                 }
-                build_skill_install_kind(&name_or_path, copy)?
+                build_skill_install_kind_for_client(client, &name_or_path, copy)?
             };
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/skills/install"),
                 &holon::types::InstallSkillRequest { kind },
             )
             .await
         }
         SkillsCommands::Uninstall { name, agent } => {
-            let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+            let agent = target(agent)?;
             post_control_json(
-                config,
+                client,
                 &format!("/control/agents/{agent}/skills/uninstall"),
                 &holon::types::UninstallSkillRequest { name },
             )
@@ -8196,15 +8959,15 @@ async fn handle_skills_command(config: &AppConfig, command: SkillsCommands) -> R
     }
 }
 
-async fn handle_template_command(config: &AppConfig, command: TemplateCommands) -> Result<()> {
+async fn handle_template_command(client: &LocalClient, command: TemplateCommands) -> Result<()> {
     match command {
         TemplateCommands::Catalog => {
-            let response: serde_json::Value = get_json(config, "/templates/catalog").await?;
+            let response: serde_json::Value = get_json(client, "/templates/catalog").await?;
             print_json(&response)
         }
         TemplateCommands::Show { catalog_id } => {
             let path = template_detail_path(&catalog_id)?;
-            let response: serde_json::Value = get_json(config, &path).await?;
+            let response: serde_json::Value = get_json(client, &path).await?;
             print_json(&response)
         }
     }
@@ -8224,6 +8987,7 @@ fn template_detail_path(catalog_id: &str) -> Result<String> {
 }
 
 fn build_skill_add_kind(
+    client: &LocalClient,
     source: &str,
     remote: bool,
     skill: Option<String>,
@@ -8244,8 +9008,57 @@ fn build_skill_add_kind(
         if skill.is_some() {
             anyhow::bail!("--skill requires --remote");
         }
-        build_skill_install_kind(source, copy)
+        if client.is_remote() {
+            let mode = if copy {
+                holon::types::SkillInstallMode::Copied
+            } else {
+                holon::types::SkillInstallMode::Linked
+            };
+            match holon::remote_cli::classify_remote_skill_source(
+                client.profile_name().unwrap_or("remote"),
+                "holon skills add",
+                source,
+                false,
+            )? {
+                holon::remote_cli::RemoteSkillSource::AbsoluteRemotePath(path) => {
+                    Ok(holon::types::SkillInstallKind::Local { path, mode })
+                }
+                holon::remote_cli::RemoteSkillSource::Named(name) => {
+                    Ok(holon::types::SkillInstallKind::Named { name, mode })
+                }
+            }
+        } else {
+            build_skill_install_kind(source, copy)
+        }
     }
+}
+
+fn build_skill_install_kind_for_client(
+    client: &LocalClient,
+    name_or_path: &str,
+    copy: bool,
+) -> Result<holon::types::SkillInstallKind> {
+    if client.is_remote() {
+        let mode = if copy {
+            holon::types::SkillInstallMode::Copied
+        } else {
+            holon::types::SkillInstallMode::Linked
+        };
+        return match holon::remote_cli::classify_remote_skill_source(
+            client.profile_name().unwrap_or("remote"),
+            "holon skills install",
+            name_or_path,
+            true,
+        )? {
+            holon::remote_cli::RemoteSkillSource::AbsoluteRemotePath(path) => {
+                Ok(holon::types::SkillInstallKind::Local { path, mode })
+            }
+            holon::remote_cli::RemoteSkillSource::Named(name) => {
+                Ok(holon::types::SkillInstallKind::Named { name, mode })
+            }
+        };
+    }
+    build_skill_install_kind(name_or_path, copy)
 }
 
 fn build_skill_install_kind(
@@ -8285,29 +9098,27 @@ fn build_skill_install_kind_from_cwd(
 }
 
 async fn post_control_json<T: serde::Serialize>(
-    config: &AppConfig,
+    client: &LocalClient,
     path: &str,
     payload: &T,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
     let value: serde_json::Value = client.post_control_json(path, payload).await?;
     print_json(&value)
 }
 
 async fn post_control_json_value<T: serde::Serialize>(
-    config: &AppConfig,
+    client: &LocalClient,
     path: &str,
     payload: &T,
 ) -> Result<serde_json::Value> {
-    let client = LocalClient::new(config.clone())?;
     client.post_control_json(path, payload).await
 }
 
-async fn wait_for_job(config: &AppConfig, job_id: &str) -> Result<serde_json::Value> {
+async fn wait_for_job(client: &LocalClient, job_id: &str) -> Result<serde_json::Value> {
     const JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
     let deadline = tokio::time::Instant::now() + JOB_WAIT_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
-        let response = get_json(config, &format!("/jobs/{job_id}")).await?;
+        let response = get_json(client, &format!("/jobs/{job_id}")).await?;
         let job = response
             .get("job")
             .ok_or_else(|| anyhow!("job response did not include a job"))?;
@@ -8322,46 +9133,79 @@ async fn wait_for_job(config: &AppConfig, job_id: &str) -> Result<serde_json::Va
     ))
 }
 
-async fn get_json(config: &AppConfig, path: &str) -> Result<serde_json::Value> {
-    let client = LocalClient::new(config.clone())?;
+async fn get_json(client: &LocalClient, path: &str) -> Result<serde_json::Value> {
     client.get_json(path).await
 }
 
-async fn handle_config_command(command: ConfigCommands, json: bool) -> Result<()> {
-    warn_legacy_acp_config(&config_file_path());
+async fn handle_config_command(
+    remote_client: Option<LocalClient>,
+    command: ConfigCommands,
+    json: bool,
+) -> Result<()> {
+    if remote_client.is_none() {
+        warn_legacy_acp_config(&config_file_path());
+    }
     match command {
-        ConfigCommands::Get { key } => config_get_command(key).await,
+        ConfigCommands::Get { key } => {
+            anyhow::ensure!(
+                remote_client.is_none(),
+                "`config get` reads local persisted config.json and is not supported with a remote `--profile`"
+            );
+            config_get_command(key).await
+        }
         ConfigCommands::Set { key, value, file } => match (value, file) {
-            (Some(value), None) => config_set_command(key, value).await,
+            (Some(value), None) => config_set_command(remote_client, key, value).await,
             (None, Some(file)) => {
                 if key != "auth" {
                     anyhow::bail!(
                         "`--file` is only supported for the 'auth' key (atomic auth migration); got key {key:?}"
                     );
                 }
-                config_set_auth_file_command(file).await
+                config_set_auth_file_command(remote_client, file).await
             }
             // clap rejects `--file` together with a positional value and
             // requires the value when `--file` is absent.
             _ => unreachable!("clap enforces value/--file exclusivity"),
         },
-        ConfigCommands::Unset { key } => config_unset_command(key).await,
-        ConfigCommands::Providers { command } => handle_config_providers_command(command).await,
-        ConfigCommands::Credentials { offline, command } => {
-            config_credentials::handle(offline, command).await
+        ConfigCommands::Unset { key } => config_unset_command(remote_client, key).await,
+        ConfigCommands::Providers { command } => {
+            handle_config_providers_command(remote_client, command).await
         }
-        ConfigCommands::Connector { command } => config_mcp::handle(command, json).await,
-        ConfigCommands::Models { command } => handle_config_models_command(command).await,
+        ConfigCommands::Credentials { offline, command } => {
+            config_credentials::handle(remote_client, offline, command).await
+        }
+        ConfigCommands::Connector { command } => {
+            config_mcp::handle(remote_client, command, json).await
+        }
+        ConfigCommands::Models { command } => {
+            handle_config_models_command(remote_client, command).await
+        }
         ConfigCommands::ModelProviders { command } => {
-            handle_config_model_providers_command(command).await
+            handle_config_model_providers_command(remote_client, command).await
         }
         ConfigCommands::MigrateModelRoutes { write } => {
-            config_migrate_model_routes_command(write).await
+            config_migrate_model_routes_command(remote_client, write).await
         }
-        ConfigCommands::List => config_list_command().await,
+        ConfigCommands::List => {
+            anyhow::ensure!(
+                remote_client.is_none(),
+                "`config list` reads local persisted config.json and is not supported with a remote `--profile`"
+            );
+            config_list_command().await
+        }
         ConfigCommands::Schema => config_schema_command().await,
-        ConfigCommands::WebProviders => config_web_providers_command(),
+        ConfigCommands::WebProviders => {
+            anyhow::ensure!(
+                remote_client.is_none(),
+                "`config web-providers` is local-only and not supported with a remote `--profile`"
+            );
+            config_web_providers_command()
+        }
         ConfigCommands::Doctor => {
+            anyhow::ensure!(
+                remote_client.is_none(),
+                "`config doctor` is local-only and not supported with a remote `--profile`"
+            );
             let config = AppConfig::load_for_config_inspection()?;
             print_json(&provider_doctor(&config))
         }
@@ -8427,7 +9271,15 @@ fn config_web_providers_command() -> Result<()> {
     }))
 }
 
-async fn config_migrate_model_routes_command(write: bool) -> Result<()> {
+async fn config_migrate_model_routes_command(
+    remote_client: Option<LocalClient>,
+    write: bool,
+) -> Result<()> {
+    if let Some(client) = remote_client {
+        let client = client.with_caller_agent_id(control_caller()?)?;
+        let report = client.migrate_model_config_routes(write).await?;
+        return print_json(&serde_json::to_value(report)?);
+    }
     if let Some((client, _response)) = local_runtime_config().await? {
         let report = client.migrate_model_config_routes(write).await?;
         return print_json(&serde_json::to_value(report)?);
@@ -8495,7 +9347,37 @@ async fn config_get_command(key: String) -> Result<()> {
     print_json(&get_config_key(&config, &key)?)
 }
 
-async fn config_set_command(key: String, value: String) -> Result<()> {
+async fn config_set_command(
+    remote_client: Option<LocalClient>,
+    key: String,
+    value: String,
+) -> Result<()> {
+    if let Some(client) = remote_client {
+        let client = client.with_caller_agent_id(control_caller()?)?;
+        let response = apply_remote_runtime_config_update(
+            &client,
+            http::RuntimeConfigUpdateEntry {
+                key: key.clone(),
+                value: Some(serde_json::Value::String(value)),
+                unset: false,
+            },
+        )
+        .await?;
+        let result = response
+            .results
+            .iter()
+            .find(|entry| entry.key == key)
+            .with_context(|| format!("daemon runtime config response omitted result for {key}"))?;
+        print_config_applied_via(ConfigAppliedVia::DaemonApi);
+        return print_json(&serde_json::json!({
+            "applied_via": "daemon_api",
+            "key": key,
+            "changed": response.changed,
+            "effect": result.effect,
+            "reason": result.reason,
+            "reload_generation": response.reload.requested_generation,
+        }));
+    }
     if let Some((client, _response)) = local_runtime_config().await? {
         let response = apply_runtime_config_update(
             &client,
@@ -8530,9 +9412,39 @@ async fn config_set_command(key: String, value: String) -> Result<()> {
 /// The file holds a complete auth section (mode, oidc, optional session). It
 /// is validated as a whole and replaces `config.auth` in one write, so the
 /// persisted config never passes through an invalid combination.
-async fn config_set_auth_file_command(path: std::path::PathBuf) -> Result<()> {
+async fn config_set_auth_file_command(
+    remote_client: Option<LocalClient>,
+    path: std::path::PathBuf,
+) -> Result<()> {
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read auth section file {}", path.display()))?;
+
+    if let Some(client) = remote_client {
+        let client = client.with_caller_agent_id(control_caller()?)?;
+        let response = apply_remote_runtime_config_update(
+            &client,
+            http::RuntimeConfigUpdateEntry {
+                key: "auth".into(),
+                value: Some(serde_json::Value::String(content)),
+                unset: false,
+            },
+        )
+        .await?;
+        let result = response
+            .results
+            .iter()
+            .find(|entry| entry.key == "auth")
+            .context("daemon runtime config response omitted result for auth")?;
+        print_config_applied_via(ConfigAppliedVia::DaemonApi);
+        return print_json(&serde_json::json!({
+            "applied_via": "daemon_api",
+            "key": "auth",
+            "changed": response.changed,
+            "effect": result.effect,
+            "reason": result.reason,
+            "reload_generation": response.reload.requested_generation,
+        }));
+    }
 
     if let Some((client, _response)) = local_runtime_config().await? {
         let response = apply_runtime_config_update(
@@ -8558,7 +9470,24 @@ async fn config_set_auth_file_command(path: std::path::PathBuf) -> Result<()> {
     print_json(&get_config_key(&config, "auth")?)
 }
 
-async fn config_unset_command(key: String) -> Result<()> {
+async fn config_unset_command(remote_client: Option<LocalClient>, key: String) -> Result<()> {
+    if let Some(client) = remote_client {
+        let client = client.with_caller_agent_id(control_caller()?)?;
+        apply_remote_runtime_config_update(
+            &client,
+            http::RuntimeConfigUpdateEntry {
+                key: key.clone(),
+                value: None,
+                unset: true,
+            },
+        )
+        .await?;
+        print_config_applied_via(ConfigAppliedVia::DaemonApi);
+        return print_json(&serde_json::json!({
+            "key": key,
+            "status": "unset"
+        }));
+    }
     if let Some((client, _response)) = local_runtime_config().await? {
         apply_runtime_config_update(
             &client,
@@ -8589,6 +9518,34 @@ async fn config_unset_command(key: String) -> Result<()> {
         "key": key,
         "status": "unset"
     }))
+}
+
+async fn apply_remote_runtime_config_update(
+    client: &LocalClient,
+    update: http::RuntimeConfigUpdateEntry,
+) -> Result<http::RuntimeConfigUpdateResponse> {
+    let key = update.key.clone();
+    let response = client
+        .update_runtime_config(&http::RuntimeConfigUpdateRequest {
+            updates: vec![update],
+        })
+        .await?;
+    let result = response
+        .results
+        .iter()
+        .find(|result| result.key == key)
+        .with_context(|| format!("daemon runtime config response omitted result for {key}"))?;
+    if result.effect == http::RuntimeConfigUpdateEffect::Rejected {
+        anyhow::bail!(
+            "daemon rejected runtime config update for {}: {}",
+            result.key,
+            result.reason
+        );
+    }
+    if result.effect == http::RuntimeConfigUpdateEffect::AcceptedRequiresRestart {
+        eprintln!("daemon_update_note={}: {}", result.key, result.reason);
+    }
+    Ok(response)
 }
 
 async fn config_list_command() -> Result<()> {
@@ -8737,15 +9694,69 @@ async fn apply_runtime_config_updates(
     Ok(response)
 }
 
-async fn handle_config_models_command(command: ConfigModelCommands) -> Result<()> {
+async fn handle_config_models_command(
+    remote_client: Option<LocalClient>,
+    command: ConfigModelCommands,
+) -> Result<()> {
     match command {
         ConfigModelCommands::List {
             provider,
             operation,
             all,
         } => {
-            let config = AppConfig::load_for_config_inspection()?;
             let operation = operation.map(ModelOperationArg::into_media_operation);
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let mut all_models = Vec::new();
+                let providers_to_query: Vec<String> = match provider {
+                    Some(provider) => vec![provider],
+                    None => {
+                        let providers_resp = client.model_providers(operation, all).await?;
+                        providers_resp
+                            .get("providers")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        item.get("id")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_owned)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    }
+                };
+                for provider_id in providers_to_query {
+                    let mut cursor: Option<String> = None;
+                    loop {
+                        let page = client
+                            .provider_models(
+                                &provider_id,
+                                operation,
+                                all,
+                                cursor.as_deref(),
+                                Some(100),
+                            )
+                            .await?;
+                        if let Some(models) =
+                            page.get("models").and_then(serde_json::Value::as_array)
+                        {
+                            all_models.extend(models.iter().cloned());
+                        }
+                        cursor = page
+                            .get("next_cursor")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                }
+                return print_json(&serde_json::Value::Array(all_models));
+            }
+            let config = AppConfig::load_for_config_inspection()?;
             let mut models = match provider.as_deref() {
                 Some(provider) => {
                     ensure_known_model_provider(&config, provider)?;
@@ -8757,6 +9768,10 @@ async fn handle_config_models_command(command: ConfigModelCommands) -> Result<()
             print_json(&serde_json::to_value(models)?)
         }
         ConfigModelCommands::Refresh { provider } => {
+            anyhow::ensure!(
+                remote_client.is_none(),
+                "`config models refresh` is local-only and not supported with a remote `--profile`"
+            );
             let provider_id = ProviderId::parse(&provider)?;
             let config = AppConfig::load_for_config_inspection()?;
             let provider = config.providers.get(&provider_id).with_context(|| {
@@ -8777,11 +9792,23 @@ async fn handle_config_models_command(command: ConfigModelCommands) -> Result<()
     }
 }
 
-async fn handle_config_model_providers_command(command: ConfigModelProviderCommands) -> Result<()> {
+async fn handle_config_model_providers_command(
+    remote_client: Option<LocalClient>,
+    command: ConfigModelProviderCommands,
+) -> Result<()> {
     match command {
         ConfigModelProviderCommands::List { operation, all } => {
-            let config = AppConfig::load_for_config_inspection()?;
             let operation = operation.map(ModelOperationArg::into_media_operation);
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let response = client.model_providers(operation, all).await?;
+                let providers = response
+                    .get("providers")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                return print_json(&providers);
+            }
+            let config = AppConfig::load_for_config_inspection()?;
             let mut providers = resolved_model_providers(&config);
             providers.retain(|provider| model_query::provider_matches(provider, operation, all));
             print_json(&serde_json::to_value(providers)?)
@@ -8803,7 +9830,10 @@ fn ensure_known_model_provider(config: &AppConfig, provider: &str) -> Result<()>
     )
 }
 
-async fn handle_config_providers_command(command: ConfigProviderCommands) -> Result<()> {
+async fn handle_config_providers_command(
+    remote_client: Option<LocalClient>,
+    command: ConfigProviderCommands,
+) -> Result<()> {
     match command {
         ConfigProviderCommands::Headers { command } => {
             let (provider, endpoint, entries, unset) = match command {
@@ -8826,6 +9856,50 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
                     ))
                 })
                 .transpose()?;
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let key = match endpoint.as_ref() {
+                    Some(endpoint) => format!(
+                        "providers.{}.endpoints.{}.headers",
+                        provider.as_str(),
+                        endpoint.as_str()
+                    ),
+                    None => format!("providers.{}.headers", provider.as_str()),
+                };
+                let update = if unset {
+                    RuntimeProviderHeaderUpdate::Unset(entries.clone())
+                } else {
+                    RuntimeProviderHeaderUpdate::Set(entries.clone())
+                };
+                let response = apply_remote_runtime_config_update(
+                    &client,
+                    http::RuntimeConfigUpdateEntry {
+                        key,
+                        unset: false,
+                        value: Some(serde_json::to_value(update)?),
+                    },
+                )
+                .await?;
+                let mut names: Vec<_> = entries
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .split('=')
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                    })
+                    .collect();
+                names.sort();
+                return print_json(&serde_json::json!({
+                    "applied_via": "daemon_api",
+                    "reload_generation": response.reload.requested_generation,
+                    "provider": provider.as_str(),
+                    "endpoint": endpoint.as_ref().map(ProviderEndpointId::as_str),
+                    "header_names": names,
+                    "status": if unset { "unset" } else { "set" },
+                }));
+            }
             if let Some((client, _)) = local_runtime_config().await? {
                 let key = match endpoint.as_ref() {
                     Some(endpoint) => format!(
@@ -8947,6 +10021,29 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
                 endpoints: BTreeMap::new(),
                 plans: BTreeMap::new(),
             };
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let response = apply_remote_runtime_config_update(
+                    &client,
+                    http::RuntimeConfigUpdateEntry {
+                        key: format!("providers.{}", id.as_str()),
+                        unset: false,
+                        value: Some(serde_json::to_value(&provider_config)?),
+                    },
+                )
+                .await?;
+                let runtime_cfg = client.runtime_config().await?;
+                let provider_summary = runtime_cfg
+                    .runtime_surface
+                    .providers
+                    .into_iter()
+                    .find(|entry| entry.id == id.as_str());
+                return print_json(&serde_json::json!({
+                    "applied_via": "daemon_api",
+                    "reload_generation": response.reload.requested_generation,
+                    "provider": provider_summary,
+                }));
+            }
             // Replace the same whole definition as the offline command, in
             // one PATCH; omitted fields must not survive as stale overrides.
             let (generation, effective_home) =
@@ -9003,6 +10100,17 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
         }
         ConfigProviderCommands::Get { provider } => {
             let id = ProviderId::parse(&provider)?;
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let runtime_cfg = client.runtime_config().await?;
+                let entry = runtime_cfg
+                    .runtime_surface
+                    .providers
+                    .into_iter()
+                    .find(|entry| entry.id == id.as_str())
+                    .with_context(|| format!("unknown provider {}", id.as_str()))?;
+                return print_json(&serde_json::to_value(entry)?);
+            }
             let config = AppConfig::load_for_config_inspection()?;
             let provider = config
                 .providers
@@ -9013,11 +10121,36 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
             ))?)
         }
         ConfigProviderCommands::List => {
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let runtime_cfg = client.runtime_config().await?;
+                return print_json(&serde_json::to_value(
+                    runtime_cfg.runtime_surface.providers,
+                )?);
+            }
             let config = AppConfig::load_for_config_inspection()?;
             print_json(&serde_json::to_value(provider_config_views(&config))?)
         }
         ConfigProviderCommands::Remove { provider } => {
             let id = ProviderId::parse(&provider)?;
+            if let Some(client) = remote_client {
+                let client = client.with_caller_agent_id(control_caller()?)?;
+                let response = apply_remote_runtime_config_update(
+                    &client,
+                    http::RuntimeConfigUpdateEntry {
+                        key: format!("providers.{}", id.as_str()),
+                        unset: true,
+                        value: None,
+                    },
+                )
+                .await?;
+                return print_json(&serde_json::json!({
+                    "applied_via": "daemon_api",
+                    "reload_generation": response.reload.requested_generation,
+                    "provider": id.as_str(),
+                    "status": if response.changed { "removed" } else { "not_configured" },
+                }));
+            }
             if let Some((client, _)) = local_runtime_config().await? {
                 let response =
                     apply_provider_update(&client, format!("providers.{}", id.as_str()), None)
@@ -9041,6 +10174,10 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
             }))
         }
         ConfigProviderCommands::Doctor { provider } => {
+            anyhow::ensure!(
+                remote_client.is_none(),
+                "`config providers doctor` is local-only and not supported with a remote `--profile`"
+            );
             let id = ProviderId::parse(&provider)?;
             let config = AppConfig::load_for_config_inspection()?;
             let provider_cfg = config

@@ -82,7 +82,8 @@ fn index_purge_started_uses_irreversible_guidance_for_parked_and_quarantined_job
     );
     assert_eq!(
         parked.required_input,
-        Some(AgentDeletionRequiredInput::RetryQuarantined)
+        Some(AgentDeletionRequiredInput::RepairReconcile),
+        "non-force NeedsAttention jobs past the irreversible boundary must not direct operators to force-only retry_quarantined"
     );
 
     let mut quarantined: AgentDeletionJob = serde_json::from_value(job_json).unwrap();
@@ -111,13 +112,15 @@ fn phases_after_index_use_irreversible_guidance_for_both_failure_kinds() {
         .unwrap()
         .with_timezone(&chrono::Utc);
 
-    for (kind, expected_input) in [
+    for (kind, expected_parked, expected_quarantined) in [
         (
             AgentDeletionFailureKind::RetryBudgetExhausted,
+            AgentDeletionRequiredInput::RepairReconcile,
             AgentDeletionRequiredInput::RetryQuarantined,
         ),
         (
             AgentDeletionFailureKind::TerminalInvariant,
+            AgentDeletionRequiredInput::RepairReconcile,
             AgentDeletionRequiredInput::RepairReconcile,
         ),
     ] {
@@ -135,7 +138,7 @@ fn phases_after_index_use_irreversible_guidance_for_both_failure_kinds() {
 
         let mut parked: AgentDeletionJob = serde_json::from_value(job_json.clone()).unwrap();
         parked.park_for_attention_with_cleanup_state(kind, "cleanup stopped".into(), now, false);
-        assert_eq!(parked.required_input, Some(expected_input));
+        assert_eq!(parked.required_input, Some(expected_parked));
 
         let mut quarantined: AgentDeletionJob = serde_json::from_value(job_json).unwrap();
         quarantined.quarantine_force_delete_with_cleanup_state(
@@ -145,7 +148,7 @@ fn phases_after_index_use_irreversible_guidance_for_both_failure_kinds() {
             None,
             false,
         );
-        assert_eq!(quarantined.required_input, Some(expected_input));
+        assert_eq!(quarantined.required_input, Some(expected_quarantined));
         assert!(!quarantined
             .quarantine
             .as_ref()
@@ -153,4 +156,116 @@ fn phases_after_index_use_irreversible_guidance_for_both_failure_kinds() {
             .next_action
             .contains("--resolve abandon"));
     }
+}
+
+#[test]
+fn parent_cleanup_and_cleanup_repair_required_input_match_control_plane_admission() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    let parent_cleanup_json = serde_json::json!({
+        "deletion_id": "del-parent-cleanup-quiesce",
+        "agent_id": "child-a",
+        "mode": "parent_cleanup",
+        "status": "pending",
+        "phase": "quiesce",
+        "requested_by": "agent:parent",
+        "expected_identity_revision": 3,
+        "attempts": 52,
+        "created_at": now,
+        "updated_at": now
+    });
+
+    let mut pre_boundary: AgentDeletionJob =
+        serde_json::from_value(parent_cleanup_json.clone()).unwrap();
+    pre_boundary.park_for_attention_with_cleanup_state(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "agent_cleanup_blocked: unknown_runtime_state".into(),
+        now,
+        false,
+    );
+    assert_eq!(
+        pre_boundary.required_input,
+        Some(AgentDeletionRequiredInput::AbandonDecision)
+    );
+
+    let mut post_boundary: AgentDeletionJob = serde_json::from_value(parent_cleanup_json).unwrap();
+    post_boundary.park_for_attention_with_cleanup_state(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "agent_cleanup_blocked: unknown_runtime_state".into(),
+        now,
+        true,
+    );
+    assert_eq!(
+        post_boundary.required_input,
+        Some(AgentDeletionRequiredInput::RepairReconcile)
+    );
+    assert_ne!(
+        post_boundary.required_input,
+        Some(AgentDeletionRequiredInput::RetryQuarantined)
+    );
+
+    let cleanup_repair_finalize_json = serde_json::json!({
+        "deletion_id": "del-cleanup-repair-finalize",
+        "agent_id": "deleted-child",
+        "mode": "cleanup_repair",
+        "status": "pending",
+        "phase": "finalize",
+        "requested_by": "legacy_residue_scanner",
+        "expected_identity_revision": 5,
+        "attempts": 1,
+        "created_at": now,
+        "updated_at": now
+    });
+    let mut finalize_stopped: AgentDeletionJob =
+        serde_json::from_value(cleanup_repair_finalize_json).unwrap();
+    finalize_stopped.park_for_attention_with_cleanup_state(
+        AgentDeletionFailureKind::TerminalInvariant,
+        "private history cleanup proof is missing".into(),
+        now,
+        true,
+    );
+    assert_eq!(
+        finalize_stopped.required_input,
+        Some(AgentDeletionRequiredInput::ManualIntervention)
+    );
+
+    let cleanup_repair_workspace_json = serde_json::json!({
+        "deletion_id": "del-cleanup-repair-workspace",
+        "agent_id": "deleted-child-ws",
+        "mode": "cleanup_repair",
+        "status": "pending",
+        "phase": "workspace",
+        "requested_by": "legacy_residue_scanner",
+        "expected_identity_revision": 5,
+        "attempts": 1,
+        "created_at": now,
+        "updated_at": now
+    });
+    let mut workspace_invariant: AgentDeletionJob =
+        serde_json::from_value(cleanup_repair_workspace_json.clone()).unwrap();
+    workspace_invariant.park_for_attention_with_cleanup_state(
+        AgentDeletionFailureKind::TerminalInvariant,
+        "unowned worktree".into(),
+        now,
+        false,
+    );
+    assert_eq!(
+        workspace_invariant.required_input,
+        Some(AgentDeletionRequiredInput::OwnershipResolution)
+    );
+
+    let mut workspace_budget: AgentDeletionJob =
+        serde_json::from_value(cleanup_repair_workspace_json).unwrap();
+    workspace_budget.park_for_attention_with_cleanup_state(
+        AgentDeletionFailureKind::RetryBudgetExhausted,
+        "retry budget exhausted".into(),
+        now,
+        false,
+    );
+    assert_eq!(
+        workspace_budget.required_input,
+        Some(AgentDeletionRequiredInput::ManualIntervention)
+    );
 }

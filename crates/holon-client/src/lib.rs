@@ -630,6 +630,10 @@ impl LocalClient {
         }
     }
 
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
     pub fn profile_name(&self) -> Option<&str> {
         self.remote
             .as_ref()
@@ -710,6 +714,121 @@ impl LocalClient {
 
     pub async fn fetch_models(&self) -> Result<ModelsResponse> {
         self.get_json("/models").await
+    }
+
+    pub async fn model_providers(
+        &self,
+        operation: Option<holon_domain::MediaOperation>,
+        include_unavailable: bool,
+    ) -> Result<Value> {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(op) = operation {
+            let op_str = serde_json::to_value(op)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| anyhow!("failed to serialize media operation"))?;
+            query.append_pair("operation", &op_str);
+        }
+        if include_unavailable {
+            query.append_pair("include_unavailable", "true");
+        }
+        let encoded = query.finish();
+        let path = if encoded.is_empty() {
+            "/models/providers".to_string()
+        } else {
+            format!("/models/providers?{encoded}")
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn provider_models(
+        &self,
+        provider: &str,
+        operation: Option<holon_domain::MediaOperation>,
+        include_unavailable: bool,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let mut url = reqwest::Url::parse("http://localhost")
+            .context("building provider models request path")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("base URL cannot be a base"))?
+            .extend(["models", "providers", provider, "models"]);
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(op) = operation {
+                let op_str = serde_json::to_value(op)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .ok_or_else(|| anyhow!("failed to serialize media operation"))?;
+                query.append_pair("operation", &op_str);
+            }
+            if include_unavailable {
+                query.append_pair("include_unavailable", "true");
+            }
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+        }
+        let mut path = url.path().to_string();
+        if let Some(q) = url.query() {
+            if !q.is_empty() {
+                path.push('?');
+                path.push_str(q);
+            }
+        }
+        self.get_json(&path).await
+    }
+
+    pub async fn list_runtime_credentials(
+        &self,
+    ) -> Result<Vec<holon_config::CredentialProfileStatus>> {
+        #[derive(Deserialize)]
+        struct List {
+            ok: bool,
+            profiles: Vec<holon_config::CredentialProfileStatus>,
+        }
+        let list: List = self
+            .get_control_json("/control/runtime/credentials")
+            .await?;
+        anyhow::ensure!(list.ok, "runtime credential list request rejected");
+        Ok(list.profiles)
+    }
+
+    pub async fn set_runtime_credential(
+        &self,
+        profile: &str,
+        request: &crate::wire::SetRuntimeCredentialRequest,
+    ) -> Result<crate::wire::RuntimeCredentialMutationResponse> {
+        let path = encode_runtime_credential_path(profile)?;
+        let response: crate::wire::RuntimeCredentialMutationResponse = self
+            .put_control_json(&path, request)
+            .await
+            .map_err(annotate_ambiguous_credential_mutation)?;
+        anyhow::ensure!(
+            response.ok && response.reload_generation > 0,
+            "credential commit outcome unknown; inspect the remote daemon before retrying"
+        );
+        Ok(response)
+    }
+
+    pub async fn remove_runtime_credential(
+        &self,
+        profile: &str,
+    ) -> Result<crate::wire::RuntimeCredentialMutationResponse> {
+        let path = encode_runtime_credential_path(profile)?;
+        let response: crate::wire::RuntimeCredentialMutationResponse = self
+            .delete_control_json(&path, &serde_json::json!({}))
+            .await
+            .map_err(annotate_ambiguous_credential_mutation)?;
+        anyhow::ensure!(
+            response.ok && response.reload_generation > 0,
+            "credential commit outcome unknown; inspect the remote daemon before retrying"
+        );
+        Ok(response)
     }
 
     pub async fn handshake(&self) -> Result<Value> {
@@ -1870,6 +1989,15 @@ impl LocalClient {
         Ok(response.dump)
     }
 
+    pub async fn debug_prompt_with_options(
+        &self,
+        agent_id: &str,
+        request: &DebugPromptRequest,
+    ) -> Result<Value> {
+        self.post_control_json(&format!("/control/agents/{agent_id}/debug-prompt"), request)
+            .await
+    }
+
     pub async fn agent_timezone(&self, agent_id: &str) -> Result<Value> {
         self.get_control_json(&format!("/control/agents/{agent_id}/timezone"))
             .await
@@ -2237,14 +2365,26 @@ impl LocalClient {
 
     async fn send_local_discovery_json(&self, request: RequestSpec) -> Result<Value> {
         anyhow::ensure!(
-            self.remote.is_none(),
-            "connector discovery requires a local control client"
-        );
-        anyhow::ensure!(
             request.path.starts_with("/api/")
                 && request.path.bytes().all(|byte| byte.is_ascii_graphic()),
             "invalid connector discovery request path"
         );
+        if self.remote.is_some() {
+            let (builder, remote_origin) = self.prepare_http_request(&request, true).await?;
+            let response = builder
+                .send()
+                .await
+                .with_context(|| format!("failed to send {}", request.path))?;
+            let status = response.status();
+            if let Some(origin) = remote_origin.as_ref() {
+                transport_security::reject_redirect_if_present(origin, status, response.headers())?;
+            }
+            let bytes = read_http_response_body(response, &request.path, self.network).await?;
+            let body = decode_or_error(status.as_u16(), bytes, &request.path)?;
+            return serde_json::from_slice(&body).with_context(|| {
+                format!("failed to decode discovery response for {}", request.path)
+            });
+        }
         #[cfg(unix)]
         let response = if self.config.socket_path.exists() {
             self.send_unix_with_response_start(&request, true, ResponseStart::WaitForDiscovery)
@@ -2608,6 +2748,36 @@ impl LocalClient {
             current_chunk_size: None,
             eof: false,
         })
+    }
+}
+
+fn encode_runtime_credential_path(profile: &str) -> Result<String> {
+    let profile = holon_config::normalize_credential_profile_id(profile)?;
+    if matches!(profile.as_str(), "." | "..") {
+        return Err(anyhow!(
+            "dot-segment credential ids cannot be addressed over HTTP"
+        ));
+    }
+    let mut path = String::from("/control/runtime/credentials/");
+    for byte in profile.bytes() {
+        use std::fmt::Write as _;
+        write!(path, "%{byte:02X}").expect("writing to a String cannot fail");
+    }
+    Ok(path)
+}
+
+fn annotate_ambiguous_credential_mutation(error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<LocalHttpError>()
+        .is_some_and(|http| (400..500).contains(&http.status_code))
+        || error
+            .downcast_ref::<profile_auth::SessionRevokedError>()
+            .is_some()
+    {
+        error
+    } else {
+        error
+            .context("credential commit outcome unknown; inspect the remote daemon before retrying")
     }
 }
 

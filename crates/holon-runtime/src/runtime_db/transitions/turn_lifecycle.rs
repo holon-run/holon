@@ -81,7 +81,7 @@ impl RuntimeTransitionRepository<'_> {
                 incarnation,
             )?;
             db::turn_start::validate_prepared_turn_index_tx(tx, turn)?;
-            self.validate_terminal_input_keys_tx(tx, turn)?;
+            self.validate_cleanup_terminal_input_keys_tx(tx, turn)?;
         }
         inject_fault(command.fault, TransitionFaultPoint::AfterValidation)?;
 
@@ -89,15 +89,15 @@ impl RuntimeTransitionRepository<'_> {
         if !agent_state_applied && started_turn.is_none() {
             return Ok(TransitionCommit::default());
         }
+        let mut writer = self.scoped_input_writer(tx);
         if let Some(turn) = started_turn {
-            upsert_turn_record_tx(tx, turn)?;
+            writer.upsert_turn_record(tx, turn)?;
         }
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
 
-        finish_transition_with_cleanup_tx(
+        finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             true,
             &command.agent_id,
             &command.audit_events,
@@ -319,9 +319,9 @@ impl RuntimeTransitionRepository<'_> {
         command: &TurnTerminalTransitionCommand,
     ) -> Result<TransitionCommit> {
         self.validate_input_scope_tx(tx, &command.agent_id)?;
-        self.validate_terminal_input_keys_tx(tx, &command.turn_record)?;
+        self.validate_cleanup_terminal_input_keys_tx(tx, &command.turn_record)?;
         for record in &command.terminal_tool_executions {
-            self.validate_input_key_tx(
+            self.validate_cleanup_input_key_tx(
                 tx,
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
                 &record.id,
@@ -353,8 +353,10 @@ impl RuntimeTransitionRepository<'_> {
             .transpose()?
             .as_ref()
             != Some(&command.turn_record);
-        let interrupted_tools = persist_terminal_turn_and_interrupt_open_tools_tx(
+        let mut writer = self.scoped_input_writer(tx);
+        let interrupted_tools = persist_terminal_turn_and_interrupt_open_tools_scoped_tx(
             tx,
+            &mut writer,
             &command.agent_id,
             &command.turn_record,
             &command.terminal_tool_executions,
@@ -371,10 +373,9 @@ impl RuntimeTransitionRepository<'_> {
         }
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
 
-        finish_transition_with_cleanup_tx(
+        finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             applied,
             &command.agent_id,
             &command.audit_events,
@@ -456,15 +457,33 @@ pub(super) fn persist_terminal_turn_and_interrupt_open_tools_tx(
     turn_record: &TurnRecord,
     terminal_tool_executions: &[ToolExecutionRecord],
 ) -> Result<Vec<ToolExecutionRecord>> {
-    upsert_turn_record_tx(tx, turn_record)?;
-    for tool_execution in terminal_tool_executions {
-        insert_tool_evidence_tx(tx, tool_execution)?;
-    }
-    interrupt_open_tool_executions_for_terminal_turn_tx(tx, agent_id, turn_record)
+    let mut writer = db::scoped_input_writes::ScopedInputWriter::new(tx, None, None);
+    persist_terminal_turn_and_interrupt_open_tools_scoped_tx(
+        tx,
+        &mut writer,
+        agent_id,
+        turn_record,
+        terminal_tool_executions,
+    )
 }
 
-pub(super) fn interrupt_open_tool_executions_for_terminal_turn_tx(
+pub(super) fn persist_terminal_turn_and_interrupt_open_tools_scoped_tx(
     tx: &Transaction<'_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    agent_id: &str,
+    turn_record: &TurnRecord,
+    terminal_tool_executions: &[ToolExecutionRecord],
+) -> Result<Vec<ToolExecutionRecord>> {
+    writer.upsert_turn_record(tx, turn_record)?;
+    for tool_execution in terminal_tool_executions {
+        writer.insert_tool_evidence(tx, tool_execution)?;
+    }
+    interrupt_open_tool_executions_for_terminal_turn_scoped_tx(tx, writer, agent_id, turn_record)
+}
+
+pub(super) fn interrupt_open_tool_executions_for_terminal_turn_scoped_tx(
+    tx: &Transaction<'_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
     agent_id: &str,
     turn_record: &TurnRecord,
 ) -> Result<Vec<ToolExecutionRecord>> {
@@ -496,7 +515,7 @@ pub(super) fn interrupt_open_tool_executions_for_terminal_turn_tx(
     for mut record in open {
         if record.status == crate::types::ToolExecutionStatus::Pending {
             db::external_command_attempts::interrupt(&mut record, terminal.completed_at);
-            insert_tool_evidence_tx(tx, &record)?;
+            writer.insert_tool_evidence(tx, &record)?;
             interrupted.push(record);
             continue;
         }
@@ -518,45 +537,8 @@ pub(super) fn interrupt_open_tool_executions_for_terminal_turn_tx(
             "turn_terminal_kind": terminal.kind,
             "completion_request_id": completion_request_id,
         });
-        insert_tool_evidence_tx(tx, &record)?;
+        writer.insert_tool_evidence(tx, &record)?;
         interrupted.push(record);
     }
     Ok(interrupted)
-}
-
-pub(super) fn upsert_completion_tool_execution_tx(
-    tx: &Transaction<'_>,
-    tool_execution: &ToolExecutionRecord,
-) -> Result<bool> {
-    let existing = tx
-        .query_row(
-            "SELECT payload_json FROM tool_executions WHERE evidence_id = ?1",
-            [&tool_execution.id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|payload| serde_json::from_str::<ToolExecutionRecord>(&payload))
-        .transpose()?;
-    if let Some(existing) = existing {
-        if existing == *tool_execution {
-            return Ok(false);
-        }
-        anyhow::ensure!(
-            existing.status == crate::types::ToolExecutionStatus::Deferred
-                && tool_execution.status == crate::types::ToolExecutionStatus::Success
-                && existing.agent_id == tool_execution.agent_id
-                && existing.work_item_id == tool_execution.work_item_id
-                && existing.turn_index == tool_execution.turn_index
-                && existing.turn_id == tool_execution.turn_id
-                && existing.tool_name == tool_execution.tool_name
-                && existing.created_at == tool_execution.created_at
-                && existing.authority_class == tool_execution.authority_class
-                && existing.input == tool_execution.input
-                && existing.invocation_surface == tool_execution.invocation_surface,
-            "conflicting CompleteWorkItem tool execution evidence for {}",
-            tool_execution.id
-        );
-    }
-    insert_tool_evidence_tx(tx, tool_execution)?;
-    Ok(true)
 }

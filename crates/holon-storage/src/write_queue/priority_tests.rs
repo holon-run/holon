@@ -3,7 +3,7 @@ use std::sync::{Arc, Barrier, Condvar, Mutex};
 
 fn open_test_writer() -> Result<(tempfile::TempDir, RuntimeDbWriter, PathBuf)> {
     let temp = tempfile::tempdir()?;
-    let path = temp.path().join("runtime.sqlite");
+    let path = temp.path().canonicalize()?.join("runtime.sqlite");
     let connection = Connection::open(&path)?;
     connection.execute_batch(
         "CREATE TABLE order_log (

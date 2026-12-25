@@ -18,15 +18,17 @@ use super::{
         assert_execution_settled_tx, assert_no_live_resources_tx,
         assert_private_history_cleared_except_proven_repair_audits_tx,
         assert_private_history_cleared_tx, handoff::sync_handoff_identity_state_tx,
-        is_storage_or_io_error, read_cleanup_proof_tx, CleanupProofRead,
+        inspect_private_history_cleanup_tx, is_storage_or_io_error, read_cleanup_proof_tx,
+        CleanupProofRead,
     },
     RuntimeDb,
 };
 use crate::types::{
-    AgentDeletionJob, AgentDeletionPhase, AgentDeletionRepairAudit, AgentDeletionRepairBeforeAfter,
-    AgentDeletionRepairNextAction, AgentDeletionRepairRequest, AgentDeletionRepairResponse,
-    AgentDeletionRepairVerdict, AgentDeletionStatus, AgentHistoryLimboDiagnostic,
-    AgentHistoryLimboInvariants, AgentHistoryLimboState, AgentIdentityRecord, AgentRegistryStatus,
+    AgentDeletionJob, AgentDeletionMode, AgentDeletionPhase, AgentDeletionRepairAudit,
+    AgentDeletionRepairBeforeAfter, AgentDeletionRepairNextAction, AgentDeletionRepairRequest,
+    AgentDeletionRepairResponse, AgentDeletionRepairVerdict, AgentDeletionStatus,
+    AgentHistoryLimboDiagnostic, AgentHistoryLimboInvariants, AgentHistoryLimboState,
+    AgentIdentityRecord, AgentRegistryStatus,
 };
 
 #[derive(Debug, Clone)]
@@ -159,8 +161,9 @@ fn evidence_hash(
 ) -> String {
     let job_part = match job {
         Some(job) => format!(
-            "{}|{}|{:?}|{}|{}",
+            "{}|{:?}|{}|{:?}|{}|{}",
             job.deletion_id,
+            job.mode,
             job.status as u8,
             job.phase,
             job.updated_at.to_rfc3339(),
@@ -747,12 +750,16 @@ fn active_queue_count_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<i64> {
     )
 }
 
-fn blockers_tx(
+fn blockers_and_missing_evidence_tx(
     tx: &Transaction<'_>,
     facts: &RepairFacts,
     runtime_present: bool,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let mut blockers = Vec::new();
+    let mut missing_evidence = Vec::new();
+    if !facts.relations_present {
+        missing_evidence.push("canonical_relations_missing".to_owned());
+    }
     if runtime_present {
         blockers.push("active_runtime".to_owned());
     }
@@ -772,7 +779,47 @@ fn blockers_tx(
     }
     blockers.extend(facts.proof_blockers.iter().cloned());
     let _ = &facts.proof;
-    Ok(blockers)
+    if facts.identity.status == AgentRegistryStatus::Deleted {
+        blockers.push("identity_already_deleted".to_owned());
+        if facts.job.as_ref().is_some_and(|job| {
+            job.mode == AgentDeletionMode::CleanupRepair
+                || job.phase.is_irreversible_cleanup_started()
+        }) {
+            let cleanup = inspect_private_history_cleanup_tx(tx, &facts.identity)?;
+            if cleanup.proof_missing {
+                if !blockers
+                    .iter()
+                    .any(|b| b == "private_history_cleanup_proof_missing")
+                {
+                    blockers.push("private_history_cleanup_proof_missing".to_owned());
+                }
+                missing_evidence.push("private_history_cleanup_proof_missing".to_owned());
+            } else if cleanup.proof_incomplete {
+                if !blockers.iter().any(|b| {
+                    b == "private_history_cleanup_proof_incomplete"
+                        || b == "private_history_purge_incomplete"
+                        || b == "cleanup_proof_incarnation_mismatch"
+                        || b == "cleanup_proof_inconsistent"
+                        || b == "cleanup_proof_unreadable"
+                }) {
+                    blockers.push("private_history_cleanup_proof_incomplete".to_owned());
+                }
+                missing_evidence.push("private_history_cleanup_proof_incomplete".to_owned());
+            }
+            if let Some(table) = cleanup.residual_table {
+                let blocker = format!("private_history_residue:{table}");
+                if !blockers.iter().any(|b| b == &blocker) {
+                    blockers.push(blocker);
+                }
+            }
+            if let Some(code) = cleanup.verification_blocker {
+                if !blockers.iter().any(|b| b.starts_with("private_history_")) {
+                    blockers.push(code);
+                }
+            }
+        }
+    }
+    Ok((blockers, missing_evidence))
 }
 
 fn before_after(
@@ -854,17 +901,19 @@ fn build_diagnostic_from_facts_tx(
         .is_some_and(|job| job.status == AgentDeletionStatus::Abandoned && facts.irreversible);
     let active_limbo = facts.identity.status == AgentRegistryStatus::Active
         && (abandoned_after_boundary || !facts.relations_present);
-    let show = active_limbo
-        || stopped_job && facts.identity.status != AgentRegistryStatus::Deleted
-        || facts.identity.status == AgentRegistryStatus::Deleting;
+    let show =
+        active_limbo || stopped_job || facts.identity.status == AgentRegistryStatus::Deleting;
     if !show {
         return Ok(None);
     }
 
-    let blockers = blockers_tx(tx, &facts, runtime_present)?;
+    let (blockers, missing_evidence) =
+        blockers_and_missing_evidence_tx(tx, &facts, runtime_present)?;
     let has_blockers = !blockers.is_empty();
     let workspace_blocked = blockers.iter().any(|b| b == "workspace_handoff_unsettled");
-    let needs_repair = (active_limbo || stopped_job) && facts.job.is_some();
+    let needs_repair = (active_limbo || stopped_job)
+        && facts.job.is_some()
+        && facts.identity.status != AgentRegistryStatus::Deleted;
     let safe_to_repair = needs_repair && !has_blockers;
     let safe_to_delete = facts.identity.status == AgentRegistryStatus::Deleting && !has_blockers;
 
@@ -877,11 +926,9 @@ fn build_diagnostic_from_facts_tx(
     };
     let next_action = if safe_to_repair {
         AgentDeletionRepairNextAction::RepairReconcile
-    } else if facts
-        .job
-        .as_ref()
-        .is_some_and(|job| job.status == AgentDeletionStatus::Quarantined)
-        && !has_blockers
+    } else if facts.job.as_ref().is_some_and(|job| {
+        job.status == AgentDeletionStatus::Quarantined && job.force_delete_audit.is_some()
+    }) && !has_blockers
     {
         AgentDeletionRepairNextAction::RetryQuarantined
     } else if has_blockers {
@@ -945,11 +992,7 @@ fn build_diagnostic_from_facts_tx(
         verdict,
         next_action,
         blockers,
-        missing_evidence: if facts.relations_present {
-            Vec::new()
-        } else {
-            vec!["canonical_relations_missing".into()]
-        },
+        missing_evidence,
         invariants: AgentHistoryLimboInvariants {
             never_restore_active: true,
             workspace_handoff_guarded: true,
@@ -1119,9 +1162,6 @@ pub(crate) fn inspect_deletion_repair(
         let Some(identity) = identity_tx(tx, agent_id)? else {
             return Ok(None);
         };
-        if identity.status == AgentRegistryStatus::Deleted {
-            return Ok(None);
-        }
         let job = latest_job_tx(tx, agent_id)?;
         let stopped_job = is_stopped_deletion_job(job.as_ref());
         let relations_present =

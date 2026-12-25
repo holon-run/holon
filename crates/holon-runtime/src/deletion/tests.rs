@@ -434,9 +434,14 @@ async fn deletion_metadata_pending_parks_after_retry_budget_exhaustion() {
         Some(AgentDeletionRequiredInput::AbandonDecision),
         "irreversible cleanup phases must never return AbandonDecision"
     );
+    assert_ne!(
+        parked.required_input,
+        Some(AgentDeletionRequiredInput::RetryQuarantined),
+        "non-force NeedsAttention jobs must never return force-only RetryQuarantined"
+    );
     assert_eq!(
         parked.required_input,
-        Some(AgentDeletionRequiredInput::RetryQuarantined)
+        Some(AgentDeletionRequiredInput::RepairReconcile)
     );
     assert!(parked.next_attempt_at.is_none());
     let message = parked.last_error.as_deref().unwrap_or_default();
@@ -1043,12 +1048,12 @@ async fn index_purge_interrupted_recovery_preserves_irreversible_guidance() {
             .latest_for_agent(agent_id)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            settled.required_input,
-            Some(AgentDeletionRequiredInput::RetryQuarantined)
-        );
         if force_delete {
             assert_eq!(settled.status, AgentDeletionStatus::Quarantined);
+            assert_eq!(
+                settled.required_input,
+                Some(AgentDeletionRequiredInput::RetryQuarantined)
+            );
             assert!(!settled
                 .quarantine
                 .as_ref()
@@ -1057,6 +1062,10 @@ async fn index_purge_interrupted_recovery_preserves_irreversible_guidance() {
                 .contains("--resolve abandon"));
         } else {
             assert_eq!(settled.status, AgentDeletionStatus::NeedsAttention);
+            assert_eq!(
+                settled.required_input,
+                Some(AgentDeletionRequiredInput::RepairReconcile)
+            );
         }
     }
 }

@@ -1,6 +1,6 @@
 use super::provider_recovery_budget::charge_provider_recovery_successor_tx;
 use super::turn_lifecycle::{
-    interrupt_open_tool_executions_for_terminal_turn_tx,
+    interrupt_open_tool_executions_for_terminal_turn_scoped_tx,
     validate_terminal_tool_execution_mutations_tx,
 };
 use super::wait::{admit_wait_task_result_tx, validate_task_expectation_tx};
@@ -19,6 +19,34 @@ impl RuntimeTransitionRepository<'_> {
             None,
             &[],
             &[],
+            None,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn commit_queue_tx(
+        &self,
+        tx: &Transaction<'_>,
+        command: &QueueTransitionCommand,
+    ) -> Result<TransitionCommit> {
+        self.commit_queue_transaction_full_with_task_results_tx(
+            tx,
+            command,
+            &ExecutionProtocolTransition::default(),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            DeliverySynchronization::Required,
+            None,
+            None,
+            None,
+            None,
             None,
             None,
         )
@@ -496,43 +524,45 @@ impl RuntimeTransitionRepository<'_> {
                 );
             }
         }
-        for record in &command.message_evidence {
-            self.validate_input_key_tx(
-                tx,
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                &record.id,
-            )?;
-        }
-        for record in &command.transcript_entries {
-            self.validate_input_key_tx(
-                tx,
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::Transcript,
-                &record.id,
-            )?;
-        }
-        for record in &command.brief_evidence {
-            self.validate_input_key_tx(
-                tx,
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
-                &record.id,
-            )?;
-        }
-        if let Some(record) = command.turn_record.as_ref() {
-            self.validate_terminal_input_keys_tx(tx, record)?;
-        }
-        for record in terminal_tool_executions {
-            self.validate_input_key_tx(
-                tx,
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
-                &record.id,
-            )?;
-        }
-        if let Some(completion) = completion {
-            self.validate_input_key_tx(
-                tx,
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
-                &completion.tool_execution.id,
-            )?;
+        if self.cleanup_input.is_some() {
+            for record in &command.message_evidence {
+                self.validate_cleanup_input_key_tx(
+                    tx,
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                    &record.id,
+                )?;
+            }
+            for record in &command.transcript_entries {
+                self.validate_cleanup_input_key_tx(
+                    tx,
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Transcript,
+                    &record.id,
+                )?;
+            }
+            for record in &command.brief_evidence {
+                self.validate_cleanup_input_key_tx(
+                    tx,
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
+                    &record.id,
+                )?;
+            }
+            if let Some(record) = command.turn_record.as_ref() {
+                self.validate_cleanup_terminal_input_keys_tx(tx, record)?;
+            }
+            for record in terminal_tool_executions {
+                self.validate_cleanup_input_key_tx(
+                    tx,
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
+                    &record.id,
+                )?;
+            }
+            if let Some(completion) = completion {
+                self.validate_cleanup_input_key_tx(
+                    tx,
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::ToolExecution,
+                    &completion.tool_execution.id,
+                )?;
+            }
         }
         drop(_evidence_validation_stage);
 
@@ -565,6 +595,12 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(decision @ AgentMessageDeliveryAdmissionDecision::Complete { .. }) =
             delivery.as_ref()
         {
+            self.validate_early_exit_queue_candidates_tx(
+                tx,
+                command,
+                terminal_tool_executions,
+                completion,
+            )?;
             let _business = begin_writes();
             persist_completed_admission_tx(tx, decision)?;
             return Ok(TransitionCommit {
@@ -588,6 +624,12 @@ impl RuntimeTransitionRepository<'_> {
             // Planning is not authority: owner results, waits and the durable
             // Task generation must still agree in this queue CAS transaction.
             if !db::task_result_settlement::settled_recovery_source_tx(tx, source)? {
+                self.validate_early_exit_queue_candidates_tx(
+                    tx,
+                    command,
+                    terminal_tool_executions,
+                    completion,
+                )?;
                 return Ok(TransitionCommit::default());
             }
         }
@@ -607,6 +649,12 @@ impl RuntimeTransitionRepository<'_> {
                 |row| row.get::<_, bool>(0),
             )?;
             if !valid {
+                self.validate_early_exit_queue_candidates_tx(
+                    tx,
+                    command,
+                    terminal_tool_executions,
+                    completion,
+                )?;
                 return Ok(TransitionCommit::default());
             }
         }
@@ -682,6 +730,12 @@ impl RuntimeTransitionRepository<'_> {
                 )
             })
         {
+            self.validate_early_exit_queue_candidates_tx(
+                tx,
+                command,
+                terminal_tool_executions,
+                completion,
+            )?;
             return Ok(TransitionCommit::default());
         }
         if let QueueMutation::Consume(record) = &command.mutation {
@@ -705,6 +759,12 @@ impl RuntimeTransitionRepository<'_> {
                 record,
                 include_interrupted,
             )? {
+                self.validate_early_exit_queue_candidates_tx(
+                    tx,
+                    command,
+                    terminal_tool_executions,
+                    completion,
+                )?;
                 return Ok(TransitionCommit::default());
             }
         }
@@ -718,19 +778,6 @@ impl RuntimeTransitionRepository<'_> {
             command.scheduler_claim_work_item.as_ref(),
         )?;
         drop(_claimable_stage);
-        let final_brief_reply = command
-            .turn_record
-            .as_ref()
-            .map(|turn| {
-                db::agent_message_delivery::prepare_final_brief_reply_tx(
-                    tx,
-                    turn,
-                    &command.brief_evidence,
-                    &command.transcript_entries,
-                )
-            })
-            .transpose()?
-            .flatten();
         let execution_work_items = if let Some(wait_registration) = wait_registration {
             wait_registration.work_items.as_slice()
         } else if let Some(work_item) =
@@ -837,6 +884,12 @@ impl RuntimeTransitionRepository<'_> {
                 .transpose()?
                 .flatten();
             if let (Some(chain_id), Some(max_deliveries)) = (message_chain, exhausted) {
+                self.validate_early_exit_queue_candidates_tx(
+                    tx,
+                    command,
+                    terminal_tool_executions,
+                    completion,
+                )?;
                 let _business = begin_writes();
                 let receipt = db::agent_message_delivery::record_chain_budget_rejection_tx(
                     tx,
@@ -871,6 +924,7 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         let _business = begin_writes();
+        let mut writer = self.scoped_input_writer(tx);
         let mut trigger_wait_and_enqueue = if command.operation == QueueOperation::Admit
             && !command.message_evidence.is_empty()
         {
@@ -883,7 +937,12 @@ impl RuntimeTransitionRepository<'_> {
                     record.message_id
                 );
             };
-            Some(trigger_wait_and_enqueue_tx(tx, message, record)?)
+            Some(trigger_wait_and_enqueue_scoped_tx(
+                tx,
+                &mut writer,
+                message,
+                record,
+            )?)
         } else {
             None
         };
@@ -933,6 +992,16 @@ impl RuntimeTransitionRepository<'_> {
                 .turn_record
                 .as_ref()
                 .context("provider recovery requires source Turn settlement")?;
+            writer.validate_candidate_before_use(
+                tx,
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+                &turn.turn_id,
+            )?;
+            writer.validate_candidate_before_use(
+                tx,
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                &recovery.id,
+            )?;
             if !mutation_applied
                 && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM turn_records
@@ -944,6 +1013,13 @@ impl RuntimeTransitionRepository<'_> {
                 // Queue status alone is not a settlement receipt: exact task
                 // result continuations can start from an already processed row.
                 // Only a committed terminal for this Turn fences the retry.
+                Self::validate_unapplied_queue_candidates_tx(
+                    tx,
+                    &mut writer,
+                    command,
+                    terminal_tool_executions,
+                    completion,
+                )?;
                 return Ok(TransitionCommit::default());
             }
             if let Some(exhausted) =
@@ -974,6 +1050,13 @@ impl RuntimeTransitionRepository<'_> {
             QueueMutation::Upsert(_) | QueueMutation::SettleWithProviderRecovery { .. }
         ) && !mutation_applied
         {
+            Self::validate_unapplied_queue_candidates_tx(
+                tx,
+                &mut writer,
+                command,
+                terminal_tool_executions,
+                completion,
+            )?;
             return Ok(TransitionCommit {
                 effects: Box::new(PostCommitEffects {
                     audit_events: trigger_wait_and_enqueue
@@ -1051,8 +1134,11 @@ impl RuntimeTransitionRepository<'_> {
         };
         let mut wait_registration_work_items = Vec::new();
         let wait_registration_applied = if let Some(wait_registration) = wait_registration {
-            let mut applied =
-                admit_wait_task_result_tx(tx, wait_registration.task_result_admission.as_ref())?;
+            let mut applied = admit_wait_task_result_tx(
+                tx,
+                &mut writer,
+                wait_registration.task_result_admission.as_ref(),
+            )?;
             for work_item in &wait_registration.work_items {
                 if apply_work_item_mutation_tx(tx, work_item)? {
                     wait_registration_work_items.push(work_item.record().clone());
@@ -1103,53 +1189,23 @@ impl RuntimeTransitionRepository<'_> {
             for continuation in &completion.continuations {
                 applied |= upsert_work_item_continuation_tx(tx, continuation)?;
             }
-            let existing_tool_execution = tx
-                .query_row(
-                    "SELECT payload_json FROM tool_executions WHERE evidence_id = ?1",
-                    [&completion.tool_execution.id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .map(|payload| serde_json::from_str::<ToolExecutionRecord>(&payload))
-                .transpose()?;
-            if let Some(existing) = existing_tool_execution {
-                if existing != completion.tool_execution {
-                    anyhow::ensure!(
-                        existing.status == crate::types::ToolExecutionStatus::Deferred
-                            && completion.tool_execution.status
-                                == crate::types::ToolExecutionStatus::Success
-                            && existing.agent_id == completion.tool_execution.agent_id
-                            && existing.work_item_id == completion.tool_execution.work_item_id
-                            && existing.turn_index == completion.tool_execution.turn_index
-                            && existing.turn_id == completion.tool_execution.turn_id
-                            && existing.tool_name == completion.tool_execution.tool_name
-                            && existing.created_at == completion.tool_execution.created_at
-                            && existing.authority_class
-                                == completion.tool_execution.authority_class
-                            && existing.input == completion.tool_execution.input
-                            && existing.invocation_surface
-                                == completion.tool_execution.invocation_surface,
-                        "conflicting CompleteWorkItem tool execution evidence for {}",
-                        completion.tool_execution.id
-                    );
-                    insert_tool_evidence_tx(tx, &completion.tool_execution)?;
-                    applied = true;
-                }
-            } else {
-                insert_tool_evidence_tx(tx, &completion.tool_execution)?;
-                applied = true;
-            }
+            applied |= writer.upsert_completion_tool_execution(tx, &completion.tool_execution)?;
             applied
         } else {
             false
         };
         let mut terminal_tool_execution_applied = false;
         for tool_execution in terminal_tool_executions {
-            insert_tool_evidence_tx(tx, tool_execution)?;
+            writer.insert_tool_evidence(tx, tool_execution)?;
             terminal_tool_execution_applied = true;
         }
         let interrupted_tools = if let Some(turn_record) = command.turn_record.as_ref() {
-            interrupt_open_tool_executions_for_terminal_turn_tx(tx, &command.agent_id, turn_record)?
+            interrupt_open_tool_executions_for_terminal_turn_scoped_tx(
+                tx,
+                &mut writer,
+                &command.agent_id,
+                turn_record,
+            )?
         } else {
             Vec::new()
         };
@@ -1205,7 +1261,7 @@ impl RuntimeTransitionRepository<'_> {
             let _ = &result.outcome;
         } else {
             for message in &command.message_evidence {
-                let (message, inserted) = append_message_tx(tx, message)?;
+                let (message, inserted) = writer.append_message(tx, message)?;
                 if inserted {
                     applied = true;
                     message_index_changes.push(RuntimeIndexChange::for_message(&message));
@@ -1213,10 +1269,31 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         if !applied {
+            Self::validate_unapplied_queue_candidates_tx(
+                tx,
+                &mut writer,
+                command,
+                terminal_tool_executions,
+                completion,
+            )?;
             return Ok(TransitionCommit::default());
         }
+        let final_brief_reply = command
+            .turn_record
+            .as_ref()
+            .map(|turn| {
+                db::agent_message_delivery::prepare_final_brief_reply_scoped_tx(
+                    tx,
+                    self.input_scope.as_ref(),
+                    turn,
+                    &command.brief_evidence,
+                    &command.transcript_entries,
+                )
+            })
+            .transpose()?
+            .flatten();
         if let Some(turn_record) = command.turn_record.as_ref() {
-            upsert_turn_record_tx(tx, turn_record)?;
+            writer.upsert_turn_record(tx, turn_record)?;
             if command.operation == QueueOperation::Settle {
                 // Turn settlement consumes injection requests that targeted
                 // this turn without admitting them (#5859 RFC §4: one
@@ -1305,10 +1382,10 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         for entry in &command.transcript_entries {
-            append_transcript_entry_tx(tx, entry)?;
+            writer.append_transcript_entry(tx, entry)?;
         }
         for brief in &command.brief_evidence {
-            insert_brief_evidence_tx(tx, brief)?;
+            writer.insert_brief_evidence(tx, brief)?;
         }
         // Attempt/Turn settlements must be durable before retiring their wake.
         if synchronize_timer_wakes {
@@ -1346,10 +1423,9 @@ impl RuntimeTransitionRepository<'_> {
             final_brief_reply,
         )?);
         index_changes.extend(message_index_changes);
-        let mut commit = finish_transition_with_cleanup_tx(
+        let mut commit = finish_transition_with_writer_tx(
             tx,
-            self.input_scope.as_ref(),
-            self.cleanup_input,
+            &mut writer,
             applied,
             &command.agent_id,
             &command.audit_events,
@@ -1958,4 +2034,78 @@ pub(super) fn validate_queue_operation(command: &QueueTransitionCommand) -> Resu
         );
     }
     Ok(())
+}
+
+impl RuntimeTransitionRepository<'_> {
+    fn validate_unapplied_queue_candidates_tx(
+        tx: &Transaction<'_>,
+        writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+        command: &QueueTransitionCommand,
+        terminal_tool_executions: &[ToolExecutionRecord],
+        completion: Option<&CompletionTransition>,
+    ) -> Result<()> {
+        use crate::runtime::resident_input_evidence::InputEvidenceFamily as Family;
+        if writer.scope().is_none() && writer.cleanup().is_none() {
+            return Ok(());
+        }
+        for record in &command.message_evidence {
+            writer.validate_candidate_before_use(tx, Family::Message, &record.id)?;
+        }
+        for record in &command.transcript_entries {
+            writer.validate_candidate_before_use(tx, Family::Transcript, &record.id)?;
+        }
+        for record in &command.brief_evidence {
+            writer.validate_candidate_before_use(tx, Family::Brief, &record.id)?;
+        }
+        if let Some(turn) = command.turn_record.as_ref() {
+            writer.validate_candidate_before_use(tx, Family::Turn, &turn.turn_id)?;
+            if turn.terminal.is_some() {
+                let mut statement = tx.prepare(
+                    "SELECT evidence_id FROM tool_executions
+                     WHERE agent_id = ?1 AND turn_id = ?2
+                       AND json_extract(payload_json, '$.status') IN ('deferred', 'pending')
+                     ORDER BY evidence_id",
+                )?;
+                let ids = statement
+                    .query_map(rusqlite::params![turn.agent_id, turn.turn_id], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for id in ids {
+                    writer.validate_candidate_before_use(tx, Family::ToolExecution, &id)?;
+                }
+            }
+        }
+        for record in terminal_tool_executions {
+            writer.validate_candidate_before_use(tx, Family::ToolExecution, &record.id)?;
+        }
+        if let Some(completion) = completion {
+            writer.validate_candidate_before_use(
+                tx,
+                Family::ToolExecution,
+                &completion.tool_execution.id,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_early_exit_queue_candidates_tx(
+        &self,
+        tx: &Transaction<'_>,
+        command: &QueueTransitionCommand,
+        terminal_tool_executions: &[ToolExecutionRecord],
+        completion: Option<&CompletionTransition>,
+    ) -> Result<()> {
+        if self.input_scope.is_none() && self.cleanup_input.is_none() {
+            return Ok(());
+        }
+        let mut writer = self.scoped_input_writer(tx);
+        Self::validate_unapplied_queue_candidates_tx(
+            tx,
+            &mut writer,
+            command,
+            terminal_tool_executions,
+            completion,
+        )
+    }
 }

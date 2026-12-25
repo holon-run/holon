@@ -164,6 +164,9 @@ fn json_output_support_classifies_each_output_family() {
     }
     for path in [
         &["daemon", "status"][..],
+        &["login"],
+        &["whoami"],
+        &["logout"],
         &["onboard"],
         &["run"],
         &["solve"],

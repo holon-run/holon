@@ -334,8 +334,14 @@ pub(super) fn commit_result_tx(
             record: Box::new(next),
         };
         validate_agent_state_mutation_tx(tx, Some(&state))?;
-        let mut triggered = trigger_wait_and_enqueue_at_tx(
+        let mut writer = crate::runtime_db::scoped_input_writes::ScopedInputWriter::new(
             tx,
+            Some(scope),
+            Some(&input),
+        );
+        let mut triggered = trigger_wait_and_enqueue_scoped_at_tx(
+            tx,
+            &mut writer,
             &command.plan.message,
             &queue,
             command.plan.message.created_at,
@@ -369,10 +375,9 @@ pub(super) fn commit_result_tx(
                 .iter()
                 .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
         );
-        let mut value = finish_transition_with_cleanup_tx(
+        let mut value = finish_transition_with_writer_tx(
             tx,
-            Some(scope),
-            Some(&input),
+            &mut writer,
             true,
             &scope.agent_id,
             &[],

@@ -207,8 +207,31 @@ observe new commits and idle reuse does not pin WAL checkpoints.
 
 ## Failure and lifecycle boundaries
 
-Protection is checked before executing a read and again before accepting its
-result. Quarantine and sidecar identity errors retain their existing evidence;
+Live runtime database path redirection (such as retargeting an ancestor or leaf
+symlink while a RuntimeDb instance is active) is unsupported. When an instance
+opens and binds its writer, it resolves the canonical database path once and
+binds the writer handle, main-file `(dev, inode)` identity, Linux OFD sidecar
+guard, `-wal`/`-shm` sidecar checks, and every subsequent pooled or peer reader
+open (including lazy pool growth and rebuilt connections after discard)
+uniformly to that single bound canonical path rather than mixing mutable path
+aliases. Moving or switching the database target requires stopping the service
+and restarting so the new instance resolves and binds the new canonical target.
+
+Path binding does not replace main-database or sidecar identity verification.
+Protection is checked in full before executing a read and again before accepting
+its result: healthy steady-state synchronous reads perform two full checks
+(before the read closure and before accepting its result), while steady-state
+asynchronous reads perform three full checks (retaining the post-join check on
+the caller side after `spawn_blocking` returns so sidecar divergence between
+worker lease release and caller join acceptance cannot bypass atomic state).
+Uncontended checkout and semaphore-admission handoffs fast-check pool state and
+atomic quarantine status, while connection creation, capacity wait loops,
+timeouts (including zero-budget deadlines), pre-cancelled scopes, and dirty
+connection discard perform full protection checks and preserve protection-error
+precedence. Each Linux OFD sidecar guard caches verified `-wal`/`-shm`
+`(dev, inode)` identities for its own protection lifecycle and re-runs the full
+`/proc/self/fd` scan whenever sidecar identities change or disappear. Quarantine
+and sidecar identity errors retain their first-fault evidence without revival;
 reuse must never accept stale-file results or repair/delete sidecars.
 Connections and creation work retain the protection owner until they close.
 

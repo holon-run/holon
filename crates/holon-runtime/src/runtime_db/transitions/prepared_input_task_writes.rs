@@ -530,7 +530,7 @@ pub(super) fn prepare_task_transaction_tx<'tx, 'connection, 'command: 'tx>(
                     crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
                     &message.id,
                 );
-                crate::runtime_db::input_evidence_snapshot::validate_existing_input_evidence_tx(
+                crate::runtime_db::input_evidence_snapshot::require_existing_owned_input_evidence_tx(
                     tx, scope, &input,
                 )?;
                 let actual =

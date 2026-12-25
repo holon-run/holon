@@ -918,10 +918,14 @@ fn timer_fire_keeps_actual_wait_source_metadata_and_all_domain_acks_in_one_tx() 
         value.effects.work_delta.as_ref().unwrap().revision,
         work_base + 1
     );
-    assert_eq!(
-        value.effects.task_delta.as_ref().unwrap().revision,
-        task_base + 1
-    );
+    // A timer message is not a Task write. Output is observed at read time.
+    assert!(value.effects.task_delta.is_none());
+    let task_revision: u64 = db.connection()?.query_row(
+        "SELECT revision FROM task_domain_current WHERE agent_id=?1",
+        [scope().agent_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(task_revision, task_base);
     assert!(!value.effects.audit_events.is_empty());
     assert_eq!(
         receipt.outcome.scopes[0].audit_events,

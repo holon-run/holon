@@ -36,8 +36,11 @@ the Host resolves them from `runtime.db_readers` at startup.
 
 An explicit scope supplies an absolute acquisition and execution deadline.
 Test-only acquisition budgets, when present, further restrict acquisition.
-Checks run before acquisition, before the business
-closure, and before a successful result escapes. Asynchronous admission also
+Uncontended acquisition fast-checks scope, pool closure, and atomic quarantine
+status before checkout, while full bound-path protection and scope checks run
+before the business closure, before a successful result escapes (including
+after async worker join), and on wait loops, timeouts, cancellation, or
+physical connection creation. Asynchronous admission also
 observes cancellation. Synchronous checkout polls scope/protection while waiting
 for capacity; the check interval is not a timeout. Neither role opens overflow
 connections or borrows the writer.

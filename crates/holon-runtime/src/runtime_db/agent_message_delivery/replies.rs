@@ -394,8 +394,19 @@ fn provider_reply_source_tx(
     )))
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_final_brief_reply_tx(
     tx: &Transaction<'_>,
+    turn: &TurnRecord,
+    new_briefs: &[BriefRecord],
+    new_rounds: &[TranscriptEntry],
+) -> Result<Option<PreparedFinalBriefReply>> {
+    prepare_final_brief_reply_scoped_tx(tx, None, turn, new_briefs, new_rounds)
+}
+
+pub(crate) fn prepare_final_brief_reply_scoped_tx(
+    tx: &Transaction<'_>,
+    input_scope: Option<&InputEvidenceScope>,
     turn: &TurnRecord,
     new_briefs: &[BriefRecord],
     new_rounds: &[TranscriptEntry],
@@ -508,14 +519,27 @@ pub(crate) fn prepare_final_brief_reply_tx(
         let brief = if let Some(brief) = new_briefs.iter().find(|brief| &brief.id == brief_id) {
             Some(brief.clone())
         } else {
-            tx.query_row(
-                "SELECT payload_json FROM briefs WHERE evidence_id = ?1",
-                [brief_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|payload| serde_json::from_str::<BriefRecord>(&payload))
-            .transpose()?
+            let row = tx
+                .query_row(
+                    "SELECT payload_json FROM briefs WHERE evidence_id = ?1",
+                    [brief_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if row.is_some() {
+                if let Some(scope) = input_scope {
+                    crate::runtime_db::input_evidence_snapshot::require_existing_owned_input_evidence_inner_tx(
+                        tx,
+                        scope,
+                        &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                            crate::runtime::resident_input_evidence::InputEvidenceFamily::Brief,
+                            brief_id,
+                        ),
+                    )?;
+                }
+            }
+            row.map(|payload| serde_json::from_str::<BriefRecord>(&payload))
+                .transpose()?
         };
         if let Some(brief) = brief.filter(|brief| brief.kind == BriefKind::Result) {
             briefs.push(brief);
@@ -538,14 +562,27 @@ pub(crate) fn prepare_final_brief_reply_tx(
     let round = if let Some(round) = new_rounds.iter().find(|round| round.id == round_id) {
         Some(round.clone())
     } else {
-        tx.query_row(
-            "SELECT payload_json FROM transcript_entries WHERE evidence_id = ?1",
-            [round_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|payload| serde_json::from_str::<TranscriptEntry>(&payload))
-        .transpose()?
+        let row = tx
+            .query_row(
+                "SELECT payload_json FROM transcript_entries WHERE evidence_id = ?1",
+                [round_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if row.is_some() {
+            if let Some(scope) = input_scope {
+                crate::runtime_db::input_evidence_snapshot::require_existing_owned_input_evidence_inner_tx(
+                    tx,
+                    scope,
+                    &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                        crate::runtime::resident_input_evidence::InputEvidenceFamily::Transcript,
+                        round_id,
+                    ),
+                )?;
+            }
+        }
+        row.map(|payload| serde_json::from_str::<TranscriptEntry>(&payload))
+            .transpose()?
     };
     if round.is_none_or(|round| {
         round.agent_id != turn.agent_id

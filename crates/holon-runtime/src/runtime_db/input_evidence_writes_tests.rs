@@ -1171,5 +1171,344 @@ fn scoped_timer_fire_does_not_adopt_an_unqualified_same_name_message() -> Result
     Ok(())
 }
 
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn same_tx_brief_linkage_and_acp_round_settle_register_once_while_followup_tx_increments_without_rebirth(
+) -> Result<()> {
+    use crate::{
+        runtime_db::{
+            input_evidence_snapshot::native_birth::NativeInputWriteProof,
+            prepared_input_evidence::PreparedInputEvidence,
+            transitions::{QueueMutation, QueueOperation, QueueTransitionCommand},
+        },
+        types::{
+            brief_created_event_for, BriefKind, BriefRecord, QueueEntryRecord, QueueEntryStatus,
+        },
+    };
+
+    let f = Fixture::new()?;
+    let now = Utc::now();
+
+    // 1. Same-transaction Brief insertion + `brief_created` event linkage registers
+    // `revision = 1` (`was_present = false`) and assigns `input_evidence_birth_seq` once.
+    let msg = f.message("brief-link-msg");
+    let queue_entry = QueueEntryRecord {
+        message_id: msg.id.clone(),
+        agent_id: f.scope.agent_id.clone(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Queued,
+        created_at: now,
+        updated_at: now,
+    };
+    let brief = BriefRecord::new(
+        &f.scope.agent_id,
+        BriefKind::Result,
+        "linked brief in one tx",
+        None,
+        None,
+    );
+    let brief_event = brief_created_event_for(&brief)?;
+    let cmd = QueueTransitionCommand {
+        agent_id: f.scope.agent_id.clone(),
+        operation: QueueOperation::Admit,
+        mutation: QueueMutation::Upsert(queue_entry),
+        scheduler_claim_work_item: None,
+        agent_state: None,
+        message_evidence: vec![msg.clone()],
+        transcript_entries: Vec::new(),
+        turn_record: None,
+        audit_events: vec![brief_event],
+        notify_scheduler: false,
+        fault: None,
+        brief_evidence: vec![brief.clone()],
+    };
+    let mut commit = f.db.transaction(|tx| {
+        let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |visit| {
+            visit(Family::Message, &msg.id)?;
+            visit(Family::Brief, &brief.id)
+        })?;
+        let mut commit =
+            f.db.transitions_in_scope(&f.scope)
+                .commit_queue_tx(tx, &cmd)?;
+        if let Some(native) = native {
+            native.finish_delta_tx(tx, &mut commit.effects.input_evidence_delta)?;
+        }
+        Ok(commit)
+    })?;
+    assert!(commit.applied);
+    let brief_key = Key::new(Family::Brief, &brief.id);
+    assert_eq!(f.revision(&brief_key)?, Some(1));
+    let advance = commit
+        .effects
+        .input_evidence_delta
+        .query_advance
+        .take()
+        .expect("native birth advance");
+    assert_eq!(advance.base_cursor(), 0);
+    assert_eq!(advance.cursor(), 2);
+    let stored_brief =
+        f.db.evidence()
+            .brief_by_id(&f.scope.agent_id, &brief.id)?
+            .unwrap();
+    assert!(stored_brief.created_event_seq.is_some());
+
+    // 2. ACP round streamed (`stop_reason = None`) then settled in a follow-up tx:
+    // tx 1 -> rev=1, birth advances by 1; tx 2 -> rev=2, birth does NOT advance;
+    // tx 3 exact append replay -> rev stays 2.
+    let mut acp_round = TranscriptEntry::new(
+        &f.scope.agent_id,
+        TranscriptEntryKind::AssistantRound,
+        Some(1),
+        None,
+        serde_json::json!({
+            "driver": "acp",
+            "turn_id": "acp-turn-1",
+            "blocks": [],
+        }),
+    );
+    acp_round.id = "acp-round-1".into();
+    acp_round.stop_reason = None;
+
+    let p1 = PreparedInputEvidence::transcript(
+        f.scope.clone(),
+        "acp-stream-1".into(),
+        now,
+        acp_round.clone(),
+    )?;
+    let v1 = match f.db.evidence().commit_prepared_input_evidence(&p1)? {
+        crate::runtime_db::transitions::InputMutationExecution::Committed { value, .. } => value,
+        _ => panic!("expected committed stream round"),
+    };
+    let round_key = Key::new(Family::Transcript, &acp_round.id);
+    assert_eq!(f.revision(&round_key)?, Some(1));
+    let adv1 = v1.input_delta.query_advance.as_ref().unwrap();
+    assert_eq!(adv1.cursor() - adv1.base_cursor(), 1);
+
+    let mut settled_round = acp_round.clone();
+    settled_round.stop_reason = Some("end_turn".into());
+    let p2 = PreparedInputEvidence::transcript(
+        f.scope.clone(),
+        "acp-settle-1".into(),
+        now + Duration::seconds(1),
+        settled_round.clone(),
+    )?;
+    let v2 = match f.db.evidence().commit_prepared_input_evidence(&p2)? {
+        crate::runtime_db::transitions::InputMutationExecution::Committed { value, .. } => value,
+        _ => panic!("expected committed settled round"),
+    };
+    assert_eq!(f.revision(&round_key)?, Some(2));
+    let adv2 = v2.input_delta.query_advance.as_ref().unwrap();
+    assert_eq!(
+        adv2.cursor(),
+        adv2.base_cursor(),
+        "updating an already-born ACP round must not allocate a duplicate birth seq"
+    );
+
+    let replay =
+        f.db.transcript_entries()
+            .append_in_scope(&f.scope, &settled_round)?;
+    assert_eq!(f.revision(&round_key)?, Some(2));
+    assert_eq!(replay.input_delta.records[0].locator.revision, 2);
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn savepoint_rollback_invalidates_insert_mint_and_never_adopts_historical_null_or_pruned_bodyless_id(
+) -> Result<()> {
+    use crate::runtime_db::{
+        input_evidence_snapshot::{
+            native_birth::NativeInputWriteProof, register_committed_input_evidence_with_mint_tx,
+            CanonicalInputEvidence, InputEvidenceSnapshotError,
+        },
+        scoped_input_writes::ScopedInputWriter,
+    };
+
+    let f = Fixture::new()?;
+    let mut entry = TranscriptEntry::new(
+        &f.scope.agent_id,
+        TranscriptEntryKind::IncomingMessage,
+        None,
+        None,
+        serde_json::json!({"text": "savepoint-test"}),
+    );
+    entry.id = "sp-transcript".into();
+
+    // 1. Savepoint rollback drops the physical row; seeding an unowned `(NULL, NULL)`
+    // row afterward cannot reuse the rolled-back mint token to adopt legacy data.
+    f.db.transaction(|tx| {
+        let mut writer = ScopedInputWriter::new(tx, Some(&f.scope), None);
+        tx.execute_batch("SAVEPOINT sp_mint")?;
+        let (inserted_entry, inserted) = writer.append_transcript_entry(tx, &entry)?;
+        assert!(inserted);
+        tx.execute_batch("ROLLBACK TO sp_mint; RELEASE sp_mint")?;
+
+        // Seed an unowned legacy `(NULL, NULL)` row with the exact same ID and payload.
+        crate::runtime_db::evidence::upsert_transcript_entry_tx(tx, &inserted_entry)?;
+
+        let err = writer
+            .upsert_transcript_entry(tx, &inserted_entry)
+            .expect_err("rolled-back savepoint token must not authorize adopting legacy NULL row");
+        assert!(
+            err.downcast_ref::<InputEvidenceSnapshotError>()
+                .is_some_and(|e| matches!(e, InputEvidenceSnapshotError::NeedsPreparation { .. })),
+            "expected NeedsPreparation on historical NULL row after savepoint rollback, got: {err:#}"
+        );
+
+        let reg_err = register_committed_input_evidence_with_mint_tx(
+            tx,
+            &f.scope,
+            &[CanonicalInputEvidence::Transcript(inserted_entry)],
+            writer.mint_mut(),
+        )
+        .expect_err("registration after savepoint rollback must reject unowned NULL row");
+        assert!(
+            reg_err
+                .downcast_ref::<InputEvidenceSnapshotError>()
+                .is_some_and(|e| matches!(e, InputEvidenceSnapshotError::NeedsPreparation { .. })),
+            "expected NeedsPreparation from registration, got: {reg_err:#}"
+        );
+        Ok(())
+    })?;
+    assert_eq!(f.qualified_rows(1)?, 0);
+
+    // 2. Pruned tombstone with physically deleted body blocks same-scope reuse,
+    // and cross-scope NativeInputWriteProof does not count known tombstone/history IDs as newly born.
+    let mut pruned_entry = entry.clone();
+    pruned_entry.id = "pruned-bodyless".into();
+    f.db.transcript_entries()
+        .append_in_scope(&f.scope, &pruned_entry)?;
+    let pruned_key = Key::new(Family::Transcript, &pruned_entry.id);
+    f.db.transaction(|tx| {
+        crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(
+            tx,
+            &f.scope,
+            std::slice::from_ref(&pruned_key),
+        )?;
+        tx.execute(
+            "DELETE FROM transcript_entries WHERE evidence_id = ?1",
+            [&pruned_entry.id],
+        )?;
+        Ok(())
+    })?;
+    assert!(
+        f.db.transcript_entries()
+            .by_id(None, &pruned_entry.id)?
+            .is_none(),
+        "body row must be physically absent"
+    );
+    let reuse_err =
+        f.db.transcript_entries()
+            .append_in_scope(&f.scope, &pruned_entry)
+            .expect_err("bodyless prune tombstone must reject scoped reuse");
+    assert!(reuse_err
+        .to_string()
+        .contains("scoped writer cannot reuse a pruned evidence ID"));
+
+    // Advance to incarnation 2: cross-scope known tombstone ID must not be treated
+    // as `original_absent` (newly born) by NativeInputWriteProof.
+    let mut successor = f.db.agent_identities().latest("agent-a")?.unwrap();
+    successor.incarnation = 2;
+    successor.updated_at = Utc::now() + Duration::seconds(2);
+    f.db.transaction(|tx| upsert_agent_identity_tx(tx, &successor))?;
+    let scope_v2 = InputEvidenceScope {
+        agent_id: "agent-a".into(),
+        identity_incarnation: 2,
+    };
+    let delta_v2 = f.db.transaction(|tx| {
+        let native = NativeInputWriteProof::prepare_tx(tx, &scope_v2, |visit| {
+            visit(Family::Transcript, &pruned_entry.id)
+        })?;
+        let mut writer = ScopedInputWriter::new(tx, Some(&scope_v2), None);
+        let (actual, inserted) = writer.append_transcript_entry(tx, &pruned_entry)?;
+        assert!(inserted);
+        let mut delta = register_committed_input_evidence_with_mint_tx(
+            tx,
+            &scope_v2,
+            &[CanonicalInputEvidence::Transcript(actual)],
+            writer.mint_mut(),
+        )?;
+        if let Some(native) = native {
+            native.finish_delta_tx(tx, &mut delta)?;
+        }
+        Ok(delta)
+    })?;
+    let adv_v2 = delta_v2.query_advance.as_ref().unwrap();
+    assert_eq!(
+        adv_v2.cursor(),
+        adv_v2.base_cursor(),
+        "cross-scope known historical tombstone ID must not be counted as newly born"
+    );
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn require_current_scope_skips_agent_state_decode_and_readonly_reference_requires_existence(
+) -> Result<()> {
+    use crate::runtime_db::input_evidence_snapshot::{
+        existing_input_evidence_member_tx, locator_matches_canonical_tx,
+        require_existing_owned_input_evidence_tx, InputEvidenceSnapshotError,
+    };
+
+    let f = Fixture::new()?;
+    let msg = f.message("owned-ref-msg");
+    let committed =
+        f.db.messages()
+            .append_with_index_changes_in_scope(&f.scope, &msg, &[])?;
+    let locator = committed.input_delta.records[0].locator.clone();
+    let owned_key = Key::new(Family::Message, &msg.id);
+
+    // Corrupt `agent_states.payload_json` so any accidental `scope_facts()` decode would fail.
+    f.db.connection()?.execute(
+        "UPDATE agent_states SET payload_json = '{corrupt-state-json' WHERE agent_id = ?1",
+        [&f.scope.agent_id],
+    )?;
+
+    f.db.transaction(|tx| {
+        assert!(existing_input_evidence_member_tx(tx, &f.scope, &owned_key)?);
+        assert!(locator_matches_canonical_tx(tx, &locator)?);
+        require_existing_owned_input_evidence_tx(tx, &f.scope, &owned_key)?;
+
+        // Absent ID must fail read-only reference check (unlike retired pre-write absence pass).
+        let missing_err = require_existing_owned_input_evidence_tx(
+            tx,
+            &f.scope,
+            &Key::new(Family::Message, "missing-ref-id"),
+        )
+        .expect_err("read-only reference check must prove row existence");
+        assert!(missing_err.to_string().contains("is missing"));
+        Ok(())
+    })?;
+
+    // Retired incarnation still classifies as `RetiredScope`, while normalized/payload
+    // projection mismatch on `agent_identities` still raises a projection error.
+    let wrong_inc = InputEvidenceScope {
+        agent_id: f.scope.agent_id.clone(),
+        identity_incarnation: 99,
+    };
+    let retired_err =
+        f.db.transaction(|tx| require_existing_owned_input_evidence_tx(tx, &wrong_inc, &owned_key))
+            .expect_err("wrong incarnation must return RetiredScope");
+    assert!(matches!(
+        retired_err.downcast_ref::<InputEvidenceSnapshotError>(),
+        Some(InputEvidenceSnapshotError::RetiredScope)
+    ));
+
+    let mut mismatched = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
+    mismatched.status = crate::types::AgentRegistryStatus::Deleting;
+    f.db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json = ?1 WHERE agent_id = ?2",
+        rusqlite::params![serde_json::to_string(&mismatched)?, f.scope.agent_id],
+    )?;
+    let proj_err =
+        f.db.transaction(|tx| require_existing_owned_input_evidence_tx(tx, &f.scope, &owned_key))
+            .expect_err("status column/payload mismatch must fail");
+    assert!(proj_err
+        .to_string()
+        .contains("identity normalized/payload projection mismatch"));
+    Ok(())
+}
+
 #[path = "timer_wait_work_tests.rs"]
 mod timer_work_tests;

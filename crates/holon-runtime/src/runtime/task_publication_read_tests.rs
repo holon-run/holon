@@ -65,6 +65,23 @@ fn restore_bodies(runtime: &RuntimeHandle) -> Result<()> {
 
 #[tokio::test]
 async fn public_task_reads_wait_for_actual_inflight_publication_without_body_sql() -> Result<()> {
+    check_inflight_publication(&[Reader::Status, Reader::Active]).await
+}
+
+#[tokio::test]
+async fn public_task_reads_wait_for_actual_inflight_publication_before_output_query() -> Result<()>
+{
+    check_inflight_publication(&[Reader::Output]).await
+}
+
+#[derive(Clone, Copy)]
+enum Reader {
+    Status,
+    Active,
+    Output,
+}
+
+async fn check_inflight_publication(kinds: &[Reader]) -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     let mut original = task("actual-inflight-publication");
@@ -120,7 +137,7 @@ async fn public_task_reads_wait_for_actual_inflight_publication_without_body_sql
     forbid_bodies(runtime)?;
 
     let mut readers = Vec::new();
-    for kind in 0..3 {
+    for &kind in kinds {
         let read_runtime = runtime.clone();
         let task_id = expected.id.clone();
         let started = Arc::new(tokio::sync::Notify::new());
@@ -128,12 +145,12 @@ async fn public_task_reads_wait_for_actual_inflight_publication_without_body_sql
         readers.push(tokio::spawn(async move {
             read_started.notify_one();
             match kind {
-                0 => {
+                Reader::Output => {
                     let read = read_runtime.task_output_read(&task_id, false, 0).await?;
                     assert_eq!(read.result.task.status, TaskStatus::Running);
                     assert_eq!(read.result.task.output_preview, "accepted output");
                 }
-                1 => assert_eq!(
+                Reader::Status => assert_eq!(
                     read_runtime
                         .task_status_read(&task_id)
                         .await?
@@ -141,7 +158,7 @@ async fn public_task_reads_wait_for_actual_inflight_publication_without_body_sql
                         .status,
                     TaskStatus::Running
                 ),
-                _ => {
+                Reader::Active => {
                     let read = read_runtime.active_task_records_read(50).await?;
                     assert_eq!(read.records.len(), 1);
                     assert_eq!(read.records[0].status, TaskStatus::Running);
@@ -156,6 +173,12 @@ async fn public_task_reads_wait_for_actual_inflight_publication_without_body_sql
             "ordinary reader must wait for the active writer, not fail its transient gate"
         );
     }
+    // Output qualifies its observation in SQL after publication. Status and
+    // active records must stay resident even after the writer is released.
+    let output_query = matches!(kinds, [Reader::Output]);
+    if output_query {
+        restore_bodies(runtime)?;
+    }
     drop(agent);
     let (commit, deletion) = tokio::time::timeout(Duration::from_secs(10), writer).await???;
     assert!(commit.applied);
@@ -164,7 +187,9 @@ async fn public_task_reads_wait_for_actual_inflight_publication_without_body_sql
         tokio::time::timeout(Duration::from_secs(10), reader).await???;
     }
     assert!(runtime.inner.mutation_owner.capture()?.is_some());
-    restore_bodies(runtime)?;
+    if !output_query {
+        restore_bodies(runtime)?;
+    }
     assert_eq!(
         runtime.runtime_db().tasks().latest(&expected.id)?.as_ref(),
         Some(&expected)

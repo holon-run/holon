@@ -2,15 +2,14 @@ use anyhow::{anyhow, bail, Result};
 use holon::{
     cli::{ConnectorCommands, ConnectorSessionCommands},
     client::LocalClient,
-    config::AppConfig,
 };
 use serde_json::{json, Map, Value};
 use std::io::{self, Read};
 use url::Url;
 
-pub(super) async fn handle(config: AppConfig, command: ConnectorCommands) -> Result<()> {
+pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> Result<()> {
     let caller = super::control_caller()?;
-    let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
+    let client = client.with_caller_agent_id(caller.clone())?;
 
     let response: Value = match command {
         ConnectorCommands::Sessions {

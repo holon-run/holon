@@ -267,7 +267,9 @@ impl RuntimeTransitionRepository<'_> {
                 ..Default::default()
             });
         }
-        upsert_turn_record_tx(tx, &turn)?;
+        let mut writer =
+            crate::runtime_db::scoped_input_writes::ScopedInputWriter::new(tx, input_scope, None);
+        writer.upsert_turn_record(tx, &turn)?;
         inject_fault(fault, TransitionFaultPoint::AfterCanonicalWrites)?;
         let mut transferred_event = AuditEvent::legacy(
             "provider_task_results_transferred",
@@ -281,9 +283,9 @@ impl RuntimeTransitionRepository<'_> {
         transferred_event.id = audit_event_id.to_owned();
         #[cfg(test)]
         super::live_input_attachment::oracle_audit_time(&mut transferred_event);
-        finish_transition_tx(
+        finish_transition_with_writer_tx(
             tx,
-            input_scope,
+            &mut writer,
             true,
             agent_id,
             &[transferred_event],

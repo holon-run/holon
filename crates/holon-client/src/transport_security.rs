@@ -273,7 +273,8 @@ pub fn build_pinned_http_client(
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(policy.connect_timeout)
-        .redirect(Policy::none());
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never());
 
     // Pin the exact DNS answers validated by `evaluate_origin_transport` so there is no
     // TOCTOU / DNS-rebinding gap between validation and dialing.
