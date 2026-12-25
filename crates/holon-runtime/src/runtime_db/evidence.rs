@@ -476,7 +476,7 @@ fn insert_audit_event_with_sequence_tx(
     Ok(())
 }
 
-#[cfg(any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b"))]
+#[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 #[path = "standalone_evidence_tests.rs"]
 mod standalone_evidence_tests;

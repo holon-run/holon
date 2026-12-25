@@ -2958,6 +2958,6 @@ mod prepared_task_stop_result_tests;
 #[path = "prepared_audit_tests.rs"]
 mod prepared_audit_tests;
 
-#[cfg(any(holon_lib_test_shard = "e", holon_lib_test_shard = "core-a"))]
+#[cfg(holon_lib_test_shard = "e")]
 #[path = "prepared_live_input_tests.rs"]
 mod prepared_live_input_tests;
