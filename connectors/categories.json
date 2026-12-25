@@ -3,7 +3,6 @@
   "displayOrder": [
     "notion",
     "slack",
-    "coingecko",
     "playwright-mcp",
     "chrome-devtools-mcp",
     "context7-mcp",
@@ -20,6 +19,7 @@
     "kucoin-public",
     "upbit-public",
     "crypto-com-mcp",
+    "coingecko",
     "defillama",
     "defillama-prices",
     "defillama-yields",
