@@ -1163,14 +1163,7 @@ impl ExecutionRootEntryRepository<'_> {
                     )?;
                     Ok(())
                 },
-            )?;
-            crate::runtime::workspace::check_worktree_real_references_on(
-                tx,
-                root,
-                live_executions,
-                task.real_reference_allowance(root, None),
-            )?;
-            Ok(())
+            )
         })
     }
 

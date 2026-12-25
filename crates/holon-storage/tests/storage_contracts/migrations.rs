@@ -391,3 +391,92 @@ fn backfill_work_item_recheck_columns_adds_skips_and_handles_missing_table() -> 
     }
     Ok(())
 }
+
+#[test]
+fn workspace_usage_active_reference_indexes_supports_sparse_schemas_and_corrupt_tool_execution_history(
+) -> Result<()> {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|row| {
+            row.name == holon_storage::migrations::WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME
+        })
+        .expect("workspace_usage_active_reference_indexes migration registered");
+
+    // 1. Sparse schema without tool_executions / tasks / turn_records is an idempotent no-op.
+    let mut sparse = Connection::open_in_memory()?;
+    ensure_migration_table(&sparse)?;
+    for _ in 0..2 {
+        apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
+    }
+    assert_eq!(
+        sparse.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                'idx_tool_executions_pending_candidates',
+                'idx_tasks_nonterminal',
+                'idx_turn_records_nonterminal'
+            )",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
+    );
+
+    // 2. Populated schema with pre-existing corrupt tool_executions JSON migrates cleanly
+    //    and keeps corrupt rows both writable and visible via the partial index.
+    let mut conn = Connection::open_in_memory()?;
+    ensure_migration_table(&conn)?;
+    conn.execute_batch(
+        "CREATE TABLE tool_executions (
+            evidence_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE turn_records (
+            turn_id TEXT PRIMARY KEY,
+            terminal_kind TEXT
+        );
+        INSERT INTO tool_executions VALUES
+            ('ev_done', 'alice', '{\"status\":\"success\"}'),
+            ('ev_pending', 'alice', '{\"status\":\"pending\"}'),
+            ('ev_corrupt', 'alice', '{not-json');
+        INSERT INTO tasks VALUES
+            ('task_done', 'completed'),
+            ('task_live', 'running');
+        INSERT INTO turn_records VALUES
+            ('turn_done', 'completed'),
+            ('turn_live', NULL);",
+    )?;
+
+    for _ in 0..2 {
+        apply_migration(&mut conn, migration, |_, _| Ok(()))?;
+    }
+
+    // Corrupt updates/inserts remain writable after index creation.
+    conn.execute(
+        "INSERT INTO tool_executions VALUES ('ev_corrupt_2', 'alice', ']broken')",
+        [],
+    )?;
+
+    let matched_ids: Vec<String> = conn
+        .prepare(
+            "SELECT evidence_id
+             FROM tool_executions INDEXED BY idx_tool_executions_pending_candidates
+             WHERE CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json, '$.status') = 'pending'
+                   ELSE 1 END
+             ORDER BY evidence_id ASC",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        matched_ids,
+        vec!["ev_corrupt", "ev_corrupt_2", "ev_pending"],
+        "partial index must include pending and malformed rows while excluding completed rows"
+    );
+
+    Ok(())
+}

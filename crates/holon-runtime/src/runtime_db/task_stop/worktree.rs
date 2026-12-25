@@ -179,6 +179,29 @@ pub(crate) fn detach_original_stop_projection_tx<'a>(
                 now,
             )?;
         }
+        // Verify via a single primary-key readback on `agent_states` that the
+        // child no longer retains any active projection or legacy session on
+        // `root`, avoiding a second full workspace reference scan in the same
+        // `BEGIN IMMEDIATE` write transaction (#5906).
+        let detached = projected_agent_state_on(tx, &child.scope.agent_id)?;
+        let post_projection_touches = detached
+            .as_ref()
+            .and_then(|s| s.active_workspace_entry.as_ref())
+            .is_some_and(|entry| {
+                entry.execution_root_id == root.execution_root_id
+                    || path_matches_checkout(&entry.execution_root, &root.filesystem_path)
+                    || path_matches_checkout(&entry.cwd, &root.filesystem_path)
+            });
+        let post_session_touches = detached
+            .as_ref()
+            .and_then(|s| s.worktree_session.as_ref())
+            .is_some_and(|session| {
+                path_matches_checkout(&session.worktree_path, &root.filesystem_path)
+            });
+        ensure!(
+            !post_projection_touches && !post_session_touches,
+            "original Stop child still references worktree after detach"
+        );
     }
     Ok(())
 }
