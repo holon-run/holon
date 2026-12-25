@@ -4808,6 +4808,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
                     /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                     workspace_resume?: {
                         /** Format: date-time */
@@ -5101,6 +5121,26 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -5437,6 +5477,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
                     /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                     workspace_resume?: {
                         /** Format: date-time */
@@ -5893,6 +5953,26 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -6183,6 +6263,26 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -6483,6 +6583,26 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -6936,6 +7056,26 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+                /**
+                 * @description Additional audited conflict-root retention receipts when multiple
+                 *      conflicting registrations are isolated sequentially on the same job
+                 *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                 */
+                workspace_conflict_resolutions?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                }[];
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -12349,6 +12489,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
                     /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                     workspace_resume?: {
                         /** Format: date-time */
@@ -14830,6 +14990,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Additional audited conflict-root retention receipts when multiple
+                     *      conflicting registrations are isolated sequentially on the same job
+                     *      (#5843). Single-root jobs keep this empty for wire compatibility.
+                     */
+                    workspace_conflict_resolutions?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    }[];
                     /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                     workspace_resume?: {
                         /** Format: date-time */
