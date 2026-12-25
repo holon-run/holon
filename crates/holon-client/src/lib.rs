@@ -1508,6 +1508,109 @@ impl LocalClient {
         Ok(())
     }
 
+    /// Pending-queue diagnostics: dispatch-ordered metadata page.
+    pub async fn queue_messages(
+        &self,
+        agent_id: &str,
+        query: &wire::QueueMessagesQuery,
+    ) -> Result<wire::QueueMessagesPage> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(priority) = query.priority.as_ref() {
+            if let Ok(value) = serde_json::to_value(priority) {
+                if let Some(priority) = value.as_str() {
+                    encoded.append_pair("priority", priority);
+                }
+            }
+        }
+        if let Some(origin_kind) = &query.origin_kind {
+            encoded.append_pair("origin_kind", origin_kind);
+        }
+        if let Some(created_before) = &query.created_before {
+            encoded.append_pair("created_before", created_before);
+        }
+        if let Some(cursor) = &query.cursor {
+            encoded.append_pair("cursor", cursor);
+        }
+        if let Some(limit) = query.limit {
+            encoded.append_pair("limit", &limit.to_string());
+        }
+        let query = encoded.finish();
+        self.get_control_json(&format!("/agents/{agent_id}/queue/messages?{query}"))
+            .await
+    }
+
+    /// Pending-queue diagnostics for one entry.
+    pub async fn inspect_queue_message(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<wire::QueueMessageInspection> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        anyhow::ensure!(
+            !matches!(message_id, "" | "." | ".."),
+            "invalid queue message ID"
+        );
+        self.get_control_json(&format!("/agents/{agent_id}/queue/messages/{message_id}"))
+            .await
+    }
+
+    /// Promote one pending entry to the head of the `next` class. Idempotent.
+    pub async fn promote_queue_message(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<wire::PromoteQueueMessageResponse> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        anyhow::ensure!(
+            !matches!(message_id, "" | "." | ".."),
+            "invalid queue message ID"
+        );
+        self.post_control_json(
+            &format!("/agents/{agent_id}/queue/messages/{message_id}/promote"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Request safe-point injection of a queued message into the open turn.
+    pub async fn inject_queue_message(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        request: &wire::InjectQueueMessageRequest,
+    ) -> Result<wire::InjectQueueMessageResponse> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        anyhow::ensure!(
+            !matches!(message_id, "" | "." | ".."),
+            "invalid queue message ID"
+        );
+        self.post_control_json(
+            &format!("/agents/{agent_id}/queue/messages/{message_id}/inject"),
+            request,
+        )
+        .await
+    }
+
+    /// Discard one pending entry. Requires an explicit reason.
+    pub async fn discard_queue_message(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        request: &wire::DiscardQueueMessageRequest,
+    ) -> Result<wire::DiscardQueueMessageResponse> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        anyhow::ensure!(
+            !matches!(message_id, "" | "." | ".."),
+            "invalid queue message ID"
+        );
+        self.post_control_json(
+            &format!("/agents/{agent_id}/queue/messages/{message_id}/discard"),
+            request,
+        )
+        .await
+    }
+
     pub async fn create_agent(&self, agent_id: &str) -> Result<Value> {
         self.create_agent_with_template(agent_id, None).await
     }

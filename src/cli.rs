@@ -2118,6 +2118,51 @@ impl std::fmt::Display for EventPageOrderCli {
 
 #[derive(Debug, Subcommand)]
 pub enum QueueCommands {
+    /// List pending queue entries in dispatch order (metadata only).
+    Messages {
+        #[arg(long)]
+        agent: String,
+        #[arg(long, value_enum)]
+        priority: Option<PriorityFilter>,
+        #[arg(long)]
+        origin_kind: Option<String>,
+        #[arg(long)]
+        created_before: Option<String>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<u16>,
+    },
+    /// Inspect one pending queue message with diagnostics.
+    Inspect {
+        #[arg(long)]
+        agent: String,
+        message_id: String,
+    },
+    /// Promote a pending message to the head of the `next` class.
+    Promote {
+        #[arg(long)]
+        agent: String,
+        message_id: String,
+    },
+    /// Request safe-point injection into the currently open turn.
+    Inject {
+        #[arg(long)]
+        agent: String,
+        message_id: String,
+        #[arg(long)]
+        expected_turn_id: Option<String>,
+    },
+    /// Discard a pending message (operator input requires --confirm).
+    Discard {
+        #[arg(long)]
+        agent: String,
+        message_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        confirm: bool,
+    },
     Dispositions {
         #[arg(long)]
         agent: String,
@@ -2140,6 +2185,14 @@ pub enum QueueCommands {
 pub enum QueueDispositionFilter {
     Degraded,
     DeadLettered,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PriorityFilter {
+    Interject,
+    Next,
+    Normal,
+    Background,
 }
 
 #[derive(Debug, Subcommand)]
