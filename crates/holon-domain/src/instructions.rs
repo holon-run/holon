@@ -98,6 +98,13 @@ impl AgentsMdSource {
         }
     }
 
+    /// Returns true when this source is the agent-home `AGENTS.md` file and
+    /// its Unicode character count strictly exceeds the per-file soft limit.
+    pub fn exceeds_agent_home_file_budget(&self) -> bool {
+        self.scope == AgentsMdScope::Agent
+            && self.effective_total_chars() > AGENTS_MD_FILE_SOFT_LIMIT_CHARS
+    }
+
     /// Returns `(injected_content, loaded_chars, total_chars, truncated)`.
     /// Workspace sources are bounded by `AGENTS_MD_FILE_SOFT_LIMIT_CHARS`;
     /// agent and user-global sources are always preserved in full.
@@ -184,6 +191,17 @@ impl LoadedAgentsMd {
         .flatten()
         .map(|source| source.effective_injection().1)
         .sum()
+    }
+
+    /// Returns true when the agent-home `AGENTS.md` layer is loaded and
+    /// strictly exceeds the per-file character soft limit.
+    ///
+    /// Other layers (`user_global`, `workspace`) and the combined multi-layer
+    /// budget never trigger this check.
+    pub fn agent_home_exceeds_file_budget(&self) -> bool {
+        self.agent_source
+            .as_ref()
+            .is_some_and(AgentsMdSource::exceeds_agent_home_file_budget)
     }
 
     /// Evaluate budget warnings for all three AGENTS.md layers.

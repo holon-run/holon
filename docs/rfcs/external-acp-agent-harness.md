@@ -317,10 +317,46 @@ Capability rules:
 | Workspace `AGENTS.md` contents | Never re-injected | `agy acp` loads workspace instructions from `cwd` natively; re-injecting causes drift and duplication |
 | Persona or role instructions | Yes, through negotiated channels only | See §3.3 |
 | Prior transcript replay | Only after session loss, and only task-level content | Never internal framing; never a second copy of the same handoff |
+| AgentHome `AGENTS.md` over-budget maintenance reminder (sole runtime-notice exception, #5914) | Conditional: independent, fixed, brief, non-authorizing text block on normal `session/prompt`, at most once per resident session | Only when this agent's refreshed, trusted `agent_home/AGENTS.md` strictly exceeds 16,000 characters (Unicode scalar values, not bytes); never in §3.3 role channel, `session/new`, `session/resume`, `session/load`, or recovery summary |
 
 Interim user-visible text in the task handoff must be the same content Holon
 would give a native subagent, expressed without internal refs. Paths in prompts
 are execution-host absolute paths inside the bound root.
+
+Rules for the sole AgentHome `AGENTS.md` maintenance-reminder exception (#5914):
+
+- **Fixed, non-authorizing payload**: Attached as an independent trailing text
+  block on a normal `session/prompt`, stating only that the agent's own
+  AgentHome `AGENTS.md` exceeds Holon's recommended character budget and may be
+  compacted when current permissions and task scope allow. It is not a user
+  task, grants no additional authority, and makes no claim about whether the
+  harness loaded or truncated the file. It must never carry file contents,
+  absolute paths, internal references, context projections, tool hints, or
+  arbitrary dynamic text.
+- **Trigger boundary**: Evaluated from this agent's refreshed, trusted
+  AgentHome `AGENTS.md` single-file character count (`chars().count() > 16,000`,
+  strictly greater than 16,000 characters, not bytes). Absent or unreadable
+  state is treated as unknown: skip without consuming the session's reminder
+  opportunity. Workspace truncation/oversize notices, `user_global` notices,
+  and combined multi-layer budget notices remain native-only.
+- **Delivery and consumption**: Carried only on an already-scheduled normal
+  `session/prompt` (whether over budget on the first turn or observed crossing
+  the threshold mid-session); never wakes the agent, never issues an extra
+  request, and never triggers proactive rotation. The single per-resident-session
+  opportunity is consumed when actually initiating the `session/prompt` carrying
+  the reminder: constructing prompt blocks without sending does not consume it,
+  and a failed send does not retry the reminder within the same resident
+  session. Continued growth, fingerprint changes, or dropping below and
+  re-crossing the threshold do not re-trigger within the same resident session.
+  Rebuilding the resident session (restart recovery, idle retirement followed
+  by resume/load, or session rotation) creates a fresh in-memory session state
+  that may remind once again; cross-process exactly-once delivery is not
+  guaranteed and server-side `WARN` fingerprint deduplication is not reused.
+- **Channel isolation**: Must never occupy §3.3 persona channels (`systemPrompt`
+  or `--agent`) and must never be placed in `session/new`, `session/resume`,
+  `session/load`, or recovery handoff summaries. Existing task handoff text,
+  attachments, persona negotiation, permission gating, recovery summaries,
+  native behavior, and logging policy remain unchanged.
 
 ### 3.3 Persona injection precedence
 

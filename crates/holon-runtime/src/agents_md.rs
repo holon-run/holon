@@ -205,7 +205,9 @@ fn load_user_global_agents_md(
     load_source(AgentsMdScope::UserGlobal, AgentsMdKind::AgentsMd, &path)
 }
 
-fn load_agent_agents_md(agent_home: &Path) -> Result<(Option<AgentsMdSource>, AgentsMdLoadStatus)> {
+pub(crate) fn load_agent_agents_md(
+    agent_home: &Path,
+) -> Result<(Option<AgentsMdSource>, AgentsMdLoadStatus)> {
     let path = agent_home.join(AGENTS_MD_FILENAME);
     load_source(AgentsMdScope::Agent, AgentsMdKind::AgentsMd, &path)
 }

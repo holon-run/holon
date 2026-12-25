@@ -2908,6 +2908,40 @@ impl From<AcpTestHarness> for SpawnedHarness {
 pub(crate) type AcpTestHarnessFactory =
     Arc<dyn Fn(Arc<dyn AcpClientHandler>, Vec<(String, String)>) -> AcpTestHarness + Send + Sync>;
 
+/// Per-resident-session gate for the sole §3.2 AgentHome `AGENTS.md`
+/// over-budget maintenance reminder (#5914).
+///
+/// Consumed only when a `session/prompt` carrying the reminder is actually
+/// initiated; constructing prompt blocks without sending does not consume it,
+/// and rebuilding the resident session creates a fresh gate.
+#[derive(Debug, Default)]
+struct AcpAgentHomeBudgetReminder {
+    consumed: bool,
+}
+
+impl AcpAgentHomeBudgetReminder {
+    fn is_consumed(&self) -> bool {
+        self.consumed
+    }
+
+    fn should_attach(&self, loaded: Option<&crate::types::LoadedAgentsMd>) -> bool {
+        !self.consumed
+            && loaded.is_some_and(crate::types::LoadedAgentsMd::agent_home_exceeds_file_budget)
+    }
+
+    fn mark_sent(&mut self) {
+        self.consumed = true;
+    }
+}
+
+/// Fixed, non-authorizing maintenance reminder attached as an independent text
+/// block on a normal ACP `session/prompt` when this agent's own AgentHome
+/// `AGENTS.md` strictly exceeds `AGENTS_MD_FILE_SOFT_LIMIT_CHARS` (#5914).
+const ACP_AGENT_HOME_AGENTS_MD_BUDGET_REMINDER: &str =
+    "[Holon maintenance notice: not a user task and grants no extra authority] \
+Your own AgentHome `AGENTS.md` exceeds Holon's recommended character budget. \
+When permitted by your current task and permissions, consider compacting your own AgentHome `AGENTS.md` to keep durable guidance concise.";
+
 /// A resident harness process and its bridged ACP client.
 pub(crate) struct AcpResidentSession {
     pub(crate) client: Arc<AcpClient>,
@@ -2949,6 +2983,7 @@ pub(crate) struct AcpResidentSession {
     harness_default_thinking_level: Option<String>,
     session_thinking_modified: bool,
     thinking_attempt: Option<super::acp_model::ThinkingAttempt>,
+    agent_home_budget_reminder: AcpAgentHomeBudgetReminder,
     pub(crate) last_used: tokio::time::Instant,
 }
 
@@ -3181,6 +3216,7 @@ fn build_acp_prompt_blocks(
     prompt_capabilities: &holon_acp::protocol::PromptCapabilities,
     max_image_bytes: u64,
     max_total_image_bytes: u64,
+    include_agent_home_budget_reminder: bool,
 ) -> Vec<ContentBlock> {
     use base64::Engine as _;
 
@@ -3234,6 +3270,10 @@ fn build_acp_prompt_blocks(
             uri: attachment_file_uri(&resolved),
             name,
         });
+    }
+
+    if include_agent_home_budget_reminder {
+        blocks.push(ContentBlock::text(ACP_AGENT_HOME_AGENTS_MD_BUDGET_REMINDER));
     }
 
     blocks
@@ -3896,6 +3936,7 @@ impl super::RuntimeHandle {
                 accepted_model: None,
                 model_attempt: None,
                 thinking_attempt: None,
+                agent_home_budget_reminder: AcpAgentHomeBudgetReminder::default(),
                 last_used: tokio::time::Instant::now(),
             },
             new_session,
@@ -4334,6 +4375,38 @@ impl super::RuntimeHandle {
         }
     }
 
+    /// Refresh and observe this agent's own AgentHome `AGENTS.md` layer without
+    /// touching `user_global`, workspace layers, or native `WARN` deduplication.
+    /// Returns `None` when the file count cannot be reliably observed.
+    async fn observe_agent_home_agents_md(&self) -> Option<crate::types::LoadedAgentsMd> {
+        let agent_home = self.agent_home();
+        match tokio::task::spawn_blocking(move || {
+            crate::agents_md::load_agent_agents_md(&agent_home)
+        })
+        .await
+        {
+            Ok(Ok((agent_source, agent_status))) => Some(crate::types::LoadedAgentsMd {
+                agent_source,
+                agent_status,
+                ..Default::default()
+            }),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    error = %error,
+                    "skipping ACP agent_home AGENTS.md budget reminder because file count is unavailable"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "skipping ACP agent_home AGENTS.md budget reminder because background read failed"
+                );
+                None
+            }
+        }
+    }
+
     /// Run one delegated turn inside an external ACP harness.
     ///
     /// The turn is bounded: the harness answers with a single terminal message
@@ -4444,6 +4517,15 @@ impl super::RuntimeHandle {
         );
         #[cfg(all(test, holon_lib_test_shard = "a"))]
         real_agy_smoke::observe_prompt(self, &handoff);
+        let include_agent_home_budget_reminder =
+            if !session.agent_home_budget_reminder.is_consumed() {
+                let observed = self.observe_agent_home_agents_md().await;
+                session
+                    .agent_home_budget_reminder
+                    .should_attach(observed.as_ref())
+            } else {
+                false
+            };
         let mut updates = Vec::new();
         let mut live = AcpLiveProgress::new(agent_id, &session_id, turn);
         let outcome = async {
@@ -4458,7 +4540,11 @@ impl super::RuntimeHandle {
                     &session.prompt_capabilities,
                     ACP_INLINE_IMAGE_MAX_BYTES,
                     ACP_INLINE_IMAGE_TOTAL_MAX_BYTES,
+                    include_agent_home_budget_reminder,
                 );
+                if include_agent_home_budget_reminder && !cancel.is_cancelled() {
+                    session.agent_home_budget_reminder.mark_sent();
+                }
                 let prompt_future = session.client.prompt(
                     PromptParams {
                         session_id: session_id.clone(),
