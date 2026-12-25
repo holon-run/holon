@@ -792,6 +792,7 @@ fn degraded_round_messages_skips_trimming_below_floor_or_without_trimmable_conte
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts: Vec::new(),
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
         estimated_tokens: 10,
     };
     let (messages, trimmed) = degraded_round_messages(&tool_only, 100);

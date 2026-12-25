@@ -49,6 +49,7 @@ fn fixture_round(round: usize, text: &str) -> TurnRoundRecord {
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts: Vec::new(),
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -74,6 +75,7 @@ fn fixture_round_with_follow_up(round: usize, text: &str, follow_up: &str) -> Tu
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts,
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -113,6 +115,7 @@ fn fixture_round_with_tool(
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts: Vec::new(),
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -151,6 +154,7 @@ fn fixture_tool_only_round_with_result(round: usize, follow_up: &str) -> TurnRou
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts,
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -229,6 +233,7 @@ fn fixture_round_with_large_tool_result(
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts,
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -250,6 +255,7 @@ fn round(text: &str, follow_ups: &[&str]) -> TurnRoundRecord {
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts,
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 

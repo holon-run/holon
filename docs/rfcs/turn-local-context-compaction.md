@@ -159,9 +159,15 @@ struct TurnRoundRecord {
     assistant_text_blocks: Vec<String>,
     tool_calls: Vec<ToolCall>,
     tool_results: Vec<ToolOutputEnvelope>,
+    output_limit_recovery_continuation: bool,
     stop_reason: Option<String>,
 }
 ```
+
+`output_limit_recovery_continuation` is set only when the runtime's
+`max_output_tokens_recovery` branch pushes an explicit output-limit continuation
+round; generic `runtime_control_texts` written by other control protocols (such
+as `WaitFor` or completion-report corrective prompts) do not set it.
 
 This does not need to replace durable storage. It only needs to exist for the
 life of one runtime turn.
@@ -240,18 +246,49 @@ prefixes across 15–25 rounds per epoch.
 
 ## 8. Compaction Unit And Dual-Watermark Hysteresis
 
-The compaction unit is one completed round. Advancement uses dual-watermark
-hysteresis across both trigger sources:
+The compaction unit is one completed round. Continuation bounds use unified
+post-deduction units: the hard bound takes
+`min(request_prompt_budget, output_headroom_input_ceiling)` minus tool-schema
+overhead, `CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS`, and any single-request
+reliable positive calibration delta (`calibrated_positive_delta_tokens`), while
+the soft trigger deducts the same fixed overhead and calibrated delta from
+`min(compaction_trigger_budget, raw_hard_prompt_budget)`.
+
+Advancement uses dual-watermark hysteresis across both trigger sources:
 
 - **Total context watermark (`estimated_tokens_exceeded_trigger`)**: default
-  `trigger = 85%` of `prompt_budget_estimated_tokens`, `target = min(55% of
-  prompt_budget_estimated_tokens, 65% of trigger)` (minus tool overhead and
-  safety margin). When triggered, advance `cut_round` to the smallest
-  `new_cut > old_cut` that brings projected usage to `<= target` (or to the
-  maximum legal cut `rounds.len() - 1`, leaving the last 1 exact round, if even
-  that remains above target). If `current_cut` is already at `rounds.len() - 1`
-  and fits `hard_effective_budget`, preserve `active_cut` without fabricating a
-  no-op epoch advance.
+  `trigger = 85%` of `prompt_budget_estimated_tokens`, base low watermark
+  `target = min(55% of raw_hard_prompt_budget, 65% of min(compaction_trigger_budget, raw_hard_prompt_budget))`
+  minus fixed tool/safety overhead and single-request calibrated positive delta.
+  - *Small-window target inversion*: when `base_prompt_target` falls at or below
+    `estimated_baseline_tokens` (or minimum baseline + last round) while
+    `minimum_projection_estimated_tokens < effective_budget_estimated_tokens`,
+    derive a reachable low watermark from the available space above baseline
+    (`baseline + 55% * (effective_budget - baseline)`).
+  - *Saturated soft line*: when `baseline + minimum_tail` already meets or
+    exceeds the soft trigger line, do not fabricate an unreachable `< trigger`
+    target or churn `epoch` on every round. While the existing `active_cut`
+    stays within hard bounds and below the active-tail tool-output trigger,
+    preserve `active_cut` byte-frozen so the exact tail can grow; when a hard
+    bound or tool-output trigger is crossed, fold toward
+    `baseline + 55% * (hard_effective_budget - baseline)`.
+  - When triggered, advance `cut_round` to the smallest `new_cut > old_cut`
+    that brings projected usage to `<= active_target_ceiling` (or to the maximum
+    legal cut `rounds.len() - 1`, leaving the last 1 exact round, if even that
+    remains above target). If `current_cut` is already at `rounds.len() - 1`
+    and fits `hard_effective_budget`, preserve `active_cut` without fabricating
+    a no-op epoch advance.
+- **Output-limit continuation two-round tail preference**: when the latest
+  completed round carries `output_limit_recovery_continuation == true` and
+  `rounds.len() >= 2`, projection prefers keeping at least the last 2 completed
+  rounds in the exact tail (`cut_round <= rounds.len() - 2`) whenever doing so
+  neither violates an already-committed `active_cut` nor explicit
+  `TurnLocalCompactionConstraints`, and fits `hard_effective_budget` and the
+  active-tail tool-output ceiling. When 2 rounds do not fit or explicit
+  constraints cap the tail to 1 round, projection degrades cleanly to
+  `rounds.len() - 1` without blocking strict recovery. Note that after two
+  consecutive empty truncations, the last 2 rounds are both empty recovery
+  rounds and are not guaranteed to carry earlier raw tool blocks.
 - **Active-tail tool output watermark (`tool_output_budget_exceeded`)**: counts
   cumulative tool-result tokens only across the uncompressed tail
   `rounds[cut_round..]` (requiring `rounds.len() >= 2`), using default
@@ -259,13 +296,19 @@ hysteresis across both trigger sources:
   `tool_output_target = 55% of tool_output_trigger`. When triggered, advance
   `cut_round` in one step so remaining active-tail tool outputs drop to
   `<= tool_output_target`.
-- **Reactive recovery constraint alignment (`recovery_constraint_tail_cap`)**:
+- **Reactive recovery constraint alignment vs pre-send temporary tail capping**:
   when pre-stream HTTP 400/413 recovery tightens
   `TurnLocalCompactionConstraints` (`min_compacted_rounds`,
   `max_exact_tail_rounds`, `round_tool_output_budgets`), `ActiveCompactionCut`
-  monotonically advances to at least the constrained cut lower bound, rebuilds
-  `frozen_recap` once and increments `epoch`; no private state-preservation
-  notice is injected.
+  monotonically advances (`recovery_constraint_tail_cap`), rebuilds
+  `frozen_recap` once, increments `epoch`, and retains `max_exact_tail_rounds`
+  for the rest of the turn. By contrast, pre-send soft-trigger or
+  output-headroom compaction (including temporary Stage-2 `strict_constraints`)
+  may limit the tail for that single dispatch evaluation, but commits
+  `current_constraints.max_exact_tail_rounds` unchanged—preserving the advanced
+  `min_compacted_rounds`, tightened `round_tool_output_budgets`, and any
+  reprojected `recent_turns` without latching `Some(1)` onto future rounds or
+  clearing an existing reactive cap.
 
 ## 9. Deterministic 3-Part `frozen_recap`
 
@@ -289,6 +332,15 @@ and freezes one deterministic 3-part recap:
    oldest rounds first under tight budgets while preserving `error.recovery_hint`
    and `output_ref`.
 
+The single `frozen_recap` block shares a hard upper bound of
+`MAX_FROZEN_RECAP_BUDGET_TOKENS = 16,000` estimated tokens across header,
+continuity anchor, footprint, omission notice, and receipt lines. Under fixed
+calibration, `recap_budget` is monotonically non-increasing in `fixed_plus_tail`
+(`active_target_ceiling.saturating_sub(fixed_plus_tail).min(16_000)`), avoiding
+upward step cliffs across `effective_budget_estimated_tokens` and acting as an
+upper bound rather than a reservation (allowing an empty recap when budget
+headroom is tight).
+
 The recap should not preserve:
 
 - full preview bodies already replaced by artifact refs
@@ -302,13 +354,21 @@ calibration:
 
 - `InputBudgetSample` stores `compaction_epoch: u64` (`0` when uncompacted,
   `cut.epoch` after advancing `ActiveCompactionCut`). `for_request` validates
-  `self.compaction_epoch == current_epoch`.
+  `self.compaction_epoch == current_epoch` alongside `model_ref`, `transport`,
+  and prompt/tool `template`.
 - On the boundary round where `cut_round` advances, the old epoch's sample does
   not match (falling back to the `+30%` text margin for that single request).
   Once that round succeeds, the response's actual normalized input tokens
   immediately anchor a new sample for `cut.epoch`, restoring
   `"previous_actual_input"` delta calibration for all subsequent append-only
   rounds in the epoch.
+- When pre-send continuation compaction runs on a request that already has a
+  reliable measured positive delta (`provider_counted_input_tokens` such as
+  `llamacpp_tokenize`, or same-epoch `previous_actual_input`), that positive
+  delta is deducted once from the projection's effective bounds for that single
+  request—never reused across epochs, never treating the uncalibrated `+30%`
+  `unknown_tokenizer_text_margin` as a measured delta, and never double-deducted.
+  Final pre-send admission still relies on re-counting / wire preview.
 - **OpenAI `/responses/compact` coordination**:
   - Anthropic `clear_tool_uses_20250919` remains off by default.
   - When an OpenAI Responses route returns HTTP `404` (excluding
@@ -528,11 +588,14 @@ If implemented correctly, this should:
    recovery retry, the runtime runs a bounded local search across multi-round
    recap folding, stronger structured tool-result receipts via
    `semantic_projection` (never raw JSON truncation), and bounded `recent_turns`
-   reprojection—without re-executing tools and while preserving tool-call
-   pairing, references/citations, real operator follow-ups, and non-trimmable
-   blocks. Candidate acceptance requires same-metric full wire request preview
-   verification (`preview_context_retry`) proving strict shrinkage and fit
-   within the active route's budget; otherwise zero retry is sent.
+   reprojection—recording the tightest structurally projectable Stage-2 tool cap
+   so Stage-3 `recent_turns` reprojection composes with it without poisoning
+   from unprojectable tighter steps—without re-executing tools and while
+   preserving tool-call pairing, references/citations, real operator follow-ups,
+   and non-trimmable blocks. Candidate acceptance requires same-metric full wire
+   request preview verification (`preview_context_retry`) proving strict
+   shrinkage and fit within the active route's budget; otherwise zero retry is
+   sent and no speculative state is committed.
 4. **Per-turn quota and turn-scoped constraint retention.** All tool rounds and
    recovery entry points within one turn share at most one extra dispatch for
    context-overflow recovery. Route reselection recalculates budgets for the

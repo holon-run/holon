@@ -159,6 +159,28 @@ impl PreSendInputBudgetEvaluation {
             exceeds_compaction_trigger,
         }
     }
+
+    /// Reliable measured positive tokenizer delta (`actual_or_counted - projection_original`)
+    /// for this single request, bounded by `projection_original_tokens` (at most 2x density)
+    /// so extreme synthetic/outlier counts cannot zero out uncalibrated recap budgets before
+    /// post-compaction re-tokenization. Never treats the uncalibrated +30% unknown-tokenizer
+    /// text margin or uncounted wire JSON fallback as a measured delta.
+    pub(super) fn reliable_positive_delta_tokens(&self) -> usize {
+        let raw_delta = if let Some(counted) = self.provider_counted_input_tokens {
+            counted.saturating_sub(self.projection_original_tokens)
+        } else if self.calibration_source == "previous_actual_input" {
+            self.calibrated_projection_tokens
+                .saturating_sub(self.projection_original_tokens)
+        } else {
+            0
+        };
+        raw_delta.min(self.projection_original_tokens)
+    }
+
+    pub(super) fn has_measured_calibration(&self) -> bool {
+        self.provider_counted_input_tokens.is_some()
+            || self.calibration_source == "previous_actual_input"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

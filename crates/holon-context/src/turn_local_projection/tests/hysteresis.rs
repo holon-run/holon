@@ -52,6 +52,7 @@ fn exec_tool_round(round: usize, assistant_text: &str, payload: &str) -> TurnRou
         tool_result_envelopes: vec![envelope],
         follow_up_user_texts: Vec::new(),
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -106,6 +107,7 @@ fn apply_patch_round(round: usize, assistant_text: &str, paths: &[&str]) -> Turn
         tool_result_envelopes: vec![envelope],
         follow_up_user_texts: Vec::new(),
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -156,6 +158,8 @@ fn thirty_plus_round_prompt_budget_hysteresis_freezes_recap_for_ten_plus_rounds(
                     compaction_trigger_budget,
                     keep_recent_budget: 3_000,
                     tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: Some(usize::MAX),
                     remote_window_effective_tokens: None,
                 },
@@ -258,6 +262,8 @@ fn thirty_plus_round_tool_output_hysteresis_freezes_recap_for_ten_plus_rounds() 
                     compaction_trigger_budget,
                     keep_recent_budget: 30_000,
                     tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: Some(active_tail_tool_trigger),
                     remote_window_effective_tokens: None,
                 },
@@ -354,6 +360,8 @@ fn frozen_recap_carries_apply_patch_footprint_and_tool_receipts_across_cut_advan
                 compaction_trigger_budget,
                 keep_recent_budget: 1_000,
                 tool_output_budget: 2_500,
+                output_headroom_input_ceiling: None,
+                calibrated_positive_delta_tokens: 0,
                 active_tail_tool_output_trigger: Some(usize::MAX),
                 remote_window_effective_tokens: None,
             },
@@ -387,6 +395,8 @@ fn frozen_recap_carries_apply_patch_footprint_and_tool_receipts_across_cut_advan
                 compaction_trigger_budget,
                 keep_recent_budget: 1_000,
                 tool_output_budget: 2_500,
+                output_headroom_input_ceiling: None,
+                calibrated_positive_delta_tokens: 0,
                 active_tail_tool_output_trigger: Some(usize::MAX),
                 remote_window_effective_tokens: None,
             },
@@ -431,6 +441,8 @@ fn ordinary_assistant_text_flows_through_frozen_recap_without_special_parsing() 
             compaction_trigger_budget: 17_000,
             keep_recent_budget: 5_000,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -502,6 +514,8 @@ fn cut_already_at_max_cut_does_not_fabricate_noop_epoch_advance() {
             compaction_trigger_budget: 600,
             keep_recent_budget: 200,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -551,6 +565,8 @@ fn assistant_protocol_looking_text_is_transparent_in_frozen_recap() {
             compaction_trigger_budget: 17_000,
             keep_recent_budget: 5_000,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -614,6 +630,8 @@ fn footprint_block_is_bounded_and_filters_failed_work_item_calls() {
             compaction_trigger_budget: 2_040,
             keep_recent_budget: 400,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -716,6 +734,8 @@ fn footprint_block_preserves_nested_work_item_objective_and_active_in_turn_focus
             compaction_trigger_budget: 2_040,
             keep_recent_budget: 400,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -782,6 +802,8 @@ fn footprint_block_preserves_nested_work_item_objective_and_active_in_turn_focus
                 compaction_trigger_budget: 2_040,
                 keep_recent_budget: 400,
                 tool_output_budget: 2_500,
+                output_headroom_input_ceiling: None,
+                calibrated_positive_delta_tokens: 0,
                 active_tail_tool_output_trigger: Some(usize::MAX),
                 remote_window_effective_tokens: None,
             },
@@ -926,6 +948,7 @@ fn large_window_multi_cut_caps_frozen_recap_at_16k_evicting_oldest_while_keeping
             tool_result_envelopes: vec![envelope],
             follow_up_user_texts: Vec::new(),
             runtime_control_texts: Vec::new(),
+            output_limit_recovery_continuation: false,
         });
 
         let TurnLocalProjectionOutcome::Projection(proj) =
@@ -938,6 +961,8 @@ fn large_window_multi_cut_caps_frozen_recap_at_16k_evicting_oldest_while_keeping
                     compaction_trigger_budget,
                     keep_recent_budget,
                     tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: None,
                     remote_window_effective_tokens: None,
                 },
@@ -1048,6 +1073,8 @@ fn large_window_multi_cut_caps_frozen_recap_at_16k_evicting_oldest_while_keeping
                 compaction_trigger_budget,
                 keep_recent_budget,
                 tool_output_budget: 2_500,
+                output_headroom_input_ceiling: None,
+                calibrated_positive_delta_tokens: 0,
                 active_tail_tool_output_trigger: None,
                 remote_window_effective_tokens: None,
             },
@@ -1106,6 +1133,8 @@ fn recap_cap_is_upper_bound_not_reservation_under_tight_budget_and_calibration()
                 compaction_trigger_budget: tight_request_budget * 85 / 100,
                 keep_recent_budget: r3_tokens,
                 tool_output_budget: 2_500,
+                output_headroom_input_ceiling: None,
+                calibrated_positive_delta_tokens: 0,
                 active_tail_tool_output_trigger: Some(usize::MAX),
                 remote_window_effective_tokens: None,
             },
@@ -1138,6 +1167,8 @@ fn recap_cap_is_upper_bound_not_reservation_under_tight_budget_and_calibration()
             compaction_trigger_budget: generous_budget * 85 / 100,
             keep_recent_budget: 1_500,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -1162,6 +1193,8 @@ fn recap_cap_is_upper_bound_not_reservation_under_tight_budget_and_calibration()
             compaction_trigger_budget: impossible_budget,
             keep_recent_budget: 0,
             tool_output_budget: 2_500,
+            output_headroom_input_ceiling: None,
+            calibrated_positive_delta_tokens: 0,
             active_tail_tool_output_trigger: Some(usize::MAX),
             remote_window_effective_tokens: None,
         },
@@ -1175,4 +1208,531 @@ fn recap_cap_is_upper_bound_not_reservation_under_tight_budget_and_calibration()
         matches!(outcome, TurnLocalProjectionOutcome::BaselineOverBudget(_)),
         "hard budget below minimum viable exact round must still return BaselineOverBudget"
     );
+}
+
+fn sized_prompt_frame(target_baseline_tokens: usize) -> ProviderPromptFrame {
+    // `estimate_text_tokens` uses 4 ASCII bytes/token on bulk prose; calibrate directly
+    // against `estimate_projection_tokens` so baseline hits `target_baseline_tokens` closely.
+    let probe = "abcd".repeat(1_000);
+    let probe_tokens = estimate_text_tokens(&probe).max(1);
+    let total_quads = target_baseline_tokens.saturating_mul(1_000) / probe_tokens;
+    let system_text = "abcd".repeat(total_quads / 2);
+    let context_text = "efgh".repeat(total_quads - total_quads / 2);
+    ProviderPromptFrame::structured(
+        &system_text,
+        vec![PromptContentBlock {
+            text: system_text.clone(),
+            stability: crate::PromptStability::Stable,
+            cache_breakpoint: true,
+        }],
+        vec![PromptContentBlock {
+            text: context_text,
+            stability: crate::PromptStability::AgentScoped,
+            cache_breakpoint: true,
+        }],
+        None,
+    )
+}
+
+#[test]
+fn small_window_recap_budget_is_monotonic_across_38614_and_bounded_by_16k() {
+    let tools = vec![fixture_tool_spec("HeavyToolSurface", 18_000)];
+    let tool_overhead = estimate_tool_specs_tokens(&tools);
+    let fixed_deduction = tool_overhead + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
+    // Pin exact post-deduction soft trigger = 38,614 and hard ceiling = 51,958
+    // (matching a 65,536 window with 8,192 output tokens and ~5,130 tool overhead).
+    let compaction_trigger_budget = 38_614 + fixed_deduction;
+    let headroom_ceiling = 51_958 + fixed_deduction;
+    let request_prompt_budget = headroom_ceiling + 4_000; // Larger prompt budget must be bounded by `output_headroom_input_ceiling`.
+
+    // Build 180 historical compacted rounds so uncapped recap content (> 18,000 tokens)
+    // saturates whatever `recap_budget` is allocated, letting rendered recap size directly
+    // observe the allocated cap without echoing internal formulas.
+    let mut history_rounds = Vec::with_capacity(181);
+    for idx in 1..=180 {
+        history_rounds.push(exec_tool_round(
+            idx,
+            &format!(
+                "Step {idx:03} detailed verification summary {}",
+                "checkpoint ".repeat(14)
+            ),
+            &format!("artifact-line-{idx:03}-").repeat(40),
+        ));
+    }
+
+    // 1. High-baseline small-window sweep across the 38,614 soft-trigger boundary:
+    //    `baseline ~ 37,200`, fixed final round ~ 1,500 tokens (`baseline + min_tail > 38,614`),
+    //    varying older tail round size so `fixed_plus_tail` at `cut = 180` sweeps strictly
+    //    across `38,614` (`37,800 -> 38,400 -> 38,614 -> 38,850 -> 40,300 -> 43,500 -> 46,000 -> 50,000`).
+    {
+        let frame = sized_prompt_frame(36_200);
+        let base_only = estimate_projection_tokens(
+            &frame,
+            &[ConversationMessage::UserBlocks(
+                frame.context_blocks.clone(),
+            )],
+        );
+        assert!(
+            (35_500..=37_500).contains(&base_only),
+            "unexpected baseline fixture size: {base_only}"
+        );
+
+        let mut observed_pairs: Vec<(usize, usize)> = Vec::new();
+        for tail_words in [
+            220usize, 500, 620, 720, 840, 1_550, 3_100, 4_400, 6_200, 7_000,
+        ] {
+            let tail_round =
+                exec_tool_round(181, &"tail_tok ".repeat(tail_words), "compact-tail-stdout");
+            let tail_tokens: usize = exact_round_messages(&tail_round)
+                .iter()
+                .map(estimate_message_tokens)
+                .sum();
+            let fixed_plus_tail = base_only + tail_tokens;
+            if fixed_plus_tail >= 51_958 {
+                continue;
+            }
+            let mut rounds = history_rounds.clone();
+            rounds.push(tail_round);
+            let mut active_cut = ActiveCompactionCut::default();
+            let constraints = TurnLocalCompactionConstraints {
+                min_compacted_rounds: 180,
+                max_exact_tail_rounds: Some(1),
+                ..Default::default()
+            };
+            let TurnLocalProjectionOutcome::Projection(proj) =
+                build_turn_local_projection_with_hysteresis(
+                    &frame,
+                    &rounds,
+                    &tools,
+                    TurnLocalProjectionOptions {
+                        request_prompt_budget,
+                        compaction_trigger_budget,
+                        keep_recent_budget: 16_000,
+                        tool_output_budget: 20_000,
+                        output_headroom_input_ceiling: Some(headroom_ceiling),
+                        calibrated_positive_delta_tokens: 0,
+                        active_tail_tool_output_trigger: Some(usize::MAX),
+                        remote_window_effective_tokens: None,
+                    },
+                    None,
+                    None,
+                    &constraints,
+                    &mut active_cut,
+                    |est, _| est.original_tokens,
+                )
+            else {
+                panic!("projection at fixed_plus_tail={fixed_plus_tail} must fit 51,958");
+            };
+            let recap_tokens = find_recap_text(&proj.conversation)
+                .map(|text| estimate_text_tokens(&text))
+                .unwrap_or(0);
+            assert!(
+                recap_tokens <= MAX_FROZEN_RECAP_BUDGET_TOKENS,
+                "recap ({recap_tokens}) must never exceed 16,000"
+            );
+            let stats = proj.compaction.expect("compaction stats");
+            assert!(
+                stats.projected_estimated_tokens <= 51_958,
+                "projected tokens ({}) must respect output_headroom_input_ceiling hard bound (51,958)",
+                stats.projected_estimated_tokens
+            );
+            observed_pairs.push((fixed_plus_tail, recap_tokens));
+        }
+
+        assert!(
+            observed_pairs.iter().any(|(x, _)| *x < 38_614)
+                && observed_pairs.iter().any(|(x, _)| *x > 38_614),
+            "sweep must straddle the 38,614 boundary: {observed_pairs:?}"
+        );
+        for window in observed_pairs.windows(2) {
+            let (x1, r1) = window[0];
+            let (x2, r2) = window[1];
+            assert!(
+                x1 < x2,
+                "sweep must be strictly increasing in fixed_plus_tail"
+            );
+            assert!(
+                r1 >= r2,
+                "recap tokens must be monotonically non-increasing across {x1}->{x2} (straddling 38,614): got {r1} -> {r2} in {observed_pairs:?}"
+            );
+        }
+    }
+
+    // 2. Inverted-target moderate-baseline regime (`baseline ~ 27,000 > base_target ~ 25,099`,
+    //    while `< 38,614` soft trigger):
+    //    - Must derive a reachable low watermark above baseline and retain >= 2 exact tail rounds
+    //      when 2 rounds fit below that watermark (not stuffing candidates to hard remaining and
+    //      degenerating to `max_cut`).
+    //    - Constraint-triggered sweep across 38,614 must also stay monotonically non-increasing.
+    {
+        let frame = sized_prompt_frame(27_000);
+        let r1 = exec_tool_round(1, &"old_step ".repeat(2_200), &"out1-".repeat(900));
+        let r2 = exec_tool_round(2, &"old_step ".repeat(2_200), &"out2-".repeat(900));
+        let r3 = exec_tool_round(3, &"old_step ".repeat(2_200), &"out3-".repeat(900));
+        let r4 = exec_tool_round(4, &"recent_a ".repeat(180), "tail-a");
+        let r5 = exec_tool_round(5, &"recent_b ".repeat(180), "tail-b");
+        let rounds = vec![r1, r2, r3, r4, r5];
+
+        let mut active_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget,
+                    compaction_trigger_budget,
+                    keep_recent_budget: 16_000,
+                    tool_output_budget: 20_000,
+                    output_headroom_input_ceiling: Some(headroom_ceiling),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                None,
+                &TurnLocalCompactionConstraints::default(),
+                &mut active_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("inverted-target projection must succeed");
+        };
+        let stats = proj.compaction.expect("must compact across 38,614 trigger");
+        assert!(
+            stats.exact_tail_rounds >= 2,
+            "target-seeking pass must retain >= 2 exact tail rounds instead of degenerating to max_cut, got {}",
+            stats.exact_tail_rounds
+        );
+        assert!(
+            stats.projected_estimated_tokens < 38_614,
+            "projected tokens ({}) must drop below soft trigger (38,614)",
+            stats.projected_estimated_tokens
+        );
+
+        // Single-request reliable positive calibration delta (`+9,067` tokens) must be
+        // deducted once from the hard bound (`51,958 - 9,067 = 42,891`).
+        let mut calibrated_cut = ActiveCompactionCut::default();
+        let positive_delta = 9_067usize;
+        let TurnLocalProjectionOutcome::Projection(cal_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget,
+                    compaction_trigger_budget,
+                    keep_recent_budget: 16_000,
+                    tool_output_budget: 20_000,
+                    output_headroom_input_ceiling: Some(headroom_ceiling),
+                    calibrated_positive_delta_tokens: positive_delta,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                None,
+                &TurnLocalCompactionConstraints::default(),
+                &mut calibrated_cut,
+                |est, _| est.original_tokens + positive_delta,
+            )
+        else {
+            panic!("calibrated projection must succeed");
+        };
+        let cal_stats = cal_proj.compaction.expect("calibrated compaction stats");
+        assert!(
+            cal_stats.projected_estimated_tokens + positive_delta <= 51_958,
+            "projected ({}) + positive_delta ({positive_delta}) must fit 51,958 without overflow",
+            cal_stats.projected_estimated_tokens
+        );
+    }
+}
+
+#[test]
+fn high_baseline_small_window_trajectory_freezes_recap_within_epoch_and_grows_tail_while_keeping_tool_and_hard_triggers(
+) {
+    let tools = vec![fixture_tool_spec("HeavyToolSurface", 18_000)];
+    let tool_overhead = estimate_tool_specs_tokens(&tools);
+    let fixed_deduction = tool_overhead + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
+    let compaction_trigger_budget = 38_614 + fixed_deduction;
+    let headroom_ceiling = 51_958 + fixed_deduction;
+    let frame = sized_prompt_frame(37_200);
+    let constraints = TurnLocalCompactionConstraints::default();
+    let mut active_cut = ActiveCompactionCut::default();
+    let mut rounds = Vec::new();
+
+    // Baseline (~37,200) + 1 round (~1,600) already exceeds the 38,614 soft trigger.
+    // Across Rounds 1..=6 (~1,600 tokens/round, tool output ~1,100 tokens/round, tool trigger = 4,500):
+    // - Rounds 1..=4 keep tool output <= 4,500 and total <= 51,958 -> NO epoch churn!
+    // - Round 5 crosses active_tail_tool_output_trigger (4,500) -> advances cut ONCE (`epoch = 1`)!
+    // - Rounds 6..=8 stay in `epoch = 1` with 100% byte-frozen `frozen_recap` while `exact_tail_rounds` grows!
+    let mut epochs = Vec::new();
+    let mut epoch1_recap: Option<String> = None;
+    let mut epoch1_tail_lengths = Vec::new();
+
+    for round in 1..=8 {
+        rounds.push(exec_tool_round(
+            round,
+            &format!("Round {round} progress {}", "note ".repeat(80)),
+            &format!("tool-payload-r{round}-").repeat(180),
+        ));
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: headroom_ceiling,
+                    compaction_trigger_budget,
+                    keep_recent_budget: 16_000,
+                    tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: Some(headroom_ceiling),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(4_500),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(&format!("now-r{round}")),
+                &constraints,
+                &mut active_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("round {round} projection must succeed");
+        };
+        epochs.push(active_cut.epoch);
+        let tail_len = rounds.len().saturating_sub(active_cut.cut_round);
+        if active_cut.epoch == 1 {
+            let recap =
+                find_recap_text(&proj.conversation).expect("epoch 1 must emit frozen_recap");
+            if proj.cut_advanced {
+                epoch1_recap = Some(recap);
+            } else {
+                assert_eq!(
+                    Some(recap.as_str()),
+                    epoch1_recap.as_deref(),
+                    "round {round}: frozen_recap must stay byte-identical across high-baseline rounds in epoch 1"
+                );
+            }
+            epoch1_tail_lengths.push(tail_len);
+        }
+    }
+
+    assert_eq!(
+        epochs[0], 0,
+        "initial high-baseline round within hard bound must not churn epoch: {epochs:?}"
+    );
+    assert!(
+        epochs.iter().filter(|&&e| e == 0).count() >= 3,
+        "uncompacted high-baseline window must grow across multiple rounds before tool/hard trigger: {epochs:?}"
+    );
+    assert!(
+        epoch1_tail_lengths.len() >= 3
+            && epoch1_tail_lengths.last().copied().unwrap_or(0)
+                > epoch1_tail_lengths.first().copied().unwrap_or(0),
+        "epoch 1 must stay byte-frozen across multiple rounds while exact tail grows: tail_lengths={epoch1_tail_lengths:?}, epochs={epochs:?}"
+    );
+}
+
+#[test]
+fn explicit_output_recovery_continuation_prefers_two_round_tail_and_degrades_cleanly_when_constrained_or_tight(
+) {
+    let frame = fixture_prompt_frame();
+    let r1 = exec_tool_round(1, "Old step 1", &"old-1-".repeat(220));
+    let r2 = exec_tool_round(2, "Old step 2", &"old-2-".repeat(220));
+    let r3_tool = exec_tool_round(
+        3,
+        "Tool execution before truncation",
+        &"MUST_KEEP_R3_TOOL_".repeat(90),
+    );
+
+    let recovery_prompt =
+        "Output token limit hit. Continue exactly where you left off.".to_string();
+    let mut r4_output_recovery = fixture_round(4, "");
+    r4_output_recovery.assistant_blocks.clear();
+    r4_output_recovery.text_blocks.clear();
+    r4_output_recovery.runtime_control_texts = vec![recovery_prompt.clone()];
+    r4_output_recovery.output_limit_recovery_continuation = true;
+    r4_output_recovery.estimated_tokens = build_round_estimated_tokens_with_controls(
+        &r4_output_recovery.assistant_blocks,
+        &r4_output_recovery.tool_results,
+        &r4_output_recovery.follow_up_user_texts,
+        &r4_output_recovery.runtime_control_texts,
+    );
+
+    // Choose budgets so `[r1, r2, r3, r4]` exceeds trigger, `[r3, r4]` exceeds the 55% soft target
+    // (`fallback_candidate` path!), YET `[r3, r4]` fits `hard_effective_budget`.
+    let mut two_round_conv = vec![ConversationMessage::UserBlocks(
+        frame.context_blocks.clone(),
+    )];
+    two_round_conv.extend(exact_round_messages(&r3_tool));
+    two_round_conv.extend(exact_round_messages(&r4_output_recovery));
+    let two_round_tokens = estimate_projection_tokens(&frame, &two_round_conv);
+    let hard_budget = two_round_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 120;
+    let trigger_budget = two_round_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS - 40;
+
+    // 1. Explicit `output_limit_recovery_continuation = true` keeps 2 exact tail rounds (`[r3_tool, r4]`).
+    {
+        let rounds = vec![
+            r1.clone(),
+            r2.clone(),
+            r3_tool.clone(),
+            r4_output_recovery.clone(),
+        ];
+        let mut cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &[],
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: hard_budget,
+                    compaction_trigger_budget: trigger_budget,
+                    keep_recent_budget: 200,
+                    tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                None,
+                &TurnLocalCompactionConstraints::default(),
+                &mut cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("2-round output recovery projection must fit");
+        };
+        let stats = proj.compaction.expect("must compact r1..r2");
+        assert_eq!(
+            stats.exact_tail_rounds, 2,
+            "explicit output-limit recovery continuation must prefer 2 exact tail rounds when fitting"
+        );
+        let serialized = format!("{:?}", proj.conversation);
+        assert!(
+            serialized.contains("MUST_KEEP_R3_TOOL_"),
+            "preceding round 3 tool output must remain in exact tail when 2 rounds fit"
+        );
+    }
+
+    // 2. Non-recovery `runtime_control_texts` (`output_limit_recovery_continuation = false`,
+    //    e.g. WaitFor corrective prompt) must NOT be misclassified as output recovery.
+    {
+        let mut r4_other_control = r4_output_recovery.clone();
+        r4_other_control.output_limit_recovery_continuation = false;
+        let rounds = vec![r1.clone(), r2.clone(), r3_tool.clone(), r4_other_control];
+        let mut cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &[],
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: hard_budget,
+                    compaction_trigger_budget: trigger_budget,
+                    keep_recent_budget: 200,
+                    tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                None,
+                &TurnLocalCompactionConstraints::default(),
+                &mut cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("control prompt projection must succeed");
+        };
+        let stats = proj.compaction.expect("must compact");
+        assert_eq!(
+            stats.exact_tail_rounds, 1,
+            "generic runtime_control_texts without output_limit_recovery_continuation must not pin 2 tail rounds"
+        );
+    }
+
+    // 3. Explicit constraint (`max_exact_tail_rounds = Some(1)`), existing `active_cut = 3`,
+    //    or tight budget where 2 rounds cannot fit must all degrade cleanly to 1 round without
+    //    blocking strict recovery.
+    {
+        let rounds = vec![
+            r1.clone(),
+            r2.clone(),
+            r3_tool.clone(),
+            r4_output_recovery.clone(),
+        ];
+        let strict = TurnLocalCompactionConstraints {
+            max_exact_tail_rounds: Some(1),
+            ..Default::default()
+        };
+        let mut cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(constrained_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &[],
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: hard_budget,
+                    compaction_trigger_budget: trigger_budget,
+                    keep_recent_budget: 200,
+                    tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                None,
+                &strict,
+                &mut cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("strict constraint must not be blocked by 2-round preference");
+        };
+        assert_eq!(
+            constrained_proj
+                .compaction
+                .expect("stats")
+                .exact_tail_rounds,
+            1
+        );
+
+        let mut one_round_conv = vec![ConversationMessage::UserBlocks(
+            frame.context_blocks.clone(),
+        )];
+        one_round_conv.extend(exact_round_messages(&r4_output_recovery));
+        let tight_hard_budget = estimate_projection_tokens(&frame, &one_round_conv)
+            + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
+            + 20;
+        assert!(tight_hard_budget < two_round_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS);
+        let mut tight_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(tight_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &[],
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: tight_hard_budget,
+                    compaction_trigger_budget: tight_hard_budget,
+                    keep_recent_budget: 50,
+                    tool_output_budget: 2_500,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                None,
+                &TurnLocalCompactionConstraints::default(),
+                &mut tight_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("tight budget must degrade cleanly from 2 tail rounds to 1");
+        };
+        assert_eq!(tight_proj.compaction.expect("stats").exact_tail_rounds, 1);
+    }
 }

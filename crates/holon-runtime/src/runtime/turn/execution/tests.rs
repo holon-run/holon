@@ -673,6 +673,7 @@ fn live_input_budget_uses_projected_baseline_after_compaction() {
                 tool_result_envelopes: Vec::new(),
                 follow_up_user_texts: Vec::new(),
                 runtime_control_texts: Vec::new(),
+                output_limit_recovery_continuation: false,
             }
         })
         .collect();
@@ -881,6 +882,7 @@ fn tool_round_with_output_ref(
         tool_result_envelopes: vec![envelope],
         follow_up_user_texts: Vec::new(),
         runtime_control_texts: Vec::new(),
+        output_limit_recovery_continuation: false,
     }
 }
 
@@ -1001,6 +1003,8 @@ async fn pre_send_stage2_composes_valid_512_cap_with_stage3_and_falls_back_when_
                         compaction_trigger_budget: effective_trigger_budget,
                         keep_recent_budget,
                         tool_output_budget: default_tool_budget,
+                        output_headroom_input_ceiling: None,
+                        calibrated_positive_delta_tokens: 0,
                         active_tail_tool_output_trigger: Some(usize::MAX),
                         remote_window_effective_tokens: None,
                     },
@@ -1075,6 +1079,8 @@ async fn pre_send_stage2_composes_valid_512_cap_with_stage3_and_falls_back_when_
                     compaction_trigger_budget: effective_trigger_budget,
                     keep_recent_budget,
                     tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: Some(usize::MAX),
                     remote_window_effective_tokens: None,
                 },
@@ -1188,6 +1194,8 @@ async fn pre_send_stage2_composes_valid_512_cap_with_stage3_and_falls_back_when_
                     compaction_trigger_budget: effective_trigger_budget,
                     keep_recent_budget,
                     tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: Some(usize::MAX),
                     remote_window_effective_tokens: None,
                 },
@@ -1360,6 +1368,8 @@ async fn reactive_context_retry_stage2_composes_with_stage3_and_rejects_unverifi
                         compaction_trigger_budget: cfg.compaction_trigger_estimated_tokens,
                         keep_recent_budget: cfg.compaction_keep_recent_estimated_tokens,
                         tool_output_budget: default_tool_budget,
+                        output_headroom_input_ceiling: None,
+                        calibrated_positive_delta_tokens: 0,
                         active_tail_tool_output_trigger: Some(usize::MAX),
                         remote_window_effective_tokens: None,
                     },
@@ -1491,6 +1501,8 @@ async fn reactive_context_retry_stage2_composes_with_stage3_and_rejects_unverifi
                     compaction_trigger_budget: cfg.compaction_trigger_estimated_tokens,
                     keep_recent_budget: cfg.compaction_keep_recent_estimated_tokens,
                     tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: Some(usize::MAX),
                     remote_window_effective_tokens: None,
                 },
@@ -1529,6 +1541,8 @@ async fn reactive_context_retry_stage2_composes_with_stage3_and_rejects_unverifi
                     compaction_trigger_budget: cfg.compaction_trigger_estimated_tokens,
                     keep_recent_budget: cfg.compaction_keep_recent_estimated_tokens,
                     tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: None,
+                    calibrated_positive_delta_tokens: 0,
                     active_tail_tool_output_trigger: Some(usize::MAX),
                     remote_window_effective_tokens: None,
                 },
@@ -2003,6 +2017,624 @@ async fn output_recovery_counter_resets_after_normal_tool_execution_and_exhausts
                 .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
                 .count(),
             1
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_send_compaction_isolates_temporary_tail_cap_preserves_reactive_cap_and_blocks_real_hard_overflow(
+) {
+    use super::{
+        build_continuation_request, build_provider_prompt_frame,
+        prepare_pre_send_continuation_compaction, LoopControlOptions, PreSendInputBudgetEvaluation,
+    };
+    use crate::model_catalog::ModelRuntimeOverride;
+    use crate::provider::{
+        AgentProvider, ContinuationScopeId, ProviderAttemptOutcome, ProviderAttemptRecord,
+        ProviderAttemptTimeline, ProviderInputTokenCount, ProviderInputTokenCountOutcome,
+        ProviderInputTokenCountSource, ProviderSessionId, ProviderTransportDiagnostics,
+        ProviderTransportTimeline, ProviderTurnRequest, ProviderTurnResponse,
+    };
+    use crate::runtime::tests::support::context_config;
+    use crate::runtime::RuntimeHandle;
+    use crate::types::{AuthorityClass, TurnTerminalKind};
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use holon_context::turn_local_projection::{
+        build_turn_local_projection_with_hysteresis, ActiveCompactionCut, ProjectionInputEstimate,
+        TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::sync::Mutex;
+
+    // 1. Calibration guard: uncalibrated +30% `unknown_tokenizer_text_margin` must NEVER
+    //    be treated as a measured positive delta, whereas `LlamaCppTokenize` and same-epoch
+    //    `previous_actual_input` report their exact positive delta once.
+    {
+        let uncal_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            44_000,
+            30_000,
+            39_000,
+            "unknown_tokenizer_text_margin",
+            None,
+            &ProviderInputTokenCountOutcome::fallback("provider_count_unsupported"),
+        );
+        assert!(!uncal_eval.has_measured_calibration());
+        assert_eq!(uncal_eval.reliable_positive_delta_tokens(), 0);
+
+        let same_epoch_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            44_000,
+            30_000,
+            34_500,
+            "previous_actual_input",
+            None,
+            &ProviderInputTokenCountOutcome::fallback("provider_count_unsupported"),
+        );
+        assert!(same_epoch_eval.has_measured_calibration());
+        assert_eq!(same_epoch_eval.reliable_positive_delta_tokens(), 4_500);
+
+        let counted_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            44_000,
+            30_000,
+            39_000,
+            "unknown_tokenizer_text_margin",
+            None,
+            &ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+                input_tokens: 36_200,
+                source: ProviderInputTokenCountSource::LlamaCppTokenize,
+                template_applied: true,
+            }),
+        );
+        assert!(counted_eval.has_measured_calibration());
+        assert_eq!(counted_eval.reliable_positive_delta_tokens(), 6_200);
+
+        let extreme_mock_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            44_000,
+            6_500,
+            8_450,
+            "unknown_tokenizer_text_margin",
+            None,
+            &ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+                input_tokens: 60_855,
+                source: ProviderInputTokenCountSource::LlamaCppTokenize,
+                template_applied: true,
+            }),
+        );
+        assert_eq!(extreme_mock_eval.reliable_positive_delta_tokens(), 6_500);
+    }
+
+    // 2. Direct pre-send Stage 2 (`strict_constraints` temporary `Some(1)`):
+    //    - When `current_constraints.max_exact_tail_rounds == None`, committed constraints
+    //      must keep `max_exact_tail_rounds == None` (no `Some(1)` leak!) while retaining
+    //      `min_compacted_rounds` and tightened `round_tool_output_budgets`, so the next
+    //      round grows its exact tail inside the same frozen epoch.
+    //    - When `current_constraints.max_exact_tail_rounds == Some(2)` (existing reactive cap),
+    //      committed constraints must preserve `Some(2)` (neither leaking `Some(1)` nor clearing `Some(2)`).
+    {
+        let (_dir, _ws, _rt, prompt, tools) = build_prompt_with_reducible_recent_turns(Arc::new(
+            crate::runtime::tests::support::StubProvider::new("unused"),
+        ))
+        .await;
+        let session_id = ProviderSessionId::from_runtime_identity("presend-cap", "default", 1);
+        let inference_time = "Current time: 2026-12-25T06:00:00Z (UTC)";
+        let effective_prompt_budget = 57_344usize;
+        let effective_trigger_budget = 44_000usize;
+        let keep_recent_budget = 16_720usize;
+        let default_tool_budget = 2_500usize;
+
+        let rounds = vec![
+            tool_round_with_output_ref(1, 40, 120),
+            tool_round_with_output_ref(2, 40, 120),
+            tool_round_with_output_ref(3, 1_280, 560),
+        ];
+        let initial_frame = build_provider_prompt_frame(&prompt);
+        let mut initial_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(initial_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &initial_frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: Some(effective_prompt_budget),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &TurnLocalCompactionConstraints::default(),
+                &mut initial_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("initial projection");
+        };
+        let initial_req = build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            initial_frame,
+            initial_proj.conversation,
+            tools.clone(),
+            None,
+        );
+        let initial_est = ProjectionInputEstimate::new(
+            &initial_req.prompt_frame,
+            &initial_req.conversation,
+            &initial_req.tools,
+        );
+        // Trigger Stage 2 (512 tool cap needed to clear ceiling).
+        let tokenized = ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+            input_tokens: effective_prompt_budget + 1_200,
+            source: ProviderInputTokenCountSource::LlamaCppTokenize,
+            template_applied: true,
+        });
+        let eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            effective_trigger_budget,
+            initial_est.original_tokens,
+            initial_est.estimate(None).0,
+            "unknown_tokenizer_text_margin",
+            None,
+            &tokenized,
+        );
+
+        let compacted_no_cap = prepare_pre_send_continuation_compaction(
+            "default",
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &eval,
+        )
+        .expect("pre-send compaction must succeed");
+        assert_eq!(
+            compacted_no_cap.committed_constraints.max_exact_tail_rounds, None,
+            "pre-send temporary Stage-2 tail cap must NOT leak Some(1) into committed constraints"
+        );
+        assert!(
+            compacted_no_cap.committed_constraints.min_compacted_rounds >= 2,
+            "committed min_compacted_rounds must preserve folded prefix"
+        );
+
+        // Appending Round 4 on the next round must keep the same epoch and grow exact tail to 2 rounds.
+        let mut next_rounds = rounds.clone();
+        next_rounds.push(tool_round_with_output_ref(4, 30, 20));
+        let next_frame = build_provider_prompt_frame(&compacted_no_cap.effective_prompt);
+        let mut next_cut = compacted_no_cap.candidate_cut.clone();
+        let prev_epoch = next_cut.epoch;
+        let prev_recap = next_cut.frozen_recap.clone();
+        let TurnLocalProjectionOutcome::Projection(next_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &next_frame,
+                &next_rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: Some(effective_prompt_budget),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: Some(usize::MAX),
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &compacted_no_cap.committed_constraints,
+                &mut next_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("next round projection must succeed");
+        };
+        assert!(
+            !next_proj.cut_advanced && next_cut.epoch == prev_epoch,
+            "next round must not re-trigger recovery_constraint_tail_cap"
+        );
+        assert_eq!(next_cut.frozen_recap, prev_recap);
+        assert_eq!(
+            next_rounds.len() - next_cut.cut_round,
+            2,
+            "exact tail must grow to 2 rounds after pre-send compaction"
+        );
+
+        // With an already-active reactive cap `Some(2)`, pre-send Stage 2 must preserve `Some(2)`.
+        let reactive_constraints = TurnLocalCompactionConstraints {
+            min_compacted_rounds: 1,
+            max_exact_tail_rounds: Some(2),
+            ..Default::default()
+        };
+        let compacted_with_reactive = prepare_pre_send_continuation_compaction(
+            "default",
+            &prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &reactive_constraints,
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &eval,
+        )
+        .expect("pre-send compaction under reactive cap must succeed");
+        assert_eq!(
+            compacted_with_reactive
+                .committed_constraints
+                .max_exact_tail_rounds,
+            Some(2),
+            "pre-send compaction must neither overwrite reactive Some(2) with Some(1) nor clear it"
+        );
+    }
+
+    // 3. End-to-end 65,536-window / 8,192-output `run_agent_loop`:
+    //    - Genuine hard-ceiling overflow (counted input > 57,344 even after maximum compaction)
+    //      must be blocked before dispatch (`blocked_insufficient_output_headroom`, zero over-limit sends).
+    //    - Reactive HTTP 400 `context_length_exceeded` recovery still retains its turn-scoped
+    //      `max_exact_tail_rounds` cap across subsequent tool rounds per RFC §8 / §17.1.
+    {
+        struct HardOverflowCountProvider {
+            dispatched_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AgentProvider for HardOverflowCountProvider {
+            async fn count_request_input_tokens(
+                &self,
+                request: &ProviderTurnRequest,
+            ) -> ProviderInputTokenCountOutcome {
+                // Round 1 (no tool results yet) fits; Round 2 continuation genuinely exceeds 57,344
+                // even after compaction (simulating an unshrinkable 60,500-token tokenized input).
+                let has_tool_results = request.conversation.iter().any(|m| {
+                    matches!(
+                        m,
+                        holon_provider::provider::ConversationMessage::UserToolResults(_)
+                    )
+                });
+                let tokens = if has_tool_results { 60_500 } else { 12_000 };
+                ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+                    input_tokens: tokens,
+                    source: ProviderInputTokenCountSource::LlamaCppTokenize,
+                    template_applied: true,
+                })
+            }
+
+            async fn complete_turn(
+                &self,
+                _request: ProviderTurnRequest,
+            ) -> anyhow::Result<ProviderTurnResponse> {
+                let call = self.dispatched_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(
+                    call, 1,
+                    "genuinely over-ceiling continuation must never be dispatched to complete_turn"
+                );
+                Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
+                    blocks: vec![ModelBlock::ToolUse {
+                        id: "call_1".into(),
+                        name: names::MEMORY_SEARCH.into(),
+                        input: json!({ "query": "hard overflow guard" }),
+                        kind: ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    stop_reason: Some("tool_calls".into()),
+                    input_tokens: 12_000,
+                    output_tokens: 48,
+                    cache_usage: None,
+                    provider_message_id: None,
+                    provider_request_id: None,
+                    request_diagnostics: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(HardOverflowCountProvider {
+            dispatched_calls: AtomicUsize::new(0),
+        });
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            ws.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider.clone(),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        {
+            let mut snap = (*runtime.inner.config_snapshot.load_full()).clone();
+            let default_route = snap.model_catalog.default_model.clone();
+            snap.model_catalog.configured_runtime_max_output_tokens = 8_192;
+            snap.model_catalog.model_overrides.insert(
+                default_route.model_ref(),
+                ModelRuntimeOverride {
+                    context_window_tokens: Some(65_536),
+                    ..Default::default()
+                },
+            );
+            runtime.inner.config_snapshot.store(Arc::new(snap));
+        }
+
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                test_effective_prompt(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.dispatched_calls.load(Ordering::SeqCst),
+            1,
+            "over-limit Round 2 request must be blocked pre-send without dispatching"
+        );
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::BaselineOverBudget);
+        let events = runtime.storage().read_recent_events(100).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "turn_local_pre_send_budget_blocked"
+                    && event.data["request_input_budget"]["pre_send_decision"]
+                        == "blocked_insufficient_output_headroom"),
+            "must record blocked_insufficient_output_headroom audit diagnostics"
+        );
+    }
+
+    // 4. End-to-end reactive HTTP 400 recovery retains `max_exact_tail_rounds` across
+    //    later tool rounds in the same turn (RFC §8 / §17.1 unchanged).
+    {
+        struct ReactiveCapRetentionProvider {
+            calls: AtomicUsize,
+            requests: Mutex<Vec<ProviderTurnRequest>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for ReactiveCapRetentionProvider {
+            fn preview_context_retry(
+                &self,
+                previous: &ProviderTurnRequest,
+                candidate: &ProviderTurnRequest,
+            ) -> Option<holon_provider::provider::ContextRetryPreview> {
+                let estimate = |req: &ProviderTurnRequest| {
+                    ProjectionInputEstimate::new(&req.prompt_frame, &req.conversation, &req.tools)
+                        .original_tokens
+                };
+                let prev = estimate(previous);
+                let cand = estimate(candidate);
+                Some(holon_provider::provider::ContextRetryPreview {
+                    previous_input_tokens: prev,
+                    candidate_input_tokens: cand,
+                    requested_output_tokens: 1_024,
+                    effective_output_tokens: 1_024,
+                    fits: cand < prev,
+                    smaller: cand < prev,
+                })
+            }
+
+            async fn complete_turn(
+                &self,
+                request: ProviderTurnRequest,
+            ) -> anyhow::Result<ProviderTurnResponse> {
+                self.requests.lock().await.push(request);
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                match call {
+                    1 | 2 => Ok(ProviderTurnResponse {
+                        normalized_token_usage: None,
+                        blocks: vec![
+                            ModelBlock::Text {
+                                text: format!("round-{call}-payload-{}", "segment ".repeat(350)),
+                            },
+                            ModelBlock::ToolUse {
+                                id: format!("call_{call}"),
+                                name: names::MEMORY_SEARCH.into(),
+                                input: json!({ "query": format!("step {call}") }),
+                                kind: ModelToolCallKind::Function,
+                                provider_data: None,
+                            },
+                        ],
+                        stop_reason: Some("tool_calls".into()),
+                        input_tokens: 2_000,
+                        output_tokens: 64,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    }),
+                    3 => {
+                        // Round 3 initial dispatch hits pre-stream HTTP 400 context_length_exceeded!
+                        use holon_provider::provider::{
+                            provider_transport_error_with_code, ProviderFailureClassification,
+                            ProviderFailureKind, RetryDisposition,
+                        };
+                        let now = Utc::now();
+                        let diagnostics = ProviderTransportDiagnostics {
+                            stage: "response_status".into(),
+                            streaming: Some(false),
+                            response_stream_started: Some(false),
+                            provider: Some("test".into()),
+                            model_ref: Some("test/model".into()),
+                            url: None,
+                            status: Some(400),
+                            stream_read_error: None,
+                            stream_body_bytes_received: None,
+                            stream_chunk_count: None,
+                            sse_event_count: None,
+                            reqwest: None,
+                            context_budget: None,
+                            http_trace: None,
+                            quota_identity: None,
+                            retry_after_not_before: None,
+                            throttle: None,
+                            source_chain: Vec::new(),
+                        };
+                        Err(provider_turn_error(
+                            "context_length_exceeded",
+                            ProviderAttemptTimeline {
+                                attempts: vec![ProviderAttemptRecord {
+                                    provider: "test".into(),
+                                    model_ref: "test/model".into(),
+                                    attempt: 1,
+                                    max_attempts: 1,
+                                    started_at: Some(now),
+                                    completed_at: Some(now),
+                                    duration_ms: Some(1),
+                                    failure_kind: Some("context_length_exceeded".into()),
+                                    disposition: Some("fail_fast".into()),
+                                    outcome: ProviderAttemptOutcome::FailFastAborted,
+                                    advanced_to_fallback: false,
+                                    backoff_ms: None,
+                                    backoff_source: None,
+                                    token_usage: None,
+                                    cache_usage: None,
+                                    normalized_token_usage: None,
+                                    provider_message_id: None,
+                                    provider_request_id: None,
+                                    provider_http_trace_id: None,
+                                    transport_timeline: Some(ProviderTransportTimeline {
+                                        request_started_at: now,
+                                        response_headers_at: now,
+                                        response_body_completed_at: Some(now),
+                                        parse_completed_at: now,
+                                        streaming: false,
+                                    }),
+                                    transport_diagnostics: Some(diagnostics.clone()),
+                                    transport: None,
+                                    served_service_tier: None,
+                                }],
+                                requested_model_ref: "test/model".into(),
+                                active_model_ref: None,
+                                winning_model_ref: None,
+                                pending_fallback_model_ref: None,
+                                pending_fallback_disposition: None,
+                                aggregated_token_usage: None,
+                            },
+                            provider_transport_error_with_code(
+                                ProviderFailureClassification {
+                                    kind: ProviderFailureKind::ContractError,
+                                    disposition: RetryDisposition::FailFast,
+                                },
+                                Some("context_length_exceeded"),
+                                Some(400),
+                                Some(diagnostics),
+                                "context_length_exceeded",
+                            ),
+                        ))
+                    }
+                    4 => Ok(ProviderTurnResponse {
+                        // Round 3 reactive retry succeeds and runs another tool call!
+                        normalized_token_usage: None,
+                        blocks: vec![
+                            ModelBlock::Text {
+                                text: "round-3-recovered-payload".into(),
+                            },
+                            ModelBlock::ToolUse {
+                                id: "call_3".into(),
+                                name: names::MEMORY_SEARCH.into(),
+                                input: json!({ "query": "step 3" }),
+                                kind: ModelToolCallKind::Function,
+                                provider_data: None,
+                            },
+                        ],
+                        stop_reason: Some("tool_calls".into()),
+                        input_tokens: 1_500,
+                        output_tokens: 64,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    }),
+                    5 => Ok(ProviderTurnResponse {
+                        normalized_token_usage: None,
+                        blocks: vec![ModelBlock::Text {
+                            text: "Completed after reactive recovery.".into(),
+                        }],
+                        stop_reason: Some("stop".into()),
+                        input_tokens: 1_600,
+                        output_tokens: 32,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    }),
+                    other => panic!("unexpected call {other}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ReactiveCapRetentionProvider {
+            calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+        });
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            ws.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider.clone(),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                test_effective_prompt(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        assert!(
+            events.iter().any(|event| {
+                event.kind == "turn_local_compaction_applied"
+                    && event.data["round"] == 4
+                    && event.data["trigger_reason"] == "recovery_constraint_tail_cap"
+                    && event.data["exact_tail_rounds"] == 1
+            }),
+            "reactive HTTP 400 recovery must retain max_exact_tail_rounds=1 onto Round 4"
         );
     }
 }
