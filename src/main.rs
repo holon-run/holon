@@ -91,8 +91,8 @@ use holon::cli::{
     ConfigModelCommands, ConfigModelProviderCommands, ConfigProviderCommands,
     ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands, DeadLetterCommands,
     DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryCommands,
-    MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg, ModelsDevCommands, QueueCommands,
-    QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
+    MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg, ModelsDevCommands, PriorityFilter,
+    QueueCommands, QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
     TemplateCommands, TimerCommands, TimerCreateArgs, TimerOutputFormat, WorkItemCommands,
     WorkspaceCommands, WorkspaceOutputFormat, WorktreeCommands,
 };
@@ -6270,10 +6270,87 @@ fn cli_agent_list_selector(
 }
 
 async fn handle_queue_command(client: &LocalClient, command: QueueCommands) -> Result<()> {
-    use holon::client::wire::QueueDispositionsQuery;
+    use holon::client::wire::{
+        DiscardQueueMessageRequest, InjectQueueMessageRequest, QueueDispositionsQuery,
+        QueueMessagesQuery,
+    };
     use holon::types::QueueDisposition;
 
     match command {
+        QueueCommands::Messages {
+            agent,
+            priority,
+            origin_kind,
+            created_before,
+            cursor,
+            limit,
+        } => {
+            let query = QueueMessagesQuery {
+                priority: priority.map(|filter| match filter {
+                    PriorityFilter::Interject => holon::types::Priority::Interject,
+                    PriorityFilter::Next => holon::types::Priority::Next,
+                    PriorityFilter::Normal => holon::types::Priority::Normal,
+                    PriorityFilter::Background => holon::types::Priority::Background,
+                }),
+                origin_kind,
+                created_before,
+                cursor,
+                limit,
+            };
+            let page = client.queue_messages(&agent, &query).await?;
+            print_json(&serde_json::to_value(page)?)
+        }
+        QueueCommands::Inspect { agent, message_id } => {
+            let inspection = client.inspect_queue_message(&agent, &message_id).await?;
+            print_json(&serde_json::to_value(inspection)?)
+        }
+        QueueCommands::Promote { agent, message_id } => {
+            let response = client.promote_queue_message(&agent, &message_id).await?;
+            print_json(&serde_json::to_value(response)?)
+        }
+        QueueCommands::Inject {
+            agent,
+            message_id,
+            expected_turn_id,
+        } => {
+            let request = InjectQueueMessageRequest { expected_turn_id };
+            let response = client
+                .inject_queue_message(&agent, &message_id, &request)
+                .await
+                .map_err(|error| {
+                    annotate_remote_write_ambiguity(
+                        client,
+                        "queue inject",
+                        &format!(
+                            "inspect `holon --profile <NAME> queue inspect --agent {agent} {message_id}` before retrying"
+                        ),
+                        error,
+                    )
+                })?;
+            print_json(&serde_json::to_value(response)?)
+        }
+        QueueCommands::Discard {
+            agent,
+            message_id,
+            reason,
+            confirm,
+        } => {
+            let request = DiscardQueueMessageRequest { reason, confirm };
+            let response = client
+                .discard_queue_message(&agent, &message_id, &request)
+                .await
+                .map_err(|error| {
+                    annotate_remote_write_ambiguity(
+                        client,
+                        "queue discard",
+                        &format!(
+                            "inspect `holon --profile <NAME> queue inspect --agent {agent} {message_id}` before retrying"
+                        ),
+                        error,
+                    )
+                })?;
+            print_json(&serde_json::to_value(response)?)
+        }
         QueueCommands::Dispositions {
             agent,
             disposition,

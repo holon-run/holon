@@ -205,6 +205,18 @@ export interface InputWithdrawal {
   readonly first_withdrawal: boolean;
 }
 
+/** Outcome of discarding one pending queue message (#5859). */
+export interface QueueMessageDiscard {
+  readonly agent_id: string;
+  readonly message_id: string;
+  /** `withdrawn` for operator input (body deleted), `dropped` otherwise. */
+  readonly status: string;
+  readonly discarded_at: string;
+  /** False for idempotent retries that found the terminal marker. */
+  readonly first_discard: boolean;
+  readonly reason: string;
+}
+
 export interface ActivityItem {
   readonly id: string;
   readonly key: ActivityKey;

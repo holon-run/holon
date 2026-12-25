@@ -15,6 +15,7 @@ import {
   decodeConversationSummaryResponse,
   decodeConversationLocateResponse,
   decodeInputWithdrawal,
+  decodeQueueMessageDiscard,
   decodeTurnContentDeletion,
   decodeTurnContentDeletionPreview,
   isConversationResetReason,
@@ -39,6 +40,7 @@ import {
   type ConversationSummaryResult,
   type ConversationSummaryResponse,
   type InputWithdrawal,
+  type QueueMessageDiscard,
   type TurnContentDeletion,
   type TurnContentDeletionPreview,
 } from "./types.js";
@@ -330,7 +332,11 @@ export class ConversationClient {
     );
   }
 
-  /** Withdraw one unexecuted operator input. Idempotent. */
+  /** @deprecated Use {@link discardQueueMessage} instead; retained for
+   * compatibility during the #5859 migration window. Kept on the legacy
+   * `/withdraw` route so the original contract (operator-submitted
+   * unexecuted input only; non-operator input rejected) is preserved
+   * exactly. */
   async withdrawMessage(
     agentId: string,
     messageId: string,
@@ -342,6 +348,46 @@ export class ConversationClient {
       signal,
       decodeInputWithdrawal,
     );
+  }
+
+  /** Discard one pending queue message (issue #5859). Idempotent for
+   * terminal entries; operator-submitted input requires `confirm: true`
+   * and keeps the original withdrawal guarantees (atomic claim exclusion,
+   * body deletion, body-free audit marker). */
+  async discardQueueMessage(
+    agentId: string,
+    messageId: string,
+    reason: string,
+    options: { confirm?: boolean | undefined; signal?: AbortSignal | undefined } = {},
+  ): Promise<QueueMessageDiscard> {
+    await this.#ensureBindingCapability(options.signal);
+    const headers = await this.#requestHeaders();
+    headers.set("accept", "application/json");
+    headers.set("content-type", "application/json");
+    const path = this.#agentPath(
+      agentId,
+      `/queue/messages/${encodeURIComponent(messageId)}/discard`,
+    );
+    return this.#withRequestTimeout(options.signal, async (signal) => {
+      const response = await this.#fetch(this.#url(path), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ reason, confirm: options.confirm ?? false }),
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!response.ok) await this.#throwResponseError(response);
+      let value: unknown;
+      try {
+        value = await response.json();
+      } catch (error) {
+        throw new ConversationDecodeError("$response", "invalid JSON", {
+          cause: error,
+        });
+      }
+      const result = decodeQueueMessageDiscard(value);
+      this.#verifyResponse(response, options.signal);
+      return result;
+    });
   }
 
   async *stream(

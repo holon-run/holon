@@ -426,6 +426,16 @@ async fn two_node_reads_writes_and_caller_matrix_never_cross_nodes() -> Result<(
                 .await?;
             assert!(providers.is_array());
 
+            let queue_page = home
+                .cli_json(
+                    caller,
+                    "runtime_instruction",
+                    &["--profile", profile, "queue", "messages", "--agent", B],
+                )
+                .await?;
+            assert_eq!(queue_page["agent_id"], B);
+            assert!(queue_page["entries"].is_array());
+
             assert_eq!(
                 local.requests(),
                 0,

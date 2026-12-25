@@ -27,6 +27,7 @@ import {
   type DetailCoverageReason,
   type ExecutionState,
   type InputWithdrawal,
+  type QueueMessageDiscard,
   type ModelRequestStatus,
   type NoBriefReason,
   type PendingInput,
@@ -376,6 +377,24 @@ export function decodeInputWithdrawal(
       source.first_withdrawal,
       `${path}.first_withdrawal`,
     ),
+  };
+}
+
+export function decodeQueueMessageDiscard(
+  value: unknown,
+  path = "$",
+): QueueMessageDiscard {
+  const source = record(value, path);
+  return {
+    agent_id: nonEmptyString(source.agent_id, `${path}.agent_id`),
+    message_id: nonEmptyString(source.message_id, `${path}.message_id`),
+    status: nonEmptyString(source.status, `${path}.status`),
+    discarded_at: nonEmptyString(source.discarded_at, `${path}.discarded_at`),
+    first_discard: booleanValue(
+      source.first_discard,
+      `${path}.first_discard`,
+    ),
+    reason: nonEmptyString(source.reason, `${path}.reason`),
   };
 }
 

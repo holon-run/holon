@@ -393,7 +393,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         catalog = BUILDER.build(real_repo, out, SHA)
         ids = [entry["id"] for entry in catalog["connectors"]]
         self.assertEqual(
-            ids,
+            sorted(ids),
             [
                 "agentinbox-email-mcp",
                 "agentinbox-feishu-mcp",

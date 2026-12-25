@@ -1581,7 +1581,28 @@ impl RuntimeHandle {
             let mut selected_current = render_batch(&batch);
             turn.idle_input_batch = Some(batch);
             let mut candidates = Vec::new();
-            for candidate in &snapshot {
+            // Safe-point injection requests (#5859) reorder candidates as an
+            // ordering hint only; every admission rule below still applies.
+            // The hint is turn-scoped: requests from settled turns never leak
+            // into this batch (RFC §4, one consumption per request).
+            let injected: std::collections::BTreeSet<String> =
+                crate::runtime_db::queue_messages::requested_injection_message_ids_tx(
+                    read.tx,
+                    &anchor.agent_id,
+                    &turn.turn_id,
+                )?
+                .into_iter()
+                .collect();
+            let ordered_candidates: Vec<_> = snapshot
+                .iter()
+                .filter(|candidate| injected.contains(&candidate.id))
+                .chain(
+                    snapshot
+                        .iter()
+                        .filter(|candidate| !injected.contains(&candidate.id)),
+                )
+                .collect();
+            for candidate in ordered_candidates {
                 if selected_items >= max_items {
                     break;
                 }

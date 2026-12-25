@@ -5457,8 +5457,9 @@ dependencies = [
 
 [[package]]
 name = "uxc-client"
-version = "0.23.1"
-source = "git+https://github.com/holon-run/uxc.git?rev=2e16f47e555d6b1f5ddbbc9140b954cc6a2e076f#2e16f47e555d6b1f5ddbbc9140b954cc6a2e076f"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9a7bf5cc6a130dabf01f98d7fdc1a8f74ec079a6f423591f897e24016032c95"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5476,8 +5477,9 @@ dependencies = [
 
 [[package]]
 name = "uxc-mcp"
-version = "0.23.1"
-source = "git+https://github.com/holon-run/uxc.git?rev=2e16f47e555d6b1f5ddbbc9140b954cc6a2e076f#2e16f47e555d6b1f5ddbbc9140b954cc6a2e076f"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea9d86a45d56576a302c3b0c33a32b9048d12f1a4e2fe51ed6ec6b0a83c38459"
 dependencies = [
  "anyhow",
  "async-trait",

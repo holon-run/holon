@@ -5372,6 +5372,11 @@ ALTER TABLE provider_quota_incidents
         name: PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME,
         sql: "",
     },
+    Migration {
+        version: QUEUE_INJECTION_REQUESTS_VERSION,
+        name: QUEUE_INJECTION_REQUESTS_NAME,
+        sql: QUEUE_INJECTION_REQUESTS,
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5386,6 +5391,24 @@ pub const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_VERSION: i64 = 151;
 pub const ACTIVE_EPISODE_ALIAS_BUILDER_REPAIR_NAME: &str = "active_episode_alias_builder_repair";
 pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_VERSION: i64 = 152;
 pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME: &str = "private_identity_partition_collapse";
+pub const QUEUE_INJECTION_REQUESTS_VERSION: i64 = 153;
+pub const QUEUE_INJECTION_REQUESTS_NAME: &str = "queue_injection_requests";
+
+/// Durable safe-point injection requests for the pending-queue management
+/// API (#5859). A request is an ordering hint only: delivery still goes
+/// through the ordinary live-input attachment path, which re-validates queue
+/// state, scope, and authority. Rows are keyed per message and retain the
+/// turn the request targeted; attachment flips the derived state to
+/// `received` via the queue entry status.
+const QUEUE_INJECTION_REQUESTS: &str = r#"
+CREATE TABLE queue_injection_requests (
+    agent_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, message_id)
+) WITHOUT ROWID;
+"#;
 
 /// Private projections are addressed by agent and business key after v152.
 /// The incarnation remains a lifecycle fence, but it must not be used to

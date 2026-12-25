@@ -19,9 +19,9 @@ use crate::cli::{
     AgentAcpModelCommands, AgentCommands, AgentModelCommands, AgentTimezoneCommands,
     AgentTriggerCommands, Commands, ConfigCommands, ConfigConnectorCommands,
     ConfigCredentialCommands, ConfigModelCommands, ConfigModelProviderCommands,
-    ConfigProviderCommands, ConnectorCommands, DaemonCommands, DebugCommands, EventsCommands,
-    InboxCommands, MemoryCommands, QueueCommands, SkillsCommands, TaskCommands, TemplateCommands,
-    TimerCommands, WorkItemCommands, WorkspaceCommands, WorktreeCommands,
+    ConfigProviderCommands, ConnectorCommands, DaemonCommands, DeadLetterCommands, DebugCommands,
+    EventsCommands, InboxCommands, MemoryCommands, QueueCommands, SkillsCommands, TaskCommands,
+    TemplateCommands, TimerCommands, WorkItemCommands, WorkspaceCommands, WorktreeCommands,
 };
 
 /// Earliest published release tag verified in git history to include #5828
@@ -87,7 +87,8 @@ pub fn classify_leaf_remote_policy(path: &[&str]) -> Option<RemoteLeafPolicy> {
         | ("agent", ["trigger", "revoke" | "rotate" | "status" | "url"]) => RemoteSupported,
 
         // Queue, Task, WorkItem, Timer planes.
-        ("queue", ["dispositions"]) | ("queue", ["dead-letter", "ack"]) => RemoteSupported,
+        ("queue", ["discard" | "dispositions" | "inject" | "inspect" | "messages" | "promote"])
+        | ("queue", ["dead-letter", "ack"]) => RemoteSupported,
         ("task", ["input" | "list" | "status" | "stop"]) => RemoteSupported,
         ("task", ["run"]) => RemoteConditional, // relative `--workdir` rejected on remote
         ("work-item", ["complete" | "create" | "get" | "list" | "pick" | "update"]) => {
@@ -1286,10 +1287,32 @@ fn validate_remote_targets_and_inputs(
                 Path::new(file),
             )?;
         }
-        Commands::Queue {
-            command: QueueCommands::Dispositions { .. } | QueueCommands::DeadLetter { .. },
+        Commands::Queue { command } => {
+            let (label, agent) = match command {
+                QueueCommands::Messages { agent, .. } => ("holon queue messages", agent.as_str()),
+                QueueCommands::Inspect { agent, .. } => ("holon queue inspect", agent.as_str()),
+                QueueCommands::Promote { agent, .. } => ("holon queue promote", agent.as_str()),
+                QueueCommands::Inject { agent, .. } => ("holon queue inject", agent.as_str()),
+                QueueCommands::Discard { agent, .. } => ("holon queue discard", agent.as_str()),
+                QueueCommands::Dispositions { agent, .. } => {
+                    ("holon queue dispositions", agent.as_str())
+                }
+                QueueCommands::DeadLetter {
+                    command: DeadLetterCommands::Ack { agent, .. },
+                } => ("holon queue dead-letter ack", agent.as_str()),
+            };
+            if agent == "self" {
+                return Err(usage_error(
+                    ErrorKind::InvalidValue,
+                    format!(
+                        "remote profile `{profile_name}` does not resolve `--agent self` for `{label}`; \
+                         specify an explicit target agent ID on profile `{profile_name}`"
+                    ),
+                ));
+            }
+            validate_remote_agent_id("--agent", agent)?;
         }
-        | Commands::Daemon { .. }
+        Commands::Daemon { .. }
         | Commands::Debug { .. }
         | Commands::Config { .. }
         | Commands::Profile { .. }
