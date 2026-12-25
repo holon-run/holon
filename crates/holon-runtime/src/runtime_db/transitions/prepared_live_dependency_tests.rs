@@ -180,7 +180,17 @@ fn prepared_live_input_dependency_probe_rejects_uncovered_selectors_and_recovery
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let resident = resident_with_task(&f, &ledger)?;
     let key = TaskKey::new(TaskFamily::Task, "not-observed");
-    for selector in 0..7 {
+    // Output heads are read on demand. Only the Task key added by the
+    // output query lease is a resident dependency.
+    let mut output = task_request();
+    output.query.output_task_ids.insert(key.id.clone());
+    f.f.db.transaction_once(|tx| {
+        assert!(tasks::unchanged::resident_is_current_tx(
+            tx, &f.f.scope, &resident, &output
+        )?);
+        Ok(())
+    })?;
+    for selector in 0..8 {
         let mut request = task_request();
         match selector {
             0 => {
@@ -190,7 +200,8 @@ fn prepared_live_input_dependency_probe_rejects_uncovered_selectors_and_recovery
                 request.capture.required_keys.insert(key.clone());
             }
             2 => {
-                request.query.output_task_ids.insert(key.id.clone());
+                request = output.clone();
+                request.query.required_keys.insert(key.clone());
             }
             3 => {
                 request
@@ -207,6 +218,7 @@ fn prepared_live_input_dependency_probe_rejects_uncovered_selectors_and_recovery
                     .recovery_source_ids
                     .insert("not-observed".into());
             }
+            6 => request.query.birth_after = Some(1),
             _ => request.recovery_at = Some(f.f.at),
         }
         f.f.db.transaction_once(|tx| {
