@@ -65,6 +65,11 @@ pub async fn get_ready_observer_response(
     ready_observer_get(client.get(url)).await
 }
 
+/// Observer readiness budget, aligned with the 10–20s `wait_until_async_for`
+/// budgets used by the same control harness: under CI runner load the first
+/// non-503 response can arrive after 3s (issue #5920).
+const READY_OBSERVER_GET_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub async fn ready_observer_get(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
     let preview = request
         .try_clone()
@@ -75,7 +80,7 @@ pub async fn ready_observer_get(request: reqwest::RequestBuilder) -> Result<reqw
         "observer retry requires GET"
     );
     let url = preview.url().clone();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + READY_OBSERVER_GET_TIMEOUT;
     loop {
         let response = tokio::time::timeout_at(
             deadline,
