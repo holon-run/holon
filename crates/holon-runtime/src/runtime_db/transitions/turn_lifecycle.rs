@@ -469,7 +469,7 @@ pub(super) fn persist_terminal_turn_and_interrupt_open_tools_tx(
 
 pub(super) fn persist_terminal_turn_and_interrupt_open_tools_scoped_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     agent_id: &str,
     turn_record: &TurnRecord,
     terminal_tool_executions: &[ToolExecutionRecord],
@@ -483,7 +483,7 @@ pub(super) fn persist_terminal_turn_and_interrupt_open_tools_scoped_tx(
 
 pub(super) fn interrupt_open_tool_executions_for_terminal_turn_scoped_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     agent_id: &str,
     turn_record: &TurnRecord,
 ) -> Result<Vec<ToolExecutionRecord>> {

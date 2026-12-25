@@ -172,7 +172,7 @@ pub(super) fn recover_missing_results_tx(
     _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<Vec<crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta>> {
     use super::input_evidence_snapshot::{
-        native_birth::NativeInputWriteProof, register_committed_input_evidence_with_mint_tx,
+        native_birth::NativeInputWriteProof, register_committed_input_evidence_tx,
         require_existing_owned_input_evidence_tx, CanonicalInputEvidence,
     };
     use crate::runtime::resident_input_evidence::{
@@ -256,11 +256,10 @@ pub(super) fn recover_missing_results_tx(
             inserted,
             "recovered external command transcript already exists without its result"
         );
-        let mut delta = register_committed_input_evidence_with_mint_tx(
+        let mut delta = register_committed_input_evidence_tx(
             tx,
             scope,
             &[CanonicalInputEvidence::Transcript(entry)],
-            writer.mint_mut(),
         )?;
         if let Some(native) = native {
             native.finish_delta_tx(tx, &mut delta)?;

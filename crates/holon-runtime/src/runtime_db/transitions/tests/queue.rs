@@ -872,72 +872,93 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
     ] {
         let candidate = make_transcript("agent-a", conflict_id);
 
-        // A. Pure CAS miss (compatible cold-branch check): conflicting candidate evidence ID
-        // still returns its ownership/preparation error instead of silently returning `applied == false`,
-        // with zero writes, zero receipts, and zero sequence cursor advance.
-        let cas_miss_err = db
-            .transitions_in_scope(&scope_a_v2)
-            .commit_queue(&QueueTransitionCommand {
-                agent_id: "agent-a".into(),
-                operation: QueueOperation::Settle,
-                mutation: QueueMutation::CompareAndSet {
-                    expected: stale_expected.clone(),
-                    record: settled_target.clone(),
-                },
-                scheduler_claim_work_item: None,
-                agent_state: None,
-                message_evidence: Vec::new(),
-                transcript_entries: vec![candidate.clone()],
-                turn_record: None,
-                audit_events: vec![AuditEvent::legacy(
-                    "should_not_commit",
-                    serde_json::json!({}),
-                )],
-                notify_scheduler: false,
-                fault: None,
-                brief_evidence: Vec::new(),
-            })
-            .expect_err("compatible cold-branch check must reject conflicting ID on pure CAS miss");
+        // A. Active pure CAS miss: unused conflicting candidate evidence ID is NOT
+        // prechecked; the miss performs zero writes, zero receipts, empty delta,
+        // zero cursor advance, and zero audit/publication.
+        let cas_miss =
+            db.transitions_in_scope(&scope_a_v2)
+                .commit_queue(&QueueTransitionCommand {
+                    agent_id: "agent-a".into(),
+                    operation: QueueOperation::Settle,
+                    mutation: QueueMutation::CompareAndSet {
+                        expected: stale_expected.clone(),
+                        record: settled_target.clone(),
+                    },
+                    scheduler_claim_work_item: None,
+                    agent_state: None,
+                    message_evidence: Vec::new(),
+                    transcript_entries: vec![candidate.clone()],
+                    turn_record: None,
+                    audit_events: vec![AuditEvent::legacy(
+                        "should_not_commit",
+                        serde_json::json!({}),
+                    )],
+                    notify_scheduler: false,
+                    fault: None,
+                    brief_evidence: Vec::new(),
+                })?;
+        assert!(!cas_miss.applied, "case={conflict_id}");
+        assert!(cas_miss.delivery_receipt.is_none(), "case={conflict_id}");
         assert!(
-            format!("{cas_miss_err:#}").contains(expected_substring),
-            "case={conflict_id}: expected `{expected_substring}`, got `{cas_miss_err:#}`"
+            cas_miss.effects.input_evidence_delta.records.is_empty(),
+            "case={conflict_id}"
         );
+        assert!(
+            cas_miss
+                .effects
+                .input_evidence_delta
+                .query_advance
+                .is_none(),
+            "case={conflict_id}"
+        );
+        assert!(
+            cas_miss.effects.audit_events.is_empty(),
+            "case={conflict_id}"
+        );
+        assert!(db.audit_events().recent(Some("agent-a"), 10)?.is_empty());
         assert_eq!(seq_snapshot(&db)?, baseline_seqs, "case={conflict_id}");
         assert_eq!(
             db.queue_entries().latest(&dequeued.message_id)?,
             Some(dequeued.clone())
         );
 
-        // B. Pure Claim miss (already `Dequeued`, so `QueueOperation::Claim` fails `Consume`):
-        // compatible cold-branch check also preserves the conflicting ID error.
+        // B. Active pure Claim miss (already `Dequeued`, so `QueueOperation::Claim` fails `Consume`):
+        // unused conflicting candidate ID is skipped with zero writes/receipts/delta/cursor advance.
         let mut claim_record = dequeued.clone();
         claim_record.updated_at += chrono::Duration::seconds(2);
-        let claim_miss_err = db
-            .transitions_in_scope(&scope_a_v2)
-            .commit_queue(&QueueTransitionCommand {
-                agent_id: "agent-a".into(),
-                operation: QueueOperation::Claim,
-                mutation: QueueMutation::Consume(claim_record),
-                scheduler_claim_work_item: None,
-                agent_state: None,
-                message_evidence: Vec::new(),
-                transcript_entries: vec![candidate.clone()],
-                turn_record: None,
-                audit_events: Vec::new(),
-                notify_scheduler: false,
-                fault: None,
-                brief_evidence: Vec::new(),
-            })
-            .expect_err(
-                "compatible cold-branch check must reject conflicting ID on pure Claim miss",
-            );
+        let claim_miss =
+            db.transitions_in_scope(&scope_a_v2)
+                .commit_queue(&QueueTransitionCommand {
+                    agent_id: "agent-a".into(),
+                    operation: QueueOperation::Claim,
+                    mutation: QueueMutation::Consume(claim_record),
+                    scheduler_claim_work_item: None,
+                    agent_state: None,
+                    message_evidence: Vec::new(),
+                    transcript_entries: vec![candidate.clone()],
+                    turn_record: None,
+                    audit_events: Vec::new(),
+                    notify_scheduler: false,
+                    fault: None,
+                    brief_evidence: Vec::new(),
+                })?;
+        assert!(!claim_miss.applied, "case={conflict_id}");
         assert!(
-            format!("{claim_miss_err:#}").contains(expected_substring),
-            "case={conflict_id}: expected `{expected_substring}`, got `{claim_miss_err:#}`"
+            claim_miss.effects.input_evidence_delta.records.is_empty(),
+            "case={conflict_id}"
+        );
+        assert!(
+            claim_miss
+                .effects
+                .input_evidence_delta
+                .query_advance
+                .is_none(),
+            "case={conflict_id}"
         );
         assert_eq!(seq_snapshot(&db)?, baseline_seqs, "case={conflict_id}");
 
-        // C. CAS hit with the exact same conflicting ID: fails at the write boundary and rolls back the entire transaction!
+        // C. CAS hit with the exact same conflicting ID: fails at the SQL write boundary
+        // and rolls back the entire transaction!
         let hit_err = db
             .transitions_in_scope(&scope_a_v2)
             .commit_queue(&QueueTransitionCommand {
@@ -1035,8 +1056,9 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
         format!("{rec_err:#}").contains("not owned by this incarnation"),
         "expected incarnation ownership error, got: {rec_err:#}"
     );
-    // E. Unapplied `WorkItem` transition (idempotent `Insert` no-op where `!applied`)
-    // also preserves conflicting `brief_evidence` rejection on its cold `!applied` branch.
+
+    // E. Active unapplied `WorkItem` no-op (`!applied`) skips unused candidate `brief_evidence`
+    // with zero writes, empty delta, and zero publication.
     let mut existing_work = work_item("work-noop");
     existing_work.agent_id = "agent-a".into();
     db.work_items().insert_new(&existing_work)?;
@@ -1052,24 +1074,71 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
         .append_brief_in_scope(&scope_b, &foreign_brief, &[])?;
     let mut conflicting_brief = foreign_brief.clone();
     conflicting_brief.agent_id = "agent-a".into();
-    let work_noop_err = db
-        .transitions_in_scope(&scope_a_v2)
-        .commit_work_item(&WorkItemTransitionCommand {
+    let work_noop =
+        db.transitions_in_scope(&scope_a_v2)
+            .commit_work_item(&WorkItemTransitionCommand {
+                agent_id: "agent-a".into(),
+                mutation: WorkItemMutation::Insert {
+                    record: existing_work,
+                },
+                agent_state: None,
+                brief_evidence: vec![conflicting_brief],
+                audit_events: Vec::new(),
+                index_changes: Vec::new(),
+                notify_scheduler: false,
+                fault: None,
+            })?;
+    assert!(!work_noop.applied);
+    assert!(work_noop.effects.input_evidence_delta.records.is_empty());
+    assert_eq!(
+        db.evidence()
+            .brief_by_id("agent-b", "brief-foreign-on-noop")?
+            .unwrap()
+            .agent_id,
+        "agent-b"
+    );
+
+    // F. `Deleting` cleanup admission is NOT exempt even on a pure CAS miss:
+    // unauthorized candidate IDs are rejected upfront by `ExistingAdmissionInputProof`.
+    let mut deleting_identity = db.agent_identities().latest("agent-a")?.unwrap();
+    deleting_identity.status = crate::types::AgentRegistryStatus::Deleting;
+    deleting_identity.updated_at = now + chrono::Duration::seconds(20);
+    db.transaction(|tx| upsert_agent_identity_tx(tx, &deleting_identity))?;
+    let cleanup_proof = db.transaction(|tx| {
+        crate::runtime_db::input_evidence_snapshot::ExistingAdmissionInputProof::prepare_tx(
+            tx,
+            &scope_a_v2,
+            std::collections::BTreeSet::from([Key::new(Family::Message, &source.id)]),
+            std::collections::BTreeSet::new(),
+        )
+    })?;
+    let deleting_repo = RuntimeTransitionRepository {
+        db: &db,
+        input_scope: Some(scope_a_v2.clone()),
+        cleanup_input: Some(&cleanup_proof),
+    };
+    let deleting_miss_err = deleting_repo
+        .commit_queue(&QueueTransitionCommand {
             agent_id: "agent-a".into(),
-            mutation: WorkItemMutation::Insert {
-                record: existing_work,
+            operation: QueueOperation::Settle,
+            mutation: QueueMutation::CompareAndSet {
+                expected: stale_expected,
+                record: settled_target,
             },
+            scheduler_claim_work_item: None,
             agent_state: None,
-            brief_evidence: vec![conflicting_brief],
+            message_evidence: Vec::new(),
+            transcript_entries: vec![make_transcript("agent-a", "unadmitted-cleanup-transcript")],
+            turn_record: None,
             audit_events: Vec::new(),
-            index_changes: Vec::new(),
             notify_scheduler: false,
             fault: None,
+            brief_evidence: Vec::new(),
         })
-        .expect_err("unapplied WorkItem no-op must still reject conflicting brief_evidence");
+        .expect_err("Deleting cleanup admission must still reject unauthorized candidate IDs even on CAS miss");
     assert!(
-        format!("{work_noop_err:#}").contains("belongs to another agent"),
-        "expected foreign-agent rejection on unapplied WorkItem no-op, got: {work_noop_err:#}"
+        format!("{deleting_miss_err:#}").contains("outside the original cleanup footprint"),
+        "expected cleanup footprint rejection, got: {deleting_miss_err:#}"
     );
     let _ = scope_a_v1;
     Ok(())

@@ -4,7 +4,7 @@ use crate::runtime_db as db;
 
 pub(super) fn admit_wait_task_result_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     admission: Option<&WaitTaskResultAdmission>,
 ) -> Result<bool> {
     let Some(admission) = admission else {
@@ -73,6 +73,17 @@ impl RuntimeTransitionRepository<'_> {
         task_expectation: Option<&TaskExpectation>,
     ) -> Result<TransitionCommit> {
         self.validate_input_scope_tx(tx, &command.agent_id)?;
+        if let Some(admission) = command
+            .task_result_admission
+            .as_ref()
+            .filter(|admission| admission.obligation.canonical_recovery)
+        {
+            self.validate_cleanup_input_key_tx(
+                tx,
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                &admission.message.id,
+            )?;
+        }
         for work_item in &command.work_items {
             validate_work_item_mutation_tx(tx, work_item)?;
         }
@@ -228,7 +239,7 @@ pub(in crate::runtime_db) fn trigger_wait_and_enqueue_at_tx(
 
 pub(in crate::runtime_db) fn trigger_wait_and_enqueue_scoped_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
 ) -> Result<TriggerWaitAndEnqueueResult> {
@@ -237,7 +248,7 @@ pub(in crate::runtime_db) fn trigger_wait_and_enqueue_scoped_tx(
 
 pub(in crate::runtime_db) fn trigger_wait_and_enqueue_scoped_at_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
     audit_created_at: chrono::DateTime<Utc>,
@@ -276,7 +287,7 @@ pub(super) fn trigger_wait_conditions_tx(
 
 fn trigger_wait_and_enqueue_with_audit_time_tx(
     tx: &Transaction<'_>,
-    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_, '_, '_>,
+    writer: &mut db::scoped_input_writes::ScopedInputWriter<'_>,
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
     audit_created_at: Option<chrono::DateTime<Utc>>,

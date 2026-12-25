@@ -1577,8 +1577,8 @@ impl RuntimeDb {
                 )?.record;
                 input_facts.push(super::input_evidence_snapshot::CanonicalInputEvidence::Turn(actual));
             }
-            let evidence_delta = super::input_evidence_snapshot::register_committed_input_evidence_with_mint_tx(
-                tx, &input_scope, &input_facts, scoped_writer.mint_mut(),
+            let evidence_delta = super::input_evidence_snapshot::register_committed_input_evidence_tx(
+                tx, &input_scope, &input_facts,
             )?;
             super::input_evidence_writes::merge_input_evidence_delta(&mut input_delta,evidence_delta)?;
             let task_facts = task_writes.map(|writes|

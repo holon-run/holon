@@ -21,8 +21,7 @@ use super::{
     },
     input_evidence_snapshot::CanonicalInputEvidence as Fact,
     input_evidence_writes::{
-        acknowledge_input_evidence_with_mint_tx, validate_input_evidence_scope_tx,
-        InputEvidenceCommit,
+        acknowledge_input_evidence_tx, validate_input_evidence_scope_tx, InputEvidenceCommit,
     },
     input_mutation_receipts::{
         canonical_command_digest, insert_input_mutation_receipt_tx,
@@ -1209,13 +1208,7 @@ impl EvidenceRepository<'_> {
                     .start(phase_recorder);
             // Original acknowledgement closes qualification and actual Message
             // count before the receipt. These are never reconstructed late.
-            let mut value = acknowledge_input_evidence_with_mint_tx(
-                tx,
-                scope,
-                record,
-                &facts,
-                writer.mint_mut(),
-            )?;
+            let mut value = acknowledge_input_evidence_tx(tx, scope, record, &facts)?;
             if tool_result {
                 value.record = PreparedEvidenceValue::ToolResult(
                     super::transitions::AuditEventAck::clone_batch(&audit_events)?,
