@@ -238,7 +238,19 @@ fn batched_purge_prepares_every_table_and_drains_without_rowid_fts_and_resumed_b
                  VALUES ('a', 'event', ?1, ?2)",
                 rusqlite::params![format!("rec-{idx}"), idx + 1],
             )?;
+            tx.execute(
+                "INSERT INTO queue_injection_requests
+                    (agent_id, message_id, turn_id, requested_at)
+                 VALUES ('a', ?1, 'turn-a', '2026-12-25T00:00:00Z')",
+                [format!("inject-a-{idx}")],
+            )?;
         }
+        tx.execute(
+            "INSERT INTO queue_injection_requests
+                (agent_id, message_id, turn_id, requested_at)
+             VALUES ('b', 'inject-b-keep', 'turn-b', '2026-12-25T00:00:00Z')",
+            [],
+        )?;
         tx.execute_batch(
             "CREATE TABLE memory_documents (
                 document_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, body TEXT NOT NULL);
@@ -312,6 +324,18 @@ fn batched_purge_prepares_every_table_and_drains_without_rowid_fts_and_resumed_b
             |row| row.get(0),
         )?;
         assert_eq!(remaining_b, 1);
+        let remaining_inject_a: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM queue_injection_requests WHERE agent_id = 'a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(remaining_inject_a, 0);
+        let remaining_inject_b: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM queue_injection_requests WHERE agent_id = 'b'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(remaining_inject_b, 1);
         Ok(())
     })?;
     Ok(())

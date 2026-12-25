@@ -153,7 +153,11 @@ fn standalone_brief_linkage_is_exact_and_projection_mismatch_rolls_back() -> Res
     assert_eq!(replay.brief, committed.brief);
     assert_eq!(replay.event, committed.event);
     db.connection()?.execute_batch(
-        "CREATE TRIGGER corrupt_brief_projection AFTER UPDATE OF created_event_seq ON briefs
+        "CREATE TRIGGER corrupt_brief_projection_insert AFTER INSERT ON briefs
+         WHEN NEW.created_event_seq IS NOT NULL
+         BEGIN UPDATE briefs SET payload_json = json_set(payload_json, '$.created_event_seq', 999999)
+         WHERE evidence_id = NEW.evidence_id; END;
+         CREATE TRIGGER corrupt_brief_projection AFTER UPDATE OF created_event_seq ON briefs
          BEGIN UPDATE briefs SET payload_json = json_set(payload_json, '$.created_event_seq', 999999)
          WHERE evidence_id = NEW.evidence_id; END;",
     )?;
@@ -176,6 +180,32 @@ fn standalone_brief_linkage_is_exact_and_projection_mismatch_rolls_back() -> Res
         |row| row.get(0),
     )?;
     assert!(!present);
+
+    let unlinked = BriefRecord::new("agent-a", BriefKind::Result, "unlinked", None, None);
+    db.evidence().append_brief(&unlinked)?;
+    let unlinked_event = brief_created_event_for(&unlinked)?;
+    let update_error = db
+        .evidence()
+        .append_brief_with_created_event(Some("agent-a"), &unlinked, &unlinked_event, &[])
+        .unwrap_err();
+    assert!(
+        update_error
+            .to_string()
+            .contains("payload/event projection mismatch"),
+        "{update_error:#}"
+    );
+    assert_eq!(
+        db.evidence()
+            .brief_by_id("agent-a", &unlinked.id)?
+            .and_then(|stored| stored.created_event_seq),
+        None
+    );
+    let update_event_present: bool = db.connection()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_events WHERE audit_event_id = ?1)",
+        [&unlinked_event.id],
+        |row| row.get(0),
+    )?;
+    assert!(!update_event_present);
     Ok(())
 }
 

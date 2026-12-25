@@ -1814,6 +1814,17 @@ fn seed_stale_dispatch_order(tx: &rusqlite::Transaction<'_>, agent_id: &str) -> 
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+fn seed_stale_injection_request(tx: &rusqlite::Transaction<'_>, agent_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO queue_injection_requests (
+            agent_id, message_id, turn_id, requested_at
+         ) VALUES (?1, 'stale-inject', 'turn-stale', ?2)",
+        rusqlite::params![agent_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 fn seed_queue_dispositions(
     tx: &rusqlite::Transaction<'_>,
     agent_id: &str,
@@ -1896,10 +1907,16 @@ async fn agent_deletion_purges_queue_projections_without_inheriting_old_incarnat
         tx.execute_batch("DROP TRIGGER queue_dispatch_order_delete")?;
         seed_stale_dispatch_order(tx, owner)?;
         seed_stale_dispatch_order(tx, other)?;
+        seed_stale_injection_request(tx, owner)?;
+        seed_stale_injection_request(tx, other)?;
         seed_queue_dispositions(tx, owner, old_incarnation)?;
         seed_queue_dispositions(tx, other, other_incarnation)
     })?;
-    let projections = [("queue_dispatch_order", 1), ("queue_message_dispositions", 2)];
+    let projections = [
+        ("queue_dispatch_order", 1),
+        ("queue_injection_requests", 1),
+        ("queue_message_dispositions", 2),
+    ];
     let count = |table, agent_id| -> Result<i64> {
         Ok(db.connection()?.query_row(
             &format!("SELECT COUNT(*) FROM {table} WHERE agent_id = ?1"),
@@ -1939,6 +1956,7 @@ async fn agent_deletion_purges_queue_projections_without_inheriting_old_incarnat
     for (table, _) in projections {
         db.transaction(|tx| match table {
             "queue_dispatch_order" => seed_stale_dispatch_order(tx, owner),
+            "queue_injection_requests" => seed_stale_injection_request(tx, owner),
             _ => {
                 tx.execute(
                     "INSERT INTO queue_message_dispositions (
@@ -2533,6 +2551,7 @@ async fn explicit_archive_omits_pending_artifacts_and_queue_rows() -> Result<()>
     for table in [
         "pending_artifact_deletions",
         "queue_dispatch_order",
+        "queue_injection_requests",
         "queue_message_dispositions",
     ] {
         assert!(!tables.contains_key(table), "archive must not export {table}");

@@ -156,6 +156,7 @@ const PURGE_ONLY_TABLES: &[(&str, &str)] = &[
     ("provider_recovery_budget_baselines", "agent_id = ?1"),
     ("provider_recovery_successors", "agent_id = ?1"),
     ("queue_dispatch_order", "agent_id = ?1"),
+    ("queue_injection_requests", "agent_id = ?1"),
     ("queue_message_dispositions", "agent_id = ?1"),
 ];
 
@@ -497,6 +498,7 @@ fn without_rowid_primary_key(table: &str) -> Option<&'static [&'static str]> {
         "provider_recovery_budget_baselines" => Some(&["agent_id", "root_message_id"]),
         "provider_recovery_successors" => Some(&["agent_id", "root_message_id", "source_turn_id"]),
         "queue_dispatch_order" => Some(&["agent_id", "message_id"]),
+        "queue_injection_requests" => Some(&["agent_id", "message_id"]),
         "queue_message_dispositions" => Some(&["agent_id", "identity_incarnation", "message_id"]),
         _ => None,
     }
