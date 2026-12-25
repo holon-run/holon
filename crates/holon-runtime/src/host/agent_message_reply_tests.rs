@@ -619,6 +619,17 @@ async fn agent_message_wait_retries_outbox_read_and_terminal_commit_without_synt
         .with_subscriber(subscriber)
         .await
         .unwrap();
+    // Wait for parent to reduce the enqueued message-wait recovery summary,
+    // which legitimately advances a pre-recovery `Queued` snapshot to
+    // `Running`, then capture that post-recovery stable status (#5882).
+    wait_for_agent_inputs_settled(&parent).await;
+    let recovered_status = parent
+        .storage()
+        .latest_task_record(&task.id)
+        .unwrap()
+        .unwrap()
+        .status;
+    assert_eq!(recovered_status, TaskStatus::Running);
     // The recovered monitor fails the outbox read on the corrupted reply and
     // retries it instead of converging the wait as failed.
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -636,7 +647,7 @@ async fn agent_message_wait_retries_outbox_read_and_terminal_commit_without_synt
             .unwrap()
             .unwrap()
             .status,
-        task.status
+        recovered_status
     );
     host.runtime_db()
         .transaction(|tx| {
@@ -665,7 +676,7 @@ async fn agent_message_wait_retries_outbox_read_and_terminal_commit_without_synt
             .unwrap()
             .unwrap()
             .status,
-        task.status
+        recovered_status
     );
     host.runtime_db()
         .transaction(|tx| {
