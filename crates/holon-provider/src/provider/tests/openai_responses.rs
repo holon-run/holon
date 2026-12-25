@@ -1459,7 +1459,7 @@ async fn openai_responses_caches_unsupported_remote_compact_endpoint() {
             ),
     )
     .await;
-    let mut fixture = ProviderFixture::openai("openai-key");
+    let mut fixture = ProviderFixture::openai(&unique_test_credential("openai-key"));
     fixture.config.base_url = base_url;
     let provider = responses_provider(&fixture, 128);
 
@@ -2908,7 +2908,7 @@ async fn openai_responses_compact_404_and_501_negative_cache_persists_across_pro
         )
         .await;
 
-        let mut fixture = ProviderFixture::openai("openai-key");
+        let mut fixture = ProviderFixture::openai(&unique_test_credential("openai-key"));
         fixture.config.base_url = base_url;
         let scope = ContinuationScopeId::new("default").unwrap();
 
@@ -2982,7 +2982,8 @@ async fn openai_responses_compact_404_and_501_negative_cache_persists_across_pro
         assert_eq!(compact_hits.load(Ordering::SeqCst), 2);
 
         // Different API key on the same base_url/model must NOT be poisoned either.
-        let mut other_key_fixture = ProviderFixture::openai("other-openai-key");
+        let mut other_key_fixture =
+            ProviderFixture::openai(&unique_test_credential("other-openai-key"));
         other_key_fixture.config.base_url = fixture.config.base_url.clone();
         let other_key_provider = responses_provider(&other_key_fixture, 128);
         let other_key_turn = other_key_provider
@@ -3065,7 +3066,7 @@ async fn openai_responses_presend_compact_501_with_dispatch_guard_degrades_and_c
     )
     .await;
 
-    let mut fixture = ProviderFixture::openai("openai-guard-501-key");
+    let mut fixture = ProviderFixture::openai(&unique_test_credential("openai-guard-501-key"));
     fixture.config.base_url = base_url;
     let scope = ContinuationScopeId::new("default").unwrap();
     // High enough that Round 1 (50 tokens) does not post-response compact,

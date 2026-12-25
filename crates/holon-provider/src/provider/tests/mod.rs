@@ -65,3 +65,13 @@ fn provider_quota_identity_rejects_empty_exact_values_and_round_trips_coarse_val
         serde_json::from_value(encoded).expect("quota identity should deserialize");
     assert_eq!(decoded, coarse);
 }
+
+#[test]
+fn unique_test_credential_is_distinct_per_call() {
+    let first = support::unique_test_credential("openai-key");
+    let second = support::unique_test_credential("openai-key");
+
+    assert!(first.starts_with("openai-key-"));
+    assert!(second.starts_with("openai-key-"));
+    assert_ne!(first, second);
+}
