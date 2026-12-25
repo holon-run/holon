@@ -6,6 +6,7 @@ import io
 import inspect
 import json
 import copy
+import contextlib
 import os
 import sqlite3
 import subprocess
@@ -3630,6 +3631,156 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 runner.DOCKER_CIRCUIT_BREAKER_THRESHOLD,
             )
 
+    def test_chown_volume_fixup_retries_transient_failure_with_dedicated_budget(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                case_id="chown-retry-test",
+                image="holon:test",
+                model="deepseek/deepseek-v4-flash",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=1,
+                keep=False,
+            )
+            chown_calls: list[dict[str, object]] = []
+
+            def fake_run(
+                args: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                if "chown -R" in " ".join(args):
+                    chown_calls.append(dict(kwargs))
+                    if len(chown_calls) == 1:
+                        raise subprocess.TimeoutExpired(
+                            args, runner.CHOWN_VOLUME_TIMEOUT_SECONDS
+                        )
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            stderr_buffer = io.StringIO()
+            with (
+                patch.object(runner, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stderr_buffer),
+            ):
+                harness.chown_volume_to_host("drill-volume")
+
+            self.assertEqual(len(chown_calls), 2)
+            for kwargs in chown_calls:
+                self.assertEqual(
+                    kwargs["timeout"], runner.CHOWN_VOLUME_TIMEOUT_SECONDS
+                )
+            self.assertIn("RETRY chown-retry-test", stderr_buffer.getvalue())
+            self.assertIn("timed out after", stderr_buffer.getvalue())
+            # A successful retry resets the control-plane breaker, and other
+            # control steps keep the default 30s budget (issue #5916 scope).
+            control_calls: list[dict[str, object]] = []
+
+            def control_run(
+                args: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                control_calls.append(dict(kwargs))
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with patch.object(runner, "run", side_effect=control_run):
+                harness.docker("network", "inspect", "drill-network", check=False)
+            self.assertEqual(
+                control_calls[0]["timeout"],
+                runner.DOCKER_CONTROL_TIMEOUT_SECONDS,
+            )
+
+    def test_chown_volume_fixup_failure_after_retry_preserves_both_attempts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                case_id="chown-retry-exhausted-test",
+                image="holon:test",
+                model="deepseek/deepseek-v4-flash",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=1,
+                keep=False,
+            )
+            chown_calls: list[dict[str, object]] = []
+
+            def fake_run(
+                args: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[str]:
+                if "chown -R" in " ".join(args):
+                    chown_calls.append(dict(kwargs))
+                    if len(chown_calls) == 1:
+                        raise subprocess.TimeoutExpired(
+                            args, runner.CHOWN_VOLUME_TIMEOUT_SECONDS
+                        )
+                    raise subprocess.CalledProcessError(
+                        1, args, output="", stderr="chown: volume busy"
+                    )
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with patch.object(runner, "run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError) as caught:
+                    harness.chown_volume_to_host("drill-volume")
+
+            self.assertEqual(
+                len(chown_calls), runner.CHOWN_VOLUME_RETRY_MAX_ATTEMPTS
+            )
+            message = str(caught.exception)
+            self.assertIn("volume chown fixup failed for drill-volume", message)
+            self.assertIn(
+                "attempt 1: timed out after "
+                f"{runner.CHOWN_VOLUME_TIMEOUT_SECONDS}s",
+                message,
+            )
+            self.assertIn("attempt 2: exit 1: chown: volume busy", message)
+            self.assertIsInstance(
+                caught.exception.__cause__, subprocess.CalledProcessError
+            )
+            # The exhausted retry clears the breaker counts it added, so the
+            # case failure path can still run docker cleanup steps.
+            with patch.object(
+                runner,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ) as command:
+                harness.docker("version")
+            self.assertEqual(command.call_count, 1)
+
+    def test_chown_volume_fixup_does_not_retry_open_circuit_breaker(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                case_id="chown-breaker-open-test",
+                image="holon:test",
+                model="deepseek/deepseek-v4-flash",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=1,
+                keep=False,
+            )
+            with patch.object(
+                runner,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["docker", "version"], 1),
+            ):
+                for _ in range(runner.DOCKER_CIRCUIT_BREAKER_THRESHOLD):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        harness.docker("version")
+            with patch.object(
+                runner,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ) as command:
+                with self.assertRaises(runner.DockerCircuitBreakerOpen):
+                    harness.chown_volume_to_host()
+            self.assertEqual(command.call_count, 0)
+
     def test_checkpoint_claims_are_shared_by_worker_copies(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             harness = runner.CaseHarness(
@@ -4243,12 +4394,12 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 },
                 control_token="stable-control-token",
             )
-            commands: list[tuple[str, ...]] = []
+            commands: list[tuple[tuple[str, ...], dict[str, object]]] = []
 
             def fake_docker(
-                *args: str, **_: object
+                *args: str, **kwargs: object
             ) -> subprocess.CompletedProcess[str]:
-                commands.append(args)
+                commands.append((args, kwargs))
                 if args[:2] == ("network", "inspect"):
                     return subprocess.CompletedProcess(["docker", *args], 1, "", "")
                 if args[:2] == ("port", "drill-container"):
@@ -4263,22 +4414,28 @@ class DockerE2ERunnerTests(unittest.TestCase):
             harness.wait_agent_idle = lambda: None
             harness.start()
 
-            chown_runs = [
-                command
-                for command in commands
-                if command[:4] == ("run", "--rm", "--user", "0:0")
-                and "chown -R" in " ".join(command)
+            chown_calls = [
+                (args, kwargs)
+                for args, kwargs in commands
+                if args[:4] == ("run", "--rm", "--user", "0:0")
+                and "chown -R" in " ".join(args)
             ]
-            self.assertEqual(len(chown_runs), 1)
+            self.assertEqual(len(chown_calls), 1)
             self.assertIn(
                 f"chown -R {runner.host_user_spec()} /var/lib/holon",
-                chown_runs[0],
+                chown_calls[0][0],
+            )
+            # The chown fixup runs on its own slow-volume budget (issue
+            # #5916); other docker control steps keep the 30s default.
+            self.assertEqual(
+                chown_calls[0][1].get("timeout"),
+                runner.CHOWN_VOLUME_TIMEOUT_SECONDS,
             )
             docker_run = next(
-                command
-                for command in commands
-                if command[0] == "run"
-                and "HOLON_DISABLE_PROVIDER_FALLBACK=false" in command
+                args
+                for args, _ in commands
+                if args[0] == "run"
+                and "HOLON_DISABLE_PROVIDER_FALLBACK=false" in args
             )
             self.assertEqual(harness.volume, "drill-volume")
             self.assertEqual(harness.network, "drill-network")
