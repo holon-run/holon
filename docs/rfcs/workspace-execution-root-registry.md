@@ -39,6 +39,12 @@ Keep three decisions separate:
 - **Access** comes from current grants and execution policy. A read-only
   sandbox stays read-only, including on ACP launch and resume. Intent cannot
   grant access, and a missing record never defaults to a write grant.
+  An agent with current workspace access may choose an existing worktree
+  subject to that policy and the usual root checks. A historical entry in
+  `authorized_agent_ids` is not an independent grant, a selection, proof of
+  use or ownership, or permission to dispose of the worktree. Reusing an
+  agent ID neither selects that worktree nor transfers the old agent's tasks,
+  executions or bindings.
 - **Projection** selects a canonical root or a particular worktree. Sharing
   a root does not authorize another workspace, principal or generation.
 - **Usage** reports who selected the root, which nonterminal tasks reference
@@ -94,6 +100,9 @@ The narrow AgentHome recovery below is not a retry of the failed command.
    temporarily; test safety with occupancy missing.
 2. #5842 recovers projections from durable selections and target probes.
    #5843 applies [incarnation-scoped handoff](./agent-deletion-lifecycle.md#workspace-handoff-without-occupancy).
+   Preserve the legacy list format. Check readers, including recovery, before
+   relying on retained entries being inert. An older reader that treats the
+   list as authority is not a compatible fallback for this behavior.
    Neither repair nor Stop (#5836) requires recreating occupancy.
 3. Only after both paths and Stop pass, #5844 removes writer exclusion and
    stops occupancy writes together. Expose `read` / `write` intent and an

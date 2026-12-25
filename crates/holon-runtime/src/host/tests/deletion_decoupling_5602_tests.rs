@@ -191,46 +191,46 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
             released_at: None,
         })?;
 
-    // 4. Occupancy-only root with worktree metadata missing -> retained as ownership_unproven
-    let occ_only_wt = dir.path().join("occ-only");
+    // 4. Legacy registrar without incarnation -> retained as ownership_unproven
+    //    (cannot claim by agent name alone; separate from historical authorized_agent_ids).
+    let legacy_reg_wt = dir.path().join("legacy-reg");
     git_in(
         &repo,
         &[
             "worktree",
             "add",
             "-b",
-            "occ-only-5602",
-            occ_only_wt.to_str().unwrap(),
+            "legacy-reg-5602",
+            legacy_reg_wt.to_str().unwrap(),
         ],
     );
-    let mut occ_only_root = register_deletion_worktree_fixture(&host, &child, &repo, &occ_only_wt);
-    occ_only_root.execution_root_id = "er-occ-only".into();
-    occ_only_root.worktree = None;
-    db.execution_root_entries().upsert(&occ_only_root)?;
-    db.workspace_occupancies()
-        .upsert(&WorkspaceOccupancyRecord {
-            occupancy_id: "occ-only-active".into(),
-            execution_root_id: "er-occ-only".into(),
-            workspace_id: occ_only_root.workspace_id.clone(),
-            holder_agent_id: agent.clone(),
-            access_mode: WorkspaceAccessMode::ExclusiveWrite,
-            acquired_at: Utc::now(),
-            released_at: None,
-        })?;
+    let mut legacy_reg_root =
+        register_deletion_worktree_fixture(&host, &child, &repo, &legacy_reg_wt);
+    legacy_reg_root.execution_root_id = "er-legacy-reg".into();
+    legacy_reg_root
+        .worktree
+        .as_mut()
+        .unwrap()
+        .registered_by_incarnation = None;
+    db.execution_root_entries().upsert(&legacy_reg_root)?;
 
-    // 5. Occupancy-only missing registration -> retained as registration_missing
-    db.workspace_occupancies()
-        .upsert(&WorkspaceOccupancyRecord {
-            occupancy_id: "occ-missing-reg".into(),
-            execution_root_id: "er-missing-reg".into(),
-            workspace_id: clean_root.workspace_id.clone(),
-            holder_agent_id: agent.clone(),
-            access_mode: WorkspaceAccessMode::ExclusiveWrite,
-            acquired_at: Utc::now(),
-            released_at: None,
-        })?;
+    // 5. Active workspace selection referencing a missing registration -> retained as registration_missing
+    let mut child_state = db.agent_states().latest(&agent)?.unwrap();
+    child_state.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
+        workspace_id: clean_root.workspace_id.clone(),
+        workspace_anchor: repo.clone(),
+        execution_root_id: "er-missing-reg".into(),
+        execution_root: dir.path().join("missing-reg"),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        cwd: dir.path().join("missing-reg"),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&child_state)?;
 
-    // 6. Row 1: Historical released occupancy BEFORE job.created_at (must be counted, NOT added as candidate, NOT rewritten)
+    // 6. Row 1: Historical released occupancy & stale occupancy rows — under #5843
+    //    policy v2, stale/released occupancies neither associate resources nor veto handoff.
     let hist_acquired = child.created_at + chrono::Duration::milliseconds(1);
     let hist_released = hist_acquired + chrono::Duration::milliseconds(5);
     db.workspace_occupancies()
@@ -251,8 +251,8 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
         .await?;
     let deletion_id = job.deletion_id.clone();
 
-    // 7. Row 1 negative check: released occupancy with released_at >= job.created_at
-    // MUST NOT be excluded solely because released_at is present!
+    // 7. Row 1 negative check (#5843): released occupancy with released_at >= job.created_at
+    //    no longer invents a `deletion_resources` association on policy v2!
     db.workspace_occupancies()
         .upsert(&WorkspaceOccupancyRecord {
             occupancy_id: "occ-released-after-admit".into(),
@@ -290,20 +290,20 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
         "peer occupancy must remain untouched"
     );
 
-    // Minimal handoff audit recorded skipped historical occupancy count = 1, policy_version = 2.
+    // Minimal handoff audit recorded policy_version = 2 and git_mutated = false.
     let audits = handoff_audit_payloads(db, &deletion_id);
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0]["policy_version"], 2);
-    assert_eq!(audits[0]["skipped_historical_occupancy_count"], 1);
     assert_eq!(audits[0]["git_mutated"], false);
 
-    // All 6 handed-off roots settle properly (er-hist-unrelated is NOT in deletion_resources!).
-    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 6).await;
+    // All 5 target-associated roots settle properly; historical occupancy rows are NOT associated.
+    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 5).await;
     let by_root: std::collections::BTreeMap<_, _> = settled
         .iter()
         .map(|r| (r.execution_root_id.as_str(), r))
         .collect();
     assert!(!by_root.contains_key("er-hist-unrelated"));
+    assert!(!by_root.contains_key("er-released-after-admit"));
     assert_eq!(by_root["er-clean"].status, "removed");
     assert!(!clean_wt.exists());
     assert_eq!(by_root["er-dirty"].status, "retained");
@@ -314,31 +314,27 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
     assert_eq!(by_root["er-shared"].status, "retained");
     assert_eq!(by_root["er-shared"].reason.as_deref(), Some("shared"));
     assert!(shared_wt.exists());
-    assert_eq!(by_root["er-occ-only"].status, "retained");
+    assert_eq!(by_root["er-legacy-reg"].status, "retained");
     assert_eq!(
-        by_root["er-occ-only"].reason.as_deref(),
+        by_root["er-legacy-reg"].reason.as_deref(),
         Some("ownership_unproven")
     );
-    assert!(!by_root["er-occ-only"].retryable);
+    assert!(!by_root["er-legacy-reg"].retryable);
     assert_eq!(
-        by_root["er-occ-only"].evidence_basis.as_deref(),
-        Some("occupancy_only_missing_worktree_metadata")
+        by_root["er-legacy-reg"].evidence_basis.as_deref(),
+        Some("missing_registrar_incarnation")
     );
-    assert!(occ_only_wt.exists());
+    assert!(legacy_reg_wt.exists());
     assert_eq!(by_root["er-missing-reg"].status, "retained");
     assert_eq!(
         by_root["er-missing-reg"].reason.as_deref(),
         Some("registration_missing")
     );
     assert!(!by_root["er-missing-reg"].retryable);
-    assert_eq!(by_root["er-released-after-admit"].status, "retained");
-    assert_eq!(
-        by_root["er-released-after-admit"].reason.as_deref(),
-        Some("registration_missing")
-    );
 
-    // === Part B: Row 3 — Indistinguishable holder / single-sided released_at mismatch &
-    // unproven active occupancy & bare conflict-retention row non-widening ===
+    // === Part B: Row 3 — Legacy v1 occupancy mismatch still parks, while v2
+    //     fails closed on undecodable target `agent_states`, and bare
+    //     conflict-retention row never widens admission ===
     let blocked_mismatch = retained_cleanup_fixture(&host, "mismatch-occ-5602");
     let now_occ = Utc::now();
     let mismatch_occ = WorkspaceOccupancyRecord {
@@ -369,6 +365,13 @@ async fn decision_table_rows_occupancy_only_and_mixed_samples() -> Result<()> {
     let (_, mismatch_job, _) = host
         .begin_public_agent_deletion(&blocked_mismatch.agent_id, false, "operator")
         .await?;
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+            [&mismatch_job.deletion_id],
+        )?;
+        Ok(())
+    })?;
     let _ = host.execute_deletion_job(mismatch_job).await;
     let (_, parked_inv) = host.operator_agent_deletion_status(&blocked_mismatch.agent_id)?;
     let parked_inv = parked_inv.unwrap();
@@ -555,45 +558,32 @@ async fn handoff_write_failure_injection_and_crash_recovery_both_sides_of_commit
         "post-commit recovery must not duplicate deletion_resources"
     );
 
-    // Post-commit contradiction check: if handed_off_at is set AND a live active occupancy
-    // contradicts it, recovery parks in NeedsAttention instead of silently continuing!
+    // Post-commit contradiction check: if handed_off_at is set AND live effective
+    // workspace grants (`attached_workspaces`) contradict it, recovery parks in
+    // NeedsAttention instead of silently continuing!
     // (Raw SQL simulates drift bypassing normal runtime admission fence.)
-    let contradiction_occ = WorkspaceOccupancyRecord {
-        occupancy_id: "occ-contradiction".into(),
-        execution_root_id: "er-crash-wt".into(),
-        workspace_id: root.workspace_id.clone(),
-        holder_agent_id: agent.clone(),
-        access_mode: WorkspaceAccessMode::ExclusiveWrite,
-        acquired_at: Utc::now(),
-        released_at: None,
-    };
+    let mut drifted = db2.agent_states().latest(&agent)?.unwrap();
+    let clean_payload = serde_json::to_string(&drifted)?;
+    drifted.attached_workspaces.push(root.workspace_id.clone());
+    let drifted_payload = serde_json::to_string(&drifted)?;
     db2.transaction(|tx| {
         tx.execute(
-            "INSERT INTO workspace_occupancies
-             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', ?5, NULL, ?6)",
-            rusqlite::params![
-                contradiction_occ.occupancy_id,
-                contradiction_occ.execution_root_id,
-                contradiction_occ.workspace_id,
-                contradiction_occ.holder_agent_id,
-                contradiction_occ.acquired_at.to_rfc3339(),
-                serde_json::to_string(&contradiction_occ)?,
-            ],
+            "UPDATE agent_states SET payload_json = ?2 WHERE agent_id = ?1",
+            rusqlite::params![&agent, &drifted_payload],
         )?;
         Ok(())
     })?;
     let contradiction_err = handoff::transfer_fixture(db2, &post_commit_job)
-        .expect_err("marker vs active occupancy contradiction must fail");
+        .expect_err("marker vs active attached_workspaces contradiction must fail");
     assert!(
         crate::types::deletion_failure::is_ownership_unresolved(&contradiction_err),
         "{contradiction_err:#}"
     );
-    // Clean up the injected contradiction row and test downstream phase failure:
+    // Clean up the injected contradiction and test downstream phase failure:
     db2.transaction(|tx| {
         tx.execute(
-            "DELETE FROM workspace_occupancies WHERE occupancy_id = 'occ-contradiction'",
-            [],
+            "UPDATE agent_states SET payload_json = ?2 WHERE agent_id = ?1",
+            rusqlite::params![&agent, &clean_payload],
         )?;
         Ok(())
     })?;

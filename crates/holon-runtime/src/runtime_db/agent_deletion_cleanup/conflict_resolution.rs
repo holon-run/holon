@@ -298,6 +298,10 @@ impl RuntimeHost {
                 .collect();
             let pending_isolation = BTreeSet::from([execution_root_id.to_owned()]);
 
+            let policy_version = policy_tx(tx, &current_job)?
+                .map(|p| p.policy_version)
+                .unwrap_or(CURRENT_DELETION_HANDOFF_POLICY_VERSION);
+
             // Validate full handoff isolating previously approved roots plus this
             // root. Non-resolvable blockers (undecodable rows, occupancy
             // conflicts, unproven occupancy incarnations, drifted prior receipts)
@@ -307,6 +311,7 @@ impl RuntimeHost {
                 tx,
                 &current_identity,
                 &current_job,
+                policy_version,
                 &prior_approved,
                 &pending_isolation,
             )
@@ -585,12 +590,19 @@ impl RuntimeHost {
             );
             assert_execution_settled_tx(tx, agent)?;
 
-            // Run full new-rule handoff preflight with no conflict isolation or
-            // exemptions. Any real occupancy mismatch, undecodable payload,
-            // unproven active occupancy, or root conflict rejects here and
-            // leaves the original job parked untouched.
+            // Run full target-scoped handoff preflight with no conflict isolation
+            // or exemptions. Any real root conflict, undecodable target evidence,
+            // or (for v1) real occupancy mismatch rejects here and leaves the
+            // original job parked untouched.
             let empty_pending = BTreeSet::new();
-            let plan = plan_handoff_tx(tx, &current_identity, &current_job, &[], &empty_pending)
+            let plan = plan_handoff_tx(
+                tx,
+                &current_identity,
+                &current_job,
+                policy.policy_version,
+                &[],
+                &empty_pending,
+            )
                 .map_err(|error| {
                     let detail = deletion_failure_message(&error);
                     anyhow::anyhow!(
@@ -600,19 +612,21 @@ impl RuntimeHost {
                     )
                 })?;
 
-            // For #5597 occupancy classes (and drift re-parks originating from
-            // them), positively reconstruct the legacy released_at format
+            // For legacy v1 #5597 occupancy classes (and drift re-parks originating
+            // from them), positively reconstruct the legacy released_at format
             // false-positive from persisted occupancy evidence; never rely on
-            // last_error alone. For #5836 `execution_exit_unknown` stops (where
-            // live execution exit has now been confirmed above), no legacy
-            // occupancy row is required.
-            let requires_legacy_occupancy_reconstruction = is_legacy_retry_exhausted_class
-                || is_marked_occupancy_conflict_class
-                || (is_reverify_drift_repark_class
-                    && current_job
-                        .workspace_reverify
-                        .as_ref()
-                        .is_some_and(|r| !r.legacy_occupancy_ids.is_empty()));
+            // last_error alone. Under policy v2 (#5843), jobs blocked solely by
+            // old occupancy or #5836 `execution_exit_unknown` may proceed once
+            // target exit, settlement, and effective revocation preflight pass.
+            let requires_legacy_occupancy_reconstruction =
+                policy.policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                    && (is_legacy_retry_exhausted_class
+                        || is_marked_occupancy_conflict_class
+                        || (is_reverify_drift_repark_class
+                            && current_job
+                                .workspace_reverify
+                                .as_ref()
+                                .is_some_and(|r| !r.legacy_occupancy_ids.is_empty())));
             if requires_legacy_occupancy_reconstruction {
                 ensure!(
                     !plan.legacy_released_at_occupancy_ids.is_empty(),
@@ -1032,7 +1046,37 @@ impl RuntimeHost {
                 ));
             }
             let empty_pending = BTreeSet::new();
-            let plan = match plan_handoff_tx(&tx, &current_identity, &job, &[], &empty_pending) {
+            if policy.policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION {
+                if let Ok(v1_plan) = plan_handoff_tx(
+                    &tx,
+                    &current_identity,
+                    &job,
+                    LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+                    &[],
+                    &empty_pending,
+                ) {
+                    if is_reverify_5597_recovery_candidate(&job, &v1_plan) {
+                        return Ok(reject(
+                            "use_reverify_workspace_5597",
+                            format!(
+                                "policy migration refused for job {deletion_id}: job belongs to the #5597 legacy released_at occupancy recovery flow and must not bypass reverify-workspace"
+                            ),
+                            vec!["independent_5597_reverify_flow_required".into()],
+                            vec![format!(
+                                "holon agent delete {agent} --resolve reverify-workspace --expected-incarnation {incarnation} --deletion-id {deletion_id}"
+                            )],
+                        ));
+                    }
+                }
+            }
+            let plan = match plan_handoff_tx(
+                &tx,
+                &current_identity,
+                &job,
+                target_policy_version,
+                &[],
+                &empty_pending,
+            ) {
                 Ok(plan) => plan,
                 Err(error) => {
                     let detail = deletion_failure_message(&error);
@@ -1049,18 +1093,6 @@ impl RuntimeHost {
                     ));
                 }
             };
-            if is_reverify_5597_recovery_candidate(&job, &plan) {
-                return Ok(reject(
-                    "use_reverify_workspace_5597",
-                    format!(
-                        "policy migration refused for job {deletion_id}: job belongs to the #5597 legacy released_at occupancy recovery flow and must not bypass reverify-workspace"
-                    ),
-                    vec!["independent_5597_reverify_flow_required".into()],
-                    vec![format!(
-                        "holon agent delete {agent} --resolve reverify-workspace --expected-incarnation {incarnation} --deletion-id {deletion_id}"
-                    )],
-                ));
-            }
             let effective_from_version = if is_migration_drift_repark {
                 LEGACY_DELETION_HANDOFF_POLICY_VERSION
             } else {
@@ -1226,7 +1258,30 @@ impl RuntimeHost {
             assert_execution_settled_tx(tx, agent)?;
 
             let empty_pending = BTreeSet::new();
-            let plan = plan_handoff_tx(tx, &current_identity, &current_job, &[], &empty_pending)
+            if policy.policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION {
+                if let Ok(v1_plan) = plan_handoff_tx(
+                    tx,
+                    &current_identity,
+                    &current_job,
+                    LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+                    &[],
+                    &empty_pending,
+                ) {
+                    ensure!(
+                        !is_reverify_5597_recovery_candidate(&current_job, &v1_plan),
+                        "use_reverify_workspace_5597: job {} belongs to the #5597 legacy released_at recovery flow; use reverify-workspace instead of policy migration",
+                        current_job.deletion_id
+                    );
+                }
+            }
+            let plan = plan_handoff_tx(
+                tx,
+                &current_identity,
+                &current_job,
+                target_policy_version,
+                &[],
+                &empty_pending,
+            )
                 .map_err(|error| {
                     let detail = deletion_failure_message(&error);
                     anyhow::anyhow!(
@@ -1234,11 +1289,6 @@ impl RuntimeHost {
                         current_job.deletion_id
                     )
                 })?;
-            ensure!(
-                !is_reverify_5597_recovery_candidate(&current_job, &plan),
-                "use_reverify_workspace_5597: job {} belongs to the #5597 legacy released_at recovery flow; use reverify-workspace instead of policy migration",
-                current_job.deletion_id
-            );
 
             let stop = current_job.updated_at;
             let live_digest = policy_migration_evidence_digest(

@@ -1408,15 +1408,41 @@ pub(crate) fn assert_execution_settled_tx(tx: &Transaction<'_>, agent_id: &str) 
 }
 
 pub(crate) fn assert_no_live_resources_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    let v2_handed_off: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM deletion_handoffs h
+            JOIN agent_identities i
+              ON i.agent_id = h.agent_id
+             AND h.incarnation = COALESCE(json_extract(i.payload_json, '$.incarnation'), 1)
+            WHERE h.agent_id = ?1
+              AND h.policy_version >= 2
+              AND h.handed_off_at IS NOT NULL
+        )",
+        [agent_id],
+        |row| row.get(0),
+    )?;
     for sql in [
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_agent_id = ?1 AND status IN ('queued','running','cancelling'))",
         "SELECT EXISTS(SELECT 1 FROM work_items WHERE agent_id = ?1 AND state != 'completed')",
         "SELECT EXISTS(SELECT 1 FROM timers WHERE agent_id = ?1 AND status IN ('active','paused'))",
         "SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE agent_id = ?1 AND status IN ('active','triggered'))",
-        "SELECT EXISTS(SELECT 1 FROM workspace_occupancies WHERE holder_agent_id = ?1 AND released_at IS NULL)",
         "SELECT EXISTS(SELECT 1 FROM agent_message_deliveries WHERE target_agent_id = ?1 AND state IN ('queued','dispatched'))",
     ] {
         ensure!(!exists(tx, sql, agent_id)?, "deletion still has live resources");
+    }
+    // Legacy v1 / unversioned deletions still require `workspace_occupancies` to
+    // be released before private-history purge. Under #5843 policy v2, stale or
+    // mismatched occupancy rows are neither an entitlement nor a veto once
+    // Workspace handoff has proven effective revocation (`handed_off_at IS NOT NULL`).
+    if !v2_handed_off {
+        ensure!(
+            !exists(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM workspace_occupancies WHERE holder_agent_id = ?1 AND released_at IS NULL)",
+                agent_id
+            )?,
+            "deletion still has live resources"
+        );
     }
     Ok(())
 }

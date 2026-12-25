@@ -158,13 +158,19 @@ requests interruption. Report unconfirmed exits separately. A stopped
 schedule, cleared binding or missing directory is never proof of exit.
 
 For deletion, start from the original job and target incarnation. Resolve
-current bindings, grants (including passive access), task and execution
-references, and owned or already handed-off resources by target. Verify that
-all access paths are covered. An unrelated malformed historical row must
-not fail the job. A missing lookup is not proof of no grants: if a complete
-target lookup cannot be established, stop at the revocation boundary rather
-than skipping an authority source. Do not decode every agent's root and
-occupancy history on the normal path.
+current bindings, effective workspace grants (even without a selection),
+task and execution references, and owned or already handed-off resources by
+target. Verify every effective access path. A missing lookup is not proof of
+no grants. An unrelated malformed historical row must not fail the job.
+
+Do not scan root or occupancy history or build a reverse index to erase a
+name from `authorized_agent_ids`. A list-only match may remain after handoff;
+it cannot associate a resource with the job or give a successor access.
+Check registrar and incarnation evidence separately. A name alone cannot
+transfer ownership or disposal rights. Retain resources when ownership is
+unclear. If an effective authority source cannot be checked by target, stop
+at the revocation boundary rather than treating an incomplete lookup as
+success.
 
 1. Fence admissions and verify settlement. If exit, revocation or protection
    against same-ID inheritance cannot be established, park the original job

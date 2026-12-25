@@ -2108,6 +2108,12 @@ async fn force_delete_joint_workspace_handoff_5574_unrelated_and_conflict_recove
                 serde_json::to_string(&conflict_entry)?,
             ],
         )?;
+        let mut state = db
+            .agent_states()
+            .latest(&conflict_child.agent_id)?
+            .unwrap_or_else(|| crate::types::AgentState::new(conflict_child.agent_id.clone()));
+        state.attached_workspaces.push("ws-assoc".into());
+        crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)?;
         Ok(())
     })
     .unwrap();

@@ -762,7 +762,22 @@ fn workspace_handoff_unsettled_tx(
     if let Some((row_agent, row_incarnation, handed_off_at)) = handoff_row {
         let matches_identity = row_agent == identity.agent_id
             && u64::try_from(row_incarnation).ok() == Some(identity.incarnation);
-        return Ok(!matches_identity || handed_off_at.is_none());
+        if !matches_identity || handed_off_at.is_none() {
+            return Ok(true);
+        }
+        // Reuse an existing handoff only after verifying effective revocation (#5843).
+        if matches!(
+            identity.status,
+            AgentRegistryStatus::Deleting | AgentRegistryStatus::Deleted
+        ) && !same_incarnation_purged
+        {
+            let revoked =
+                super::agent_deletion_cleanup::handoff::verify_existing_handoff_revoked_tx(
+                    tx, identity, job,
+                )?;
+            return Ok(!revoked);
+        }
+        return Ok(false);
     }
     if job.phase > AgentDeletionPhase::Workspace || same_incarnation_purged {
         // Unversioned job past Workspace (or with a current same-incarnation

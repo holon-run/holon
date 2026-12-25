@@ -2292,9 +2292,10 @@ impl RuntimeHost {
                 self.deletion_runtime_absent(&agent_id).await,
                 "agent exit not confirmed"
             );
-            match crate::runtime_db::agent_deletion_cleanup::handoff::transfer(
+            match crate::runtime_db::agent_deletion_cleanup::handoff::transfer_with_live_executions(
                 self.runtime_db(),
                 job,
+                &live_executions,
             )? {
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Completed {
                     foreign_workspace,
