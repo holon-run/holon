@@ -3923,6 +3923,59 @@
     "aliases": []
   },
   {
+    "path": "inbox.follow",
+    "positionals": [
+      {
+        "name": "connector",
+        "value_name": "CONNECTOR",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "template",
+        "value_name": "TEMPLATE",
+        "index": null,
+        "required": false
+      },
+      {
+        "name": "target",
+        "value_name": "TARGET",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "dry-run",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "list",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "inbox.follow-pr",
     "positionals": [
       {

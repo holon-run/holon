@@ -523,6 +523,36 @@ wake path. None of these transitions acknowledges the entries.
 
 ## CLI, HTTP, and MCP Plugin Contracts
 
+### Connector follow templates (v1)
+
+`holon inbox follow <connector> --list` calls the optional read-only MCP
+tool `follow_list` with `{}`. Its structured result is
+`{"version":1,"templates":[{"name":"pr","target":"OWNER/REPO#NUMBER"}]}`.
+`holon inbox follow <connector> pr org/repo#42 [--dry-run]` calls
+`follow_expand` with `{"template":"pr","target":"org/repo#42"}`. These are
+ordinary connector tools, not new privileged RPCs. They must be pure:
+no upstream writes, subscription changes, or host state access.
+
+Example `structuredContent` (not a text response):
+
+```json
+{"version":1,"subscriptions":[
+  {"event_name":"forge.pr.activity","arguments":{"repo":"org/repo","number":42},
+   "delivery":"poll","policy":"coalesced","retire_on_terminal":true,
+   "quiet_window_ms":60000,"max_hold_ms":180000}
+]}
+```
+
+The CLI accepts 1–16 distinct event/argument pairs, object arguments,
+`poll` or `stream`, `quiet` or `coalesced`, and optional windows
+`0 <= quiet <= hold <= 86400000` ms (default zero). Plans cannot select
+another connector, agent, credentials, or tools. Preview checks shape,
+event grants and existing subscriptions, not upstream availability or
+event-schema validity. The ordinary subscription API remains authoritative
+at apply time. A failed add triggers best-effort removal only of bindings
+confirmed newly created; resumed bindings are not rolled back. Re-run to
+reconcile. `follow-pr` retains its built-in GitHub plan for older plugins.
+
 ### 1. `holon inbox` CLI Surface
 
 These commands return machine-readable JSON and follow the

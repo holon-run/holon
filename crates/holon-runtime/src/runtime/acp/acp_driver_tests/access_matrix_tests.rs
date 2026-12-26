@@ -143,7 +143,11 @@ async fn acp_access_matrix_launch_and_resume_sandbox_and_permission_gate() {
     for (case, profile_name, override_sb, access_mode, expected_sb, expected_effective) in
         sandbox_matrix
     {
-        let resolved_sb = resolve_acp_sandbox_mode(profile_name, override_sb, access_mode);
+        let policy = holon_acp::AcpHarnessRegistry::with_builtin_profiles()
+            .get(profile_name)
+            .map(|spec| spec.policy)
+            .unwrap_or_default();
+        let resolved_sb = resolve_acp_sandbox_mode(policy, override_sb, access_mode);
         assert_eq!(resolved_sb, expected_sb, "case={case}: sandbox mismatch");
         let exec = execution_with_access(root, access_mode);
         let effective = effective_acp_workspace_access(&exec, resolved_sb);

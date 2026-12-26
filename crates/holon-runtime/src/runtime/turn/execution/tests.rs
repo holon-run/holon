@@ -2640,6 +2640,626 @@ async fn pre_send_compaction_isolates_temporary_tail_cap_preserves_reactive_cap_
 }
 
 #[tokio::test]
+async fn pre_send_soft_trigger_stops_after_stage1_preserving_saturated_epoch_and_hard_bounds() {
+    use super::super::input_budget::PreSendInputBudgetEvaluation;
+    use super::{
+        build_continuation_request, build_provider_prompt_frame,
+        prepare_pre_send_continuation_compaction, LoopControlOptions,
+    };
+    use crate::model_catalog::ModelRuntimeOverride;
+    use crate::provider::{
+        AgentProvider, ContinuationScopeId, ModelBlock, ModelToolCallKind, ProviderInputTokenCount,
+        ProviderInputTokenCountOutcome, ProviderInputTokenCountSource, ProviderSessionId,
+        ProviderTurnRequest, ProviderTurnResponse,
+    };
+    use crate::runtime::RuntimeHandle;
+    use crate::tool::names;
+    use crate::types::{AuthorityClass, TurnTerminalKind};
+    use async_trait::async_trait;
+    use holon_context::turn_local_projection::{
+        build_turn_local_projection_with_hysteresis, ActiveCompactionCut, ProjectionInputEstimate,
+        TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::sync::Mutex;
+
+    let session_id = ProviderSessionId::from_runtime_identity("presend-5959", "default", 1);
+    let inference_time = "Current time: 2026-12-26T16:00:00Z (UTC)";
+    let effective_prompt_budget = 57_344usize;
+    let effective_trigger_budget = 44_000usize;
+    let keep_recent_budget = 16_720usize;
+    let default_tool_budget = 2_500usize;
+
+    // Build a high-baseline (41,250 estimated baseline tokens) prompt saturating the 44k soft line
+    // (`43,744 - 41,250 = 2,494 <= 13,344 / 3 = 4,448`) while leaving ~15.8k headroom below 57,088.
+    let mut high_baseline_prompt = test_effective_prompt();
+    high_baseline_prompt.rendered.rendered_system_prompt =
+        "high-baseline-system-segment ".repeat(5_500);
+    let tools = Vec::new();
+
+    // 1a & 1c: High-baseline saturated soft line with 2 completed rounds:
+    //   - When `/tokenize` reports 47,099 (> 44,000 soft trigger, <= 57,088 hard safety bound,
+    //     `!output_headroom_insufficient`), Stage 1 suppresses the saturated soft line and
+    //     `prepare_pre_send_continuation_compaction` MUST return `None` (never escalating to Stage 2).
+    //   - When `/tokenize` reports 57,200 (still <= 57,344 so `!output_headroom_insufficient`,
+    //     but > 57,088 projection hard safety bound so `!fits_hard_bounds`), Stage 1 itself MUST
+    //     catch the hard-bound breach and fold older rounds cleanly.
+    {
+        let rounds = vec![
+            tool_round_with_output_ref(1, 40, 320),
+            tool_round_with_output_ref(2, 40, 320),
+        ];
+        let frame = build_provider_prompt_frame(&high_baseline_prompt);
+        let mut initial_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(initial_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: Some(effective_prompt_budget),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: None,
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &TurnLocalCompactionConstraints::default(),
+                &mut initial_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("high-baseline initial projection must succeed");
+        };
+        assert!(
+            initial_proj.compaction.is_none() && initial_cut.cut_round == 0,
+            "initial projection must suppress saturated soft line while hard bounds hold"
+        );
+        let initial_req = build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            frame,
+            initial_proj.conversation,
+            tools.clone(),
+            None,
+        );
+        let initial_est = ProjectionInputEstimate::new(
+            &initial_req.prompt_frame,
+            &initial_req.conversation,
+            &initial_req.tools,
+        );
+
+        // Safe count (47,099): exceeds 44k soft trigger, fits hard safety bound -> None!
+        let safe_count = ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+            input_tokens: 47_099,
+            source: ProviderInputTokenCountSource::LlamaCppTokenize,
+            template_applied: true,
+        });
+        let safe_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            effective_trigger_budget,
+            initial_est.original_tokens,
+            initial_est.estimate(None).0,
+            "unknown_tokenizer_text_margin",
+            None,
+            &safe_count,
+        );
+        assert!(safe_eval.exceeds_compaction_trigger);
+        assert!(!safe_eval.output_headroom_insufficient);
+        let none_outcome = prepare_pre_send_continuation_compaction(
+            "default",
+            &high_baseline_prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &safe_eval,
+        );
+        assert!(
+            none_outcome.is_none(),
+            "saturated soft-trigger check within hard bounds must not fall through to Stage 2 tail=1"
+        );
+
+        // Near-ceiling count (57,200 <= 57,344): `!output_headroom_insufficient`, yet exceeds
+        // projection's 256-token safety margin (57,088) -> Stage 1 MUST fold older rounds!
+        let margin_breach_count =
+            ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+                input_tokens: 57_200,
+                source: ProviderInputTokenCountSource::LlamaCppTokenize,
+                template_applied: true,
+            });
+        let margin_breach_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            effective_trigger_budget,
+            initial_est.original_tokens,
+            initial_est.estimate(None).0,
+            "unknown_tokenizer_text_margin",
+            None,
+            &margin_breach_count,
+        );
+        assert!(!margin_breach_eval.output_headroom_insufficient);
+        let stage1_hard_fold = prepare_pre_send_continuation_compaction(
+            "default",
+            &high_baseline_prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &margin_breach_eval,
+        )
+        .expect("Stage 1 must still compact when /tokenize breaches projection hard safety margin");
+        let stats = stage1_hard_fold
+            .projection_compaction
+            .as_ref()
+            .expect("Stage 1 must emit compaction stats");
+        assert_eq!(stats.trigger_reason, "estimated_tokens_exceeded_trigger");
+        assert!(stage1_hard_fold.cut_advanced);
+    }
+
+    // 1b: Ordinary (non-saturated) soft trigger (~12k baseline, initial < 44k, /tokenize = 47,500):
+    //     Stage 1 must still compact via normal hysteresis (`estimated_tokens_exceeded_trigger`).
+    {
+        let mut normal_prompt = test_effective_prompt();
+        normal_prompt.rendered.rendered_system_prompt =
+            "normal-baseline-system-segment ".repeat(1_500);
+        let rounds = vec![
+            tool_round_with_output_ref(1, 40, 350),
+            tool_round_with_output_ref(2, 40, 350),
+            tool_round_with_output_ref(3, 40, 350),
+        ];
+        let frame = build_provider_prompt_frame(&normal_prompt);
+        let mut initial_cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(initial_proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: default_tool_budget,
+                    output_headroom_input_ceiling: Some(effective_prompt_budget),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: None,
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &TurnLocalCompactionConstraints::default(),
+                &mut initial_cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("normal baseline initial projection must succeed");
+        };
+        assert!(initial_proj.compaction.is_none());
+        let initial_req = build_continuation_request(
+            ContinuationScopeId::new("default"),
+            Some(session_id.clone()),
+            frame,
+            initial_proj.conversation,
+            tools.clone(),
+            None,
+        );
+        let initial_est = ProjectionInputEstimate::new(
+            &initial_req.prompt_frame,
+            &initial_req.conversation,
+            &initial_req.tools,
+        );
+        let soft_count = ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+            input_tokens: 47_500,
+            source: ProviderInputTokenCountSource::LlamaCppTokenize,
+            template_applied: true,
+        });
+        let soft_eval = PreSendInputBudgetEvaluation::evaluate(
+            Some(65_536),
+            8_192,
+            effective_trigger_budget,
+            initial_est.original_tokens,
+            initial_est.estimate(None).0,
+            "unknown_tokenizer_text_margin",
+            None,
+            &soft_count,
+        );
+        assert!(soft_eval.exceeds_compaction_trigger && !soft_eval.output_headroom_insufficient);
+        let soft_compacted = prepare_pre_send_continuation_compaction(
+            "default",
+            &normal_prompt,
+            &rounds,
+            &tools,
+            None,
+            &session_id,
+            None,
+            inference_time,
+            effective_prompt_budget,
+            effective_trigger_budget,
+            keep_recent_budget,
+            default_tool_budget,
+            &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
+            initial_est,
+            &soft_eval,
+        )
+        .expect("ordinary non-saturated soft trigger must still compact in Stage 1");
+        assert_eq!(
+            soft_compacted
+                .projection_compaction
+                .as_ref()
+                .unwrap()
+                .trigger_reason,
+            "estimated_tokens_exceeded_trigger"
+        );
+    }
+
+    // 1d: Active-tail tool-output watermark (`tool_output_budget_exceeded`) on high-baseline
+    //     saturated soft line still triggers normally when active-tail tool outputs exceed
+    //     `default_active_tail_tool_output_trigger(43_744, 500) = 8_000` while total tokens
+    //     (~49,800) stay well below the `57,088` hard bound (`!prompt_triggered`).
+    {
+        let tool_heavy_rounds = (1..=30)
+            .map(|r| tool_round_with_output_ref(r, 40, 80))
+            .collect::<Vec<_>>();
+        let frame = build_provider_prompt_frame(&high_baseline_prompt);
+        let mut cut = ActiveCompactionCut::default();
+        let TurnLocalProjectionOutcome::Projection(proj) =
+            build_turn_local_projection_with_hysteresis(
+                &frame,
+                &tool_heavy_rounds,
+                &tools,
+                TurnLocalProjectionOptions {
+                    request_prompt_budget: effective_prompt_budget,
+                    compaction_trigger_budget: effective_trigger_budget,
+                    keep_recent_budget,
+                    tool_output_budget: 700,
+                    output_headroom_input_ceiling: Some(effective_prompt_budget),
+                    calibrated_positive_delta_tokens: 0,
+                    active_tail_tool_output_trigger: None,
+                    remote_window_effective_tokens: None,
+                },
+                None,
+                Some(inference_time),
+                &TurnLocalCompactionConstraints::default(),
+                &mut cut,
+                |est, _| est.original_tokens,
+            )
+        else {
+            panic!("tool-heavy projection must succeed");
+        };
+        let stats = proj
+            .compaction
+            .expect("active-tail tool watermark must still trigger");
+        assert_eq!(stats.trigger_reason, "tool_output_budget_exceeded");
+        assert!(proj.cut_advanced && cut.cut_round > 0);
+    }
+
+    // 2: End-to-end 6-round `run_agent_loop` trajectory on 65,536-window / 8,192-output:
+    //    - R1..R4: counted tokens 43,531 -> 45,100 -> 47,099 -> 49,100 (> 44k soft line, within
+    //      hard safety bound): zero compactions (`epoch = 0`), exact tail grows (0 -> 1 -> 2 -> 3
+    //      completed tool rounds), `count_request_input_tokens` called ONCE per round (no re-count),
+    //      and `previous_actual_input` calibration is active on R2..R4.
+    //    - R5: counted tokens reach 56,100 (within 57,344 raw ceiling, breaching 55,296 hard safety
+    //      bound) on the uncompacted candidate, then 45,600 after Stage-1 compaction: compacts ONCE
+    //      (`epoch = 1`, `trigger_reason = "estimated_tokens_exceeded_trigger"`, 2 count calls).
+    //    - R6 (in `epoch = 1`): `frozen_recap` and `epoch = 1` stay byte-frozen, exact tail grows
+    //      by +1 round inside `epoch = 1`, `previous_actual_input` calibration is active for `epoch = 1`,
+    //      and `count_request_input_tokens` is called ONCE.
+    {
+        struct Trajectory5959Provider {
+            dispatched: AtomicUsize,
+            count_calls_per_round: Mutex<Vec<usize>>,
+            requests: Mutex<Vec<ProviderTurnRequest>>,
+        }
+
+        impl Trajectory5959Provider {
+            fn tool_result_rounds(req: &ProviderTurnRequest) -> usize {
+                req.conversation
+                    .iter()
+                    .filter(|m| {
+                        matches!(
+                            m,
+                            holon_provider::provider::ConversationMessage::UserToolResults(_)
+                        )
+                    })
+                    .count()
+            }
+
+            fn recap_text(req: &ProviderTurnRequest) -> Option<String> {
+                req.conversation.iter().find_map(|m| match m {
+                    holon_provider::provider::ConversationMessage::UserText(text)
+                        if text.contains("Turn-local recap for older completed rounds") =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+            }
+
+            fn counted_tokens_for(req: &ProviderTurnRequest) -> usize {
+                let tail_rounds = Self::tool_result_rounds(req);
+                let has_recap = Self::recap_text(req).is_some();
+                match (has_recap, tail_rounds) {
+                    (false, 0) => 43_531, // R1
+                    (false, 1) => 45_100, // R2
+                    (false, 2) => 47_099, // R3
+                    (false, 3) => 49_100, // R4
+                    (false, 4) => 57_200, // R5 initial (<= 57,344, breaches 57,088 hard safety bound)
+                    (true, 1) => 45_400,  // R5 post-Stage-1 compacted
+                    (true, 2) => 47_300,  // R6 (tail grows to 2 inside frozen epoch=1)
+                    (true, 3) => 49_200,  // in case Stage 1 retained 2 tail rounds on R5 -> 3 on R6
+                    (has_r, n) => 45_000 + usize::from(has_r) * 400 + n * 1_800,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl AgentProvider for Trajectory5959Provider {
+            async fn count_request_input_tokens(
+                &self,
+                request: &ProviderTurnRequest,
+            ) -> ProviderInputTokenCountOutcome {
+                let round_idx = self.dispatched.load(Ordering::SeqCst);
+                let mut counts = self.count_calls_per_round.lock().await;
+                if counts.len() <= round_idx {
+                    counts.resize(round_idx + 1, 0);
+                }
+                counts[round_idx] += 1;
+                ProviderInputTokenCountOutcome::counted(ProviderInputTokenCount {
+                    input_tokens: Self::counted_tokens_for(request),
+                    source: ProviderInputTokenCountSource::LlamaCppTokenize,
+                    template_applied: true,
+                })
+            }
+
+            async fn complete_turn(
+                &self,
+                request: ProviderTurnRequest,
+            ) -> anyhow::Result<ProviderTurnResponse> {
+                let actual = Self::counted_tokens_for(&request);
+                self.requests.lock().await.push(request);
+                let call = self.dispatched.fetch_add(1, Ordering::SeqCst) + 1;
+                if call < 6 {
+                    Ok(ProviderTurnResponse {
+                        normalized_token_usage: Some(
+                            holon_provider::provider::AttemptTokenUsage::from_inclusive_input(
+                                actual as u64,
+                                0,
+                                0,
+                                96,
+                                None,
+                            ),
+                        ),
+                        blocks: vec![
+                            ModelBlock::Text {
+                                text: format!("step {call} progress {}", "detail ".repeat(450)),
+                            },
+                            ModelBlock::ToolUse {
+                                id: format!("call_{call}"),
+                                name: names::MEMORY_SEARCH.into(),
+                                input: serde_json::json!({ "query": format!("triage step {call}") }),
+                                kind: ModelToolCallKind::Function,
+                                provider_data: None,
+                            },
+                        ],
+                        stop_reason: Some("tool_calls".into()),
+                        input_tokens: actual as u64,
+                        output_tokens: 96,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    })
+                } else {
+                    Ok(ProviderTurnResponse {
+                        normalized_token_usage: Some(
+                            holon_provider::provider::AttemptTokenUsage::from_inclusive_input(
+                                actual as u64,
+                                0,
+                                0,
+                                48,
+                                None,
+                            ),
+                        ),
+                        blocks: vec![ModelBlock::Text {
+                            text: "Triage completed cleanly.".into(),
+                        }],
+                        stop_reason: Some("stop".into()),
+                        input_tokens: actual as u64,
+                        output_tokens: 48,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    })
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(Trajectory5959Provider {
+            dispatched: AtomicUsize::new(0),
+            count_calls_per_round: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            ws.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider.clone(),
+            "default".into(),
+            crate::context::ContextConfig {
+                prompt_budget_estimated_tokens: 62_000,
+                compaction_trigger_estimated_tokens: 44_000,
+                compaction_keep_recent_estimated_tokens: 16_720,
+                ..crate::context::ContextConfig::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut snap = (*runtime.inner.config_snapshot.load_full()).clone();
+            let default_route = snap.model_catalog.default_model.clone();
+            snap.model_catalog.configured_runtime_max_output_tokens = 8_192;
+            snap.model_catalog.model_overrides.insert(
+                default_route.model_ref(),
+                ModelRuntimeOverride {
+                    context_window_tokens: Some(65_536),
+                    ..Default::default()
+                },
+            );
+            runtime.inner.config_snapshot.store(Arc::new(snap));
+        }
+
+        let (_, runtime_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
+        let tool_overhead =
+            holon_context::turn_local_projection::estimate_tool_specs_tokens(&runtime_tools);
+        let target_baseline_tokens = 44_000usize.saturating_sub(tool_overhead + 256 + 2_000);
+        let mut loop_prompt = test_effective_prompt();
+        loop_prompt.rendered.rendered_system_prompt =
+            "high-baseline-loop-segment ".repeat(target_baseline_tokens / 7);
+
+        let outcome = runtime
+            .run_agent_loop(
+                "default",
+                AuthorityClass::OperatorInstruction,
+                loop_prompt,
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
+
+        let counts = provider.count_calls_per_round.lock().await.clone();
+        assert_eq!(
+            counts,
+            vec![1, 1, 1, 1, 2, 1],
+            "unchanged Stage-1 candidates on R1..R4 and R6 must NOT re-count; only R5 compaction re-counts once"
+        );
+
+        let reqs = provider.requests.lock().await.clone();
+        assert_eq!(reqs.len(), 6);
+        // R1..R4: zero recap, growing exact tail 0 -> 1 -> 2 -> 3!
+        for r_idx in 0..4 {
+            assert!(
+                Trajectory5959Provider::recap_text(&reqs[r_idx]).is_none(),
+                "R{} must remain in uncompacted epoch 0",
+                r_idx + 1
+            );
+            assert_eq!(
+                Trajectory5959Provider::tool_result_rounds(&reqs[r_idx]),
+                r_idx,
+                "R{} exact tail must grow monotonically without tail=1 thrashing",
+                r_idx + 1
+            );
+        }
+        // R5 -> R6: compacted once into epoch 1 on R5, byte-frozen recap + +1 tail growth on R6!
+        let r5_recap = Trajectory5959Provider::recap_text(&reqs[4])
+            .expect("R5 must compact once when crossing projection hard safety bound");
+        let r6_recap =
+            Trajectory5959Provider::recap_text(&reqs[5]).expect("R6 must preserve epoch 1 recap");
+        assert_eq!(
+            r5_recap, r6_recap,
+            "frozen_recap must remain byte-identical across R5 -> R6 in epoch 1"
+        );
+        let r5_tail = Trajectory5959Provider::tool_result_rounds(&reqs[4]);
+        let r6_tail = Trajectory5959Provider::tool_result_rounds(&reqs[5]);
+        assert_eq!(
+            r6_tail,
+            r5_tail + 1,
+            "R6 must grow exact tail by +1 round inside frozen epoch 1"
+        );
+
+        let events = runtime.storage().read_recent_events(300).unwrap();
+        let compactions: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "turn_local_compaction_applied")
+            .collect();
+        assert_eq!(
+            compactions.len(),
+            1,
+            "6-round trajectory must compact once (on R5), not on every round"
+        );
+        assert_eq!(compactions[0].data["round"], 5);
+        assert_eq!(compactions[0].data["compaction_epoch"], 1);
+        assert_eq!(
+            compactions[0].data["trigger_reason"],
+            "estimated_tokens_exceeded_trigger"
+        );
+
+        // Check request_input_budget calibration provenance across epoch 0 and epoch 1.
+        let mut finished: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "provider_request_finished")
+            .collect();
+        finished.sort_by_key(|event| event.data["round"].as_u64().unwrap_or(0));
+        assert_eq!(finished.len(), 6);
+        assert_eq!(
+            finished[0].data["request_input_budget"]["calibration_source"],
+            "unknown_tokenizer_text_margin"
+        );
+        for r_idx in 1..4 {
+            assert_eq!(
+                finished[r_idx].data["request_input_budget"]["calibration_source"],
+                "previous_actual_input",
+                "R{} must reuse epoch-0 calibration sample",
+                r_idx + 1
+            );
+            assert_eq!(
+                finished[r_idx].data["request_input_budget"]["pre_send_decision"],
+                "allowed"
+            );
+        }
+        assert_eq!(
+            finished[4].data["request_input_budget"]["pre_send_decision"],
+            "compacted_and_allowed"
+        );
+        assert_eq!(
+            finished[4].data["request_input_budget"]["calibration_source"],
+            "unknown_tokenizer_text_margin",
+            "post-compaction recount on R5 crosses into new epoch 1 before R5 response anchors epoch 1"
+        );
+        assert_eq!(
+            finished[5].data["request_input_budget"]["calibration_source"], "previous_actual_input",
+            "R6 must reuse the new epoch-1 calibration sample anchored by R5"
+        );
+        assert_eq!(
+            finished[5].data["request_input_budget"]["pre_send_decision"],
+            "allowed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn deferred_wait_and_completion_reports_prioritize_output_recovery_reject_partial_exhaustion_and_isolate_segments(
 ) {
     use crate::provider::{

@@ -929,7 +929,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 connector access 表示该 Agent 可以使用对应连接器实例声明的全部工具与事件，**不会**自动启动事件订阅。事件订阅由 `holon inbox sub` 或 `holon inbox follow-pr` 单独管理，订阅的 cursor/generation/status 状态不会写入 `config.json`。
 
-**旧版 `connectors.bindings` 迁移**：beta 期间继续读取旧版 `connectors.bindings`（`tools`、`events`、`allowed_arguments`、`allowed_delivery`），并在读取时于内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告；旧版按工具、按事件、参数与投递模式字段不再作为运行时准入上限。后续任意连接器配置写入或 `holon config connector normalize` 都会原子落盘规范的 `connectors.access`（保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 存在（即使为空），它就是唯一的运行时准入来源。
+**旧版 `connectors.bindings` 迁移**：继续读取旧版 `connectors.bindings`（`tools`、`events`、`allowed_arguments`、`allowed_delivery`），并在读取时于内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告；旧版按工具、按事件、参数与投递模式字段不再作为运行时准入上限。后续任意连接器配置写入或 `holon config connector normalize` 都会原子落盘规范的 `connectors.access`（保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 存在（即使为空），它就是唯一的运行时准入来源。
 
 访问控制遵循 fail-closed 原则：缺少 connector access 时，工具调用与新订阅会被拒绝，既有订阅会停止并保留 `authorization_revoked` 诊断状态。若 Agent 可访问多个 MCP 实例且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
 
@@ -1010,6 +1010,16 @@ holon config credentials set --kind bearer_token --stdin team-events
 ## ACP 托管代理设置
 
 使用 `acp` 执行驱动的 Agent 会在外部托管进程（如 `agy acp`，内置 profile 为 `antigravity`）中运行模型轮次。在 Holon home 下的 `config.json` 中，默认行为配置在 `runtime.acp`，按 profile 的覆盖项配置在 `runtime.acp.profiles.<name>`。旧的顶层 `acp` 会触发警告，继续被忽略，不会自动迁移。
+
+例如 `holon agent create helper --driver acp --harness-profile dsh`。调用 `InvokeAgent` 时，设置 `target.kind` 为 `new_subagent`，`target.execution_driver` 为 `{"kind":"acp","harness_profile":"codex"}`。请先自行安装并认证所选程序，可通过 `runtime.acp.profiles.<name>.program` 指定可信绝对路径。
+
+| Profile | 默认命令 | 认证 | 访问要求 |
+|---|---|---|---|
+| `dsh` | `dsh --profile acp` | DSH 提供方配置或 `DEEPSEEK_API_KEY` | 可写工作区 |
+| `codex` | `codex-acp` | Codex 登录、`CODEX_API_KEY` 或 `OPENAI_API_KEY` | 必须确认 `workspace-write` 或 `read-only` 模式 |
+| `claude-code` | `claude-agent-acp` | Claude Code 登录、`ANTHROPIC_API_KEY` 或 `CLAUDE_CODE_OAUTH_TOKEN` | 可写工作区，必须确认 `default` 模式 |
+
+这三项只支持单一可信执行根，不提供操作系统隔离，拒绝全权限、附加目录和绕过审批。下表中的 `_meta`、模式、日志和绕过权限开关仅适用于 Antigravity；其他程序请使用实际公布的模型和思考等级。协商失败时请核对版本、登录状态和可选项。若提示执行结果不确定，原会话将被隔离且不会自动重发，请检查工作区后再决定是否重试。
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |

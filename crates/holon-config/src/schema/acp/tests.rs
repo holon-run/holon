@@ -29,7 +29,7 @@ fn profile_thinking_level_and_mode_are_validated_optional_leaves() {
         .unwrap();
     assert_eq!(thinking_entry.kind, "string");
     assert!(thinking_entry.default.is_null());
-    assert_eq!(thinking_entry.allowed_values, THINKING_LEVELS);
+    assert!(thinking_entry.allowed_values.is_empty());
 
     let mode_entry = schema
         .iter()
@@ -47,6 +47,13 @@ fn profile_thinking_level_and_mode_are_validated_optional_leaves() {
     set_config_key(&mut config, thinking_leaf, "high").unwrap();
     assert_eq!(get_config_key(&config, thinking_leaf).unwrap(), "high");
     assert!(set_config_key(&mut config, thinking_leaf, "ultra").is_err());
+    for profile in ["codex", "claude-code", "dsh"] {
+        let key = format!("runtime.acp.profiles.{profile}.thinking_level");
+        set_config_key(&mut config, &key, "xhigh").unwrap();
+        assert!(set_config_key(&mut config, &key, " ").is_err());
+        assert_eq!(get_config_key(&config, &key).unwrap(), "xhigh");
+        unset_config_key(&mut config, &key).unwrap();
+    }
     assert_eq!(get_config_key(&config, thinking_leaf).unwrap(), "high");
 
     set_config_key(&mut config, mode_leaf, "plan").unwrap();

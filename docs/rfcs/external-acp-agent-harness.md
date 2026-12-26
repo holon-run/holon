@@ -15,9 +15,8 @@ Holon should be able to start and supervise an external coding-agent harness
 that speaks the Agent Client Protocol (ACP, wire v1) over a single `stdio`
 stream, and expose it to callers as an ordinary bounded subagent.
 
-The first target is Google Antigravity CLI (`agy acp`). The contract below is
-deliberately vendor-neutral so the same client can later serve other
-ACP-compatible harnesses, but only the Antigravity profile is normative here.
+Google Antigravity CLI (`agy acp`) remains the default. DSH, Codex and Claude
+Code are explicit built-in choices on the same client (§4.7).
 
 The integration lives in the agent execution-engine layer as a turn driver. It
 does not become a model provider, does not add a second control-plane tool
@@ -540,6 +539,54 @@ Opening the gate is a launch decision, not an authorization mechanism. Holon
 does not treat the harness' silent auto-approval as consent for any later
 policy decision. An operator-facing authorization path for ACP harnesses is
 separate work and must not be inferred from this switch.
+
+### 4.7 Single-root profiles
+
+The registry, not the executable basename, selects policy. `program`, leading
+`args` and allowlisted `env` customize a built-in, never register a new one.
+The three additional profiles pass only the active execution root. They
+reject secondary roots, bypass, full access and unsupported read-only
+requirements. None provides OS isolation. In particular a trusted operator
+must vet project settings and hooks before launching an external agent.
+
+| Profile | Launch | Credential source | Required permission negotiation |
+|---|---|---|---|
+| `dsh` | `dsh --profile acp` | DSH provider configuration or `DEEPSEEK_API_KEY` | Writable workspace only; no permission-mode override |
+| `codex` | `codex-acp` | Codex login or `CODEX_API_KEY` / `OPENAI_API_KEY`; activate only advertised `api-key` on auth challenge | Confirm `mode=workspace-write` or `read-only` (user, on-request approvals) |
+| `claude-code` | `claude-agent-acp` | Claude login, `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | Confirm `mode=default`; writable workspace only |
+
+Use the negotiated role channel (§3.3) and session options, not Antigravity
+flags, auth IDs or `_meta`. Resolve the model before the thought level
+(`reasoning_effort` is one possible option ID). Require advertised choices;
+do not prompt on a missing selection or a lost permission-mode echo. A
+protocol mismatch is a failure, not a reason to launch a different profile.
+
+After retirement, resume or load only a settled session with the same profile
+and execution binding. Continuity does not imply replay. Otherwise use the
+existing disclosed fresh-session path. For these profiles remove durable
+resume state before sending input and restore it only after settlement.
+A prompt error, transport loss or cancellation can leave work queued: report
+an uncertain outcome, retire the process and do not redeliver the prompt.
+This is a local session rule, not a guarantee of upstream cancellation or a
+change to task settlement.
+
+#### Opt-in compatibility check
+
+Use an isolated account/container with trusted configuration, an installed
+adapter and explicit spend approval. Record `command -v` and `--version` for
+the adapter and any separate CLI, then run once per profile:
+
+```sh
+HOLON_TEST_ACP_PROFILE=dsh HOLON_LIB_TEST_SHARD=a \
+  cargo test --manifest-path crates/holon-runtime/Cargo.toml --lib \
+  builtin_profile_live_smoke -- --ignored --nocapture
+```
+
+The smoke uses temporary agent and workspace directories, two real prompts
+and explicit retirement. Do not run it in regular CI. Initial live matrix:
+`dsh`, `codex-acp` and `claude-agent-acp` **BLOCKED** (executables absent;
+no version, output or process-retirement evidence). The keyless Python
+stdio tests verify the wire contract only, not vendor compatibility.
 
 ## 5. Non-Goals
 

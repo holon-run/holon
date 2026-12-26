@@ -110,9 +110,9 @@ fn projects_thought_tool_and_read_only_session_updates() {
         },
     ]);
     assert!(
-            read_only.blocks.is_empty(),
-            "case=read_only_updates_produce_no_model_blocks: plan/subagent/usage updates never create model blocks"
-        );
+        read_only.blocks.is_empty(),
+        "case=read_only_updates_produce_no_model_blocks: plan/subagent/usage updates never create model blocks"
+    );
     let plan = read_only
         .evidence
         .iter()
@@ -362,6 +362,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 mod access_matrix_tests;
 mod agents_md_reminder_tests;
 mod authenticate_tests;
+#[cfg(unix)]
+mod builtin_profile_tests;
 mod continuity_tests;
 mod model_tests;
 
@@ -402,6 +404,7 @@ impl TestPeerModelBehavior {
             "currentValue": model,
             "options": [
                 {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
                 {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
                 {"value": "gemini-pro-orchestrator", "name": "Orchestrator"}
             ]
@@ -993,10 +996,16 @@ async fn run_test_peer(
                             if cid == "model"
                                 && matches!(
                                     val.as_str(),
-                                    "gemini-4-neon" | "claude-opus-5-5" | "gemini-pro-orchestrator"
+                                    "gemini-4-neon"
+                                        | "gemini-4-carbon"
+                                        | "claude-opus-5-5"
+                                        | "gemini-pro-orchestrator"
                                 )
                             {
                                 current_model = val.clone();
+                                if current_model == "gemini-4-carbon" {
+                                    current_thinking = "medium".to_string();
+                                }
                                 if current_model == "claude-opus-5-5" && current_thinking == "xhigh"
                                 {
                                     current_thinking = "high".to_string();
@@ -2081,10 +2090,10 @@ async fn acp_dispatch_injects_effective_authority_for_self_enqueued_followup_vs_
     );
 
     assert_eq!(
-            peer.handshakes(),
-            2,
-            "self-enqueued followup must rebuild the resident harness from operator_instruction to runtime_instruction"
-        );
+        peer.handshakes(),
+        2,
+        "self-enqueued followup must rebuild the resident harness from operator_instruction to runtime_instruction"
+    );
     assert_eq!(peer.method_count("session/resume"), 1);
     let envs = peer.spawn_envs();
     assert_eq!(envs.len(), 2);

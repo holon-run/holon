@@ -68,6 +68,7 @@ fn permission_bypass_flag_requires_an_explicit_request_and_declared_flag() {
     // A profile that does not declare the flag never receives it, even
     // when the launch request asks for it.
     let undeclared = AcpHarnessSpec {
+        policy: HarnessPolicy::SingleRoot,
         name: "plain".into(),
         program: "plain-harness".into(),
         default_args: Vec::new(),
@@ -132,7 +133,10 @@ fn maps_session_options_through_profile_keys() {
 fn registry_resolves_profiles_and_reports_unknown() {
     let registry = AcpHarnessRegistry::with_builtin_profiles();
     assert!(registry.get("antigravity").is_some());
-    assert_eq!(registry.names().collect::<Vec<_>>(), vec!["antigravity"]);
+    assert_eq!(
+        registry.names().collect::<Vec<_>>(),
+        vec!["antigravity", "claude-code", "codex", "dsh"]
+    );
     assert!(matches!(
         registry.require("missing"),
         Err(AcpError::UnknownHarness { .. })

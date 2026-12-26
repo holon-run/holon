@@ -1310,6 +1310,9 @@ fn prepare_pre_send_continuation_compaction(
         }
         record_fallback(tokens, candidate);
     }
+    if !initial_evaluation.output_headroom_insufficient {
+        return None;
+    }
 
     // Stage 2: Strict tail cap + bounded structured tool-result compaction.
     let tail_start = if completed_rounds.len() >= 2 {

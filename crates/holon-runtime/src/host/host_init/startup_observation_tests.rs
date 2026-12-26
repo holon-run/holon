@@ -296,16 +296,18 @@ fn storage_prepare_migration_needed_reuses_backup_and_migration_timings_without_
 
     let home = tempfile::tempdir()?;
     let config = test_config(&home)?;
-    // Seed the actual prior schema so reopening triggers a real
-    // cross-version backup + single migration step.
+    // Seed a prior schema whose upgrade spans an incompatible migration so
+    // reopening triggers a real cross-version backup + migration run.
     let latest_version = crate::runtime_db::migrations::max_known_migration_version();
-    {
+    let expected_candidates = {
         if let Some(parent) = config.runtime_db_path().parent() {
             fs::create_dir_all(parent)?;
         }
         let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
-        crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
-    }
+        let (_base_version, pending_migrations) =
+            crate::runtime_db::migrations::create_backup_required_schema_fixture(&mut conn)?;
+        pending_migrations
+    };
 
     let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
     let clock = ManualStartupClock::new();
@@ -346,7 +348,7 @@ fn storage_prepare_migration_needed_reuses_backup_and_migration_timings_without_
         .expect("schema_migrate counters");
     assert!(
         schema_counters.contains("elapsed_ms=30")
-            && schema_counters.contains("candidates=1")
+            && schema_counters.contains(&format!("candidates={expected_candidates}"))
             && schema_counters.contains("skipped=0")
             && schema_counters.contains("failed=0"),
         "{schema_counters}"
@@ -921,7 +923,55 @@ async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upg
         host.shutdown().await?;
     }
 
-    // 3. Cross-version upgrade needed: start from the actual prior schema -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+    // 3a. Compatible cross-version upgrade (`HEAD - 1` -> `HEAD`): 0 backups + 1 migration during storage_prepare, 0 host_init opens.
+    {
+        let compat_home = tempfile::tempdir()?;
+        fs::write(
+            compat_home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":12,"preparation_max_connections":3}}}"#,
+        )?;
+        let mut config = AppConfig::load_with_home(Some(compat_home.path().to_path_buf()))?;
+        config.workspace_dir = compat_home.path().join("workspace");
+        fs::create_dir_all(&config.workspace_dir)?;
+        {
+            if let Some(parent) = config.runtime_db_path().parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
+            crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
+        }
+        let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let startup = StartupObservation::with_id("startup-handoff-compat-upgrade".into());
+        let (prep_res, prep_logs) = capture_tracing(|| {
+            prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+        });
+        let prepared = prep_res?;
+        assert_eq!(
+            prep_logs.matches("runtime schema backup timings").count(),
+            0,
+            "backward-compatible upgrade must skip backup:\n{prep_logs}"
+        );
+        assert_eq!(
+            prep_logs
+                .matches("finished runtime database migration")
+                .count(),
+            1,
+            "backward-compatible upgrade must apply latest migration once:\n{prep_logs}"
+        );
+        let (host_res, host_logs) = capture_tracing(|| {
+            RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                config.clone(),
+                Arc::new(StubProvider::new("unused")),
+                &startup,
+                prepared,
+            )
+        });
+        let (host, _) = host_res?;
+        assert_no_host_init_db_open_phases(&host_logs);
+        host.shutdown().await?;
+    }
+
+    // 3b. Backup-required cross-version upgrade: start from a prior schema spanning an incompatible migration -> exactly 1 backup + all pending migrations during storage_prepare, 0 host_init opens.
     {
         let upgrade_home = tempfile::tempdir()?;
         fs::write(
@@ -931,13 +981,15 @@ async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upg
         let mut config = AppConfig::load_with_home(Some(upgrade_home.path().to_path_buf()))?;
         config.workspace_dir = upgrade_home.path().join("workspace");
         fs::create_dir_all(&config.workspace_dir)?;
-        {
+        let expected_migrations = {
             if let Some(parent) = config.runtime_db_path().parent() {
                 fs::create_dir_all(parent)?;
             }
             let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
-            crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
-        }
+            let (_base_version, pending_migrations) =
+                crate::runtime_db::migrations::create_backup_required_schema_fixture(&mut conn)?;
+            pending_migrations
+        };
         let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
         let startup = StartupObservation::with_id("startup-handoff-upgrade".into());
         let (prep_res, prep_logs) = capture_tracing(|| {
@@ -953,8 +1005,8 @@ async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upg
             prep_logs
                 .matches("finished runtime database migration")
                 .count(),
-            1,
-            "cross-version upgrade must apply migration v142 exactly once:\n{prep_logs}"
+            expected_migrations,
+            "cross-version upgrade must apply all pending migrations exactly once:\n{prep_logs}"
         );
         assert_eq!(
             prep_logs
@@ -1207,19 +1259,23 @@ async fn prepared_storage_handoff_failure_releases_resources_and_allows_clean_re
     {
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        let latest_version = crate::runtime_db::migrations::max_known_migration_version();
-        let schema_before: Vec<(String, String, Option<String>)> = {
+        let (base_version, expected_migrations, schema_before): (
+            i64,
+            usize,
+            Vec<(String, String, Option<String>)>,
+        ) = {
             if let Some(parent) = config.runtime_db_path().parent() {
                 fs::create_dir_all(parent)?;
             }
             let mut conn = rusqlite::Connection::open(config.runtime_db_path())?;
-            crate::runtime_db::migrations::create_previous_schema_fixture(&mut conn)?;
+            let (base_version, pending_migrations) =
+                crate::runtime_db::migrations::create_backup_required_schema_fixture(&mut conn)?;
             let mut stmt =
                 conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+            (base_version, pending_migrations, rows)
         };
 
         let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -1260,7 +1316,7 @@ async fn prepared_storage_handoff_failure_releases_resources_and_allows_clean_re
                 conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                     r.get(0)
                 })?;
-            assert_eq!(max_ver, latest_version - 1);
+            assert_eq!(max_ver, base_version);
             let mut stmt =
                 conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?;
             let schema_after: Vec<(String, String, Option<String>)> = stmt
@@ -1269,7 +1325,7 @@ async fn prepared_storage_handoff_failure_releases_resources_and_allows_clean_re
             assert_eq!(schema_after, schema_before);
         }
 
-        // Independent restart without fault succeeds cleanly with 1 backup, 1 migration, 0 host_init DB opens.
+        // Independent restart without fault succeeds cleanly with 1 backup, all pending migrations, 0 host_init DB opens.
         let lease_retry = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
         let startup_ok = StartupObservation::with_id("startup-backup-verify-retry".into());
         let (prep_res, prep_logs) = capture_tracing(|| {
@@ -1284,7 +1340,7 @@ async fn prepared_storage_handoff_failure_releases_resources_and_allows_clean_re
             prep_logs
                 .matches("finished runtime database migration")
                 .count(),
-            1
+            expected_migrations
         );
         let (host_res, host_logs) = capture_tracing(|| {
             RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(

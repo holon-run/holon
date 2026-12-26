@@ -19,6 +19,106 @@ pub enum SandboxMode {
     FullAccess,
 }
 
+/// Wire and permission contracts, independent of the configured executable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HarnessPolicy {
+    #[default]
+    SingleRoot,
+    LegacyFlags,
+    SandboxModeOption,
+    DefaultApprovalOption,
+}
+
+impl AcpHarnessSpec {
+    fn standard(
+        name: &str,
+        program: &str,
+        policy: HarnessPolicy,
+        env: &[&str],
+        help: &str,
+    ) -> Self {
+        Self {
+            policy,
+            name: name.into(),
+            program: program.into(),
+            default_args: vec![],
+            additional_dir_arg: None,
+            sandbox_args: BTreeMap::new(),
+            agent_arg: None,
+            log_file_arg: None,
+            disable_telemetry_arg: None,
+            dangerously_skip_permissions_arg: None,
+            session_option_keys: SessionOptionKeysMap::default(),
+            env_allowlist: [
+                "PATH",
+                "HOME",
+                "LANG",
+                "LC_ALL",
+                "TERM",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+            ]
+            .into_iter()
+            .chain(env.iter().copied())
+            .map(str::to_owned)
+            .collect(),
+            api_key_env: vec![],
+            auth_methods: vec![],
+            auth_help: Some(help.into()),
+            default_session_options: SessionOptions::default(),
+        }
+    }
+
+    fn dsh() -> Self {
+        let mut spec = Self::standard(
+            "dsh",
+            "dsh",
+            HarnessPolicy::SingleRoot,
+            &[],
+            "configure the DeepSeek provider in the dsh acp profile",
+        );
+        spec.default_args = vec!["--profile".into(), "acp".into()];
+        spec.api_key_env.push("DEEPSEEK_API_KEY".into());
+        spec
+    }
+
+    fn codex() -> Self {
+        let mut spec = Self::standard(
+            "codex",
+            "codex-acp",
+            HarnessPolicy::SandboxModeOption,
+            &["CODEX_PATH", "CODEX_HOME"],
+            "sign in with `codex login` or configure a Codex API key",
+        );
+        let method = KnownAuthMethod::CodexApiKey;
+        spec.auth_methods.push(method.id().into());
+        spec.api_key_env = method
+            .env_credentials()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        spec
+    }
+
+    fn claude_code() -> Self {
+        let mut spec = Self::standard(
+            "claude-code",
+            "claude-agent-acp",
+            HarnessPolicy::DefaultApprovalOption,
+            &["CLAUDE_CODE_EXECUTABLE", "CLAUDE_CONFIG_DIR"],
+            "sign in with Claude Code or configure an Anthropic API key",
+        );
+        spec.api_key_env = vec!["ANTHROPIC_API_KEY".into(), "CLAUDE_CODE_OAUTH_TOKEN".into()];
+        spec
+    }
+}
+
 impl SandboxMode {
     pub fn key(self) -> &'static str {
         match self {
@@ -170,15 +270,17 @@ pub enum KnownAuthMethod {
     GeminiApiKey,
     AgentPlatform,
     TerminalLogin,
+    CodexApiKey,
 }
 
 impl KnownAuthMethod {
-    pub const ALL: [KnownAuthMethod; 5] = [
+    pub const ALL: [KnownAuthMethod; 6] = [
         KnownAuthMethod::OAuthPersonal,
         KnownAuthMethod::OAuthBusiness,
         KnownAuthMethod::GeminiApiKey,
         KnownAuthMethod::AgentPlatform,
         KnownAuthMethod::TerminalLogin,
+        KnownAuthMethod::CodexApiKey,
     ];
 
     pub fn id(self) -> &'static str {
@@ -188,6 +290,7 @@ impl KnownAuthMethod {
             KnownAuthMethod::GeminiApiKey => "gemini-api-key",
             KnownAuthMethod::AgentPlatform => "agent-platform",
             KnownAuthMethod::TerminalLogin => "terminal-login",
+            KnownAuthMethod::CodexApiKey => "api-key",
         }
     }
 
@@ -203,6 +306,7 @@ impl KnownAuthMethod {
     pub const fn env_credentials(self) -> &'static [&'static str] {
         match self {
             KnownAuthMethod::GeminiApiKey => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            KnownAuthMethod::CodexApiKey => &["CODEX_API_KEY", "OPENAI_API_KEY"],
             KnownAuthMethod::AgentPlatform => &[
                 "GOOGLE_APPLICATION_CREDENTIALS",
                 "GOOGLE_CLOUD_PROJECT",
@@ -220,6 +324,8 @@ impl KnownAuthMethod {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpHarnessSpec {
+    #[serde(default)]
+    pub policy: HarnessPolicy,
     pub name: String,
     pub program: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -333,6 +439,9 @@ impl AcpHarnessSpec {
 
     /// Session `_meta` map for the profile's declared option keys.
     pub fn session_meta(&self, options: &SessionOptions) -> Map<String, Value> {
+        if self.policy != HarnessPolicy::LegacyFlags {
+            return Map::new();
+        }
         options.to_meta_with(&SessionOptionKeys::from(&self.session_option_keys))
     }
 
@@ -340,6 +449,7 @@ impl AcpHarnessSpec {
     pub fn known_auth_methods(&self, methods: &[AuthMethod]) -> Vec<KnownAuthMethod> {
         methods
             .iter()
+            .filter(|method| self.auth_methods.contains(&method.id))
             .filter_map(|method| KnownAuthMethod::from_id(&method.id))
             .collect()
     }
@@ -364,10 +474,13 @@ pub struct AcpHarnessRegistry {
 }
 
 impl AcpHarnessRegistry {
-    /// Registry seeded with the built-in `antigravity` profile.
+    /// Only these built-ins may be selected by runtime configuration.
     pub fn with_builtin_profiles() -> Self {
         let mut registry = Self::default();
         registry.register(crate::antigravity::profile());
+        registry.register(AcpHarnessSpec::dsh());
+        registry.register(AcpHarnessSpec::codex());
+        registry.register(AcpHarnessSpec::claude_code());
         registry
     }
 
