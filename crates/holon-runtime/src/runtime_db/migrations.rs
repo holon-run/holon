@@ -188,7 +188,8 @@ pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) 
         DROP TABLE IF EXISTS queue_injection_requests;
         DROP INDEX IF EXISTS idx_tool_executions_pending_candidates;
         DROP INDEX IF EXISTS idx_tasks_nonterminal;
-        DROP INDEX IF EXISTS idx_turn_records_nonterminal;",
+        DROP INDEX IF EXISTS idx_turn_records_nonterminal;
+        DROP INDEX IF EXISTS idx_agent_states_workspace_usage_candidates;",
     )?;
     Ok(())
 }
@@ -313,6 +314,24 @@ pub fn create_previous_schema_fixture(connection: &mut Connection) -> Result<()>
         .nth(1)
         .context("no prior migration")?;
     migrate_to_version(connection, previous.version)
+}
+
+/// Build the highest prior schema version whose upgrade to `HEAD` includes a
+/// non-backward-compatible migration (requiring a verified pre-upgrade backup),
+/// returning `(base_version, pending_migrations)`.
+#[cfg(any(test, feature = "migration-test-support"))]
+#[doc(hidden)]
+pub fn create_backup_required_schema_fixture(connection: &mut Connection) -> Result<(i64, usize)> {
+    holon_storage::connection::configure_persistent_database(connection)?;
+    migrations::ensure_migration_table(connection)?;
+    let (target, pending) = migrations::latest_backup_required_base_version()
+        .context("no prior migration requires a verified backup")?;
+    migrate_to_version(connection, target)?;
+    anyhow::ensure!(
+        migrations::inspect_upgrade(connection)?.verified_backup,
+        "fixture at v{target} must require a verified pre-upgrade backup"
+    );
+    Ok((target, pending))
 }
 
 #[cfg(any(test, feature = "migration-test-support"))]

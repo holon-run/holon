@@ -1238,14 +1238,50 @@ fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_b
         0
     );
 
-    // 3. Cross-version upgrade: start with the actual prior schema, not just
-    // an older ledger on top of tables already rebuilt by the last migration.
-    let mut fixture = Fixture::new(&provider);
+    // 3a. Compatible cross-version upgrade (`HEAD - 1` -> `HEAD` when the
+    // trailing migration is declared backward-compatible): single open, 0
+    // backups, 1 migration.
     {
+        let mut compat_fixture = Fixture::new(&provider);
+        {
+            fs::create_dir_all(compat_fixture.path("state")).unwrap();
+            let mut conn = Connection::open(compat_fixture.path("state/runtime.sqlite")).unwrap();
+            holon_runtime::runtime_db::migrations::create_previous_schema_fixture(&mut conn)
+                .unwrap();
+        }
+        compat_fixture.spawn_serve();
+        wait_healthy_ready(&mut compat_fixture, &provider);
+        stop_serve_gracefully(&mut compat_fixture);
+        let compat_upgrade_logs = compat_fixture.diagnostics();
+        assert_direct_serve_single_open(&compat_upgrade_logs);
+        assert_eq!(
+            compat_upgrade_logs
+                .matches("runtime schema backup timings")
+                .count(),
+            0,
+            "backward-compatible upgrade must skip verified backup:\n{compat_upgrade_logs}"
+        );
+        assert_eq!(
+            compat_upgrade_logs
+                .matches("finished runtime database migration")
+                .count(),
+            1,
+            "backward-compatible upgrade must run latest migration once:\n{compat_upgrade_logs}"
+        );
+    }
+
+    // 3b. Backup-required cross-version upgrade (spanning an incompatible
+    // migration): start with the actual prior schema requiring backup ->
+    // exactly 1 verified backup + all pending migrations.
+    let mut fixture = Fixture::new(&provider);
+    let expected_migrations = {
         fs::create_dir_all(fixture.path("state")).unwrap();
         let mut conn = Connection::open(fixture.path("state/runtime.sqlite")).unwrap();
-        holon_runtime::runtime_db::migrations::create_previous_schema_fixture(&mut conn).unwrap();
-    }
+        let (_base_version, pending_migrations) =
+            holon_runtime::runtime_db::migrations::create_backup_required_schema_fixture(&mut conn)
+                .unwrap();
+        pending_migrations
+    };
     fixture.spawn_serve();
     wait_healthy_ready(&mut fixture, &provider);
     stop_serve_gracefully(&mut fixture);
@@ -1256,14 +1292,14 @@ fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_b
             .matches("runtime schema backup timings")
             .count(),
         1,
-        "upgrade must verify one backup:\n{upgrade_logs}"
+        "incompatible upgrade must verify one backup:\n{upgrade_logs}"
     );
     assert_eq!(
         upgrade_logs
             .matches("finished runtime database migration")
             .count(),
-        1,
-        "upgrade must run latest migration once:\n{upgrade_logs}"
+        expected_migrations,
+        "incompatible upgrade must run all pending migrations once:\n{upgrade_logs}"
     );
 
     // 4. Cross-process handoff (`holon daemon start` -> child `holon serve`):

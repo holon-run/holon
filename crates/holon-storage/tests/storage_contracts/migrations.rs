@@ -480,3 +480,110 @@ fn workspace_usage_active_reference_indexes_supports_sparse_schemas_and_corrupt_
 
     Ok(())
 }
+
+#[test]
+fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agent_states_history(
+) -> Result<()> {
+    let compat_migration = MIGRATIONS
+        .iter()
+        .find(|row| row.version == 155)
+        .expect("migration_compatibility_declarations migration registered");
+    let migration = MIGRATIONS
+        .iter()
+        .find(|row| {
+            row.name == holon_storage::migrations::WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME
+        })
+        .expect("workspace_usage_agent_states_indexes migration registered");
+
+    // 1. Sparse schema without agent_states (or missing active_workspace_id / current_run_id)
+    //    is an idempotent no-op.
+    let mut sparse = Connection::open_in_memory()?;
+    ensure_migration_table(&sparse)?;
+    apply_migration(&mut sparse, compat_migration, |_, _| Ok(()))?;
+    for _ in 0..2 {
+        apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
+    }
+    sparse.execute_batch(
+        "CREATE TABLE agent_states (
+            agent_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );",
+    )?;
+    apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
+    assert_eq!(
+        sparse.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_states_workspace_usage_candidates'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
+    );
+
+    // 2. Real agent_states columns with retired, column-bound undecodable,
+    //    active, session, run, non-object, and corrupt JSON rows migrate
+    //    idempotently and filter cleanly.
+    let mut conn = Connection::open_in_memory()?;
+    ensure_migration_table(&conn)?;
+    apply_migration(&mut conn, compat_migration, |_, _| Ok(()))?;
+    conn.execute_batch(
+        "CREATE TABLE agent_states (
+            agent_id TEXT PRIMARY KEY,
+            active_workspace_id TEXT,
+            current_run_id TEXT,
+            payload_json TEXT NOT NULL
+        );
+        INSERT INTO agent_states VALUES
+            ('subagent_retired_1', NULL, NULL, '{\"id\":\"subagent_retired_1\",\"status\":\"stopped\",\"attached_workspaces\":[\"ws_a\"]}'),
+            ('subagent_retired_2', NULL, NULL, '{\"id\":\"subagent_retired_2\",\"active_workspace_entry\":null,\"worktree_session\":null,\"current_run_id\":null}'),
+            ('agent_active', 'ws_a', NULL, '{\"id\":\"agent_active\",\"active_workspace_entry\":{\"workspace_id\":\"ws_a\"}}'),
+            ('agent_col_ws_malformed', 'ws_a', NULL, '{\"id\":123,\"attached_workspaces\":[\"ws_a\"]}'),
+            ('agent_legacy_wt', NULL, NULL, '{\"id\":\"agent_legacy_wt\",\"worktree_session\":{\"worktree_path\":\"/tmp/wt\"}}'),
+            ('agent_open_run', NULL, 'run_42', '{\"id\":\"agent_open_run\",\"current_run_id\":\"run_42\"}'),
+            ('agent_non_object', NULL, NULL, '[]'),
+            ('agent_corrupt_pre', NULL, NULL, '{not-json');",
+    )?;
+
+    for _ in 0..2 {
+        apply_migration(&mut conn, migration, |_, _| Ok(()))?;
+    }
+
+    // Corrupt updates/inserts remain writable after index creation.
+    conn.execute(
+        "INSERT INTO agent_states VALUES ('agent_corrupt_post', NULL, NULL, ']broken')",
+        [],
+    )?;
+
+    let matched_ids: Vec<String> = conn
+        .prepare(
+            "SELECT agent_id
+             FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
+             WHERE active_workspace_id IS NOT NULL
+                OR current_run_id IS NOT NULL
+                OR CASE
+                     WHEN json_valid(payload_json) THEN
+                       json_type(payload_json) != 'object'
+                       OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                       OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                       OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                     ELSE 1
+                   END
+             ORDER BY agent_id ASC",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        matched_ids,
+        vec![
+            "agent_active",
+            "agent_col_ws_malformed",
+            "agent_corrupt_post",
+            "agent_corrupt_pre",
+            "agent_legacy_wt",
+            "agent_non_object",
+            "agent_open_run",
+        ],
+        "partial index must include column-bound, active, legacy-session, open-run, and malformed rows while excluding retired/idle subagents"
+    );
+
+    Ok(())
+}

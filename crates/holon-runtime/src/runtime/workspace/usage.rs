@@ -19,6 +19,7 @@
 //! and never collapsed to an empty usage view.
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -445,179 +446,222 @@ fn uncertainty_kind_label(uncertainty: &WorkspaceUsageUncertainty) -> &'static s
     }
 }
 
-/// Derive a consistent snapshot usage view from `RuntimeDb` and optional live
-/// execution observations.
+/// Controls how passive `agent_states` rows (rows outside
+/// `idx_agent_states_workspace_usage_candidates`) are inspected:
+/// - `Strict`: used by all internal safety, cleanup, handoff, deletion, and
+///   reconciliation callers. Validates every `agent_states` row attached to
+///   each queried `workspace_id` so even an undecodable passive `AgentState`
+///   row with no open executions or holder filter fails closed with
+///   `MalformedEvidence`.
+/// - `Display`: used only by display-only control/UI projections (such as
+///   `GET /workspace/state` across hundreds of roots). Evaluates indexed active
+///   candidates plus `O(1)` primary-key lookups for active execution owners and
+///   `query.holder_agent_id`, avoiding unindexed scans over historical retired
+///   subagent payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageQueryMode {
+    Strict,
+    Display,
+}
+
+/// Derive a consistent strict-safety snapshot usage view from `RuntimeDb` and
+/// optional live execution observations.
 pub(crate) fn query_workspace_usage(
     db: &RuntimeDb,
     query: &WorkspaceUsageQuery,
     live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<WorkspaceUsageView> {
+    let mut views = query_workspace_usage_batch(db, std::slice::from_ref(query), live_executions)?;
+    views
+        .pop()
+        .context("single workspace usage query must produce one usage view")
+}
+
+/// Derive multiple targeted strict-safety workspace/root usage views inside one
+/// consistent `RuntimeDb` read snapshot without repeating table scans across
+/// roots (#5956).
+pub(crate) fn query_workspace_usage_batch(
+    db: &RuntimeDb,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_with_mode(db, queries, live_executions, UsageQueryMode::Strict)
+}
+
+/// Derive a single display-only usage view using the indexed active-candidate
+/// fast path (#5956). Never use for cleanup, handoff, or deletion safety gates.
+pub(crate) fn query_workspace_display_usage(
+    db: &RuntimeDb,
+    query: &WorkspaceUsageQuery,
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<WorkspaceUsageView> {
+    let mut views =
+        query_workspace_display_usage_batch(db, std::slice::from_ref(query), live_executions)?;
+    views
+        .pop()
+        .context("single display workspace usage query must produce one usage view")
+}
+
+/// Derive multiple display-only workspace/root usage views inside one
+/// consistent `RuntimeDb` read snapshot using the indexed active-candidate fast
+/// path (#5956). Never use for cleanup, handoff, or deletion safety gates.
+pub(crate) fn query_workspace_display_usage_batch(
+    db: &RuntimeDb,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_with_mode(db, queries, live_executions, UsageQueryMode::Display)
+}
+
+fn query_workspace_usage_batch_with_mode(
+    db: &RuntimeDb,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+    mode: UsageQueryMode,
+) -> Result<Vec<WorkspaceUsageView>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
     db.with_read(|connection| {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Deferred)
-            .context("begin consistent workspace usage snapshot transaction")?;
-        query_workspace_usage_on(&tx, query, live_executions)
+            .context("begin consistent workspace usage batch snapshot transaction")?;
+        query_workspace_usage_batch_on_with_mode(&tx, queries, live_executions, mode)
     })
 }
 
-/// Derive a consistent snapshot usage view on an already-open SQLite
-/// connection or transaction.
+/// Derive a consistent strict-safety snapshot usage view on an already-open
+/// SQLite connection or transaction.
 pub(crate) fn query_workspace_usage_on(
     connection: &Connection,
     query: &WorkspaceUsageQuery,
     live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<WorkspaceUsageView> {
-    let mut builder = UsageViewBuilder::new(query.clone());
+    let mut views =
+        query_workspace_usage_batch_on(connection, std::slice::from_ref(query), live_executions)?;
+    views
+        .pop()
+        .context("single workspace usage query must produce one usage view")
+}
 
-    // 1. Load workspace roots scoped strictly to `query.workspace_id`.
-    let roots = load_workspace_roots_on(connection, &query.workspace_id, &mut builder)?;
-    let root_index = WorkspaceRootIndex::new(roots);
-
-    // 2. Load agent identities in the same consistent snapshot so incarnations
-    //    and visibility metadata are exact and never conflate generations.
-    //    Malformed rows for unrelated agents are kept separate and only
-    //    reported if that agent is actually referenced in this workspace scope.
-    let (identities, malformed_identities) = load_agent_identities_on(connection)?;
-
-    // 3. Load scoped agent states (active selections, legacy worktree sessions,
-    //    attached agents, and active current_run_id). Passive attachments and
-    //    historical `workspace_occupancies` rows are never counted as usage.
-    let agent_states = load_scoped_agent_states_on(connection, query, &root_index, &mut builder)?;
-
-    // Build lookup maps for correlating durable executions.
-    let mut attached_agents = HashSet::<String>::new();
-    let mut active_by_agent = HashMap::<String, ActiveWorkspaceEntry>::new();
-    let mut legacy_worktree_by_agent = HashMap::<String, PathBuf>::new();
-
-    for state in &agent_states {
-        if state
-            .attached_workspaces
-            .iter()
-            .any(|ws| ws == &query.workspace_id)
-        {
-            attached_agents.insert(state.id.clone());
-        }
-        if let Some(active) = state.active_workspace_entry.as_ref() {
-            if active.workspace_id == query.workspace_id {
-                active_by_agent.insert(state.id.clone(), active.clone());
-            }
-        }
-        if let Some(session) = state.worktree_session.as_ref() {
-            legacy_worktree_by_agent.insert(state.id.clone(), session.worktree_path.clone());
-        }
-    }
-
-    for state in &agent_states {
-        // Source 1A: Active selection.
-        if let Some(active) = state.active_workspace_entry.as_ref() {
-            collect_active_selection(
-                state,
-                active,
-                &root_index,
-                &identities,
-                &malformed_identities,
-                query,
-                &mut builder,
-            );
-        }
-
-        // Source 1B: Legacy `worktree_session` path reference (when not already
-        // represented by a distinct active root entry).
-        if let Some(session) = state.worktree_session.as_ref() {
-            collect_legacy_worktree_session(
-                state,
-                &session.worktree_path,
-                &root_index,
-                &identities,
-                &malformed_identities,
-                query,
-                &mut builder,
-            );
-        }
-
-        // Source 3A: Durable `agent_states.current_run_id`.
-        if let Some(run_id) = state.current_run_id.as_deref() {
-            collect_durable_agent_execution(
-                &state.id,
-                None,
-                run_id,
-                WorkspaceExecutionSource::DurableRun,
-                &active_by_agent,
-                &attached_agents,
-                &legacy_worktree_by_agent,
-                &root_index,
-                &identities,
-                &malformed_identities,
-                query,
-                live_executions,
-                &mut builder,
-            );
-        }
-    }
-
-    // 4. Source 2: Nonterminal tasks (`queued`, `running`, `cancelling`).
-    collect_nonterminal_tasks_on(
+/// Derive multiple targeted strict-safety workspace/root usage views on an
+/// already-open SQLite connection or transaction, loading shared candidates
+/// once.
+pub(crate) fn query_workspace_usage_batch_on(
+    connection: &Connection,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_on_with_mode(
         connection,
-        &root_index,
-        &identities,
-        &malformed_identities,
-        query,
-        &mut builder,
-    )?;
-
-    // 5. Source 3B: Durable non-terminal turns, open execution attempts, and
-    //    pending tool executions.
-    collect_durable_executions_on(
-        connection,
-        &active_by_agent,
-        &attached_agents,
-        &legacy_worktree_by_agent,
-        &root_index,
-        &identities,
-        &malformed_identities,
-        query,
+        queries,
         live_executions,
-        &mut builder,
-    )?;
+        UsageQueryMode::Strict,
+    )
+}
 
-    // 6. Source 3C: Live runtime execution observations.
-    for observation in live_executions {
-        collect_live_execution_observation(
-            connection,
-            observation,
-            &attached_agents,
-            &root_index,
-            &identities,
-            &malformed_identities,
-            query,
-            &mut builder,
-        )?;
+/// Derive multiple display-only workspace/root usage views on an already-open
+/// SQLite connection or transaction using the indexed active-candidate fast
+/// path (#5956).
+pub(crate) fn query_workspace_display_usage_batch_on(
+    connection: &Connection,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_on_with_mode(
+        connection,
+        queries,
+        live_executions,
+        UsageQueryMode::Display,
+    )
+}
+
+fn query_workspace_usage_batch_on_with_mode(
+    connection: &Connection,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+    mode: UsageQueryMode,
+) -> Result<Vec<WorkspaceUsageView>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut snapshot = PreparedUsageSnapshot::load_on(connection, live_executions)?;
+    let mut out = Vec::with_capacity(queries.len());
+    for query in queries {
+        out.push(snapshot.evaluate_query(query, live_executions, mode)?);
+    }
+    Ok(out)
+}
+
+struct PreparedPath {
+    raw: PathBuf,
+    norm: PathBuf,
+    norm_depth: usize,
+    real: OnceCell<(PathBuf, usize)>,
+}
+
+impl PreparedPath {
+    fn new(path: &Path) -> Self {
+        let norm = normalize_or_raw(path);
+        let norm_depth = norm.components().count();
+        Self {
+            raw: path.to_path_buf(),
+            norm,
+            norm_depth,
+            real: OnceCell::new(),
+        }
     }
 
-    Ok(builder.finish())
+    fn real_and_depth(&self) -> &(PathBuf, usize) {
+        self.real.get_or_init(|| {
+            let real = canonicalize_with_ancestor(&self.raw);
+            let depth = real.components().count();
+            (real, depth)
+        })
+    }
+
+    fn matches_checkout(&self, root: &PreparedPath) -> bool {
+        if path_is_same_or_descendant(&self.norm, &root.norm) {
+            return true;
+        }
+        path_is_same_or_descendant(&self.real_and_depth().0, &root.real_and_depth().0)
+    }
+}
+
+struct PreparedRootEntry {
+    entry: ExecutionRootEntry,
+    path: PreparedPath,
 }
 
 struct WorkspaceRootIndex {
-    by_id: HashMap<String, ExecutionRootEntry>,
-    all: Vec<ExecutionRootEntry>,
+    by_id: HashMap<String, usize>,
+    all: Vec<PreparedRootEntry>,
 }
 
 impl WorkspaceRootIndex {
     fn new(roots: Vec<ExecutionRootEntry>) -> Self {
         let mut by_id = HashMap::with_capacity(roots.len());
-        for root in &roots {
-            by_id.insert(root.execution_root_id.clone(), root.clone());
+        let mut all = Vec::with_capacity(roots.len());
+        for (idx, entry) in roots.into_iter().enumerate() {
+            by_id.insert(entry.execution_root_id.clone(), idx);
+            let path = PreparedPath::new(&entry.filesystem_path);
+            all.push(PreparedRootEntry { entry, path });
         }
-        Self { by_id, all: roots }
+        Self { by_id, all }
     }
 
     fn get(&self, execution_root_id: &str) -> Option<&ExecutionRootEntry> {
-        self.by_id.get(execution_root_id)
+        self.by_id
+            .get(execution_root_id)
+            .map(|&idx| &self.all[idx].entry)
+    }
+
+    fn get_prepared(&self, execution_root_id: &str) -> Option<&PreparedRootEntry> {
+        self.by_id.get(execution_root_id).map(|&idx| &self.all[idx])
     }
 
     fn root_generation(&self, execution_root_id: &str) -> Option<&str> {
-        self.by_id
-            .get(execution_root_id)
+        self.get(execution_root_id)
             .and_then(|entry| entry.worktree.as_ref())
             .and_then(|wt| wt.generation.as_ref())
             .map(|gen| gen.token.as_str())
@@ -628,18 +672,17 @@ impl WorkspaceRootIndex {
     /// most-specific path (for example when a path was reused across
     /// generations). Matches both lexical normalized paths and canonicalized
     /// real paths (including symlink aliases).
-    fn match_most_specific_path(&self, raw_path: &Path) -> Vec<&ExecutionRootEntry> {
-        let candidate_norm = normalize_or_raw(raw_path);
-        let candidate_real = canonicalize_with_ancestor(raw_path);
+    fn match_most_specific_prepared(&self, candidate: &PreparedPath) -> Vec<&ExecutionRootEntry> {
         let mut best_depth = 0usize;
         let mut matches = Vec::new();
         for root in &self.all {
-            let root_norm = normalize_or_raw(&root.filesystem_path);
-            let root_real = canonicalize_with_ancestor(&root.filesystem_path);
-            let matched_depth = if path_is_same_or_descendant(&candidate_norm, &root_norm) {
-                Some(root_norm.components().count())
-            } else if path_is_same_or_descendant(&candidate_real, &root_real) {
-                Some(root_real.components().count())
+            let matched_depth = if path_is_same_or_descendant(&candidate.norm, &root.path.norm) {
+                Some(root.path.norm_depth)
+            } else if path_is_same_or_descendant(
+                &candidate.real_and_depth().0,
+                &root.path.real_and_depth().0,
+            ) {
+                Some(root.path.real_and_depth().1)
             } else {
                 None
             };
@@ -647,13 +690,17 @@ impl WorkspaceRootIndex {
                 if depth > best_depth {
                     best_depth = depth;
                     matches.clear();
-                    matches.push(root);
+                    matches.push(&root.entry);
                 } else if depth == best_depth {
-                    matches.push(root);
+                    matches.push(&root.entry);
                 }
             }
         }
         matches
+    }
+
+    fn match_most_specific_path(&self, raw_path: &Path) -> Vec<&ExecutionRootEntry> {
+        self.match_most_specific_prepared(&PreparedPath::new(raw_path))
     }
 }
 
@@ -813,8 +860,7 @@ impl UsageViewBuilder {
 fn load_workspace_roots_on(
     connection: &Connection,
     workspace_id: &str,
-    builder: &mut UsageViewBuilder,
-) -> Result<Vec<ExecutionRootEntry>> {
+) -> Result<(WorkspaceRootIndex, Vec<WorkspaceUsageUncertainty>)> {
     let mut stmt = connection.prepare(
         "SELECT execution_root_id, payload_json
          FROM execution_root_entries
@@ -823,157 +869,826 @@ fn load_workspace_roots_on(
     )?;
     let mut rows = stmt.query([workspace_id])?;
     let mut roots = Vec::new();
+    let mut uncertainties = Vec::new();
     while let Some(row) = rows.next()? {
         let root_id: String = row.get(0)?;
         let payload: String = row.get(1)?;
         match holon_storage::workspace_context::decode_execution_root_entry_payload(&payload) {
             Ok(entry) => roots.push(entry),
             Err(error) => {
-                builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
+                uncertainties.push(WorkspaceUsageUncertainty::MalformedEvidence {
                     source: "execution_root_entries".into(),
                     record_id: root_id,
                     detail: error.to_string(),
-                })
+                });
             }
         }
     }
-    Ok(roots)
+    Ok((WorkspaceRootIndex::new(roots), uncertainties))
 }
 
-fn load_agent_identities_on(
-    connection: &Connection,
-) -> Result<(
-    HashMap<String, AgentIdentityRecord>,
-    HashMap<String, String>,
-)> {
-    let mut stmt = connection
-        .prepare("SELECT agent_id, payload_json FROM agent_identities ORDER BY agent_id ASC")?;
-    let mut rows = stmt.query([])?;
-    let mut identities = HashMap::new();
-    let mut malformed = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let agent_id: String = row.get(0)?;
-        let payload: String = row.get(1)?;
-        match serde_json::from_str::<AgentIdentityRecord>(&payload) {
-            Ok(record) => {
-                identities.insert(record.agent_id.clone(), record);
-            }
-            Err(error) => {
-                malformed.insert(agent_id, error.to_string());
-            }
+struct IdentityCache<'conn> {
+    connection: &'conn Connection,
+    by_id: HashMap<String, Option<Result<AgentIdentityRecord, String>>>,
+}
+
+impl<'conn> IdentityCache<'conn> {
+    fn new(connection: &'conn Connection) -> Self {
+        Self {
+            connection,
+            by_id: HashMap::new(),
         }
     }
-    Ok((identities, malformed))
+
+    fn get(&mut self, agent_id: &str) -> Result<Option<&Result<AgentIdentityRecord, String>>> {
+        if !self.by_id.contains_key(agent_id) {
+            let raw: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+                    [agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let decoded = raw.map(|payload| {
+                serde_json::from_str::<AgentIdentityRecord>(&payload).map_err(|e| e.to_string())
+            });
+            self.by_id.insert(agent_id.to_string(), decoded);
+        }
+        Ok(self.by_id.get(agent_id).and_then(Option::as_ref))
+    }
 }
 
-fn load_scoped_agent_states_on(
-    connection: &Connection,
-    query: &WorkspaceUsageQuery,
-    root_index: &WorkspaceRootIndex,
-    builder: &mut UsageViewBuilder,
-) -> Result<Vec<AgentState>> {
-    let target_root_path = query
-        .execution_root_id
-        .as_deref()
-        .and_then(|id| root_index.get(id))
-        .map(|entry| entry.filesystem_path.as_path());
-    // Select only agent states that touch `query.workspace_id`, reference the
-    // queried root (including via path aliases when `execution_root_id` is
-    // specified), have a legacy `worktree_session`, or have malformed JSON
-    // that cannot be ruled out of `query.workspace_id`.
-    let mut stmt = connection.prepare(
-        "SELECT agent_id, payload_json
-         FROM agent_states
-         WHERE (NOT json_valid(payload_json) AND (active_workspace_id IS NULL OR active_workspace_id = ?1))
-            OR active_workspace_id = ?1
-            OR json_extract(payload_json, '$.active_workspace_entry.workspace_id') = ?1
-            OR (?2 IS NOT NULL AND json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?2)
-            OR (?2 IS NOT NULL AND json_valid(payload_json) AND json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL)
-            OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
-            OR EXISTS (
-                SELECT 1
-                FROM json_each(
-                    CASE
-                        WHEN json_valid(payload_json)
-                         AND json_type(payload_json, '$.attached_workspaces') = 'array'
-                        THEN json_extract(payload_json, '$.attached_workspaces')
-                        ELSE '[]'
-                    END
-                ) a
-                WHERE a.value = ?1
-            )
-         ORDER BY agent_id ASC",
-    )?;
-    let mut rows = stmt.query(params![query.workspace_id, query.execution_root_id])?;
-    let mut states = Vec::new();
-    while let Some(row) = rows.next()? {
-        let agent_id: String = row.get(0)?;
-        let payload: String = row.get(1)?;
-        match serde_json::from_str::<AgentState>(&payload) {
-            Ok(state) => {
-                let touches_workspace = state.active_workspace_entry.as_ref().is_some_and(|e| {
-                    e.workspace_id == query.workspace_id
-                        || query.execution_root_id.as_deref() == Some(e.execution_root_id.as_str())
-                        || target_root_path.is_some_and(|root_path| {
-                            path_matches_checkout(&e.execution_root, root_path)
-                                || path_matches_checkout(&e.cwd, root_path)
-                        })
-                }) || state
-                    .attached_workspaces
-                    .iter()
-                    .any(|ws| ws == &query.workspace_id)
-                    || state.worktree_session.as_ref().is_some_and(|session| {
-                        !root_index
-                            .match_most_specific_path(&session.worktree_path)
-                            .is_empty()
-                            || target_root_path.is_some_and(|root_path| {
-                                path_matches_checkout(&session.worktree_path, root_path)
+struct PreparedAgentState {
+    state: AgentState,
+    active_exec_path: Option<PreparedPath>,
+    active_cwd_path: Option<PreparedPath>,
+    legacy_session_path: Option<PreparedPath>,
+}
+
+struct MalformedAgentState {
+    agent_id: String,
+    active_workspace_id: Option<String>,
+    parsed_json: Option<Value>,
+    detail: String,
+}
+
+impl MalformedAgentState {
+    fn from_raw(
+        agent_id: String,
+        active_workspace_id: Option<String>,
+        payload: &str,
+        detail: String,
+    ) -> Self {
+        Self {
+            agent_id,
+            active_workspace_id,
+            parsed_json: serde_json::from_str::<Value>(payload).ok(),
+            detail,
+        }
+    }
+
+    /// True when an `agent_states` row that failed `AgentState` deserialization
+    /// cannot be proven disjoint from `query`. Checks both the SQL
+    /// `active_workspace_id` column and any inspectable JSON fields so a stale
+    /// or mismatched column never hides a damaged `active_workspace_entry`,
+    /// `worktree_session`, or `attached_workspaces` reference.
+    fn touches_query(
+        &self,
+        query: &WorkspaceUsageQuery,
+        root_index: &WorkspaceRootIndex,
+        target_root: Option<&PreparedRootEntry>,
+    ) -> bool {
+        if query.holder_agent_id.as_deref() == Some(self.agent_id.as_str()) {
+            return true;
+        }
+        if self.active_workspace_id.as_deref() == Some(query.workspace_id.as_str()) {
+            return true;
+        }
+        let Some(Value::Object(obj)) = self.parsed_json.as_ref() else {
+            return self.active_workspace_id.is_none();
+        };
+
+        if let Some(active_val) = obj.get("active_workspace_entry") {
+            if !active_val.is_null() {
+                if query.execution_root_id.is_some() {
+                    return true;
+                }
+                match active_val.as_object() {
+                    Some(active_obj) => {
+                        match active_obj.get("workspace_id").and_then(Value::as_str) {
+                            Some(ws) if ws == query.workspace_id => return true,
+                            None => return true,
+                            Some(_other_ws) => {}
+                        }
+                        if active_obj
+                            .get("execution_root_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|rid| {
+                                root_index.get(rid).is_some()
+                                    || rid == format!("canonical_root:{}", query.workspace_id)
                             })
-                    });
-                if touches_workspace {
-                    states.push(state);
+                        {
+                            return true;
+                        }
+                        for path_field in ["execution_root", "cwd"] {
+                            if let Some(raw_path) =
+                                active_obj.get(path_field).and_then(Value::as_str)
+                            {
+                                let path = Path::new(raw_path);
+                                if !root_index.match_most_specific_path(path).is_empty()
+                                    || target_root.is_some_and(|target| {
+                                        path_matches_checkout(path, &target.entry.filesystem_path)
+                                    })
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    None => return true,
                 }
             }
-            Err(error) => {
-                builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
-                    source: "agent_states".into(),
-                    record_id: agent_id,
-                    detail: error.to_string(),
-                })
+        }
+
+        if obj.get("worktree_session").is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+
+        if let Some(attached_val) = obj.get("attached_workspaces") {
+            if !attached_val.is_null() {
+                match attached_val.as_array() {
+                    Some(items) => {
+                        if items
+                            .iter()
+                            .any(|item| item.as_str().is_none_or(|ws| ws == query.workspace_id))
+                        {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
             }
         }
+
+        false
     }
-    Ok(states)
+}
+
+enum CachedPassiveAgentState {
+    Valid(Box<AgentState>),
+    Malformed(MalformedAgentState),
+}
+
+impl CachedPassiveAgentState {
+    fn from_raw(agent_id: String, active_workspace_id: Option<String>, payload: &str) -> Self {
+        match serde_json::from_str::<AgentState>(payload) {
+            Ok(state) => Self::Valid(Box::new(state)),
+            Err(error) => Self::Malformed(MalformedAgentState::from_raw(
+                agent_id,
+                active_workspace_id,
+                payload,
+                error.to_string(),
+            )),
+        }
+    }
+}
+
+struct LoadedValidTask {
+    task_id: String,
+    owner_agent_id: String,
+    child_agent_id: Option<String>,
+    column_incarnation: Option<i64>,
+    status_col: String,
+    task: TaskRecord,
+    path_candidates: Vec<PreparedPath>,
+}
+
+enum LoadedTaskRow {
+    Valid(Box<LoadedValidTask>),
+    Malformed { task_id: String, detail: String },
+}
+
+enum LoadedToolRow {
+    Pending {
+        evidence_id: String,
+        agent_id: String,
+        explicit_incarnation: Option<u64>,
+        explicit_workdir: Option<PreparedPath>,
+    },
+    Malformed {
+        evidence_id: String,
+        agent_id: String,
+        detail: String,
+    },
+}
+
+/// Shared active-candidate snapshot evaluated across one or many
+/// `WorkspaceUsageQuery` entries inside the same SQLite read transaction (#5956).
+struct PreparedUsageSnapshot<'conn> {
+    connection: &'conn Connection,
+    workspace_roots: HashMap<String, (WorkspaceRootIndex, Vec<WorkspaceUsageUncertainty>)>,
+    candidate_states: Vec<PreparedAgentState>,
+    candidate_ids: HashSet<String>,
+    malformed_states: Vec<MalformedAgentState>,
+    malformed_ids: HashSet<String>,
+    referenced_execution_agents: Vec<String>,
+    passive_states: HashMap<String, Option<CachedPassiveAgentState>>,
+    strict_workspace_passive_ids: HashMap<String, Vec<String>>,
+    nonterminal_tasks: Vec<LoadedTaskRow>,
+    nonterminal_turns: Vec<(String, String, Option<u64>)>,
+    open_attempts: Vec<(String, String, Option<u64>)>,
+    pending_or_invalid_tools: Vec<LoadedToolRow>,
+    identities: IdentityCache<'conn>,
+    registered_root_workspaces: HashMap<String, Option<String>>,
+}
+
+impl<'conn> PreparedUsageSnapshot<'conn> {
+    fn load_on(
+        connection: &'conn Connection,
+        live_executions: &[WorkspaceExecutionObservation],
+    ) -> Result<Self> {
+        // 1. Load active/session/run/column-bound/malformed `agent_states`
+        //    candidates via `idx_agent_states_workspace_usage_candidates`.
+        let mut candidate_states = Vec::new();
+        let mut candidate_ids = HashSet::new();
+        let mut malformed_states = Vec::new();
+        let mut malformed_ids = HashSet::new();
+        {
+            let mut stmt = connection.prepare(ACTIVE_OR_INVALID_AGENT_STATES_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let agent_id: String = row.get(0)?;
+                let active_workspace_id: Option<String> = row.get(1)?;
+                let payload: String = row.get(2)?;
+                match serde_json::from_str::<AgentState>(&payload) {
+                    Ok(state) => {
+                        let active_exec_path = state
+                            .active_workspace_entry
+                            .as_ref()
+                            .map(|entry| PreparedPath::new(&entry.execution_root));
+                        let active_cwd_path = state
+                            .active_workspace_entry
+                            .as_ref()
+                            .map(|entry| PreparedPath::new(&entry.cwd));
+                        let legacy_session_path = state
+                            .worktree_session
+                            .as_ref()
+                            .map(|session| PreparedPath::new(&session.worktree_path));
+                        candidate_ids.insert(state.id.clone());
+                        candidate_ids.insert(agent_id);
+                        candidate_states.push(PreparedAgentState {
+                            state,
+                            active_exec_path,
+                            active_cwd_path,
+                            legacy_session_path,
+                        });
+                    }
+                    Err(error) => {
+                        malformed_ids.insert(agent_id.clone());
+                        malformed_states.push(MalformedAgentState::from_raw(
+                            agent_id,
+                            active_workspace_id,
+                            &payload,
+                            error.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Load nonterminal tasks once via `idx_tasks_nonterminal`.
+        let mut nonterminal_tasks = Vec::new();
+        {
+            let mut stmt = connection.prepare(NONTERMINAL_TASKS_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let task_id: String = row.get(0)?;
+                let owner_agent_id: String = row.get(1)?;
+                let child_agent_id: Option<String> = row.get(2)?;
+                let column_incarnation: Option<i64> = row.get(3)?;
+                let status_col: String = row.get(4)?;
+                let payload: String = row.get(5)?;
+                match serde_json::from_str::<TaskRecord>(&payload) {
+                    Ok(task) => {
+                        if is_terminal_task_status(&task.status) {
+                            continue;
+                        }
+                        let mut path_candidates = Vec::new();
+                        if let Some(detail) = task.detail.as_ref() {
+                            let mut raw_paths = Vec::new();
+                            if let Some(p) = detail
+                                .pointer("/worktree/worktree_path")
+                                .and_then(Value::as_str)
+                            {
+                                raw_paths.push(p);
+                            }
+                            if let Some(p) = detail.get("workdir").and_then(Value::as_str) {
+                                if !raw_paths.contains(&p) {
+                                    raw_paths.push(p);
+                                }
+                            }
+                            for p in raw_paths {
+                                path_candidates.push(PreparedPath::new(Path::new(p)));
+                            }
+                        }
+                        nonterminal_tasks.push(LoadedTaskRow::Valid(Box::new(LoadedValidTask {
+                            task_id,
+                            owner_agent_id,
+                            child_agent_id,
+                            column_incarnation,
+                            status_col,
+                            task,
+                            path_candidates,
+                        })));
+                    }
+                    Err(error) => {
+                        nonterminal_tasks.push(LoadedTaskRow::Malformed {
+                            task_id,
+                            detail: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Load non-terminal turns once via `idx_turn_records_nonterminal`.
+        let mut nonterminal_turns = Vec::new();
+        {
+            let mut stmt = connection.prepare(NONTERMINAL_TURNS_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let turn_id: String = row.get(0)?;
+                let agent_id: String = row.get(1)?;
+                let incarnation: Option<u64> = row
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(|v| u64::try_from(v).ok());
+                nonterminal_turns.push((turn_id, agent_id, incarnation));
+            }
+        }
+
+        // 4. Load open execution protocol attempts once via `execution_protocol_one_open_attempt`.
+        let mut open_attempts = Vec::new();
+        {
+            let mut stmt = connection.prepare(OPEN_EXECUTION_ATTEMPTS_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let attempt_id: String = row.get(0)?;
+                let agent_id: String = row.get(1)?;
+                let incarnation: Option<u64> = row
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(|v| u64::try_from(v).ok());
+                open_attempts.push((attempt_id, agent_id, incarnation));
+            }
+        }
+
+        // 5. Load pending or invalid tool executions once via `idx_tool_executions_pending_candidates`.
+        let mut pending_or_invalid_tools = Vec::new();
+        {
+            let mut stmt = connection.prepare(PENDING_OR_INVALID_TOOL_EXECUTIONS_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let evidence_id: String = row.get(0)?;
+                let agent_id: String = row.get(1)?;
+                let payload_str: String = row.get(2)?;
+                match serde_json::from_str::<Value>(&payload_str) {
+                    Ok(payload) => {
+                        if payload.get("status").and_then(Value::as_str) != Some("pending") {
+                            continue;
+                        }
+                        let explicit_incarnation = payload
+                            .pointer("/call_binding/incarnation")
+                            .and_then(Value::as_u64);
+                        let explicit_workdir = payload
+                            .pointer("/input/workdir")
+                            .and_then(Value::as_str)
+                            .or_else(|| payload.pointer("/input/cwd").and_then(Value::as_str))
+                            .or_else(|| payload.pointer("/input/path").and_then(Value::as_str))
+                            .map(|w| PreparedPath::new(Path::new(w)));
+                        pending_or_invalid_tools.push(LoadedToolRow::Pending {
+                            evidence_id,
+                            agent_id,
+                            explicit_incarnation,
+                            explicit_workdir,
+                        });
+                    }
+                    Err(error) => {
+                        pending_or_invalid_tools.push(LoadedToolRow::Malformed {
+                            evidence_id,
+                            agent_id,
+                            detail: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut snapshot = Self {
+            connection,
+            workspace_roots: HashMap::new(),
+            candidate_states,
+            candidate_ids,
+            malformed_states,
+            malformed_ids,
+            referenced_execution_agents: Vec::new(),
+            passive_states: HashMap::new(),
+            strict_workspace_passive_ids: HashMap::new(),
+            nonterminal_tasks,
+            nonterminal_turns,
+            open_attempts,
+            pending_or_invalid_tools,
+            identities: IdentityCache::new(connection),
+            registered_root_workspaces: HashMap::new(),
+        };
+
+        // Pre-resolve passive `agent_states` rows by primary key ONLY for
+        // agents that currently own an open turn, open attempt, pending/corrupt
+        // tool execution, or live execution observation.
+        let mut referenced_passive_set = BTreeSet::new();
+        for (_, agent_id, _) in &snapshot.nonterminal_turns {
+            if !snapshot.candidate_ids.contains(agent_id)
+                && !snapshot.malformed_ids.contains(agent_id)
+            {
+                referenced_passive_set.insert(agent_id.clone());
+            }
+        }
+        for (_, agent_id, _) in &snapshot.open_attempts {
+            if !snapshot.candidate_ids.contains(agent_id)
+                && !snapshot.malformed_ids.contains(agent_id)
+            {
+                referenced_passive_set.insert(agent_id.clone());
+            }
+        }
+        for tool in &snapshot.pending_or_invalid_tools {
+            let agent_id = match tool {
+                LoadedToolRow::Pending { agent_id, .. }
+                | LoadedToolRow::Malformed { agent_id, .. } => agent_id,
+            };
+            if !snapshot.candidate_ids.contains(agent_id)
+                && !snapshot.malformed_ids.contains(agent_id)
+            {
+                referenced_passive_set.insert(agent_id.clone());
+            }
+        }
+        for obs in live_executions {
+            if obs.state != WorkspaceExecutionState::Exited
+                && !snapshot.candidate_ids.contains(&obs.holder_agent_id)
+                && !snapshot.malformed_ids.contains(&obs.holder_agent_id)
+            {
+                referenced_passive_set.insert(obs.holder_agent_id.clone());
+            }
+        }
+        let referenced_execution_agents: Vec<String> = referenced_passive_set.into_iter().collect();
+        for agent_id in &referenced_execution_agents {
+            snapshot.ensure_passive_agent_loaded(agent_id)?;
+        }
+        snapshot.referenced_execution_agents = referenced_execution_agents;
+
+        Ok(snapshot)
+    }
+
+    fn ensure_workspace_roots_loaded(&mut self, workspace_id: &str) -> Result<()> {
+        if !self.workspace_roots.contains_key(workspace_id) {
+            let loaded = load_workspace_roots_on(self.connection, workspace_id)?;
+            self.workspace_roots
+                .insert(workspace_id.to_string(), loaded);
+        }
+        Ok(())
+    }
+
+    fn ensure_passive_agent_loaded(&mut self, agent_id: &str) -> Result<()> {
+        if self.candidate_ids.contains(agent_id)
+            || self.malformed_ids.contains(agent_id)
+            || self.passive_states.contains_key(agent_id)
+        {
+            return Ok(());
+        }
+        let raw: Option<(Option<String>, String)> = self
+            .connection
+            .query_row(
+                "SELECT active_workspace_id, payload_json FROM agent_states WHERE agent_id = ?1",
+                [agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let decoded = raw.map(|(active_workspace_id, payload)| {
+            CachedPassiveAgentState::from_raw(agent_id.to_string(), active_workspace_id, &payload)
+        });
+        self.passive_states.insert(agent_id.to_string(), decoded);
+        Ok(())
+    }
+
+    /// In `Strict` safety mode, load and decode every passive `agent_states`
+    /// row whose `attached_workspaces` references `workspace_id` (or has
+    /// non-array / non-string corruption in `attached_workspaces`) once per
+    /// distinct `workspace_id` in the snapshot.
+    fn ensure_strict_workspace_passive_loaded(&mut self, workspace_id: &str) -> Result<()> {
+        if self.strict_workspace_passive_ids.contains_key(workspace_id) {
+            return Ok(());
+        }
+        let mut stmt = self
+            .connection
+            .prepare(STRICT_WORKSPACE_PASSIVE_AGENT_STATES_SQL)?;
+        let mut rows = stmt.query([workspace_id])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            let agent_id: String = row.get(0)?;
+            let active_workspace_id: Option<String> = row.get(1)?;
+            let payload: String = row.get(2)?;
+            if self.candidate_ids.contains(&agent_id) || self.malformed_ids.contains(&agent_id) {
+                continue;
+            }
+            if !self.passive_states.contains_key(&agent_id) {
+                let cached = CachedPassiveAgentState::from_raw(
+                    agent_id.clone(),
+                    active_workspace_id,
+                    &payload,
+                );
+                self.passive_states.insert(agent_id.clone(), Some(cached));
+            }
+            ids.push(agent_id);
+        }
+        self.strict_workspace_passive_ids
+            .insert(workspace_id.to_string(), ids);
+        Ok(())
+    }
+
+    fn evaluate_query(
+        &mut self,
+        query: &WorkspaceUsageQuery,
+        live_executions: &[WorkspaceExecutionObservation],
+        mode: UsageQueryMode,
+    ) -> Result<WorkspaceUsageView> {
+        self.ensure_workspace_roots_loaded(&query.workspace_id)?;
+        if let Some(holder_id) = query.holder_agent_id.as_deref() {
+            self.ensure_passive_agent_loaded(holder_id)?;
+        }
+        if mode == UsageQueryMode::Strict {
+            self.ensure_strict_workspace_passive_loaded(&query.workspace_id)?;
+        }
+
+        let Self {
+            connection,
+            workspace_roots,
+            candidate_states,
+            candidate_ids,
+            malformed_states,
+            malformed_ids,
+            referenced_execution_agents,
+            passive_states,
+            strict_workspace_passive_ids,
+            nonterminal_tasks,
+            nonterminal_turns,
+            open_attempts,
+            pending_or_invalid_tools,
+            identities,
+            registered_root_workspaces,
+        } = self;
+
+        let mut builder = UsageViewBuilder::new(query.clone());
+        let (root_index, root_uncertainties) = workspace_roots
+            .get(&query.workspace_id)
+            .expect("workspace roots loaded");
+        for uncertainty in root_uncertainties {
+            builder.record_uncertainty(uncertainty.clone());
+        }
+
+        let target_root = query
+            .execution_root_id
+            .as_deref()
+            .and_then(|id| root_index.get_prepared(id));
+
+        for malformed in malformed_states.iter() {
+            if malformed.touches_query(query, root_index, target_root) {
+                builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
+                    source: "agent_states".into(),
+                    record_id: malformed.agent_id.clone(),
+                    detail: malformed.detail.clone(),
+                });
+            }
+        }
+
+        let mut scoped_candidates: Vec<&PreparedAgentState> = Vec::new();
+        let mut attached_agents = HashSet::<String>::new();
+        let mut active_by_agent = HashMap::<String, ActiveWorkspaceEntry>::new();
+        let mut legacy_worktree_by_agent = HashMap::<String, &PreparedPath>::new();
+
+        for candidate in candidate_states.iter() {
+            let state = &candidate.state;
+            let touches_workspace = state.active_workspace_entry.as_ref().is_some_and(|e| {
+                e.workspace_id == query.workspace_id
+                    || query.execution_root_id.as_deref() == Some(e.execution_root_id.as_str())
+                    || target_root.is_some_and(|target| {
+                        candidate
+                            .active_exec_path
+                            .as_ref()
+                            .is_some_and(|p| p.matches_checkout(&target.path))
+                            || candidate
+                                .active_cwd_path
+                                .as_ref()
+                                .is_some_and(|p| p.matches_checkout(&target.path))
+                    })
+            }) || state
+                .attached_workspaces
+                .iter()
+                .any(|ws| ws == &query.workspace_id)
+                || candidate
+                    .legacy_session_path
+                    .as_ref()
+                    .is_some_and(|session_path| {
+                        !root_index
+                            .match_most_specific_prepared(session_path)
+                            .is_empty()
+                            || target_root
+                                .is_some_and(|target| session_path.matches_checkout(&target.path))
+                    });
+            if !touches_workspace {
+                continue;
+            }
+            scoped_candidates.push(candidate);
+            if state
+                .attached_workspaces
+                .iter()
+                .any(|ws| ws == &query.workspace_id)
+            {
+                attached_agents.insert(state.id.clone());
+            }
+            if let Some(active) = state.active_workspace_entry.as_ref() {
+                if active.workspace_id == query.workspace_id {
+                    active_by_agent.insert(state.id.clone(), active.clone());
+                }
+            }
+            if let Some(session_path) = candidate.legacy_session_path.as_ref() {
+                legacy_worktree_by_agent.insert(state.id.clone(), session_path);
+            }
+        }
+
+        // Consult ONLY the passive `agent_states` rows applicable to THIS
+        // specific query (`referenced_execution_agents`, `query.holder_agent_id`,
+        // and—in `Strict` mode—passive rows attached to `query.workspace_id`),
+        // never iterating unrelated cache entries populated by sibling queries
+        // in the same batch.
+        let mut query_passive_ids = BTreeSet::<&str>::new();
+        for agent_id in referenced_execution_agents.iter() {
+            query_passive_ids.insert(agent_id.as_str());
+        }
+        if let Some(holder_id) = query.holder_agent_id.as_deref() {
+            if !candidate_ids.contains(holder_id) && !malformed_ids.contains(holder_id) {
+                query_passive_ids.insert(holder_id);
+            }
+        }
+        if mode == UsageQueryMode::Strict {
+            if let Some(ws_ids) = strict_workspace_passive_ids.get(&query.workspace_id) {
+                for agent_id in ws_ids {
+                    query_passive_ids.insert(agent_id.as_str());
+                }
+            }
+        }
+        for agent_id in query_passive_ids {
+            match passive_states.get(agent_id).and_then(Option::as_ref) {
+                Some(CachedPassiveAgentState::Valid(state)) => {
+                    if state
+                        .attached_workspaces
+                        .iter()
+                        .any(|ws| ws == &query.workspace_id)
+                    {
+                        attached_agents.insert(state.id.clone());
+                    }
+                }
+                Some(CachedPassiveAgentState::Malformed(malformed)) => {
+                    if malformed.touches_query(query, root_index, target_root) {
+                        builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
+                            source: "agent_states".into(),
+                            record_id: malformed.agent_id.clone(),
+                            detail: malformed.detail.clone(),
+                        });
+                    }
+                }
+                None => {}
+            }
+        }
+
+        for candidate in scoped_candidates {
+            let state = &candidate.state;
+            // Source 1A: Active selection.
+            if let Some(active) = state.active_workspace_entry.as_ref() {
+                collect_active_selection(
+                    state,
+                    active,
+                    candidate.active_exec_path.as_ref(),
+                    candidate.active_cwd_path.as_ref(),
+                    root_index,
+                    identities,
+                    query,
+                    &mut builder,
+                )?;
+            }
+
+            // Source 1B: Legacy `worktree_session` path reference.
+            if let Some(session_path) = candidate.legacy_session_path.as_ref() {
+                collect_legacy_worktree_session(
+                    state,
+                    session_path,
+                    root_index,
+                    identities,
+                    query,
+                    &mut builder,
+                )?;
+            }
+
+            // Source 3A: Durable `agent_states.current_run_id`.
+            if let Some(run_id) = state.current_run_id.as_deref() {
+                collect_durable_agent_execution(
+                    &state.id,
+                    None,
+                    run_id,
+                    WorkspaceExecutionSource::DurableRun,
+                    &active_by_agent,
+                    &attached_agents,
+                    &legacy_worktree_by_agent,
+                    root_index,
+                    identities,
+                    query,
+                    live_executions,
+                    &mut builder,
+                )?;
+            }
+        }
+
+        // Source 2: Nonterminal tasks (`queued`, `running`, `cancelling`).
+        collect_nonterminal_tasks(
+            nonterminal_tasks,
+            root_index,
+            identities,
+            query,
+            &mut builder,
+        )?;
+
+        // Source 3B: Durable non-terminal turns, open execution attempts, and
+        // pending tool executions.
+        collect_durable_executions(
+            nonterminal_turns,
+            open_attempts,
+            pending_or_invalid_tools,
+            &active_by_agent,
+            &attached_agents,
+            &legacy_worktree_by_agent,
+            root_index,
+            identities,
+            query,
+            live_executions,
+            &mut builder,
+        )?;
+
+        // Source 3C: Live runtime execution observations.
+        for observation in live_executions {
+            collect_live_execution_observation(
+                connection,
+                registered_root_workspaces,
+                observation,
+                &attached_agents,
+                root_index,
+                identities,
+                query,
+                &mut builder,
+            )?;
+        }
+
+        Ok(builder.finish())
+    }
 }
 
 fn resolve_holder_incarnation(
     agent_id: &str,
     explicit_incarnation: Option<u64>,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     source: &str,
     record_id: &str,
     builder: &mut UsageViewBuilder,
-) -> (Option<u64>, Option<AgentVisibility>) {
-    if let Some(detail) = malformed_identities.get(agent_id) {
-        builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
-            source: "agent_identities".into(),
-            record_id: agent_id.to_string(),
-            detail: detail.clone(),
-        });
-    }
-    let identity = identities.get(agent_id);
+) -> Result<(Option<u64>, Option<AgentVisibility>)> {
+    let identity = match identities.get(agent_id)? {
+        Some(Ok(record)) => Some(record),
+        Some(Err(detail)) => {
+            builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
+                source: "agent_identities".into(),
+                record_id: agent_id.to_string(),
+                detail: detail.clone(),
+            });
+            None
+        }
+        None => None,
+    };
     let visibility = identity.map(|record| record.visibility);
     if let Some(inc) = explicit_incarnation {
-        return (Some(inc), visibility);
+        return Ok((Some(inc), visibility));
     }
     if let Some(identity) = identity {
         if source == "agent_states" {
             // `agent_states` holds the current incarnation's durable state.
-            return (Some(identity.incarnation), visibility);
+            return Ok((Some(identity.incarnation), visibility));
         }
         if identity.incarnation == 1 && identity.status != AgentRegistryStatus::Deleted {
-            return (Some(1), visibility);
+            return Ok((Some(1), visibility));
         }
     }
     builder.record_uncertainty(WorkspaceUsageUncertainty::HolderIncarnationUnknown {
@@ -981,7 +1696,7 @@ fn resolve_holder_incarnation(
         source: source.to_string(),
         record_id: record_id.to_string(),
     });
-    (None, visibility)
+    Ok((None, visibility))
 }
 
 fn matches_holder_filter(
@@ -1039,35 +1754,37 @@ fn matches_root_generation(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_active_selection(
     state: &AgentState,
     active: &ActiveWorkspaceEntry,
+    active_exec_path: Option<&PreparedPath>,
+    active_cwd_path: Option<&PreparedPath>,
     root_index: &WorkspaceRootIndex,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     query: &WorkspaceUsageQuery,
     builder: &mut UsageViewBuilder,
-) {
+) -> Result<()> {
     let matched_by_alias_path = if let Some(expected_root) = query.execution_root_id.as_deref() {
         if active.execution_root_id == expected_root {
             if active.workspace_id != query.workspace_id {
-                return;
+                return Ok(());
             }
             false
-        } else if let Some(target_root) = root_index.get(expected_root) {
-            let matches_path =
-                path_matches_checkout(&active.execution_root, &target_root.filesystem_path)
-                    || path_matches_checkout(&active.cwd, &target_root.filesystem_path);
+        } else if let Some(target_root) = root_index.get_prepared(expected_root) {
+            let matches_path = active_exec_path
+                .is_some_and(|p| p.matches_checkout(&target_root.path))
+                || active_cwd_path.is_some_and(|p| p.matches_checkout(&target_root.path));
             if !matches_path {
-                return;
+                return Ok(());
             }
             true
         } else {
-            return;
+            return Ok(());
         }
     } else {
         if active.workspace_id != query.workspace_id {
-            return;
+            return Ok(());
         }
         false
     };
@@ -1086,17 +1803,16 @@ fn collect_active_selection(
         &state.id,
         builder,
     ) {
-        return;
+        return Ok(());
     }
     let (incarnation, visibility) = resolve_holder_incarnation(
         &state.id,
         None,
         identities,
-        malformed_identities,
         "agent_states",
         &state.id,
         builder,
-    );
+    )?;
     if !matches_holder_filter(
         query,
         &state.id,
@@ -1105,7 +1821,7 @@ fn collect_active_selection(
         &state.id,
         builder,
     ) {
-        return;
+        return Ok(());
     }
     builder.record_holder(
         state.id.clone(),
@@ -1122,20 +1838,20 @@ fn collect_active_selection(
         },
         visibility,
     );
+    Ok(())
 }
 
 fn collect_legacy_worktree_session(
     state: &AgentState,
-    worktree_path: &Path,
+    worktree_path: &PreparedPath,
     root_index: &WorkspaceRootIndex,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     query: &WorkspaceUsageQuery,
     builder: &mut UsageViewBuilder,
-) {
-    let matched_roots = root_index.match_most_specific_path(worktree_path);
+) -> Result<()> {
+    let matched_roots = root_index.match_most_specific_prepared(worktree_path);
     if matched_roots.is_empty() {
-        return;
+        return Ok(());
     }
     let targets: Vec<&ExecutionRootEntry> =
         if let Some(expected_root) = query.execution_root_id.as_deref() {
@@ -1147,17 +1863,16 @@ fn collect_legacy_worktree_session(
             matched_roots
         };
     if targets.is_empty() {
-        return;
+        return Ok(());
     }
     let (incarnation, visibility) = resolve_holder_incarnation(
         &state.id,
         None,
         identities,
-        malformed_identities,
         "agent_states",
         &state.id,
         builder,
-    );
+    )?;
     if !matches_holder_filter(
         query,
         &state.id,
@@ -1166,7 +1881,7 @@ fn collect_legacy_worktree_session(
         &state.id,
         builder,
     ) {
-        return;
+        return Ok(());
     }
     let ambiguous = targets.len() > 1;
     for root in targets {
@@ -1195,11 +1910,12 @@ fn collect_legacy_worktree_session(
             generation.map(str::to_owned),
             WorkspaceUsageIntent::Write,
             WorkspaceUsageReason::LegacyWorktreeSession {
-                worktree_path: worktree_path.to_path_buf(),
+                worktree_path: worktree_path.raw.clone(),
             },
             visibility,
         );
     }
+    Ok(())
 }
 
 struct TaskRootBinding {
@@ -1209,6 +1925,57 @@ struct TaskRootBinding {
     intent: WorkspaceUsageIntent,
     generation_unproven: bool,
 }
+
+pub(super) const ACTIVE_OR_INVALID_AGENT_STATES_SQL: &str = "
+SELECT agent_id, active_workspace_id, payload_json
+FROM agent_states
+WHERE active_workspace_id IS NOT NULL
+   OR current_run_id IS NOT NULL
+   OR CASE
+        WHEN json_valid(payload_json) THEN
+          json_type(payload_json) != 'object'
+          OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+          OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+          OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+        ELSE 1
+      END
+ORDER BY agent_id ASC";
+
+const STRICT_WORKSPACE_PASSIVE_AGENT_STATES_SQL: &str = "
+SELECT agent_id, active_workspace_id, payload_json
+FROM agent_states
+WHERE active_workspace_id IS NULL
+  AND current_run_id IS NULL
+  AND CASE
+        WHEN json_valid(payload_json) THEN
+          CASE
+            WHEN json_type(payload_json) = 'object'
+             AND json_extract(payload_json, '$.active_workspace_entry') IS NULL
+             AND json_extract(payload_json, '$.worktree_session') IS NULL
+             AND json_extract(payload_json, '$.current_run_id') IS NULL
+            THEN (
+                (
+                    json_extract(payload_json, '$.attached_workspaces') IS NOT NULL
+                    AND json_type(payload_json, '$.attached_workspaces') != 'array'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM json_each(
+                        CASE
+                            WHEN json_valid(payload_json)
+                             AND json_type(payload_json, '$.attached_workspaces') = 'array'
+                            THEN json_extract(payload_json, '$.attached_workspaces')
+                            ELSE '[]'
+                        END
+                    ) a
+                    WHERE a.value = ?1 OR a.type != 'text'
+                )
+            )
+            ELSE 0
+          END
+        ELSE 0
+      END
+ORDER BY agent_id ASC";
 
 pub(super) const NONTERMINAL_TASKS_SQL: &str = "
 SELECT task_id, owner_agent_id, child_agent_id, identity_incarnation, status, payload_json
@@ -1236,80 +2003,70 @@ WHERE CASE WHEN json_valid(payload_json)
       ELSE 1 END
 ORDER BY evidence_id ASC";
 
-fn collect_nonterminal_tasks_on(
-    connection: &Connection,
+fn collect_nonterminal_tasks(
+    nonterminal_tasks: &[LoadedTaskRow],
     root_index: &WorkspaceRootIndex,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     query: &WorkspaceUsageQuery,
     builder: &mut UsageViewBuilder,
 ) -> Result<()> {
-    let mut stmt = connection.prepare(NONTERMINAL_TASKS_SQL)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let task_id: String = row.get(0)?;
-        let owner_agent_id: String = row.get(1)?;
-        let child_agent_id: Option<String> = row.get(2)?;
-        let column_incarnation: Option<i64> = row.get(3)?;
-        let status_col: String = row.get(4)?;
-        let payload: String = row.get(5)?;
-
-        let task: TaskRecord = match serde_json::from_str(&payload) {
-            Ok(task) => task,
-            Err(error) => {
+    for loaded in nonterminal_tasks {
+        let valid = match loaded {
+            LoadedTaskRow::Valid(valid) => valid.as_ref(),
+            LoadedTaskRow::Malformed { task_id, detail } => {
                 builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
                     source: "tasks".into(),
-                    record_id: task_id,
-                    detail: error.to_string(),
+                    record_id: task_id.clone(),
+                    detail: detail.clone(),
                 });
                 continue;
             }
         };
-        if is_terminal_task_status(&task.status) {
-            continue;
-        }
-        let bindings = resolve_task_root_bindings(&task, root_index, query);
+        let bindings =
+            resolve_task_root_bindings(&valid.task, &valid.path_candidates, root_index, query);
         if bindings.is_empty() {
             continue;
         }
 
-        let explicit_incarnation = column_incarnation
+        let explicit_incarnation = valid
+            .column_incarnation
             .and_then(|value| u64::try_from(value).ok())
-            .or_else(|| task_detail_parent_incarnation(&task));
+            .or_else(|| task_detail_parent_incarnation(&valid.task));
         let (incarnation, visibility) = resolve_holder_incarnation(
-            &owner_agent_id,
+            &valid.owner_agent_id,
             explicit_incarnation,
             identities,
-            malformed_identities,
             "tasks",
-            &task_id,
+            &valid.task_id,
             builder,
-        );
+        )?;
         if !matches_holder_filter(
             query,
-            &owner_agent_id,
+            &valid.owner_agent_id,
             incarnation,
             "tasks",
-            &task_id,
+            &valid.task_id,
             builder,
         ) {
             continue;
         }
 
-        let task_child_id = child_agent_id.or_else(|| {
-            task.detail
+        let task_child_id = valid.child_agent_id.clone().or_else(|| {
+            valid
+                .task
+                .detail
                 .as_ref()
                 .and_then(|detail| detail.get("child_agent_id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
-        let status_str = task_status_label(&task.status, &status_col);
+        let status_str = task_status_label(&valid.task.status, &valid.status_col);
         for binding in bindings {
             if binding.generation_unproven && query.root_generation.is_some() {
                 builder.record_uncertainty(WorkspaceUsageUncertainty::RootGenerationUnknown {
                     execution_root_id: binding.execution_root_id.clone(),
                     source: "tasks".into(),
-                    record_id: task_id.clone(),
+                    record_id: valid.task_id.clone(),
                 });
             }
             if !binding.generation_unproven
@@ -1318,14 +2075,14 @@ fn collect_nonterminal_tasks_on(
                     binding.root_generation.as_deref(),
                     binding.execution_root_id.as_deref(),
                     "tasks",
-                    &task_id,
+                    &valid.task_id,
                     builder,
                 )
             {
                 continue;
             }
             builder.record_holder(
-                owner_agent_id.clone(),
+                valid.owner_agent_id.clone(),
                 incarnation,
                 query.workspace_id.clone(),
                 binding.execution_root_id,
@@ -1333,8 +2090,8 @@ fn collect_nonterminal_tasks_on(
                 binding.root_generation,
                 binding.intent,
                 WorkspaceUsageReason::NonterminalTask {
-                    task_id: task_id.clone(),
-                    kind: task.kind.as_str().to_string(),
+                    task_id: valid.task_id.clone(),
+                    kind: valid.task.kind.as_str().to_string(),
                     status: status_str.clone(),
                     child_agent_id: task_child_id.clone(),
                 },
@@ -1387,6 +2144,7 @@ fn task_intent(task: &TaskRecord) -> WorkspaceUsageIntent {
 
 fn resolve_task_root_bindings(
     task: &TaskRecord,
+    path_candidates: &[PreparedPath],
     root_index: &WorkspaceRootIndex,
     query: &WorkspaceUsageQuery,
 ) -> Vec<TaskRootBinding> {
@@ -1446,25 +2204,13 @@ fn resolve_task_root_bindings(
     }
 
     // Priority 2: Path-based match (`worktree.worktree_path` or `workdir`).
-    let mut path_candidates = Vec::new();
-    if let Some(p) = detail
-        .pointer("/worktree/worktree_path")
-        .and_then(Value::as_str)
-    {
-        path_candidates.push(p);
-    }
-    if let Some(p) = detail.get("workdir").and_then(Value::as_str) {
-        if !path_candidates.contains(&p) {
-            path_candidates.push(p);
-        }
-    }
     if path_candidates.is_empty() {
         return Vec::new();
     }
     let mut bindings = Vec::new();
     let mut seen_root_ids = HashSet::new();
-    for path_str in path_candidates {
-        let matched_roots = root_index.match_most_specific_path(Path::new(path_str));
+    for path_candidate in path_candidates {
+        let matched_roots = root_index.match_most_specific_prepared(path_candidate);
         for root in matched_roots {
             if let Some(expected_root) = query.execution_root_id.as_deref() {
                 if root.execution_root_id != expected_root {
@@ -1500,188 +2246,157 @@ fn resolve_task_root_bindings(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_durable_executions_on(
-    connection: &Connection,
+fn collect_durable_executions(
+    nonterminal_turns: &[(String, String, Option<u64>)],
+    open_attempts: &[(String, String, Option<u64>)],
+    pending_or_invalid_tools: &[LoadedToolRow],
     active_by_agent: &HashMap<String, ActiveWorkspaceEntry>,
     attached_agents: &HashSet<String>,
-    legacy_worktree_by_agent: &HashMap<String, PathBuf>,
+    legacy_worktree_by_agent: &HashMap<String, &PreparedPath>,
     root_index: &WorkspaceRootIndex,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     query: &WorkspaceUsageQuery,
     live_executions: &[WorkspaceExecutionObservation],
     builder: &mut UsageViewBuilder,
 ) -> Result<()> {
     // 1. Non-terminal turns (`terminal_kind IS NULL`).
-    {
-        let mut stmt = connection.prepare(NONTERMINAL_TURNS_SQL)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let turn_id: String = row.get(0)?;
-            let agent_id: String = row.get(1)?;
-            let incarnation: Option<u64> = row
-                .get::<_, Option<i64>>(2)?
-                .and_then(|v| u64::try_from(v).ok());
-            collect_durable_agent_execution(
-                &agent_id,
-                incarnation,
-                &turn_id,
-                WorkspaceExecutionSource::DurableTurn,
-                active_by_agent,
-                attached_agents,
-                legacy_worktree_by_agent,
-                root_index,
-                identities,
-                malformed_identities,
-                query,
-                live_executions,
-                builder,
-            );
-        }
+    for (turn_id, agent_id, incarnation) in nonterminal_turns {
+        collect_durable_agent_execution(
+            agent_id,
+            *incarnation,
+            turn_id,
+            WorkspaceExecutionSource::DurableTurn,
+            active_by_agent,
+            attached_agents,
+            legacy_worktree_by_agent,
+            root_index,
+            identities,
+            query,
+            live_executions,
+            builder,
+        )?;
     }
 
     // 2. Open execution protocol attempts (`lifecycle_state = 'open'`).
-    {
-        let mut stmt = connection.prepare(OPEN_EXECUTION_ATTEMPTS_SQL)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let attempt_id: String = row.get(0)?;
-            let agent_id: String = row.get(1)?;
-            let incarnation: Option<u64> = row
-                .get::<_, Option<i64>>(2)?
-                .and_then(|v| u64::try_from(v).ok());
-            collect_durable_agent_execution(
-                &agent_id,
-                incarnation,
-                &attempt_id,
-                WorkspaceExecutionSource::DurableAttempt,
-                active_by_agent,
-                attached_agents,
-                legacy_worktree_by_agent,
-                root_index,
-                identities,
-                malformed_identities,
-                query,
-                live_executions,
-                builder,
-            );
-        }
+    for (attempt_id, agent_id, incarnation) in open_attempts {
+        collect_durable_agent_execution(
+            agent_id,
+            *incarnation,
+            attempt_id,
+            WorkspaceExecutionSource::DurableAttempt,
+            active_by_agent,
+            attached_agents,
+            legacy_worktree_by_agent,
+            root_index,
+            identities,
+            query,
+            live_executions,
+            builder,
+        )?;
     }
 
     // 3. Pending external tool executions (`status = 'pending'`), matched against
     //    `idx_tool_executions_pending_candidates` so historical completed rows
     //    are never scanned while corrupt rows stay fail-closed.
-    {
-        let mut stmt = connection.prepare(PENDING_OR_INVALID_TOOL_EXECUTIONS_SQL)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let evidence_id: String = row.get(0)?;
-            let agent_id: String = row.get(1)?;
-            let payload_str: String = row.get(2)?;
-            let payload: Value = match serde_json::from_str(&payload_str) {
-                Ok(value) => value,
-                Err(error) => {
-                    let relevant_agent = active_by_agent.contains_key(&agent_id)
-                        || attached_agents.contains(&agent_id)
-                        || query.holder_agent_id.as_deref() == Some(agent_id.as_str());
-                    if relevant_agent {
-                        builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
-                            source: "tool_executions".into(),
-                            record_id: evidence_id,
-                            detail: error.to_string(),
-                        });
-                    }
-                    continue;
+    for row in pending_or_invalid_tools {
+        match row {
+            LoadedToolRow::Malformed {
+                evidence_id,
+                agent_id,
+                detail,
+            } => {
+                let relevant_agent = active_by_agent.contains_key(agent_id)
+                    || attached_agents.contains(agent_id)
+                    || query.holder_agent_id.as_deref() == Some(agent_id.as_str());
+                if relevant_agent {
+                    builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
+                        source: "tool_executions".into(),
+                        record_id: evidence_id.clone(),
+                        detail: detail.clone(),
+                    });
                 }
-            };
-            if payload.get("status").and_then(Value::as_str) != Some("pending") {
-                continue;
             }
-            let explicit_incarnation = payload
-                .pointer("/call_binding/incarnation")
-                .and_then(Value::as_u64);
-            let explicit_workdir = payload
-                .pointer("/input/workdir")
-                .and_then(Value::as_str)
-                .or_else(|| payload.pointer("/input/cwd").and_then(Value::as_str))
-                .or_else(|| payload.pointer("/input/path").and_then(Value::as_str));
-
-            if let Some(workdir) = explicit_workdir {
-                let matched_roots = root_index.match_most_specific_path(Path::new(workdir));
-                if matched_roots.is_empty() {
-                    continue;
-                }
-                let (incarnation, visibility) = resolve_holder_incarnation(
-                    &agent_id,
-                    explicit_incarnation,
-                    identities,
-                    malformed_identities,
-                    "tool_executions",
-                    &evidence_id,
-                    builder,
-                );
-                if !matches_holder_filter(
-                    query,
-                    &agent_id,
-                    incarnation,
-                    "tool_executions",
-                    &evidence_id,
-                    builder,
-                ) {
-                    continue;
-                }
-                for root in matched_roots {
-                    if let Some(expected_root) = query.execution_root_id.as_deref() {
-                        if root.execution_root_id != expected_root {
-                            continue;
-                        }
+            LoadedToolRow::Pending {
+                evidence_id,
+                agent_id,
+                explicit_incarnation,
+                explicit_workdir,
+            } => {
+                if let Some(workdir) = explicit_workdir.as_ref() {
+                    let matched_roots = root_index.match_most_specific_prepared(workdir);
+                    if matched_roots.is_empty() {
+                        continue;
                     }
-                    let generation = root_index
-                        .root_generation(&root.execution_root_id)
-                        .map(str::to_owned);
-                    if query.root_generation.is_some() {
-                        // A pending tool execution carries workdir, not a
-                        // checkout generation token.
-                        builder.record_uncertainty(
-                            WorkspaceUsageUncertainty::RootGenerationUnknown {
-                                execution_root_id: Some(root.execution_root_id.clone()),
-                                source: "tool_executions".into(),
-                                record_id: evidence_id.clone(),
+                    let (incarnation, visibility) = resolve_holder_incarnation(
+                        agent_id,
+                        *explicit_incarnation,
+                        identities,
+                        "tool_executions",
+                        evidence_id,
+                        builder,
+                    )?;
+                    if !matches_holder_filter(
+                        query,
+                        agent_id,
+                        incarnation,
+                        "tool_executions",
+                        evidence_id,
+                        builder,
+                    ) {
+                        continue;
+                    }
+                    for root in matched_roots {
+                        if let Some(expected_root) = query.execution_root_id.as_deref() {
+                            if root.execution_root_id != expected_root {
+                                continue;
+                            }
+                        }
+                        let generation = root_index
+                            .root_generation(&root.execution_root_id)
+                            .map(str::to_owned);
+                        if query.root_generation.is_some() {
+                            // A pending tool execution carries workdir, not a
+                            // checkout generation token.
+                            builder.record_uncertainty(
+                                WorkspaceUsageUncertainty::RootGenerationUnknown {
+                                    execution_root_id: Some(root.execution_root_id.clone()),
+                                    source: "tool_executions".into(),
+                                    record_id: evidence_id.clone(),
+                                },
+                            );
+                        }
+                        builder.record_holder(
+                            agent_id.clone(),
+                            incarnation,
+                            query.workspace_id.clone(),
+                            Some(root.execution_root_id.clone()),
+                            Some(root.filesystem_path.clone()),
+                            generation,
+                            WorkspaceUsageIntent::Write,
+                            WorkspaceUsageReason::InFlightExecution {
+                                execution_id: evidence_id.clone(),
+                                source: WorkspaceExecutionSource::DurablePendingTool,
+                                state: WorkspaceExecutionState::Running,
                             },
+                            visibility,
                         );
                     }
-                    builder.record_holder(
-                        agent_id.clone(),
-                        incarnation,
-                        query.workspace_id.clone(),
-                        Some(root.execution_root_id.clone()),
-                        Some(root.filesystem_path.clone()),
-                        generation,
-                        WorkspaceUsageIntent::Write,
-                        WorkspaceUsageReason::InFlightExecution {
-                            execution_id: evidence_id.clone(),
-                            source: WorkspaceExecutionSource::DurablePendingTool,
-                            state: WorkspaceExecutionState::Running,
-                        },
-                        visibility,
-                    );
+                } else {
+                    collect_durable_agent_execution(
+                        agent_id,
+                        *explicit_incarnation,
+                        evidence_id,
+                        WorkspaceExecutionSource::DurablePendingTool,
+                        active_by_agent,
+                        attached_agents,
+                        legacy_worktree_by_agent,
+                        root_index,
+                        identities,
+                        query,
+                        live_executions,
+                        builder,
+                    )?;
                 }
-            } else {
-                collect_durable_agent_execution(
-                    &agent_id,
-                    explicit_incarnation,
-                    &evidence_id,
-                    WorkspaceExecutionSource::DurablePendingTool,
-                    active_by_agent,
-                    attached_agents,
-                    legacy_worktree_by_agent,
-                    root_index,
-                    identities,
-                    malformed_identities,
-                    query,
-                    live_executions,
-                    builder,
-                );
             }
         }
     }
@@ -1697,14 +2412,13 @@ fn collect_durable_agent_execution(
     source: WorkspaceExecutionSource,
     active_by_agent: &HashMap<String, ActiveWorkspaceEntry>,
     attached_agents: &HashSet<String>,
-    legacy_worktree_by_agent: &HashMap<String, PathBuf>,
+    legacy_worktree_by_agent: &HashMap<String, &PreparedPath>,
     root_index: &WorkspaceRootIndex,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     query: &WorkspaceUsageQuery,
     live_executions: &[WorkspaceExecutionObservation],
     builder: &mut UsageViewBuilder,
-) {
+) -> Result<()> {
     // If a live execution observation already binds this exact execution_id,
     // let the live observation carry its exact root and state (unless the live
     // observation claims Exited while durable state is still open, in which
@@ -1714,27 +2428,26 @@ fn collect_durable_agent_execution(
             && obs.holder_agent_id == agent_id
             && obs.state != WorkspaceExecutionState::Exited
     }) {
-        return;
+        return Ok(());
     }
 
     let is_relevant = active_by_agent.contains_key(agent_id)
         || attached_agents.contains(agent_id)
         || legacy_worktree_by_agent
             .get(agent_id)
-            .is_some_and(|path| !root_index.match_most_specific_path(path).is_empty());
+            .is_some_and(|path| !root_index.match_most_specific_prepared(path).is_empty());
     if !is_relevant {
-        return;
+        return Ok(());
     }
 
     let (incarnation, visibility) = resolve_holder_incarnation(
         agent_id,
         explicit_incarnation,
         identities,
-        malformed_identities,
         "durable_execution",
         execution_id,
         builder,
-    );
+    )?;
     if !matches_holder_filter(
         query,
         agent_id,
@@ -1743,13 +2456,13 @@ fn collect_durable_agent_execution(
         execution_id,
         builder,
     ) {
-        return;
+        return Ok(());
     }
 
     if let Some(active) = active_by_agent.get(agent_id) {
         if let Some(expected_root) = query.execution_root_id.as_deref() {
             if active.execution_root_id != expected_root {
-                return;
+                return Ok(());
             }
         }
         let generation = root_index
@@ -1763,7 +2476,7 @@ fn collect_durable_agent_execution(
             execution_id,
             builder,
         ) {
-            return;
+            return Ok(());
         }
         builder.record_holder(
             agent_id.to_string(),
@@ -1780,7 +2493,7 @@ fn collect_durable_agent_execution(
             },
             visibility,
         );
-        return;
+        return Ok(());
     }
 
     // The agent is attached to this workspace (or has a legacy worktree path),
@@ -1793,16 +2506,17 @@ fn collect_durable_agent_execution(
         holder_agent_id: agent_id.to_string(),
         holder_incarnation: incarnation,
     });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_live_execution_observation(
     connection: &Connection,
+    registered_root_workspaces: &mut HashMap<String, Option<String>>,
     observation: &WorkspaceExecutionObservation,
     attached_agents: &HashSet<String>,
     root_index: &WorkspaceRootIndex,
-    identities: &HashMap<String, AgentIdentityRecord>,
-    malformed_identities: &HashMap<String, String>,
+    identities: &mut IdentityCache<'_>,
     query: &WorkspaceUsageQuery,
     builder: &mut UsageViewBuilder,
 ) -> Result<()> {
@@ -1810,16 +2524,18 @@ fn collect_live_execution_observation(
         return Ok(());
     }
 
-    let target_root_path = query
+    let target_root = query
         .execution_root_id
         .as_deref()
-        .and_then(|id| root_index.get(id))
-        .map(|entry| entry.filesystem_path.as_path());
-    let path_aliases_target = target_root_path.is_some_and(|root_path| {
-        observation
-            .execution_root_path
-            .as_deref()
-            .is_some_and(|path| path_matches_checkout(path, root_path))
+        .and_then(|id| root_index.get_prepared(id));
+    let obs_prepared_path = observation
+        .execution_root_path
+        .as_deref()
+        .map(PreparedPath::new);
+    let path_aliases_target = target_root.is_some_and(|target| {
+        obs_prepared_path
+            .as_ref()
+            .is_some_and(|path| path.matches_checkout(&target.path))
     });
 
     // Check workspace association.
@@ -1832,8 +2548,8 @@ fn collect_live_execution_observation(
 
     // Resolve root by explicit ID or path.
     let resolved_root_id = observation.execution_root_id.clone().or_else(|| {
-        observation.execution_root_path.as_deref().and_then(|path| {
-            let matched = root_index.match_most_specific_path(path);
+        obs_prepared_path.as_ref().and_then(|path| {
+            let matched = root_index.match_most_specific_prepared(path);
             if let Some(expected_root) = query.execution_root_id.as_deref() {
                 if let Some(exact) = matched
                     .iter()
@@ -1853,17 +2569,23 @@ fn collect_live_execution_observation(
             let belongs_here = root_index.get(root_id).is_some()
                 || root_id == format!("canonical_root:{}", query.workspace_id);
             if !belongs_here {
-                let registered_ws: Option<String> = connection
-                    .query_row(
-                        "SELECT workspace_id FROM execution_root_entries WHERE execution_root_id = ?1",
-                        [root_id],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                if registered_ws
-                    .as_deref()
-                    .is_some_and(|ws| ws != query.workspace_id)
-                {
+                let registered_ws = match registered_root_workspaces.get(root_id) {
+                    Some(cached) => cached.as_deref(),
+                    None => {
+                        let looked_up: Option<String> = connection
+                            .query_row(
+                                "SELECT workspace_id FROM execution_root_entries WHERE execution_root_id = ?1",
+                                [root_id],
+                                |row| row.get(0),
+                            )
+                            .ok();
+                        registered_root_workspaces
+                            .entry(root_id.to_string())
+                            .or_insert(looked_up)
+                            .as_deref()
+                    }
+                };
+                if registered_ws.is_some_and(|ws| ws != query.workspace_id) {
                     return Ok(());
                 }
             }
@@ -1874,11 +2596,10 @@ fn collect_live_execution_observation(
         &observation.holder_agent_id,
         observation.holder_incarnation,
         identities,
-        malformed_identities,
         "live_execution",
         &observation.execution_id,
         builder,
-    );
+    )?;
     if !matches_holder_filter(
         query,
         &observation.holder_agent_id,
