@@ -111,6 +111,16 @@ fn apply_migration_waits_for_an_external_writer_without_busy_snapshot() -> Resul
     let path = dir.path().join("runtime.sqlite");
     let mut applier_connection = file_connection(&path)?;
     ensure_migration_table(&applier_connection)?;
+    // The synthetic v9001 migration writes a post-bootstrap ledger entry.
+    let bootstrap = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == MIGRATION_COMPATIBILITY_VERSION)
+        .unwrap();
+    apply_migration(
+        &mut applier_connection,
+        bootstrap,
+        unexpected_runtime_backfill,
+    )?;
     let mut writer_connection = file_connection(&path)?;
     writer_connection.busy_timeout(Duration::from_millis(5_000))?;
 
@@ -151,6 +161,12 @@ fn apply_migration_waits_for_an_external_writer_without_busy_snapshot() -> Resul
 
     let verification = file_connection(&path)?;
     assert_eq!(current_schema_version(&verification)?, expected_version);
+    let compatible: bool = verification.query_row(
+        "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
+        [expected_version],
+        |row| row.get(0),
+    )?;
+    assert!(!compatible);
     assert!(table_exists(&verification, "applied_by_migration")?);
     Ok(())
 }
