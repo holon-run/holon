@@ -1,17 +1,30 @@
 use std::process::Command;
 
 fn main() {
-    // Release builds may override the reported version with the full release
-    // tag (for example `0.62.0-beta.20261124`) without bumping Cargo.toml;
-    // daily beta trains rely on this, stable releases set it to the same
-    // version Cargo.toml already declares.
-    let tag_version = std::env::var("HOLON_PKG_VERSION_OVERRIDE")
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".into());
+    let version = resolve_product_version(&pkg_version);
+    configure_build(&version);
+}
+
+/// Resolve the product version embedded by a build.
+///
+/// Release builds may override the reported version with the full release
+/// tag (for example `0.62.0-beta.20261124`) without bumping Cargo.toml;
+/// daily beta trains rely on this, stable releases set it to the same
+/// version Cargo.toml already declares. An unset or empty override falls back
+/// to `manifest_version`. Every package that embeds a product version must
+/// resolve it here so one build reports the same value everywhere.
+///
+/// Also declares the cargo env watch, so every build script that embeds a
+/// product version reruns when the override changes instead of keeping a
+/// stale value in a shared build directory.
+pub(crate) fn resolve_product_version(manifest_version: &str) -> String {
+    println!("cargo:rerun-if-env-changed=HOLON_PKG_VERSION_OVERRIDE");
+    std::env::var("HOLON_PKG_VERSION_OVERRIDE")
         .ok()
         .map(|v| v.trim().trim_start_matches('v').to_string())
-        .filter(|v| !v.is_empty());
-    let version = tag_version
-        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".into()));
-    configure_build(&version);
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| manifest_version.to_owned())
 }
 
 pub(crate) fn configure_build(pkg_version: &str) {
