@@ -282,6 +282,8 @@ impl AcpClient {
                 "required permission mode `{requested}` unavailable; advertised modes: {choices:?}; check adapter version and managed policy"
             )));
         }
+        self.connection
+            .require_permission_mode(&session.session_id, requested);
         let result = self.connection.request_with_timeout(
             "session/set_config_option",
             serde_json::json!({"sessionId":session.session_id,"configId":"mode","value":requested}),

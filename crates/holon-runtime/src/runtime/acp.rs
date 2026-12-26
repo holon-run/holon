@@ -4314,22 +4314,8 @@ impl super::RuntimeHandle {
         };
 
         self.record_live_acp_model(session).await?;
-        // Model changes and asynchronous updates replace the entire option set.
-        // A previous permission echo cannot authorize a different current mode.
-        if let Some(required) = required_permission_mode(profile.spec.policy, profile.sandbox) {
-            ensure!(
-                session
-                    .model_info
-                    .extra
-                    .get("configOptions")
-                    .and_then(Value::as_array)
-                    .is_some_and(|options| options
-                        .iter()
-                        .any(|opt| opt["id"] == "mode" && opt["currentValue"] == required)),
-                "ACP harness `{}` no longer confirms permission mode `{required}`",
-                profile.spec.name
-            );
-        }
+        // The connection rechecks permission mode in wire order at prompt
+        // dispatch. Model metadata can already be stale at this point.
         match thinking_failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -4763,6 +4749,13 @@ impl super::RuntimeHandle {
             }
         };
 
+        if let Outcome::Settled(Err(error @ holon_acp::AcpError::PermissionModeChanged { .. })) =
+            &outcome
+        {
+            self.clear_live_acp_model();
+            control.cancel_and_reap().await;
+            return Err(anyhow!("ACP harness `{}`: {error}", profile.spec.name));
+        }
         let projection = project_updates(&updates);
         let stop_reason = match &outcome {
             Outcome::Settled(Ok(result)) => stop_reason_label(&result.stop_reason).to_string(),

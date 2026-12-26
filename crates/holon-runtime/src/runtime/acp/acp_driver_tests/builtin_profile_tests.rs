@@ -165,6 +165,39 @@ async fn builtin_profiles_real_stdio_negotiate_and_reopen_without_replay() -> Re
 }
 
 #[tokio::test]
+async fn builtin_profiles_recheck_read_only_at_prompt_dispatch() -> Result<()> {
+    for (case, allowed) in [
+        ("notify-changed", false),
+        ("notify-missing", false),
+        ("notify-same", true),
+        ("notify-before", true),
+    ] {
+        let (_home, workspace, runtime) = acp_continuity_runtime();
+        let root = workspace.path();
+        setup(&runtime, root, "codex");
+        fs::write(root.join("case"), case)?;
+        let result = run(
+            &runtime,
+            &execution(root, false),
+            "codex",
+            "read",
+            CancellationToken::new(),
+        )
+        .await;
+        runtime.retire_acp_session("test").await;
+        let wire = fs::read_to_string(root.join("wire"))?;
+        assert!(wire.contains("mode=read-only") && wire.contains("reasoning_effort=high"));
+        assert_eq!(wire.contains("session/prompt"), allowed, "{case}: {wire}");
+        if allowed {
+            assert_eq!(result?, "answer");
+        } else {
+            assert!(format!("{:#}", result.unwrap_err()).contains("read-only"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn builtin_profiles_fail_before_prompt_when_incompatible() -> Result<()> {
     for profile in PROFILES {
         for case in ["model", "reasoning_effort", "mode", "version", "auth"] {

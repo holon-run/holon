@@ -18,7 +18,7 @@ use crate::handler::{
     AcpClientHandler, ElicitationRequest, PermissionOutcome, PermissionRequest, PermissionResponse,
 };
 use crate::jsonrpc::{Frame, RpcId};
-use crate::protocol::SessionNotification;
+use crate::protocol::{SessionNotification, SessionUpdate};
 
 /// Failure delivered to a waiting outbound request.
 enum RequestFailure {
@@ -26,12 +26,33 @@ enum RequestFailure {
     Client(AcpError),
 }
 
-type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, RequestFailure>>>;
+struct PendingRequest {
+    sender: oneshot::Sender<Result<Value, RequestFailure>>,
+    config_session: Option<String>,
+}
+
+struct PermissionMode {
+    required: String,
+    confirmed: bool,
+}
+
+impl PermissionMode {
+    fn observe(&mut self, options: &[Value]) {
+        let mut modes = options.iter().filter(|opt| opt["id"] == "mode");
+        self.confirmed = modes
+            .next()
+            .is_some_and(|opt| opt["currentValue"] == self.required)
+            && modes.next().is_none();
+    }
+}
 
 /// A single ACP connection. Cheap to share behind `Arc`.
 pub struct AcpConnection {
     writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
-    pending: Mutex<PendingMap>,
+    pending: Mutex<HashMap<u64, PendingRequest>>,
+    // The reader sees responses and notifications in wire order, unlike
+    // consumers polling the oneshot and notification channels separately.
+    permission_modes: std::sync::Mutex<HashMap<String, PermissionMode>>,
     cancel_tx: watch::Sender<u64>,
     notifications_tx: mpsc::UnboundedSender<SessionNotification>,
     handler: Arc<dyn AcpClientHandler>,
@@ -55,6 +76,7 @@ impl AcpConnection {
         let connection = Arc::new(Self {
             writer: Mutex::new(Box::new(write_half)),
             pending: Mutex::new(HashMap::new()),
+            permission_modes: Default::default(),
             cancel_tx,
             notifications_tx,
             handler,
@@ -90,6 +112,7 @@ impl AcpConnection {
         let connection = Arc::new(Self {
             writer: Mutex::new(Box::new(writer)),
             pending: Mutex::new(HashMap::new()),
+            permission_modes: Default::default(),
             cancel_tx,
             notifications_tx,
             handler,
@@ -135,13 +158,27 @@ impl AcpConnection {
     ) -> Result<Value, AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        self.write_frame(Frame::Request {
-            id: RpcId::Number(id),
-            method: method.to_string(),
-            params: Some(params),
-        })
-        .await?;
+        let config_session = session_id
+            .filter(|_| method == "session/set_config_option")
+            .map(str::to_owned);
+        self.pending.lock().await.insert(
+            id,
+            PendingRequest {
+                sender: tx,
+                config_session,
+            },
+        );
+        if let Err(error) = self
+            .write_frame(Frame::Request {
+                id: RpcId::Number(id),
+                method: method.to_string(),
+                params: Some(params),
+            })
+            .await
+        {
+            self.pending.lock().await.remove(&id);
+            return Err(error);
+        }
         let received = match timeout {
             Some(limit) => match tokio::time::timeout(limit, rx).await {
                 Ok(received) => received,
@@ -202,6 +239,19 @@ impl AcpConnection {
             .await;
     }
 
+    pub(crate) fn require_permission_mode(&self, session: &str, required: &str) {
+        self.permission_modes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                session.to_owned(),
+                PermissionMode {
+                    required: required.to_owned(),
+                    confirmed: false,
+                },
+            );
+    }
+
     async fn write_frame(&self, frame: Frame) -> Result<(), AcpError> {
         if self.is_closed() {
             return Err(AcpError::Closed);
@@ -209,8 +259,40 @@ impl AcpConnection {
         let mut line = frame.to_line()?;
         line.push('\n');
         let mut writer = self.writer.lock().await;
+        let mut bytes = line.as_bytes();
+        let prompt_session = match &frame {
+            Frame::Request {
+                method,
+                params: Some(params),
+                ..
+            } if method == "session/prompt" => params["sessionId"].as_str(),
+            _ => None,
+        };
+        if let Some(session) = prompt_session {
+            // Recheck even after writer backpressure. Once the first
+            // byte is accepted, finish the frame without interruption.
+            let written = std::future::poll_fn(|cx| {
+                let modes = self
+                    .permission_modes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(mode) = modes.get(session).filter(|mode| !mode.confirmed) {
+                    return std::task::Poll::Ready(Err(AcpError::PermissionModeChanged {
+                        required: mode.required.clone(),
+                    }));
+                }
+                std::pin::Pin::new(&mut *writer)
+                    .poll_write(cx, bytes)
+                    .map_err(|error| AcpError::transport(error.to_string()))
+            })
+            .await?;
+            if written == 0 {
+                return Err(AcpError::Closed);
+            }
+            bytes = &bytes[written..];
+        }
         writer
-            .write_all(line.as_bytes())
+            .write_all(bytes)
             .await
             .map_err(|error| AcpError::transport(error.to_string()))?;
         writer
@@ -266,8 +348,23 @@ impl AcpConnection {
         let RpcId::Number(number) = id else {
             return;
         };
-        if let Some(sender) = self.pending.lock().await.remove(&number) {
-            let _ = sender.send(result);
+        if let Some(request) = self.pending.lock().await.remove(&number) {
+            if let (Some(session), Ok(value)) = (request.config_session, &result) {
+                if let Some(mode) = self
+                    .permission_modes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&session)
+                {
+                    mode.observe(
+                        value["configOptions"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            let _ = request.sender.send(result);
         }
     }
 
@@ -277,6 +374,22 @@ impl AcpConnection {
         }
         match SessionNotification::from_params(params) {
             Ok(Some(notification)) => {
+                if let Some(mode) = self
+                    .permission_modes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&notification.session_id)
+                {
+                    match &notification.update {
+                        SessionUpdate::ConfigOptionUpdate { config_options } => {
+                            mode.observe(config_options)
+                        }
+                        SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                            mode.confirmed &= *current_mode_id == mode.required;
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = self.notifications_tx.send(notification);
             }
             Ok(None) => {}
@@ -306,8 +419,8 @@ impl AcpConnection {
 
     async fn fail_pending(&self, failure: RequestFailure) {
         let pending = std::mem::take(&mut *self.pending.lock().await);
-        for (_, sender) in pending {
-            let _ = sender.send(Err(failure.clone()));
+        for (_, request) in pending {
+            let _ = request.sender.send(Err(failure.clone()));
         }
     }
 }

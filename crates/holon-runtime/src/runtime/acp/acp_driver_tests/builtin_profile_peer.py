@@ -25,6 +25,8 @@ options = {
 }
 if profile != "dsh":
     options["mode"] = option("mode", ["unsafe", "workspace-write" if profile == "codex" else "default"], "mode")
+if profile == "codex":
+    options["mode"]["options"].append(dict(name="read-only", value="read-only"))
 if case in options:
     del options[case]
 
@@ -61,6 +63,20 @@ for line in sys.stdin:
         assert params["value"] in [v["value"] for v in item["options"]]
         item["currentValue"] = params["value"]
         result = dict(configOptions=list(options.values()))
+        if case.startswith("notify-") and params["configId"] == "reasoning_effort":
+            response = json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result))
+            if case == "notify-missing":
+                del options["mode"]
+            elif case != "notify-same":
+                options["mode"]["currentValue"] = "workspace-write"
+            change = dict(sessionUpdate="config_option_update", configOptions=list(options.values()))
+            notification = json.dumps(dict(jsonrpc="2.0", method="session/update",
+                                           params=dict(sessionId="shared-id", update=change)))
+            frames = [response, notification]
+            if case == "notify-before":
+                frames.reverse()
+            print("\n".join(frames), flush=True)
+            continue
     elif method == "session/prompt":
         assert options["model"]["currentValue"] == "second"
         assert options["reasoning_effort"]["currentValue"] == "high"
