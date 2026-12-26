@@ -174,7 +174,14 @@ Select an agent from the Dashboard to open its conversation page:
   Verbose (tool calls and intermediate results), and Debug (full runtime
   metadata including tool execution records).
 - **Input bar** — send operator messages to the selected agent, or paste files
-  directly from your clipboard as attachments.
+  directly from your clipboard as attachments. Typing `@` opens a completion
+  menu of the currently visible agents, filtered by display name or agent ID.
+  It is not offered inside Markdown code spans, fenced code blocks, or IME
+  composition. Navigate with `↑` / `↓`, confirm with `Enter`, `Tab`, click, or
+  tap, and close it with `Esc` without changing your text. Confirming replaces
+  only the `@...` fragment before the cursor with plain text
+  (`@agent:<agent_id>`); the message is sent as normal text to the current
+  conversation and does not wake the referenced agent.
 - **Tool execution details** — expand individual tool calls in the message
   stream to inspect request/response payloads, timing, and metadata.
   Tool result panels show structured output alongside raw data, making

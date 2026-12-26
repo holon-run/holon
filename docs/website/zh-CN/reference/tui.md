@@ -33,9 +33,10 @@ Agent。查看未加载或已停止的 public Agent 不会启动它。首次状�
 holon tui --no-alt-screen
 ```
 
-连接远程 Holon daemon：
+用已保存的连接配置文件或直接参数连接远程 Holon daemon：
 
 ```bash
+holon --profile lab tui
 holon tui --connect https://your-server:8787 --token "your-token"
 holon tui --connect https://your-server:8787 --token-file ~/.holon/token
 holon tui --connect https://your-server:8787 --token-profile my-profile
@@ -43,12 +44,13 @@ holon tui --connect https://your-server:8787 --token-profile my-profile
 
 | 选项 | 说明 |
 |--------|-------------|
+| `--profile <NAME>` | 根级标志（置于 `tui` 之前），从 `$HOLON_HOME/profiles.toml` 或 `local` 选择配置文件 |
 | `--agent <AGENT_ID>` | 选择准确的 public Agent ID；本次会话所有选择变更均不写入共享记忆 |
 | `--no-alt-screen` | 禁用备用屏幕缓冲区 |
-| `--connect <URL>` | 连接远程 daemon |
-| `--token <TOKEN>` | 远程连接的 Bearer token |
-| `--token-file <FILE>` | 从文件读取 token |
-| `--token-profile <PROFILE>` | 使用已保存的 token profile |
+| `--connect <URL>` | 直连远程 daemon（与 `--profile` 互斥） |
+| `--token <TOKEN>` | 直连远程的 Bearer token |
+| `--token-file <FILE>` | 从文件读取直连 token |
+| `--token-profile <PROFILE>` | 使用已保存的 token profile 直连 |
 
 ## 基本导航
 
@@ -159,14 +161,30 @@ Brief 正文可读后才一次折叠，Brief 保留在折叠区外。提前到�
 
 ## 远程连接
 
-当 Holon 作为 daemon 运行在远程机器上时，用 `--connect` 连接：
+当 Holon 作为 daemon 运行在远程机器上时，用已保存的连接配置文件（见
+[连接到远程 Holon 运行时](/zh-CN/guides/connect-remote-runtime.md#连接配置文件connection-profiles)）
+或直接 `--connect` 参数连接：
 
 ```bash
 holon daemon start --access tunnel   # 在远程机器上
+holon --profile lab tui
+# 或直接连接：
 holon tui --connect https://your-server:8787 --token "your-token"
 ```
 
 daemon 必须以接受远程连接的访问模式启动（`tunnel`、`lan` 或 `tailnet`）。本地 TUI 连接用 `--access local`。
+
+绑定配置文件的 TUI 会话会隔离自身状态，并在认证失败时停止：
+
+- **标志互斥：** 根级 `--profile <NAME>`（包括 `--profile local`）与
+  `--connect`、`--token`、`--token-file`、`--token-profile` 互斥。
+- **隔离的选择状态：** 记忆的 Agent 选择按 `(profile, origin)` 分开存储，
+  不会与本地状态、直接 `--connect` 状态或指向同一 origin 的其他配置文件
+  相互干扰。
+- **会话吊销与认证错误：** 遇到 `401`/`403` 认证失败或本地会话被吊销
+  （例如执行 `holon --profile <NAME> logout` 之后），TUI 立即停止活跃流
+  与后台轮询，不会自动重连、打开浏览器、切换身份或回退到本地。瞬时的
+  存储竞争（如 `503 runtime_db_busy`）仍可重试。
 
 ## Agent 模板
 

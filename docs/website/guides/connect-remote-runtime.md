@@ -211,6 +211,110 @@ holon serve --access lan --host 0.0.0.0 --port 8787 \
 Binding an interface does not add TLS; restrict exposure with host networking
 and use HTTPS when traffic leaves a trusted local path.
 
+## Connection Profiles
+
+Named connection profiles let you save remote daemon targets once and share
+them across the CLI and TUI. Profiles are stored in
+`$HOLON_HOME/profiles.toml` as connection metadata and optional references to
+`$HOLON_HOME/credentials.json`—never raw tokens, pairing tickets, or session
+secrets. A built-in `local` profile is always available and cannot be
+overwritten or removed.
+
+### Choose an authentication flow
+
+- **Device pairing (local token mode):** Pair a new profile with a one-time
+  pairing link (`<origin>/login#pair=<ticket>`) generated in Web Settings or
+  the macOS menu. The CLI reads the link with hidden terminal input, confirms
+  the normalized origin (and LAN HTTP risk when applicable), and redeems it via
+  `POST /api/auth/pairing/redeem/native`:
+
+  ```bash
+  holon profile pair lab
+  holon profile check lab
+  holon --profile lab whoami
+  holon --profile lab tui
+  ```
+
+- **OIDC login (`auth.mode = "oidc"`):** Add a profile for an OIDC-enabled
+  server (with a configured `redirect_uri`), then sign in. By default,
+  `holon --profile <NAME> login` opens your browser and binds a temporary
+  loopback callback on `127.0.0.1`. On SSH or headless terminals, pass
+  `--device` to complete cross-device browser authorization without opening a
+  browser or binding a local port:
+
+  ```bash
+  holon profile add cloud https://holon.example.com
+  holon --profile cloud login
+  # Or on SSH / headless terminals:
+  holon --profile cloud login --device
+  ```
+
+  The server advertises support for each flow via `native_oidc_loopback` and
+  `device_login` on `GET /api/auth/method`.
+
+- **Static token credential:** Store a bearer token in
+  `$HOLON_HOME/credentials.json` and reference it from a profile:
+
+  ```bash
+  holon config credentials set server-token --kind bearer_token --stdin
+  holon profile add server https://server.example.com --credential server-token
+  holon profile check server
+  holon --profile server whoami
+  holon --profile server tui
+  ```
+
+### Use, inspect, and sign out of profiles
+
+Pass the root `--profile <NAME>` flag **before** the subcommand to route CLI
+reads, writes, streams, messaging, or the TUI to that remote daemon:
+
+```bash
+holon --profile lab agent list
+holon --profile lab tail --agent worker --include-progress --follow
+holon --profile lab prompt --agent worker "Summarize current status"
+holon --profile lab tui
+```
+
+Manage profiles offline and sign out when finished:
+
+```bash
+holon profile list
+holon profile show lab
+holon --profile lab logout
+holon profile remove lab
+```
+
+`logout` attempts remote session revocation (`POST /api/auth/session/logout`)
+and clears the local session copy as separate steps; even if remote revocation
+fails, the local copy is cleared with a warning. `logout` never modifies static
+tokens, and `profile remove` clears only that profile's local session while
+preserving shared credentials in `credentials.json`.
+
+### Session storage and security properties
+
+- **Isolated shared sessions:** Paired and OIDC sessions are stored per
+  `(HOLON_HOME, profile, canonical origin, instance_id)`: one profile never
+  reuses another's session, and recreating a removed profile does not inherit
+  the old one. Same-user CLI and TUI processes share login per profile without
+  copying secrets into environment variables, `AgentHome`, or workspaces.
+- **Storage backends:** Holon stores sessions in system secure storage (macOS
+  Keychain or Linux Secret Service) by default and never silently degrades to
+  a file. To opt in to the restricted file store
+  (`$HOLON_HOME/sessions.json`, mode `0600`), pass `--session-store file` on
+  `profile pair` or `login`, set `[session_store] backend = "file"` in
+  `profiles.toml`, or set `HOLON_SESSION_STORE=file`.
+- **Transport and execution boundaries:** Profile URLs accept bare origins only
+  (`scheme://host[:port]`; no path prefixes, embedded credentials, query
+  strings, fragments, `0.0.0.0`, or `::`). HTTPS and loopback HTTP are allowed
+  by default; plaintext LAN HTTP requires interactive per-profile, per-origin
+  confirmation. Requests re-validate and pin resolved IPs, refuse HTTP
+  redirects without forwarding credentials, and never fall back to the local
+  socket or local config. Single-agent remote commands require an explicit
+  target, and commands with no remote equivalent are rejected locally with
+  exit code `2`. See the
+  [CLI reference](/reference/cli.md#connection-profiles-and-remote-cli) for
+  details.
+
 ## Connecting Remotely
 
 Use the host's advertised or configured base URL in place of the examples
@@ -219,7 +323,15 @@ on another port. Open that same base URL in a browser for the Web GUI.
 
 ### TUI Connection
 
-Connect from a remote terminal:
+With a saved profile:
+
+```bash
+holon --profile lab tui
+```
+
+Direct connection with `--connect` still works when `--profile` is omitted
+(`--profile` cannot be combined with `--connect`, `--token`,
+`--token-file`, or `--token-profile`):
 
 ```bash
 holon tui --connect https://your-server:8787 --token "your-token"

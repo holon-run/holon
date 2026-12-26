@@ -49,6 +49,16 @@ brief 快照都是 JSON 数组，显式观测都是 NDJSON，不会被额外的�
 holon (v0.61.0)
 ├── context      显示本次 CLI 调用的声明式调用方上下文
 ├── commands     显示机器可读的 CLI 命令元数据
+├── profile      管理命名远程连接配置文件
+│   ├── add      添加一个命名远程连接配置文件
+│   ├── list     离线列出内置 `local` 与已配置的连接配置文件
+│   ├── show     离线查看单个连接配置文件的元数据
+│   ├── check    探测目标连通性、认证与能力
+│   ├── remove   删除连接配置文件并清除其本地会话
+│   └── pair     通过隐藏输入的配对链接配置新连接文件
+├── login        为远程 OIDC 配置文件认证（回环或 `--device`）
+├── whoami       查询所选配置文件对应的服务器真实身份
+├── logout       吊销所选配置文件的 Holon Session 并清除本地副本
 ├── docs         离线阅读随二进制嵌入的版本化 Holon 操作手册
 ├── serve        启动 HTTP 控制平面服务
 ├── onboard      交互式配置向导或对密钥安全的诊断
@@ -117,6 +127,15 @@ holon (v0.61.0)
 ├── events       读取稳定的运行时事件信封
 │   ├── tail     拉取一页有界的事件信封
 │   └── stream   以换行分隔 JSON 流式输出事件信封
+├── queue        检查并管理待处理的 Agent 队列条目与处置记录
+│   ├── messages     按派发顺序列出待处理队列条目（仅元数据）
+│   ├── inspect      检查一条待处理队列消息并附带诊断信息
+│   ├── promote      把待处理消息提升到 `next` 优先级类的队首
+│   ├── inject       请求在当前打开的回合安全点注入
+│   ├── discard      丢弃一条待处理消息（operator 输入需要 `--confirm`）
+│   ├── dispositions 列出已结算的降级或死信队列处置记录
+│   └── dead-letter  管理死信队列条目
+│       └── ack      确认一条死信队列条目
 ├── task         把命令作为后台任务运行
 │   ├── list     列出任务
 │   ├── run      把命令作为受管后台任务运行
@@ -259,6 +278,105 @@ holon (v0.61.0)
 > `holon <COMMAND> --help` 查看你所安装版本的实时命令参考。
 
 ## 常见工作流
+
+### 连接配置文件与远程 CLI
+
+命名连接配置文件存放在 `$HOLON_HOME/profiles.toml`，只保存连接元数据
+（规范化的 `scheme://host[:port]` origin、可选的
+`$HOLON_HOME/credentials.json` 引用、按配置文件记录的 LAN HTTP 确认，
+以及创建时的 `instance_id`）。原始 Token、配对票据与会话机密绝不会写入
+`profiles.toml`。内置的 `local` 配置文件始终可用，且不能被覆盖或删除。
+
+把根级 `--profile <NAME>` 标志放在子命令**之前**，即可把 CLI 读取、写入、
+流式输出、消息收发或 `tui` 路由到远程 daemon：
+
+```bash
+# 离线管理配置文件
+holon profile add server https://server.example.com --credential server-token
+holon profile pair lab [--session-store system|file]
+holon profile list
+holon profile show lab
+holon profile check lab
+holon profile remove lab
+
+# 认证、确认身份并退出登录
+holon --profile cloud login [--device] [--session-store system|file]
+holon --profile lab whoami
+holon --profile lab logout
+
+# 运行远程 CLI 命令
+holon --profile lab agent list
+holon --profile lab agent get worker
+holon --profile lab tail --agent worker --include-progress --follow
+holon --profile lab prompt --agent worker "Summarize status"
+holon --profile lab agent send --from peer-a peer-b "Check status"
+holon --profile lab agent invoke --from peer-a --agent peer-b "Audit PR"
+holon --profile lab agent enqueue --agent peer-b "Continue verification"
+```
+
+- **配置文件管理（`holon profile`）：**
+  `add NAME URL [--credential <CREDENTIAL_PROFILE>]` 注册配置文件；
+  `list` 与 `show NAME` 离线查看元数据；`check NAME` 探测连通性、
+  `/api/auth/method` 能力发现、认证与所需握手能力，且不会启动本地
+  daemon；`remove NAME` 删除配置文件并清除其本地会话，同时保留
+  `credentials.json` 中的共享凭据；`pair NAME [--session-store system|file]`
+  以隐藏终端输入读取一次性配对链接（`<origin>/login#pair=<ticket>`），
+  确认规范化目标（必要时确认 LAN HTTP 风险），再通过
+  `POST /api/auth/pairing/redeem/native` 兑换。根级 `--profile` 不能与
+  `holon profile` 子命令组合使用。
+- **OIDC 登录（`holon --profile NAME login`）：** 面向配置了 `redirect_uri`
+  的 `auth.mode = "oidc"` 服务器认证。默认打开浏览器并在 `127.0.0.1`
+  绑定临时回环回调；`--device` 走跨设备浏览器授权，适合 SSH 或无头终端，
+  不需要打开浏览器，也不绑定端口。服务器通过 `GET /api/auth/method` 上的
+  `native_oidc_loopback` 与 `device_login` 声明支持。`login` 拒绝 `local`
+  与静态 Token 配置文件。
+- **身份与退出（`whoami`、`logout`）：** `whoami` 查询服务器实际认证身份
+  （`GET /api/auth/session/me`）。`logout` 分两步执行：先尝试远程吊销会话
+  （`POST /api/auth/session/logout`），再移除本地会话副本；即使远程吊销
+  失败，本地副本也会被清除并给出警告。`logout` 不会改动静态 Token 或
+  其他配置文件。
+- **共享会话存储：** 会话按
+  `(HOLON_HOME, profile, canonical origin, instance_id)` 隔离，配置文件之间
+  绝不复用会话；重新创建已删除的配置文件也不会继承旧会话。默认使用系统
+  安全存储（macOS Keychain 或 Linux Secret Service），绝不静默降级为文件。
+  显式选用受限文件存储（`$HOLON_HOME/sessions.json`，权限 `0600`）的方式：
+  `--session-store file`、`profiles.toml` 中的
+  `[session_store] backend = "file"`，或 `HOLON_SESSION_STORE=file`。同一
+  用户的 CLI 与 TUI 进程按配置文件共享登录，机密不会复制到环境变量、
+  `AgentHome` 或工作区。
+- **远程目标与兼容性规则：**
+  - 单 Agent 远程命令必须显式指定目标（`--agent`、`<AGENT_ID>` 或
+    `--from`），且拒绝 `self`。
+  - 远程 `prompt` 仅限 operator 使用；携带 Agent 调用方上下文
+    （`HOLON_CALLER_AGENT_ID`）时在任何网络请求之前即以退出码 `2` 拒绝。
+  - 远程 `agent send` 与 `agent invoke` 即使本地设置了调用方环境变量，
+    也必须显式 `--from`。
+  - 远程 `agent enqueue` 必须显式 `--agent`，并在发送任何写入前检查
+    `GET /api/control/runtime/status`：远端 daemon 必须上报
+    `control_protocol_version >= 1`，且产品兼容
+    `>= v0.64.0-beta.20261224`（或 `> 0.64.0` / 精确构建匹配）；更旧的
+    构建会在投递前被拒绝。
+  - 纯静态命令（`docs`、`commands`、`config schema`）即使设置了
+    `--profile` 也保持本地执行，不访问网络。
+- **仅本地命令拒绝（退出码 `2`）：** 管理本地进程、本地 SQLite 数据库、
+  本地机密，或语义含糊的相对路径的命令，会在读取本地文件、数据库、机密
+  或建立网络连接之前以退出码 `2` 拒绝。代表性示例包括 `context`、
+  `serve`、`onboard`、`run`、`solve`、`memory-index rebuild`、
+  `models-dev *`、`events tail --offline`、
+  `daemon start|restart|prepare-update|logs|validate-startup`（以及不带
+  `--retry` 的裸 `daemon quarantine`）、
+  `debug latency|runtime-db *|scheduler-*`、
+  `config get|list|doctor|web-providers|models refresh|providers doctor`、
+  `config credentials --offline|oauth|import|set --package`，以及相对路径
+  的 `workspace attach|repair|switch --path`、
+  `workspace worktree create|remove --path`、`task run --workdir`、
+  `skills add|install`（不带 `--remote`）与
+  `config connector import --file`。
+- **传输与重试安全：** 配置文件 URL 只接受裸 origin
+  （`scheme://host[:port]`；路径、userinfo、查询串、fragment、`0.0.0.0`
+  与 `::` 均被拒绝）。请求与重连锁定已校验的 DNS IP，明文 LAN HTTP 需按
+  配置文件确认，拒绝转发凭据的 HTTP 重定向，绝不回退到本地 socket 或
+  本地配置，也绝不自动重试被中断的非幂等写入。
 
 ### 单次快速调用
 
@@ -1022,6 +1140,58 @@ holon serve --port 8787 --token "secret"
 holon serve --access tunnel
 ```
 
+### 队列管理
+
+检查并管理目标 Agent 的待处理队列条目、已结算处置记录与死信。所有
+`holon queue` 子命令都要求 `--agent <AGENT_ID>`（远程 profile 上拒绝
+`--agent self`），并以 JSON 输出。
+
+```bash
+holon queue messages --agent worker
+holon queue messages --agent worker --priority normal --origin-kind webhook --limit 20
+holon queue inspect <MESSAGE_ID> --agent worker
+holon queue promote <MESSAGE_ID> --agent worker
+holon queue inject <MESSAGE_ID> --agent worker --expected-turn-id <TURN_ID>
+holon queue discard <MESSAGE_ID> --agent worker --reason "superseded"
+holon queue discard <MESSAGE_ID> --agent worker --reason "operator cancelled" --confirm
+holon queue dispositions --agent worker --disposition dead-lettered --limit 20
+holon queue dead-letter ack <MESSAGE_ID> --agent worker --incarnation 1
+```
+
+- `messages --agent <AGENT_ID> [--priority interject|next|normal|background] [--origin-kind <KIND>] [--created-before <RFC3339>] [--cursor <CURSOR>] [--limit <N>]`：
+  通过 `GET /api/agents/{agent_id}/queue/messages` 按派发顺序列出待处理
+  队列条目。只返回元数据（优先级、状态、类型、origin 类型、权限类别、
+  `waiting_ms`、`position_in_priority`）；绝不返回消息正文。
+- `inspect <MESSAGE_ID> --agent <AGENT_ID>`：通过
+  `GET /api/agents/{agent_id}/queue/messages/{message_id}` 检查一条待处理
+  消息，返回屏障与诊断说明、持久化的派发顺序提示（`message_seq`）、
+  `position_in_priority`、待处理的 `injection_request`，以及
+  `available_actions`（`promote`、`inject`、`discard`）。
+- `promote <MESSAGE_ID> --agent <AGENT_ID>`：通过
+  `POST /api/agents/{agent_id}/queue/messages/{message_id}/promote` 持久化
+  改写派发顺序提示，把 `normal` 或 `background` 条目移到 `next` 类队首。
+  幂等（已在队首时上报 `at_head`），绝不触碰 `interject` 条目
+  （`interject_not_promotable`），也绝不打断运行中的回合。
+- `inject <MESSAGE_ID> --agent <AGENT_ID> [--expected-turn-id <TURN_ID>]`：
+  通过 `POST /api/agents/{agent_id}/queue/messages/{message_id}/inject` 为
+  当前打开的回合记录一条持久化的安全点注入请求。该请求由队列准入恰好消费
+  一次，且绝不跨回合重定目标；拒绝时使用稳定错误码 `no_active_turn`、
+  `turn_changed` 或 `not_injectable`。
+- `discard <MESSAGE_ID> --agent <AGENT_ID> --reason <REASON> [--confirm]`：
+  通过 `POST /api/agents/{agent_id}/queue/messages/{message_id}/discard`
+  丢弃一条未被认领的待处理条目。`--reason` 必填，并记录进不含正文的审计
+  轨迹。operator 提交的输入沿用撤回契约（必须 `--confirm`、删除正文、
+  冲突时返回 `confirm_required` 或 `already_claimed`）；其他未认领条目
+  转入 `dropped`，正文保留供审计。屏障条目以稳定错误码拒绝：
+  `timer_wake`（应改为取消对应 timer）、`task_result_barrier` 与
+  `recovery_barrier`。
+- `dispositions --agent <AGENT_ID> [--disposition degraded|dead-lettered] [--include-acknowledged] [--cursor <CURSOR>] [--limit <N>]`：
+  通过 `GET /api/control/agents/{agent_id}/queue/dispositions` 列出已结算
+  的降级或死信队列处置记录。
+- `dead-letter ack <MESSAGE_ID> --agent <AGENT_ID> --incarnation <N>`：通过
+  `POST /api/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack`
+  为指定 Agent incarnation 确认一条死信条目。
+
 ### 后台任务
 
 ```bash
@@ -1298,6 +1468,7 @@ holon connector restart-sessions <CONNECTOR_ID>
 ### 终端 UI
 
 ```bash
+holon --profile lab tui
 holon tui
 holon tui --no-alt-screen
 holon tui --connect http://remote:8787 --token "secret"

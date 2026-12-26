@@ -31,12 +31,17 @@ stop 和运行文件清理保留该意图；reset、失败保存与降级限制�
 
 从 v0.36.0 开始，Holon 支持**优先 Session（Session-first）**的认证架构。除 Bearer Token 外，浏览器和 Web UI 客户端还支持通过 HTTP-only Session Cookie 进行认证：
 
-- **`GET /api/auth/method`** — 返回当前认证模式（`"local"` 或 `"oidc"`）。
+- **`GET /api/auth/method`** — 返回当前认证模式（`"local"` 或 `"oidc"`），以及独立的 CLI OIDC 登录能力布尔值 `native_oidc_loopback` 与 `device_login`（当 `auth.mode="oidc"` 且配置了 `redirect_uri` 时均为 `true`，否则为 `false`）。
 - **`POST /api/auth/session/exchange`** — 使用有效 Token 换取 HTTP-only Session Cookie（主要供 Web/浏览器客户端使用）。
-- **`POST /api/auth/session/exchange/native`** — 使用静态或引导凭证换取原生 Session 响应与可撤销凭证（供 Android 等原生客户端使用；客户端保留返回的 JSON `credential`，并通过 `Authorization: Bearer <credential>` 发起后续请求）。
+- **`POST /api/auth/session/exchange/native`** — 使用静态或引导凭证换取原生 Session 响应与可撤销凭证（供 Android 等原生客户端及 CLI OIDC 回环登录使用；客户端保留返回的 JSON `credential`，并通过 `Authorization: Bearer <credential>` 发起后续请求）。
 - **`GET /api/auth/session/me`** — 查询当前已认证用户的身份与认证方式。
 - **`POST /api/auth/session/logout`** — 注销当前 Session 并清除 Session Cookie。
 - **`GET /api/auth/oidc/start`** 与 **`GET /api/auth/oidc/callback`** — 当 `auth.mode="oidc"` 时发起并完成 OpenID Connect PKCE 授权码流程。
+- **`POST /api/auth/device/start`** — 发起跨设备 CLI OIDC 登录事务（`client_name` 可选；返回 `<origin>/device` 处的 `verification_uri`、`user_code`、`device_code`、`expires_in` 与 `interval`，带 `Cache-Control: no-store`）。
+- **`POST /api/auth/device/poll`** — 按 `device_code` 轮询待处理的设备登录事务（返回 `pending`/`slow_down`；批准后返回 `200` 与可撤销的原生会话凭证；拒绝返回 `403`；过期或已取消返回 `410`；无效或已消费返回 `401`；带 `Cache-Control: no-store`）。
+- **`POST /api/auth/device/cancel`** — 按 `device_code` 取消待处理的设备登录事务（带 `Cache-Control: no-store`）。
+- **`POST /api/auth/device/lookup`** — 已认证的 OIDC 浏览器按 `user_code` 查询待处理事务（CSRF 防护；返回 `confirmation_token`、`node_origin`、用户身份、`client_label` 与 `expires_at`，带 `Cache-Control: no-store`）。
+- **`POST /api/auth/device/decision`** — 已认证的 OIDC 浏览器批准或拒绝登录请求（`user_code`、`confirmation_token` 与 `decision: "approve" | "deny"`；CSRF 防护，`Cache-Control: no-store`）。
 - **`POST /api/auth/:provider/device/start`** — 发起 OAuth 设备授权码流程（如 OpenAI Codex）。
 - **`POST /api/auth/pairing/issue`** — 签发有效期 2 分钟的一次性配对票据，用于浏览器与移动端快速配对。本地模式需 control token 或有效 session；OIDC 模式拒绝签发。
 - **`POST /api/auth/pairing/redeem`** — 浏览器兑换配对票据，换取 HttpOnly session cookie。
@@ -46,7 +51,7 @@ stop 和运行文件清理保留该意图；reset、失败保存与降级限制�
 
 ```
 GET /api/handshake → { "auth": { "mode": "bearer" | "local", "required": bool } }
-GET /api/auth/method → { "mode": "local" | "oidc" }
+GET /api/auth/method → { "mode": "local" | "oidc", "native_oidc_loopback": bool, "device_login": bool }
 ```
 
 ## 入口信任与认证边界
@@ -860,6 +865,72 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 **`POST /api/agents/:id/messages/:message_id/withdraw`** — 撤回未执行的输入消息
 
 在操作者提交的排队消息尚未被认领执行前将其撤回。已被认领或非操作者提交的消息会返回 `409 Conflict`。
+
+**`GET /api/agents/:id/queue/messages`** — 列出待处理队列消息
+
+按派发顺序返回该 Agent 的待处理队列条目（`agent_id`、`total`、`entries`、
+`next_cursor`），需控制面授权。视图仅含元数据（优先级、状态、类型、
+origin 类型、权限类别、`waiting_ms`、`position_in_priority`）；绝不返回
+消息正文。支持可选查询参数 `priority`（`interject`、`next`、`normal`、
+`background`）、`origin_kind`、`created_before`（RFC 3339）、`cursor`
+（偏移）与 `limit`。
+
+**`GET /api/agents/:id/queue/messages/:message_id`** — 查看待处理队列消息
+
+返回一条待处理队列条目的无正文诊断信息：摘要元数据、持久化的派发顺序
+提示（`message_seq`）、`available_actions`（`promote`、`inject`、
+`discard`）、待处理的 `injection_request`（`turn_id`、`requested_at`、
+`state`：`requested` 或 `received`）以及阻塞说明。消息不在该 Agent 的待
+处理集合中时返回 `404 message_not_found`。
+
+**`POST /api/agents/:id/queue/messages/:message_id/promote`** — 提升待处理队列消息
+
+持久化改写派发顺序提示，把 `normal` 或 `background` 条目移到 `next` 类
+队首，并触发一次调度对账。幂等（返回 `promoted`、`previous_priority`、
+`at_head` 与 `still_pending`）。`interject` 条目返回
+`409 interject_not_promotable`，认领竞争返回 `409 already_claimed`。绝不
+打断运行中的回合。
+
+**`POST /api/agents/:id/queue/messages/:message_id/inject`** — 请求安全点注入
+
+为当前打开的回合记录一条持久化的安全点注入请求（可选
+`expected_turn_id`）。该请求由队列准入恰好消费一次，且绝不跨回合重定
+目标。
+
+```json
+{ "expected_turn_id": "turn-abc123" }
+```
+
+返回 `agent_id`、`message_id`、`turn_id`、`state` 与 `first_request`。
+拒绝时以稳定错误码返回 `409 Conflict`：`no_active_turn`、`turn_changed`
+或 `not_injectable`。
+
+**`POST /api/agents/:id/queue/messages/:message_id/discard`** — 丢弃待处理队列消息
+
+丢弃一条未被认领的待处理队列条目。要求非空 `reason`，记录进不含正文的
+审计轨迹。
+
+```json
+{ "reason": "operator cancelled", "confirm": true }
+```
+
+- operator 提交的输入沿用撤回契约：要求 `confirm: true`，删除消息正文，
+  返回 `status: "withdrawn"`（冲突时返回 `409 confirm_required` 或
+  `409 already_claimed`）。
+- 其他未认领条目转入 `status: "dropped"`，正文保留供审计。
+- 屏障条目以 `409 Conflict` 与稳定错误码拒绝：`timer_wake`、
+  `task_result_barrier` 或 `recovery_barrier`。
+
+**`GET /api/control/agents/:id/queue/dispositions`** — 列出已结算队列处置
+
+列出该 Agent 已结算的 `degraded` 或 `dead-lettered` 队列处置记录。支持
+可选查询参数 `disposition`、`include_acknowledged`、`cursor` 与 `limit`。
+
+**`POST /api/control/agents/:id/queue/dead-letters/:message_id/ack`** — 确认死信
+
+为指定 Agent incarnation 确认一条死信条目
+（`{ "identity_incarnation": 1 }`），返回 `204 No Content`；找不到时返回
+`404`。
 
 **`POST /api/control/agents/:id/operator-bindings`** — 创建 operator 传输绑定
 

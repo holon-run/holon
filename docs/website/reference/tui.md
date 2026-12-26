@@ -38,9 +38,10 @@ incorrectly):
 holon tui --no-alt-screen
 ```
 
-Connect to a remote Holon daemon:
+Connect to a remote Holon daemon with a saved connection profile or direct flags:
 
 ```bash
+holon --profile lab tui
 holon tui --connect https://your-server:8787 --token "your-token"
 holon tui --connect https://your-server:8787 --token-file ~/.holon/token
 holon tui --connect https://your-server:8787 --token-profile my-profile
@@ -48,12 +49,13 @@ holon tui --connect https://your-server:8787 --token-profile my-profile
 
 | Option | Description |
 |--------|-------------|
+| `--profile <NAME>` | Root flag (before `tui`) selecting a profile from `$HOLON_HOME/profiles.toml` or `local` |
 | `--agent <AGENT_ID>` | Select an exact public agent ID; keep all selection changes session-only |
 | `--no-alt-screen` | Disable alternate screen buffer |
-| `--connect <URL>` | Connect to a remote daemon |
-| `--token <TOKEN>` | Bearer token for remote connection |
-| `--token-file <FILE>` | Read token from a file |
-| `--token-profile <PROFILE>` | Use a stored token profile |
+| `--connect <URL>` | Connect directly to a remote daemon (mutually exclusive with `--profile`) |
+| `--token <TOKEN>` | Bearer token for direct remote connection |
+| `--token-file <FILE>` | Read token from a file for direct remote connection |
+| `--token-profile <PROFILE>` | Use a stored token profile for direct remote connection |
 
 ## Basic Navigation
 
@@ -188,16 +190,36 @@ level to select for the conversation.
 
 ## Remote Connection
 
-When Holon runs as a daemon on a remote machine, connect with `--connect`:
+When Holon runs as a daemon on a remote machine, connect using a saved
+connection profile (see [Connect to a remote Holon runtime](/guides/connect-remote-runtime.md#connection-profiles))
+or direct `--connect` flags:
 
 ```bash
 holon daemon start --access tunnel   # on the remote machine
+holon --profile lab tui
+# Or direct connection:
 holon tui --connect https://your-server:8787 --token "your-token"
 ```
 
 The daemon must be started with an access mode that accepts remote connections
 (`tunnel`, `lan`, or `tailnet`). Use `--access local` for local-only TUI
 connections.
+
+Profile-bound TUI sessions isolate their state and stop on authentication
+failures:
+
+- **Flag exclusivity:** Root `--profile <NAME>` (including `--profile local`)
+  is mutually exclusive with `--connect`, `--token`, `--token-file`, and
+  `--token-profile`.
+- **Isolated selection state:** Remembered agent selection is stored separately
+  per `(profile, origin)` and does not collide with local state, direct
+  `--connect` state, or other profiles targeting the same origin.
+- **Session revocation and auth errors:** On `401`/`403` authentication
+  failures or local session revocation (for example after
+  `holon --profile <NAME> logout`), the TUI immediately halts active streams
+  and background polling without auto-reconnecting, opening a browser,
+  switching identity, or falling back to local. Transient storage contention
+  such as `503 runtime_db_busy` remains retryable.
 
 ## Agent Templates
 
