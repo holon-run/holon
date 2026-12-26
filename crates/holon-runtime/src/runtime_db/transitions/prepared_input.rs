@@ -67,6 +67,8 @@ mod task_stop_result;
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct TerminalSettlementFence {
     queue: QueueEntryRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<Box<BoundFailureSource>>,
     turn_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn: Option<TurnRecord>,
@@ -77,7 +79,82 @@ pub(crate) struct TerminalSettlementFence {
     abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct BoundFailureSource {
+    message: MessageEnvelope,
+    revision: u64,
+    require_attachment: bool,
+}
+
 impl TerminalSettlementFence {
+    pub(crate) fn source(&self) -> Option<&MessageEnvelope> {
+        self.source.as_ref().map(|source| &source.message)
+    }
+
+    fn bind_source_tx(
+        &mut self,
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+        require_attachment: bool,
+    ) -> Result<()> {
+        use crate::runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
+        use crate::runtime_db::input_evidence_snapshot as inputs;
+        let id = &self.queue.message_id;
+        let key = InputEvidenceKey::new(InputEvidenceFamily::Message, id);
+        inputs::require_existing_owned_input_evidence_tx(tx, scope, &key)?;
+        let revision = inputs::canonical_input::revision_on(tx, scope, &key)?
+            .context("missing bound Message revision")?;
+        if require_attachment {
+            let attempt = self.attempt.as_ref().context("missing bound attempt")?;
+            anyhow::ensure!(
+                crate::runtime_db::task_result_settlement::canonical_live_turn_id_tx(tx, attempt)?
+                    .as_ref()
+                    == Some(&self.turn_id),
+                "bound failure attachment changed"
+            );
+        }
+        self.source = Some(Box::new(BoundFailureSource {
+            message: crate::runtime_db::evidence::committed_message_tx(tx, &scope.agent_id, id)?,
+            revision,
+            require_attachment,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn for_bound_failure(
+        runtime_db: &RuntimeDb,
+        scope: &InputEvidenceScope,
+        record: &QueueEntryRecord,
+        message: &MessageEnvelope,
+        run_id: &str,
+        turn_id: &str,
+        attempt_id: &str,
+        require_attachment: bool,
+    ) -> Result<Self> {
+        let fence = runtime_db.read_for_preparation(|tx| {
+            let mut fence = Self::read_tx(tx, record, turn_id, None, None)?;
+            fence.bind_source_tx(tx, scope, require_attachment)?;
+            Ok(fence)
+        })?;
+        let turn = fence.turn.as_ref().context("missing bound failure Turn")?;
+        let attempt = fence
+            .attempt
+            .as_ref()
+            .context("missing bound failure attempt")?;
+        anyhow::ensure!(
+            fence.source() == Some(message)
+                && attempt.attempt_id == attempt_id
+                && attempt.run_id.as_deref().is_none_or(|id| id == run_id)
+                && message.id == record.message_id
+                && message.agent_id == record.agent_id
+                && turn.run_id.as_deref() == Some(run_id)
+                && turn.effective_owner() == attempt.turn_owner()
+                && message.message_seq == Some(attempt.source.generation),
+            "terminal settlement original execution changed"
+        );
+        Ok(fence)
+    }
+
     pub(crate) fn has_open_turn_for_message_tx(
         tx: &Transaction<'_>,
         agent_id: &str,
@@ -287,6 +364,7 @@ impl TerminalSettlementFence {
         };
         Ok(Self {
             queue,
+            source: None,
             turn_id: turn_id.to_owned(),
             turn,
             attempt: attempt.cloned(),
@@ -300,27 +378,38 @@ impl TerminalSettlementFence {
         })
     }
 
-    fn validate_tx(&self, tx: &Transaction<'_>, command: &QueueTransitionCommand) -> Result<()> {
+    fn validate_tx(
+        &self,
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+        command: &QueueTransitionCommand,
+    ) -> Result<()> {
         let record = match &command.mutation {
             QueueMutation::Upsert(record)
+            | QueueMutation::CompareAndSet { record, .. }
             | QueueMutation::SettleWithProviderRecovery { record, .. } => record,
             _ => anyhow::bail!("terminal settlement fence requires the original queue mutation"),
         };
+        let mut current = Self::read_tx(
+            tx,
+            record,
+            &self.turn_id,
+            self.abort_intent.as_ref().and(command.turn_record.as_ref()),
+            self.pending_command
+                .as_ref()
+                .map(|pending| pending.id.as_str()),
+        )?;
+        if let Some(source) = &self.source {
+            current
+                .bind_source_tx(tx, scope, source.require_attachment)
+                .context("terminal settlement original source no longer available")?;
+        }
         anyhow::ensure!(
             command.operation == QueueOperation::Settle
                 && command.turn_record.as_ref().is_some_and(|turn| {
                     turn.turn_id == self.turn_id && turn.terminal.is_some()
                 })
-                && *self
-                    == Self::read_tx(
-                        tx,
-                        record,
-                        &self.turn_id,
-                        self.abort_intent.as_ref().and(command.turn_record.as_ref()),
-                        self.pending_command
-                            .as_ref()
-                            .map(|pending| pending.id.as_str()),
-                    )?,
+                && *self == current,
             "terminal settlement fence changed before settlement"
         );
         Ok(())
@@ -3333,7 +3422,7 @@ impl RuntimeTransitionRepository<'_> {
         prepared.validate_inactive_queue_execution_binding_tx(tx, scope)?;
         if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
             if let Some(fence) = queue.terminal_settlement_fence.as_deref() {
-                fence.validate_tx(tx, &queue.command)?;
+                fence.validate_tx(tx, scope, &queue.command)?;
             }
         }
         // Exact replay above is legal after later dispatches. A new claim

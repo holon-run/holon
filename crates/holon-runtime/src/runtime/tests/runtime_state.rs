@@ -16357,7 +16357,14 @@ async fn terminal_settlement_fence_rejects_changed_durable_evidence() {
         repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
         transitions::TerminalSettlementFence,
     };
-    for changed in ["turn", "queue", "settled", "attempt_id"] {
+    for changed in [
+        "turn",
+        "queue",
+        "settled",
+        "attempt_id",
+        "revision",
+        "deleted",
+    ] {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let runtime = RuntimeHandle::new(
@@ -16399,10 +16406,34 @@ async fn terminal_settlement_fence_rejects_changed_durable_evidence() {
             None
         )
         .is_err());
-        let fence = TerminalSettlementFence::capture(db, &record, turn_id, Some(&attempt_id), None)
-            .unwrap();
+        let fence = if matches!(changed, "revision" | "deleted") {
+            let source = db
+                .read_for_preparation(|tx| {
+                    crate::runtime_db::evidence::committed_message_tx(tx, "default", &message.id)
+                })
+                .unwrap();
+            TerminalSettlementFence::for_bound_failure(
+                db,
+                &runtime
+                    .begin_mutation()
+                    .await
+                    .unwrap()
+                    .input_evidence_scope(),
+                &record,
+                &source,
+                terminal.turn_record.run_id.as_deref().unwrap(),
+                turn_id,
+                &attempt_id,
+                false,
+            )
+            .unwrap()
+        } else {
+            TerminalSettlementFence::capture(db, &record, turn_id, Some(&attempt_id), None).unwrap()
+        };
         db.transaction(|tx| {
             match changed {
+                "revision" => assert_eq!(tx.execute("UPDATE messages SET input_evidence_revision=input_evidence_revision+1 WHERE evidence_id=?1", [&message.id])?, 1),
+                "deleted" => assert_eq!(tx.execute("DELETE FROM messages WHERE evidence_id=?1", [&message.id])?, 1),
                 "turn" => upsert_turn_record_tx(tx, &terminal.turn_record)?,
                 "queue" => assert!(upsert_queue_entry_tx(
                     tx,
@@ -16466,10 +16497,28 @@ async fn terminal_settlement_fence_rejects_changed_durable_evidence() {
         )
         .await
         .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("terminal settlement"),
-            "{changed}: {error:#}"
-        );
+        if changed == "deleted" {
+            // Preparing the transition can already reject a missing source,
+            // before reaching the final transaction's settlement fence.
+            assert!(
+                format!("{error:#}").contains("Query returned no rows"),
+                "{error:#}"
+            );
+            db.read_for_preparation(|tx| {
+                assert!(!tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE evidence_id=?1)",
+                    [&message.id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            assert!(
+                format!("{error:#}").contains("terminal settlement"),
+                "{changed}: {error:#}"
+            );
+        }
         assert_eq!(snapshot(), before, "{changed}");
     }
 }
