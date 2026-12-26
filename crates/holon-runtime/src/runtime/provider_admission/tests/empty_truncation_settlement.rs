@@ -1095,12 +1095,21 @@ fn multi_round_tool_then_empty_length_truncation_recovers_without_rerunning_tool
         assert_eq!(recoveries[0].data["stop_reason"], "length");
         assert_eq!(recoveries[0].data["input_tokens"], 60855);
         assert_eq!(recoveries[0].data["output_tokens"], 4681);
-        assert!(
-            events
-                .iter()
-                .any(|event| event.kind == "turn_local_compaction_applied"),
-            "calibrated 60855 prompt usage should engage existing turn-local compaction before retry"
-        );
+        // The calibrated prompt crosses the soft trigger, but the protected
+        // tool tail still fits. Do not force a strict-cap rewrite on retry.
+        let retry = events
+            .iter()
+            .filter(|event| event.kind == "provider_request_finished")
+            .max_by_key(|event| event.data["round"].as_u64())
+            .unwrap();
+        let budget = &retry.data["request_input_budget"];
+        assert_eq!(budget["calibration_source"], "previous_actual_input");
+        assert!(budget["effective_input_tokens"].as_u64().unwrap() > 52_920);
+        assert_eq!(budget["output_headroom_insufficient"], false);
+        assert_eq!(budget["pre_send_decision"], "allowed");
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "turn_local_compaction_applied"));
         assert!(!events.iter().any(|event| matches!(
             event.kind.as_str(),
             "terminal_missing_brief_settlement"

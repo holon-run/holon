@@ -8254,6 +8254,7 @@ impl RuntimeHandle {
                 let aborted = err.downcast_ref::<CurrentRunAborted>().cloned();
                 let bound_attempt = if aborted.is_none()
                     && message.kind == MessageKind::InternalFollowup
+                    && !err.is::<crate::runtime_error::IdleInputRecoveryRejection>()
                     && !provider_admission::is_parked_dispatch_rejection(&err)
                 {
                     let agent = self.inner.agent.lock().await;
@@ -9063,7 +9064,37 @@ impl RuntimeHandle {
                     terminal.kind == crate::types::TurnTerminalKind::Completed
                 })
             });
+            let current_canonical_lifecycle = if attempt.has_agent_lifecycle_binding() {
+                let delivery = self
+                    .inner
+                    .runtime_db
+                    .agent_message_deliveries()
+                    .latest_for_message(&message.id)?;
+                let scenario = scheduler_executor::canonical_lifecycle_scenario_for_attempt(
+                    &message, &attempt,
+                );
+                delivery.is_some_and(|delivery| {
+                    delivery.target_agent_id == agent_id
+                        && delivery.message_id.as_deref() == Some(message.id.as_str())
+                        && delivery.activation_id.as_deref() == Some(attempt.attempt_id.as_str())
+                        && scenario.as_ref().is_some_and(|scenario| {
+                            execution_state.as_ref().is_some_and(|state| {
+                                scheduler_executor::canonical_lifecycle_attempt_lineage_is_valid(
+                                    state,
+                                    &message,
+                                    scenario,
+                                    &attempt.attempt_id,
+                                )
+                            })
+                        })
+                })
+            } else {
+                false
+            };
+            // Use the same replay authority for the interrupted turn and the
+            // queue decision: a verified lifecycle delivery is not ambiguous.
             let unresolved_followup = followup_requires_replay_authority(&message)
+                && !current_canonical_lifecycle
                 && !initial_provider_recovery
                 && (open_source
                     || has_batch_attachment
@@ -9125,33 +9156,6 @@ impl RuntimeHandle {
             };
             let canonical_first_attempt = attempt.attempt_id
                 == scheduler_executor::canonical_activation_id(&entry.message_id);
-            let current_canonical_lifecycle = if attempt.has_agent_lifecycle_binding() {
-                let delivery = self
-                    .inner
-                    .runtime_db
-                    .agent_message_deliveries()
-                    .latest_for_message(&message.id)?;
-                let scenario = scheduler_executor::canonical_lifecycle_scenario_for_attempt(
-                    &message, &attempt,
-                );
-                delivery.is_some_and(|delivery| {
-                    delivery.target_agent_id == agent_id
-                        && delivery.message_id.as_deref() == Some(message.id.as_str())
-                        && delivery.activation_id.as_deref() == Some(attempt.attempt_id.as_str())
-                        && scenario.as_ref().is_some_and(|scenario| {
-                            execution_state.as_ref().is_some_and(|state| {
-                                scheduler_executor::canonical_lifecycle_attempt_lineage_is_valid(
-                                    state,
-                                    &message,
-                                    scenario,
-                                    &attempt.attempt_id,
-                                )
-                            })
-                        })
-                })
-            } else {
-                false
-            };
             let decision = if retired_operator_replay == Some(false)
                 && interrupted_attachment.is_some()
                 && attempt.state == crate::domain::execution_protocol::ExecutionAttemptState::Open
