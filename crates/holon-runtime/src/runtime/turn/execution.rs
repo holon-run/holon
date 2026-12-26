@@ -93,6 +93,32 @@ fn is_empty_length_truncation(
         && !has_tool_calls
 }
 
+fn aggregate_continuation_segment(
+    truncated_text_history: &[String],
+    truncated_citation_history: &[Citation],
+    visible_text_blocks: &[String],
+    citation_blocks: &[Citation],
+) -> (String, Vec<Citation>) {
+    let visible_text_history = visible_assistant_text_blocks(truncated_text_history);
+    let text = combine_text_history(&visible_text_history, visible_text_blocks)
+        .into_iter()
+        .map(|segment| segment.trim().to_string())
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut citations = truncated_citation_history.to_vec();
+    extend_unique_citations(&mut citations, citation_blocks.iter().cloned());
+    (text, citations)
+}
+
+fn clear_report_continuation_history(
+    truncated_text_history: &mut Vec<String>,
+    truncated_citation_history: &mut Vec<Citation>,
+) {
+    truncated_text_history.clear();
+    truncated_citation_history.clear();
+}
+
 fn live_input_budget(
     prompt: &EffectivePrompt,
     rounds: &[TurnRoundRecord],
@@ -4056,21 +4082,15 @@ impl RuntimeHandle {
                 None
             };
             if round_purpose == AssistantRoundPurpose::AgentResponse {
-                let visible_text_history = visible_assistant_text_blocks(&truncated_text_history);
-                let aggregated_text =
-                    combine_text_history(&visible_text_history, &visible_text_blocks)
-                        .into_iter()
-                        .map(|text| text.trim().to_string())
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
+                let (aggregated_text, aggregated_citations) = aggregate_continuation_segment(
+                    truncated_text_history,
+                    truncated_citation_history,
+                    &visible_text_blocks,
+                    &citation_blocks,
+                );
                 if !aggregated_text.is_empty() {
                     *last_assistant_message = Some(aggregated_text);
-                    *last_assistant_citations = truncated_citation_history.clone();
-                    extend_unique_citations(
-                        last_assistant_citations,
-                        citation_blocks.iter().cloned(),
-                    );
+                    *last_assistant_citations = aggregated_citations;
                 } else if !truncated_text_history.is_empty() {
                     // If current round has no text, preserve text history from previous rounds.
                     let history_text =
@@ -4213,6 +4233,188 @@ impl RuntimeHandle {
                 }),
             )).await?;
 
+            if (pending_wait_report.is_some() || pending_completion_report.is_some())
+                && output_limit_recovery
+            {
+                runtime
+                    .append_original_audit_event(AuditEvent::legacy(
+                        "text_only_round_observed",
+                        serde_json::json!({
+                            "agent_id": agent_id,
+                            "turn_index": turn_index,
+                            "run_id": run_id,
+                            "round": round,
+                            "round_purpose": round_purpose.as_str(),
+                            "visibility": "operator_visible",
+                            "stop_reason": stop_reason,
+                            "has_text": !combined_text.is_empty(),
+                            "text_preview": if combined_text.is_empty() {
+                                None::<String>
+                            } else {
+                                Some(truncate_preview(&combined_text, ROUND_TEXT_PREVIEW_LIMIT))
+                            },
+                            "triggered_recovery": true,
+                            "recovery_attempt": (*max_output_recovery_count),
+                        }),
+                    ))
+                    .await?;
+                if (*max_output_recovery_count) < MAX_OUTPUT_RECOVERY_ATTEMPTS {
+                    if round_purpose == AssistantRoundPurpose::AgentResponse
+                        && !combined_text.is_empty()
+                    {
+                        truncated_text_history.push(combined_text.clone());
+                        extend_unique_citations(
+                            truncated_citation_history,
+                            citation_blocks.iter().cloned(),
+                        );
+                    }
+                    (*max_output_recovery_count) += 1;
+                    let continuation_text =
+                        "Output token limit hit. Continue exactly where you left off. Do not restart from the top, repeat analysis, or re-read context already provided. Finish the remaining report directly.".to_string();
+                    completed_rounds.push(TurnRoundRecord {
+                        inference_time: Some(inference_time.clone()),
+                        round,
+                        estimated_tokens: build_round_estimated_tokens_with_controls(
+                            &completed_round_assistant_blocks,
+                            &[],
+                            &[],
+                            std::slice::from_ref(&continuation_text),
+                        ),
+                        assistant_blocks: completed_round_assistant_blocks,
+                        text_blocks,
+                        tool_calls: Vec::new(),
+                        tool_results: Vec::new(),
+                        tool_result_envelopes: Vec::new(),
+                        follow_up_user_texts: Vec::new(),
+                        runtime_control_texts: vec![continuation_text.clone()],
+                        output_limit_recovery_continuation: true,
+                    });
+                    runtime
+                        .persist_transcript_evidence(&TranscriptEntry::new(
+                            agent_id.to_string(),
+                            TranscriptEntryKind::ContinuationPrompt,
+                            Some(round),
+                            None,
+                            serde_json::json!({
+                                "text": continuation_text,
+                                "reason": "max_output_tokens",
+                            }),
+                        ))
+                        .await?;
+                    runtime
+                        .append_original_audit_event(AuditEvent::legacy(
+                            "max_output_tokens_recovery",
+                            serde_json::json!({
+                                "agent_id": agent_id,
+                                "attempt": (*max_output_recovery_count),
+                                "stop_reason": stop_reason,
+                                "input_tokens": response.input_tokens,
+                                "output_tokens": response.output_tokens,
+                                "token_usage": token_usage,
+                            }),
+                        ))
+                        .await?;
+                    return Ok(ProviderResponseControl::Continue);
+                }
+
+                // Output-limit recovery is exhausted while a deferred WaitFor or
+                // CompleteWorkItem report is pending: refuse to commit empty or
+                // partial fragments as a completed/waiting report, mark the
+                // original deferred tool execution Interrupted once, and abort
+                // with a Failure Brief.
+                let has_partial_report_text =
+                    current_round_has_assistant_text || !truncated_text_history.is_empty();
+                clear_report_continuation_history(
+                    truncated_text_history,
+                    truncated_citation_history,
+                );
+                let _ = prepared_work_item_completion.take();
+                let _ = prepared_wait_for.take();
+                let completed_at = Utc::now();
+                let mut terminal_tool_executions = Vec::new();
+                if let Some(mut pending) = pending_wait_report.take() {
+                    pending.tool_execution.status = ToolExecutionStatus::Interrupted;
+                    pending.tool_execution.completed_at = Some(completed_at);
+                    pending.tool_execution.duration_ms = completed_at
+                        .signed_duration_since(pending.tool_execution.created_at)
+                        .num_milliseconds()
+                        .max(0) as u64;
+                    pending.tool_execution.summary =
+                        "Interrupted: wait report output recovery exhausted".into();
+                    pending.tool_execution.output = serde_json::json!({
+                        "disposition": "interrupted",
+                        "reason": "max_output_tokens_recovery_exhausted",
+                        "tool_call_id": pending.request_tool_call_id,
+                    });
+                    terminal_tool_executions.push(pending.tool_execution);
+                }
+                if let Some(mut pending) = pending_completion_report.take() {
+                    pending.tool_execution.status = ToolExecutionStatus::Interrupted;
+                    pending.tool_execution.completed_at = Some(completed_at);
+                    pending.tool_execution.duration_ms = completed_at
+                        .signed_duration_since(pending.tool_execution.created_at)
+                        .num_milliseconds()
+                        .max(0) as u64;
+                    pending.tool_execution.summary =
+                        "Interrupted: completion report output recovery exhausted".into();
+                    pending.tool_execution.output = serde_json::json!({
+                        "disposition": "interrupted",
+                        "reason": "max_output_tokens_recovery_exhausted",
+                        "completion_request_id": pending.request_id,
+                    });
+                    terminal_tool_executions.push(pending.tool_execution);
+                }
+                let stop_reason_label = stop_reason.as_deref().unwrap_or("output_limit");
+                let failure_text = if has_partial_report_text {
+                    format!(
+                        "Turn stopped because the provider response was truncated ({stop_reason_label}) and output recovery was exhausted before completing the pending final report."
+                    )
+                } else {
+                    format!(
+                        "Turn stopped because the provider response was truncated ({stop_reason_label}) with no visible output and output recovery was exhausted before producing deliverable text."
+                    )
+                };
+                runtime
+                    .append_original_audit_event(AuditEvent::legacy(
+                        "max_output_tokens_recovery_exhausted",
+                        serde_json::json!({
+                            "agent_id": agent_id,
+                            "attempts": (*max_output_recovery_count),
+                            "stop_reason": stop_reason,
+                            "input_tokens": response.input_tokens,
+                            "output_tokens": response.output_tokens,
+                            "token_usage": token_usage,
+                        }),
+                    ))
+                    .await?;
+                let terminal = runtime
+                    .persist_turn_terminal_record_with_tool_executions(
+                        TurnTerminalKind::Aborted,
+                        Some(failure_text.clone()),
+                        None,
+                        turn_started_at.elapsed().as_millis() as u64,
+                        None,
+                        persist_terminal,
+                        terminal_tool_executions.clone(),
+                    )
+                    .await?;
+                return Ok(ProviderResponseControl::Terminal(AgentLoopOutcome {
+                    final_text: failure_text,
+                    final_citations: Vec::new(),
+                    final_text_source_assistant_round_id: None,
+                    turn_index: terminal.turn_index,
+                    terminal,
+                    should_sleep: false,
+                    sleep_duration_ms: None,
+                    allow_sleep_runnable_work_override: false,
+                    terminal_kind: TurnTerminalKind::Aborted,
+                    prepared_work_item_completion: None,
+                    prepared_wait_for: None,
+                    provider_recovery_message: None,
+                    terminal_tool_executions,
+                }));
+            }
+
             let mut pending_wait_report_error: Option<(
                 String,
                 crate::tool::ToolResult,
@@ -4227,6 +4429,10 @@ impl RuntimeHandle {
                         && tool_calls.is_empty()
                         && combined_text.trim().is_empty())
                 {
+                    clear_report_continuation_history(
+                        truncated_text_history,
+                        truncated_citation_history,
+                    );
                     if !pending.corrective_retry_attempted {
                         pending.corrective_retry_attempted = true;
                         let continuation_text = "Final wait report expected. Finish any remaining authorized cleanup or verification with the available tools, then reply with non-empty operator-facing final text. Do not call WaitFor, CompleteWorkItem, PickWorkItem, or Sleep while this report is pending.".to_string();
@@ -4315,6 +4521,10 @@ impl RuntimeHandle {
                             .await?;
                         pending_wait_report_error =
                             Some((pending.request_tool_call_id, result, failed_record));
+                        clear_report_continuation_history(
+                            truncated_text_history,
+                            truncated_citation_history,
+                        );
                     } else {
                         let mut success_record = pending.tool_execution;
                         let completed_at = Utc::now();
@@ -4350,6 +4560,10 @@ impl RuntimeHandle {
                                 .await?;
                         }
                         if !result.should_sleep {
+                            clear_report_continuation_history(
+                                truncated_text_history,
+                                truncated_citation_history,
+                            );
                             // The task result may have been consumed or claimed while
                             // the report was being written. Resume with the new receipt,
                             // not the obsolete deferred-report instruction.
@@ -4394,7 +4608,16 @@ impl RuntimeHandle {
                             return Ok(ProviderResponseControl::Continue);
                         }
                         let state = runtime.capture_committed_state().await?;
-                        let final_text = combined_text;
+                        let (final_text, final_citations) = aggregate_continuation_segment(
+                            truncated_text_history,
+                            truncated_citation_history,
+                            &visible_text_blocks,
+                            &citation_blocks,
+                        );
+                        clear_report_continuation_history(
+                            truncated_text_history,
+                            truncated_citation_history,
+                        );
                         let atomic_wait_settlement = prepared_wait_for.is_some();
                         let terminal = TurnTerminalRecord {
                             turn_id: state
@@ -4413,7 +4636,7 @@ impl RuntimeHandle {
                         };
                         return Ok(ProviderResponseControl::Terminal(AgentLoopOutcome {
                             final_text,
-                            final_citations: citation_blocks,
+                            final_citations,
                             final_text_source_assistant_round_id: Some(assistant_round_id),
                             turn_index,
                             terminal,
@@ -4443,6 +4666,10 @@ impl RuntimeHandle {
                         && tool_calls.is_empty()
                         && combined_text.trim().is_empty())
                 {
+                    clear_report_continuation_history(
+                        truncated_text_history,
+                        truncated_citation_history,
+                    );
                     let reason = if disallowed_report_tool {
                         "tool_call_not_allowed"
                     } else {
@@ -4583,9 +4810,19 @@ impl RuntimeHandle {
                             .await
                             .map(ProviderResponseControl::Terminal);
                     }
+                    let (report_text, report_citations) = aggregate_continuation_segment(
+                        truncated_text_history,
+                        truncated_citation_history,
+                        &visible_text_blocks,
+                        &citation_blocks,
+                    );
+                    clear_report_continuation_history(
+                        truncated_text_history,
+                        truncated_citation_history,
+                    );
                     let candidate = crate::tool::spec::CompletionReportCandidate {
-                        text: combined_text.clone(),
-                        citations: citation_blocks.clone(),
+                        text: report_text.clone(),
+                        citations: report_citations.clone(),
                         source_turn_index: turn_index,
                         source_round: round,
                         source_turn_id: Some(pending.execution_binding.turn_id.clone()),
@@ -4723,7 +4960,7 @@ impl RuntimeHandle {
                         *completed_work_item_this_turn = true;
                         return Ok(ProviderResponseControl::Continue);
                     }
-                    let final_text = combined_text;
+                    let final_text = report_text;
                     let terminal = TurnTerminalRecord {
                         turn_id: current_turn_id
                             .filter(|turn_id| !turn_id.trim().is_empty())
@@ -4739,7 +4976,7 @@ impl RuntimeHandle {
                     };
                     return Ok(ProviderResponseControl::Terminal(AgentLoopOutcome {
                         final_text,
-                        final_citations: citation_blocks,
+                        final_citations: report_citations,
                         final_text_source_assistant_round_id: Some(assistant_round_id),
                         turn_index,
                         terminal,
@@ -4845,6 +5082,10 @@ impl RuntimeHandle {
                     );
                 }
                 if !interjections.is_empty() {
+                    clear_report_continuation_history(
+                        truncated_text_history,
+                        truncated_citation_history,
+                    );
                     let mut round_record = TurnRoundRecord {
                         inference_time: Some(inference_time.clone()),
                         round,
@@ -5005,6 +5246,10 @@ impl RuntimeHandle {
             }
 
             if let Some((tool_call_id, result, _record)) = pending_wait_report_error.take() {
+                clear_report_continuation_history(
+                    truncated_text_history,
+                    truncated_citation_history,
+                );
                 let result_content = crate::tool::tools::render_tool_result_for_model(&result)?;
                 let continuation_text = format!(
                     "The previous WaitFor final report request (tool call `{tool_call_id}`) \
@@ -5086,6 +5331,7 @@ impl RuntimeHandle {
                 }));
             }
 
+            clear_report_continuation_history(truncated_text_history, truncated_citation_history);
             let round_tool_calls = tool_calls.clone();
             let completion_report_texts =
                 completion_report_texts_by_tool_id(&completed_round_assistant_blocks);
@@ -6217,7 +6463,7 @@ impl<'a> TurnExecution<'a> {
                         &[],
                     )
                     .await;
-                runtime
+                if runtime
                     .append_operator_interjections_to_last_round(
                         agent_id,
                         round,
@@ -6225,7 +6471,13 @@ impl<'a> TurnExecution<'a> {
                         &mut completed_rounds,
                         operator_budget,
                     )
-                    .await?;
+                    .await?
+                {
+                    clear_report_continuation_history(
+                        &mut truncated_text_history,
+                        &mut truncated_citation_history,
+                    );
+                }
                 let context_config = runtime.current_context_config().await;
                 let available_bytes = live_input_budget(
                     &effective_prompt,
@@ -6239,8 +6491,14 @@ impl<'a> TurnExecution<'a> {
                 let attached =
                     Box::pin(runtime.attach_live_inputs(agent_id, round, available_bytes, false))
                         .await?;
-                if let Some(last) = completed_rounds.last_mut() {
-                    append_follow_up_user_texts(last, attached);
+                if !attached.is_empty() {
+                    clear_report_continuation_history(
+                        &mut truncated_text_history,
+                        &mut truncated_citation_history,
+                    );
+                    if let Some(last) = completed_rounds.last_mut() {
+                        append_follow_up_user_texts(last, attached);
+                    }
                 }
             }
 
@@ -8080,6 +8338,7 @@ impl<'a> TurnExecution<'a> {
                 ProviderResponseControl::Terminal(outcome) => {
                     if outcome.prepared_wait_for.is_some()
                         || outcome.prepared_work_item_completion.is_some()
+                        || outcome.terminal_kind.is_failure()
                     {
                         return Ok(outcome);
                     }
@@ -8114,6 +8373,10 @@ impl<'a> TurnExecution<'a> {
                     if attached.is_empty() {
                         return Ok(outcome);
                     }
+                    clear_report_continuation_history(
+                        &mut truncated_text_history,
+                        &mut truncated_citation_history,
+                    );
                     if let Some(last) = completed_rounds.last_mut() {
                         append_follow_up_user_texts(last, attached);
                     }
