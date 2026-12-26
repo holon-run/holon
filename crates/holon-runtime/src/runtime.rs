@@ -8254,6 +8254,7 @@ impl RuntimeHandle {
                 let aborted = err.downcast_ref::<CurrentRunAborted>().cloned();
                 let bound_attempt = if aborted.is_none()
                     && message.kind == MessageKind::InternalFollowup
+                    && !err.is::<crate::runtime_error::IdleInputRecoveryRejection>()
                     && !provider_admission::is_parked_dispatch_rejection(&err)
                 {
                     let agent = self.inner.agent.lock().await;
@@ -9063,7 +9064,52 @@ impl RuntimeHandle {
                     terminal.kind == crate::types::TurnTerminalKind::Completed
                 })
             });
-            let unresolved_followup = followup_requires_replay_authority(&message)
+            let canonical_first_attempt = attempt.attempt_id
+                == scheduler_executor::canonical_activation_id(&entry.message_id);
+            let requires_authority = followup_requires_replay_authority(&message);
+            let delivery = if attempt.has_agent_lifecycle_binding() || requires_authority {
+                self.inner
+                    .runtime_db
+                    .agent_message_deliveries()
+                    .latest_for_message(&message.id)?
+                    .filter(|delivery| {
+                        delivery.target_agent_id == agent_id
+                            && delivery.message_id.as_deref() == Some(message.id.as_str())
+                            && delivery.activation_id.as_deref() == Some(activation_id.as_str())
+                    })
+            } else {
+                None
+            };
+            let current_canonical_lifecycle = delivery.is_some()
+                && scheduler_executor::canonical_lifecycle_scenario_for_attempt(&message, &attempt)
+                    .is_some_and(|scenario| {
+                        execution_state.as_ref().is_some_and(|state| {
+                            scheduler_executor::canonical_lifecycle_attempt_lineage_is_valid(
+                                state,
+                                &message,
+                                &scenario,
+                                &attempt.attempt_id,
+                            )
+                        })
+                    });
+            // Work-bound deliveries retain only their ordinary first replay.
+            // A canonical activation id alone is not proof of dispatch.
+            let first_work_delivery = work_item_id.is_some()
+                && canonical_first_attempt
+                && attempt.recovery_of_attempt_id.is_none()
+                && delivery.is_some_and(|delivery| {
+                    delivery.outcome == AgentMessageDeliveryOutcome::Accepted
+                        && delivery.state == crate::types::AgentMessageDeliveryState::Dispatched
+                        && delivery.turn_id.is_some()
+                        && delivery.turn_id == attachment_turn_id
+                        && delivery.turn_id == attempt.turn_id
+                        && delivery.routing_context == message.routing_context
+                        && delivery.caller.origin == message.origin
+                        && delivery.matches_message_authority(message.authority_class)
+                });
+            let unresolved_followup = requires_authority
+                && !current_canonical_lifecycle
+                && !first_work_delivery
                 && !initial_provider_recovery
                 && (open_source
                     || has_batch_attachment
@@ -9122,35 +9168,6 @@ impl RuntimeHandle {
                     })
             } else {
                 None
-            };
-            let canonical_first_attempt = attempt.attempt_id
-                == scheduler_executor::canonical_activation_id(&entry.message_id);
-            let current_canonical_lifecycle = if attempt.has_agent_lifecycle_binding() {
-                let delivery = self
-                    .inner
-                    .runtime_db
-                    .agent_message_deliveries()
-                    .latest_for_message(&message.id)?;
-                let scenario = scheduler_executor::canonical_lifecycle_scenario_for_attempt(
-                    &message, &attempt,
-                );
-                delivery.is_some_and(|delivery| {
-                    delivery.target_agent_id == agent_id
-                        && delivery.message_id.as_deref() == Some(message.id.as_str())
-                        && delivery.activation_id.as_deref() == Some(attempt.attempt_id.as_str())
-                        && scenario.as_ref().is_some_and(|scenario| {
-                            execution_state.as_ref().is_some_and(|state| {
-                                scheduler_executor::canonical_lifecycle_attempt_lineage_is_valid(
-                                    state,
-                                    &message,
-                                    scenario,
-                                    &attempt.attempt_id,
-                                )
-                            })
-                        })
-                })
-            } else {
-                false
             };
             let decision = if retired_operator_replay == Some(false)
                 && interrupted_attachment.is_some()
