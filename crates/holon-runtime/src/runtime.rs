@@ -3618,15 +3618,21 @@ impl RuntimeHandle {
     }
 
     /// Bounded wait for a retryable `NeedsReconcile` (`agent_reconciliation_pending`)
-    /// during runtime bootstrap. Unrecoverable reconciliation errors fail immediately,
-    /// and a persistent `NeedsReconcile` surfaces once the deadline expires.
+    /// during runtime bootstrap. Both reservation acquisition and reconciliation
+    /// polling share `deadline`; once a reservation is acquired, state installation
+    /// runs to completion without cancellation. Unrecoverable reconciliation errors
+    /// fail immediately, and a persistent `NeedsReconcile` surfaces once the deadline
+    /// expires.
     pub(super) async fn reconcile_posture_observation_until(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         let mut logged = false;
         loop {
-            match self.reconcile_posture_observation().await {
+            match self
+                .reconcile_posture_observation_with_reserve_deadline(deadline)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(error) if Self::is_retryable_needs_reconcile(&error) => {
                     let now = tokio::time::Instant::now();

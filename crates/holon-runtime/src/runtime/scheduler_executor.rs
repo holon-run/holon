@@ -1228,7 +1228,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 Some(root) if self.completed_sleep_wake(&root.state)? => Some(root.token),
                 _ => None,
             };
-            let mut guard = match self.runtime.begin_mutation().await {
+            let mut guard = match self.runtime.begin_mutation_until(reconcile_deadline).await {
                 Ok(guard) => guard,
                 Err(error)
                     if RuntimeHandle::is_retryable_needs_reconcile(&error)

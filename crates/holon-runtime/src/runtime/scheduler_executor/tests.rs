@@ -3281,3 +3281,96 @@ async fn bootstrap_recovered_waits_for_concurrent_committing_mutation() -> Resul
     assert!(recovered.last_runtime_failure.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn bootstrap_recovered_times_out_while_concurrent_committing_mutation_holds_reservation(
+) -> Result<()> {
+    use crate::runtime::http_test_support::queue_mutation_witness;
+    use crate::runtime::mutation_owner::{
+        MutationOwner, MutationOwnerError, MutationReservation, WitnessUnknownResolution,
+    };
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime::tests::support::LifecycleHarness;
+
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime().clone();
+    runtime
+        .set_bootstrap_reconcile_wait_timeout_for_test(Some(std::time::Duration::from_millis(80)));
+    let owner = runtime.inner.mutation_owner.clone();
+    let scope = InputEvidenceScope {
+        agent_id: owner.agent_id().to_owned(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    let witness = queue_mutation_witness("held-commit-bootstrap-timeout", scope, runtime.now())?;
+    let mut reservations = MutationOwner::reserve_all(vec![owner]).await?;
+    let key = MutationReservation::begin_all_with_witness(
+        &mut reservations,
+        "held-commit-bootstrap-timeout".into(),
+        witness.clone(),
+    )?
+    .remove(0);
+
+    // Keep holding the reservation continuously while bootstrap_recovered waits.
+    let started = std::time::Instant::now();
+    let bootstrap_error = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        SchedulerDecisionExecutor::new(&runtime).bootstrap_recovered(),
+    )
+    .await
+    .expect("bootstrap_recovered must respect the 80ms deadline while reservation is held")
+    .expect_err("held committing reservation must time out bootstrap_recovered");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(60),
+        "expected bounded wait before timing out, elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            bootstrap_error.downcast_ref::<MutationOwnerError>(),
+            Some(MutationOwnerError::NeedsReconcile(pending)) if pending == &key
+        ),
+        "expected NeedsReconcile({key:?}), got: {bootstrap_error:#}"
+    );
+
+    // Direct `begin_mutation_until` must also respect the shared deadline while
+    // the reservation remains held (covering the post-capture queueing window).
+    let begin_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
+    let begin_started = std::time::Instant::now();
+    let begin_error = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        runtime.begin_mutation_until(begin_deadline),
+    )
+    .await
+    .expect("begin_mutation_until must respect deadline while reservation is held")
+    .map(|_| ())
+    .expect_err("held committing reservation must time out begin_mutation_until");
+    assert!(
+        begin_started.elapsed() >= std::time::Duration::from_millis(60),
+        "expected bounded wait on begin_mutation_until, elapsed={:?}",
+        begin_started.elapsed()
+    );
+    assert!(
+        matches!(
+            begin_error.downcast_ref::<MutationOwnerError>(),
+            Some(MutationOwnerError::NeedsReconcile(pending)) if pending == &key
+        ),
+        "expected NeedsReconcile({key:?}) from begin_mutation_until, got: {begin_error:#}"
+    );
+
+    // Release the held reservation cleanly after timeout verification.
+    witness.finish_original_attempt();
+    let resolution =
+        MutationReservation::resolve_input_unknown(&mut reservations, &key, &witness, None)?;
+    assert_eq!(resolution, WitnessUnknownResolution::NotCommitted);
+    drop(reservations);
+
+    // Once released, bootstrap_recovered completes cleanly.
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        SchedulerDecisionExecutor::new(&runtime).bootstrap_recovered(),
+    )
+    .await
+    .expect("bootstrap_recovered after release timed out")?;
+    assert_eq!(recovered.id, "default");
+    Ok(())
+}
