@@ -693,10 +693,19 @@ boundaries as the CLI (`/api/control/connectors` shared routes and
   immediately instead of queueing it for replay on the next start.
 - **Write audit.** Each change first appends a `prepared` intent; if that
   append fails, no configuration is published and no discovery starts. A
-  separate `connector_write_outcome` references the intent and reports whether
-  replacement happened. An intent without an outcome does not establish
-  success. Binding intents identify tool scope, event names, argument keys
-  and effective delivery modes, never argument values.
+  separate `connector_write_outcome` references the intent via
+  `prepared_event_id` and reports whether replacement happened (`applied` or
+  `not_applied`). An intent without an outcome does not establish success.
+  All control-plane connector audits (`connector_definition_write`,
+  `connector_binding_write`, `connector_write_outcome`, and `connector_sync`,
+  including per-agent bind, unbind, failed writes, and per-agent sync) are
+  **host-scoped** (`agent_id = NULL`, `identity_incarnation = NULL` in
+  `audit_events`). Target agent selectors appear only as redacted correlation
+  metadata (`data.agent_id`), never as the row owner; per-agent event queries
+  do not expose host-scoped control-plane audits, binding intents identify tool
+  scope, event names, argument keys and effective delivery modes (never
+  argument values or credentials), and retention follows the independent
+  `"host"` audit scope rather than per-agent deletion purge.
 - **Sync semantics.** `POST /api/control/connectors` runs in the daemon
   and returns per-instance results. A request without a connector selector
   syncs all enabled instances. The optional `connector_id` restricts it to
