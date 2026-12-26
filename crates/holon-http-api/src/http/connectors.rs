@@ -5,7 +5,10 @@
 //!
 //! Mutations require a prepared audit event before committing the config and
 //! record a correlated outcome afterward. Sync requires its own audit event
-//! before discovery starts.
+//! before discovery starts. All control-plane connector audits are host-scoped
+//! (`agent_id = NULL`); any target agent selector is recorded only in redacted
+//! audit `data` so bind, unbind, and sync never create private per-agent audit
+//! rows.
 
 use super::{
     authentication_error_response, authorize_control, bad_request,
@@ -38,8 +41,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
-const DEFINITION_AUDIT_KIND: &str = "connector_definition_write";
-const BINDING_AUDIT_KIND: &str = "connector_binding_write";
+pub(super) const DEFINITION_AUDIT_KIND: &str = "connector_definition_write";
+pub(super) const BINDING_AUDIT_KIND: &str = "connector_binding_write";
 const WRITE_OUTCOME_AUDIT_KIND: &str = "connector_write_outcome";
 const SYNC_AUDIT_KIND: &str = "connector_sync";
 
@@ -492,17 +495,12 @@ pub(super) fn load_connectors(state: &AppState) -> anyhow::Result<ConnectorConfi
     Ok(load_persisted_config_at(&state.host.config().config_file_path)?.connectors)
 }
 
-fn append_connector_audit(
-    state: &AppState,
-    agent_id: Option<&str>,
-    kind: &str,
-    data: Value,
-) -> anyhow::Result<AuditEvent> {
+fn append_connector_audit(state: &AppState, kind: &str, data: Value) -> anyhow::Result<AuditEvent> {
     state
         .host
         .runtime_db()
         .audit_events()
-        .append(agent_id, &AuditEvent::legacy(kind, data))
+        .append(None, &AuditEvent::legacy(kind, data))
 }
 
 #[derive(Debug)]
@@ -560,7 +558,7 @@ fn audit_unavailable(error: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// Prepare the audited change and publish it while holding the config write lock.
 fn commit_connector_mutation<T>(
     state: &AppState,
-    agent_id: Option<&str>,
+    kind: &str,
     apply: impl FnOnce(&mut ConnectorConfigFile) -> anyhow::Result<(T, Value)>,
 ) -> HttpResult<T> {
     let config = state.host.config();
@@ -570,7 +568,7 @@ fn commit_connector_mutation<T>(
     let (result, audit) = apply(&mut stored.connectors).map_err(edit_error)?;
     stored.connectors.materialize_access();
     stored.connectors.validate().map_err(edit_error)?;
-    save_audited_connector_change(state, agent_id, audit, || {
+    save_audited_connector_change(state, kind, audit, || {
         transaction.save_with_outcome(&stored)
     })?;
     Ok(result)
@@ -578,18 +576,12 @@ fn commit_connector_mutation<T>(
 
 pub(super) fn save_audited_connector_change(
     state: &AppState,
-    agent_id: Option<&str>,
+    kind: &str,
     mut audit: Value,
     save: impl FnOnce() -> anyhow::Result<PersistedConfigSaveOutcome>,
 ) -> HttpResult<()> {
-    let kind = if agent_id.is_some() {
-        BINDING_AUDIT_KIND
-    } else {
-        DEFINITION_AUDIT_KIND
-    };
     audit["result"] = json!("prepared");
-    let prepared =
-        append_connector_audit(state, agent_id, kind, audit).map_err(audit_unavailable)?;
+    let prepared = append_connector_audit(state, kind, audit).map_err(audit_unavailable)?;
     let (result, durability, status) = match save() {
         Ok(PersistedConfigSaveOutcome::Durable) => ("applied", "confirmed", Ok(())),
         Ok(PersistedConfigSaveOutcome::ReplacedWithoutDirectorySync(error)) => {
@@ -602,7 +594,6 @@ pub(super) fn save_audited_connector_change(
     // append error cannot undo it or truthfully turn the request into a failure.
     if let Err(error) = append_connector_audit(
         state,
-        agent_id,
         WRITE_OUTCOME_AUDIT_KIND,
         json!({"prepared_event_id": prepared.id, "result": result, "durability": durability}),
     ) {
@@ -850,7 +841,7 @@ fn definition_put_blocking(
     // Keep the package credential guard outside the closure through config save.
     let mut _credential_guard = None;
     let (definition, binding_count, evict_sessions, evict_cache) =
-        commit_connector_mutation(state, None, |connectors| {
+        commit_connector_mutation(state, DEFINITION_AUDIT_KIND, |connectors| {
             _credential_guard = validate_credential_binding(&home, &definition)?;
             let existing = connectors.instances.get(connector_id);
             // A registered instance ID cannot be re-pointed at a different
@@ -994,7 +985,7 @@ fn definition_set_launch_approval_blocking(
 ) -> Result<ConnectorDefinitionSummary, (StatusCode, Json<Value>)> {
     let home = state.host.config().home_dir.clone();
     let mut _credential_guard = None;
-    commit_connector_mutation(state, None, |connectors| {
+    commit_connector_mutation(state, DEFINITION_AUDIT_KIND, |connectors| {
         let installation = get_installation(connectors, connector_id)?.clone();
         let ConnectorTransportConfigFile::Package {
             source: pkg_source,
@@ -1168,7 +1159,7 @@ fn definition_set_enabled_blocking(
         "operation": if enabled { "enable" } else { "disable" },
     });
     let home = state.host.config().home_dir.clone();
-    commit_connector_mutation(state, None, |connectors| {
+    commit_connector_mutation(state, DEFINITION_AUDIT_KIND, |connectors| {
         let installation = get_installation(connectors, connector_id)?;
         if enabled {
             installation.validate(connector_id)?;
@@ -1221,7 +1212,7 @@ fn definition_remove_blocking(
         "connector_id": connector_id,
         "operation": "remove",
     });
-    let removed_bindings = commit_connector_mutation(state, None, |connectors| {
+    let removed_bindings = commit_connector_mutation(state, DEFINITION_AUDIT_KIND, |connectors| {
         get_installation(connectors, connector_id)?;
         connectors.materialize_access();
         connectors.instances.remove(connector_id);
@@ -1288,7 +1279,7 @@ fn binding_upsert_blocking(
     }
     let home = state.host.config().home_dir.clone();
     let mut _credential_guard = None;
-    commit_connector_mutation(state, Some(agent_id), |connectors| {
+    commit_connector_mutation(state, BINDING_AUDIT_KIND, |connectors| {
         let installation = get_installation(connectors, connector_id)?.clone();
         _credential_guard = validate_credential_binding(&home, &installation)?;
         connectors.upsert_binding(agent_id, connector_id, &tools, &events)?;
@@ -1374,7 +1365,7 @@ fn binding_remove_blocking(
 ) -> Result<(), (StatusCode, Json<Value>)> {
     validate_agent_selector(agent_id).map_err(edit_error)?;
     let home = state.host.config().home_dir.clone();
-    commit_connector_mutation(state, Some(agent_id), |connectors| {
+    commit_connector_mutation(state, BINDING_AUDIT_KIND, |connectors| {
         connectors.remove_binding(agent_id, connector_id, tools, events)?;
         Ok((
             (),
@@ -1426,7 +1417,7 @@ fn normalize_blocking(
             "legacy_binding_count": report.legacy_binding_count,
             "already_canonical": report.already_canonical,
         });
-        save_audited_connector_change(state, None, audit, || {
+        save_audited_connector_change(state, DEFINITION_AUDIT_KIND, audit, || {
             transaction.save_with_outcome(&stored)
         })?;
     }
@@ -1494,7 +1485,6 @@ pub(super) async fn sync_shared(
         // One audit event per sync trigger, written before the sync starts.
         append_connector_audit(
             &state,
-            None,
             SYNC_AUDIT_KIND,
             json!({
                 "source": source,
@@ -1549,7 +1539,6 @@ pub(super) async fn sync_agent(
     let home = state.host.config().home_dir.clone();
     append_connector_audit(
         &state,
-        Some(&agent_id),
         SYNC_AUDIT_KIND,
         json!({
             "source": source,

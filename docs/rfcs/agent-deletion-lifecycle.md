@@ -896,7 +896,17 @@ Recovery requires same-incarnation execution-settlement proof before resuming
 past `Quiesce`, and purge proof before resuming past `Index`. A legacy job
 without that proof restarts at its cancellation gate. A job with valid proof
 keeps its persisted phase, so retrying home cleanup cannot recreate private
-audit or execution rows after purge.
+audit or execution rows after purge. Control-plane host operations targeting
+an agent selector—including connector bind/unbind and agent-targeted connector
+sync (`connector_binding_write`, `connector_write_outcome`, `connector_sync`)—
+always record host-scoped `audit_events` (`agent_id = NULL`,
+`identity_incarnation = NULL`) with the target agent kept only as redacted
+correlation data, never as an agent-owned row. Performing those operations
+while an agent is parked in `Home`, or spanning private-history purge and
+same-ID reincarnation, therefore never creates private audit residue; the
+deletion-repair guard on target-scoped `audit_events` (`agent_id = target`,
+failing closed with `unproven_private_audit_residue` for any unproven row)
+remains strict and unchanged.
 
 Historical retention is explicit export, not an implicit backup or a data source
 for a replacement. An export failure must not proceed to destructive cleanup.

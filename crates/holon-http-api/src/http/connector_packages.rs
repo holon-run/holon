@@ -1660,9 +1660,12 @@ fn commit_package_switch(
             "allow_launch": next_allow_launch,
         });
         let final_diff = diff.clone();
-        connectors::save_audited_connector_change(state, None, audit, || {
-            transaction.save_with_outcome(&stored)
-        })?;
+        connectors::save_audited_connector_change(
+            state,
+            connectors::DEFINITION_AUDIT_KIND,
+            audit,
+            || transaction.save_with_outcome(&stored),
+        )?;
         drop(credential_guard);
         if let Err(error) =
             holon_runtime::mcp::schema::remove_installation_cache(home, connector_id)
@@ -1727,9 +1730,12 @@ fn commit_package_switch(
         "newly_covered_operations": diff.newly_covered_operations,
     });
     let final_diff = diff.clone();
-    connectors::save_audited_connector_change(state, None, audit, || {
-        transaction.save_with_outcome(&stored)
-    })?;
+    connectors::save_audited_connector_change(
+        state,
+        connectors::DEFINITION_AUDIT_KIND,
+        audit,
+        || transaction.save_with_outcome(&stored),
+    )?;
     drop(credential_guard);
     // Evict the regenerable catalog cache so the next sync, listing, or
     // tool call builds from the new package version.
