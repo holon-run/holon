@@ -643,47 +643,6 @@ impl RuntimeHostBridge {
         Err(crate::runtime::execution_admission::closed_error())
     }
 
-    pub(crate) async fn acquire_workspace_occupancy(
-        &self,
-        workspace_id: &str,
-        execution_root_id: &str,
-        holder_agent_id: &str,
-        access_mode: WorkspaceAccessMode,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.host()?.acquire_workspace_occupancy(
-            workspace_id,
-            execution_root_id,
-            holder_agent_id,
-            access_mode,
-        )
-    }
-
-    pub(crate) async fn release_workspace_occupancy(
-        &self,
-        occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.host()?.release_workspace_occupancy(occupancy_id)
-    }
-
-    pub(crate) fn workspace_occupancy_by_id(
-        &self,
-        occupancy_id: &str,
-    ) -> Result<Option<WorkspaceOccupancyRecord>> {
-        self.host()?.workspace_occupancy_by_id(occupancy_id)
-    }
-
-    pub(crate) async fn workspace_occupancies(&self) -> Result<Vec<WorkspaceOccupancyRecord>> {
-        self.host()?.workspace_occupancies()
-    }
-
-    pub(crate) async fn acquire_workspace_cleanup_lease(
-        &self,
-        execution_root_id: &str,
-    ) -> Result<WorkspaceCleanupLeaseGuard> {
-        self.host()?
-            .acquire_workspace_cleanup_lease(execution_root_id)
-    }
-
     pub(crate) async fn workspace_entry_by_id(
         &self,
         workspace_id: &str,

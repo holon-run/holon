@@ -25,7 +25,7 @@ use crate::{
 };
 
 const DOUBLE_ABSENCE: &str = "registered path has no directory entry and fresh inventory of the verified repository contains neither that path nor its worktree administration";
-const RESOLVE_REFERENCES: &str = "Have the holder release the occupancy or switch roots, or wait for the referencing task to reach a terminal state; then retry.";
+const RESOLVE_REFERENCES: &str = "Have the holder switch roots or wait for the referencing task or live execution to reach a terminal state; then retry.";
 const RETRY: &str = "Inspect the failure and rerun reconciliation for this workspace.";
 
 impl RuntimeHost {
@@ -391,7 +391,7 @@ impl RuntimeHost {
         };
         let runtime_absent = |agent_id: &str| self.deletion_runtime_absent_try(agent_id);
         let references = if apply {
-            db.release_reconciliation_occupancies_with_live_executions(
+            db.apply_reconciliation_references_with_live_executions(
                 workspace,
                 &root,
                 batch_id,
@@ -432,13 +432,8 @@ impl RuntimeHost {
                 );
             }
             ReconciliationReferences::Quiet {
-                occupancies: proven,
                 deleting_projections,
             } if apply => {
-                item.released_occupancy_ids = proven
-                    .into_iter()
-                    .map(|proof| proof.record.occupancy_id)
-                    .collect();
                 // Archive re-verifies fresh double-absence and atomic `#5841`
                 // real-reference/stale-registration guards under the cleanup lease.
                 if legacy {
@@ -470,39 +465,26 @@ impl RuntimeHost {
                 );
             }
             ReconciliationReferences::Quiet {
-                occupancies: proven,
                 deleting_projections,
             } => {
-                if proven.is_empty() && deleting_projections.is_empty() {
+                if deleting_projections.is_empty() {
                     db.execution_root_entries().check_worktree_real_references(
                         &root,
                         &live_executions,
                         WorktreeCleanupAllowance::None,
                     )?;
                 }
-                let evidence = if proven.is_empty() && deleting_projections.is_empty() {
+                let evidence = if deleting_projections.is_empty() {
                     format!("{absence_evidence}; no live references")
                 } else {
-                    let mut parts = Vec::new();
-                    if !proven.is_empty() {
-                        let ids = proven
-                            .iter()
-                            .map(|proof| proof.record.occupancy_id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        parts.push(format!("terminal-holder evidence for occupancy IDs {ids}"));
-                    }
-                    if !deleting_projections.is_empty() {
-                        let holders = deleting_projections
-                            .iter()
-                            .map(|p| format!("{} (deletion {})", p.agent_id, p.deletion_id))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        parts.push(format!(
-                            "settled unloaded Deleting holder passive projection for {holders}"
-                        ));
-                    }
-                    format!("{absence_evidence}; {}", parts.join("; "))
+                    let holders = deleting_projections
+                        .iter()
+                        .map(|p| format!("{} (deletion {})", p.agent_id, p.deletion_id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "{absence_evidence}; settled unloaded Deleting holder passive projection for {holders}"
+                    )
                 };
                 report(
                     item,

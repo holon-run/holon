@@ -448,15 +448,6 @@ fn collect_agent_facts_tx(
             external_roots.insert(entry.execution_root_id.clone());
         }
     }
-    {
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT execution_root_id FROM workspace_occupancies
-             WHERE holder_agent_id = ?1 AND released_at IS NULL",
-        )?;
-        for id in stmt.query_map([&agent_id], |r| r.get::<_, String>(0))? {
-            external_roots.insert(id?);
-        }
-    }
     // Discover target-scoped external worktree roots via indexed lookups only
     // (`PK(execution_root_id)` + `idx_execution_root_entries_workspace`), never
     // full-table scanning unrelated `execution_root_entries` or associating

@@ -1,7 +1,6 @@
 //! Contract 5080/4 DB projection core: one transaction that swings an agent
 //! back to AgentHome after its registered worktree projection is confirmed
-//! absent, releases only that holder's matching occupancy, and records the
-//! durable context notice with an audit trail.
+//! absent and records the durable context notice with an audit trail.
 //!
 //! Re-entry is safe: the expected-state guard rejects a stale or repeated
 //! commit, the root-absence recheck refuses to recover under a reappearing
@@ -27,7 +26,6 @@ pub(crate) struct ProjectionRecoveryCommand {
     /// mutation fails the commit instead of recovering underneath it.
     pub expected_agent_state: Box<AgentState>,
     pub old_execution_root_id: String,
-    pub expected_occupancies: Vec<(String, String)>,
     pub data_dir: std::path::PathBuf,
     pub unavailable_reason: Option<String>,
     pub audit_event: AuditEvent,
@@ -190,7 +188,6 @@ impl super::RuntimeDb {
                     && root.filesystem_path == old.execution_root,
                 "active worktree registration changed before recovery commit"
             );
-            let occupancies = Vec::new();
             let last_known_branch = crate::runtime::workspace_recovery::last_known_branch_for(
                 &stored,
                 old,
@@ -205,7 +202,6 @@ impl super::RuntimeDb {
                     workspace_id: old.workspace_id.clone(),
                     execution_root_id: old.execution_root_id.clone(),
                     execution_root: old.execution_root.clone(),
-                    occupancies,
                     last_known_repo: Some(old.workspace_anchor.clone()),
                     last_known_branch,
                     last_known_head_commit,
@@ -254,18 +250,6 @@ fn check_idle(connection: &rusqlite::Connection, state: &AgentState) -> Result<(
         bail!("{reason}");
     }
     Ok(())
-}
-
-pub(crate) fn active_root_occupancies(
-    connection: &rusqlite::Connection,
-    execution_root_id: &str,
-) -> Result<Vec<(String, String)>> {
-    let mut statement = connection.prepare(
-        "SELECT occupancy_id, payload_json FROM workspace_occupancies
-         WHERE execution_root_id = ?1 AND released_at IS NULL ORDER BY occupancy_id",
-    )?;
-    let records = statement.query_map([execution_root_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(records.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(holon_lib_test_shard = "b")]

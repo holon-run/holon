@@ -31,11 +31,6 @@ pub(crate) const HANDOFF_SQL_CHILD_TASKS_BY_CHILD: &str = "SELECT task_id, paylo
  FROM tasks
  WHERE child_agent_id = ?1
  ORDER BY task_id";
-pub(crate) const HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER: &str =
-    "SELECT occupancy_id, execution_root_id, holder_agent_id, acquired_at, released_at, payload_json
- FROM workspace_occupancies
- WHERE holder_agent_id = ?1 AND released_at IS NULL
- ORDER BY occupancy_id";
 pub(crate) const HANDOFF_SQL_ROOTS_BY_PK_SET: &str =
     "SELECT execution_root_id, workspace_id, filesystem_path, root_kind, removed_at, payload_json
  FROM execution_root_entries
@@ -1055,15 +1050,14 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
         }
     }
 
-    // 4. Target-indexed `workspace_occupancies` lookup (`idx_workspace_occupancies_holder`,
-    //    NEVER full-table scanning unrelated agents or decoding historical released rows in v2).
+    // 4. Legacy v1 `workspace_occupancies` lookup (explicit legacy compatibility
+    //    only; #5845 removes all Policy v2 reads of `workspace_occupancies`).
     //
-    //    - Policy v2 (#5843): A stale or mismatched occupancy is neither an
-    //      entitlement nor a veto. Read only `holder_agent_id = ?1 AND released_at IS NULL`;
-    //      release consistent current-incarnation rows for pre-#5844 hygiene without
-    //      using occupancy to associate resources or block handoff.
-    //    - Policy v1 (legacy compatibility): Read `holder_agent_id = ?1` and preserve
-    //      legacy occupancy validation & #5597 `legacy_released_at_occupancy_ids`.
+    //    - Policy v2 (#5843/#5845): Never queries, decodes, or mutates
+    //      `workspace_occupancies`. Stale, missing, or abnormal rows in the
+    //      retired table have zero effect on Policy v2 handoff.
+    //    - Policy v1 (legacy compatibility): Preserves explicit legacy job
+    //      validation & #5597 `legacy_released_at_occupancy_ids`.
     let mut occupancies_to_release = Vec::new();
     let mut occupancy_evidence = Vec::new();
     let mut raw_occupancy_rows = Vec::new();
@@ -1177,50 +1171,6 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
                 }
                 occupancies_to_release.push(occ);
             }
-        }
-    } else {
-        // Policy v2 (#5843): only inspect active rows for this exact holder via
-        // `idx_workspace_occupancies_holder`. Historical released rows are NOT
-        // decoded, and stale/mismatched/prior-incarnation rows NEVER veto handoff
-        // or grant ownership/association.
-        let mut select = tx.prepare(HANDOFF_SQL_ACTIVE_OCCUPANCIES_BY_HOLDER)?;
-        let mut rows = select.query([agent])?;
-        while let Some(row) = rows.next()? {
-            let col_occ_id: String = row.get(0)?;
-            let col_root_id: String = row.get(1)?;
-            let col_holder: String = row.get(2)?;
-            let col_acquired: String = row.get(3)?;
-            let col_released: Option<String> = row.get(4)?;
-            let payload_json: String = row.get(5)?;
-            let Ok(occ) = serde_json::from_str::<WorkspaceOccupancyRecord>(&payload_json) else {
-                skipped_historical_occupancy_count += 1;
-                continue;
-            };
-            let released_at_match =
-                classify_occupancy_released_at(occ.released_at, col_released.as_deref());
-            let consistent_current = occ.occupancy_id == col_occ_id
-                && occ.execution_root_id == col_root_id
-                && occ.holder_agent_id == *agent
-                && col_holder == *agent
-                && timestamp(occ.acquired_at) == col_acquired
-                && released_at_match.is_consistent()
-                && occ.released_at.is_none()
-                && occ.acquired_at >= identity.created_at;
-            if !consistent_current {
-                skipped_historical_occupancy_count += 1;
-                continue;
-            }
-            raw_occupancy_rows.push(RawOccupancyRow {
-                col_occ_id,
-                col_root_id,
-                col_holder,
-                col_acquired,
-                col_released,
-                payload_json,
-            });
-            occupancy_evidence.push(occ);
-            // #5844: Policy v2 deletion handoff does not mutate the legacy
-            // `workspace_occupancies` table (existing rows remain untouched).
         }
     }
 
@@ -1406,7 +1356,7 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
         // unrelated to this deleting incarnation. Do not broaden this to
         // payload->column resurrection or to ID drift: those remain explicit
         // conflicts requiring operator evidence.
-        if confirmed_stale_tombstone_tx(tx, &row, job)? {
+        if confirmed_stale_tombstone_tx(tx, &row, job, is_legacy_v1)? {
             let removed_at = row
                 .raw
                 .col_removed_at
@@ -1529,6 +1479,7 @@ fn confirmed_stale_tombstone_tx(
     tx: &Transaction<'_>,
     row: &DecodedRootCandidate,
     job: &AgentDeletionJob,
+    is_legacy_v1: bool,
 ) -> Result<bool> {
     if row.associated
         || row.id_mismatch
@@ -1559,15 +1510,13 @@ fn confirmed_stale_tombstone_tx(
         return Ok(false);
     }
 
-    let has_active_occupancy: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM workspace_occupancies
-            WHERE execution_root_id = ?1 AND released_at IS NULL
-        )",
-        [&row.raw.col_id],
-        |r| r.get(0),
-    )?;
-    if has_active_occupancy {
+    if crate::runtime_db::ExecutionRootEntryRepository::has_live_worktree_references_on(
+        tx,
+        &row.root,
+        None,
+        is_legacy_v1,
+        None,
+    )? {
         return Ok(false);
     }
 
@@ -1735,16 +1684,22 @@ pub(crate) fn transfer_with_live_executions(
                     let peer_authorized = root.worktree.as_ref().is_some_and(|w| {
                         w.authorized_agent_ids.iter().any(|a| a != agent)
                     });
-                    let peer_active_occ: bool = tx.query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM workspace_occupancies
-                            WHERE execution_root_id = ?1
-                              AND released_at IS NULL
-                              AND holder_agent_id != ?2
-                        )",
-                        params![root_id, agent],
-                        |r| r.get(0),
-                    )?;
+                    let peer_active_occ = if policy.policy_version
+                        == LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                    {
+                        tx.query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM workspace_occupancies
+                                WHERE execution_root_id = ?1
+                                  AND released_at IS NULL
+                                  AND holder_agent_id != ?2
+                            )",
+                            params![root_id, agent],
+                            |r| r.get::<_, bool>(0),
+                        )?
+                    } else {
+                        false
+                    };
                     if peer_authorized || peer_active_occ {
                         foreign_workspace = true;
                         break;

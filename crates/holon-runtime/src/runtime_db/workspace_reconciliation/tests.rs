@@ -8,6 +8,8 @@ use crate::types::{
     AgentState, TaskKind, TaskRecord, TaskStatus, WorktreeArtifactMetadata, WorktreeGeneration,
     WorktreeProvenance, WorktreeSession,
 };
+use chrono::Utc;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 const ROOT_PATH: &str = "/fixture/checkout_%";
@@ -76,7 +78,7 @@ fn assert_blocked(
         ReconciliationReferences::Blocked(_)
     ));
     assert!(matches!(
-        db.release_reconciliation_occupancies(workspace, root, "apply")?,
+        db.apply_reconciliation_references(workspace, root, "apply")?,
         ReconciliationReferences::Blocked(_)
     ));
     assert_eq!(repo.get(&root.execution_root_id)?.as_ref(), Some(root));
@@ -153,7 +155,7 @@ fn live_task_checkout_paths_block_retirement_and_apply_rechecks_preview() -> Res
     db.execution_root_entries()
         .check_worktree_retirable(&root)?;
     assert!(matches!(
-        db.release_reconciliation_occupancies(&workspace, &root, "apply")?,
+        db.apply_reconciliation_references(&workspace, &root, "apply")?,
         ReconciliationReferences::Quiet { .. }
     ));
     Ok(())

@@ -188,9 +188,6 @@ async fn preview_is_read_only_and_apply_rechecks_occupancy_then_resumes() -> Res
     let preview = run(false).await?;
     assert_eq!(preview.roots.len(), 1);
     assert_eq!(preview.roots[0].outcome, Outcome::Eligible);
-    assert!(preview.roots[0]
-        .evidence
-        .contains(legacy.occupancy_id.as_str()));
     assert!(preview.roots[0].released_occupancy_ids.is_empty());
     assert!(!db.audit_events().has_event_by_id(&preview.batch_id)?);
     assert_eq!(db.audit_events().latest_event_seq(None)?, preview_audit_seq);
@@ -204,8 +201,7 @@ async fn preview_is_read_only_and_apply_rechecks_occupancy_then_resumes() -> Res
     );
 
     // A task can reference the root only through its task-owned registration.
-    // Neither the preview nor the write path may release a proven stale
-    // occupancy while that nonterminal reference survives.
+    // Neither preview nor apply may archive while that nonterminal reference survives.
     let mut task = crate::types::TaskRecord {
         id: crate::ids::task_id(),
         agent_id: "reconcile-task-owner".into(),
@@ -242,31 +238,34 @@ async fn preview_is_read_only_and_apply_rechecks_occupancy_then_resumes() -> Res
     task.updated_at = Utc::now();
     db.tasks().upsert(&task)?;
 
-    let mut occupancy = WorkspaceOccupancyRecord {
-        occupancy_id: "occ-after-preview".to_string(),
-        execution_root_id: root.execution_root_id.clone(),
+    // A real live agent selection appearing after preview must block apply.
+    let mut live_holder = crate::types::AgentState::new("reconcile-live-holder");
+    live_holder.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
         workspace_id: root.workspace_id.clone(),
-        holder_agent_id: "unproven-holder".to_string(),
+        workspace_anchor: workspace.workspace_anchor.clone(),
+        execution_root_id: root.execution_root_id.clone(),
+        execution_root: root.filesystem_path.clone(),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
         access_mode: WorkspaceAccessMode::ExclusiveWrite,
-        acquired_at: Utc::now(),
-        released_at: None,
-    };
-    db.workspace_occupancies().upsert(&occupancy)?;
-    let blocked_occupancies = db.workspace_occupancies().latest_all()?;
+        cwd: root.filesystem_path.clone(),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&live_holder)?;
     let blocked = run(true).await?;
     assert_eq!(blocked.roots[0].outcome, Outcome::Referenced);
     assert!(blocked.roots[0].released_occupancy_ids.is_empty());
     assert_eq!(
         db.workspace_occupancies().latest_all()?,
-        blocked_occupancies
+        preview_occupancies
     );
     assert_eq!(
         db.execution_root_entries().get(&root.execution_root_id)?,
         Some(root.clone())
     );
 
-    occupancy.released_at = Some(Utc::now());
-    db.workspace_occupancies().upsert(&occupancy)?;
+    live_holder.active_workspace_entry = None;
+    db.agent_states().upsert_for_fixture(&live_holder)?;
 
     // The checkout alone is not enough: apply must not trust a previous
     // preview if the canonical repository is no longer available.
@@ -283,48 +282,22 @@ async fn preview_is_read_only_and_apply_rechecks_occupancy_then_resumes() -> Res
 
     let applied = run(true).await?;
     assert_eq!(applied.summary.archived, 1);
-    assert_eq!(
-        applied.roots[0].released_occupancy_ids,
-        [legacy.occupancy_id.clone()]
-    );
+    assert!(applied.roots[0].released_occupancy_ids.is_empty());
     assert!(db.audit_events().has_event_by_id(&applied.batch_id)?);
-    let applied_occupancies = db.workspace_occupancies().latest_all()?;
-    let released = applied_occupancies
-        .iter()
-        .find(|row| row.occupancy_id == legacy.occupancy_id)
-        .context("legacy occupancy row was lost instead of released")?;
-    assert!(released.released_at.is_some());
+    // #5845: reconciliation no longer reads or mutates legacy `workspace_occupancies`.
     assert_eq!(
-        *released,
-        WorkspaceOccupancyRecord {
-            released_at: released.released_at,
-            ..legacy.clone()
-        }
+        db.workspace_occupancies().latest_all()?,
+        preview_occupancies,
+        "legacy workspace_occupancies rows must remain untouched"
     );
-    assert!(applied_occupancies.contains(&occupancy));
     let audits: Vec<_> = db
         .audit_events()
         .recent(None, 32)?
         .into_iter()
         .filter(|event| event.kind == "workspace_reconciliation_occupancies_released")
         .collect();
-    assert_eq!(audits.len(), 1);
-    assert_eq!(
-        audits[0].data,
-        json!({
-            "batch_id": applied.batch_id,
-            "workspace_id": workspace.workspace_id,
-            "execution_root_id": root.execution_root_id,
-            "released": [{
-                "occupancy_id": legacy.occupancy_id,
-                "holder_agent_id": legacy.holder_agent_id,
-                "identity_revision": tombstone.revision,
-                "incarnation": tombstone.incarnation,
-                "deletion_id": completed.deletion_id,
-                "deletion_completed_at": completed.completed_at,
-            }],
-        })
-    );
+    assert!(audits.is_empty());
+    let _ = (&tombstone, &completed);
     let archived = db
         .execution_root_entries()
         .get(&root.execution_root_id)?
@@ -631,16 +604,19 @@ async fn preview_reuses_inventory_across_large_mixed_batch_without_per_root_scan
             }
         };
         db.execution_root_entries().upsert(&root)?;
-        db.workspace_occupancies()
-            .upsert(&WorkspaceOccupancyRecord {
-                occupancy_id: format!("occ-{id}"),
-                execution_root_id: id.into(),
-                workspace_id: target_ws.workspace_id.clone(),
-                holder_agent_id: "active-holder".into(),
-                access_mode: WorkspaceAccessMode::ExclusiveWrite,
-                acquired_at: Utc::now(),
-                released_at: None,
-            })?;
+        let mut active_holder = crate::types::AgentState::new(&format!("active-holder-{id}"));
+        active_holder.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
+            workspace_id: target_ws.workspace_id.clone(),
+            workspace_anchor: target_ws.workspace_anchor.clone(),
+            execution_root_id: id.into(),
+            execution_root: root.filesystem_path.clone(),
+            projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+            cwd: root.filesystem_path.clone(),
+            occupancy_id: None,
+            projection_metadata: None,
+        });
+        db.agent_states().upsert_for_fixture(&active_holder)?;
         expected_order.push((id.into(), Outcome::Referenced));
     }
 
@@ -971,17 +947,20 @@ async fn preview_is_conservative_on_errors_and_apply_rejects_drift_with_fresh_ev
     std::fs::remove_dir_all(&checkout_a)?;
     // Drift B: legacy_root path reappears on disk.
     std::fs::create_dir(&legacy_root.filesystem_path)?;
-    // Drift C: live occupancy appears on legacy_root_2.
-    let mut occ = WorkspaceOccupancyRecord {
-        occupancy_id: "occ-drift".into(),
-        execution_root_id: legacy_root_2.execution_root_id.clone(),
+    // Drift C: real live agent selection appears on legacy_root_2.
+    let mut live_holder = crate::types::AgentState::new("live-holder-drift");
+    live_holder.active_workspace_entry = Some(crate::types::ActiveWorkspaceEntry {
         workspace_id: ws_a.workspace_id.clone(),
-        holder_agent_id: "live-holder".into(),
+        workspace_anchor: ws_a.workspace_anchor.clone(),
+        execution_root_id: legacy_root_2.execution_root_id.clone(),
+        execution_root: legacy_root_2.filesystem_path.clone(),
+        projection_kind: WorkspaceProjectionKind::GitWorktreeRoot,
         access_mode: WorkspaceAccessMode::ExclusiveWrite,
-        acquired_at: Utc::now(),
-        released_at: None,
-    };
-    db.workspace_occupancies().upsert(&occ)?;
+        cwd: legacy_root_2.filesystem_path.clone(),
+        occupancy_id: None,
+        projection_metadata: None,
+    });
+    db.agent_states().upsert_for_fixture(&live_holder)?;
 
     // A fresh preview must NOT reuse the previous preview's cache.
     let post_drift_preview = run(false).await?;
@@ -1043,8 +1022,8 @@ async fn preview_is_conservative_on_errors_and_apply_rejects_drift_with_fresh_ev
     // (does not share preview cache across roots) and archives cleanly.
     git(&repo_a, &["worktree", "prune"])?;
     std::fs::remove_dir(&legacy_root.filesystem_path)?;
-    occ.released_at = Some(Utc::now());
-    db.workspace_occupancies().upsert(&occ)?;
+    live_holder.active_workspace_entry = None;
+    db.agent_states().upsert_for_fixture(&live_holder)?;
 
     let recorder = GitCallRecorder::under(&base);
     let final_apply = run(true).await?;

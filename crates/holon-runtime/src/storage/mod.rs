@@ -964,17 +964,6 @@ impl AppStorage {
         ));
     }
 
-    pub fn read_recent_workspace_occupancies(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<WorkspaceOccupancyRecord>> {
-        let runtime_db = self.runtime_db.clone();
-        return Ok(take_recent(
-            runtime_db.workspace_occupancies().latest_all()?,
-            limit,
-        ));
-    }
-
     pub fn read_recent_agent_identities(&self, limit: usize) -> Result<Vec<AgentIdentityRecord>> {
         let runtime_db = self.runtime_db.clone();
         return Ok(take_recent(

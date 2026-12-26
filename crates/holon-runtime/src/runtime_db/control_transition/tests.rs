@@ -1,5 +1,6 @@
 use super::*;
 use crate::runtime_db::evidence::upsert_workspace_occupancy_tx;
+use crate::types::WorkspaceOccupancyRecord;
 use crate::{
     domain::execution_protocol::{
         AdmittedFences, ExecutionAttempt, ExecutionOrigin, ExecutionPriority, ExecutionProvenance,
@@ -532,9 +533,8 @@ fn complete_stop_commits_all_segments_and_exact_original_obligations() {
         delta.external_triggers[0].status,
         ExternalTriggerStatus::Revoked
     );
-    // #5844 cutover: Stop clears active_workspace_entry without mutating legacy
-    // workspace_occupancies rows.
-    assert!(delta.workspace_occupancy.is_none());
+    // #5844/#5845: Stop clears legacy active_workspace_entry without reading
+    // or mutating `workspace_occupancies`.
     assert!(receipt.outcome.released_occupancy_id.is_none());
     assert_eq!(receipt.obligation_ids.len(), 3);
     assert!(!receipt.audit_bindings.is_empty());
@@ -579,12 +579,10 @@ fn stop_without_occupancy_preserves_the_complete_selected_workspace_and_replay()
     };
     assert_eq!(delta.state.status, AgentStatus::Stopped);
     assert_eq!(delta.state.active_workspace_entry.as_ref(), Some(&entry));
-    assert!(delta.workspace_occupancy.is_none());
     assert!(receipt.outcome.released_occupancy_id.is_none());
     let snapshot = f.db.load_control_snapshot(&f.key).unwrap();
     assert_eq!(snapshot.state.status, AgentStatus::Stopped);
     assert_eq!(snapshot.state.active_workspace_entry.as_ref(), Some(&entry));
-    assert!(snapshot.workspace_occupancy.is_none());
     let before = f.fingerprint();
     let ControlCommit::Replayed { receipt: replay } = f.db.commit_control(&command).unwrap() else {
         panic!("replayed delta")

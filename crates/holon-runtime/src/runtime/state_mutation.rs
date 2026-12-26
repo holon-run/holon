@@ -544,16 +544,8 @@ impl RuntimeMutationFacts {
                 && episodes.belongs_to(&state.id, domains.work.scope().identity_incarnation),
             "Control recovery domains changed namespace"
         );
-        anyhow::ensure!(
-            facts
-                .workspace_occupancy
-                .as_ref()
-                .is_none_or(|occupancy| occupancy.holder_agent_id == state.id),
-            "Control recovery occupancy scope differs"
-        );
         tracing::debug!(agent_id = %state.id, waits = facts.waits.len(),
             timer_wakes = facts.timer_wakes.len(),
-            workspace_occupancy = facts.workspace_occupancy.is_some(),
             "installing coherent Control recovery facts");
         let mut queue = RuntimeQueue::default();
         for message in facts.current_queue_messages {
@@ -5860,18 +5852,13 @@ fn validate_control_publication(
             && delta
                 .timer_wakes
                 .iter()
-                .all(|wake| wake.status == "cancelled")
-            && delta
-                .workspace_occupancy
-                .as_ref()
-                .is_none_or(|occupancy| occupancy.holder_agent_id == agent_id),
+                .all(|wake| wake.status == "cancelled"),
         "Control publication cancellation scope differs"
     );
     tracing::debug!(
         agent_id,
         waits = delta.waits.len(),
         timer_wakes = delta.timer_wakes.len(),
-        workspace_occupancy = delta.workspace_occupancy.is_some(),
         "validated canonical Control cancellation facts"
     );
     Ok(())

@@ -1000,13 +1000,16 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                 .execution_root_entries()
                 .upsert(&root)
                 .unwrap();
-            // V2 checks live checkout fences, not legacy occupancy rows.
-            let _lease = (!legacy && case == "occupied").then(|| {
-                host.reserve_real_reference_cleanup_lease(
-                    &crate::host_registry::CheckoutFenceTarget::from_root_id(&root.execution_root_id),
-                    |_| Ok(()),
-                )
-                .unwrap()
+            // V2 checks live checkout admission fences, not legacy occupancy rows.
+            let _peer_admission = (!legacy && case == "occupied").then(|| {
+                host.inner
+                    .registry
+                    .enter_checkout_admission(
+                        &crate::host_registry::CheckoutFenceTarget::from_root_id(
+                            &root.execution_root_id,
+                        ),
+                    )
+                    .unwrap()
             });
             if !legacy && case == "foreign" {
                 // Historical authorization alone does not associate a peer root with this job.
