@@ -2314,9 +2314,6 @@ impl RuntimeHandle {
         {
             return Err(LifecycleRejection::CheckoutIdentityMismatch.into_error());
         }
-        if self.has_git_stash(workspace, &record.path).await? {
-            return Err(LifecycleRejection::WorktreeHasStash.into_error());
-        }
         let live = CurrentCheckout::inspect(workspace, entry)
             .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?;
         if live != *current {
@@ -2837,9 +2834,6 @@ impl RuntimeHandle {
                 summary_text: Some("dirty worktree retained".into()),
             });
         }
-        if self.has_git_stash(&workspace, &record.path).await? {
-            return Err(LifecycleRejection::WorktreeHasStash.into_error());
-        }
 
         let branch = record.branch_ref.as_deref().and_then(short_branch_name);
         let tip = record.head.clone();
@@ -3302,17 +3296,6 @@ impl RuntimeHandle {
             )
             .await?;
         Ok(parse_porcelain_status_paths(&status))
-    }
-
-    async fn has_git_stash(
-        &self,
-        workspace: &WorkspaceEntry,
-        worktree_path: &Path,
-    ) -> Result<bool> {
-        let stashes = self
-            .git_stdout_at(workspace, worktree_path, &["stash", "list"])
-            .await?;
-        Ok(stashes.lines().any(|line| !line.trim().is_empty()))
     }
 
     async fn git_worktree_records(

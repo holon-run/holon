@@ -140,7 +140,7 @@ automatic idle worktree reclamation:
   option.
 - **Conservative active-removal admission**: Active removal validates identity
   and occupancy, refuses dirty files, untracked files, gitignored files, dirty
-  submodules, non-empty Git stashes, locked worktrees, and active/admitted
+  submodules, locked worktrees, and active/admitted
   execution or third-party occupancy before switching away, removes only the
   checkout directory, and retains the local branch ref by default (no PR merge
   or push required).
