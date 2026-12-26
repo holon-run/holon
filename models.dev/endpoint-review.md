@@ -9,6 +9,79 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-27: endpoint review
+
+The December 27 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`396d190aa21034d5c368c53b59910c162510b93b9265092b42ccb86d0deef974`,
+7,507,677 bytes, sampled **December 26, 2026 20:38 UTC**) against main
+`bdcc1c778238`. The pinned refresh (with `--supplement-path`) reported
+16 drafted, 65 retained, 1 removed, 137 deferred. **No route changes were
+adopted this cycle.** All sixteen drafted entries repeat previously declined
+candidates: five Macaron V1.1 international variants (dashscope), seven
+OpenAI healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, and the
+Volcengine dated internal IDs `glm-5-4-261123` / `kimi-k3-1-pro-261024`
+aliasing already-routed models. The `openai/gpt-realtime-2.1` MissingUpstream
+removal is rejected a seventeenth time: OpenAI's official
+[model page](https://developers.openai.com/api/docs/models/gpt-realtime-2.1.md)
+(rechecked December 26, 2026 20:46 UTC) still lists GPT-Realtime-2.1 as a
+live reasoning model with 128,000 context and 32,000 max output, and the
+[deprecations page](https://developers.openai.com/api/docs/deprecations)
+names it the replacement for `gpt-realtime` / `gpt-4o-realtime` (retiring
+2027-01-20).
+
+The upstream snapshot grew from the December 25 pin reported last cycle
+(10,839 → 10,860 upstream model IDs across 330 providers). The growth is
+dominated by unmapped aggregator providers and repeats already-reviewed or
+unrouted entries. Upstream field drift written only to the isolated draft is
+not adopted without endpoint-specific evidence: `gemini/gemini-4-carbon`
+output 32,768 → 65,536 retains 32,768 for direct non-streaming REST
+long-decode limits; the deprecated `gemini/gemini-4-argon` entry has no direct
+google route (its opencode-go routes remain unknown capacity); and `zai` /
+`zhipuai` GLM-4.5V context 64,000 → 65,536 retains 64,000 pending
+exact-endpoint evidence. The
+`volcengine/doubao-seed-evolving` modality/effort drift applies only to the
+unregistered default entry; Coding Plan / Plan capacities remain unknown.
+
+Endpoint checks (Groups A and B, 2026-12-26 20:43–20:55 UTC, read-only)
+confirmed no new admissible routes or affirmative retirements:
+
+- Alibaba Model Studio's December 25 releases list the Macaron V1.1
+  `venti-max` / `venti-ultra` variants only under the Singapore international
+  deployment scope; the other three Macaron variants have the same scope and
+  none appears in Coding Plan or Token Plan. All five drafts stay rejected.
+- Tencent TokenHub's [announcement 2632](https://cloud.tencent.com/announce/detail/2632)
+  schedules `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash` retirement
+  for **2027-01-22 00:00 Beijing** (automatic migration to the latest
+  DeepSeek model, publication-time `DeepSeek-V4.1-Flash-1214`). The routes
+  stay live until then; recheck on or after that date.
+- Tencent TokenHub's [announcement 2636](https://cloud.tencent.com/announce/detail/2636)
+  records `hy4-flash` silently upgraded to Hy4.1 flash from **2026-12-24
+  14:00 Beijing**, with the API model ID and pricing unchanged. The model
+  list shows label `Hy4.1 flash` for model ID `hy4-flash`; no route,
+  capability, or capacity change was adopted.
+- Existing schedules are unchanged: Qianfan six retirements **2026-12-31**;
+  Tencent `hy3` **2026-12-30 00:00 Beijing** and `kimi-k2.6` /
+  `kimi-k2.7-code` / `kimi-k2.7-code-highspeed` **2027-01-07 00:00
+  Beijing**; Volcengine `glm-5.3` **2027-01-05 14:00 UTC+8** and
+  `kimi-k2.8-preview` / `deepseek-v4-flash` **2027-01-06 14:00 UTC+8**;
+  Moonshot `kimi-k2.6` / `kimi-k2.7-code` still only "late December 2026".
+- OpenCode Go's live [`/v1/models`](https://opencode.ai/inference/go/v1/models)
+  lists 42 IDs (34 chat), unchanged; the four registered IDs still absent
+  (`beam-free`, `hy3`, `muse-spark-1.2-contributor`,
+  `muse-spark-1.3-contributor`) have no official deprecation notice and are
+  not auto-retired.
+- OpenRouter's official API still lists `openrouter/auto`; its limits page
+  gives no fixed per-model table to copy. GitHub Copilot's 32 GA model IDs
+  still have zero routes. Mistral and Venice remained unreachable (TLS reset,
+  HTTP 000/0 bytes) and are recorded as unconfirmed, not retired.
+- The 18 original builtin capacity candidates remain unconfirmed; no exact
+  same-endpoint output evidence was obtained this cycle.
+
+Local gates at the unchanged baseline: models-dev validate (1087 models,
+stale=0; supplement 66 models), coverage --check (627 routes), and
+sync-generated-pages.py --check all pass. No Rust, data, or generated files
+changed, so the Rust fmt/check gates are unaffected by this commit.
+
 ## 2026-12-26: endpoint review
 
 The December 26 Beijing cycle pinned the live `models.dev` payload (SHA-256
