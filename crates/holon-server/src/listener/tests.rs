@@ -171,3 +171,58 @@ async fn unix_still_responds_when_the_request_body_never_arrives() {
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+/// Body middleware reads length and end-of-stream hints from the body, so the
+/// listener's wrapper must keep reporting what the underlying body said.
+#[tokio::test]
+async fn unix_keeps_request_body_hints_visible_to_the_handler() {
+    use super::serve_unix;
+    use axum::{extract::Request, routing::post};
+    use hyper::body::Body as _;
+    use std::{future::poll_fn, pin::Pin, task::Poll};
+    use tokio::{
+        net::{UnixListener, UnixStream},
+        sync::watch,
+    };
+
+    async fn hints(request: Request) -> String {
+        let mut body = request.into_body();
+        let size_hint_before = body.size_hint().exact();
+        let end_before = body.is_end_stream();
+        let end_after = poll_fn(|cx| loop {
+            let poll = Pin::new(&mut body).poll_frame(cx);
+            match poll {
+                Poll::Ready(Some(Ok(_))) => continue,
+                Poll::Ready(_) => return Poll::Ready(body.is_end_stream()),
+                Poll::Pending => return Poll::Pending,
+            }
+        })
+        .await;
+        format!("{size_hint_before:?};{end_before};{end_after}")
+    }
+
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let router = Router::new().route("/resource", post(hints));
+        let server = tokio::spawn(serve_unix(listener, router, shutdown));
+
+        let empty = "POST /resource HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let hello = "POST /resource HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        for (request, hints) in [(empty, "Some(0);true;true"), (hello, "Some(5);false;true")] {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.ends_with(&format!("\r\n\r\n{hints}")), "{response}");
+        }
+
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

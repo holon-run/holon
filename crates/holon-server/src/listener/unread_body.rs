@@ -16,7 +16,7 @@ use std::{
 };
 
 use axum::http::{header, request::Parts};
-use hyper::body::{Body as _, Bytes, Frame, Incoming};
+use hyper::body::{Body as _, Bytes, Frame, Incoming, SizeHint};
 use tokio::time::timeout;
 
 /// Longest wait for unread request bytes before the response is sent anyway.
@@ -26,7 +26,8 @@ pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) type UnreadBody = Arc<Mutex<Option<Incoming>>>;
 
 /// Request body handed to the router; a body dropped before its end is parked
-/// in the slot instead of being discarded.
+/// in the slot instead of being discarded. Length and end-of-stream hints pass
+/// through, so body middleware sees what the underlying body reports.
 pub(super) struct RequestBody {
     body: Option<Incoming>,
     unread: UnreadBody,
@@ -108,6 +109,16 @@ impl hyper::body::Body for RequestBody {
             }
             poll => poll,
         }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .as_ref()
+            .map_or_else(SizeHint::default, Incoming::size_hint)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.finished || self.body.as_ref().is_some_and(Incoming::is_end_stream)
     }
 }
 

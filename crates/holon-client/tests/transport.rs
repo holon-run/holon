@@ -516,13 +516,25 @@ async fn delete_control_sends_no_request_body_over_unix() -> Result<()> {
         ),
         "{head}"
     );
-    // A zero length is a framing header; no body bytes follow the head.
-    assert!(head.ends_with("\r\nContent-Length: 0"), "{head}");
+    // A zero length is a framing header wherever it sits in the head; no body
+    // bytes follow the head.
+    let content_length = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim());
+    assert_eq!(content_length, Some("0"), "{head}");
     assert!(
         !head.to_ascii_lowercase().contains("content-type"),
         "{head}"
     );
     assert!(body.is_empty(), "{body:?}");
-    assert!(trailing.is_err(), "unexpected request body bytes");
+    // A client that closes its side once it has the response shows up as EOF,
+    // which only comes after every byte it sent, so either outcome is fine.
+    match trailing {
+        Ok(Ok(0)) | Err(_) => {}
+        other => panic!("unexpected request body bytes: {other:?}"),
+    }
     Ok(())
 }
