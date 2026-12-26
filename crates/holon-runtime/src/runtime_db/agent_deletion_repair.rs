@@ -1307,6 +1307,9 @@ fn find_applied_replay_tx(
     request: &AgentDeletionRepairRequest,
     runtime_present: bool,
 ) -> Result<Option<AgentDeletionRepairResponse>> {
+    // Use SQLite append order across legacy target and host rows. Their
+    // event_seq counters are independent, and rehoming updates rows in
+    // place, preserving potentially skewed timestamps.
     let mut statement = tx.prepare(
         "SELECT data_json FROM audit_events
          WHERE kind = 'agent_deletion_repair'
@@ -1320,7 +1323,7 @@ fn find_applied_replay_tx(
                )
              )
            )
-         ORDER BY created_at DESC, event_seq DESC
+         ORDER BY rowid DESC
          LIMIT 100",
     )?;
     let rows = statement.query_map([agent_id], |row| row.get::<_, String>(0))?;
