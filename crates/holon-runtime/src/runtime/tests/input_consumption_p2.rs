@@ -3745,10 +3745,9 @@ async fn p2_compaction_keeps_multiple_live_batches_reachable_once() {
     let data = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let provider = Arc::new(LiveProvider::default());
-    // Leave room for every admitted body, but force turn-local compaction.
-    let compaction_trigger = public_tools_prompt_budget_estimated_tokens() - 4096
-        + turn::CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
-        + 1;
+    // Leave room above the fixed baseline for the live bodies. A saturated
+    // soft line alone no longer forces a strict tail cap when output fits.
+    let compaction_trigger = public_tools_prompt_budget_estimated_tokens() + 8_000;
     let runtime = RuntimeHandle::new(
         "default",
         data.path().to_path_buf(),
@@ -3758,6 +3757,7 @@ async fn p2_compaction_keeps_multiple_live_batches_reachable_once() {
         "default".into(),
         ContextConfig {
             compaction_trigger_estimated_tokens: compaction_trigger,
+            prompt_budget_estimated_tokens: compaction_trigger + 6_000,
             compaction_keep_recent_estimated_tokens: 1,
             ..live_context_config()
         },
