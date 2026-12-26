@@ -234,11 +234,13 @@ For explicit removal, the runtime validates the selected live checkout as
 specified by the [registry](./workspace-execution-root-registry.md). Automatic
 cleanup additionally requires proof of the original generation. The runtime
 refuses canonical roots, arbitrary directories, force removal, dirty or
-untracked or ignored files, dirty submodules, non-empty Git stashes, locked
-worktrees, and roots still referenced by another selection, task or execution.
+untracked or ignored files, dirty submodules, locked worktrees, and roots
+still referenced by another selection, task or execution. Git stashes are
+shared across the repository, so they neither block removal nor change when
+the runtime removes a linked worktree.
 
 An active target requires `return_to`. All read-only identity, usage,
-active-task, dirty/untracked/ignored, stash, and reachability checks complete
+active-task, dirty/untracked/ignored, and reachability checks complete
 before the switch. After the switch, the shared runtime registry atomically
 checks for remaining references and acquires the cleanup lease. Uncertain
 use blocks removal. The lease prevents new use until removal and tombstoning

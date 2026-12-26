@@ -698,6 +698,17 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
     git(repo.path(), &["add", ".gitignore"]);
     git(repo.path(), &["commit", "-m", "add gitignore"]);
 
+    // Repository-wide stashes predate the checkout and must survive its removal.
+    for name in ["first", "second"] {
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            format!("pub fn {name}() {{}}\n"),
+        )?;
+        git(repo.path(), &["stash", "push", "-m", name]);
+    }
+    let stash_ids = git(repo.path(), &["stash", "list", "--format=%H"]);
+    assert_eq!(stash_ids.lines().count(), 2);
+
     let workspace = runtime
         .attach_workspace_path(repo.path().to_path_buf())
         .await?
@@ -779,23 +790,7 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
     );
     std::fs::remove_file(wt_path.join("ignored.local"))?;
 
-    // 4. Git stash present
-    std::fs::write(wt_path.join("src/lib.rs"), "pub fn stashed() {}\n")?;
-    git(&wt_path, &["stash", "push", "-m", "wip-stash"]);
-    let stash_err = runtime
-        .remove_registered_worktree(&wt_id, Some("canonical"), WorktreeBranchPolicy::Keep, None)
-        .await
-        .unwrap_err();
-    let stash_tool_err = tool_error_from_anyhow(&stash_err);
-    assert_eq!(stash_tool_err.kind, "worktree_removal_blocked");
-    assert_eq!(
-        stash_tool_err.details.as_ref().unwrap()["reason"],
-        "worktree_has_stash"
-    );
-    assert_untouched("stash", runtime.agent_state().await?.active_workspace_entry);
-    git(&wt_path, &["stash", "drop"]);
-
-    // 5. Locked worktree
+    // 4. Locked worktree
     git(
         repo.path(),
         &[
@@ -823,7 +818,7 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
         &["worktree", "unlock", wt_path.to_str().unwrap()],
     );
 
-    // 6a. Active nonterminal task referencing worktree
+    // 5a. Active nonterminal task referencing worktree
     let mut running_task = TaskRecord {
         id: crate::ids::task_id(),
         agent_id: runtime.agent_id().await?,
@@ -862,7 +857,7 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
         &running_task,
     )?;
 
-    // 6b. Third-party active selection (without relying on legacy occupancy rows)
+    // 5b. Third-party active selection (without relying on legacy occupancy rows)
     host.create_named_agent("peer-agent", None).await?;
     let peer = host.get_public_agent("peer-agent").await?;
     peer.attach_workspace_path(repo.path().to_path_buf())
@@ -903,7 +898,7 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
         .agent_states()
         .upsert_for_fixture(&peer_state)?;
 
-    // 7. Identity mismatch (branch switched away from registered branch)
+    // 6. Identity mismatch (branch switched away from registered branch)
     git(&wt_path, &["checkout", "-b", "unexpected-branch"]);
     let mismatch_err = runtime
         .remove_registered_worktree(&wt_id, Some("canonical"), WorktreeBranchPolicy::Keep, None)
@@ -925,12 +920,24 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
 
     // Once clean, unlocked, unoccupied, and matching identity: active removal removes checkout
     // while preserving the unmerged local branch ref and marking availability as `removed`.
+    assert!(git(&wt_path, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git(&wt_path, &["stash", "list", "--format=%H"]), stash_ids);
     let removed = runtime
         .remove_registered_worktree(&wt_id, Some("canonical"), WorktreeBranchPolicy::Keep, None)
         .await?;
     assert_eq!(removed.disposition, "removed");
     assert!(removed.removed && removed.switched && !removed.branch_deleted);
     assert!(!wt_path.exists());
+    assert_eq!(
+        git(repo.path(), &["stash", "list", "--format=%H"]),
+        stash_ids
+    );
+    for (id, name) in stash_ids.lines().zip(["second", "first"]) {
+        assert_eq!(
+            git(repo.path(), &["show", &format!("{id}:src/lib.rs")]),
+            format!("pub fn {name}() {{}}")
+        );
+    }
     assert_eq!(
         git(repo.path(), &["rev-parse", "refs/heads/feat-unmerged"]),
         expected_ref_oid
