@@ -76,6 +76,8 @@ Holon 将工作区（Workspace）与 Git Worktree 作为一等公民（First-Cla
 - **Shell `cd`**：仅在单个子进程内部临时切换目录。该命令结束后，后续的命令执行或文件补丁工具依然会回到 Agent 的活动执行根中。
 - **工作区激活（`SwitchWorkspace`）**：持久性改变运行时的执行根，重置相对路径补丁（`ApplyPatch`）的基准，并重新加载该仓库树下的 `AGENTS.md` 规则。
 
+工作区级 `AGENTS.md`（或回退的 `CLAUDE.md`）指引自动加载进系统提示词时有 16,000 字符的软上限。项目文件超出该上限时，Holon 会在干净的行或 UTF-8 字符边界处截断注入的切片，并附加截断提示，告知 Agent 需要时用文件读取工具查看后续章节。磁盘上的文件不会被修改；相比之下，超大的 `agent_home/AGENTS.md` 会完整保留，仅附加提示让 Agent 自行压缩。
+
 ### 为什么 Git Worktree 优于重新 Clone
 
 | 方案 | 创建速度 | 磁盘开销 | 本地未推送上下文 |

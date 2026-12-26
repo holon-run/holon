@@ -54,6 +54,16 @@ the existing default brief snapshot remains available without it.
 holon (v0.61.0)
 ├── context      Show the declared caller context
 ├── commands     Show machine-readable CLI command metadata
+├── profile      Manage named remote connection profiles
+│   ├── add      Add a named remote connection profile
+│   ├── list     List built-in `local` and configured connection profiles offline
+│   ├── show     Show metadata for one connection profile offline
+│   ├── check    Probe target connectivity, authentication, and capabilities
+│   ├── remove   Remove a connection profile and clear its local session
+│   └── pair     Pair a new connection profile from a hidden pairing link
+├── login        Authenticate a remote OIDC profile (loopback or `--device`)
+├── whoami       Query the real server identity for the selected profile
+├── logout       Revoke the selected profile's Holon Session and clear local copy
 ├── docs         Read versioned embedded Holon operational manuals offline
 ├── serve        Start HTTP control plane server
 ├── onboard      Interactive setup wizard or secret-safe diagnostics
@@ -122,6 +132,15 @@ holon (v0.61.0)
 ├── events       Read stable runtime event envelopes
 │   ├── tail     Fetch a bounded page of event envelopes
 │   └── stream   Stream event envelopes as newline-delimited JSON
+├── queue        Inspect and manage pending agent queue entries and dispositions
+│   ├── messages     List pending queue entries in dispatch order (metadata only)
+│   ├── inspect      Inspect one pending queue message with diagnostics
+│   ├── promote      Promote a pending message to the head of the `next` class
+│   ├── inject       Request safe-point injection into the currently open turn
+│   ├── discard      Discard a pending message (operator input requires `--confirm`)
+│   ├── dispositions List settled degraded or dead-lettered queue dispositions
+│   └── dead-letter  Manage dead-lettered queue entries
+│       └── ack      Acknowledge one dead-lettered queue entry
 ├── task         Run a command as a background task
 │   ├── list     List tasks
 │   ├── run      Run a command as a managed background task
@@ -265,6 +284,109 @@ holon (v0.61.0)
 > reference of your installed version.
 
 ## Common Workflows
+
+### Connection profiles and remote CLI
+
+Named connection profiles live in `$HOLON_HOME/profiles.toml` and store only
+connection metadata (canonical `scheme://host[:port]` origin, optional
+`$HOLON_HOME/credentials.json` reference, per-profile LAN HTTP confirmation,
+and per-creation `instance_id`). Raw tokens, pairing tickets, and session
+secrets are never written to `profiles.toml`. A built-in `local` profile is
+always available and cannot be overwritten or deleted.
+
+Pass the root `--profile <NAME>` flag **before** the subcommand to route CLI
+reads, writes, streams, messaging, or `tui` to a remote daemon:
+
+```bash
+# Manage profiles offline
+holon profile add server https://server.example.com --credential server-token
+holon profile pair lab [--session-store system|file]
+holon profile list
+holon profile show lab
+holon profile check lab
+holon profile remove lab
+
+# Authenticate, verify identity, and sign out
+holon --profile cloud login [--device] [--session-store system|file]
+holon --profile lab whoami
+holon --profile lab logout
+
+# Run remote CLI commands
+holon --profile lab agent list
+holon --profile lab agent get worker
+holon --profile lab tail --agent worker --include-progress --follow
+holon --profile lab prompt --agent worker "Summarize status"
+holon --profile lab agent send --from peer-a peer-b "Check status"
+holon --profile lab agent invoke --from peer-a --agent peer-b "Audit PR"
+holon --profile lab agent enqueue --agent peer-b "Continue verification"
+```
+
+- **Profile management (`holon profile`):** `add NAME URL [--credential <CREDENTIAL_PROFILE>]`
+  registers a profile; `list` and `show NAME` inspect metadata offline;
+  `check NAME` probes connectivity, `/api/auth/method` discovery, auth, and
+  required handshake capabilities without starting a local daemon; `remove NAME`
+  deletes the profile and clears its local session while preserving shared
+  credentials in `credentials.json`; `pair NAME [--session-store system|file]`
+  reads a one-time pairing link (`<origin>/login#pair=<ticket>`) via hidden
+  terminal input, confirms the normalized target (and LAN HTTP risk if
+  applicable), and redeems it through `POST /api/auth/pairing/redeem/native`.
+  Root `--profile` cannot be combined with `holon profile` subcommands.
+- **OIDC login (`holon --profile NAME login`):** Authenticates against an
+  `auth.mode = "oidc"` server with a configured `redirect_uri`. By default, the
+  CLI opens a browser and binds an ephemeral loopback callback on `127.0.0.1`;
+  `--device` uses cross-device browser authorization for SSH or headless
+  terminals without opening a browser or binding a port. The server advertises
+  support via `native_oidc_loopback` and `device_login` on `GET /api/auth/method`.
+  `login` refuses `local` and static-token profiles.
+- **Identity and logout (`whoami`, `logout`):** `whoami` queries the server's
+  actual authenticated identity (`GET /api/auth/session/me`). `logout` attempts
+  remote session revocation (`POST /api/auth/session/logout`) and removes the
+  local session copy as separate steps; even if remote revocation fails, the
+  local copy is cleared with a warning. `logout` never modifies static tokens
+  or other profiles.
+- **Shared session store:** Sessions are isolated per
+  `(HOLON_HOME, profile, canonical origin, instance_id)` so profiles never
+  cross-use sessions and recreating a removed profile does not inherit an old
+  session. System secure storage (macOS Keychain or Linux Secret Service) is
+  used by default and never silently degrades to a file. Opt in explicitly to
+  the restricted file store (`$HOLON_HOME/sessions.json`, mode `0600`) via
+  `--session-store file`, `[session_store] backend = "file"` in
+  `profiles.toml`, or `HOLON_SESSION_STORE=file`. Same-user CLI and TUI
+  processes share login per profile without copying secrets to env vars,
+  `AgentHome`, or workspaces.
+- **Remote targeting and compatibility rules:**
+  - Single-agent remote commands require an explicit target (`--agent`,
+    `<AGENT_ID>`, or `--from`) and reject `self`.
+  - Remote `prompt` is operator-only and rejects agent caller context
+    (`HOLON_CALLER_AGENT_ID`) with exit code `2` before any network request.
+  - Remote `agent send` and `agent invoke` require explicit `--from` even when
+    local caller environment variables are set.
+  - Remote `agent enqueue` requires explicit `--agent` and checks
+    `GET /api/control/runtime/status` before sending any write: the remote
+    daemon must report `control_protocol_version >= 1` and product compatibility
+    with `>= v0.64.0-beta.20261224` (or `> 0.64.0` / an exact build match);
+    older builds are rejected before delivery.
+  - Purely static commands (`docs`, `commands`, `config schema`) stay local
+    without contacting the network even when `--profile` is set.
+- **Local-only rejections (exit code `2`):** Commands that manage local
+  processes, local SQLite databases, local secrets, or ambiguous relative
+  daemon-interpreted paths are rejected with exit code `2` before reading local
+  files, databases, secrets, or opening network connections. Representative
+  examples include `context`, `serve`, `onboard`, `run`, `solve`,
+  `memory-index rebuild`, `models-dev *`, `events tail --offline`,
+  `daemon start|restart|prepare-update|logs|validate-startup` (and bare
+  `daemon quarantine` without `--retry`), `debug latency|runtime-db *|scheduler-*`,
+  `config get|list|doctor|web-providers|models refresh|providers doctor`,
+  `config credentials --offline|oauth|import|set --package`, and relative paths
+  on `workspace attach|repair|switch --path`, `workspace worktree create|remove --path`,
+  `task run --workdir`, `skills add|install` (without `--remote`), and
+  `config connector import --file`.
+- **Transport and retry safety:** Profile URLs require bare origins only
+  (`scheme://host[:port]`; paths, userinfo, query strings, fragments, `0.0.0.0`,
+  and `::` are rejected). Requests and reconnects pin validated DNS IPs, require
+  per-profile confirmation for plaintext LAN HTTP, refuse HTTP redirects without
+  forwarding credentials, never fall back to the local socket or local config,
+  and never automatically retry interrupted non-idempotent writes.
 
 ### Quick one-shot
 
@@ -1252,6 +1374,61 @@ holon serve --port 8787 --token "secret"
 holon serve --access tunnel
 ```
 
+### Queue management
+
+Inspect and manage pending queue entries, settled dispositions, and dead
+letters for a target agent. All `holon queue` subcommands require `--agent
+<AGENT_ID>` (and reject `--agent self` on remote profiles) and emit JSON.
+
+```bash
+holon queue messages --agent worker
+holon queue messages --agent worker --priority normal --origin-kind webhook --limit 20
+holon queue inspect <MESSAGE_ID> --agent worker
+holon queue promote <MESSAGE_ID> --agent worker
+holon queue inject <MESSAGE_ID> --agent worker --expected-turn-id <TURN_ID>
+holon queue discard <MESSAGE_ID> --agent worker --reason "superseded"
+holon queue discard <MESSAGE_ID> --agent worker --reason "operator cancelled" --confirm
+holon queue dispositions --agent worker --disposition dead-lettered --limit 20
+holon queue dead-letter ack <MESSAGE_ID> --agent worker --incarnation 1
+```
+
+- `messages --agent <AGENT_ID> [--priority interject|next|normal|background] [--origin-kind <KIND>] [--created-before <RFC3339>] [--cursor <CURSOR>] [--limit <N>]`:
+  lists pending queue entries in dispatch order via
+  `GET /api/agents/{agent_id}/queue/messages`. Returns metadata only (priority,
+  status, kind, origin kind, authority class, `waiting_ms`,
+  `position_in_priority`); message bodies are never returned.
+- `inspect <MESSAGE_ID> --agent <AGENT_ID>`: inspects one pending message via
+  `GET /api/agents/{agent_id}/queue/messages/{message_id}`, returning barriers
+  and diagnostic notes, the durable dispatch-order hint (`message_seq`),
+  `position_in_priority`, any pending `injection_request`, and
+  `available_actions` (`promote`, `inject`, `discard`).
+- `promote <MESSAGE_ID> --agent <AGENT_ID>`: durably rewrites the
+  dispatch-order hint via `POST /api/agents/{agent_id}/queue/messages/{message_id}/promote`
+  so a `normal` or `background` entry moves to the head of the `next` class.
+  Idempotent (reports `at_head` if already at head), never touches `interject`
+  entries (`interject_not_promotable`), and never interrupts a running turn.
+- `inject <MESSAGE_ID> --agent <AGENT_ID> [--expected-turn-id <TURN_ID>]`:
+  records a durable safe-point injection request for the currently open turn
+  via `POST /api/agents/{agent_id}/queue/messages/{message_id}/inject`.
+  Consumed exactly once by queue admission and never retargeted across turns;
+  rejected with stable codes `no_active_turn`, `turn_changed`, or
+  `not_injectable`.
+- `discard <MESSAGE_ID> --agent <AGENT_ID> --reason <REASON> [--confirm]`:
+  discards one unclaimed pending entry via
+  `POST /api/agents/{agent_id}/queue/messages/{message_id}/discard`. `--reason`
+  is required and recorded in the body-free audit trail. Operator-submitted
+  input keeps the withdrawal contract (`--confirm` required, deletes the body,
+  returns `confirm_required` or `already_claimed` on conflict); other unclaimed
+  entries transition to `dropped` while retaining the body for audit. Barrier
+  entries are rejected with stable codes: `timer_wake` (cancel the timer
+  instead), `task_result_barrier`, and `recovery_barrier`.
+- `dispositions --agent <AGENT_ID> [--disposition degraded|dead-lettered] [--include-acknowledged] [--cursor <CURSOR>] [--limit <N>]`:
+  lists settled degraded or dead-lettered queue dispositions via
+  `GET /api/control/agents/{agent_id}/queue/dispositions`.
+- `dead-letter ack <MESSAGE_ID> --agent <AGENT_ID> --incarnation <N>`:
+  acknowledges one dead-lettered entry for a specific agent incarnation via
+  `POST /api/control/agents/{agent_id}/queue/dead-letters/{message_id}/ack`.
+
 ### Background tasks
 
 ```bash
@@ -1596,6 +1773,7 @@ running runtime.
 ```bash
 holon tui
 holon tui --no-alt-screen
+holon --profile lab tui
 holon tui --connect http://remote:8787 --token "secret"
 ```
 

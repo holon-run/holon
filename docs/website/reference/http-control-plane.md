@@ -39,12 +39,17 @@ and downgrade behavior.
 
 Starting in v0.36.0, Holon supports a **session-first authentication** architecture. Browser and Web UI clients can authenticate using HTTP-only session cookies in addition to bearer tokens:
 
-- **`GET /api/auth/method`** — Returns current auth mode (`"local"` or `"oidc"`).
+- **`GET /api/auth/method`** — Returns current auth mode (`"local"` or `"oidc"`) together with independent CLI OIDC login capability booleans `native_oidc_loopback` and `device_login` (both `true` when `auth.mode="oidc"` with a configured `redirect_uri`, `false` otherwise).
 - **`POST /api/auth/session/exchange`** — Exchange a bearer token for a revocable session credential and HTTP-only session cookie (primarily for browser/web clients).
-- **`POST /api/auth/session/exchange/native`** — Exchange a static or bootstrap credential for a revocable session credential and native session response (used by native clients such as the Android app; retain the JSON `credential` and send it as `Authorization: Bearer <credential>`).
+- **`POST /api/auth/session/exchange/native`** — Exchange a static or bootstrap credential for a revocable session credential and native session response (used by native clients such as the Android app and CLI OIDC loopback login; retain the JSON `credential` and send it as `Authorization: Bearer <credential>`).
 - **`GET /api/auth/session/me`** — Inspect the authenticated user identity and authentication method.
 - **`POST /api/auth/session/logout`** — Invalidate current session and clear session cookies.
 - **`GET /api/auth/oidc/start`** and **`GET /api/auth/oidc/callback`** — Initiate and complete OpenID Connect PKCE authorization code flow when `auth.mode="oidc"`.
+- **`POST /api/auth/device/start`** — Start a cross-device CLI OIDC login transaction (`client_name` optional; returns `verification_uri` at `<origin>/device`, `user_code`, `device_code`, `expires_in`, and `interval` with `Cache-Control: no-store`).
+- **`POST /api/auth/device/poll`** — Poll a pending device login transaction by `device_code` (returns `pending`/`slow_down`, `200` with a revocable native session credential once approved, `403` when denied, `410` when expired or cancelled, or `401` when invalid/consumed; `Cache-Control: no-store`).
+- **`POST /api/auth/device/cancel`** — Cancel a pending device login transaction by `device_code` (`Cache-Control: no-store`).
+- **`POST /api/auth/device/lookup`** — Authenticated OIDC browser lookup of a pending `user_code` (CSRF-protected; returns `confirmation_token`, `node_origin`, user identity, `client_label`, and `expires_at` with `Cache-Control: no-store`).
+- **`POST /api/auth/device/decision`** — Authenticated OIDC browser approval or denial (`user_code`, `confirmation_token`, and `decision: "approve" | "deny"`; CSRF-protected, `Cache-Control: no-store`).
 - **`POST /api/auth/:provider/device/start`** — Initiate OAuth device authorization flows (e.g. OpenAI Codex).
 - **`POST /api/auth/pairing/issue`** — Issue a single-use pairing ticket (2-minute expiration) for browser and device handoff. Requires control token or valid session in local mode; rejected in OIDC mode.
 - **`POST /api/auth/pairing/redeem`** — Redeem a pairing ticket for an HttpOnly browser session cookie.
@@ -69,7 +74,7 @@ native credential endpoints do not require browser-origin headers.
 
 ```
 GET /api/handshake → { "auth": { "mode": "bearer" | "local", "required": bool } }
-GET /api/auth/method → { "mode": "local" | "oidc" }
+GET /api/auth/method → { "mode": "local" | "oidc", "native_oidc_loopback": bool, "device_login": bool }
 ```
 
 ## Ingress trust and auth boundaries
@@ -991,6 +996,76 @@ event, and export reads.
 
 Withdraws an operator-submitted queued message before it has been claimed for
 execution. Already-claimed or non-operator messages fail with `409 Conflict`.
+
+**`GET /api/agents/:id/queue/messages`** — List pending queue messages
+
+Returns dispatch-ordered pending queue entries for the agent (`agent_id`,
+`total`, `entries`, `next_cursor`) with control-plane authorization. Views are
+metadata-only (priority, status, kind, origin kind, authority class,
+`waiting_ms`, `position_in_priority`); message bodies are never returned.
+Supports optional query parameters `priority` (`interject`, `next`, `normal`,
+`background`), `origin_kind`, `created_before` (RFC 3339), `cursor` (offset),
+and `limit`.
+
+**`GET /api/agents/:id/queue/messages/:message_id`** — Inspect pending queue message
+
+Returns body-free diagnostics for one pending queue entry: summary metadata,
+durable dispatch-order hint (`message_seq`), `available_actions` (`promote`,
+`inject`, `discard`), pending `injection_request` (`turn_id`, `requested_at`,
+`state`: `requested` or `received`), and blocking `notes`. Returns `404
+message_not_found` when the message is not pending for the agent.
+
+**`POST /api/agents/:id/queue/messages/:message_id/promote`** — Promote pending queue message
+
+Durably rewrites the dispatch-order hint to move a `normal` or `background`
+entry to the head of the `next` class and nudges scheduling reconciliation.
+Idempotent (returns `promoted`, `previous_priority`, `at_head`, and
+`still_pending`). Rejects `interject` entries with `409
+interject_not_promotable` and raced claims with `409 already_claimed`. Never
+interrupts a running turn.
+
+**`POST /api/agents/:id/queue/messages/:message_id/inject`** — Request safe-point injection
+
+Records a durable safe-point injection request for the currently open turn
+(optional `expected_turn_id`). Consumed exactly once by queue admission and
+never retargeted to another turn.
+
+```json
+{ "expected_turn_id": "turn-abc123" }
+```
+
+Returns `agent_id`, `message_id`, `turn_id`, `state`, and `first_request`.
+Rejects with `409 Conflict` using stable codes `no_active_turn`,
+`turn_changed`, or `not_injectable`.
+
+**`POST /api/agents/:id/queue/messages/:message_id/discard`** — Discard pending queue message
+
+Discards one unclaimed pending queue entry. Requires a non-empty `reason`
+recorded in the body-free audit trail.
+
+```json
+{ "reason": "operator cancelled", "confirm": true }
+```
+
+- Operator-submitted input follows the withdrawal contract: requires
+  `confirm: true`, deletes the message body, and returns `status: "withdrawn"`
+  (rejecting with `409 confirm_required` or `409 already_claimed`).
+- Other unclaimed entries transition to `status: "dropped"` while retaining the
+  body for audit.
+- Barrier entries are rejected with `409 Conflict` and stable codes
+  `timer_wake`, `task_result_barrier`, or `recovery_barrier`.
+
+**`GET /api/control/agents/:id/queue/dispositions`** — List settled queue dispositions
+
+Lists settled `degraded` or `dead-lettered` queue dispositions for an agent.
+Supports optional query parameters `disposition`, `include_acknowledged`,
+`cursor`, and `limit`.
+
+**`POST /api/control/agents/:id/queue/dead-letters/:message_id/ack`** — Acknowledge dead letter
+
+Acknowledges one dead-lettered queue entry for the specified agent incarnation
+(`{ "identity_incarnation": 1 }`), returning `204 No Content` or `404` when not
+found.
 
 **`POST /api/control/agents/:id/operator-bindings`** — Create operator transport binding
 

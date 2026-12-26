@@ -50,18 +50,25 @@ Agent 时不会退回全局视图。列表查询既不授予工作区访问权�
 `holon workspace status [--agent <id>] [--output auto|json|text]` 通过
 `GET /api/control/agents/{agent_id}/workspace/state` 读取目标 Agent 的工作区
 状态，返回与内置工具 `GetWorkspaceState` 相同的 `WorkspaceStateResult`
-载荷：活动工作区投影、执行根目录与 cwd、已附加工作区、已登记 Worktree
-及占用情况。该内置工具不会被移除。
+载荷：活动工作区投影（`intent: read|write`、`exclusive: false`，以及独立的
+`effective_access`）、执行根与 cwd、已附加工作区、已登记 Worktree，以及
+派生的非独占使用（`usage`，含并发写入者警告与完整性）。连接到缺少
+`workspace_capabilities.non_exclusive_write` 的旧服务器时，CLI 会标记为
+legacy 或未知语义，而不是假设支持共享写入。该内置工具不会被移除。
 
 ### 切换（switch）
 
 `holon workspace switch [--agent <id>] (--workspace-id <id> |
---execution-root-id <id> | --path <dir>) [--cwd <dir>]` 通过
+--execution-root-id <id> | --path <dir>) [--cwd <dir>] [--intent read|write]
+[--exclusive false]` 通过
 `POST /api/control/agents/{agent_id}/workspace/switch` 激活已附加的
 Workspace、已登记的执行根，或已附加 Workspace 内的路径。要求恰好一个
 选择器，并完整复用 `SwitchWorkspace` 工具的运行时校验：目标必须已附加或
-已登记；切换本身从不附加新仓库。使用 `--workspace-id agent_home` 返回
-Agent Home 工作区。
+已登记；切换本身从不附加新仓库。写入是非独占的（`exclusive: false`）：
+多个获授权的写入者可共享同一根目录，改动可能相互干扰——需要隔离时用
+`holon workspace worktree create` 建独立 worktree。请求独占（`--exclusive
+true` 或旧版 `access_mode: "exclusive_write"`）会在任何状态变更前被拒绝。
+使用 `--workspace-id agent_home` 返回 Agent Home 工作区。
 
 ### Worktree 列表、创建与移除
 
@@ -77,7 +84,7 @@ Agent Home 工作区。
 `holon workspace worktree remove [--agent <id>] (--execution-root-id <id> |
 --path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged]
 [--merged-into <ref>]` 通过 `POST /api/control/agents/{agent_id}/worktrees/remove`
-复刻 `RemoveWorktree` 工具语义。共享移除路径中的登记校验、占用检查与
+复刻 `RemoveWorktree` 工具语义。共享移除路径中的登记校验、存活引用检查与
 未合并分支保护保持不变。
 
 ### 附加（attach）
@@ -96,6 +103,23 @@ Agent Home 工作区。
 
 分离操作不会删除项目源码文件或保留的 Worktree 产物。与该 Workspace 关联的记忆和片段记录也会完整保留。
 
+### 对账过期的 Worktree 登记
+
+`holon workspace reconcile <workspace-id> [--apply]` 是面向单个已登记项目
+Workspace 的 operator 命令。不带 `--apply` 时只预览每条 Worktree 登记，
+不写入任何内容；执行时会重新检查存活证据，仅归档检出与 Git 管理均确认
+不存在、且根目录未被使用的登记。它绝不删除文件、改动分支或执行 Git 清理。
+
+JSON 报告包含批处理 ID、逐根结果与后续步骤，以及汇总；已执行的批次有审计
+记录。若中途被打断，重跑同一条 workspace 命令：已归档的根会报告为
+`already_removed`。存活引用（活动选择、非终态任务或进行中的执行）或未决
+操作会阻塞归档；请先解决报告的阻塞项再重试。若旧登记早于仓库实例证据且
+目录仍存在，预览与执行都会报告 `repository_identity_unproven` 并保持
+不变；当路径与 Git 管理均不存在、且没有任何已登记仓库清单列出该路径时，
+`--apply` 可以清理这条过期登记记录，而不改动文件或 Git。外部移动过的
+worktree（`worktree_moved`）与被替换或身份不匹配的检出
+（`checkout_identity_mismatch`）会报告为 `uncertain`，绝不自动跟随或归档。
+
 ## Worktree 隔离机制
 
 `CreateWorktree` 通过显式指定的已附加 Workspace、分支与基准引用创建受管链接 Worktree：
@@ -110,17 +134,20 @@ Agent Home 工作区。
 | `label` | 可选，语义化描述标签 |
 
 `RemoveWorktree` 仅接受 `execution_root_id` 或 `path` 中的一个作为唯一定位参数。
-若目标 Worktree 处于脏状态、已锁定、未注册、属于规范根目录或被其他 Agent/任务占用，移除将被拒绝。
+若目标 Worktree 处于脏状态、已锁定、未注册、属于规范根目录或存在存活引用
+（活动选择、非终态任务或进行中的执行），移除将被拒绝。路径缺失时，只允许
+按 ID 做经过核验的登记清理——绝不物理移除——且已移除的 ID 绝不会命中替代的新检出。
 移除当前活动根目录时必须提供 `return_to`。`branch_policy` 可设为 `keep` 或 `delete_if_merged`；选择后者时可通过 `merged_into` 指定用于比对的合并分支引用。
 安全清理流程请参阅 [Workspace 操作指南](/zh-CN/guides/work-with-workspaces.md)。
 
 ### Worktree 可用性与 Agent 生命周期
 
 在 Workspace 状态检查时，处于存活检查范围内的 Worktree 会按可用性分类为 `available`、`removed` 或 `unavailable`；未经过存活检查的持久化注册不会报告可用性取值。
+外部移动过的 worktree 与被替换或身份不匹配的检出分类为 `unavailable`，且不会被自动跟随。
 
 Agent 生命周期与所链接 Worktree 的可用性是解耦的：所链接 Worktree 处于 `removed` 或 `unavailable` 并不会停止或删除 Agent，唤醒、会话与控制面访问仍然可用。不存在唤醒时透明重新挂载的行为；重新附加 Worktree 需要显式操作。
 
-即使存在过期的 Workspace 占用引用，空闲 Agent 仍可被停止，后台清理不会被其阻塞。
+即使其 worktree 缺失或不可用，空闲 Agent 仍可被停止，后台清理不会被其阻塞。
 
 
 ## Agent Home 与项目 Workspace
@@ -129,7 +156,7 @@ Agent 生命周期与所链接 Worktree 的可用性是解耦的：所链接 Wor
 
 ## Agent Workspace 工具
 
-- `GetWorkspaceState({})` — 查看绑定、活动投影、Worktree 及占用情况
+- `GetWorkspaceState({})` — 查看绑定、活动投影、Worktree 及派生的非独占使用
 - `AttachWorkspace({ path: "/repo" })` — 仅附加 Workspace 绑定，不执行切换
 - `SwitchWorkspace({ workspace_id: "ws_..." })` — 激活规范仓库根目录
 - `SwitchWorkspace({ execution_root_id: "..." })` — 激活保留的 Worktree 投影

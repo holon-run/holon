@@ -143,11 +143,17 @@ branches, or runs Git cleanup.
 
 The JSON report includes a batch ID, per-root outcomes with next steps, and a
 summary. Applied batches are audited. If interrupted, rerun the same workspace:
-archived roots are reported as `already_removed`. A live reference or unproven
-occupancy holder blocks archival; resolve the reported blocker before retrying.
-If the registration predates repository-instance evidence, both preview and
-apply report `repository_identity_unproven` and leave it unchanged. An empty
-path and a current Git inventory do not prove which repository owned it.
+archived roots are reported as `already_removed`. A live reference (an active
+selection, a nonterminal task, or a live execution) or a pending operation
+blocks archival; resolve the reported blocker before retrying. If a legacy
+registration predates repository-instance evidence and its directory still
+exists, both preview and apply report `repository_identity_unproven` and leave
+it unchanged; when the path and Git administration are absent and no registered
+repository inventory lists that path, `--apply` can retire the stale registry
+record without mutating files or Git. Externally moved worktrees
+(`worktree_moved`) and replaced or identity-mismatched checkouts
+(`checkout_identity_mismatch`) are reported as `uncertain` and are never
+followed or archived automatically.
 
 ## Worktree Isolation
 
@@ -164,7 +170,10 @@ workspace, branch, and base ref:
 | `label` | Optional descriptive label |
 
 `RemoveWorktree` accepts exactly one of `execution_root_id` or `path`.
-Removal refuses dirty, locked, unregistered, canonical, or occupied roots.
+Removal refuses dirty, locked, unregistered, canonical, or live-referenced
+roots (active selections, nonterminal tasks, or live executions). For missing
+paths, only verified registry retirement by ID is allowed—never physical
+removal—and a removed ID never targets a replacement checkout.
 Removing an active root requires `return_to`. `branch_policy` is `keep` or
 `delete_if_merged`; the latter can use `merged_into` to name the comparison ref.
 See the [workspace guide](/guides/work-with-workspaces.md) for safe cleanup.
@@ -173,15 +182,17 @@ See the [workspace guide](/guides/work-with-workspaces.md) for safe cleanup.
 
 During workspace state inspection, live worktree availability is classified as
 `available`, `removed`, or `unavailable`. Persisted registrations that have not
-been inspected live report no availability value.
+been inspected live report no availability value. Externally moved worktrees
+and replaced or identity-mismatched checkouts are classified as `unavailable`
+and are not followed automatically.
 
 Agent lifecycle is decoupled from linked worktree availability: a `removed` or
 `unavailable` linked worktree does not stop or delete the agent; waking,
 conversation, and control-plane access continue. There is no transparent
 remount-on-wake; reattaching a worktree is an explicit action.
 
-Idle agents remain stoppable even when a stale workspace occupancy reference
-exists; housekeeping is not blocked by it.
+Idle agents remain stoppable even when their worktree is missing or
+unavailable; housekeeping is not blocked by it.
 
 ## Agent Home vs Project Workspace
 
@@ -192,7 +203,7 @@ runtime-reported paths when `HOLON_HOME` or the active projection differs.
 
 ## Agent Workspace Tools
 
-- `GetWorkspaceState({})` — inspect bindings, active projection, worktrees, and occupancy
+- `GetWorkspaceState({})` — inspect bindings, active projection, worktrees, and derived non-exclusive usage
 - `AttachWorkspace({ path: "/repo" })` — attach without switching
 - `SwitchWorkspace({ workspace_id: "ws_..." })` — activate a canonical root
 - `SwitchWorkspace({ execution_root_id: "..." })` — activate a retained worktree

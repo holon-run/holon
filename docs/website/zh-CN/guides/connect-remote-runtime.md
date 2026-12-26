@@ -152,13 +152,117 @@ holon serve --access lan --host 0.0.0.0 --port 8787 \
 
 绑定 `0.0.0.0` 会监听所有 IPv4 网络接口（可能包含公网接口）。单纯绑定接口不提供 TLS 加密；请配合主机防火墙收敛暴露面，并在流量离开可信局域网时一律配置 HTTPS。
 
+## 连接配置文件（Connection Profiles）
+
+命名连接配置文件把远程 daemon 目标保存一次，即可在 CLI 与 TUI 之间共用。
+配置文件存放在 `$HOLON_HOME/profiles.toml`，只保存连接元数据，以及可选的
+`$HOLON_HOME/credentials.json` 引用——绝不保存原始 Token、配对票据或会话
+机密。内置的 `local` 配置文件始终可用，且不能被覆盖或删除。
+
+### 选择认证方式
+
+- **设备配对（本地 Token 模式）：** 用一次性配对链接
+  （`<origin>/login#pair=<ticket>`，由 Web 设置或 macOS 菜单生成）为新
+  配置文件配对。CLI 以隐藏终端输入读取链接，确认规范化 origin（必要时
+  同时确认 LAN HTTP 风险），再通过 `POST /api/auth/pairing/redeem/native`
+  兑换：
+
+  ```bash
+  holon profile pair lab
+  holon profile check lab
+  holon --profile lab whoami
+  holon --profile lab tui
+  ```
+
+- **OIDC 登录（`auth.mode = "oidc"`）：** 为启用了 OIDC 的服务器（需配置
+  `redirect_uri`）添加配置文件后登录。默认情况下，
+  `holon --profile <NAME> login` 会打开浏览器，并在 `127.0.0.1` 上绑定一个
+  临时回环回调。在 SSH 或无头终端上改用 `--device`，走跨设备浏览器授权完成
+  登录，不需要打开浏览器，也不绑定本地端口：
+
+  ```bash
+  holon profile add cloud https://holon.example.com
+  holon --profile cloud login
+  # 或在 SSH / 无头终端上：
+  holon --profile cloud login --device
+  ```
+
+  服务器通过 `GET /api/auth/method` 上的 `native_oidc_loopback` 与
+  `device_login` 声明对各种登录方式的支持。
+
+- **静态 Token 凭据：** 把 Bearer Token 存入
+  `$HOLON_HOME/credentials.json`，并在配置文件中引用：
+
+  ```bash
+  holon config credentials set server-token --kind bearer_token --stdin
+  holon profile add server https://server.example.com --credential server-token
+  holon profile check server
+  holon --profile server whoami
+  holon --profile server tui
+  ```
+
+### 使用、查看与退出配置文件
+
+把根级 `--profile <NAME>` 标志放在子命令**之前**，CLI 的读取、写入、流式
+输出、消息收发或 `tui` 就会被路由到该远程 daemon：
+
+```bash
+holon --profile lab agent list
+holon --profile lab tail --agent worker --include-progress --follow
+holon --profile lab prompt --agent worker "Summarize current status"
+holon --profile lab tui
+```
+
+离线管理配置文件，用完后退出登录：
+
+```bash
+holon profile list
+holon profile show lab
+holon --profile lab logout
+holon profile remove lab
+```
+
+`logout` 分两步执行：先尝试远程吊销会话
+（`POST /api/auth/session/logout`），再清除本地会话副本；即使远程吊销失败，
+本地副本也会被清除并给出警告。`logout` 不会改动静态 Token；
+`profile remove` 只清除该配置文件的本地会话，保留 `credentials.json` 中的
+共享凭据。
+
+### 会话存储与安全属性
+
+- **隔离的共享会话：** 配对会话与 OIDC 会话按
+  `(HOLON_HOME, profile, canonical origin, instance_id)` 隔离存储：一个配置
+  文件绝不会复用另一个的会话；重新创建已删除的配置文件也不会继承旧会话。
+  同一用户的 CLI 与 TUI 进程按配置文件共享登录，机密不会复制到环境变量、
+  `AgentHome` 或工作区。
+- **存储后端：** Holon 默认把会话存入系统安全存储（macOS Keychain 或
+  Linux Secret Service），且绝不静默降级为文件存储。要显式选用受限文件
+  存储（`$HOLON_HOME/sessions.json`，权限 `0600`），可以在 `profile pair`
+  或 `login` 时传 `--session-store file`，在 `profiles.toml` 中设置
+  `[session_store] backend = "file"`，或设置 `HOLON_SESSION_STORE=file`。
+- **传输与执行边界：** 配置文件 URL 只接受裸 origin
+  （`scheme://host[:port]`；不接受路径前缀、内嵌凭据、查询串、fragment、
+  `0.0.0.0` 或 `::`）。默认允许 HTTPS 与回环 HTTP；明文 LAN HTTP 需要按
+  配置文件、按 origin 交互确认。请求会重新校验并锁定解析到的 IP，拒绝转发
+  凭据的 HTTP 重定向，也绝不回退到本地 socket 或本地配置。单 Agent 远程
+  命令必须显式指定目标；没有远程等价物的命令会在本地直接以退出码 `2`
+  拒绝。详情见
+  [CLI 参考](/zh-CN/reference/cli.md#连接配置文件与远程-cli)。
+
 ## 发起远程连接
 
 将下述示例中的地址替换为主机实际通告或配置的基准 URL。对外暴露的 HTTPS 端点即使内部监听在其他端口，外部也通常映射在 443 端口。在浏览器中直接打开该 URL 即可访问 Web GUI。
 
 ### TUI 终端连接
 
-从远程终端发起连接：
+使用已保存的连接配置文件：
+
+```bash
+holon --profile lab tui
+```
+
+不带 `--profile` 时，直接用 `--connect` 连接仍然有效（`--profile` 不能与
+`--connect`、`--token`、`--token-file` 或 `--token-profile` 组合使用）：
 
 ```bash
 holon tui --connect https://your-server:8787 --token "your-token"

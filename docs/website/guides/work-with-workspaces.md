@@ -77,6 +77,8 @@ A common source of confusion in agent tooling is the difference between changing
 - **Shell `cd`:** Changes the current working directory for that single process execution. The next command or file patch tool reverts to the agent's active root.
 - **Workspace activation (`SwitchWorkspace`):** Durably switches the runtime's execution root, the base directory for relative patch tools (`ApplyPatch`), and the resolution scope for project-level `AGENTS.md` instructions.
 
+Workspace-scoped `AGENTS.md` (or `CLAUDE.md` fallback) guidance has a 16,000-character soft limit when auto-loaded into the system prompt. If a project file exceeds 16,000 characters, Holon truncates the injected slice on a clean line or UTF-8 character boundary and appends a truncation notice telling the agent to read later sections on demand with a file-reading tool. The file on disk is never modified; by contrast, an oversized `agent_home/AGENTS.md` is preserved in full with a notice prompting the agent to compact it instead.
+
 ### Why Git worktrees beat fresh clones
 
 | Approach | Speed | Disk Usage | Unpushed Context |
