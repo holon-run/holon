@@ -95,6 +95,16 @@ tag and commit and differs from the previous stable release body, and the
 publishing. A body that fails either check stops the release instead of
 being published.
 
+The previous stable tag is resolved when the workflow runs: it is the newest
+published stable release other than the target tag. Regenerating notes for
+the latest stable release therefore selects the same previous tag and the
+same window. Regenerating notes for an older tag after a newer stable
+release has been published is refused: the newer release is selected as the
+previous tag, the compare against the older tag's commit is no longer
+`ahead` (an older tag on the same line compares as `behind`), and generation
+stops before any body is written. Correct an older release's notes with
+`gh release edit <tag> --notes-file <body.md>` instead.
+
 To add a curated overview, merge `docs/release-notes/<tag>.md` (for example
 `docs/release-notes/v0.65.0.md`) before the tag is cut. When the file exists
 at the tagged commit the workflow prepends it to the generated list;

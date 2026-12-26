@@ -222,7 +222,7 @@ assert_eq 'no summary starts with the window' "## Changes since ${prev}" "$(head
 EXPECT_MESSAGE='is empty'
 expect_fail 'empty summary' generate "${case_dir}/empty-out.md" --summary-file "${case_dir}/empty.md"
 
-# 9. Missing or truncated window data fails closed instead of publishing
+# 8. Missing or truncated window data fails closed instead of publishing
 #    partial notes.
 new_case
 write_compare "$case_dir" truncated
@@ -245,6 +245,16 @@ export STUB_RELEASE_LIST_EXIT=502
 EXPECT_MESSAGE='cannot list stable releases'
 expect_fail 'release list unavailable' generate "${case_dir}/no-list.md"
 unset STUB_RELEASE_LIST_EXIT
+
+# 9. Re-running an older tag after a newer stable release exists is
+#     refused: the newer release is selected as the previous tag and the
+#     compare against it is not ahead.
+new_case
+printf '[{"tagName":"v0.66.0"},{"tagName":"%s"},{"tagName":"%s"}]\n' "$tag" "$prev" > "${case_dir}/releases.json"
+printf '{"status":"behind","ahead_by":0,"total_commits":0,"commits":[]}\n' > "${case_dir}/compare.json"
+EXPECT_MESSAGE="compare v0.66.0...${sha} is not ahead (status: behind)"
+expect_fail 'older tag rerun' generate "${case_dir}/older-rerun.md"
+assert_contains 'older tag rerun window' "$(cat "${case_dir}/compare-args")" "repos/${repo}/compare/v0.66.0...${sha}"
 
 # 10. The gate rejects missing or empty bodies.
 new_case
