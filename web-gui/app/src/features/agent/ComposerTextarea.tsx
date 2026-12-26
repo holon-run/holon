@@ -52,7 +52,11 @@ export function ComposerTextarea({ ref, agents, value, placeholder, disabled, on
     if (!input || !completion || composing.current || input.disabled) return;
     setCompletion(null);
     if (input.selectionStart !== completion.end || input.selectionEnd !== completion.end) return;
-    input.setRangeText(`@agent:${id}`, completion.start, completion.end, "end");
+    const after = input.value.slice(completion.end);
+    // Include an existing horizontal space so the caret lands after it.
+    const space = /^[\p{Zs}\t]/u.exec(after)?.[0] ?? "";
+    const separator = space || (/^[\s\p{P}]/u.test(after) ? "" : " ");
+    input.setRangeText(`@agent:${id}${separator}`, completion.start, completion.end + space.length, "end");
     onChange(input.value);
     input.focus();
   }

@@ -39,7 +39,7 @@ test("completes at the caret and sends only plain text to the current agent", as
   await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
   await input.press("Enter");
   await expect(input).toHaveValue(`请和 @agent:${secondId} 核对`);
-  await page.keyboard.insertText(" 和 @界");
+  await page.keyboard.insertText("和 @界");
   await expect(options).toHaveCount(1);
   await options.getByText("holon-web").click();
   const text = `请和 @agent:${secondId} 和 @agent:holon-web 核对`;
@@ -81,9 +81,20 @@ test("dismissal, selection and IME leave the draft editable; tap accepts without
   await expect(input).toHaveValue("@hol\n");
   await input.pressSequentially("@web");
   await menu.getByRole("option").tap();
-  await expect(input).toHaveValue("@hol\n@agent:holon-web");
+  await expect(input).toHaveValue("@hol\n@agent:holon-web ");
   await expect(page.locator(".composer-attachment")).toContainText("draft.txt");
   await page.keyboard.insertText("请和@dev");
   await input.press("Tab");
-  await expect(input).toHaveValue("@hol\n@agent:holon-web请和@agent:holon-dev");
+  await expect(input).toHaveValue("@hol\n@agent:holon-web 请和@agent:holon-dev ");
+});
+
+test("keeps punctuation and line breaks adjacent to the completed ID", async ({ page }) => {
+  const input = page.locator(".composer textarea");
+  for (const suffix of ["，请核对", "\n下一行"]) {
+    await input.fill(suffix);
+    await input.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(0, 0));
+    await input.pressSequentially("@web");
+    await input.press("Tab");
+    await expect(input).toHaveValue(`@agent:holon-web${suffix}`);
+  }
 });
