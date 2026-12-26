@@ -1011,6 +1011,16 @@ holon config credentials set --kind bearer_token --stdin team-events
 
 使用 `acp` 执行驱动的 Agent 会在外部托管进程（如 `agy acp`，内置 profile 为 `antigravity`）中运行模型轮次。在 Holon home 下的 `config.json` 中，默认行为配置在 `runtime.acp`，按 profile 的覆盖项配置在 `runtime.acp.profiles.<name>`。旧的顶层 `acp` 会触发警告，继续被忽略，不会自动迁移。
 
+例如 `holon agent create helper --driver acp --harness-profile dsh`。调用 `InvokeAgent` 时，设置 `target.kind` 为 `new_subagent`，`target.execution_driver` 为 `{"kind":"acp","harness_profile":"codex"}`。请先自行安装并认证所选程序，可通过 `runtime.acp.profiles.<name>.program` 指定可信绝对路径。
+
+| Profile | 默认命令 | 认证 | 访问要求 |
+|---|---|---|---|
+| `dsh` | `dsh --profile acp` | DSH 提供方配置或 `DEEPSEEK_API_KEY` | 可写工作区 |
+| `codex` | `codex-acp` | Codex 登录、`CODEX_API_KEY` 或 `OPENAI_API_KEY` | 必须确认 `workspace-write` 或 `read-only` 模式 |
+| `claude-code` | `claude-agent-acp` | Claude Code 登录、`ANTHROPIC_API_KEY` 或 `CLAUDE_CODE_OAUTH_TOKEN` | 可写工作区，必须确认 `default` 模式 |
+
+这三项只支持单一可信执行根，不提供操作系统隔离，拒绝全权限、附加目录和绕过审批。下表中的 `_meta`、模式、日志和绕过权限开关仅适用于 Antigravity；其他程序请使用实际公布的模型和思考等级。协商失败时请核对版本、登录状态和可选项。若提示执行结果不确定，原会话将被隔离且不会自动重发，请检查工作区后再决定是否重试。
+
 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `runtime.acp.default_harness_profile` | string | 未设置（`antigravity`） | 当 ACP 驱动的 Agent 未指定 profile 时使用的默认配置 |

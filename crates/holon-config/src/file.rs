@@ -850,7 +850,7 @@ pub struct AcpHarnessProfileConfigFile {
     /// Harness-owned model identifier for new and continued ACP sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Thinking level for new and continued ACP sessions (`low`, `medium`, `high`, `extra`, `max`).
+    /// Harness-advertised level (Antigravity: `low`, `medium`, `high`, `extra`, `max`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     /// Execution mode label owned by the harness for new and continued ACP sessions.

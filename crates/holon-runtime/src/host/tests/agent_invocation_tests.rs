@@ -1,5 +1,47 @@
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn invoke_agent_new_subagent_persists_builtin_acp_profiles() {
+    let home = tempdir().unwrap();
+    let profiles = ["dsh", "codex", "claude-code"];
+    // Admission may wake the worker. Never resolve a real CLI on the test host.
+    let overrides = profiles
+        .map(|name| (name, json!({"program":home.path().join("missing")})))
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    fs::write(
+        home.path().join("config.json"),
+        json!({
+            "model":{"default":"openai/gpt-5.4"},
+            "runtime":{"acp":{"profiles":overrides}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    config.user_home_dir = Some(home.path().to_path_buf());
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    host.ensure_default_agent_identity().unwrap();
+    let parent = default_runtime_settled(&host).await;
+    let caller = parent.agent_state().await.unwrap().id;
+    for profile in profiles {
+        let invocation = crate::tool::tools::invoke_agent::execute(
+            &parent, &caller, &AuthorityClass::OperatorInstruction,
+            &json!({
+                "target":{"kind":"new_subagent","execution_driver":{"kind":"acp","harness_profile":profile}},
+                "initial_message":"review"
+            }),
+        ).await.unwrap().envelope.result.unwrap();
+        let child = host
+            .get_or_create_agent(invocation["agent_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        let driver = child.agent_state().await.unwrap().execution_driver;
+        assert_eq!(driver.harness_profile.as_deref(), Some(profile));
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn creation_tools_select_acp_before_delivery_and_reject_mixed_models() {
     use crate::tool::tools::{create_agent, invoke_agent};
     use crate::types::AgentExecutionDriverKind;

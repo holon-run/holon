@@ -86,6 +86,7 @@ pub fn profile() -> AcpHarnessSpec {
     );
 
     AcpHarnessSpec {
+        policy: crate::harness::HarnessPolicy::LegacyFlags,
         name: NAME.to_string(),
         program: PROGRAM.to_string(),
         default_args: vec![ACP_SUBCOMMAND.to_string()],

@@ -110,9 +110,9 @@ fn projects_thought_tool_and_read_only_session_updates() {
         },
     ]);
     assert!(
-            read_only.blocks.is_empty(),
-            "case=read_only_updates_produce_no_model_blocks: plan/subagent/usage updates never create model blocks"
-        );
+        read_only.blocks.is_empty(),
+        "case=read_only_updates_produce_no_model_blocks: plan/subagent/usage updates never create model blocks"
+    );
     let plan = read_only
         .evidence
         .iter()
@@ -362,6 +362,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 mod access_matrix_tests;
 mod agents_md_reminder_tests;
 mod authenticate_tests;
+#[cfg(unix)]
+mod builtin_profile_tests;
 mod continuity_tests;
 mod model_tests;
 
@@ -2081,10 +2083,10 @@ async fn acp_dispatch_injects_effective_authority_for_self_enqueued_followup_vs_
     );
 
     assert_eq!(
-            peer.handshakes(),
-            2,
-            "self-enqueued followup must rebuild the resident harness from operator_instruction to runtime_instruction"
-        );
+        peer.handshakes(),
+        2,
+        "self-enqueued followup must rebuild the resident harness from operator_instruction to runtime_instruction"
+    );
     assert_eq!(peer.method_count("session/resume"), 1);
     let envs = peer.spawn_envs();
     assert_eq!(envs.len(), 2);
