@@ -3258,3 +3258,1190 @@ async fn pre_send_soft_trigger_stops_after_stage1_preserving_saturated_epoch_and
         );
     }
 }
+
+#[tokio::test]
+async fn deferred_wait_and_completion_reports_prioritize_output_recovery_reject_partial_exhaustion_and_isolate_segments(
+) {
+    use crate::provider::{
+        AgentProvider, ModelBlock, ModelToolCallKind, ProviderTurnRequest, ProviderTurnResponse,
+    };
+    use crate::runtime::tests::support::{context_config, StubProvider};
+    use crate::runtime::RuntimeHandle;
+    use crate::tool::names;
+    use crate::types::{
+        AdmissionContext, AuthorityClass, BriefKind, Citation, MessageBody, MessageDeliverySurface,
+        MessageEnvelope, MessageKind, MessageOrigin, Priority, QueueEntryStatus, TaskKind,
+        TaskRecord, TaskStatus, ToolExecutionStatus, TurnTerminalKind, WorkItemState,
+    };
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use tokio::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DeferredReportToolKind {
+        WaitFor,
+        CompleteWorkItem,
+    }
+
+    impl DeferredReportToolKind {
+        fn tool_name(self) -> &'static str {
+            match self {
+                Self::WaitFor => names::WAIT_FOR,
+                Self::CompleteWorkItem => names::COMPLETE_WORK_ITEM,
+            }
+        }
+    }
+
+    struct ScriptedLiveProvider {
+        responses: Mutex<VecDeque<ProviderTurnResponse>>,
+        calls: Mutex<usize>,
+        enqueue_interjection_on_call: Option<(usize, Arc<RuntimeHandle>, MessageEnvelope)>,
+        interjection_enqueued: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AgentProvider for ScriptedLiveProvider {
+        async fn complete_turn(
+            &self,
+            _request: ProviderTurnRequest,
+        ) -> anyhow::Result<ProviderTurnResponse> {
+            let call_num = {
+                let mut calls = self.calls.lock().await;
+                *calls += 1;
+                *calls
+            };
+            if let Some((target_call, rt, msg)) = &self.enqueue_interjection_on_call {
+                if call_num == *target_call
+                    && !self.interjection_enqueued.swap(true, Ordering::SeqCst)
+                {
+                    rt.enqueue(msg.clone()).await.unwrap();
+                }
+            }
+            let mut guard = self.responses.lock().await;
+            Ok(guard.pop_front().unwrap_or_else(|| ProviderTurnResponse {
+                normalized_token_usage: None,
+                blocks: vec![ModelBlock::Text {
+                    text: "Follow-up turn handled cleanly.".into(),
+                }],
+                stop_reason: Some("stop".into()),
+                input_tokens: 120,
+                output_tokens: 24,
+                cache_usage: None,
+                provider_message_id: None,
+                provider_request_id: None,
+                request_diagnostics: None,
+            }))
+        }
+    }
+
+    let mk_citation = |slug: &str, title: &str| Citation {
+        url: format!("https://example.com/{slug}"),
+        title: Some(title.to_string()),
+    };
+
+    let mk_response =
+        |blocks: Vec<ModelBlock>, stop_reason: &str, out_tokens: u64| ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks,
+            stop_reason: Some(stop_reason.to_string()),
+            input_tokens: 640,
+            output_tokens: out_tokens,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        };
+
+    let mk_deferred_call = |kind: DeferredReportToolKind,
+                            work_item_id: Option<&str>,
+                            preamble: Option<(&str, Citation)>| {
+        let mut blocks = Vec::new();
+        if let Some((txt, cit)) = preamble {
+            blocks.push(ModelBlock::Text {
+                text: txt.to_string(),
+            });
+            blocks.push(ModelBlock::Citations {
+                citations: vec![cit],
+            });
+        }
+        let input = match kind {
+            DeferredReportToolKind::WaitFor => serde_json::json!({
+                "wake": "external",
+                "delivery": "final",
+                "resource": "github:holon-run/holon#5960",
+                "reason": "await external check",
+            }),
+            DeferredReportToolKind::CompleteWorkItem => serde_json::json!({
+                "work_item_id": work_item_id.expect("work_item_id required"),
+            }),
+        };
+        blocks.push(ModelBlock::ToolUse {
+            id: "deferred_call_1".into(),
+            name: kind.tool_name().to_string(),
+            input,
+            kind: ModelToolCallKind::Function,
+            provider_data: None,
+        });
+        // Note: CompleteWorkItem only defers when called without inline report text,
+        // whereas WaitFor(delivery="final") always defers to a follow-up report round.
+        mk_response(blocks, "tool_calls", 96)
+    };
+
+    let mk_empty_length_thinking = || {
+        mk_response(
+            vec![ModelBlock::Thinking {
+                text: "long private reasoning exhausting max_output_tokens".into(),
+                signature: String::new(),
+            }],
+            "length",
+            8_192,
+        )
+    };
+
+    let mk_cleanup_tool = |id: &str| {
+        mk_response(
+            vec![ModelBlock::ToolUse {
+                id: id.to_string(),
+                name: names::MEMORY_SEARCH.to_string(),
+                input: serde_json::json!({ "query": "verify ledger" }),
+                kind: ModelToolCallKind::Function,
+                provider_data: None,
+            }],
+            "tool_calls",
+            64,
+        )
+    };
+
+    let mk_text_round = |text: &str, citations: Vec<Citation>, stop_reason: &str| {
+        let mut blocks = Vec::new();
+        if !text.is_empty() {
+            blocks.push(ModelBlock::Text {
+                text: text.to_string(),
+            });
+        }
+        if !citations.is_empty() {
+            blocks.push(ModelBlock::Citations { citations });
+        }
+        mk_response(blocks, stop_reason, 256)
+    };
+
+    let mk_operator_msg = |text: &str, work_item_id: Option<String>| {
+        let mut msg = MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("operator".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: text.to_string(),
+            },
+        )
+        .with_admission(
+            MessageDeliverySurface::HttpControlPrompt,
+            AdmissionContext::ControlAuthenticated,
+        );
+        msg.work_item_id = work_item_id;
+        msg
+    };
+
+    async fn setup_turn_fixture(
+        kind: DeferredReportToolKind,
+        responses: Vec<ProviderTurnResponse>,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<RuntimeHandle>,
+        Arc<ScriptedLiveProvider>,
+        Option<String>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let work_item_id = if kind == DeferredReportToolKind::CompleteWorkItem {
+            let seed = RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                Arc::new(StubProvider::new("seed")),
+                "default".into(),
+                context_config(),
+            )
+            .unwrap();
+            let item = seed
+                .create_work_item("5960 deferred completion".into(), None, None, Vec::new())
+                .await
+                .unwrap();
+            seed.pick_work_item(item.id.clone()).await.unwrap();
+            Some(item.id)
+        } else {
+            None
+        };
+        let provider = Arc::new(ScriptedLiveProvider {
+            responses: Mutex::new(VecDeque::from(responses)),
+            calls: Mutex::new(0),
+            enqueue_interjection_on_call: None,
+            interjection_enqueued: AtomicBool::new(false),
+        });
+        let runtime = Arc::new(
+            RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                provider.clone(),
+                "default".into(),
+                context_config(),
+            )
+            .unwrap(),
+        );
+        (dir, ws, runtime, provider, work_item_id)
+    }
+
+    async fn wait_for_settled_turn(
+        runtime: &RuntimeHandle,
+        task: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+        expected_turn_count: usize,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let settled = runtime
+                    .storage()
+                    .read_recent_turns(10)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|turn| turn.terminal.is_some())
+                    .count();
+                if settled >= expected_turn_count {
+                    break;
+                }
+                if task.is_finished() {
+                    let res = task.await.expect("join runtime task");
+                    panic!("runtime loop exited early before turn settled: {res:?}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for turn settlement");
+    }
+
+    for kind in [
+        DeferredReportToolKind::WaitFor,
+        DeferredReportToolKind::CompleteWorkItem,
+    ] {
+        // 1. Empty length truncation -> recovery -> cleanup tool resets streak ->
+        //    2 more empty length truncations -> recovery -> final report succeeds
+        //    (without consuming corrective_retry_attempted or leaking pre-tool text/citations).
+        {
+            let stale_cit = mk_citation("stale", "Stale");
+            let final_cit = mk_citation("final", "Final");
+            // Pre-deferral round emits text + citation before calling cleanup/deferral tool,
+            // ensuring stale `last_assistant_message` never leaks into the settled report.
+            let pre_round = mk_response(
+                vec![
+                    ModelBlock::Text {
+                        text: "Stale pre-deferral commentary".into(),
+                    },
+                    ModelBlock::Citations {
+                        citations: vec![stale_cit.clone()],
+                    },
+                    ModelBlock::ToolUse {
+                        id: "pre_search".into(),
+                        name: names::MEMORY_SEARCH.into(),
+                        input: serde_json::json!({ "query": "pre-check" }),
+                        kind: ModelToolCallKind::Function,
+                        provider_data: None,
+                    },
+                ],
+                "tool_calls",
+                64,
+            );
+
+            let (_dir, _ws, runtime, _provider, work_id) =
+                setup_turn_fixture(kind, Vec::new()).await;
+            {
+                let mut q = _provider.responses.lock().await;
+                q.push_back(pre_round);
+                q.push_back(mk_deferred_call(kind, work_id.as_deref(), None));
+                q.push_back(mk_empty_length_thinking());
+                q.push_back(mk_cleanup_tool("cleanup_after_empty"));
+                q.push_back(mk_empty_length_thinking());
+                q.push_back(mk_empty_length_thinking());
+                q.push_back(mk_text_round(
+                    "Authoritative triaged report",
+                    vec![final_cit.clone()],
+                    "stop",
+                ));
+            }
+            let mut rt_task = tokio::spawn((*runtime).clone().run());
+            runtime
+                .enqueue(mk_operator_msg("triage item", work_id.clone()))
+                .await
+                .unwrap();
+            wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+            rt_task.abort();
+
+            let turns = runtime.storage().read_recent_turns(10).unwrap();
+            let terminal = turns[0].terminal.as_ref().unwrap();
+            assert_eq!(terminal.kind, TurnTerminalKind::Completed, "{kind:?}");
+            let state_terminal = runtime
+                .agent_state()
+                .await
+                .unwrap()
+                .last_turn_terminal
+                .expect("last_turn_terminal recorded");
+            assert_eq!(
+                state_terminal.last_assistant_message.as_deref(),
+                Some("Authoritative triaged report"),
+                "{kind:?}"
+            );
+
+            let events = runtime.storage().read_recent_events(300).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "max_output_tokens_recovery")
+                    .count(),
+                3,
+                "{kind:?} must recover 3 times across tool streak reset"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.kind == "completion_report_request_corrective_retry"),
+                "{kind:?} length truncation must not consume corrective retry"
+            );
+            let transcript = runtime.storage().read_recent_transcript(50).unwrap();
+            assert!(
+                !transcript.iter().any(|entry| {
+                    entry.data.get("reason").and_then(|v| v.as_str())
+                        == Some("wait_report_corrective_retry")
+                }),
+                "{kind:?} length truncation must not emit wait_report_corrective_retry"
+            );
+
+            let tools = runtime.storage().read_recent_tool_executions(10).unwrap();
+            let deferred_tools: Vec<_> = tools
+                .iter()
+                .filter(|t| t.tool_name == kind.tool_name())
+                .collect();
+            assert_eq!(deferred_tools.len(), 1, "{kind:?}");
+            assert_eq!(deferred_tools[0].status, ToolExecutionStatus::Success);
+
+            let briefs = runtime.recent_briefs(10).await.unwrap();
+            let result_brief = briefs
+                .iter()
+                .find(|b| b.kind == BriefKind::Result)
+                .expect("expected result brief");
+            assert_eq!(result_brief.text, "Authoritative triaged report");
+            assert!(!result_brief.text.contains("Stale pre-deferral"));
+            assert_eq!(result_brief.citations, Some(vec![final_cit]));
+
+            match kind {
+                DeferredReportToolKind::WaitFor => {
+                    let waits = runtime
+                        .storage()
+                        .active_wait_conditions_for_agent("default")
+                        .unwrap();
+                    assert_eq!(waits.len(), 1, "WaitFor must register wait condition");
+                }
+                DeferredReportToolKind::CompleteWorkItem => {
+                    let item = runtime
+                        .latest_work_item(work_id.as_deref().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(item.state, WorkItemState::Completed);
+                    assert_eq!(
+                        item.result_brief_id.as_deref(),
+                        Some(result_brief.id.as_str())
+                    );
+                }
+            }
+        }
+
+        // 2. Partial `max_tokens` report -> continued across 2 chunks -> completed
+        //    (verifying queued operator interjection arriving on Round 2 is neither
+        //    swallowed nor allowed to skip `max_output_tokens_recovery`, and that
+        //    Wait/Candidate/Brief text & deduplicated citations match).
+        {
+            let c1 = mk_citation("c1", "Citation 1");
+            let c2 = mk_citation("c2", "Citation 2");
+            let c3 = mk_citation("c3", "Citation 3");
+            let dir = tempfile::tempdir().unwrap();
+            let ws = tempfile::tempdir().unwrap();
+            let work_id = if kind == DeferredReportToolKind::CompleteWorkItem {
+                let seed = RuntimeHandle::new(
+                    "default",
+                    dir.path().to_path_buf(),
+                    ws.path().to_path_buf(),
+                    "http://127.0.0.1:7878".into(),
+                    Arc::new(StubProvider::new("seed")),
+                    "default".into(),
+                    context_config(),
+                )
+                .unwrap();
+                let item = seed
+                    .create_work_item("5960 partial continuation".into(), None, None, Vec::new())
+                    .await
+                    .unwrap();
+                seed.pick_work_item(item.id.clone()).await.unwrap();
+                Some(item.id)
+            } else {
+                None
+            };
+
+            let placeholder_provider = Arc::new(StubProvider::new("placeholder"));
+            let temp_rt = RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                placeholder_provider,
+                "default".into(),
+                context_config(),
+            )
+            .unwrap();
+            drop(temp_rt);
+
+            let responses = vec![
+                mk_deferred_call(kind, work_id.as_deref(), None),
+                mk_text_round(
+                    "Report section alpha.",
+                    vec![c1.clone(), c2.clone()],
+                    "max_tokens",
+                ),
+                mk_text_round(
+                    "Report section omega.",
+                    vec![c2.clone(), c3.clone()],
+                    "end_turn",
+                ),
+            ];
+            let provider_slot: Arc<Mutex<Option<Arc<RuntimeHandle>>>> = Arc::new(Mutex::new(None));
+            struct InterjectingProvider {
+                responses: Mutex<VecDeque<ProviderTurnResponse>>,
+                calls: Mutex<usize>,
+                rt_slot: Arc<Mutex<Option<Arc<RuntimeHandle>>>>,
+                queued_msg: MessageEnvelope,
+            }
+            #[async_trait]
+            impl AgentProvider for InterjectingProvider {
+                async fn complete_turn(
+                    &self,
+                    _request: ProviderTurnRequest,
+                ) -> anyhow::Result<ProviderTurnResponse> {
+                    let call_num = {
+                        let mut c = self.calls.lock().await;
+                        *c += 1;
+                        *c
+                    };
+                    if call_num == 2 {
+                        if let Some(rt) = self.rt_slot.lock().await.clone() {
+                            rt.enqueue(self.queued_msg.clone()).await.unwrap();
+                        }
+                    }
+                    let mut q = self.responses.lock().await;
+                    Ok(q.pop_front().unwrap_or_else(|| ProviderTurnResponse {
+                        normalized_token_usage: None,
+                        blocks: vec![ModelBlock::Text {
+                            text: "Queued operator message processed in next turn.".into(),
+                        }],
+                        stop_reason: Some("stop".into()),
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        cache_usage: None,
+                        provider_message_id: None,
+                        provider_request_id: None,
+                        request_diagnostics: None,
+                    }))
+                }
+            }
+            let queued_follow_up = mk_operator_msg("queued live follow-up", None);
+            let queued_follow_up_id = queued_follow_up.id.clone();
+            let iprovider = Arc::new(InterjectingProvider {
+                responses: Mutex::new(VecDeque::from(responses)),
+                calls: Mutex::new(0),
+                rt_slot: provider_slot.clone(),
+                queued_msg: queued_follow_up,
+            });
+            let runtime = Arc::new(
+                RuntimeHandle::new(
+                    "default",
+                    dir.path().to_path_buf(),
+                    ws.path().to_path_buf(),
+                    "http://127.0.0.1:7878".into(),
+                    iprovider.clone(),
+                    "default".into(),
+                    context_config(),
+                )
+                .unwrap(),
+            );
+            *provider_slot.lock().await = Some(runtime.clone());
+
+            // WaitFor registers a wait and pauses/wakes on the queued operator input (2 turns),
+            // CompleteWorkItem completes Turn 1 and immediately runs Turn 2 for the queued input!
+            let mut rt_task = tokio::spawn((*runtime).clone().run());
+            runtime
+                .enqueue(mk_operator_msg("start partial report", work_id.clone()))
+                .await
+                .unwrap();
+            wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+            // Also verify the queued operator message was NOT swallowed (either still queued or settled as Turn 2).
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let q_entry = runtime
+                        .runtime_db()
+                        .queue_entries()
+                        .latest(&queued_follow_up_id)
+                        .unwrap();
+                    let briefs = runtime.recent_briefs(10).await.unwrap();
+                    let turn2_delivered = briefs
+                        .iter()
+                        .any(|b| b.text == "Queued operator message processed in next turn.");
+                    if turn2_delivered
+                        || q_entry.is_some_and(|entry| {
+                            entry.status == crate::types::QueueEntryStatus::Queued
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("queued operator message must not be swallowed during pending-report recovery");
+            rt_task.abort();
+
+            let expected_combined = "Report section alpha.\n\nReport section omega.";
+            let expected_citations = vec![c1, c2, c3];
+            let briefs = runtime.recent_briefs(10).await.unwrap();
+            let report_brief = briefs
+                .iter()
+                .find(|b| b.kind == BriefKind::Result && b.text.contains("Report section alpha."))
+                .expect("expected combined deferred report brief");
+            assert_eq!(report_brief.text, expected_combined, "{kind:?}");
+            assert_eq!(
+                report_brief.citations,
+                Some(expected_citations.clone()),
+                "{kind:?}"
+            );
+            let turns = runtime.storage().read_recent_turns(10).unwrap();
+            let first_turn = turns
+                .iter()
+                .find(|t| t.produced_brief_ids.contains(&report_brief.id))
+                .expect("first turn must own report brief");
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            let first_turn_terminal_event = events
+                .iter()
+                .find(|e| {
+                    e.kind == "turn_terminal"
+                        && e.data["turn_id"].as_str() == Some(first_turn.turn_id.as_str())
+                })
+                .expect("turn_terminal event for first turn");
+            assert_eq!(
+                first_turn_terminal_event.data["last_assistant_message"].as_str(),
+                Some(expected_combined),
+                "{kind:?}"
+            );
+        }
+
+        // 3. Exhaustion refuses submission BOTH when empty (`empty x3`) AND when partial
+        //    fragments exist (`partial max_tokens x3`):
+        //    - emits `max_output_tokens_recovery_exhausted`, settles `TurnTerminalKind::Aborted`
+        //      with `BriefKind::Failure` (never publishing partial fragments as Result/Failure text),
+        //    - transitions the original deferred tool execution record ONCE to `Interrupted`
+        //      with `completed_at` and `reason = "max_output_tokens_recovery_exhausted"` (zero
+        //      dangling `Deferred` record),
+        //    - registers NO wait condition and leaves `WorkItem` `Open`.
+        for with_partial_fragments in [false, true] {
+            let partial_cit = mk_citation("partial", "Partial");
+            let (_dir, _ws, runtime, provider, work_id) =
+                setup_turn_fixture(kind, Vec::new()).await;
+            {
+                let mut q = provider.responses.lock().await;
+                q.push_back(mk_deferred_call(kind, work_id.as_deref(), None));
+                for idx in 1..=3 {
+                    if with_partial_fragments {
+                        q.push_back(mk_text_round(
+                            &format!("UNFINISHED_SECRET_FRAGMENT_{idx}"),
+                            vec![partial_cit.clone()],
+                            "max_tokens",
+                        ));
+                    } else {
+                        q.push_back(mk_empty_length_thinking());
+                    }
+                }
+            }
+            let mut rt_task = tokio::spawn((*runtime).clone().run());
+            runtime
+                .enqueue(mk_operator_msg("exhaust report", work_id.clone()))
+                .await
+                .unwrap();
+            wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+            rt_task.abort();
+
+            assert_eq!(
+                *provider.calls.lock().await,
+                4,
+                "{kind:?} partial={with_partial_fragments}: 1 tool round + 3 truncated rounds (2 recoveries)"
+            );
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "max_output_tokens_recovery")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "max_output_tokens_recovery_exhausted")
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|e| matches!(
+                e.kind.as_str(),
+                "terminal_missing_brief_settlement"
+                    | "turn_terminal_brief_settlement_failed"
+                    | "wait_report_request_completed"
+                    | "completion_report_request_completed"
+                    | "completion_report_request_abandoned"
+            )));
+
+            let tools = runtime.storage().read_recent_tool_executions(10).unwrap();
+            let matching_tools: Vec<_> = tools
+                .iter()
+                .filter(|t| t.tool_name == kind.tool_name())
+                .collect();
+            assert_eq!(
+                matching_tools.len(),
+                1,
+                "{kind:?} must finalize original tool record once with no dangling Deferred duplicate"
+            );
+            assert_eq!(matching_tools[0].status, ToolExecutionStatus::Interrupted);
+            assert!(matching_tools[0].completed_at.is_some());
+            assert_eq!(
+                matching_tools[0].output["reason"],
+                "max_output_tokens_recovery_exhausted"
+            );
+
+            let turns = runtime.storage().read_recent_turns(10).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert!(turns[0].tool_execution_ids.contains(&matching_tools[0].id));
+            let terminal = turns[0].terminal.as_ref().unwrap();
+            assert_eq!(terminal.kind, TurnTerminalKind::Aborted);
+
+            let briefs = runtime.recent_briefs(10).await.unwrap();
+            assert!(
+                briefs.iter().all(|b| b.kind != BriefKind::Result),
+                "{kind:?} partial={with_partial_fragments} must never publish a Result brief"
+            );
+            let failure_brief = briefs
+                .iter()
+                .find(|b| b.kind == BriefKind::Failure)
+                .expect("exhausted deferred report must publish a Failure brief");
+            assert!(!failure_brief.text.contains("UNFINISHED_SECRET_FRAGMENT"));
+            assert!(failure_brief.citations.is_none());
+
+            match kind {
+                DeferredReportToolKind::WaitFor => {
+                    assert!(
+                        runtime
+                            .storage()
+                            .active_wait_conditions_for_agent("default")
+                            .unwrap()
+                            .is_empty(),
+                        "exhausted WaitFor must not register any wait condition"
+                    );
+                }
+                DeferredReportToolKind::CompleteWorkItem => {
+                    let item = runtime
+                        .latest_work_item(work_id.as_deref().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(item.state, WorkItemState::Open);
+                    assert!(item.result_brief_id.is_none());
+                    assert!(item.completion_intent.is_none());
+                }
+            }
+        }
+
+        // 4. Segment isolation across corrective retry & cleanup tools, non-masking of empty
+        //    `stop` after partial prefix, non-reset of `corrective_retry_attempted` across
+        //    `output_limit_recovery`, and visible-text `length` Control B preservation:
+        //    Subcase 4A: Partial `max_tokens` ("ORPHAN_PREFIX") -> empty `stop` (must trigger
+        //    corrective retry, clearing "ORPHAN_PREFIX" without resetting turn recovery quota!)
+        //    -> partial `max_tokens` ("FRESH_PART_1", attempt 2!) -> `stop` ("FRESH_PART_2")
+        //    settles with "FRESH_PART_1\n\nFRESH_PART_2" only.
+        {
+            let orphan_cit = mk_citation("orphan", "Orphan");
+            let fresh1_cit = mk_citation("f1", "Fresh 1");
+            let fresh2_cit = mk_citation("f2", "Fresh 2");
+            let (_dir, _ws, runtime, provider, work_id) =
+                setup_turn_fixture(kind, Vec::new()).await;
+            {
+                let mut q = provider.responses.lock().await;
+                q.push_back(mk_deferred_call(kind, work_id.as_deref(), None));
+                q.push_back(mk_text_round(
+                    "ORPHAN_PREFIX",
+                    vec![orphan_cit],
+                    "max_tokens",
+                ));
+                q.push_back(mk_text_round("", Vec::new(), "stop"));
+                q.push_back(mk_text_round(
+                    "FRESH_PART_1",
+                    vec![fresh1_cit.clone()],
+                    "max_tokens",
+                ));
+                q.push_back(mk_text_round(
+                    "FRESH_PART_2",
+                    vec![fresh2_cit.clone()],
+                    "stop",
+                ));
+            }
+            let mut rt_task = tokio::spawn((*runtime).clone().run());
+            runtime
+                .enqueue(mk_operator_msg("isolation across corrective", work_id))
+                .await
+                .unwrap();
+            wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+            rt_task.abort();
+
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            let attempts: Vec<u64> = events
+                .iter()
+                .filter(|e| e.kind == "max_output_tokens_recovery")
+                .filter_map(|e| e.data["attempt"].as_u64())
+                .collect();
+            assert_eq!(
+                attempts,
+                vec![1, 2],
+                "{kind:?} corrective retry must clear prefix without resetting turn recovery quota"
+            );
+
+            let briefs = runtime.recent_briefs(10).await.unwrap();
+            let res_brief = briefs
+                .iter()
+                .find(|b| b.kind == BriefKind::Result)
+                .expect("expected result brief after corrective retry");
+            assert_eq!(res_brief.text, "FRESH_PART_1\n\nFRESH_PART_2");
+            assert!(!res_brief.text.contains("ORPHAN_PREFIX"));
+            assert_eq!(res_brief.citations, Some(vec![fresh1_cit, fresh2_cit]));
+        }
+
+        //    Subcase 4B: Partial `max_tokens` ("DRAFT_BEFORE_TOOL") -> allowed cleanup tool ->
+        //    fresh report ("CLEAN_AFTER_TOOL") isolates across tool execution; AND visible-text
+        //    `finish_reason = "length"` (Control B) settles immediately with zero recovery.
+        {
+            let draft_cit = mk_citation("draft", "Draft");
+            let clean_cit = mk_citation("clean", "Clean");
+            let (_dir, _ws, runtime, provider, work_id) =
+                setup_turn_fixture(kind, Vec::new()).await;
+            {
+                let mut q = provider.responses.lock().await;
+                q.push_back(mk_deferred_call(kind, work_id.as_deref(), None));
+                q.push_back(mk_text_round(
+                    "DRAFT_BEFORE_TOOL",
+                    vec![draft_cit],
+                    "max_tokens",
+                ));
+                q.push_back(mk_cleanup_tool("cleanup_mid_report"));
+                q.push_back(mk_text_round(
+                    "CLEAN_AFTER_TOOL",
+                    vec![clean_cit.clone()],
+                    "length",
+                ));
+            }
+            let mut rt_task = tokio::spawn((*runtime).clone().run());
+            runtime
+                .enqueue(mk_operator_msg(
+                    "isolation across tool + control B",
+                    work_id,
+                ))
+                .await
+                .unwrap();
+            wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+            rt_task.abort();
+
+            let events = runtime.storage().read_recent_events(200).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "max_output_tokens_recovery")
+                    .count(),
+                1,
+                "{kind:?} visible-text length (Control B) must settle immediately without a 2nd recovery"
+            );
+            let briefs = runtime.recent_briefs(10).await.unwrap();
+            let res_brief = briefs
+                .iter()
+                .find(|b| b.kind == BriefKind::Result)
+                .expect("expected result brief");
+            assert_eq!(res_brief.text, "CLEAN_AFTER_TOOL");
+            assert!(!res_brief.text.contains("DRAFT_BEFORE_TOOL"));
+            assert_eq!(res_brief.citations, Some(vec![clean_cit]));
+        }
+
+        //    Subcase 4C: Genuine corrective retry (strike 1) -> empty `length` recovery ->
+        //    second genuine empty `stop` still abandons protocol (`corrective_retry_attempted`
+        //    was NOT reset by `output_limit_recovery`).
+        {
+            let (_dir, _ws, runtime, provider, work_id) =
+                setup_turn_fixture(kind, Vec::new()).await;
+            {
+                let mut q = provider.responses.lock().await;
+                q.push_back(mk_deferred_call(kind, work_id.as_deref(), None));
+                q.push_back(mk_text_round("", Vec::new(), "stop")); // strike 1
+                q.push_back(mk_empty_length_thinking()); // output recovery (must preserve strike 1)
+                q.push_back(mk_text_round("", Vec::new(), "stop")); // strike 2 -> abandon!
+            }
+            let mut rt_task = tokio::spawn((*runtime).clone().run());
+            runtime
+                .enqueue(mk_operator_msg("preserve strike across recovery", work_id))
+                .await
+                .unwrap();
+            wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+            rt_task.abort();
+
+            let turns = runtime.storage().read_recent_turns(10).unwrap();
+            assert_eq!(
+                turns[0].terminal.as_ref().unwrap().kind,
+                TurnTerminalKind::Aborted,
+                "{kind:?} second genuine protocol violation after output recovery must still abort"
+            );
+            let briefs = runtime.recent_briefs(10).await.unwrap();
+            assert!(briefs.iter().all(|b| b.kind != BriefKind::Result));
+        }
+    }
+
+    // 5. Same-turn `TaskResult` ready before a `max_tokens`-truncated `AgentResponse`
+    //    returns attaches via `ProviderResponseControl::Continue` (`round + 1`, before any
+    //    SQLite `deferred_report_pending_tx` fence is active) and MUST clear
+    //    `truncated_text_history` and `truncated_citation_history` so the pre-TaskResult
+    //    partial conclusion and citations are never prepended onto the model's updated
+    //    post-TaskResult report (covering direct final `Brief`, inline `CompleteWorkItem`,
+    //    and subsequent `WaitFor(delivery="final")`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PostTaskResultDelivery {
+        DirectFinalReport,
+        InlineCompleteWorkItem,
+        DeferredWaitFor,
+    }
+
+    for delivery in [
+        PostTaskResultDelivery::DirectFinalReport,
+        PostTaskResultDelivery::InlineCompleteWorkItem,
+        PostTaskResultDelivery::DeferredWaitFor,
+    ] {
+        let stale_pass_cit = mk_citation("stale-pass", "Stale Optimistic Check");
+        let updated_fail_cit = mk_citation("updated-fail", "Updated Failure Evidence");
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let work_id = if delivery == PostTaskResultDelivery::InlineCompleteWorkItem {
+            let seed = RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                Arc::new(StubProvider::new("seed")),
+                "default".into(),
+                context_config(),
+            )
+            .unwrap();
+            let item = seed
+                .create_work_item(
+                    "5960 live task result isolation".into(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            seed.pick_work_item(item.id.clone()).await.unwrap();
+            Some(item.id)
+        } else {
+            None
+        };
+
+        struct TaskResultDuringTruncationProvider {
+            responses: Mutex<VecDeque<ProviderTurnResponse>>,
+            requests: Mutex<Vec<ProviderTurnRequest>>,
+            rt_slot: Arc<Mutex<Option<Arc<RuntimeHandle>>>>,
+            work_item_id: Option<String>,
+            task_message_id: Mutex<Option<String>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for TaskResultDuringTruncationProvider {
+            async fn complete_turn(
+                &self,
+                request: ProviderTurnRequest,
+            ) -> anyhow::Result<ProviderTurnResponse> {
+                let call_num = {
+                    let mut reqs = self.requests.lock().await;
+                    reqs.push(request);
+                    reqs.len()
+                };
+                if call_num == 1 {
+                    let rt = self
+                        .rt_slot
+                        .lock()
+                        .await
+                        .clone()
+                        .expect("runtime bound before turn start");
+                    let owner = self.work_item_id.clone();
+                    let msg_id = tokio::spawn(async move {
+                        let turn = rt.storage().read_recent_turns(1).unwrap().remove(0);
+                        let task_id = "same-turn-check-task";
+                        let mut task = TaskRecord {
+                            id: task_id.into(),
+                            agent_id: "default".into(),
+                            kind: TaskKind::CommandTask,
+                            status: TaskStatus::Running,
+                            created_at: rt.now(),
+                            updated_at: rt.now(),
+                            parent_message_id: None,
+                            work_item_id: owner.clone(),
+                            summary: Some("verify build check".into()),
+                            detail: Some(serde_json::json!({
+                                "rejoin_obligation_id": task_id,
+                                "rejoin_generation": 1,
+                                "parent_turn_id": turn.turn_id,
+                                "terminal_reentry": true,
+                            })),
+                            recovery: None,
+                        };
+                        rt.persist_task_transition(&task, "task_created")
+                            .await
+                            .unwrap();
+
+                        let mut source = MessageEnvelope::new(
+                            "default",
+                            MessageKind::TaskResult,
+                            MessageOrigin::Task {
+                                task_id: task_id.into(),
+                            },
+                            AuthorityClass::RuntimeInstruction,
+                            Priority::Normal,
+                            MessageBody::Text {
+                                text: "TASK_FAILURE_PAYLOAD: check exited with status 1".into(),
+                            },
+                        )
+                        .with_admission(
+                            MessageDeliverySurface::TaskRejoin,
+                            AdmissionContext::RuntimeOwned,
+                        );
+                        source.work_item_id = owner.clone();
+                        source.task_id = Some(task.id.clone());
+                        source.metadata = Some(serde_json::json!({
+                            "task_id": task_id,
+                            "task_kind": TaskKind::CommandTask.as_str(),
+                            "task_status": "failed",
+                            "task_detail": task.detail,
+                            "task_result_id": source.id,
+                            "work_item_id": owner,
+                        }));
+                        task.status = TaskStatus::Failed;
+                        task.updated_at = rt.now();
+                        task.parent_message_id = Some(source.id.clone());
+                        Box::pin(rt.commit_terminal_task_result(&task, "task_failed", &source))
+                            .await
+                            .unwrap();
+                        source.id
+                    })
+                    .await
+                    .unwrap();
+                    *self.task_message_id.lock().await = Some(msg_id);
+                }
+                self.responses
+                    .lock()
+                    .await
+                    .pop_front()
+                    .ok_or_else(|| anyhow!("unexpected extra provider round"))
+            }
+        }
+
+        let mut scripted = vec![mk_text_round(
+            "STALE_OPTIMISTIC_CHECK_PASSED",
+            vec![stale_pass_cit],
+            "max_tokens",
+        )];
+        match delivery {
+            PostTaskResultDelivery::DirectFinalReport => {
+                scripted.push(mk_text_round(
+                    "UPDATED_FAILURE_REPORT: verification failed",
+                    vec![updated_fail_cit.clone()],
+                    "stop",
+                ));
+            }
+            PostTaskResultDelivery::InlineCompleteWorkItem => {
+                scripted.push(mk_response(
+                    vec![
+                        ModelBlock::Text {
+                            text: "UPDATED_FAILURE_REPORT: verification failed".into(),
+                        },
+                        ModelBlock::Citations {
+                            citations: vec![updated_fail_cit.clone()],
+                        },
+                        ModelBlock::ToolUse {
+                            id: "inline_complete_1".into(),
+                            name: names::COMPLETE_WORK_ITEM.into(),
+                            input: serde_json::json!({
+                                "work_item_id": work_id.as_deref().unwrap(),
+                            }),
+                            kind: ModelToolCallKind::Function,
+                            provider_data: None,
+                        },
+                    ],
+                    "tool_calls",
+                    128,
+                ));
+            }
+            PostTaskResultDelivery::DeferredWaitFor => {
+                scripted.push(mk_deferred_call(
+                    DeferredReportToolKind::WaitFor,
+                    None,
+                    None,
+                ));
+                scripted.push(mk_text_round(
+                    "UPDATED_FAILURE_REPORT: verification failed",
+                    vec![updated_fail_cit.clone()],
+                    "stop",
+                ));
+            }
+        }
+
+        let rt_slot: Arc<Mutex<Option<Arc<RuntimeHandle>>>> = Arc::new(Mutex::new(None));
+        let tprovider = Arc::new(TaskResultDuringTruncationProvider {
+            responses: Mutex::new(VecDeque::from(scripted)),
+            requests: Mutex::new(Vec::new()),
+            rt_slot: rt_slot.clone(),
+            work_item_id: work_id.clone(),
+            task_message_id: Mutex::new(None),
+        });
+        let runtime = Arc::new(
+            RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                tprovider.clone(),
+                "default".into(),
+                context_config(),
+            )
+            .unwrap(),
+        );
+        *rt_slot.lock().await = Some(runtime.clone());
+
+        let mut rt_task = tokio::spawn((*runtime).clone().run());
+        runtime
+            .enqueue(mk_operator_msg(
+                "deliver report with concurrent task result",
+                work_id.clone(),
+            ))
+            .await
+            .unwrap();
+        wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+        rt_task.abort();
+
+        let expected_rounds = if delivery == PostTaskResultDelivery::DeferredWaitFor {
+            3
+        } else {
+            2
+        };
+        let requests = tprovider.requests.lock().await;
+        assert_eq!(requests.len(), expected_rounds, "{delivery:?}");
+        assert!(
+            requests[1].conversation.iter().any(|msg| matches!(
+                msg,
+                holon_provider::provider::ConversationMessage::UserText(text)
+                    if text.contains("TASK_FAILURE_PAYLOAD: check exited with status 1")
+            )),
+            "{delivery:?} Round 2 request must contain the same-turn TaskResult attached at Continue"
+        );
+        drop(requests);
+
+        let task_msg_id = tprovider
+            .task_message_id
+            .lock()
+            .await
+            .clone()
+            .expect("task result message injected on round 1");
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .queue_entries()
+                .latest(&task_msg_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            QueueEntryStatus::Interjected,
+            "{delivery:?}"
+        );
+
+        let turns = runtime.storage().read_recent_turns(10).unwrap();
+        assert_eq!(turns[0].live_input_batches.len(), 1, "{delivery:?}");
+        assert_eq!(
+            turns[0].live_input_batches[0].safe_point.provider_round, 2,
+            "{delivery:?} Continue checkpoint must consume safe point (activation, 2)"
+        );
+        assert_eq!(
+            turns[0].terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Completed,
+            "{delivery:?}"
+        );
+
+        let briefs = runtime.recent_briefs(10).await.unwrap();
+        let res_brief = briefs
+            .iter()
+            .find(|b| b.kind == BriefKind::Result)
+            .expect("expected result brief after updated post-TaskResult report");
+        assert_eq!(
+            res_brief.text, "UPDATED_FAILURE_REPORT: verification failed",
+            "{delivery:?}"
+        );
+        assert!(
+            !res_brief.text.contains("STALE_OPTIMISTIC_CHECK_PASSED"),
+            "{delivery:?} pre-TaskResult truncated text must not leak into updated report"
+        );
+        assert_eq!(
+            res_brief.citations,
+            Some(vec![updated_fail_cit]),
+            "{delivery:?} pre-TaskResult truncated citations must not leak into updated report"
+        );
+
+        let state_terminal = runtime
+            .agent_state()
+            .await
+            .unwrap()
+            .last_turn_terminal
+            .expect("last_turn_terminal recorded");
+        assert_eq!(
+            state_terminal.last_assistant_message.as_deref(),
+            Some("UPDATED_FAILURE_REPORT: verification failed"),
+            "{delivery:?}"
+        );
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        let turn_terminal_event = events
+            .iter()
+            .find(|e| {
+                e.kind == "turn_terminal"
+                    && e.data["turn_id"].as_str() == Some(turns[0].turn_id.as_str())
+            })
+            .expect("turn_terminal event recorded");
+        assert_eq!(
+            turn_terminal_event.data["last_assistant_message"].as_str(),
+            Some("UPDATED_FAILURE_REPORT: verification failed"),
+            "{delivery:?}"
+        );
+    }
+}
