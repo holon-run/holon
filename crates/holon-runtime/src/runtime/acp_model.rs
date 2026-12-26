@@ -361,7 +361,7 @@ pub(crate) fn compute_acp_model_cache_key_with_env(
         },
         None => None,
     };
-    let sandbox = super::acp::resolve_acp_sandbox_mode(profile_name, override_sandbox, access_mode);
+    let sandbox = super::acp::resolve_acp_sandbox_mode(spec.policy, override_sandbox, access_mode);
 
     let filtered_host = spec.filter_env(host_env);
     let mut effective_env = BTreeMap::new();

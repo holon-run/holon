@@ -43,6 +43,8 @@ pub enum AcpError {
     Transport(String),
     #[error("ACP protocol violation: {0}")]
     Protocol(String),
+    #[error("ACP prompt not sent: harness no longer confirms permission mode `{required}`")]
+    PermissionModeChanged { required: String },
     #[error("peer does not support {operation}")]
     UnsupportedByPeer { operation: &'static str },
     #[error("client does not implement capability `{capability}`")]

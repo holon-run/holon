@@ -252,6 +252,60 @@ impl AcpClient {
         parse_continued_session_info(result, params.session_id)
     }
 
+    /// Require a standard select option and a positive echo. In particular,
+    /// an inherited mode on a restored thread is not permission to keep it.
+    pub async fn select_permission_mode(
+        &self,
+        session: &mut SessionInfo,
+        requested: &str,
+    ) -> Result<(), AcpError> {
+        use serde_json::Value;
+        self.require_handshake().await?;
+        let choices = session
+            .extra
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| options.iter().find(|item| item["id"] == "mode"))
+            .and_then(|mode| mode["options"].as_array())
+            .into_iter()
+            .flatten()
+            .flat_map(|group| {
+                group["options"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(group))
+            })
+            .filter_map(|item| item["value"].as_str())
+            .collect::<Vec<_>>();
+        if !choices.contains(&requested) {
+            return Err(AcpError::protocol(format!(
+                "required permission mode `{requested}` unavailable; advertised modes: {choices:?}; check adapter version and managed policy"
+            )));
+        }
+        self.connection
+            .require_permission_mode(&session.session_id, requested);
+        let result = self.connection.request_with_timeout(
+            "session/set_config_option",
+            serde_json::json!({"sessionId":session.session_id,"configId":"mode","value":requested}),
+            Some(&session.session_id),
+            Some(self.request_timeout.unwrap_or(DEFAULT_MODEL_SELECTION_TIMEOUT)),
+        ).await?;
+        let options = result["configOptions"]
+            .as_array()
+            .filter(|options| {
+                options
+                    .iter()
+                    .any(|option| option["id"] == "mode" && option["currentValue"] == requested)
+            })
+            .ok_or_else(|| {
+                AcpError::protocol(format!(
+                    "harness did not confirm required permission mode `{requested}`"
+                ))
+            })?;
+        session.apply_config_options(options.clone());
+        Ok(())
+    }
+
     /// Confirm a requested model from the session advertisement, or select it
     /// explicitly before sending a prompt. A legacy acknowledgement is not an echo.
     pub async fn select_session_model(

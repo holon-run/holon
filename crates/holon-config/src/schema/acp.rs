@@ -56,7 +56,7 @@ profile_fields! {
     env => ("json_object", "Replace the environment overrides with an object of string values.", []),
     role => ("string", "Harness session role override.", []),
     model => ("string", "Harness model ID for new and continued ACP sessions.", []),
-    thinking_level => ("string", "Harness thinking level for new and continued ACP sessions.", THINKING_LEVELS),
+    thinking_level => ("string", "Harness-advertised thinking level (Antigravity: low, medium, high, extra, max).", &[]),
     mode => ("string", "Harness execution mode for new and continued ACP sessions.", []),
     log_file => ("string", "Optional harness log file path for diagnostics.", []),
     permission_mode => ("string", "How the driver handles permission and elicitation prompts.", PERMISSION_MODES),
@@ -269,7 +269,15 @@ impl Key<'_> {
                         candidate.model = Some(value);
                     }
                     ProfileField::thinking_level => {
-                        candidate.thinking_level = Some(enum_string(value, key, THINKING_LEVELS)?);
+                        candidate.thinking_level = Some(if name == "antigravity" {
+                            enum_string(value, key, THINKING_LEVELS)?
+                        } else {
+                            let level = string(value, key)?;
+                            if level.trim().is_empty() {
+                                bail!("{key} requires a non-empty harness thinking level");
+                            }
+                            level
+                        });
                     }
                     ProfileField::mode => {
                         let value = string(value, key)?;

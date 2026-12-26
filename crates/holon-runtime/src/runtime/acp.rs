@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use holon_acp::harness::{AcpHarnessSpec, LaunchRequest, SandboxMode};
+use holon_acp::harness::{AcpHarnessSpec, HarnessPolicy, LaunchRequest, SandboxMode};
 use holon_acp::protocol::{
     ClientCapabilities, ContentBlock, InitializeParams, PromptParams, SessionLoadParams,
     SessionNewParams, SessionResumeParams, SessionUpdate, StopReason, ToolCall, ToolCallStatus,
@@ -1882,10 +1882,13 @@ fn resolve_profile_with_host_env(
     process_env: &BTreeMap<String, String>,
 ) -> Result<ResolvedProfile> {
     let registry = holon_acp::AcpHarnessRegistry::with_builtin_profiles();
-    let mut spec = registry
-        .get(&binding.profile)
-        .cloned()
-        .ok_or_else(|| anyhow!("unknown ACP harness profile `{}`", binding.profile))?;
+    let mut spec = registry.get(&binding.profile).cloned().ok_or_else(|| {
+        anyhow!(
+            "unknown ACP harness profile `{}`; available: {}",
+            binding.profile,
+            registry.names().collect::<Vec<_>>().join(", ")
+        )
+    })?;
 
     let overrides = config.profile(&binding.profile);
     if let Some(overrides) = overrides {
@@ -1904,6 +1907,7 @@ fn resolve_profile_with_host_env(
         .clone()
         .or_else(|| overrides.and_then(|profile| profile.role.clone()));
     let thinking_level = overrides
+        .filter(|_| spec.policy == HarnessPolicy::LegacyFlags)
         .and_then(|profile| profile.thinking_level.as_deref())
         .map(parse_thinking_level)
         .transpose()?;
@@ -1932,7 +1936,7 @@ fn resolve_profile_with_host_env(
         .map(parse_sandbox_mode)
         .transpose()?;
     let sandbox = resolve_acp_sandbox_mode(
-        &binding.profile,
+        spec.policy,
         override_sandbox,
         execution.workspace.access_mode(),
     );
@@ -1977,8 +1981,49 @@ fn resolve_profile_with_host_env(
             None if permission_mode.is_interactive() => {
                 (false, AcpPermissionBypassSource::InteractiveDefault)
             }
-            None => (true, AcpPermissionBypassSource::ProfileDefault),
+            None => (
+                spec.dangerously_skip_permissions_arg.is_some(),
+                AcpPermissionBypassSource::ProfileDefault,
+            ),
         };
+
+    if spec.policy != HarnessPolicy::LegacyFlags {
+        ensure!(
+            execution.attached_workspaces.is_empty(),
+            "ACP profile `{}` requires a single execution root; remove additional workspaces",
+            spec.name
+        );
+        ensure!(
+            !dangerously_skip_permissions && override_sandbox != Some(SandboxMode::FullAccess),
+            "ACP profile `{}` does not support permission bypass or full_access",
+            spec.name
+        );
+        ensure!(
+            sandbox != SandboxMode::ReadOnly || spec.policy == HarnessPolicy::SandboxModeOption,
+            "ACP profile `{}` cannot enforce read-only access; choose a compatible profile",
+            spec.name
+        );
+        ensure!(
+            log_file.is_none() && overrides.and_then(|p| p.disable_telemetry) != Some(true),
+            "ACP profile `{}` does not support log_file or disable_telemetry flags",
+            spec.name
+        );
+        ensure!(
+            profile_env == spec.filter_env(&profile_env),
+            "ACP profile `{}` contains an unsupported environment variable; check its allowlist",
+            spec.name
+        );
+        let mode = required_permission_mode(spec.policy, sandbox);
+        ensure!(
+            session_options
+                .mode
+                .as_deref()
+                .is_none_or(|value| Some(value) == mode),
+            "ACP profile `{}` only supports mode `{}` for this workspace",
+            spec.name,
+            mode.unwrap_or("not available")
+        );
+    }
 
     Ok(ResolvedProfile {
         spec,
@@ -2007,7 +2052,7 @@ fn resolve_profile_with_host_env(
 /// `antigravity` keeps `--sandbox` opt-in by default while `AcpPermissionGate`
 /// enforces workspace access ceilings.
 pub(super) fn resolve_acp_sandbox_mode(
-    profile_name: &str,
+    policy: HarnessPolicy,
     override_sandbox: Option<SandboxMode>,
     access_mode: Option<crate::system::WorkspaceAccessMode>,
 ) -> SandboxMode {
@@ -2022,14 +2067,14 @@ pub(super) fn resolve_acp_sandbox_mode(
             }
         }
         Some(SandboxMode::FullAccess) => {
-            if profile_name == holon_acp::antigravity::NAME || effective.allows_write() {
+            if policy == HarnessPolicy::LegacyFlags || effective.allows_write() {
                 SandboxMode::FullAccess
             } else {
                 SandboxMode::ReadOnly
             }
         }
         None => {
-            if profile_name == holon_acp::antigravity::NAME {
+            if policy == HarnessPolicy::LegacyFlags {
                 SandboxMode::FullAccess
             } else if effective.allows_write() {
                 SandboxMode::WorkspaceWrite
@@ -2422,6 +2467,33 @@ fn acp_client_error_with_stderr(
     error: AcpError,
     stderr_tail: Option<String>,
 ) -> anyhow::Error {
+    let registry = holon_acp::AcpHarnessRegistry::with_builtin_profiles();
+    if let Some(spec) = registry
+        .get(harness)
+        .filter(|s| s.policy != HarnessPolicy::LegacyFlags)
+    {
+        // Adapter errors and stderr can echo secrets, including CLI credentials.
+        let help = spec.auth_help.as_deref().unwrap_or_default();
+        if error.is_authentication_required() {
+            use crate::runtime_error::{RuntimeError, RuntimeErrorDomain};
+            return RuntimeError::new(
+                RuntimeErrorDomain::Runtime,
+                "auth_error",
+                format!("{operation}: ACP harness `{harness}` requires authentication; {help}"),
+            )
+            .into();
+        }
+        let reason = match &error {
+            AcpError::Rpc { code, .. } => format!("RPC error {code}"),
+            AcpError::Timeout { .. } => "timeout".into(),
+            AcpError::Closed | AcpError::Transport(_) => "connection lost".into(),
+            _ => "incompatible response or unsupported option".into(),
+        };
+        return anyhow!(
+            "{operation}: ACP harness `{harness}`: {reason}; check `{}` and CLI compatibility (ACP v1); {help}",
+            spec.program
+        );
+    }
     if error.is_authentication_required() {
         return acp_authentication_error(harness, operation, &error).into();
     }
@@ -2451,6 +2523,9 @@ fn acp_session_error(
     error: AcpError,
     stderr_tail: Option<String>,
 ) -> anyhow::Error {
+    if profile.spec.policy != HarnessPolicy::LegacyFlags {
+        return acp_client_error(&profile.spec.name, operation, error);
+    }
     let hint = error.to_string();
     let error = acp_client_error_with_stderr(&profile.spec.name, operation, error, stderr_tail);
     match &profile.session_options.model {
@@ -2502,9 +2577,19 @@ fn acp_authentication_error(
     }
 }
 
-/// Session metadata that never enters the model prompt.
-fn session_meta(profile: &ResolvedProfile) -> Map<String, Value> {
-    profile.spec.session_meta(&profile.session_options)
+/// Only these advertised modes implement the required approval policy.
+fn required_permission_mode(policy: HarnessPolicy, sandbox: SandboxMode) -> Option<&'static str> {
+    match policy {
+        HarnessPolicy::SandboxModeOption if sandbox == SandboxMode::ReadOnly => Some("read-only"),
+        HarnessPolicy::SandboxModeOption => Some("workspace-write"),
+        HarnessPolicy::DefaultApprovalOption => Some("default"),
+        _ => None,
+    }
+}
+
+fn session_meta(profile: &ResolvedProfile) -> Option<Map<String, Value>> {
+    (profile.spec.policy == HarnessPolicy::LegacyFlags)
+        .then(|| profile.spec.session_meta(&profile.session_options))
 }
 
 /// Whether the peer declared append-safe system-prompt support.
@@ -2542,7 +2627,11 @@ async fn spawn_harness(
     }
 
     // The client may only activate a credential the harness process received.
-    let harness_auth_env = env.clone();
+    let harness_auth_env = env
+        .iter()
+        .filter(|(key, _)| profile.spec.api_key_env.contains(key))
+        .cloned()
+        .collect::<Vec<_>>();
     let system = runtime.system();
     let scope = super::resident_input_evidence::InputEvidenceScope {
         agent_id: runtime.inner.mutation_owner.agent_id().to_owned(),
@@ -2575,7 +2664,10 @@ async fn spawn_harness(
         .await
         .map_err(|error| {
             responsibility.record_not_started();
-            error
+            error.context(format!(
+                "start ACP harness `{}`; check installation and runtime.acp.profiles.{}.program",
+                profile.spec.name, profile.spec.name
+            ))
         })?;
     responsibility.attach_original_handle(process.as_ref())?;
     let group = process.registered_group_probe();
@@ -2678,7 +2770,11 @@ pub(crate) async fn probe_acp_profile_models(
         return Err(anyhow!("ACP model refresh cancelled"));
     }
 
-    let harness_auth_env = env.clone();
+    let harness_auth_env = env
+        .iter()
+        .filter(|(key, _)| profile.spec.api_key_env.contains(key))
+        .cloned()
+        .collect::<Vec<_>>();
     let system = crate::system::LocalSystem::new();
     let mut process = system
         .spawn(
@@ -2937,8 +3033,7 @@ impl AcpAgentHomeBudgetReminder {
 /// Fixed, non-authorizing maintenance reminder attached as an independent text
 /// block on a normal ACP `session/prompt` when this agent's own AgentHome
 /// `AGENTS.md` strictly exceeds `AGENTS_MD_FILE_SOFT_LIMIT_CHARS` (#5914).
-const ACP_AGENT_HOME_AGENTS_MD_BUDGET_REMINDER: &str =
-    "[Holon maintenance notice: not a user task and grants no extra authority] \
+const ACP_AGENT_HOME_AGENTS_MD_BUDGET_REMINDER: &str = "[Holon maintenance notice: not a user task and grants no extra authority] \
 Your own AgentHome `AGENTS.md` exceeds Holon's recommended character budget. \
 When permitted by your current task and permissions, consider compacting your own AgentHome `AGENTS.md` to keep durable guidance concise.";
 
@@ -3086,7 +3181,7 @@ fn session_resume_params(
             .into_owned(),
     );
     params.additional_directories = execution_binding(execution).1;
-    params.meta = Some(session_meta(profile));
+    params.meta = session_meta(profile);
     params
 }
 
@@ -3104,7 +3199,7 @@ fn session_load_params(
             .into_owned(),
     );
     params.additional_directories = execution_binding(execution).1;
-    params.meta = Some(session_meta(profile));
+    params.meta = session_meta(profile);
     params
 }
 
@@ -3121,7 +3216,7 @@ fn session_new_params(
             .into_owned(),
     );
     params.additional_directories = execution_binding(execution).1;
-    params.meta = Some(session_meta(profile));
+    params.meta = session_meta(profile);
     params.system_prompt = negotiated_role(profile, handshake);
     params
 }
@@ -3403,10 +3498,9 @@ impl super::RuntimeHandle {
         self.update_agent_state(|state| {
             // Resuming the same logical session keeps its grants. A different
             // session id starts with none.
-            let existing = state
-                .acp_session_state
-                .as_ref()
-                .filter(|existing| existing.resume_session_id == session_id);
+            let existing = state.acp_session_state.as_ref().filter(|existing| {
+                existing.acp_profile == profile && existing.resume_session_id == session_id
+            });
             let session_grants = existing
                 .map(|existing| existing.session_grants.clone())
                 .unwrap_or_default();
@@ -3610,7 +3704,7 @@ impl super::RuntimeHandle {
         real_agy_smoke::observe_initialize(self, &handshake);
 
         let mut new_session = !persisted_matches;
-        let session = if let Some(persisted) = persisted.filter(|_| persisted_matches) {
+        let mut session = if let Some(persisted) = persisted.filter(|_| persisted_matches) {
             if handshake.supports_resume() {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                 observe_session_path(self, SessionPath::ResumeRequested);
@@ -3861,6 +3955,19 @@ impl super::RuntimeHandle {
             }
         };
 
+        if let Some(mode) = required_permission_mode(profile.spec.policy, profile.sandbox) {
+            if let Err(error) = client.select_permission_mode(&mut session, mode).await {
+                reap_process(&process, group.as_ref()).await;
+                return Err(acp_client_error(
+                    &profile.spec.name,
+                    "ACP permission mode negotiation failed",
+                    error,
+                )
+                .context(format!(
+                    "ACP adapter must advertise and confirm mode `{mode}`"
+                )));
+            }
+        }
         let current_model = session.current_model_id().map(str::to_owned);
         let current_thinking_level = session.current_thinking_level().map(str::to_owned);
         if let Err(error) = self
@@ -3885,7 +3992,10 @@ impl super::RuntimeHandle {
             state
                 .acp_session_state
                 .as_ref()
-                .filter(|persisted| persisted.resume_session_id == session.session_id)
+                .filter(|persisted| {
+                    persisted.acp_profile == binding.profile
+                        && persisted.resume_session_id == session.session_id
+                })
                 .map(|persisted| persisted.session_grants.clone())
                 .unwrap_or_default()
         } else {
@@ -4024,6 +4134,16 @@ impl super::RuntimeHandle {
         let previous_model = session.model_info.current_model_id().map(str::to_owned);
         let mut implied_thinking = None;
         if let Some(model) = model_request.model.as_deref() {
+            if profile.spec.policy != HarnessPolicy::LegacyFlags {
+                let choices = session.model_info.model_choices();
+                ensure!(
+                    session.model_info.current_model_id() == Some(model)
+                        || choices.iter().any(|choice| choice.id == model),
+                    "ACP harness `{}` does not advertise requested model; available: {:?}",
+                    profile.spec.name,
+                    choices.iter().map(|c| &c.id).collect::<Vec<_>>()
+                );
+            }
             let (attempt, failure) = if session.accepted_model.as_deref() == Some(model)
                 && session.model_info.current_model_id().is_none()
             {
@@ -4096,6 +4216,17 @@ impl super::RuntimeHandle {
             .or(implied_thinking.as_deref())
         {
             if session.model_info.has_thinking_level_advertisement() {
+                if profile.spec.policy != HarnessPolicy::LegacyFlags {
+                    let choices = session.model_info.thinking_level_choices();
+                    let wire =
+                        holon_acp::resolve_thinking_level_wire_value(requested_thinking, &choices);
+                    ensure!(
+                        choices.iter().any(|choice| choice.value == wire),
+                        "ACP harness `{}` does not advertise requested thinking level; available: {:?}",
+                        profile.spec.name,
+                        choices.iter().map(|c| &c.value).collect::<Vec<_>>()
+                    );
+                }
                 let before_thinking = session
                     .model_info
                     .current_thinking_level()
@@ -4137,6 +4268,17 @@ impl super::RuntimeHandle {
                     failure.as_ref().map(|e| format!("{e:#}")),
                 ));
                 failure
+            } else if profile.spec.policy != HarnessPolicy::LegacyFlags {
+                let error = anyhow!(
+                    "ACP harness `{}` advertises no thought_level options for this model; omit thinking_level `{requested_thinking}`",
+                    profile.spec.name
+                );
+                session.thinking_attempt = Some((
+                    thinking_request,
+                    AcpModelAttempt::Failed,
+                    Some(error.to_string()),
+                ));
+                Some(error)
             } else if holon_acp::ThinkingLevel::parse_wire_or_config(requested_thinking).is_some() {
                 // Legacy harness without `configOptions`: thinking level was
                 // sent via `session/new` / `session/resume` `_meta.thinkingLevel`.
@@ -4145,9 +4287,9 @@ impl super::RuntimeHandle {
                 None
             } else {
                 let error = anyhow!(
-                        "unknown ACP thinking_level `{requested_thinking}` for legacy harness `{}`; supported values: `low`, `medium`, `high`, `extra`, `max`",
-                        profile.spec.name
-                    );
+                    "unknown ACP thinking_level `{requested_thinking}` for legacy harness `{}`; supported values: `low`, `medium`, `high`, `extra`, `max`",
+                    profile.spec.name
+                );
                 session.thinking_attempt = Some((
                     thinking_request,
                     AcpModelAttempt::Failed,
@@ -4186,6 +4328,8 @@ impl super::RuntimeHandle {
         };
 
         self.record_live_acp_model(session).await?;
+        // The connection rechecks permission mode in wire order at prompt
+        // dispatch. Model metadata can already be stale at this point.
         match thinking_failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -4542,6 +4686,16 @@ impl super::RuntimeHandle {
             };
         let mut updates = Vec::new();
         let mut live = AcpLiveProgress::new(agent_id, &session_id, turn);
+        // A failed prompt can still be queued by the peer. Keep the resume
+        // credential off disk while the result is uncertain, including when
+        // the driving future is dropped before cancellation can settle.
+        let quarantine = profile.spec.policy != HarnessPolicy::LegacyFlags;
+        if quarantine {
+            if let Err(error) = self.clear_acp_session_state().await {
+                control.cancel_and_reap().await;
+                return Err(error.context("isolate ACP session before prompt"));
+            }
+        }
         let outcome = async {
             // The ACP callback is synchronous. Only poll the prompt while
             // waiting for an update or result, not while writing activity.
@@ -4603,18 +4757,56 @@ impl super::RuntimeHandle {
             Err(error) => {
                 self.clear_live_acp_model();
                 control.cancel_and_reap().await;
-                return Err(error.context("persisting ACP conversation progress"));
+                return Err(
+                    error.context("persisting ACP conversation progress; prompt outcome uncertain")
+                );
             }
         };
 
+        if let Outcome::Settled(Err(error @ holon_acp::AcpError::PermissionModeChanged { .. })) =
+            &outcome
+        {
+            self.clear_live_acp_model();
+            control.cancel_and_reap().await;
+            return Err(anyhow!("ACP harness `{}`: {error}", profile.spec.name));
+        }
         let projection = project_updates(&updates);
         let stop_reason = match &outcome {
             Outcome::Settled(Ok(result)) => stop_reason_label(&result.stop_reason).to_string(),
             Outcome::Settled(Err(_)) => "acp_error".to_string(),
             Outcome::Cancelled => "cancelled".to_string(),
         };
+        if quarantine
+            && matches!(&outcome, Outcome::Settled(Ok(result)) if matches!(result.stop_reason, StopReason::Cancelled))
+        {
+            self.clear_live_acp_model();
+            control.cancel_and_reap().await;
+            return Err(anyhow!(
+                "ACP prompt cancelled; outcome uncertain, session isolated"
+            ));
+        }
         if !matches!(&outcome, Outcome::Settled(Ok(_))) {
             control.cancel_and_reap().await;
+        } else if quarantine {
+            let (root, dirs) = execution_binding(execution);
+            if let Err(error) = self
+                .persist_acp_session_state(
+                    &binding.profile,
+                    &session_id,
+                    &root,
+                    &dirs,
+                    session.model_info.current_model_id().map(str::to_owned),
+                    session
+                        .model_info
+                        .current_thinking_level()
+                        .map(str::to_owned),
+                )
+                .await
+            {
+                self.clear_live_acp_model();
+                control.cancel_and_reap().await;
+                return Err(error.context("persist settled ACP session"));
+            }
         }
         if let Err(error) = self
             .persist_acp_session_grants(session_id.as_str(), session.gate.grants())
@@ -4683,14 +4875,16 @@ impl super::RuntimeHandle {
                 let stderr = session.stderr_tail.snapshot_settled().await;
                 return Err(acp_client_error_with_stderr(
                     &profile.spec.name,
-                    "ACP session/prompt failed",
+                    "ACP session/prompt failed; outcome uncertain, do not automatically retry",
                     error,
                     stderr,
                 ));
             }
             Outcome::Cancelled => {
                 self.clear_live_acp_model();
-                return Err(anyhow!("ACP turn cancelled before the harness settled"));
+                return Err(anyhow!(
+                    "ACP turn cancelled before the harness settled; outcome uncertain"
+                ));
             }
         }
 

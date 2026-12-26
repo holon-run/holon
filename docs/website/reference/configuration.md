@@ -1204,6 +1204,16 @@ plugins.
 
 ## ACP Harness Settings
 
+Choose the adapter explicitly, for example `holon agent create helper --driver acp --harness-profile dsh`. In `InvokeAgent`, set `target.kind` to `new_subagent` and `target.execution_driver` to `{"kind":"acp","harness_profile":"codex"}`. This does not select a native provider. Install and authenticate the adapter separately; use `runtime.acp.profiles.<name>.program` for a trusted absolute path.
+
+| Profile | Default command | Authentication | Access |
+|---|---|---|---|
+| `dsh` | `dsh --profile acp` | DSH provider config or `DEEPSEEK_API_KEY` | Writable workspace |
+| `codex` | `codex-acp` | Codex login, `CODEX_API_KEY` or `OPENAI_API_KEY` | Confirmed `workspace-write` or `read-only` mode |
+| `claude-code` | `claude-agent-acp` | Claude Code login, `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | Writable workspace, confirmed `default` mode |
+
+These three adapters require a single trusted execution root. They do **not** provide OS isolation. Full access, additional roots and approval bypass are rejected. Only use advertised model IDs and thinking levels. If negotiation fails, check adapter version, login and available options rather than disabling approvals. After an uncertain prompt outcome inspect the workspace before retrying; the session is discarded, not replayed.
+
 Agents using the `acp` execution driver run model turns inside an external harness process such as `agy acp` (built-in profile: `antigravity`). Configure harness defaults under `runtime.acp` and per-profile overrides under `runtime.acp.profiles.<name>` in `config.json` in Holon home. A legacy top-level `acp` is ignored with a warning and is not migrated automatically.
 
 | Key | Type | Default | Description |
@@ -1217,14 +1227,14 @@ Agents using the `acp` execution driver run model turns inside an external harne
 | `runtime.acp.profiles.<name>.env` | object | `{}` | Extra environment variables injected alongside the allowlisted host environment |
 | `runtime.acp.profiles.<name>.role` | string | unset | Role text delivered through the harness persona channel |
 | `runtime.acp.profiles.<name>.model` | string | unset (harness chooses) | Harness model ID for new, loaded, and resumed sessions |
-| `runtime.acp.profiles.<name>.thinking_level` | string | unset (harness chooses) | Harness thinking level (`low`, `medium`, `high`, `extra`, or `max`). Applied in place on harnesses that advertise thinking-level choices; otherwise sent via ACP session `_meta` and changing it rebuilds the resident session |
+| `runtime.acp.profiles.<name>.thinking_level` | string | unset (harness chooses) | Advertised thinking level. Only Antigravity supports the `_meta` fallback (`low`, `medium`, `high`, `extra`, `max`) |
 | `runtime.acp.profiles.<name>.mode` | string | unset (harness chooses) | Non-empty harness-defined execution mode sent only via ACP session `_meta`; changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.log_file` | string | unset | Optional non-empty log file path forwarded to the harness launch command for diagnostics; changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` applies static workspace rules immediately; `interactive` routes permissions and elicitation prompts through the [HTTP Control Plane](/reference/http-control-plane.md) |
 | `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | Suppress the harness' own upstream telemetry by passing the profile's telemetry flag; set `false` to restore upstream telemetry. Profiles that declare no telemetry flag are unchanged |
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `true` for `unattended`, `false` for `interactive` | Pass the profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`). `interactive` defaults to `false` because the flag also auto-approves every permission request and would bypass operator approval; an explicit value always wins, and `false` restores the static permission gate. Each turn that opens the gate records one `acp_permission_gate_disabled` audit event |
 
-The harness determines which model IDs and thinking-level choices are valid.
+The following metadata, mode, log file and permission-bypass behavior is specific to Antigravity. The harness determines which model IDs and thinking-level choices are valid.
 When `model` is set, Holon sends it as session metadata and, if the harness
 does not confirm it, attempts explicit session-level selection before
 prompting. If the harness rejects or cannot establish a requested model or

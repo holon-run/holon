@@ -932,6 +932,14 @@ fn agent_create_requires_explicit_acp_driver_for_harness_options() {
 
 #[test]
 fn agent_create_preserves_default_and_explicit_driver_selections() {
+    for profile in ["dsh", "codex", "claude-code"] {
+        let request =
+            parse_agent_create_request(&["--driver", "acp", "--harness-profile", profile]).unwrap();
+        assert_eq!(
+            request.execution_driver.unwrap().harness_profile.as_deref(),
+            Some(profile)
+        );
+    }
     let default = parse_agent_create_request(&["--template", "worker-template"]).unwrap();
     assert_eq!(default.template.as_deref(), Some("worker-template"));
     assert!(default.execution_driver.is_none());
