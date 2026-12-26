@@ -4022,6 +4022,7 @@ impl super::RuntimeHandle {
         // Step 1: Select model FIRST so `session/set_config_option` refreshes
         // `configOptions` with the active model's actual `thought_level` options.
         let previous_model = session.model_info.current_model_id().map(str::to_owned);
+        let mut implied_thinking = None;
         if let Some(model) = model_request.model.as_deref() {
             let (attempt, failure) = if session.accepted_model.as_deref() == Some(model)
                 && session.model_info.current_model_id().is_none()
@@ -4038,7 +4039,18 @@ impl super::RuntimeHandle {
                         session.accepted_model = Some(model.to_owned());
                         (AcpModelAttempt::Accepted, None)
                     }
-                    Ok(SessionModelSelection::Confirmed) => (AcpModelAttempt::Confirmed, None),
+                    Ok(SessionModelSelection::Confirmed) => {
+                        // Only the client can confirm a normalized base. Keep
+                        // the original model and explicit thinking requests intact.
+                        if let Some((base, tier)) = model.rsplit_once('-') {
+                            if session.model_info.current_model_id() == Some(base)
+                                && session.model_info.thought_level_config_id().is_some()
+                            {
+                                implied_thinking = Some(tier.to_owned());
+                            }
+                        }
+                        (AcpModelAttempt::Confirmed, None)
+                    }
                     Err(error) => (
                         AcpModelAttempt::Failed,
                         Some(acp_session_error(
@@ -4078,8 +4090,10 @@ impl super::RuntimeHandle {
         }
 
         // Step 2: Apply thinking level SECOND against the refreshed `configOptions`.
-        let thinking_failure = if let Some(requested_thinking) =
-            thinking_request.thinking_level.as_deref()
+        let thinking_failure = if let Some(requested_thinking) = thinking_request
+            .thinking_level
+            .as_deref()
+            .or(implied_thinking.as_deref())
         {
             if session.model_info.has_thinking_level_advertisement() {
                 let before_thinking = session

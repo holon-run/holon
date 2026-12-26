@@ -749,6 +749,63 @@ fn config_with_thinking(
 }
 
 #[tokio::test]
+async fn tier_suffix_selects_only_the_base_when_peer_has_no_thinking_option() {
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    runtime.set_acp_config_for_test(config(Some("selected-model-high")));
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Modern)).await;
+
+    turn(&runtime, &exec, "model only").await;
+    let view = model_view(&runtime).await;
+    assert_eq!(view.current_model.as_deref(), Some("selected-model"));
+    assert_eq!(view.current_thinking_level, None);
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![("test-model-option".into(), "selected-model".into())]
+    );
+}
+
+#[tokio::test]
+async fn tier_suffix_selects_base_then_thinking_unless_explicit() {
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    let model = Some("gemini-4-carbon-high");
+    runtime.set_acp_config_for_test(config(model));
+    let peer = install_test_peer(
+        &runtime,
+        peer_config(TestPeerModelBehavior::ModernWithThinking),
+    )
+    .await;
+
+    turn(&runtime, &exec, "implied tier").await;
+    let view = model_view(&runtime).await;
+    assert_eq!(view.requested_model.as_deref(), model);
+    assert_eq!(view.current_model.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(view.current_thinking_level.as_deref(), Some("high"));
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![
+            ("model".into(), "gemini-4-carbon".into()),
+            ("thought_level".into(), "high".into()),
+        ]
+    );
+
+    runtime.set_acp_config_for_test(config_with_thinking(model, Some("low")));
+    turn(&runtime, &exec, "explicit profile tier").await;
+    assert_eq!(
+        model_view(&runtime).await.current_thinking_level.as_deref(),
+        Some("low")
+    );
+    save_model_and_thinking(&runtime, None, Some("extra"));
+    turn(&runtime, &exec, "explicit agent tier").await;
+    assert_eq!(
+        model_view(&runtime).await.current_thinking_level.as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(peer.config_option_calls().len(), 4);
+}
+
+#[tokio::test]
 async fn thinking_level_hot_switches_in_place_and_maps_profile_extra_to_xhigh() {
     use holon_domain::{AcpModelAttempt, AcpModelSource};
 
