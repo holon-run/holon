@@ -765,6 +765,10 @@ fn verify_schema(
 
     for (version, name) in &applied {
         if *version > db.max_known {
+            if holon_storage::migrations::inspect_upgrade(connection).is_ok() {
+                // Admission checked the entire suffix and the known prefix.
+                break;
+            }
             return Err(failure(
                 FailureCode::SchemaNewerThanBinary,
                 PhaseName::SchemaVerify,

@@ -8,6 +8,27 @@ pub const LAST_FEATURE_VERSION: i64 = crate::schema::COMMAND_TASK_CREATION_VERSI
 
 pub(super) fn reconcile_feature_history(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction()?;
+    let Some((records, offset)) = feature_remap(&transaction)? else {
+        return Ok(());
+    };
+    // Descending updates avoid occupied destination keys. Preserve names and
+    // timestamps; fixed-domain captures must never run a second time.
+    for (version, name) in records.iter().rev() {
+        ensure!(
+            transaction.execute(
+                "UPDATE schema_migrations SET version=version+?3 WHERE version=?1 AND name=?2",
+                rusqlite::params![version, name, offset],
+            )? == 1,
+            "feature migration history changed during remap"
+        );
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+type Remap = (Vec<(i64, String)>, i64);
+
+pub(super) fn feature_remap(transaction: &Connection) -> Result<Option<Remap>> {
     let records = {
         let mut query = transaction.prepare(
             "SELECT version,name FROM schema_migrations WHERE version>=81 ORDER BY version",
@@ -46,7 +67,7 @@ pub(super) fn reconcile_feature_history(connection: &mut Connection) -> Result<(
                 }),
             "unrecognized migration history; refusing to modify the ledger"
         );
-        return Ok(());
+        return Ok(None);
     };
     let prefix = records
         .iter()
@@ -61,7 +82,7 @@ pub(super) fn reconcile_feature_history(connection: &mut Connection) -> Result<(
         "unrecognized published prefix before feature migration history"
     );
     let records = records
-        .iter()
+        .into_iter()
         .filter(|(version, _)| *version >= legacy_start)
         .collect::<Vec<_>>();
     let offset = FIRST_FEATURE_VERSION - legacy_start;
@@ -81,19 +102,7 @@ pub(super) fn reconcile_feature_history(connection: &mut Connection) -> Result<(
                 }),
         "unrecognized unpublished feature migration history; refusing to remap"
     );
-    // Descending updates avoid occupied destination keys. Preserve names and
-    // timestamps; fixed-domain captures must never run a second time.
-    for (version, name) in records.iter().rev() {
-        ensure!(
-            transaction.execute(
-                "UPDATE schema_migrations SET version=version+?3 WHERE version=?1 AND name=?2",
-                rusqlite::params![version, name, offset],
-            )? == 1,
-            "feature migration history changed during remap"
-        );
-    }
-    transaction.commit()?;
-    Ok(())
+    Ok(Some((records, offset)))
 }
 
 #[cfg(test)]
