@@ -30,7 +30,9 @@ use holon_domain::{
 };
 
 mod compatibility;
-pub use compatibility::{inspect_upgrade, recover_queue_injection_v152, UpgradePlan};
+pub use compatibility::{
+    inspect_upgrade, latest_backup_required_base_version, recover_queue_injection_v152, UpgradePlan,
+};
 mod history;
 mod shadow_retirement;
 pub use history::{FIRST_FEATURE_VERSION, LAST_FEATURE_VERSION};
@@ -7073,24 +7075,39 @@ fn migrate_workspace_usage_active_reference_indexes(transaction: &Transaction<'_
 /// Additive partial index for active or malformed `agent_states` rows (#5956).
 ///
 /// Excludes retired/deleted/stopped `agent_states` rows that have valid JSON
-/// object payloads and no active workspace selection, legacy worktree session,
-/// or active `current_run_id`, while keeping corrupt or non-object payloads
-/// writable and visible to fail-closed `MalformedEvidence` checks.
+/// object payloads, `NULL` `active_workspace_id` / `current_run_id` columns,
+/// and no active workspace selection, legacy worktree session, or active
+/// `current_run_id` in `payload_json`, while keeping column-bound, corrupt, or
+/// non-object rows writable and visible to fail-closed `MalformedEvidence`
+/// checks.
 fn migrate_workspace_usage_agent_states_indexes(transaction: &Transaction<'_>) -> Result<()> {
-    if table_exists_tx(transaction, "agent_states")? {
-        transaction.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_agent_states_workspace_usage_candidates
-             ON agent_states(agent_id)
-             WHERE CASE
-               WHEN json_valid(payload_json) THEN
-                 json_type(payload_json) != 'object'
-                 OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
-                 OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
-                 OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
-               ELSE 1
-             END;",
-        )?;
+    if !table_exists_tx(transaction, "agent_states")? {
+        return Ok(());
     }
+    let columns = transaction
+        .prepare("PRAGMA table_info(agent_states)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let has_required_columns = ["active_workspace_id", "current_run_id", "payload_json"]
+        .iter()
+        .all(|expected| columns.iter().any(|col| col == expected));
+    if !has_required_columns {
+        return Ok(());
+    }
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_agent_states_workspace_usage_candidates
+         ON agent_states(agent_id)
+         WHERE active_workspace_id IS NOT NULL
+            OR current_run_id IS NOT NULL
+            OR CASE
+                 WHEN json_valid(payload_json) THEN
+                   json_type(payload_json) != 'object'
+                   OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                   OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                   OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                 ELSE 1
+               END;",
+    )?;
     Ok(())
 }
 

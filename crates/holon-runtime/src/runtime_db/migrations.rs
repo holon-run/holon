@@ -316,6 +316,24 @@ pub fn create_previous_schema_fixture(connection: &mut Connection) -> Result<()>
     migrate_to_version(connection, previous.version)
 }
 
+/// Build the highest prior schema version whose upgrade to `HEAD` includes a
+/// non-backward-compatible migration (requiring a verified pre-upgrade backup),
+/// returning `(base_version, pending_migrations)`.
+#[cfg(any(test, feature = "migration-test-support"))]
+#[doc(hidden)]
+pub fn create_backup_required_schema_fixture(connection: &mut Connection) -> Result<(i64, usize)> {
+    holon_storage::connection::configure_persistent_database(connection)?;
+    migrations::ensure_migration_table(connection)?;
+    let (target, pending) = migrations::latest_backup_required_base_version()
+        .context("no prior migration requires a verified backup")?;
+    migrate_to_version(connection, target)?;
+    anyhow::ensure!(
+        migrations::inspect_upgrade(connection)?.verified_backup,
+        "fixture at v{target} must require a verified pre-upgrade backup"
+    );
+    Ok((target, pending))
+}
+
 #[cfg(any(test, feature = "migration-test-support"))]
 pub(super) fn migrate_to_version(connection: &mut Connection, target: i64) -> Result<()> {
     let current = migrations::current_schema_version(connection)?;

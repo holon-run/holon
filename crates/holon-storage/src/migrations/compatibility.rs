@@ -94,11 +94,7 @@ pub fn inspect_upgrade(db: &Connection) -> Result<UpgradePlan> {
     if current == supported {
         return Ok(plan(false, "current"));
     }
-    let compatible = MIGRATIONS.iter().filter(|m| m.version > current).all(|m| {
-        m.backward_compatible()
-            && (current >= MIGRATION_COMPATIBILITY_VERSION
-                || (current == 152 && supported == QUEUE_INJECTION_REQUESTS_VERSION))
-    });
+    let compatible = range_is_reviewed_compatible(current, supported);
     if compatible && current == 152 {
         validate_legacy_ledger(db)?;
         validate_queue_table(db, false)?;
@@ -108,6 +104,29 @@ pub fn inspect_upgrade(db: &Connection) -> Result<UpgradePlan> {
     } else {
         plan(true, "incompatible or unclassified range")
     })
+}
+
+fn range_is_reviewed_compatible(current: i64, supported: i64) -> bool {
+    MIGRATIONS.iter().filter(|m| m.version > current).all(|m| {
+        m.backward_compatible()
+            && (current >= MIGRATION_COMPATIBILITY_VERSION
+                || (current == 152 && supported == QUEUE_INJECTION_REQUESTS_VERSION))
+    })
+}
+
+/// Returns `(base_version, pending_migrations)` for the highest known schema
+/// version `< max_known_migration_version()` whose upgrade to `HEAD` requires a
+/// verified pre-upgrade backup.
+pub fn latest_backup_required_base_version() -> Option<(i64, usize)> {
+    let supported = max_known_migration_version();
+    for base in MIGRATIONS.iter().rev().skip(1) {
+        let current = base.version;
+        if !range_is_reviewed_compatible(current, supported) {
+            let pending = MIGRATIONS.iter().filter(|m| m.version > current).count();
+            return Some((current, pending));
+        }
+    }
+    None
 }
 
 // Missing known migrations may still be replayable by the normal runner.

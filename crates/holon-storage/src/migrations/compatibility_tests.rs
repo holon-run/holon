@@ -133,6 +133,7 @@ fn v155_to_v156_agent_states_index_skips_backup_and_supports_bidirectional_write
     db.execute_batch(
         "INSERT INTO agent_states VALUES
             ('v155_writer_idle', NULL, NULL, '{\"id\":\"v155_writer_idle\"}'),
+            ('v155_writer_col_ws', 'ws_a', NULL, '{\"id\":123,\"attached_workspaces\":[\"ws_a\"]}'),
             ('v155_writer_run', NULL, 'run_1', '{\"id\":\"v155_writer_run\",\"current_run_id\":\"run_1\"}'),
             ('v155_writer_corrupt', NULL, NULL, '{corrupt');",
     )?;
@@ -141,21 +142,28 @@ fn v155_to_v156_agent_states_index_skips_backup_and_supports_bidirectional_write
         .prepare(
             "SELECT agent_id
              FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
-             WHERE CASE
-               WHEN json_valid(payload_json) THEN
-                 json_type(payload_json) != 'object'
-                 OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
-                 OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
-                 OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
-               ELSE 1
-             END
+             WHERE active_workspace_id IS NOT NULL
+                OR current_run_id IS NOT NULL
+                OR CASE
+                     WHEN json_valid(payload_json) THEN
+                       json_type(payload_json) != 'object'
+                       OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                       OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                       OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                     ELSE 1
+                   END
              ORDER BY agent_id ASC",
         )?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(
         indexed_ids,
-        vec!["active_main", "v155_writer_corrupt", "v155_writer_run"]
+        vec![
+            "active_main",
+            "v155_writer_col_ws",
+            "v155_writer_corrupt",
+            "v155_writer_run",
+        ]
     );
     Ok(())
 }

@@ -495,13 +495,21 @@ fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agen
         })
         .expect("workspace_usage_agent_states_indexes migration registered");
 
-    // 1. Sparse schema without agent_states is an idempotent no-op.
+    // 1. Sparse schema without agent_states (or missing active_workspace_id / current_run_id)
+    //    is an idempotent no-op.
     let mut sparse = Connection::open_in_memory()?;
     ensure_migration_table(&sparse)?;
     apply_migration(&mut sparse, compat_migration, |_, _| Ok(()))?;
     for _ in 0..2 {
         apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
     }
+    sparse.execute_batch(
+        "CREATE TABLE agent_states (
+            agent_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );",
+    )?;
+    apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
     assert_eq!(
         sparse.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_states_workspace_usage_candidates'",
@@ -511,24 +519,28 @@ fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agen
         0
     );
 
-    // 2. Minimal 2-column agent_states schema with retired, active, session, run,
-    //    non-object, and corrupt JSON rows migrates idempotently and filters cleanly.
+    // 2. Real agent_states columns with retired, column-bound undecodable,
+    //    active, session, run, non-object, and corrupt JSON rows migrate
+    //    idempotently and filter cleanly.
     let mut conn = Connection::open_in_memory()?;
     ensure_migration_table(&conn)?;
     apply_migration(&mut conn, compat_migration, |_, _| Ok(()))?;
     conn.execute_batch(
         "CREATE TABLE agent_states (
             agent_id TEXT PRIMARY KEY,
+            active_workspace_id TEXT,
+            current_run_id TEXT,
             payload_json TEXT NOT NULL
         );
         INSERT INTO agent_states VALUES
-            ('subagent_retired_1', '{\"id\":\"subagent_retired_1\",\"status\":\"stopped\",\"attached_workspaces\":[\"ws_a\"]}'),
-            ('subagent_retired_2', '{\"id\":\"subagent_retired_2\",\"active_workspace_entry\":null,\"worktree_session\":null,\"current_run_id\":null}'),
-            ('agent_active', '{\"id\":\"agent_active\",\"active_workspace_entry\":{\"workspace_id\":\"ws_a\"}}'),
-            ('agent_legacy_wt', '{\"id\":\"agent_legacy_wt\",\"worktree_session\":{\"worktree_path\":\"/tmp/wt\"}}'),
-            ('agent_open_run', '{\"id\":\"agent_open_run\",\"current_run_id\":\"run_42\"}'),
-            ('agent_non_object', '[]'),
-            ('agent_corrupt_pre', '{not-json');",
+            ('subagent_retired_1', NULL, NULL, '{\"id\":\"subagent_retired_1\",\"status\":\"stopped\",\"attached_workspaces\":[\"ws_a\"]}'),
+            ('subagent_retired_2', NULL, NULL, '{\"id\":\"subagent_retired_2\",\"active_workspace_entry\":null,\"worktree_session\":null,\"current_run_id\":null}'),
+            ('agent_active', 'ws_a', NULL, '{\"id\":\"agent_active\",\"active_workspace_entry\":{\"workspace_id\":\"ws_a\"}}'),
+            ('agent_col_ws_malformed', 'ws_a', NULL, '{\"id\":123,\"attached_workspaces\":[\"ws_a\"]}'),
+            ('agent_legacy_wt', NULL, NULL, '{\"id\":\"agent_legacy_wt\",\"worktree_session\":{\"worktree_path\":\"/tmp/wt\"}}'),
+            ('agent_open_run', NULL, 'run_42', '{\"id\":\"agent_open_run\",\"current_run_id\":\"run_42\"}'),
+            ('agent_non_object', NULL, NULL, '[]'),
+            ('agent_corrupt_pre', NULL, NULL, '{not-json');",
     )?;
 
     for _ in 0..2 {
@@ -537,7 +549,7 @@ fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agen
 
     // Corrupt updates/inserts remain writable after index creation.
     conn.execute(
-        "INSERT INTO agent_states VALUES ('agent_corrupt_post', ']broken')",
+        "INSERT INTO agent_states VALUES ('agent_corrupt_post', NULL, NULL, ']broken')",
         [],
     )?;
 
@@ -545,14 +557,16 @@ fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agen
         .prepare(
             "SELECT agent_id
              FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
-             WHERE CASE
-               WHEN json_valid(payload_json) THEN
-                 json_type(payload_json) != 'object'
-                 OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
-                 OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
-                 OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
-               ELSE 1
-             END
+             WHERE active_workspace_id IS NOT NULL
+                OR current_run_id IS NOT NULL
+                OR CASE
+                     WHEN json_valid(payload_json) THEN
+                       json_type(payload_json) != 'object'
+                       OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                       OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                       OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                     ELSE 1
+                   END
              ORDER BY agent_id ASC",
         )?
         .query_map([], |row| row.get(0))?
@@ -561,13 +575,14 @@ fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agen
         matched_ids,
         vec![
             "agent_active",
+            "agent_col_ws_malformed",
             "agent_corrupt_post",
             "agent_corrupt_pre",
             "agent_legacy_wt",
             "agent_non_object",
             "agent_open_run",
         ],
-        "partial index must include active, legacy-session, open-run, and malformed rows while excluding retired/idle subagents"
+        "partial index must include column-bound, active, legacy-session, open-run, and malformed rows while excluding retired/idle subagents"
     );
 
     Ok(())

@@ -1224,7 +1224,7 @@ impl RuntimeHandle {
                         .with_execution_root(execution_root_id)
                 })
                 .collect();
-            let raw_views = super::workspace::query_workspace_usage_batch(
+            let raw_views = super::workspace::query_workspace_display_usage_batch(
                 &self.inner.runtime_db,
                 &queries,
                 &live_executions,
@@ -1756,7 +1756,7 @@ impl RuntimeHandle {
             );
             let query = super::workspace::WorkspaceUsageQuery::for_workspace(&active.workspace_id)
                 .with_execution_root(&active.execution_root_id);
-            super::workspace::query_workspace_usage(
+            super::workspace::query_workspace_display_usage(
                 &self.inner.runtime_db,
                 &query,
                 &live_executions,

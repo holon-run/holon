@@ -1202,14 +1202,16 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
             .query_row(
                 "SELECT count(*)
                  FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
-                 WHERE CASE
-                   WHEN json_valid(payload_json) THEN
-                     json_type(payload_json) != 'object'
-                     OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
-                     OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
-                     OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
-                   ELSE 1
-                 END",
+                 WHERE active_workspace_id IS NOT NULL
+                    OR current_run_id IS NOT NULL
+                    OR CASE
+                         WHEN json_valid(payload_json) THEN
+                           json_type(payload_json) != 'object'
+                           OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                           OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                           OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                         ELSE 1
+                       END",
                 [],
                 |row| row.get(0),
             )
@@ -1228,14 +1230,14 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
         })
         .collect();
 
-    // Warm once, then benchmark evaluating all 200 roots in one batch against
-    // 5,000 retired subagent rows.
-    let _ = usage::query_workspace_usage_batch(&fx.db, &queries, &[]).unwrap();
+    // Warm once, then benchmark evaluating all 200 roots in one display batch
+    // against 5,000 retired subagent rows.
+    let _ = usage::query_workspace_display_usage_batch(&fx.db, &queries, &[]).unwrap();
     let start = std::time::Instant::now();
-    let empty_batch = usage::query_workspace_usage_batch(&fx.db, &queries, &[]).unwrap();
+    let empty_batch = usage::query_workspace_display_usage_batch(&fx.db, &queries, &[]).unwrap();
     let elapsed = start.elapsed();
     println!(
-        "query_workspace_usage_batch(200 roots x 5,000 retired subagents) elapsed={elapsed:?}"
+        "query_workspace_display_usage_batch(200 roots x 5,000 retired subagents) elapsed={elapsed:?}"
     );
     assert_eq!(empty_batch.len(), 200);
     assert!(
@@ -1244,7 +1246,7 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
     );
     assert!(
         elapsed < std::time::Duration::from_millis(250),
-        "batched 200-root usage query must stay millisecond-scale across 5k retired subagents, took {elapsed:?}"
+        "batched 200-root display usage query must stay millisecond-scale across 5k retired subagents, took {elapsed:?}"
     );
 
     // Seed mixed active and edge-case state across roots, including passively
@@ -1320,22 +1322,26 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
         state: WorkspaceExecutionState::ExitUnknown,
     }];
 
-    // Batch results across all 200 roots must match single-root queries 1:1.
-    let mixed_batch = usage::query_workspace_usage_batch(&fx.db, &queries, &live).unwrap();
-    assert_eq!(mixed_batch.len(), queries.len());
-    assert_eq!(mixed_batch[3].holders.len(), 1);
-    assert_eq!(mixed_batch[17].holders.len(), 1);
-    assert_eq!(mixed_batch[42].holders.len(), 1);
-    assert_eq!(mixed_batch[99].holders.len(), 1);
+    // Both display batch and strict batch across all 200 roots must match
+    // strict single-root queries 1:1.
+    let mixed_display_batch =
+        usage::query_workspace_display_usage_batch(&fx.db, &queries, &live).unwrap();
+    let mixed_strict_batch = usage::query_workspace_usage_batch(&fx.db, &queries, &live).unwrap();
+    assert_eq!(mixed_display_batch, mixed_strict_batch);
+    assert_eq!(mixed_display_batch.len(), queries.len());
+    assert_eq!(mixed_display_batch[3].holders.len(), 1);
+    assert_eq!(mixed_display_batch[17].holders.len(), 1);
+    assert_eq!(mixed_display_batch[42].holders.len(), 1);
+    assert_eq!(mixed_display_batch[99].holders.len(), 1);
     assert_eq!(
-        mixed_batch[99].completeness,
+        mixed_display_batch[99].completeness,
         WorkspaceUsageCompleteness::Incomplete
     );
-    assert!(mixed_batch[0].is_proven_unused());
+    assert!(mixed_display_batch[0].is_proven_unused());
     for (idx, query) in queries.iter().enumerate() {
         let single = query_workspace_usage(&fx.db, query, &live).unwrap();
         assert_eq!(
-            mixed_batch[idx],
+            mixed_display_batch[idx],
             single,
             "batch usage view at index {idx} ({}) must match single-root query exactly",
             query.execution_root_id.as_deref().unwrap_or("<workspace>")
@@ -1365,7 +1371,7 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
         .unwrap();
 
     let with_passive_turn =
-        usage::query_workspace_usage_batch(&fx.db, &queries[..4], &live).unwrap();
+        usage::query_workspace_display_usage_batch(&fx.db, &queries[..4], &live).unwrap();
     for (idx, view) in with_passive_turn.iter().enumerate() {
         assert_eq!(view.completeness, WorkspaceUsageCompleteness::Incomplete);
         assert!(view.uncertainties.iter().any(|u| matches!(
@@ -1395,7 +1401,8 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
             params![&now_str],
         )
         .unwrap();
-    let corrupt_batch = usage::query_workspace_usage_batch(&fx.db, &queries[..2], &[]).unwrap();
+    let corrupt_batch =
+        usage::query_workspace_display_usage_batch(&fx.db, &queries[..2], &[]).unwrap();
     for view in &corrupt_batch {
         assert_eq!(view.completeness, WorkspaceUsageCompleteness::Incomplete);
         assert!(view.uncertainties.iter().any(|u| matches!(
@@ -1407,6 +1414,239 @@ fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_suba
             } if source == "agent_states" && record_id == "corrupt-agent-state"
         )));
     }
+}
+
+#[test]
+fn cleanup_and_batch_queries_preserve_malformed_agent_state_guards_and_query_order_invariance() {
+    let fx = UsageFixture::new();
+    let now_str = Utc::now().to_rfc3339();
+    let conn = fx.db.connection().unwrap();
+    let q_a1 = WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+        .with_execution_root(&fx.root_a1.execution_root_id);
+
+    // Baseline: both roots are proven unused and cleanup preflight succeeds.
+    check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+        .expect("baseline root_a1 must pass cleanup preflight");
+    check_worktree_real_references_on(&conn, &fx.root_b1, &[], WorktreeCleanupAllowance::None)
+        .expect("baseline root_b1 must pass cleanup preflight");
+
+    // P1 Case 1a: valid JSON object that fails `AgentState` decode (`"id": 123`),
+    // with `active_workspace_id = ws_a`, no open executions, no holder filter.
+    let col_bound_bad_payload = json!({
+        "id": 123,
+        "attached_workspaces": [fx.ws_a],
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO agent_states (
+            agent_id, status, current_run_id, active_workspace_id, updated_at, payload_json
+         ) VALUES ('bad_json_col_ws', 'idle', NULL, ?1, ?2, ?3)",
+        params![&fx.ws_a, &now_str, &col_bound_bad_payload],
+    )
+    .unwrap();
+
+    let err_1a =
+        check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+            .expect_err("column-bound undecodable AgentState JSON must block worktree cleanup");
+    let msg_1a = format!("{err_1a:#}");
+    assert!(
+        msg_1a.contains("incomplete") && msg_1a.contains("bad_json_col_ws"),
+        "expected fail-closed refusal naming bad_json_col_ws, got: {msg_1a}"
+    );
+    for view in [
+        query_workspace_usage(&fx.db, &q_a1, &[]).unwrap(),
+        usage::query_workspace_display_usage(&fx.db, &q_a1, &[]).unwrap(),
+    ] {
+        assert_eq!(view.completeness, WorkspaceUsageCompleteness::Incomplete);
+        assert!(view.uncertainties.iter().any(|u| matches!(
+            u,
+            WorkspaceUsageUncertainty::MalformedEvidence { source, record_id, .. }
+                if source == "agent_states" && record_id == "bad_json_col_ws"
+        )));
+    }
+    // Unrelated workspace `ws_b` remains unaffected and cleanable!
+    check_worktree_real_references_on(&conn, &fx.root_b1, &[], WorktreeCleanupAllowance::None)
+        .expect("malformed row scoped to ws_a must not block unrelated ws_b cleanup");
+    conn.execute(
+        "DELETE FROM agent_states WHERE agent_id = 'bad_json_col_ws'",
+        [],
+    )
+    .unwrap();
+
+    // P1 Case 1b: valid JSON object that fails `AgentState` decode (`"id": 123`),
+    // with `active_workspace_id = NULL` (passive attachment only), no open
+    // executions, and no holder filter -> strict cleanup and strict usage queries
+    // MUST still fail closed!
+    conn.execute(
+        "INSERT INTO agent_states (
+            agent_id, status, current_run_id, active_workspace_id, updated_at, payload_json
+         ) VALUES ('bad_json_passive_attached', 'stopped', NULL, NULL, ?1, ?2)",
+        params![&now_str, &col_bound_bad_payload],
+    )
+    .unwrap();
+    let err_1b =
+        check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+            .expect_err("passive-attached undecodable AgentState JSON must block worktree cleanup");
+    let msg_1b = format!("{err_1b:#}");
+    assert!(
+        msg_1b.contains("incomplete") && msg_1b.contains("bad_json_passive_attached"),
+        "expected fail-closed refusal naming bad_json_passive_attached, got: {msg_1b}"
+    );
+    let strict_view_1b = query_workspace_usage(&fx.db, &q_a1, &[]).unwrap();
+    assert_eq!(
+        strict_view_1b.completeness,
+        WorkspaceUsageCompleteness::Incomplete
+    );
+    assert!(strict_view_1b.uncertainties.iter().any(|u| matches!(
+        u,
+        WorkspaceUsageUncertainty::MalformedEvidence { source, record_id, .. }
+            if source == "agent_states" && record_id == "bad_json_passive_attached"
+    )));
+    check_worktree_real_references_on(&conn, &fx.root_b1, &[], WorktreeCleanupAllowance::None)
+        .expect("passive malformed row attached only to ws_a must not block ws_b cleanup");
+    conn.execute(
+        "DELETE FROM agent_states WHERE agent_id = 'bad_json_passive_attached'",
+        [],
+    )
+    .unwrap();
+
+    // P1 Case 2: SQL column `active_workspace_id` points to OTHER workspace `ws_b`,
+    // while a damaged `active_workspace_entry` in `payload_json` points to target
+    // `root_a1` -> candidate MUST NOT be dropped by column filtering!
+    let mismatched_col_root_payload = json!({
+        "id": 123,
+        "active_workspace_entry": {
+            "workspace_id": fx.ws_b,
+            "execution_root_id": fx.root_a1.execution_root_id,
+            "execution_root": fx.root_a1.filesystem_path,
+        }
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO agent_states (
+            agent_id, status, current_run_id, active_workspace_id, updated_at, payload_json
+         ) VALUES ('bad_col_mismatch_target_root', 'idle', NULL, ?1, ?2, ?3)",
+        params![&fx.ws_b, &now_str, &mismatched_col_root_payload],
+    )
+    .unwrap();
+
+    let err_2 =
+        check_worktree_real_references_on(&conn, &fx.root_a1, &[], WorktreeCleanupAllowance::None)
+            .expect_err("damaged active_workspace_entry targeting root_a1 must block cleanup even when active_workspace_id column names ws_b");
+    let msg_2 = format!("{err_2:#}");
+    assert!(
+        msg_2.contains("incomplete") && msg_2.contains("bad_col_mismatch_target_root"),
+        "expected fail-closed refusal naming bad_col_mismatch_target_root, got: {msg_2}"
+    );
+    for view in [
+        query_workspace_usage(&fx.db, &q_a1, &[]).unwrap(),
+        usage::query_workspace_display_usage(&fx.db, &q_a1, &[]).unwrap(),
+        query_workspace_usage(&fx.db, &WorkspaceUsageQuery::for_workspace(&fx.ws_a), &[]).unwrap(),
+        usage::query_workspace_display_usage(
+            &fx.db,
+            &WorkspaceUsageQuery::for_workspace(&fx.ws_a),
+            &[],
+        )
+        .unwrap(),
+    ] {
+        assert_eq!(view.completeness, WorkspaceUsageCompleteness::Incomplete);
+        assert!(view.uncertainties.iter().any(|u| matches!(
+            u,
+            WorkspaceUsageUncertainty::MalformedEvidence { source, record_id, .. }
+                if source == "agent_states" && record_id == "bad_col_mismatch_target_root"
+        )));
+    }
+    conn.execute(
+        "DELETE FROM agent_states WHERE agent_id = 'bad_col_mismatch_target_root'",
+        [],
+    )
+    .unwrap();
+
+    // P2: Batch order invariance `[A, B]` vs `[B, A]` and exact single-query parity
+    // when query A loads a malformed passive row via `holder_agent_id` filter that
+    // does not apply to unrelated workspace query B.
+    let holder_only_bad_payload = json!({
+        "id": 123,
+        "attached_workspaces": [fx.ws_a],
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO agent_states (
+            agent_id, status, current_run_id, active_workspace_id, updated_at, payload_json
+         ) VALUES ('holder_filter_bad', 'stopped', NULL, NULL, ?1, ?2)",
+        params![&now_str, &holder_only_bad_payload],
+    )
+    .unwrap();
+
+    let q_a_holder =
+        WorkspaceUsageQuery::for_workspace(&fx.ws_a).with_holder("holder_filter_bad", None);
+    let q_b_unrelated = WorkspaceUsageQuery::for_workspace(&fx.ws_b)
+        .with_execution_root(&fx.root_b1.execution_root_id);
+
+    // Direct concrete assertions before batching:
+    let single_strict_a = query_workspace_usage(&fx.db, &q_a_holder, &[]).unwrap();
+    let single_strict_b = query_workspace_usage(&fx.db, &q_b_unrelated, &[]).unwrap();
+    let single_display_a = usage::query_workspace_display_usage(&fx.db, &q_a_holder, &[]).unwrap();
+    let single_display_b =
+        usage::query_workspace_display_usage(&fx.db, &q_b_unrelated, &[]).unwrap();
+
+    assert_eq!(
+        single_strict_a.completeness,
+        WorkspaceUsageCompleteness::Incomplete
+    );
+    assert_eq!(single_strict_a.uncertainties.len(), 1);
+    assert_eq!(single_strict_a, single_display_a);
+
+    assert_eq!(
+        single_strict_b.completeness,
+        WorkspaceUsageCompleteness::Complete
+    );
+    assert!(single_strict_b.uncertainties.is_empty());
+    assert!(single_strict_b.is_proven_unused());
+    assert_eq!(single_strict_b, single_display_b);
+
+    // Evaluate `[A, B]` vs `[B, A]` in both Strict and Display batch modes.
+    let strict_ab = usage::query_workspace_usage_batch(
+        &fx.db,
+        &[q_a_holder.clone(), q_b_unrelated.clone()],
+        &[],
+    )
+    .unwrap();
+    let strict_ba = usage::query_workspace_usage_batch(
+        &fx.db,
+        &[q_b_unrelated.clone(), q_a_holder.clone()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        strict_ab,
+        vec![single_strict_a.clone(), single_strict_b.clone()]
+    );
+    assert_eq!(
+        strict_ba,
+        vec![single_strict_b.clone(), single_strict_a.clone()]
+    );
+
+    let display_ab = usage::query_workspace_display_usage_batch(
+        &fx.db,
+        &[q_a_holder.clone(), q_b_unrelated.clone()],
+        &[],
+    )
+    .unwrap();
+    let display_ba = usage::query_workspace_display_usage_batch(
+        &fx.db,
+        &[q_b_unrelated.clone(), q_a_holder.clone()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        display_ab,
+        vec![single_display_a.clone(), single_display_b.clone()]
+    );
+    assert_eq!(
+        display_ba,
+        vec![single_display_b.clone(), single_display_a.clone()]
+    );
 }
 
 #[test]

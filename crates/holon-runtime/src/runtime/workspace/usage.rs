@@ -446,8 +446,26 @@ fn uncertainty_kind_label(uncertainty: &WorkspaceUsageUncertainty) -> &'static s
     }
 }
 
-/// Derive a consistent snapshot usage view from `RuntimeDb` and optional live
-/// execution observations.
+/// Controls how passive `agent_states` rows (rows outside
+/// `idx_agent_states_workspace_usage_candidates`) are inspected:
+/// - `Strict`: used by all internal safety, cleanup, handoff, deletion, and
+///   reconciliation callers. Validates every `agent_states` row attached to
+///   each queried `workspace_id` so even an undecodable passive `AgentState`
+///   row with no open executions or holder filter fails closed with
+///   `MalformedEvidence`.
+/// - `Display`: used only by display-only control/UI projections (such as
+///   `GET /workspace/state` across hundreds of roots). Evaluates indexed active
+///   candidates plus `O(1)` primary-key lookups for active execution owners and
+///   `query.holder_agent_id`, avoiding unindexed scans over historical retired
+///   subagent payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageQueryMode {
+    Strict,
+    Display,
+}
+
+/// Derive a consistent strict-safety snapshot usage view from `RuntimeDb` and
+/// optional live execution observations.
 pub(crate) fn query_workspace_usage(
     db: &RuntimeDb,
     query: &WorkspaceUsageQuery,
@@ -459,12 +477,47 @@ pub(crate) fn query_workspace_usage(
         .context("single workspace usage query must produce one usage view")
 }
 
-/// Derive multiple targeted workspace/root usage views inside one consistent
-/// `RuntimeDb` read snapshot without repeating table scans across roots (#5956).
+/// Derive multiple targeted strict-safety workspace/root usage views inside one
+/// consistent `RuntimeDb` read snapshot without repeating table scans across
+/// roots (#5956).
 pub(crate) fn query_workspace_usage_batch(
     db: &RuntimeDb,
     queries: &[WorkspaceUsageQuery],
     live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_with_mode(db, queries, live_executions, UsageQueryMode::Strict)
+}
+
+/// Derive a single display-only usage view using the indexed active-candidate
+/// fast path (#5956). Never use for cleanup, handoff, or deletion safety gates.
+pub(crate) fn query_workspace_display_usage(
+    db: &RuntimeDb,
+    query: &WorkspaceUsageQuery,
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<WorkspaceUsageView> {
+    let mut views =
+        query_workspace_display_usage_batch(db, std::slice::from_ref(query), live_executions)?;
+    views
+        .pop()
+        .context("single display workspace usage query must produce one usage view")
+}
+
+/// Derive multiple display-only workspace/root usage views inside one
+/// consistent `RuntimeDb` read snapshot using the indexed active-candidate fast
+/// path (#5956). Never use for cleanup, handoff, or deletion safety gates.
+pub(crate) fn query_workspace_display_usage_batch(
+    db: &RuntimeDb,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_with_mode(db, queries, live_executions, UsageQueryMode::Display)
+}
+
+fn query_workspace_usage_batch_with_mode(
+    db: &RuntimeDb,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+    mode: UsageQueryMode,
 ) -> Result<Vec<WorkspaceUsageView>> {
     if queries.is_empty() {
         return Ok(Vec::new());
@@ -473,12 +526,12 @@ pub(crate) fn query_workspace_usage_batch(
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .context("begin consistent workspace usage batch snapshot transaction")?;
-        query_workspace_usage_batch_on(&tx, queries, live_executions)
+        query_workspace_usage_batch_on_with_mode(&tx, queries, live_executions, mode)
     })
 }
 
-/// Derive a consistent snapshot usage view on an already-open SQLite
-/// connection or transaction.
+/// Derive a consistent strict-safety snapshot usage view on an already-open
+/// SQLite connection or transaction.
 pub(crate) fn query_workspace_usage_on(
     connection: &Connection,
     query: &WorkspaceUsageQuery,
@@ -491,12 +544,43 @@ pub(crate) fn query_workspace_usage_on(
         .context("single workspace usage query must produce one usage view")
 }
 
-/// Derive multiple targeted workspace/root usage views on an already-open
-/// SQLite connection or transaction, loading shared active candidates once.
+/// Derive multiple targeted strict-safety workspace/root usage views on an
+/// already-open SQLite connection or transaction, loading shared candidates
+/// once.
 pub(crate) fn query_workspace_usage_batch_on(
     connection: &Connection,
     queries: &[WorkspaceUsageQuery],
     live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_on_with_mode(
+        connection,
+        queries,
+        live_executions,
+        UsageQueryMode::Strict,
+    )
+}
+
+/// Derive multiple display-only workspace/root usage views on an already-open
+/// SQLite connection or transaction using the indexed active-candidate fast
+/// path (#5956).
+pub(crate) fn query_workspace_display_usage_batch_on(
+    connection: &Connection,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+) -> Result<Vec<WorkspaceUsageView>> {
+    query_workspace_usage_batch_on_with_mode(
+        connection,
+        queries,
+        live_executions,
+        UsageQueryMode::Display,
+    )
+}
+
+fn query_workspace_usage_batch_on_with_mode(
+    connection: &Connection,
+    queries: &[WorkspaceUsageQuery],
+    live_executions: &[WorkspaceExecutionObservation],
+    mode: UsageQueryMode,
 ) -> Result<Vec<WorkspaceUsageView>> {
     if queries.is_empty() {
         return Ok(Vec::new());
@@ -504,7 +588,7 @@ pub(crate) fn query_workspace_usage_batch_on(
     let mut snapshot = PreparedUsageSnapshot::load_on(connection, live_executions)?;
     let mut out = Vec::with_capacity(queries.len());
     for query in queries {
-        out.push(snapshot.evaluate_query(query, live_executions)?);
+        out.push(snapshot.evaluate_query(query, live_executions, mode)?);
     }
     Ok(out)
 }
@@ -845,7 +929,129 @@ struct PreparedAgentState {
 struct MalformedAgentState {
     agent_id: String,
     active_workspace_id: Option<String>,
+    parsed_json: Option<Value>,
     detail: String,
+}
+
+impl MalformedAgentState {
+    fn from_raw(
+        agent_id: String,
+        active_workspace_id: Option<String>,
+        payload: &str,
+        detail: String,
+    ) -> Self {
+        Self {
+            agent_id,
+            active_workspace_id,
+            parsed_json: serde_json::from_str::<Value>(payload).ok(),
+            detail,
+        }
+    }
+
+    /// True when an `agent_states` row that failed `AgentState` deserialization
+    /// cannot be proven disjoint from `query`. Checks both the SQL
+    /// `active_workspace_id` column and any inspectable JSON fields so a stale
+    /// or mismatched column never hides a damaged `active_workspace_entry`,
+    /// `worktree_session`, or `attached_workspaces` reference.
+    fn touches_query(
+        &self,
+        query: &WorkspaceUsageQuery,
+        root_index: &WorkspaceRootIndex,
+        target_root: Option<&PreparedRootEntry>,
+    ) -> bool {
+        if query.holder_agent_id.as_deref() == Some(self.agent_id.as_str()) {
+            return true;
+        }
+        if self.active_workspace_id.as_deref() == Some(query.workspace_id.as_str()) {
+            return true;
+        }
+        let Some(Value::Object(obj)) = self.parsed_json.as_ref() else {
+            return self.active_workspace_id.is_none();
+        };
+
+        if let Some(active_val) = obj.get("active_workspace_entry") {
+            if !active_val.is_null() {
+                if query.execution_root_id.is_some() {
+                    return true;
+                }
+                match active_val.as_object() {
+                    Some(active_obj) => {
+                        match active_obj.get("workspace_id").and_then(Value::as_str) {
+                            Some(ws) if ws == query.workspace_id => return true,
+                            None => return true,
+                            Some(_other_ws) => {}
+                        }
+                        if active_obj
+                            .get("execution_root_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|rid| {
+                                root_index.get(rid).is_some()
+                                    || rid == format!("canonical_root:{}", query.workspace_id)
+                            })
+                        {
+                            return true;
+                        }
+                        for path_field in ["execution_root", "cwd"] {
+                            if let Some(raw_path) =
+                                active_obj.get(path_field).and_then(Value::as_str)
+                            {
+                                let path = Path::new(raw_path);
+                                if !root_index.match_most_specific_path(path).is_empty()
+                                    || target_root.is_some_and(|target| {
+                                        path_matches_checkout(path, &target.entry.filesystem_path)
+                                    })
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    None => return true,
+                }
+            }
+        }
+
+        if obj.get("worktree_session").is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+
+        if let Some(attached_val) = obj.get("attached_workspaces") {
+            if !attached_val.is_null() {
+                match attached_val.as_array() {
+                    Some(items) => {
+                        if items
+                            .iter()
+                            .any(|item| item.as_str().is_none_or(|ws| ws == query.workspace_id))
+                        {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            }
+        }
+
+        false
+    }
+}
+
+enum CachedPassiveAgentState {
+    Valid(Box<AgentState>),
+    Malformed(MalformedAgentState),
+}
+
+impl CachedPassiveAgentState {
+    fn from_raw(agent_id: String, active_workspace_id: Option<String>, payload: &str) -> Self {
+        match serde_json::from_str::<AgentState>(payload) {
+            Ok(state) => Self::Valid(Box::new(state)),
+            Err(error) => Self::Malformed(MalformedAgentState::from_raw(
+                agent_id,
+                active_workspace_id,
+                payload,
+                error.to_string(),
+            )),
+        }
+    }
 }
 
 struct LoadedValidTask {
@@ -886,7 +1092,9 @@ struct PreparedUsageSnapshot<'conn> {
     candidate_ids: HashSet<String>,
     malformed_states: Vec<MalformedAgentState>,
     malformed_ids: HashSet<String>,
-    passive_states: HashMap<String, Option<Result<AgentState, String>>>,
+    referenced_execution_agents: Vec<String>,
+    passive_states: HashMap<String, Option<CachedPassiveAgentState>>,
+    strict_workspace_passive_ids: HashMap<String, Vec<String>>,
     nonterminal_tasks: Vec<LoadedTaskRow>,
     nonterminal_turns: Vec<(String, String, Option<u64>)>,
     open_attempts: Vec<(String, String, Option<u64>)>,
@@ -900,10 +1108,8 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
         connection: &'conn Connection,
         live_executions: &[WorkspaceExecutionObservation],
     ) -> Result<Self> {
-        // 1. Load active/session/run/malformed `agent_states` candidates via
-        //    `idx_agent_states_workspace_usage_candidates`, skipping historical
-        //    retired/deleted subagent rows that hold no active selection,
-        //    legacy worktree session, or open `current_run_id`.
+        // 1. Load active/session/run/column-bound/malformed `agent_states`
+        //    candidates via `idx_agent_states_workspace_usage_candidates`.
         let mut candidate_states = Vec::new();
         let mut candidate_ids = HashSet::new();
         let mut malformed_states = Vec::new();
@@ -940,11 +1146,12 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
                     }
                     Err(error) => {
                         malformed_ids.insert(agent_id.clone());
-                        malformed_states.push(MalformedAgentState {
+                        malformed_states.push(MalformedAgentState::from_raw(
                             agent_id,
                             active_workspace_id,
-                            detail: error.to_string(),
-                        });
+                            &payload,
+                            error.to_string(),
+                        ));
                     }
                 }
             }
@@ -1083,7 +1290,9 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
             candidate_ids,
             malformed_states,
             malformed_ids,
+            referenced_execution_agents: Vec::new(),
             passive_states: HashMap::new(),
+            strict_workspace_passive_ids: HashMap::new(),
             nonterminal_tasks,
             nonterminal_turns,
             open_attempts,
@@ -1095,28 +1304,45 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
         // Pre-resolve passive `agent_states` rows by primary key ONLY for
         // agents that currently own an open turn, open attempt, pending/corrupt
         // tool execution, or live execution observation.
-        let mut referenced_passive_agents = Vec::new();
+        let mut referenced_passive_set = BTreeSet::new();
         for (_, agent_id, _) in &snapshot.nonterminal_turns {
-            referenced_passive_agents.push(agent_id.clone());
+            if !snapshot.candidate_ids.contains(agent_id)
+                && !snapshot.malformed_ids.contains(agent_id)
+            {
+                referenced_passive_set.insert(agent_id.clone());
+            }
         }
         for (_, agent_id, _) in &snapshot.open_attempts {
-            referenced_passive_agents.push(agent_id.clone());
+            if !snapshot.candidate_ids.contains(agent_id)
+                && !snapshot.malformed_ids.contains(agent_id)
+            {
+                referenced_passive_set.insert(agent_id.clone());
+            }
         }
         for tool in &snapshot.pending_or_invalid_tools {
             let agent_id = match tool {
                 LoadedToolRow::Pending { agent_id, .. }
                 | LoadedToolRow::Malformed { agent_id, .. } => agent_id,
             };
-            referenced_passive_agents.push(agent_id.clone());
-        }
-        for obs in live_executions {
-            if obs.state != WorkspaceExecutionState::Exited {
-                referenced_passive_agents.push(obs.holder_agent_id.clone());
+            if !snapshot.candidate_ids.contains(agent_id)
+                && !snapshot.malformed_ids.contains(agent_id)
+            {
+                referenced_passive_set.insert(agent_id.clone());
             }
         }
-        for agent_id in referenced_passive_agents {
-            snapshot.ensure_passive_agent_loaded(&agent_id)?;
+        for obs in live_executions {
+            if obs.state != WorkspaceExecutionState::Exited
+                && !snapshot.candidate_ids.contains(&obs.holder_agent_id)
+                && !snapshot.malformed_ids.contains(&obs.holder_agent_id)
+            {
+                referenced_passive_set.insert(obs.holder_agent_id.clone());
+            }
         }
+        let referenced_execution_agents: Vec<String> = referenced_passive_set.into_iter().collect();
+        for agent_id in &referenced_execution_agents {
+            snapshot.ensure_passive_agent_loaded(agent_id)?;
+        }
+        snapshot.referenced_execution_agents = referenced_execution_agents;
 
         Ok(snapshot)
     }
@@ -1137,17 +1363,53 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
         {
             return Ok(());
         }
-        let raw: Option<String> = self
+        let raw: Option<(Option<String>, String)> = self
             .connection
             .query_row(
-                "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+                "SELECT active_workspace_id, payload_json FROM agent_states WHERE agent_id = ?1",
                 [agent_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let decoded = raw
-            .map(|payload| serde_json::from_str::<AgentState>(&payload).map_err(|e| e.to_string()));
+        let decoded = raw.map(|(active_workspace_id, payload)| {
+            CachedPassiveAgentState::from_raw(agent_id.to_string(), active_workspace_id, &payload)
+        });
         self.passive_states.insert(agent_id.to_string(), decoded);
+        Ok(())
+    }
+
+    /// In `Strict` safety mode, load and decode every passive `agent_states`
+    /// row whose `attached_workspaces` references `workspace_id` (or has
+    /// non-array / non-string corruption in `attached_workspaces`) once per
+    /// distinct `workspace_id` in the snapshot.
+    fn ensure_strict_workspace_passive_loaded(&mut self, workspace_id: &str) -> Result<()> {
+        if self.strict_workspace_passive_ids.contains_key(workspace_id) {
+            return Ok(());
+        }
+        let mut stmt = self
+            .connection
+            .prepare(STRICT_WORKSPACE_PASSIVE_AGENT_STATES_SQL)?;
+        let mut rows = stmt.query([workspace_id])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            let agent_id: String = row.get(0)?;
+            let active_workspace_id: Option<String> = row.get(1)?;
+            let payload: String = row.get(2)?;
+            if self.candidate_ids.contains(&agent_id) || self.malformed_ids.contains(&agent_id) {
+                continue;
+            }
+            if !self.passive_states.contains_key(&agent_id) {
+                let cached = CachedPassiveAgentState::from_raw(
+                    agent_id.clone(),
+                    active_workspace_id,
+                    &payload,
+                );
+                self.passive_states.insert(agent_id.clone(), Some(cached));
+            }
+            ids.push(agent_id);
+        }
+        self.strict_workspace_passive_ids
+            .insert(workspace_id.to_string(), ids);
         Ok(())
     }
 
@@ -1155,25 +1417,32 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
         &mut self,
         query: &WorkspaceUsageQuery,
         live_executions: &[WorkspaceExecutionObservation],
+        mode: UsageQueryMode,
     ) -> Result<WorkspaceUsageView> {
         self.ensure_workspace_roots_loaded(&query.workspace_id)?;
         if let Some(holder_id) = query.holder_agent_id.as_deref() {
             self.ensure_passive_agent_loaded(holder_id)?;
+        }
+        if mode == UsageQueryMode::Strict {
+            self.ensure_strict_workspace_passive_loaded(&query.workspace_id)?;
         }
 
         let Self {
             connection,
             workspace_roots,
             candidate_states,
+            candidate_ids,
             malformed_states,
+            malformed_ids,
+            referenced_execution_agents,
             passive_states,
+            strict_workspace_passive_ids,
             nonterminal_tasks,
             nonterminal_turns,
             open_attempts,
             pending_or_invalid_tools,
             identities,
             registered_root_workspaces,
-            ..
         } = self;
 
         let mut builder = UsageViewBuilder::new(query.clone());
@@ -1190,12 +1459,7 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
             .and_then(|id| root_index.get_prepared(id));
 
         for malformed in malformed_states.iter() {
-            if malformed
-                .active_workspace_id
-                .as_deref()
-                .is_none_or(|ws| ws == query.workspace_id.as_str())
-                || query.holder_agent_id.as_deref() == Some(malformed.agent_id.as_str())
-            {
+            if malformed.touches_query(query, root_index, target_root) {
                 builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
                     source: "agent_states".into(),
                     record_id: malformed.agent_id.clone(),
@@ -1259,12 +1523,30 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
             }
         }
 
-        // Incorporate passive attachments (and any serde-malformed passive rows)
-        // for the pre-resolved set of agents that hold open executions or match
-        // `query.holder_agent_id`.
-        for (agent_id, loaded) in passive_states.iter() {
-            match loaded {
-                Some(Ok(state)) => {
+        // Consult ONLY the passive `agent_states` rows applicable to THIS
+        // specific query (`referenced_execution_agents`, `query.holder_agent_id`,
+        // and—in `Strict` mode—passive rows attached to `query.workspace_id`),
+        // never iterating unrelated cache entries populated by sibling queries
+        // in the same batch.
+        let mut query_passive_ids = BTreeSet::<&str>::new();
+        for agent_id in referenced_execution_agents.iter() {
+            query_passive_ids.insert(agent_id.as_str());
+        }
+        if let Some(holder_id) = query.holder_agent_id.as_deref() {
+            if !candidate_ids.contains(holder_id) && !malformed_ids.contains(holder_id) {
+                query_passive_ids.insert(holder_id);
+            }
+        }
+        if mode == UsageQueryMode::Strict {
+            if let Some(ws_ids) = strict_workspace_passive_ids.get(&query.workspace_id) {
+                for agent_id in ws_ids {
+                    query_passive_ids.insert(agent_id.as_str());
+                }
+            }
+        }
+        for agent_id in query_passive_ids {
+            match passive_states.get(agent_id).and_then(Option::as_ref) {
+                Some(CachedPassiveAgentState::Valid(state)) => {
                     if state
                         .attached_workspaces
                         .iter()
@@ -1273,12 +1555,14 @@ impl<'conn> PreparedUsageSnapshot<'conn> {
                         attached_agents.insert(state.id.clone());
                     }
                 }
-                Some(Err(detail)) => {
-                    builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
-                        source: "agent_states".into(),
-                        record_id: agent_id.clone(),
-                        detail: detail.clone(),
-                    });
+                Some(CachedPassiveAgentState::Malformed(malformed)) => {
+                    if malformed.touches_query(query, root_index, target_root) {
+                        builder.record_uncertainty(WorkspaceUsageUncertainty::MalformedEvidence {
+                            source: "agent_states".into(),
+                            record_id: malformed.agent_id.clone(),
+                            detail: malformed.detail.clone(),
+                        });
+                    }
                 }
                 None => {}
             }
@@ -1645,14 +1929,52 @@ struct TaskRootBinding {
 pub(super) const ACTIVE_OR_INVALID_AGENT_STATES_SQL: &str = "
 SELECT agent_id, active_workspace_id, payload_json
 FROM agent_states
-WHERE CASE
-  WHEN json_valid(payload_json) THEN
-    json_type(payload_json) != 'object'
-    OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
-    OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
-    OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
-  ELSE 1
-END
+WHERE active_workspace_id IS NOT NULL
+   OR current_run_id IS NOT NULL
+   OR CASE
+        WHEN json_valid(payload_json) THEN
+          json_type(payload_json) != 'object'
+          OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+          OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+          OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+        ELSE 1
+      END
+ORDER BY agent_id ASC";
+
+const STRICT_WORKSPACE_PASSIVE_AGENT_STATES_SQL: &str = "
+SELECT agent_id, active_workspace_id, payload_json
+FROM agent_states
+WHERE active_workspace_id IS NULL
+  AND current_run_id IS NULL
+  AND CASE
+        WHEN json_valid(payload_json) THEN
+          CASE
+            WHEN json_type(payload_json) = 'object'
+             AND json_extract(payload_json, '$.active_workspace_entry') IS NULL
+             AND json_extract(payload_json, '$.worktree_session') IS NULL
+             AND json_extract(payload_json, '$.current_run_id') IS NULL
+            THEN (
+                (
+                    json_extract(payload_json, '$.attached_workspaces') IS NOT NULL
+                    AND json_type(payload_json, '$.attached_workspaces') != 'array'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM json_each(
+                        CASE
+                            WHEN json_valid(payload_json)
+                             AND json_type(payload_json, '$.attached_workspaces') = 'array'
+                            THEN json_extract(payload_json, '$.attached_workspaces')
+                            ELSE '[]'
+                        END
+                    ) a
+                    WHERE a.value = ?1 OR a.type != 'text'
+                )
+            )
+            ELSE 0
+          END
+        ELSE 0
+      END
 ORDER BY agent_id ASC";
 
 pub(super) const NONTERMINAL_TASKS_SQL: &str = "
