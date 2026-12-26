@@ -206,6 +206,21 @@ pub enum InboxCommands {
         #[command(flatten)]
         subscription: InboxSubscribeArgs,
     },
+    /// List a connector's follow templates or expand one into inbox subscriptions
+    Follow {
+        connector: String,
+        #[arg(required_unless_present = "list", conflicts_with = "list")]
+        template: Option<String>,
+        #[arg(required_unless_present = "list", conflicts_with = "list")]
+        target: Option<String>,
+        #[arg(long)]
+        list: bool,
+        /// Preview the plan and conflicts without changing subscriptions
+        #[arg(long, conflicts_with = "list")]
+        dry_run: bool,
+        #[arg(long)]
+        agent: Option<String>,
+    },
     /// Follow a GitHub pull request by creating or resuming narrow PR subscriptions (requires connector access)
     #[command(name = "follow-pr")]
     FollowPr {

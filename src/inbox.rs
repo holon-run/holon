@@ -9,6 +9,8 @@ use holon::{
 use serde_json::{json, Map, Value};
 use url::Url;
 
+mod follow;
+
 pub(super) async fn handle(client: LocalClient, json: bool, command: InboxCommands) -> Result<()> {
     let caller = super::control_caller()?;
     let client = client.with_caller_agent_id(caller.clone())?;
@@ -20,6 +22,7 @@ pub(super) async fn handle(client: LocalClient, json: bool, command: InboxComman
         | InboxCommands::Ack { agent, .. }
         | InboxCommands::Webhook { agent, .. }
         | InboxCommands::Subscribe { agent, .. }
+        | InboxCommands::Follow { agent, .. }
         | InboxCommands::FollowPr { agent, .. }
         | InboxCommands::Sub { agent, .. } => agent.as_deref(),
     };
@@ -251,6 +254,23 @@ pub(super) async fn handle(client: LocalClient, json: bool, command: InboxComman
             client
                 .post_control_json(&format!("{}/subscriptions", url.path()), &body)
                 .await?
+        }
+        InboxCommands::Follow {
+            connector,
+            template,
+            target,
+            dry_run,
+            ..
+        } => {
+            follow::expand(
+                &client,
+                &agent_id,
+                &agent_path,
+                &connector,
+                template.zip(target),
+                dry_run,
+            )
+            .await?
         }
         InboxCommands::FollowPr {
             pr_ref, connector, ..
@@ -624,116 +644,6 @@ fn parse_pr_ref(raw: &str) -> Result<PrTarget> {
     })
 }
 
-struct FollowPrFeedSpec {
-    event_name: &'static str,
-    quiet_window_ms: Option<u64>,
-    max_hold_ms: Option<u64>,
-}
-
-const FOLLOW_PR_FEEDS: [FollowPrFeedSpec; 2] = [
-    FollowPrFeedSpec {
-        event_name: "github.pr.activity",
-        quiet_window_ms: Some(60_000),
-        max_hold_ms: Some(180_000),
-    },
-    FollowPrFeedSpec {
-        event_name: "github.pr.checks_settled",
-        quiet_window_ms: None,
-        max_hold_ms: None,
-    },
-];
-
-enum ExistingFeedPlan {
-    Reuse { binding_id: String, status: String },
-    Resume,
-    Create,
-}
-
-fn subscription_matches_pr(
-    sub: &Value,
-    connector_id: &str,
-    event_name: &str,
-    target: &PrTarget,
-) -> bool {
-    if sub.get("connector_id").and_then(Value::as_str) != Some(connector_id) {
-        return false;
-    }
-    if sub.get("event_name").and_then(Value::as_str) != Some(event_name) {
-        return false;
-    }
-    let Some(args) = sub.get("arguments").and_then(Value::as_object) else {
-        return false;
-    };
-    if args.len() != 2 {
-        return false;
-    }
-    let repo_match = args.get("repo").and_then(Value::as_str) == Some(target.repo.as_str());
-    let number_match = args.get("number").and_then(Value::as_u64) == Some(target.number);
-    repo_match && number_match
-}
-
-fn check_feed_compatibility(sub: &Value, spec: &FollowPrFeedSpec) -> Result<()> {
-    let delivery = sub
-        .get("delivery_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if delivery != "poll" {
-        bail!(
-            "existing '{}' subscription '{}' has conflicting delivery_mode '{}' (expected 'poll')",
-            spec.event_name,
-            sub.get("binding_id").and_then(Value::as_str).unwrap_or("-"),
-            delivery
-        );
-    }
-    let policy = sub
-        .get("notify_policy")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if policy != "coalesced" {
-        bail!(
-            "existing '{}' subscription '{}' has conflicting notify_policy '{}' (expected 'coalesced')",
-            spec.event_name,
-            sub.get("binding_id").and_then(Value::as_str).unwrap_or("-"),
-            policy
-        );
-    }
-    if sub.get("retire_on_terminal").and_then(Value::as_bool) != Some(true) {
-        bail!(
-            "existing '{}' subscription '{}' has conflicting retire_on_terminal (expected true)",
-            spec.event_name,
-            sub.get("binding_id").and_then(Value::as_str).unwrap_or("-")
-        );
-    }
-    if sub.get("filters").is_some_and(|v| !v.is_null()) {
-        bail!(
-            "existing '{}' subscription '{}' defines custom filters that conflict with follow-pr defaults",
-            spec.event_name,
-            sub.get("binding_id").and_then(Value::as_str).unwrap_or("-")
-        );
-    }
-    if let Some(expected_quiet) = spec.quiet_window_ms {
-        if sub.get("quiet_window_ms").and_then(Value::as_u64) != Some(expected_quiet) {
-            bail!(
-                "existing '{}' subscription '{}' has conflicting quiet_window_ms (expected {})",
-                spec.event_name,
-                sub.get("binding_id").and_then(Value::as_str).unwrap_or("-"),
-                expected_quiet
-            );
-        }
-    }
-    if let Some(expected_hold) = spec.max_hold_ms {
-        if sub.get("max_hold_ms").and_then(Value::as_u64) != Some(expected_hold) {
-            bail!(
-                "existing '{}' subscription '{}' has conflicting max_hold_ms (expected {})",
-                spec.event_name,
-                sub.get("binding_id").and_then(Value::as_str).unwrap_or("-"),
-                expected_hold
-            );
-        }
-    }
-    Ok(())
-}
-
 async fn follow_pr(
     client: &LocalClient,
     agent_id: &str,
@@ -800,173 +710,7 @@ async fn follow_pr(
         }
     };
 
-    // 2. Inspect existing subscriptions and validate conflicts BEFORE any mutation.
-    let existing_resp: Value = client
-        .get_control_json(&format!("{inbox_path}/subscriptions"))
-        .await?;
-    let existing_items = existing_resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut plans: Vec<(&FollowPrFeedSpec, ExistingFeedPlan)> =
-        Vec::with_capacity(FOLLOW_PR_FEEDS.len());
-    for spec in &FOLLOW_PR_FEEDS {
-        let matching: Vec<&Value> = existing_items
-            .iter()
-            .filter(|sub| subscription_matches_pr(sub, &connector_id, spec.event_name, &target))
-            .collect();
-        if matching.len() > 1 {
-            bail!(
-                "multiple existing '{}' subscriptions found for {}#{} on connector '{}'; resolve manually via `holon inbox sub list`",
-                spec.event_name,
-                target.repo,
-                target.number,
-                connector_id
-            );
-        }
-        let plan = if let Some(sub) = matching.first() {
-            let status = sub.get("status").and_then(Value::as_str).unwrap_or("");
-            let binding_id = sub
-                .get("binding_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            match status {
-                "active" | "opening" => {
-                    check_feed_compatibility(sub, spec)?;
-                    ExistingFeedPlan::Reuse {
-                        binding_id,
-                        status: status.to_owned(),
-                    }
-                }
-                "degraded" => {
-                    check_feed_compatibility(sub, spec)?;
-                    ExistingFeedPlan::Resume
-                }
-                _ => ExistingFeedPlan::Resume,
-            }
-        } else {
-            ExistingFeedPlan::Create
-        };
-        plans.push((spec, plan));
-    }
-
-    // 3. Apply missing/resumed narrow subscriptions; roll back newly created items on partial failure.
-    let mut created_in_this_call: Vec<String> = Vec::new();
-    let mut results: Vec<Value> = Vec::with_capacity(FOLLOW_PR_FEEDS.len());
-
-    for (spec, plan) in plans {
-        match plan {
-            ExistingFeedPlan::Reuse { binding_id, status } => {
-                results.push(json!({
-                    "event_name": spec.event_name,
-                    "binding_id": binding_id,
-                    "status": status,
-                    "action": "reused",
-                }));
-            }
-            ExistingFeedPlan::Create | ExistingFeedPlan::Resume => {
-                let mut body = json!({
-                    "event_name": spec.event_name,
-                    "connector_id": connector_id,
-                    "arguments": {
-                        "repo": target.repo,
-                        "number": target.number,
-                    },
-                    "delivery": "poll",
-                    "policy": "coalesced",
-                    "retire_on_terminal": true,
-                });
-                if let Some(quiet_window_ms) = spec.quiet_window_ms {
-                    body["quiet_window_ms"] = json!(quiet_window_ms);
-                }
-                if let Some(max_hold_ms) = spec.max_hold_ms {
-                    body["max_hold_ms"] = json!(max_hold_ms);
-                }
-                match client
-                    .post_control_json::<_, Value>(&format!("{inbox_path}/subscriptions"), &body)
-                    .await
-                {
-                    Ok(added) => {
-                        let binding_id = added
-                            .get("binding_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let status = added
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("opening")
-                            .to_owned();
-                        let created = added
-                            .get("created")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(matches!(plan, ExistingFeedPlan::Create));
-                        if created && !binding_id.is_empty() {
-                            created_in_this_call.push(binding_id.clone());
-                        }
-                        let action = if created { "created" } else { "resumed" };
-                        results.push(json!({
-                            "event_name": spec.event_name,
-                            "binding_id": binding_id,
-                            "status": status,
-                            "action": action,
-                        }));
-                    }
-                    Err(err) => {
-                        let mut rollback_failures = Vec::new();
-                        for created_id in &created_in_this_call {
-                            let mut del_url = Url::parse("http://localhost")?;
-                            del_url
-                                .path_segments_mut()
-                                .map_err(|_| anyhow!("failed to construct rollback path"))?
-                                .extend([
-                                    "control",
-                                    "agents",
-                                    agent_id,
-                                    "inbox",
-                                    "subscriptions",
-                                    created_id,
-                                ]);
-                            if let Err(rollback_err) = client
-                                .delete_control_json::<_, Value>(del_url.path(), &json!({}))
-                                .await
-                            {
-                                rollback_failures.push(format!("{created_id}: {rollback_err}"));
-                            }
-                        }
-                        if rollback_failures.is_empty() && !created_in_this_call.is_empty() {
-                            bail!(
-                                "failed to subscribe to '{}' for {}#{}: {err} (rolled back newly created subscription(s): {:?})",
-                                spec.event_name,
-                                target.repo,
-                                target.number,
-                                created_in_this_call
-                            );
-                        } else if !rollback_failures.is_empty() {
-                            bail!(
-                                "failed to subscribe to '{}' for {}#{}: {err} (rollback also encountered errors: {:?})",
-                                spec.event_name,
-                                target.repo,
-                                target.number,
-                                rollback_failures
-                            );
-                        } else {
-                            bail!(
-                                "failed to subscribe to '{}' for {}#{}: {err}",
-                                spec.event_name,
-                                target.repo,
-                                target.number
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    let results = follow::legacy_pr(client, agent_id, inbox_path, &connector_id, &target).await?;
     Ok(json!({
         "ok": true,
         "agent_id": agent_id,
