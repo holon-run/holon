@@ -52,23 +52,26 @@ fn extra_history_requires_every_flag_and_complete_prefix_before_ddl() -> Result<
     let mut db = Connection::open_in_memory()?;
     seed(&db, 154)?;
     migrate(&mut db, |_, _| Ok(()))?;
-    db.execute_batch(
+    let v1 = max_known_migration_version() + 1;
+    let v2 = v1 + 1;
+    db.execute_batch(&format!(
         "DROP TABLE schema_migration_baselines;
-        INSERT INTO schema_migrations VALUES(156,'one','at',1),(157,'two','at',1)",
-    )?;
+        INSERT INTO schema_migrations VALUES({v1},'one','at',1),({v2},'two','at',1)"
+    ))?;
     let before = changes(&db);
     migrate(&mut db, |_, _| unreachable!())?;
     assert_eq!(changes(&db), before);
-    for edit in [
-        "UPDATE schema_migrations SET backward_compatible=0 WHERE version=156",
-        "UPDATE schema_migrations SET backward_compatible=2 WHERE version=157",
-        "UPDATE schema_migrations SET backward_compatible='bad' WHERE version=156",
-        "UPDATE schema_migrations SET backward_compatible=1 WHERE version=153",
-        "UPDATE schema_migrations SET name='wrong' WHERE version=1",
-        "DELETE FROM schema_migrations WHERE version=92",
-        "DELETE FROM schema_migrations WHERE version=156",
-        "ALTER TABLE schema_migrations DROP COLUMN backward_compatible",
-    ] {
+    let edits = [
+        format!("UPDATE schema_migrations SET backward_compatible=0 WHERE version={v1}"),
+        format!("UPDATE schema_migrations SET backward_compatible=2 WHERE version={v2}"),
+        format!("UPDATE schema_migrations SET backward_compatible='bad' WHERE version={v1}"),
+        "UPDATE schema_migrations SET backward_compatible=1 WHERE version=153".to_string(),
+        "UPDATE schema_migrations SET name='wrong' WHERE version=1".to_string(),
+        "DELETE FROM schema_migrations WHERE version=92".to_string(),
+        format!("DELETE FROM schema_migrations WHERE version={v1}"),
+        "ALTER TABLE schema_migrations DROP COLUMN backward_compatible".to_string(),
+    ];
+    for edit in &edits {
         db.execute_batch("SAVEPOINT edit")?;
         db.execute_batch(edit)?;
         let before = changes(&db);
@@ -80,6 +83,80 @@ fn extra_history_requires_every_flag_and_complete_prefix_before_ddl() -> Result<
         )?);
         db.execute_batch("ROLLBACK TO edit; RELEASE edit")?;
     }
+    Ok(())
+}
+
+#[test]
+fn v155_to_v156_agent_states_index_skips_backup_and_supports_bidirectional_writes() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE agent_states (
+            agent_id TEXT PRIMARY KEY,
+            active_workspace_id TEXT,
+            current_run_id TEXT,
+            payload_json TEXT NOT NULL
+        );
+        INSERT INTO agent_states VALUES
+            ('retired_subagent', NULL, NULL, '{\"id\":\"retired_subagent\",\"status\":\"stopped\"}'),
+            ('active_main', 'ws_a', NULL, '{\"id\":\"active_main\",\"active_workspace_entry\":{\"workspace_id\":\"ws_a\"}}');",
+    )?;
+    seed(&db, 154)?;
+    let step_155 = MIGRATIONS
+        .iter()
+        .find(|m| m.version == MIGRATION_COMPATIBILITY_VERSION)
+        .unwrap();
+    apply_migration(&mut db, step_155, |_, _| Ok(()))?;
+
+    let plan = inspect_upgrade(&db)?;
+    assert_eq!(plan.current, 155);
+    assert!(
+        !plan.verified_backup,
+        "v155 -> v156 additive partial index upgrade must skip verified full-DB backup"
+    );
+    assert_eq!(plan.reason, "reviewed compatible range");
+
+    migrate(&mut db, |_, _| Ok(()))?;
+    let flag: i64 = db.query_row(
+        "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
+        [WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION],
+        |row| row.get(0),
+    )?;
+    assert_eq!(flag, 1);
+
+    // A v155 binary inspecting a v156 database accepts the extra compatible history
+    // and keeps `idx_agent_states_workspace_usage_candidates` coherent across writes.
+    assert!(check_history(
+        &db,
+        WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION,
+        MIGRATION_COMPATIBILITY_VERSION,
+    )?);
+    db.execute_batch(
+        "INSERT INTO agent_states VALUES
+            ('v155_writer_idle', NULL, NULL, '{\"id\":\"v155_writer_idle\"}'),
+            ('v155_writer_run', NULL, 'run_1', '{\"id\":\"v155_writer_run\",\"current_run_id\":\"run_1\"}'),
+            ('v155_writer_corrupt', NULL, NULL, '{corrupt');",
+    )?;
+
+    let indexed_ids: Vec<String> = db
+        .prepare(
+            "SELECT agent_id
+             FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
+             WHERE CASE
+               WHEN json_valid(payload_json) THEN
+                 json_type(payload_json) != 'object'
+                 OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                 OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                 OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+               ELSE 1
+             END
+             ORDER BY agent_id ASC",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        indexed_ids,
+        vec!["active_main", "v155_writer_corrupt", "v155_writer_run"]
+    );
     Ok(())
 }
 

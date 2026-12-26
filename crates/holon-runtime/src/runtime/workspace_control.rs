@@ -1217,16 +1217,21 @@ impl RuntimeHandle {
                     queried_roots.push(key);
                 }
             }
-            let mut usage_views = Vec::<WorkspaceRootUsageView>::with_capacity(queried_roots.len());
-            for (workspace_id, execution_root_id) in queried_roots {
-                let query = super::workspace::WorkspaceUsageQuery::for_workspace(&workspace_id)
-                    .with_execution_root(&execution_root_id);
-                let display = super::workspace::query_workspace_usage(
-                    &self.inner.runtime_db,
-                    &query,
-                    &live_executions,
-                )?
-                .project_for_display(&policy);
+            let queries: Vec<super::workspace::WorkspaceUsageQuery> = queried_roots
+                .into_iter()
+                .map(|(workspace_id, execution_root_id)| {
+                    super::workspace::WorkspaceUsageQuery::for_workspace(workspace_id)
+                        .with_execution_root(execution_root_id)
+                })
+                .collect();
+            let raw_views = super::workspace::query_workspace_usage_batch(
+                &self.inner.runtime_db,
+                &queries,
+                &live_executions,
+            )?;
+            let mut usage_views = Vec::<WorkspaceRootUsageView>::with_capacity(raw_views.len());
+            for view in raw_views {
+                let display = view.project_for_display(&policy);
                 usage_views.push(super::workspace::display_usage_to_wire(display));
             }
             usage_views.sort_by(|left, right| {

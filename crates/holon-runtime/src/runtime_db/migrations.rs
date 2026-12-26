@@ -188,7 +188,8 @@ pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) 
         DROP TABLE IF EXISTS queue_injection_requests;
         DROP INDEX IF EXISTS idx_tool_executions_pending_candidates;
         DROP INDEX IF EXISTS idx_tasks_nonterminal;
-        DROP INDEX IF EXISTS idx_turn_records_nonterminal;",
+        DROP INDEX IF EXISTS idx_turn_records_nonterminal;
+        DROP INDEX IF EXISTS idx_agent_states_workspace_usage_candidates;",
     )?;
     Ok(())
 }

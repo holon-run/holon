@@ -4,6 +4,7 @@ use super::{
     history, max_known_migration_version, table_exists_tx_on_connection, Migration, MIGRATIONS,
     MIGRATION_COMPATIBILITY_VERSION, QUEUE_INJECTION_REQUESTS, QUEUE_INJECTION_REQUESTS_NAME,
     QUEUE_INJECTION_REQUESTS_VERSION, STORAGE_DOMAINS_RETIREMENT_VERSION,
+    WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME, WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION,
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -18,6 +19,9 @@ impl Migration {
             (
                 QUEUE_INJECTION_REQUESTS_VERSION,
                 QUEUE_INJECTION_REQUESTS_NAME
+            ) | (
+                WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION,
+                WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME
             )
         )
     }

@@ -1054,6 +1054,12 @@ fn workspace_usage_queries_use_active_partial_indexes_without_historical_table_s
 
     for (label, sql, expected_index, table_name) in [
         (
+            "active_or_invalid_agent_states",
+            usage::ACTIVE_OR_INVALID_AGENT_STATES_SQL,
+            "idx_agent_states_workspace_usage_candidates",
+            "agent_states",
+        ),
+        (
             "pending_or_invalid_tool_executions",
             usage::PENDING_OR_INVALID_TOOL_EXECUTIONS_SQL,
             "idx_tool_executions_pending_candidates",
@@ -1102,6 +1108,304 @@ fn workspace_usage_queries_use_active_partial_indexes_without_historical_table_s
                 .any(|detail| detail.contains("USE TEMP B-TREE")),
             "{label} must satisfy ORDER BY directly from index without a temp B-tree sort, got plan: {plan:?}"
         );
+
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while rows.next().unwrap().is_some() {}
+        drop(rows);
+        assert_eq!(
+            stmt.get_status(rusqlite::StatementStatus::FullscanStep),
+            0,
+            "{label} must execute with 0 SQLite fullscan steps"
+        );
+    }
+}
+
+#[test]
+fn query_workspace_usage_batch_and_agent_states_index_decouple_from_retired_subagents_and_preserve_multi_root_semantics(
+) {
+    let fx = UsageFixture::new();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+
+    // Register 200 non-removed worktree roots in `fx.ws_a`.
+    let mut scale_roots = Vec::with_capacity(200);
+    for idx in 0..200usize {
+        let root_id = format!("wt_scale_{idx:03}");
+        let path = fx._home.path().join(format!("repo-a-scale-wt-{idx:03}"));
+        let entry = make_worktree_root(
+            &fx.ws_a,
+            &root_id,
+            &path,
+            &format!("gen_scale_{idx:03}"),
+            now,
+        );
+        fx.db.execution_root_entries().upsert(&entry).unwrap();
+        scale_roots.push(entry);
+    }
+
+    // Bulk-seed 5,000 retired/stopped subagents in `agent_states` and
+    // `agent_identities` (half passively attached to `fx.ws_a` with multi-KB
+    // payloads, half detached; none with active_workspace_entry,
+    // worktree_session, or current_run_id).
+    let padded_note = "m".repeat(1536);
+    fx.db
+        .transaction(|tx| {
+            let mut insert_identity = tx.prepare(
+                "INSERT INTO agent_identities (
+                    agent_id, kind, visibility, status, created_at, updated_at, payload_json
+                 ) VALUES (?1, 'child', 'private', 'deleted', ?2, ?2, ?3)",
+            )?;
+            let mut insert_state = tx.prepare(
+                "INSERT INTO agent_states (
+                    agent_id, status, current_run_id, active_workspace_id, updated_at, payload_json
+                 ) VALUES (?1, 'stopped', NULL, NULL, ?2, ?3)",
+            )?;
+            for idx in 0..5_000usize {
+                let sub_id = format!("subagent_retired_{idx:05}");
+                let mut ident = AgentIdentityRecord::new(
+                    sub_id.clone(),
+                    AgentKind::Child,
+                    AgentVisibility::Private,
+                    AgentOwnership::ParentSupervised,
+                    AgentProfilePreset::PrivateChild,
+                    None,
+                    Some("parent-main".into()),
+                );
+                ident.incarnation = 1;
+                ident.status = AgentRegistryStatus::Deleted;
+                insert_identity.execute(params![
+                    &sub_id,
+                    &now_str,
+                    serde_json::to_string(&ident)?,
+                ])?;
+
+                let mut state = AgentState::new(sub_id.clone());
+                state.status = AgentStatus::Stopped;
+                state.last_wake_reason = Some(padded_note.clone());
+                if idx % 2 == 0 {
+                    state.attached_workspaces =
+                        vec![agent_home_workspace_id(&sub_id), fx.ws_a.clone()];
+                }
+                insert_state
+                    .execute(params![&sub_id, &now_str, serde_json::to_string(&state)?,])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Prove at the SQLite index level that 0 of the 5,000 retired subagents
+    // enter `idx_agent_states_workspace_usage_candidates`.
+    {
+        let conn = fx.db.connection().unwrap();
+        let indexed_count: i64 = conn
+            .query_row(
+                "SELECT count(*)
+                 FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
+                 WHERE CASE
+                   WHEN json_valid(payload_json) THEN
+                     json_type(payload_json) != 'object'
+                     OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                     OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                     OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                   ELSE 1
+                 END",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            indexed_count, 0,
+            "retired/stopped subagent rows without active selection, worktree session, or open run must not populate idx_agent_states_workspace_usage_candidates"
+        );
+    }
+
+    let queries: Vec<WorkspaceUsageQuery> = scale_roots
+        .iter()
+        .map(|root| {
+            WorkspaceUsageQuery::for_workspace(&fx.ws_a)
+                .with_execution_root(&root.execution_root_id)
+        })
+        .collect();
+
+    // Warm once, then benchmark evaluating all 200 roots in one batch against
+    // 5,000 retired subagent rows.
+    let _ = usage::query_workspace_usage_batch(&fx.db, &queries, &[]).unwrap();
+    let start = std::time::Instant::now();
+    let empty_batch = usage::query_workspace_usage_batch(&fx.db, &queries, &[]).unwrap();
+    let elapsed = start.elapsed();
+    println!(
+        "query_workspace_usage_batch(200 roots x 5,000 retired subagents) elapsed={elapsed:?}"
+    );
+    assert_eq!(empty_batch.len(), 200);
+    assert!(
+        empty_batch.iter().all(WorkspaceUsageView::is_proven_unused),
+        "all 200 unused roots must be proven unused"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "batched 200-root usage query must stay millisecond-scale across 5k retired subagents, took {elapsed:?}"
+    );
+
+    // Seed mixed active and edge-case state across roots, including passively
+    // attached agents omitted from `idx_agent_states_workspace_usage_candidates`
+    // that hold open executions:
+    for agent_id in ["alice", "bob", "passive-turn-holder", "passive-tool-holder"] {
+        fx.upsert_identity(
+            agent_id,
+            1,
+            AgentVisibility::Public,
+            AgentRegistryStatus::Active,
+        );
+    }
+
+    // 1) `alice` holds an ActiveSelection (ExclusiveWrite) on `wt_scale_003`.
+    let mut alice_state = AgentState::new("alice");
+    alice_state.attached_workspaces = vec![agent_home_workspace_id("alice"), fx.ws_a.clone()];
+    alice_state.active_workspace_entry =
+        Some(fx.active_entry(&scale_roots[3], WorkspaceAccessMode::ExclusiveWrite));
+    fx.upsert_state(&alice_state);
+
+    // 2) `bob` holds a running task on `wt_scale_017`.
+    fx.upsert_task(
+        "task_bob_scale_017",
+        "bob",
+        Some(1),
+        TaskStatus::Running,
+        TaskKind::CommandTask,
+        json!({
+            "workspace_id": fx.ws_a,
+            "execution_root_id": scale_roots[17].execution_root_id,
+            "root_generation": "gen_scale_017",
+        }),
+    );
+
+    // 3) `passive-tool-holder` is passively attached (not in partial index) and
+    //    owns a `status = "pending"` tool execution targeting `wt_scale_042`.
+    let mut passive_tool_state = AgentState::new("passive-tool-holder");
+    passive_tool_state.status = AgentStatus::Stopped;
+    passive_tool_state.attached_workspaces = vec![
+        agent_home_workspace_id("passive-tool-holder"),
+        fx.ws_a.clone(),
+    ];
+    fx.upsert_state(&passive_tool_state);
+    let pending_tool_payload = json!({
+        "tool": "run_command",
+        "status": "pending",
+        "input": { "workdir": scale_roots[42].filesystem_path },
+    })
+    .to_string();
+    fx.db
+        .connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO tool_executions (
+                evidence_id, agent_id, turn_id, identity_incarnation,
+                input_evidence_revision, created_at, kind, payload_json
+             ) VALUES ('ev_scale_042', 'passive-tool-holder', 'turn_t', 1, 1, ?1, 'command_execution', ?2)",
+            params![&now_str, &pending_tool_payload],
+        )
+        .unwrap();
+
+    // 4) Live execution observation (`ExitUnknown`) on `wt_scale_099`.
+    let live = vec![WorkspaceExecutionObservation {
+        execution_id: "exec_live_099".into(),
+        holder_agent_id: "alice".into(),
+        holder_incarnation: Some(1),
+        workspace_id: Some(fx.ws_a.clone()),
+        execution_root_id: Some(scale_roots[99].execution_root_id.clone()),
+        root_generation: Some("gen_scale_099".into()),
+        execution_root_path: Some(scale_roots[99].filesystem_path.clone()),
+        intent: Some(WorkspaceUsageIntent::Write),
+        state: WorkspaceExecutionState::ExitUnknown,
+    }];
+
+    // Batch results across all 200 roots must match single-root queries 1:1.
+    let mixed_batch = usage::query_workspace_usage_batch(&fx.db, &queries, &live).unwrap();
+    assert_eq!(mixed_batch.len(), queries.len());
+    assert_eq!(mixed_batch[3].holders.len(), 1);
+    assert_eq!(mixed_batch[17].holders.len(), 1);
+    assert_eq!(mixed_batch[42].holders.len(), 1);
+    assert_eq!(mixed_batch[99].holders.len(), 1);
+    assert_eq!(
+        mixed_batch[99].completeness,
+        WorkspaceUsageCompleteness::Incomplete
+    );
+    assert!(mixed_batch[0].is_proven_unused());
+    for (idx, query) in queries.iter().enumerate() {
+        let single = query_workspace_usage(&fx.db, query, &live).unwrap();
+        assert_eq!(
+            mixed_batch[idx],
+            single,
+            "batch usage view at index {idx} ({}) must match single-root query exactly",
+            query.execution_root_id.as_deref().unwrap_or("<workspace>")
+        );
+    }
+
+    // 5) `passive-turn-holder` (passively attached, omitted from partial index)
+    //    owns a non-terminal `turn_records` row -> PK fallback must correlate
+    //    its passive attachment and report `ExecutionAssociationUnknown`.
+    let mut passive_turn_state = AgentState::new("passive-turn-holder");
+    passive_turn_state.status = AgentStatus::Stopped;
+    passive_turn_state.attached_workspaces = vec![
+        agent_home_workspace_id("passive-turn-holder"),
+        fx.ws_a.clone(),
+    ];
+    fx.upsert_state(&passive_turn_state);
+    fx.db
+        .connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO turn_records (
+                turn_id, turn_index, agent_id, identity_incarnation,
+                input_evidence_revision, terminal_kind, created_at, payload_json
+             ) VALUES ('turn_passive_open', 0, 'passive-turn-holder', 1, 1, NULL, ?1, '{}')",
+            params![&now_str],
+        )
+        .unwrap();
+
+    let with_passive_turn =
+        usage::query_workspace_usage_batch(&fx.db, &queries[..4], &live).unwrap();
+    for (idx, view) in with_passive_turn.iter().enumerate() {
+        assert_eq!(view.completeness, WorkspaceUsageCompleteness::Incomplete);
+        assert!(view.uncertainties.iter().any(|u| matches!(
+            u,
+            WorkspaceUsageUncertainty::ExecutionAssociationUnknown {
+                execution_id,
+                source: WorkspaceExecutionSource::DurableTurn,
+                holder_agent_id,
+                ..
+            } if execution_id == "turn_passive_open" && holder_agent_id == "passive-turn-holder"
+        )));
+        assert_eq!(
+            *view,
+            query_workspace_usage(&fx.db, &queries[idx], &live).unwrap()
+        );
+    }
+
+    // 6) Corrupt `agent_states.payload_json` enters the partial index via `ELSE 1`
+    //    and fails closed with `MalformedEvidence`.
+    fx.db
+        .connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO agent_states (
+                agent_id, status, current_run_id, active_workspace_id, updated_at, payload_json
+             ) VALUES ('corrupt-agent-state', 'idle', NULL, NULL, ?1, '{broken-state')",
+            params![&now_str],
+        )
+        .unwrap();
+    let corrupt_batch = usage::query_workspace_usage_batch(&fx.db, &queries[..2], &[]).unwrap();
+    for view in &corrupt_batch {
+        assert_eq!(view.completeness, WorkspaceUsageCompleteness::Incomplete);
+        assert!(view.uncertainties.iter().any(|u| matches!(
+            u,
+            WorkspaceUsageUncertainty::MalformedEvidence {
+                source,
+                record_id,
+                ..
+            } if source == "agent_states" && record_id == "corrupt-agent-state"
+        )));
     }
 }
 

@@ -480,3 +480,95 @@ fn workspace_usage_active_reference_indexes_supports_sparse_schemas_and_corrupt_
 
     Ok(())
 }
+
+#[test]
+fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agent_states_history(
+) -> Result<()> {
+    let compat_migration = MIGRATIONS
+        .iter()
+        .find(|row| row.version == 155)
+        .expect("migration_compatibility_declarations migration registered");
+    let migration = MIGRATIONS
+        .iter()
+        .find(|row| {
+            row.name == holon_storage::migrations::WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME
+        })
+        .expect("workspace_usage_agent_states_indexes migration registered");
+
+    // 1. Sparse schema without agent_states is an idempotent no-op.
+    let mut sparse = Connection::open_in_memory()?;
+    ensure_migration_table(&sparse)?;
+    apply_migration(&mut sparse, compat_migration, |_, _| Ok(()))?;
+    for _ in 0..2 {
+        apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
+    }
+    assert_eq!(
+        sparse.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_agent_states_workspace_usage_candidates'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
+    );
+
+    // 2. Minimal 2-column agent_states schema with retired, active, session, run,
+    //    non-object, and corrupt JSON rows migrates idempotently and filters cleanly.
+    let mut conn = Connection::open_in_memory()?;
+    ensure_migration_table(&conn)?;
+    apply_migration(&mut conn, compat_migration, |_, _| Ok(()))?;
+    conn.execute_batch(
+        "CREATE TABLE agent_states (
+            agent_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );
+        INSERT INTO agent_states VALUES
+            ('subagent_retired_1', '{\"id\":\"subagent_retired_1\",\"status\":\"stopped\",\"attached_workspaces\":[\"ws_a\"]}'),
+            ('subagent_retired_2', '{\"id\":\"subagent_retired_2\",\"active_workspace_entry\":null,\"worktree_session\":null,\"current_run_id\":null}'),
+            ('agent_active', '{\"id\":\"agent_active\",\"active_workspace_entry\":{\"workspace_id\":\"ws_a\"}}'),
+            ('agent_legacy_wt', '{\"id\":\"agent_legacy_wt\",\"worktree_session\":{\"worktree_path\":\"/tmp/wt\"}}'),
+            ('agent_open_run', '{\"id\":\"agent_open_run\",\"current_run_id\":\"run_42\"}'),
+            ('agent_non_object', '[]'),
+            ('agent_corrupt_pre', '{not-json');",
+    )?;
+
+    for _ in 0..2 {
+        apply_migration(&mut conn, migration, |_, _| Ok(()))?;
+    }
+
+    // Corrupt updates/inserts remain writable after index creation.
+    conn.execute(
+        "INSERT INTO agent_states VALUES ('agent_corrupt_post', ']broken')",
+        [],
+    )?;
+
+    let matched_ids: Vec<String> = conn
+        .prepare(
+            "SELECT agent_id
+             FROM agent_states INDEXED BY idx_agent_states_workspace_usage_candidates
+             WHERE CASE
+               WHEN json_valid(payload_json) THEN
+                 json_type(payload_json) != 'object'
+                 OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                 OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                 OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+               ELSE 1
+             END
+             ORDER BY agent_id ASC",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        matched_ids,
+        vec![
+            "agent_active",
+            "agent_corrupt_post",
+            "agent_corrupt_pre",
+            "agent_legacy_wt",
+            "agent_non_object",
+            "agent_open_run",
+        ],
+        "partial index must include active, legacy-session, open-run, and malformed rows while excluding retired/idle subagents"
+    );
+
+    Ok(())
+}

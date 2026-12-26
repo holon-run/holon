@@ -5389,6 +5389,11 @@ ALTER TABLE provider_quota_incidents
         name: "migration_backward_compatibility",
         sql: "ALTER TABLE schema_migrations ADD COLUMN backward_compatible INTEGER NOT NULL DEFAULT 0",
     },
+    Migration {
+        version: WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION,
+        name: WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5409,6 +5414,8 @@ pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_VERSION: i64 = 154;
 const MIGRATION_COMPATIBILITY_VERSION: i64 = 155;
 pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME: &str =
     "workspace_usage_active_reference_indexes";
+pub const WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION: i64 = 156;
+pub const WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME: &str = "workspace_usage_agent_states_indexes";
 
 /// Durable safe-point injection requests for the pending-queue management
 /// API (#5859). A request is an ordering hint only: delivery still goes
@@ -6589,6 +6596,9 @@ fn apply_migration_transaction(
     if migration.name == WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME {
         migrate_workspace_usage_active_reference_indexes(transaction)?;
     }
+    if migration.name == WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME {
+        migrate_workspace_usage_agent_states_indexes(transaction)?;
+    }
     if migration.version >= MIGRATION_COMPATIBILITY_VERSION {
         transaction.execute(
             "INSERT INTO schema_migrations (version, name, applied_at, backward_compatible)
@@ -7055,6 +7065,30 @@ fn migrate_workspace_usage_active_reference_indexes(transaction: &Transaction<'_
             "CREATE INDEX IF NOT EXISTS idx_turn_records_nonterminal
              ON turn_records(turn_id)
              WHERE terminal_kind IS NULL;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Additive partial index for active or malformed `agent_states` rows (#5956).
+///
+/// Excludes retired/deleted/stopped `agent_states` rows that have valid JSON
+/// object payloads and no active workspace selection, legacy worktree session,
+/// or active `current_run_id`, while keeping corrupt or non-object payloads
+/// writable and visible to fail-closed `MalformedEvidence` checks.
+fn migrate_workspace_usage_agent_states_indexes(transaction: &Transaction<'_>) -> Result<()> {
+    if table_exists_tx(transaction, "agent_states")? {
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_agent_states_workspace_usage_candidates
+             ON agent_states(agent_id)
+             WHERE CASE
+               WHEN json_valid(payload_json) THEN
+                 json_type(payload_json) != 'object'
+                 OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
+                 OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
+                 OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+               ELSE 1
+             END;",
         )?;
     }
     Ok(())
