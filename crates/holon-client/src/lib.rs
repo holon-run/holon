@@ -821,7 +821,7 @@ impl LocalClient {
     ) -> Result<crate::wire::RuntimeCredentialMutationResponse> {
         let path = encode_runtime_credential_path(profile)?;
         let response: crate::wire::RuntimeCredentialMutationResponse = self
-            .delete_control_json(&path, &serde_json::json!({}))
+            .delete_control(&path)
             .await
             .map_err(annotate_ambiguous_credential_mutation)?;
         anyhow::ensure!(
@@ -2423,6 +2423,19 @@ impl LocalClient {
             .with_context(|| format!("failed to decode response body for DELETE {}", path))
     }
 
+    /// Send a body-less control-plane `DELETE`.
+    ///
+    /// Routes that take no payload must use this instead of sending a JSON
+    /// body the handler never reads: unread request bytes make a closing
+    /// unix-socket connection fail with `ECONNRESET` on the client side even
+    /// though the request was already applied.
+    pub async fn delete_control<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let path = api_path(path);
+        let body = self.send(RequestSpec::delete(&path), true).await?;
+        serde_json::from_slice(&body)
+            .with_context(|| format!("failed to decode response body for DELETE {}", path))
+    }
+
     pub async fn put_control_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -2958,6 +2971,14 @@ impl RequestSpec {
             path: path.to_string(),
             body: Some(serde_json::to_vec(payload)?),
         })
+    }
+
+    fn delete(path: &str) -> Self {
+        Self {
+            method: HttpMethod::Delete,
+            path: path.to_string(),
+            body: None,
+        }
     }
 
     fn patch_json<B: Serialize>(path: &str, payload: &B) -> Result<Self> {

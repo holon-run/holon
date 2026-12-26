@@ -465,3 +465,64 @@ async fn local_client_unix_event_stream_success_reads_chunked_events() -> Result
     assert_eq!(event["id"], "m1");
     Ok(())
 }
+
+#[cfg(unix)]
+/// A body-less `DELETE` must not leave bytes that a handler skipping the body
+/// would never read.
+#[tokio::test]
+async fn delete_control_sends_no_request_body_over_unix() -> Result<()> {
+    let socket_dir = tempdir()?;
+    let listener = UnixListener::bind(socket_dir.path().join("holon.sock"))?;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let body = "{\"ok\":true}";
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        // Bytes after the head would be an unwanted request body.
+        let mut extra = [0_u8; 16];
+        let trailing =
+            tokio::time::timeout(Duration::from_millis(200), stream.read(&mut extra)).await;
+        Ok::<_, std::io::Error>((request, trailing))
+    });
+
+    let response: serde_json::Value = LocalClient::new(unix_event_stream_config(&socket_dir)?)?
+        .delete_control("/control/agents/default/inbox/subscriptions/mcp:abc123")
+        .await?;
+    assert_eq!(response, serde_json::json!({"ok": true}));
+    let (request, trailing) = server.await??;
+    let request = String::from_utf8(request)?;
+    let (head, body) = request
+        .split_once("\r\n\r\n")
+        .expect("request head terminator");
+    assert!(
+        head.starts_with(
+            "DELETE /api/control/agents/default/inbox/subscriptions/mcp:abc123 HTTP/1.1\r\n"
+        ),
+        "{head}"
+    );
+    // A zero length is a framing header; no body bytes follow the head.
+    assert!(head.ends_with("\r\nContent-Length: 0"), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("content-type"),
+        "{head}"
+    );
+    assert!(body.is_empty(), "{body:?}");
+    assert!(trailing.is_err(), "unexpected request body bytes");
+    Ok(())
+}

@@ -330,7 +330,15 @@ pub(super) async fn handle(client: LocalClient, json: bool, command: InboxComman
             url.path_segments_mut()
                 .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
                 .extend(["subscriptions", &binding_id]);
-            client.delete_control_json(url.path(), &json!({})).await?
+            let binding_path = url.path().to_string();
+            client
+                .delete_control(&binding_path)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "inbox subscription removal outcome is unconfirmed; the revoke may already be committed, check with `holon inbox sub status {binding_id}` or `holon inbox sub list` before retrying"
+                    ))
+                })?
         }
     };
 
