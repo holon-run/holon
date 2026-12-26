@@ -17,6 +17,96 @@ fn harness_env(names: &[&str]) -> HarnessEnv {
     )
 }
 
+#[tokio::test]
+async fn tier_suffix_requires_an_exact_base_and_preserves_verbatim_choices() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut lines = BufReader::new(server_read).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let result = match req["method"].as_str().unwrap() {
+                "initialize" => json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                "session/set_config_option" => {
+                    sent.send(req["params"]["value"].clone()).unwrap();
+                    let current = if req["params"]["sessionId"] == "verbatim" {
+                        "gemini-4-carbon-high"
+                    } else {
+                        "gemini-4-carbon"
+                    };
+                    let mut options = vec![json!({
+                        "id": "model", "type": "select", "currentValue": current
+                    })];
+                    if req["params"]["sessionId"] != "no-thinking" {
+                        options.push(
+                            json!({"id": "tier", "category": "thought_level", "type": "select"}),
+                        );
+                    }
+                    json!({"configOptions": options})
+                }
+                _ => continue,
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+            server_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let (read, write) = tokio::io::split(client_io);
+    let client = AcpClient::from_split(read, write, Arc::new(DenyAllHandler));
+    client
+        .initialize(InitializeParams::new(Default::default()))
+        .await
+        .unwrap();
+
+    let base = "gemini-4-carbon";
+    let high = "gemini-4-carbon-high";
+    for (id, requested, advertised, wire, confirmed) in [
+        ("base", high, vec![base], base, true),
+        ("low", "gemini-4-carbon-low", vec![base], base, true),
+        ("medium", "gemini-4-carbon-medium", vec![base], base, true),
+        ("xhigh", "gemini-4-carbon-xhigh", vec![base], base, true),
+        ("verbatim", high, vec![base, high], high, true),
+        ("verbatim-mismatch", high, vec![base, high], high, false),
+        ("echo-only", high, vec![], high, true),
+        ("no-thinking", high, vec![], high, false),
+        (
+            "unknown",
+            "gemini-4-carbon-max",
+            vec![base],
+            "gemini-4-carbon-max",
+            false,
+        ),
+        (
+            "mismatch",
+            "gemini-4-neon-high",
+            vec!["gemini-4-neon"],
+            "gemini-4-neon",
+            false,
+        ),
+    ] {
+        let mut session: SessionInfo = serde_json::from_value(json!({
+            "sessionId": id,
+            "configOptions": [{
+                "id": "model", "type": "select", "category": "model",
+                "options": advertised.iter().map(|value| json!({"value": value})).collect::<Vec<_>>()
+            }]
+        })).unwrap();
+        let result = client.select_session_model(&mut session, requested).await;
+        assert_eq!(received.try_recv().unwrap(), wire, "{id}");
+        if confirmed {
+            assert_eq!(result.unwrap(), SessionModelSelection::Confirmed, "{id}");
+        } else {
+            assert!(matches!(result, Err(AcpError::Protocol(_))), "{id}");
+        }
+    }
+    server.abort();
+}
+
 fn ids(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }

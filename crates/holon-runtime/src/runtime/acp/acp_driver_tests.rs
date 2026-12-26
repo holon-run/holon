@@ -402,6 +402,7 @@ impl TestPeerModelBehavior {
             "currentValue": model,
             "options": [
                 {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
                 {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
                 {"value": "gemini-pro-orchestrator", "name": "Orchestrator"}
             ]
@@ -993,10 +994,16 @@ async fn run_test_peer(
                             if cid == "model"
                                 && matches!(
                                     val.as_str(),
-                                    "gemini-4-neon" | "claude-opus-5-5" | "gemini-pro-orchestrator"
+                                    "gemini-4-neon"
+                                        | "gemini-4-carbon"
+                                        | "claude-opus-5-5"
+                                        | "gemini-pro-orchestrator"
                                 )
                             {
                                 current_model = val.clone();
+                                if current_model == "gemini-4-carbon" {
+                                    current_thinking = "medium".to_string();
+                                }
                                 if current_model == "claude-opus-5-5" && current_thinking == "xhigh"
                                 {
                                     current_thinking = "high".to_string();

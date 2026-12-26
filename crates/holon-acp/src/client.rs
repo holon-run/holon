@@ -259,9 +259,39 @@ impl AcpClient {
         session: &mut SessionInfo,
         requested: &str,
     ) -> Result<SessionModelSelection, AcpError> {
-        if session.current_model_id() == Some(requested) {
+        // A verbatim choice is a real model ID, even if the response later
+        // omits the choices. Otherwise a legacy tier may be a separate option.
+        let mut wire_model = requested;
+        let mut echo_base = None;
+        if let Some((base, "low" | "medium" | "high" | "xhigh")) = requested.rsplit_once('-') {
+            let choices = session.model_choices();
+            if !base.is_empty() && !choices.iter().any(|choice| choice.id == requested) {
+                if choices.iter().any(|choice| choice.id == base)
+                    || (session.current_model_id() == Some(base)
+                        && session.thought_level_config_id().is_some())
+                {
+                    wire_model = base;
+                } else {
+                    echo_base = Some(base);
+                }
+            }
+        }
+        if session.current_model_id() == Some(wire_model) {
             return Ok(SessionModelSelection::Confirmed);
         }
+        let confirm = |session: &SessionInfo, current: Option<&str>| {
+            let choices = session.model_choices();
+            // Some peers only reveal the normalized ID and thought_level
+            // after selection. Never accept an arbitrary changed echo.
+            let expected = echo_base
+                .filter(|base| {
+                    current == Some(*base)
+                        && session.thought_level_config_id().is_some()
+                        && !choices.iter().any(|choice| choice.id == requested)
+                })
+                .unwrap_or(wire_model);
+            confirm_model(expected, current, &choices)
+        };
         self.require_handshake().await?;
         let session_id = session.session_id.clone();
         let config_id = session.model_config_id().map(str::to_owned);
@@ -276,7 +306,7 @@ impl AcpClient {
                 .connection
                 .request_with_timeout(
                     "session/set_config_option",
-                    serde_json::json!({"sessionId": session_id, "configId": config_id, "value": requested}),
+                    serde_json::json!({"sessionId": session_id, "configId": config_id, "value": wire_model}),
                     Some(&session_id),
                     timeout,
                 )
@@ -309,8 +339,7 @@ impl AcpClient {
                 }
                 session.apply_config_options(options);
             }
-            let choices = session.model_choices();
-            return confirm_model(requested, current, &choices);
+            return confirm(session, current);
         }
 
         // Legacy peers (including agy) acknowledge `session/set_model` with an
@@ -319,7 +348,7 @@ impl AcpClient {
             .connection
             .request_with_timeout(
                 "session/set_model",
-                serde_json::json!({"sessionId": session_id, "modelId": requested}),
+                serde_json::json!({"sessionId": session_id, "modelId": wire_model}),
                 Some(&session_id),
                 timeout,
             )
@@ -328,14 +357,13 @@ impl AcpClient {
             return Ok(SessionModelSelection::Accepted);
         }
         session.apply_legacy_model_state(&result);
-        confirm_model(
-            requested,
+        confirm(
+            session,
             result
                 .get("models")
                 .and_then(|models| models.get("currentModelId"))
                 .or_else(|| result.get("currentModelId"))
                 .and_then(serde_json::Value::as_str),
-            &session.model_choices(),
         )
     }
 
