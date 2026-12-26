@@ -63,45 +63,58 @@ an empty continuity binding or the explicit recreation of a deleted Agent.
 
 Schema migrations evolve canonical tables directly. Steady-state readers
 consume canonical formats rather than carrying permanent per-migration payload
-exceptions.
+exceptions. Existing databases require a verified backup before upgrade unless
+the entire upgrade meets the compatibility contract below.
 
-### Upgrade and recovery contract
+### Upgrade backups and older binaries (#5900)
 
-Before changing an existing database, inspect the entire ledger and pending
-range, including missing steps and feature-history reconciliation. Reject
-invalid history. Require one verified pre-upgrade backup before any repair,
-unclassified, destructive or data-rewriting step, even in a mixed range.
-Backup failure blocks migration. Fresh initialization and unchanged schemas
-need no upgrade snapshot.
+Each migration declares `backward_compatible` (default `false`). Set it to
+`true` only for a reviewed, reversible addition that older binaries can
+ignore while **both versions can still read and write shared data**, including after switching back and forth.
+This guarantee must hold across the entire run of compatible migrations since
+the last incompatible migration. Adding a table alone is not proof: a new writer
+that changes the meaning of existing rows breaks compatibility.
 
-Only a range consisting entirely of reviewed, reversible additions marked
-`backward_compatible` with a working recovery path can omit both copy and
-verification. There is no global override. Review must establish alternating
-reads and writes by **all** supported versions since the last incompatible
-boundary, not just adjacent binaries or transactional DDL. Compatibility
-preserves subsequent compatible writes; it is not point-in-time recovery.
+Before any durable change, inspect the complete pending work, including
+history reconciliation, not just the highest version. Skip the full copy and
+validation scan only if every pending migration explicitly declares `true`
+and recovery is supported. Mixed, unclassified, destructive, data-rewriting
+or history-repair upgrades require one verified backup before the first
+change. Backup failure stops the upgrade. Invalid histories are still errors.
+Fresh and current databases retain their existing behavior.
 
-The first contract migration adds `schema_migrations.backward_compatible`
-(integer, default zero) in its own transaction. Do not edit published
-migrations or infer compatibility for old rows. Record the declaration with
-the migration atomically from then on. This bootstrap itself requires a
-backup: pre-contract binaries cannot interpret the declaration.
+An older binary cannot consult future source code. Introduce a single
+`schema_migrations.backward_compatible` column (default `0`) in the first
+new migration under this contract, not as a separate startup step. Existing
+rows default to incompatible. From that migration onward, commit the flag
+with the migration and its ledger entry. Do not rewrite published history
+or maintain a separate backup flag. The bootstrap requires a backup because
+pre-contract binaries cannot interpret the declaration.
 
-Normal daemon, CLI and migrator opens of newer schemas require an exact
-known prefix and a contiguous suffix explicitly marked integer `1` at
-every step. Missing or invalid metadata fails closed. Never reconcile,
-replay, renumber or truncate such history. Exact-version maintenance gates
-remain strict.
+For normal daemon, CLI and runner opens, a higher version triggers a compatibility
+check rather than unconditional rejection. Require an exact, complete known
+history and a contiguous newer suffix whose entries all explicitly record
+integer `1`. Missing or invalid metadata, a gap, or any incompatible entry in that
+suffix means refuse to open before mutation. On success, use the database
+as is: do not reconcile, replay, truncate or renumber the ledger. Offline
+repairs that require an exact version keep that restriction.
 
-The only pre-contract exception is an isolated v152 → v153 upgrade.
-After stopping all clients and excluding writers, take and verify a full
-backup, then transactionally remove **only** the v153 marker for an exact
-v152 history plus `queue_injection_requests` and its exact standalone table.
-Keep the table and all writes. The original v152 binary ignores those
-hints. Re-upgrade with the updated migrator, which rejects conflicting
-tables. Revalidate hints against live queue and turn state before use;
-they never authorize delivery. Never automatically downgrade or apply this
-exception to v154 or later.
+**Transition for v152 → v153 only.** Binaries predating the check still
+reject higher versions. The original v152 binary rejects v153.
+To return to it, stop all clients, exclude writers, verify a full backup,
+check the exact
+v152 history plus the sole v153 `queue_injection_requests` entry and table,
+then remove only that entry in a transaction. Keep the table and its rows.
+Re-upgrade with the updated migrator: reuse only a matching table, reject
+conflicts, and revalidate hints against live queue and turn state. Preserve
+compatible writes after upgrade; downgrade is not point-in-time restore.
+This isolated example never applies to v154 or later. Never downgrade
+automatically, strip arbitrary future records or bypass the full-range check.
+
+Verify interruption and retry, original v152 reopen and re-upgrade with and
+without intervening writes, and direct reopen across both compatible and
+incompatible future versions. Compare time to serving and backup I/O on the
+same populated fixture. Log the version range, strategy, reason and duration.
 
 ## Goals
 
