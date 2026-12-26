@@ -1814,3 +1814,365 @@ async fn agent_lookup_visibility_and_local_status_gates() {
         "case=local_status_accepts_public"
     );
 }
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn restarted_agent_first_prompt_waits_for_pending_prior_mutation_reconciliation_without_runtime_failure(
+) -> Result<()> {
+    use crate::runtime::http_test_support::queue_mutation_witness;
+    use crate::runtime::mutation_owner::{
+        MutationOwner, MutationReservation, WitnessUnknownResolution,
+    };
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+
+    let home = tempdir()?;
+    write_test_model_config(home.path());
+    let agent_id = "lifecycle-reconcile-restart";
+
+    // Phase 1: create named agent, complete an initial turn, then shut down host.
+    let before_restart_turn = {
+        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        config.user_home_dir = Some(home.path().to_path_buf());
+        let host =
+            RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("before-restart")))?;
+        host.create_named_agent(agent_id, None).await?;
+        let runtime = host.get_public_agent(agent_id).await?;
+        let message = runtime
+            .enqueue(MessageEnvelope::new(
+                agent_id.to_owned(),
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: Some("operator".into()),
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Interject,
+                MessageBody::Text {
+                    text: "first turn before restart".into(),
+                },
+            ))
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let processed = runtime
+                .storage()
+                .latest_queue_entries()?
+                .iter()
+                .any(|entry| {
+                    entry.message_id == message.id && entry.status == QueueEntryStatus::Processed
+                });
+            if processed {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pre-restart turn"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let turn_index = runtime.agent_state().await?.turn_index;
+        assert!(turn_index >= 1, "expected pre-restart turn to complete");
+        host.shutdown().await?;
+        turn_index
+    };
+
+    // Phase 2: restart host on the same home, plant a pending prior mutation
+    // awaiting reconciliation right before bootstrap runs, and submit the first
+    // post-restart prompt.
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    config.user_home_dir = Some(home.path().to_path_buf());
+    let host =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("after-restart")))?;
+    let hold = host.hold_runtime_bootstrap_for_test(agent_id);
+    let runtime = host.get_agent_for_operator_prompt(agent_id).await?;
+    let incarnation = runtime.instance_incarnation();
+    let owner = host
+        .inner
+        .mutation_owners
+        .current_owner(agent_id, incarnation)?;
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.to_owned(),
+        identity_incarnation: incarnation,
+    };
+    let witness = queue_mutation_witness("restart-prior-reconcile", scope, runtime.now())?;
+    let key = {
+        let mut reservations = MutationOwner::reserve_all(vec![owner.clone()]).await?;
+        MutationReservation::begin_all_with_witness(
+            &mut reservations,
+            "restart-prior-reconcile".into(),
+            witness.clone(),
+        )?
+        .remove(0)
+    };
+    // Drop reservation with unfinished witness -> NeedsReconcile (retryable=true).
+    assert!(matches!(
+        owner.capture(),
+        Err(MutationOwnerError::NeedsReconcile(_))
+    ));
+
+    let resolver = tokio::spawn({
+        let owner = owner.clone();
+        let witness = witness.clone();
+        let key = key.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            witness.finish_original_attempt();
+            let mut reservations = MutationOwner::reserve_all(vec![owner])
+                .await
+                .expect("reserve owner for reconciliation completion");
+            let resolution =
+                MutationReservation::resolve_input_unknown(&mut reservations, &key, &witness, None)
+                    .expect("resolve pending prior mutation witness");
+            assert_eq!(resolution, WitnessUnknownResolution::NotCommitted);
+        }
+    });
+
+    hold.release();
+    tokio::time::timeout(Duration::from_secs(5), runtime.wait_for_bootstrap())
+        .await
+        .expect("wait_for_bootstrap timed out")?;
+    resolver.await?;
+
+    let prompt = runtime
+        .enqueue(MessageEnvelope::new(
+            agent_id.to_owned(),
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("operator".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Interject,
+            MessageBody::Text {
+                text: "first prompt after restart".into(),
+            },
+        ))
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let processed = runtime
+            .storage()
+            .latest_queue_entries()?
+            .iter()
+            .any(|entry| {
+                entry.message_id == prompt.id && entry.status == QueueEntryStatus::Processed
+            });
+        if processed {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for post-restart turn; state={:?}",
+            runtime.agent_state().await?
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let after_state = runtime.agent_state().await?;
+    assert!(
+        after_state.turn_index > before_restart_turn,
+        "post-restart turn should advance turn_index: before={before_restart_turn}, after={}",
+        after_state.turn_index
+    );
+    assert!(
+        after_state.last_runtime_failure.is_none(),
+        "transient prior mutation reconciliation must not record last_runtime_failure: {:?}",
+        after_state.last_runtime_failure
+    );
+    let loop_failures: Vec<_> = runtime
+        .storage()
+        .read_recent_events(64)?
+        .into_iter()
+        .filter(|event| event.kind == "agent_runtime_loop_failed")
+        .collect();
+    assert!(
+        loop_failures.is_empty(),
+        "transient prior mutation reconciliation must not emit agent_runtime_loop_failed: {loop_failures:?}"
+    );
+
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn restarted_agent_bootstrap_surfaces_unrecoverable_and_timed_out_reconciliation_failures(
+) -> Result<()> {
+    use crate::runtime::http_test_support::queue_mutation_witness;
+    use crate::runtime::mutation_owner::{
+        MutationOwner, MutationReservation, WitnessUnknownResolution,
+    };
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+
+    // Subcase A: unrecoverable prior mutation (no witness / no known commit)
+    // fails immediately without waiting out the reconciliation bound and does
+    // not arm automatic retryable recovery.
+    {
+        let (_home, host) = test_host();
+        let agent_id = "unrecoverable-prior-reconcile";
+        host.create_named_agent(agent_id, None).await?;
+        host.unload_runtime(agent_id).await;
+        let hold = host.hold_runtime_bootstrap_for_test(agent_id);
+        let runtime = host.get_agent_for_operator_prompt(agent_id).await?;
+        let owner = host
+            .inner
+            .mutation_owners
+            .current_owner(agent_id, runtime.instance_incarnation())?;
+        {
+            let mut reservations = MutationOwner::reserve_all(vec![owner]).await?;
+            MutationReservation::begin_all(&mut reservations, "unrecoverable-prior".into())?;
+        }
+
+        let started = std::time::Instant::now();
+        hold.release();
+        let err = tokio::time::timeout(Duration::from_secs(2), runtime.wait_for_bootstrap())
+            .await
+            .expect("unrecoverable reconciliation must fail promptly")
+            .expect_err("unrecoverable prior mutation must fail bootstrap");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unrecoverable failure must not wait for the bounded retryable window: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("runtime commit outcome is unknown"),
+            "unexpected bootstrap error: {err:#}"
+        );
+        assert!(runtime.bootstrap_failed());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let terminated = host
+                .inner
+                .runtimes
+                .read()
+                .await
+                .agents
+                .get(agent_id)
+                .is_some_and(|entry| *entry.phase.borrow() == AgentRuntimePhase::Terminated);
+            if terminated {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for unrecoverable runtime loop to terminate"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !host
+                .inner
+                .runtimes
+                .read()
+                .await
+                .recovering
+                .contains_key(agent_id),
+            "non-retryable reconciliation failure must not arm automatic recovery"
+        );
+        // Shutdown also observes the deliberately unresolved unknown commit.
+        assert!(host.shutdown().await.is_err());
+    }
+
+    // Subcase B: retryable `NeedsReconcile` that persists past the bounded wait
+    // still fails bootstrap, preserves `retryable=true` so host recovery arms,
+    // and recovers cleanly once the stuck witness resolves.
+    {
+        let (_home, host) = test_host();
+        let agent_id = "timed-out-prior-reconcile";
+        host.create_named_agent(agent_id, None).await?;
+        host.unload_runtime(agent_id).await;
+        let hold = host.hold_runtime_bootstrap_for_test(agent_id);
+        let runtime = host.get_agent_for_operator_prompt(agent_id).await?;
+        runtime.set_bootstrap_reconcile_wait_timeout_for_test(Some(Duration::from_millis(80)));
+        let incarnation = runtime.instance_incarnation();
+        let owner = host
+            .inner
+            .mutation_owners
+            .current_owner(agent_id, incarnation)?;
+        let scope = InputEvidenceScope {
+            agent_id: agent_id.to_owned(),
+            identity_incarnation: incarnation,
+        };
+        let witness = queue_mutation_witness("stuck-prior-reconcile", scope, runtime.now())?;
+        let key = {
+            let mut reservations = MutationOwner::reserve_all(vec![owner.clone()]).await?;
+            MutationReservation::begin_all_with_witness(
+                &mut reservations,
+                "stuck-prior-reconcile".into(),
+                witness.clone(),
+            )?
+            .remove(0)
+        };
+
+        let started = std::time::Instant::now();
+        hold.release();
+        let err = tokio::time::timeout(Duration::from_secs(2), runtime.wait_for_bootstrap())
+            .await
+            .expect("bounded reconciliation wait must terminate")
+            .expect_err("stuck NeedsReconcile must fail bootstrap after bound");
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "bounded wait should wait before surfacing NeedsReconcile: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("requires reconciliation"),
+            "unexpected bootstrap error: {err:#}"
+        );
+        assert!(runtime.bootstrap_failed());
+
+        // Host recovery coordinator must recognize `NeedsReconcile` as retryable.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let recovering_retryable = host
+                .inner
+                .runtimes
+                .read()
+                .await
+                .recovering
+                .get(agent_id)
+                .is_some_and(|claim| claim.retryable);
+            if recovering_retryable {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for retryable recovery claim"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Resolve the witness and verify automatic recovery rebuilds a healthy runtime.
+        witness.finish_original_attempt();
+        {
+            let mut reservations = MutationOwner::reserve_all(vec![owner]).await?;
+            let resolution =
+                MutationReservation::resolve_input_unknown(&mut reservations, &key, &witness, None)?;
+            assert_eq!(resolution, WitnessUnknownResolution::NotCommitted);
+        }
+        host.notify_runtime_recovery(agent_id).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let healthy = {
+                let registry = host.inner.runtimes.read().await;
+                !registry.recovering.contains_key(agent_id)
+                    && registry
+                        .agents
+                        .get(agent_id)
+                        .is_some_and(|entry| entry.accepts_host_access() && !entry.runtime.bootstrap_failed())
+            };
+            if healthy {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for retryable NeedsReconcile host recovery"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        host.shutdown().await?;
+    }
+
+    Ok(())
+}

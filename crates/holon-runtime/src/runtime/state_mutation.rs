@@ -4936,6 +4936,21 @@ impl RuntimeHandle {
     }
 
     #[inline(never)]
+    pub(super) fn begin_mutation_until(
+        &self,
+        reserve_deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<RuntimeMutation>> + Send + '_>>
+    {
+        Box::pin(self.begin_mutation_with_owners_in(
+            vec![self.inner.mutation_owner.clone()],
+            None,
+            None,
+            PrimaryIdentityCheck::Durable,
+            Some(reserve_deadline),
+        ))
+    }
+
+    #[inline(never)]
     pub(super) fn begin_context_capture(
         &self,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<RuntimeMutation>> + Send + '_>>
@@ -4945,6 +4960,7 @@ impl RuntimeHandle {
             None,
             None,
             PrimaryIdentityCheck::ContextPublication,
+            None,
         ))
     }
 
@@ -5176,6 +5192,7 @@ impl RuntimeHandle {
             readonly_child,
             None,
             PrimaryIdentityCheck::Durable,
+            None,
         )
         .await
     }
@@ -5186,16 +5203,18 @@ impl RuntimeHandle {
         readonly_child: Option<&crate::runtime_db::task_stop::TaskStopChildTarget>,
         read_db: Option<&RuntimeDb>,
         identity_check: PrimaryIdentityCheck,
+        reserve_deadline: Option<tokio::time::Instant>,
     ) -> Result<RuntimeMutation> {
         let measurement_started = crate::diagnostics::io_probe::start_timer();
         // reserve_all also acquires every member of a pending recovery group.
         let requested = owners.clone();
-        let mut reservations = match read_db {
-            Some(db) => {
+        let mut reservations = match (read_db, reserve_deadline) {
+            (Some(db), _) => {
                 db.wait_for_memory_lock(mutation_owner::MutationOwner::reserve_all(owners))
                     .await??
             }
-            None => mutation_owner::MutationOwner::reserve_all(owners).await?,
+            (None, Some(deadline)) => self.reserve_owners_until(owners, deadline).await?,
+            (None, None) => mutation_owner::MutationOwner::reserve_all(owners).await?,
         };
         crate::diagnostics::io_probe::record_context_owner_reserved(measurement_started);
         // Original responsibility must finish on the registered worker, even
@@ -5449,10 +5468,44 @@ impl RuntimeHandle {
         Ok(())
     }
 
+    fn reserve_timeout_error(&self) -> mutation_owner::MutationOwnerError {
+        match self.inner.mutation_owner.capture() {
+            Err(error @ mutation_owner::MutationOwnerError::NeedsReconcile(_)) => error,
+            Err(error @ mutation_owner::MutationOwnerError::Replaced) => error,
+            _ => mutation_owner::MutationOwnerError::Busy,
+        }
+    }
+
+    /// Bound only reservation acquisition by `deadline`; once acquired,
+    /// reconciliation and state installation must never be cancelled mid-flight.
+    pub(super) async fn reserve_owners_until(
+        &self,
+        owners: Vec<mutation_owner::MutationOwner>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<mutation_owner::MutationReservation>> {
+        match tokio::time::timeout_at(deadline, mutation_owner::MutationOwner::reserve_all(owners))
+            .await
+        {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(self.reserve_timeout_error().into()),
+        }
+    }
+
     pub(super) async fn reconcile_posture_observation(&self) -> Result<()> {
         let mut reservations =
             mutation_owner::MutationOwner::reserve_all(vec![self.inner.mutation_owner.clone()])
                 .await?;
+        self.reconcile_reserved_mutations(&mut reservations).await?;
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_posture_observation_with_reserve_deadline(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut reservations = self
+            .reserve_owners_until(vec![self.inner.mutation_owner.clone()], deadline)
+            .await?;
         self.reconcile_reserved_mutations(&mut reservations).await?;
         Ok(())
     }

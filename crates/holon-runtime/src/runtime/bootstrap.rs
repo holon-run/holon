@@ -1070,6 +1070,8 @@ impl RuntimeHandle {
                 recovered_timers: Mutex::new(Some(active_timers)),
                 bootstrap_result: StdMutex::new(None),
                 bootstrap_notify: Notify::new(),
+                #[cfg(test)]
+                bootstrap_reconcile_wait_timeout_override: StdMutex::new(None),
                 in_startup_bootstrap: AtomicBool::new(false),
                 startup_rebuilt_commit_groups: StdMutex::new(std::collections::BTreeSet::new()),
                 startup_quarantine_fenced: AtomicBool::new(false),
