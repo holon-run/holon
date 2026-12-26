@@ -749,6 +749,23 @@ fn config_with_thinking(
 }
 
 #[tokio::test]
+async fn tier_suffix_selects_only_the_base_when_peer_has_no_thinking_option() {
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    runtime.set_acp_config_for_test(config(Some("selected-model-high")));
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Modern)).await;
+
+    turn(&runtime, &exec, "model only").await;
+    let view = model_view(&runtime).await;
+    assert_eq!(view.current_model.as_deref(), Some("selected-model"));
+    assert_eq!(view.current_thinking_level, None);
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![("test-model-option".into(), "selected-model".into())]
+    );
+}
+
+#[tokio::test]
 async fn tier_suffix_selects_base_then_thinking_unless_explicit() {
     let (_home, workspace, runtime) = acp_continuity_runtime();
     let exec = execution(workspace.path(), true);
