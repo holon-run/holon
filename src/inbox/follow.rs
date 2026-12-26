@@ -152,14 +152,16 @@ fn check_feed_compatibility(sub: &Value, spec: &Feed) -> Result<()> {
             sub["retire_on_terminal"] == spec.retire_on_terminal,
         ),
         ("filters", sub["filters"].is_null()),
+        // Omitted windows leave the existing schedule alone, as in follow-pr.
         (
             "quiet_window_ms",
-            sub["quiet_window_ms"].as_u64().unwrap_or_default()
-                == spec.quiet_window_ms.unwrap_or_default(),
+            spec.quiet_window_ms
+                .is_none_or(|ms| sub["quiet_window_ms"].as_u64().unwrap_or_default() == ms),
         ),
         (
             "max_hold_ms",
-            sub["max_hold_ms"].as_u64().unwrap_or_default() == spec.max_hold_ms.unwrap_or_default(),
+            spec.max_hold_ms
+                .is_none_or(|ms| sub["max_hold_ms"].as_u64().unwrap_or_default() == ms),
         ),
     ] {
         if !compatible {

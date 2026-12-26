@@ -101,7 +101,7 @@ pub fn classify_leaf_remote_policy(path: &[&str]) -> Option<RemoteLeafPolicy> {
         // Inbox & Connector runtime planes.
         (
             "inbox",
-            ["ack" | "context" | "follow-pr" | "lookup" | "read" | "status" | "subscribe"],
+            ["ack" | "context" | "follow" | "follow-pr" | "lookup" | "read" | "status" | "subscribe"],
         )
         | ("inbox", ["sub", "add" | "doctor" | "list" | "remove" | "status"])
         | ("inbox", ["webhook", "list" | "revoke" | "rotate" | "url"]) => RemoteSupported,

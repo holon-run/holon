@@ -1094,6 +1094,41 @@ async fn inbox_follow_pr_creates_narrow_feeds_and_reuses_compatible_subscription
 }
 
 #[tokio::test]
+async fn inbox_follow_pr_preserves_custom_checks_windows() {
+    let fixture = Fixture::new().await;
+    fixture.respond(
+        StatusCode::OK,
+        json!({"items": [{
+            "connector_id": "github-work", "granted_events": ["*"], "granted_tools": ["*"]
+        }]}),
+    );
+    let feed = |name: &str, quiet: u64, hold: u64| {
+        json!({
+            "binding_id": format!("mcp:{name}"), "owner_agent_id": CALLER,
+            "connector_id": "github-work", "event_name": format!("github.pr.{name}"),
+            "arguments": {"repo":"holon-run/holon","number":42},
+            "delivery_mode":"poll","status":"active","notify_policy":"coalesced",
+            "quiet_window_ms":quiet,"max_hold_ms":hold,"retire_on_terminal":true
+        })
+    };
+    fixture.respond(
+        StatusCode::OK,
+        json!({"items":[
+            feed("activity", 60_000, 180_000), feed("checks_settled", 1_000, 3_000)
+        ]}),
+    );
+    let output = run(fixture.caller_command(&["follow-pr", "holon-run/holon#42"])).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["subscriptions"][1]["action"], "reused");
+    assert_eq!(fixture.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn inbox_follow_pr_fails_on_conflict_without_mutating() {
     let fixture = Fixture::new().await;
     fixture.respond(
