@@ -7958,6 +7958,10 @@ impl<'a> TurnExecution<'a> {
                     let result = match result {
                         ProviderRoundDispatch::Completed(result) => result,
                         ProviderRoundDispatch::Interjected(timeline) => {
+                            clear_report_continuation_history(
+                                &mut truncated_text_history,
+                                &mut truncated_citation_history,
+                            );
                             // Commit tightened recovery constraints and any
                             // monotonically advanced cut so the post-interjection
                             // rebuild cannot re-expand an already-compacted tail
@@ -8330,8 +8334,14 @@ impl<'a> TurnExecution<'a> {
                             false,
                         ))
                         .await?;
-                        if let Some(last) = completed_rounds.last_mut() {
-                            append_follow_up_user_texts(last, attached);
+                        if !attached.is_empty() {
+                            clear_report_continuation_history(
+                                &mut truncated_text_history,
+                                &mut truncated_citation_history,
+                            );
+                            if let Some(last) = completed_rounds.last_mut() {
+                                append_follow_up_user_texts(last, attached);
+                            }
                         }
                     }
                 }

@@ -2650,8 +2650,8 @@ async fn deferred_wait_and_completion_reports_prioritize_output_recovery_reject_
     use crate::tool::names;
     use crate::types::{
         AdmissionContext, AuthorityClass, BriefKind, Citation, MessageBody, MessageDeliverySurface,
-        MessageEnvelope, MessageKind, MessageOrigin, Priority, ToolExecutionStatus,
-        TurnTerminalKind, WorkItemState,
+        MessageEnvelope, MessageKind, MessageOrigin, Priority, QueueEntryStatus, TaskKind,
+        TaskRecord, TaskStatus, ToolExecutionStatus, TurnTerminalKind, WorkItemState,
     };
     use async_trait::async_trait;
     use std::collections::VecDeque;
@@ -3501,5 +3501,327 @@ async fn deferred_wait_and_completion_reports_prioritize_output_recovery_reject_
             let briefs = runtime.recent_briefs(10).await.unwrap();
             assert!(briefs.iter().all(|b| b.kind != BriefKind::Result));
         }
+    }
+
+    // 5. Same-turn `TaskResult` ready before a `max_tokens`-truncated `AgentResponse`
+    //    returns attaches via `ProviderResponseControl::Continue` (`round + 1`, before any
+    //    SQLite `deferred_report_pending_tx` fence is active) and MUST clear
+    //    `truncated_text_history` and `truncated_citation_history` so the pre-TaskResult
+    //    partial conclusion and citations are never prepended onto the model's updated
+    //    post-TaskResult report (covering direct final `Brief`, inline `CompleteWorkItem`,
+    //    and subsequent `WaitFor(delivery="final")`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PostTaskResultDelivery {
+        DirectFinalReport,
+        InlineCompleteWorkItem,
+        DeferredWaitFor,
+    }
+
+    for delivery in [
+        PostTaskResultDelivery::DirectFinalReport,
+        PostTaskResultDelivery::InlineCompleteWorkItem,
+        PostTaskResultDelivery::DeferredWaitFor,
+    ] {
+        let stale_pass_cit = mk_citation("stale-pass", "Stale Optimistic Check");
+        let updated_fail_cit = mk_citation("updated-fail", "Updated Failure Evidence");
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let work_id = if delivery == PostTaskResultDelivery::InlineCompleteWorkItem {
+            let seed = RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                Arc::new(StubProvider::new("seed")),
+                "default".into(),
+                context_config(),
+            )
+            .unwrap();
+            let item = seed
+                .create_work_item(
+                    "5960 live task result isolation".into(),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            seed.pick_work_item(item.id.clone()).await.unwrap();
+            Some(item.id)
+        } else {
+            None
+        };
+
+        struct TaskResultDuringTruncationProvider {
+            responses: Mutex<VecDeque<ProviderTurnResponse>>,
+            requests: Mutex<Vec<ProviderTurnRequest>>,
+            rt_slot: Arc<Mutex<Option<Arc<RuntimeHandle>>>>,
+            work_item_id: Option<String>,
+            task_message_id: Mutex<Option<String>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for TaskResultDuringTruncationProvider {
+            async fn complete_turn(
+                &self,
+                request: ProviderTurnRequest,
+            ) -> anyhow::Result<ProviderTurnResponse> {
+                let call_num = {
+                    let mut reqs = self.requests.lock().await;
+                    reqs.push(request);
+                    reqs.len()
+                };
+                if call_num == 1 {
+                    let rt = self
+                        .rt_slot
+                        .lock()
+                        .await
+                        .clone()
+                        .expect("runtime bound before turn start");
+                    let owner = self.work_item_id.clone();
+                    let msg_id = tokio::spawn(async move {
+                        let turn = rt.storage().read_recent_turns(1).unwrap().remove(0);
+                        let task_id = "same-turn-check-task";
+                        let mut task = TaskRecord {
+                            id: task_id.into(),
+                            agent_id: "default".into(),
+                            kind: TaskKind::CommandTask,
+                            status: TaskStatus::Running,
+                            created_at: rt.now(),
+                            updated_at: rt.now(),
+                            parent_message_id: None,
+                            work_item_id: owner.clone(),
+                            summary: Some("verify build check".into()),
+                            detail: Some(serde_json::json!({
+                                "rejoin_obligation_id": task_id,
+                                "rejoin_generation": 1,
+                                "parent_turn_id": turn.turn_id,
+                                "terminal_reentry": true,
+                            })),
+                            recovery: None,
+                        };
+                        rt.persist_task_transition(&task, "task_created")
+                            .await
+                            .unwrap();
+
+                        let mut source = MessageEnvelope::new(
+                            "default",
+                            MessageKind::TaskResult,
+                            MessageOrigin::Task {
+                                task_id: task_id.into(),
+                            },
+                            AuthorityClass::RuntimeInstruction,
+                            Priority::Normal,
+                            MessageBody::Text {
+                                text: "TASK_FAILURE_PAYLOAD: check exited with status 1".into(),
+                            },
+                        )
+                        .with_admission(
+                            MessageDeliverySurface::TaskRejoin,
+                            AdmissionContext::RuntimeOwned,
+                        );
+                        source.work_item_id = owner.clone();
+                        source.task_id = Some(task.id.clone());
+                        source.metadata = Some(serde_json::json!({
+                            "task_id": task_id,
+                            "task_kind": TaskKind::CommandTask.as_str(),
+                            "task_status": "failed",
+                            "task_detail": task.detail,
+                            "task_result_id": source.id,
+                            "work_item_id": owner,
+                        }));
+                        task.status = TaskStatus::Failed;
+                        task.updated_at = rt.now();
+                        task.parent_message_id = Some(source.id.clone());
+                        Box::pin(rt.commit_terminal_task_result(&task, "task_failed", &source))
+                            .await
+                            .unwrap();
+                        source.id
+                    })
+                    .await
+                    .unwrap();
+                    *self.task_message_id.lock().await = Some(msg_id);
+                }
+                self.responses
+                    .lock()
+                    .await
+                    .pop_front()
+                    .ok_or_else(|| anyhow!("unexpected extra provider round"))
+            }
+        }
+
+        let mut scripted = vec![mk_text_round(
+            "STALE_OPTIMISTIC_CHECK_PASSED",
+            vec![stale_pass_cit],
+            "max_tokens",
+        )];
+        match delivery {
+            PostTaskResultDelivery::DirectFinalReport => {
+                scripted.push(mk_text_round(
+                    "UPDATED_FAILURE_REPORT: verification failed",
+                    vec![updated_fail_cit.clone()],
+                    "stop",
+                ));
+            }
+            PostTaskResultDelivery::InlineCompleteWorkItem => {
+                scripted.push(mk_response(
+                    vec![
+                        ModelBlock::Text {
+                            text: "UPDATED_FAILURE_REPORT: verification failed".into(),
+                        },
+                        ModelBlock::Citations {
+                            citations: vec![updated_fail_cit.clone()],
+                        },
+                        ModelBlock::ToolUse {
+                            id: "inline_complete_1".into(),
+                            name: names::COMPLETE_WORK_ITEM.into(),
+                            input: serde_json::json!({
+                                "work_item_id": work_id.as_deref().unwrap(),
+                            }),
+                            kind: ModelToolCallKind::Function,
+                            provider_data: None,
+                        },
+                    ],
+                    "tool_calls",
+                    128,
+                ));
+            }
+            PostTaskResultDelivery::DeferredWaitFor => {
+                scripted.push(mk_deferred_call(
+                    DeferredReportToolKind::WaitFor,
+                    None,
+                    None,
+                ));
+                scripted.push(mk_text_round(
+                    "UPDATED_FAILURE_REPORT: verification failed",
+                    vec![updated_fail_cit.clone()],
+                    "stop",
+                ));
+            }
+        }
+
+        let rt_slot: Arc<Mutex<Option<Arc<RuntimeHandle>>>> = Arc::new(Mutex::new(None));
+        let tprovider = Arc::new(TaskResultDuringTruncationProvider {
+            responses: Mutex::new(VecDeque::from(scripted)),
+            requests: Mutex::new(Vec::new()),
+            rt_slot: rt_slot.clone(),
+            work_item_id: work_id.clone(),
+            task_message_id: Mutex::new(None),
+        });
+        let runtime = Arc::new(
+            RuntimeHandle::new(
+                "default",
+                dir.path().to_path_buf(),
+                ws.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                tprovider.clone(),
+                "default".into(),
+                context_config(),
+            )
+            .unwrap(),
+        );
+        *rt_slot.lock().await = Some(runtime.clone());
+
+        let mut rt_task = tokio::spawn((*runtime).clone().run());
+        runtime
+            .enqueue(mk_operator_msg(
+                "deliver report with concurrent task result",
+                work_id.clone(),
+            ))
+            .await
+            .unwrap();
+        wait_for_settled_turn(&runtime, &mut rt_task, 1).await;
+        rt_task.abort();
+
+        let expected_rounds = if delivery == PostTaskResultDelivery::DeferredWaitFor {
+            3
+        } else {
+            2
+        };
+        let requests = tprovider.requests.lock().await;
+        assert_eq!(requests.len(), expected_rounds, "{delivery:?}");
+        assert!(
+            requests[1].conversation.iter().any(|msg| matches!(
+                msg,
+                holon_provider::provider::ConversationMessage::UserText(text)
+                    if text.contains("TASK_FAILURE_PAYLOAD: check exited with status 1")
+            )),
+            "{delivery:?} Round 2 request must contain the same-turn TaskResult attached at Continue"
+        );
+        drop(requests);
+
+        let task_msg_id = tprovider
+            .task_message_id
+            .lock()
+            .await
+            .clone()
+            .expect("task result message injected on round 1");
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .queue_entries()
+                .latest(&task_msg_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            QueueEntryStatus::Interjected,
+            "{delivery:?}"
+        );
+
+        let turns = runtime.storage().read_recent_turns(10).unwrap();
+        assert_eq!(turns[0].live_input_batches.len(), 1, "{delivery:?}");
+        assert_eq!(
+            turns[0].live_input_batches[0].safe_point.provider_round, 2,
+            "{delivery:?} Continue checkpoint must consume safe point (activation, 2)"
+        );
+        assert_eq!(
+            turns[0].terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Completed,
+            "{delivery:?}"
+        );
+
+        let briefs = runtime.recent_briefs(10).await.unwrap();
+        let res_brief = briefs
+            .iter()
+            .find(|b| b.kind == BriefKind::Result)
+            .expect("expected result brief after updated post-TaskResult report");
+        assert_eq!(
+            res_brief.text, "UPDATED_FAILURE_REPORT: verification failed",
+            "{delivery:?}"
+        );
+        assert!(
+            !res_brief.text.contains("STALE_OPTIMISTIC_CHECK_PASSED"),
+            "{delivery:?} pre-TaskResult truncated text must not leak into updated report"
+        );
+        assert_eq!(
+            res_brief.citations,
+            Some(vec![updated_fail_cit]),
+            "{delivery:?} pre-TaskResult truncated citations must not leak into updated report"
+        );
+
+        let state_terminal = runtime
+            .agent_state()
+            .await
+            .unwrap()
+            .last_turn_terminal
+            .expect("last_turn_terminal recorded");
+        assert_eq!(
+            state_terminal.last_assistant_message.as_deref(),
+            Some("UPDATED_FAILURE_REPORT: verification failed"),
+            "{delivery:?}"
+        );
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        let turn_terminal_event = events
+            .iter()
+            .find(|e| {
+                e.kind == "turn_terminal"
+                    && e.data["turn_id"].as_str() == Some(turns[0].turn_id.as_str())
+            })
+            .expect("turn_terminal event recorded");
+        assert_eq!(
+            turn_terminal_event.data["last_assistant_message"].as_str(),
+            Some("UPDATED_FAILURE_REPORT: verification failed"),
+            "{delivery:?}"
+        );
     }
 }
