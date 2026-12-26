@@ -7,6 +7,7 @@ on:
       - 'action.yml'
       - 'scripts/beta_train_attestation_discover*.sh'
       - 'scripts/beta_train_ci_gate*.sh'
+      - 'scripts/release_notes*.sh'
       - 'scripts/gradle_flake_retry*.sh'
       - 'scripts/release_mirror/**'
       - 'tests/release_mirror_test.py'
@@ -16,6 +17,7 @@ on:
       - 'action.yml'
       - 'scripts/beta_train_attestation_discover*.sh'
       - 'scripts/beta_train_ci_gate*.sh'
+      - 'scripts/release_notes*.sh'
       - 'scripts/gradle_flake_retry*.sh'
       - 'scripts/release_mirror/**'
       - 'tests/release_mirror_test.py'
@@ -93,3 +95,13 @@ jobs:
           done
       - name: Verify the mirror without network or credentials
         run: python3 -m unittest discover -s tests -p release_mirror_test.py
+
+  stable-release-notes:
+    name: stable release notes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run stable release notes tests
+        run: bash scripts/release_notes_test.sh
