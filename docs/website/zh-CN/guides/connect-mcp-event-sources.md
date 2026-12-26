@@ -209,7 +209,7 @@ Holon 采用清晰的两层模型：
 访问权限与旧版配置迁移规则：
 
 - **连接器级访问**：获得 connector access 后，Agent 即可使用该连接器声明的全部工具与事件。旧版 `--tool`、`--event`、`--allow-arg` 和 `--delivery` 参数仅保留作兼容受理，不再作为运行时准入上限。
-- **旧版 `connectors.bindings` 迁移**：beta 期间继续读取旧版 `connectors.bindings`，读取时在内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告。下次执行连接器配置写入，或运行 `holon config connector normalize`，会原子落盘规范的 `connectors.access`（同时保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 字段存在（即使为空），它就是唯一的运行时准入来源。
+- **旧版 `connectors.bindings` 迁移**：继续读取旧版 `connectors.bindings`，读取时在内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告。下次执行连接器配置写入，或运行 `holon config connector normalize`，会原子落盘规范的 `connectors.access`（同时保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 字段存在（即使为空），它就是唯一的运行时准入来源。
 - **通配符引用**：在 shell 中给 `'*'` 加引号，避免被展开成本地文件名。只有明确需要全局访问时才使用 `--agent '*'`；存在通配访问时，`holon config connector unbind` 撤销单个 Agent 的直接访问会拒绝，避免误以为已收回权限。
 
 宿主在每次新的连接器操作时都会读取 `$HOLON_HOME/config.json`，因此访问权限变更立即生效；撤销 connector access 后，新调用会被拒绝，已有相关订阅会停止并保留可诊断状态（`authorization_revoked`）。

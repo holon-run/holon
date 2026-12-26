@@ -401,7 +401,7 @@ Access and legacy migration rules:
   accepted on `bind` for compatibility only and do not act as runtime admission
   ceilings.
 - **Legacy `connectors.bindings` migration:** Existing configs containing
-  `connectors.bindings` continue to work in beta: read-time normalizes them
+  `connectors.bindings` continue to work: read-time normalizes them
   in memory into connector-wide access (`source=legacy_migrated`) and logs a
   deprecation/migration warning once. The next connector config write — or an
   explicit `holon config connector normalize` — atomically persists canonical
