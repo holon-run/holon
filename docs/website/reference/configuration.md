@@ -1107,7 +1107,7 @@ never stored in `config.json`.
 
 **Legacy `connectors.bindings` migration:** Existing `connectors.bindings`
 entries (`tools`, `events`, `allowed_arguments`, `allowed_delivery`) continue
-to be read in beta and are normalized in memory to connector-wide access
+to be read and are normalized in memory to connector-wide access
 (`source=legacy_migrated`) with a deprecation warning. Legacy per-tool,
 per-event, argument, and delivery fields no longer act as runtime admission
 ceilings. Any subsequent connector config write — or `holon config connector

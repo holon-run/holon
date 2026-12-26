@@ -929,7 +929,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 connector access 表示该 Agent 可以使用对应连接器实例声明的全部工具与事件，**不会**自动启动事件订阅。事件订阅由 `holon inbox sub` 或 `holon inbox follow-pr` 单独管理，订阅的 cursor/generation/status 状态不会写入 `config.json`。
 
-**旧版 `connectors.bindings` 迁移**：beta 期间继续读取旧版 `connectors.bindings`（`tools`、`events`、`allowed_arguments`、`allowed_delivery`），并在读取时于内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告；旧版按工具、按事件、参数与投递模式字段不再作为运行时准入上限。后续任意连接器配置写入或 `holon config connector normalize` 都会原子落盘规范的 `connectors.access`（保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 存在（即使为空），它就是唯一的运行时准入来源。
+**旧版 `connectors.bindings` 迁移**：继续读取旧版 `connectors.bindings`（`tools`、`events`、`allowed_arguments`、`allowed_delivery`），并在读取时于内存中规范化为连接器级访问（诊断投影 `source=legacy_migrated`）并输出一次迁移警告；旧版按工具、按事件、参数与投递模式字段不再作为运行时准入上限。后续任意连接器配置写入或 `holon config connector normalize` 都会原子落盘规范的 `connectors.access`（保留磁盘上的旧 `bindings` 作回滚与诊断）。一旦 `connectors.access` 存在（即使为空），它就是唯一的运行时准入来源。
 
 访问控制遵循 fail-closed 原则：缺少 connector access 时，工具调用与新订阅会被拒绝，既有订阅会停止并保留 `authorization_revoked` 诊断状态。若 Agent 可访问多个 MCP 实例且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
 
