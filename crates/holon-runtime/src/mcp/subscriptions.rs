@@ -1893,7 +1893,7 @@ async fn record_health_degraded_with_gap(
 ) {
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
-    let sanitized = truncate_chars(error_message, 200);
+    let sanitized = truncate_chars(error_message, MAX_LAST_ERROR_CHARS);
     let _ = host
         .with_inbox(move |store| {
             let scope = BindingScope {
@@ -1925,7 +1925,7 @@ pub(super) async fn persist_binding_gap(
 ) -> Result<(), anyhow::Error> {
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
-    let sanitized = truncate_chars(error_message, 200);
+    let sanitized = truncate_chars(error_message, MAX_LAST_ERROR_CHARS);
     host.with_inbox(move |store| {
         let scope = BindingScope {
             owner_agent_id: &owner,
@@ -2205,6 +2205,9 @@ fn summary_from_binding(binding: InboxBinding) -> McpSubscriptionSummary {
         updated_at: binding.updated_at,
     }
 }
+
+/// Character cap applied to every MCP subscription `last_error` record.
+pub(super) const MAX_LAST_ERROR_CHARS: usize = 200;
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()

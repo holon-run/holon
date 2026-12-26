@@ -11,14 +11,16 @@
 //!   (`events/poll`, `events/list`) to proceed independently on one connection.
 
 use super::{
-    keys::ServerInstanceSpec, EventServerDiscovery, EventServerFactory, EventStreamReader,
-    EventTransportError, MultiplexedEventConnection, PollTransportError, StreamReadError,
-    StructuredStreamErrorCode, StructuredStreamErrorScope, StructuredStreamTermination,
+    keys::ServerInstanceSpec,
+    stream_error_message::{self, DIAGNOSTIC_SEPARATOR, MAX_ERROR_MESSAGE_CHARS},
+    EventServerDiscovery, EventServerFactory, EventStreamReader, EventTransportError,
+    MultiplexedEventConnection, PollTransportError, StreamReadError, StructuredStreamErrorCode,
+    StructuredStreamErrorScope, StructuredStreamTermination,
 };
 use crate::mcp::{
     credentials::build_connect_options_with_fingerprint,
     diagnosis,
-    subscriptions::{is_get_updates_conflict, stdio_poll_error_summary},
+    subscriptions::{is_get_updates_conflict, stdio_poll_error_summary, MAX_LAST_ERROR_CHARS},
 };
 use async_trait::async_trait;
 use holon_inbox::McpSubscriptionFailureKind;
@@ -93,11 +95,12 @@ fn map_uxc_scope(scope: McpRemoteErrorScope) -> StructuredStreamErrorScope {
 }
 
 /// Parse closed structured error fields (`code`, `scope`, `retryable`,
-/// `retryAfterMs`) from JSON-RPC `error.data`, never inspecting untrusted
-/// error message text.
+/// `retryAfterMs`) from JSON-RPC `error.data` without inspecting its other
+/// keys. The untrusted `message` is only reduced to a bounded snippet.
 pub(super) fn parse_structured_termination(
     json_rpc_code: Option<i64>,
     data: Option<&Value>,
+    message: Option<&str>,
 ) -> Option<StructuredStreamTermination> {
     let obj = data?.as_object()?;
     let raw_code = obj.get("code").and_then(Value::as_str)?;
@@ -120,15 +123,32 @@ pub(super) fn parse_structured_termination(
         .get("retryAfterMs")
         .and_then(Value::as_u64)
         .map(|ms| ms.min(MAX_RETRY_AFTER_MS));
-    Some(StructuredStreamTermination {
+    let mut term = StructuredStreamTermination {
         json_rpc_code,
         code,
         scope,
         retryable,
         retry_after_ms,
-    })
+        message_snippet: None,
+    };
+    term.message_snippet = stream_error_message::sanitize(message, diagnostic_budget(&term));
+    Some(term)
 }
 
+/// The record layer caps `last_error` at [`MAX_LAST_ERROR_CHARS`]. The fixed
+/// summary is always kept in full; the diagnostic gets the room that is left,
+/// never more than [`MAX_ERROR_MESSAGE_CHARS`].
+fn diagnostic_budget(term: &StructuredStreamTermination) -> usize {
+    let fixed_chars = fixed_termination_summary("events/stream", term)
+        .chars()
+        .count();
+    MAX_ERROR_MESSAGE_CHARS.min(
+        MAX_LAST_ERROR_CHARS.saturating_sub(fixed_chars + DIAGNOSTIC_SEPARATOR.chars().count()),
+    )
+}
+
+/// `McpError` is redacted by `uxc-mcp` and never retains the server's
+/// `error.message`, so terminations built here carry no message snippet.
 fn termination_from_mcp_error(err: &McpError) -> Option<StructuredStreamTermination> {
     if let Some(structured) = err.structured_remote_error() {
         let code = structured
@@ -143,6 +163,7 @@ fn termination_from_mcp_error(err: &McpError) -> Option<StructuredStreamTerminat
             retry_after_ms: structured
                 .retry_after_ms
                 .map(|ms| ms.min(MAX_RETRY_AFTER_MS)),
+            message_snippet: None,
         });
     }
     if let Some(category) = err.remote_category(ALL_KNOWN_STRUCTURED_CODES) {
@@ -153,6 +174,7 @@ fn termination_from_mcp_error(err: &McpError) -> Option<StructuredStreamTerminat
             scope: None,
             retryable: default_retryable_for_code(code),
             retry_after_ms: None,
+            message_snippet: None,
         });
     }
     None
@@ -185,7 +207,20 @@ fn failure_kind_for_code(
     }
 }
 
-fn sanitized_termination_summary(op: &str, term: &StructuredStreamTermination) -> String {
+pub(super) fn sanitized_termination_summary(
+    op: &str,
+    term: &StructuredStreamTermination,
+) -> String {
+    let mut summary = fixed_termination_summary(op, term);
+    if let Some(snippet) = term.message_snippet.as_deref() {
+        summary.push_str(DIAGNOSTIC_SEPARATOR);
+        summary.push_str(snippet);
+    }
+    summary
+}
+
+/// Fixed part of the summary: closed fields only, never server text.
+fn fixed_termination_summary(op: &str, term: &StructuredStreamTermination) -> String {
     let code_str = term.code.as_str();
     let scope_part = term
         .scope
@@ -362,10 +397,14 @@ fn map_poll_error(transport_kind: &'static str, err: McpError) -> PollTransportE
 
 /// Sanitize a mid-stream `EventStreamEndReason::Rejected` into a single-stream
 /// [`StreamReadError::StreamFailed`] carrying closed structured fields
-/// (`code`, `scope`, `retryable`, `retryAfterMs`) without copying untrusted
-/// `message` or raw `data` fields.
-pub(super) fn map_stream_rejected(code: i64, data: Option<&Value>) -> StreamReadError {
-    if let Some(term) = parse_structured_termination(Some(code), data) {
+/// (`code`, `scope`, `retryable`, `retryAfterMs`) and a bounded snippet of the
+/// untrusted `message`, without copying the raw `message` or `data` fields.
+pub(super) fn map_stream_rejected(
+    code: i64,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> StreamReadError {
+    if let Some(term) = parse_structured_termination(Some(code), data, message) {
         let cursor_expired = term.code == StructuredStreamErrorCode::CursorExpired;
         let retryable = match term.code {
             StructuredStreamErrorCode::InvalidCursor
@@ -418,6 +457,7 @@ pub(super) fn map_stream_rejected(code: i64, data: Option<&Value>) -> StreamRead
             scope,
             retryable,
             retry_after_ms,
+            message_snippet: None,
         })
     } else {
         None
@@ -764,9 +804,15 @@ impl EventStreamReader for UxcEventStreamReader {
                             Ok(None)
                         }
                     }
-                    EventStreamEndReason::Rejected { code, data, .. } => {
-                        Err(map_stream_rejected(code, data.as_ref()))
-                    }
+                    EventStreamEndReason::Rejected {
+                        code,
+                        message,
+                        data,
+                    } => Err(map_stream_rejected(
+                        code,
+                        Some(message.as_str()),
+                        data.as_ref(),
+                    )),
                     _ => Ok(None),
                 }
             }

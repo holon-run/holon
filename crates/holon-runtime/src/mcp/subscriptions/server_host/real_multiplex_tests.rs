@@ -875,7 +875,7 @@ async fn real_stdio_ten_bindings_multiplex_interleave_cancel_overflow_rpc_reject
             .await;
 
             // 3) Single-stream Rejected (with untrusted message & data) and Terminated
-            //    must NOT restart the shared instance or leak untrusted text!
+            //    must NOT restart the shared instance or leak data/credentials.
             let s3_first_req_id = fetch_state(&http, &control_url).await["active_streams"]["s3"]
                 ["req_id"]
                 .as_i64()
@@ -890,7 +890,7 @@ async fn real_stdio_ten_bindings_multiplex_interleave_cancel_overflow_rpc_reject
                             "kind": "rejected",
                             "slot": "s2",
                             "code": -32000,
-                            "message": "UNTRUSTED_SERVER_SECRET_MSG_991",
+                            "message": "upstream rejected api_key=UNTRUSTED_CREDENTIAL_991, recheck bot secret",
                             "data": {
                                 "code": "INVALID_ARGUMENTS",
                                 "secret": "UNTRUSTED_DATA_SECRET_992"
@@ -905,7 +905,9 @@ async fn real_stdio_ten_bindings_multiplex_interleave_cancel_overflow_rpc_reject
             )
             .await;
 
-            // s2 stops Degraded with sanitized error (no untrusted msg/data).
+            // s2 stops Degraded with sanitized error: the closed code and the
+            // redacted message diagnostic are kept, credentials and raw
+            // `error.data` are not.
             wait_until_async(Duration::from_secs(10), || {
                 let host = host.clone();
                 let bid = bindings[2].spec.binding_id.clone();
@@ -917,9 +919,14 @@ async fn real_stdio_ten_bindings_multiplex_interleave_cancel_overflow_rpc_reject
             let b2_after = get_binding(&host, "default", &bindings[2].spec.binding_id).await;
             let b2_err = b2_after.last_error.as_deref().unwrap_or("");
             assert!(
-                !b2_err.contains("UNTRUSTED_SERVER_SECRET_MSG_991")
-                    && !b2_err.contains("UNTRUSTED_DATA_SECRET_992"),
-                "untrusted rejection message/data must never be stored verbatim: {b2_err}"
+                b2_err.ends_with(
+                    "code=INVALID_ARGUMENTS, message=upstream rejected api_key=[REDACTED], recheck bot secret"
+                ),
+                "closed code and redacted diagnostic must be recorded: {b2_err}"
+            );
+            assert!(
+                !b2_err.contains("UNTRUSTED_CREDENTIAL_991") && !b2_err.contains("UNTRUSTED_DATA_SECRET_992"),
+                "credentials and raw `error.data` must never be stored: {b2_err}"
             );
 
             // s3 reopens cleanly on the SAME PID after Terminated.
