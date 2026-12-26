@@ -353,25 +353,10 @@ fn cli_db_needs_initialization(path: &Path) -> Result<bool> {
     // change the database. Do not ignore committed migrations in a live WAL.
     let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("inspecting runtime db schema at {}", path.display()))?;
-    // Test for existence before preparing a query against the ledger.
-    // `current_schema_version` would create it as a side effect.
-    let has_migration_ledger: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table'
-                       AND name = 'schema_migrations')",
-        [],
-        |row| row.get(0),
-    )?;
-    let current: i64 = if has_migration_ledger {
-        connection.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )?
-    } else {
-        0
-    };
+    let plan = holon_storage::migrations::inspect_upgrade(&connection)?;
+    let current = plan.current;
     let supported = max_known_migration_version();
-    if current == supported {
+    if current >= supported && !plan.verified_backup {
         return Ok(false);
     }
     if current == 0 {
@@ -384,11 +369,6 @@ fn cli_db_needs_initialization(path: &Path) -> Result<bool> {
         if empty {
             return Ok(true);
         }
-    }
-    if current > supported {
-        bail!(
-            "runtime db schema version {current} is newer than this binary supports ({supported})"
-        );
     }
     bail!(
         "runtime db schema version {current} requires an upgrade to {supported}; \
@@ -1640,8 +1620,6 @@ impl RuntimeDb {
                 .connection_mutex()
                 .lock()
                 .map_err(|_| anyhow!("runtime db writer mutex poisoned"))?;
-            configure_new_database_auto_vacuum(&connection)?;
-            configure_persistent_database(&connection)?;
             Ok((turn, connection))
         })();
         if let Some(span) = open_lock_span {
@@ -1659,6 +1637,8 @@ impl RuntimeDb {
             .map(|(scope, site)| scope.child_counted(site.schema_migrate()));
         let schema_result = (|| -> Result<holon_storage::migrations::MigrationRunSummary> {
             self.backup_before_cross_version_upgrade(&connection)?;
+            configure_new_database_auto_vacuum(&connection)?;
+            configure_persistent_database(&connection)?;
             migrations::migrate_observed(&mut connection)
         })();
         if let Some(span) = schema_span {
@@ -1723,19 +1703,32 @@ impl RuntimeDb {
         Ok(())
     }
 
-    /// Verified pre-upgrade backup of an existing database whose schema
-    /// version is behind this binary (#4708). A brand-new database
-    /// (version 0) and an already-current one skip the snapshot, so only a
-    /// real cross-version upgrade pays for it. A backup failure aborts the
-    /// migration: without a verified rollback snapshot, `holon.prev` would
-    /// be the only recovery path.
+    /// Under the migration lock, before even changing persistent pragmas.
     fn backup_before_cross_version_upgrade(&self, connection: &Connection) -> Result<()> {
-        let current_version = current_schema_version(connection)?;
-        let max_known = max_known_migration_version();
-        if current_version == 0 || current_version >= max_known {
+        let started = std::time::Instant::now();
+        let plan = holon_storage::migrations::inspect_upgrade(connection)?;
+        let result = if plan.verified_backup {
+            self.create_verified_backup(SCHEMA_UPGRADE_BACKUP_LABEL)
+                .map(Some)
+        } else {
+            Ok(None)
+        };
+        tracing::info!(
+            from_schema_version = plan.current,
+            to_schema_version = max_known_migration_version(),
+            strategy = if plan.verified_backup {
+                "verified"
+            } else {
+                "skip"
+            },
+            reason = plan.reason,
+            duration_ms = started.elapsed().as_millis(),
+            success = result.is_ok(),
+            "runtime database upgrade backup strategy"
+        );
+        let Some(backup_path) = result? else {
             return Ok(());
-        }
-        let backup_path = self.create_verified_backup(SCHEMA_UPGRADE_BACKUP_LABEL)?;
+        };
         let pruned = holon_storage::maintenance::prune_verified_backups(
             &self.path,
             SCHEMA_UPGRADE_BACKUP_LABEL,
@@ -1743,8 +1736,8 @@ impl RuntimeDb {
         );
         tracing::info!(
             backup_path = %backup_path.display(),
-            from_schema_version = current_version,
-            to_schema_version = max_known,
+            from_schema_version = plan.current,
+            to_schema_version = max_known_migration_version(),
             pruned_backups = pruned.len(),
             "created verified runtime database backup before schema upgrade"
         );

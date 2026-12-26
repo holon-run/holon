@@ -29,6 +29,8 @@ use holon_domain::{
     WorkItemRecord,
 };
 
+mod compatibility;
+pub use compatibility::{inspect_upgrade, recover_queue_injection_v152, UpgradePlan};
 mod history;
 mod shadow_retirement;
 pub use history::{FIRST_FEATURE_VERSION, LAST_FEATURE_VERSION};
@@ -5382,6 +5384,11 @@ ALTER TABLE provider_quota_incidents
         name: WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME,
         sql: "",
     },
+    Migration {
+        version: MIGRATION_COMPATIBILITY_VERSION,
+        name: "migration_backward_compatibility",
+        sql: "ALTER TABLE schema_migrations ADD COLUMN backward_compatible INTEGER NOT NULL DEFAULT 0",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5399,6 +5406,7 @@ pub const PRIVATE_IDENTITY_PARTITION_COLLAPSE_NAME: &str = "private_identity_par
 pub const QUEUE_INJECTION_REQUESTS_VERSION: i64 = 153;
 pub const QUEUE_INJECTION_REQUESTS_NAME: &str = "queue_injection_requests";
 pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_VERSION: i64 = 154;
+const MIGRATION_COMPATIBILITY_VERSION: i64 = 155;
 pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME: &str =
     "workspace_usage_active_reference_indexes";
 
@@ -6475,7 +6483,14 @@ fn apply_migration_transaction(
         backfill_wait_condition_payload_columns(transaction)?;
         backfill_work_item_recheck_columns(transaction)?;
     }
-    transaction.execute_batch(migration.sql)?;
+    if migration.version == QUEUE_INJECTION_REQUESTS_VERSION {
+        compatibility::validate_queue_table(transaction, false)?;
+    }
+    if migration.version != MIGRATION_COMPATIBILITY_VERSION
+        || !compatibility::has_declaration(transaction)?
+    {
+        transaction.execute_batch(migration.sql)?;
+    }
     if migration.name == "retire_work_item_in_flight" {
         refresh_retired_work_item_input_evidence(transaction)?;
         transaction.execute_batch(
@@ -6573,6 +6588,19 @@ fn apply_migration_transaction(
     }
     if migration.name == WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME {
         migrate_workspace_usage_active_reference_indexes(transaction)?;
+    }
+    if migration.version >= MIGRATION_COMPATIBILITY_VERSION {
+        transaction.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at, backward_compatible)
+             VALUES (?1, ?2, ?3, ?4)",
+            (
+                migration.version,
+                migration.name,
+                timestamp(Utc::now()),
+                migration.backward_compatible(),
+            ),
+        )?;
+        return Ok(());
     }
     transaction.execute(
         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -10969,16 +10997,12 @@ pub fn migrate_observed(
     connection: &mut Connection,
     mut runtime_backfill: impl FnMut(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
 ) -> Result<MigrationRunSummary> {
-    ensure_migration_table(connection)?;
-    let current_version = current_schema_version(connection)?;
+    let plan = inspect_upgrade(connection)?;
     let max_known_version = max_known_migration_version();
-    if current_version > max_known_version {
-        bail!(
-            "runtime db schema version {} is newer than this binary supports ({})",
-            current_version,
-            max_known_version
-        );
+    if plan.current > max_known_version {
+        return Ok(MigrationRunSummary::default());
     }
+    ensure_migration_table(connection)?;
     history::reconcile_feature_history(connection)?;
     let current_version = current_schema_version(connection)?;
     let mut applied = 0u64;
