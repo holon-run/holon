@@ -3277,6 +3277,15 @@ fn runtime_generated_recovery_input(message: &MessageEnvelope) -> bool {
         )
 }
 
+// A canonical activation alone is not permission to repeat a followup
+// that may already have delivered independent work.
+fn followup_requires_replay_authority(message: &MessageEnvelope) -> bool {
+    message.kind == MessageKind::InternalFollowup
+        && !runtime_generated_recovery_input(message)
+        && !matches!(&message.origin, MessageOrigin::System { subsystem }
+            if matches!(subsystem.as_str(), "work_queue" | "task_result_recovery"))
+}
+
 /// A work-command lane conflict raised while an input is being dispatched.
 ///
 /// The lane names a live turn; a conflict means the runtime raced its own
@@ -6560,6 +6569,12 @@ impl RuntimeHandle {
             agent_state: None,
             message_evidence: terminal_transition
                 .and_then(|transition| transition.provider_recovery_message.clone())
+                .or_else(|| {
+                    if record.status != QueueEntryStatus::Interrupted {
+                        return None;
+                    }
+                    terminal_settlement_fence.as_deref()?.source().cloned()
+                })
                 .into_iter()
                 .collect(),
             transcript_entries: transcript_entries
@@ -7233,6 +7248,7 @@ impl RuntimeHandle {
         Box<impl std::future::Future<Output = Result<TerminalSettlementDisposition>> + Send + 'a>,
     > {
         Box::pin(self.commit_queue_terminal_settlement_resilient_inner(
+            None,
             record,
             audit_events,
             terminal_transition,
@@ -7245,6 +7261,7 @@ impl RuntimeHandle {
 
     async fn commit_queue_terminal_settlement_resilient_inner(
         &self,
+        bound_failure: Option<(&MessageEnvelope, &str, &str)>,
         record: QueueEntryRecord,
         audit_events: Vec<AuditEvent>,
         terminal_transition: &turn::TurnTerminalTransition,
@@ -7297,6 +7314,24 @@ impl RuntimeHandle {
                 other => break other,
             }
         };
+        let original = bound_failure
+            .map(|(message, run, attempt)| {
+                crate::runtime_db::transitions::TerminalSettlementFence::for_bound_failure(
+                    &self.inner.runtime_db,
+                    &resident_input_evidence::InputEvidenceScope {
+                        agent_id: record.agent_id.clone(),
+                        identity_incarnation: self.inner.identity_incarnation,
+                    },
+                    &record,
+                    message,
+                    run,
+                    &terminal_transition.terminal.turn_id,
+                    attempt,
+                    false,
+                )
+                .map(Box::new)
+            })
+            .transpose()?;
         let commit_intended = |fence| {
             Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
                 record.clone(),
@@ -7307,7 +7342,7 @@ impl RuntimeHandle {
                 transcript_entries.clone(),
                 brief_evidence.clone(),
                 None,
-                fence,
+                original.clone().or(fence),
             ))
         };
         let (mut error, execution_witness, materialization_failed) = match materialized_witness {
@@ -7467,19 +7502,16 @@ impl RuntimeHandle {
                 || (!materialization_failed
                     && terminal_transition.terminal.kind != TurnTerminalKind::Completed))
         {
-            if let Err(retry_error) = self
-                .commit_queue_terminal_settlement_with_evidence(
-                    record,
-                    audit_events,
-                    true,
-                    Some(terminal_transition),
-                    agent_update,
-                    transcript_entries,
-                    brief_evidence,
-                    None,
-                )
-                .await
-            {
+            if let Err(retry_error) = commit_intended(None).await {
+                if original.is_some()
+                    && self.terminal_settlement_readback(
+                        &record,
+                        terminal_transition,
+                        execution_witness.as_ref(),
+                    )? == TerminalSettlementReadback::Committed
+                {
+                    return Ok(TerminalSettlementDisposition::Intended);
+                }
                 return Err(preserve_input_evidence_not_prepared_context(
                     error,
                     retry_error,
@@ -7492,6 +7524,9 @@ impl RuntimeHandle {
             return Ok(TerminalSettlementDisposition::Intended);
         }
 
+        if original.is_some() {
+            return Err(error.context("unconfirmed bound failure settlement"));
+        }
         let fence = match capture_fence(false).await {
             Ok(fence) => fence,
             Err(fence_error) => {
@@ -8113,6 +8148,20 @@ impl RuntimeHandle {
                     return self.finish_interrupted_dispatch(original_run_id).await;
                 }
                 let aborted = err.downcast_ref::<CurrentRunAborted>().cloned();
+                let bound_attempt = if aborted.is_none()
+                    && message.kind == MessageKind::InternalFollowup
+                    && !provider_admission::is_parked_dispatch_rejection(&err)
+                {
+                    let agent = self.inner.agent.lock().await;
+                    agent
+                        .state
+                        .current_execution_binding
+                        .as_ref()
+                        .filter(|binding| binding.source_message_id == message.id)
+                        .and_then(|binding| binding.activation_id.clone())
+                } else {
+                    None
+                };
                 let (terminal, queue_status, mut audit_events, failure_artifacts) = if let Some(
                     aborted,
                 ) =
@@ -8170,6 +8219,14 @@ impl RuntimeHandle {
                             duration_ms,
                         )
                         .await
+                    };
+                    let queue_status = if queue_status == QueueEntryStatus::Interrupted
+                        && bound_attempt.is_some()
+                        && followup_requires_replay_authority(message)
+                    {
+                        QueueEntryStatus::Quarantined
+                    } else {
+                        queue_status
                     };
                     error!(
                         message_id = %message.id,
@@ -8279,8 +8336,11 @@ impl RuntimeHandle {
                         .as_ref()
                         .map(|artifacts| artifacts.failure_summary.clone()),
                 };
-                let settlement = self
-                    .commit_queue_terminal_settlement_resilient(
+                let settlement = Box::pin(
+                    self.commit_queue_terminal_settlement_resilient_inner(
+                        bound_attempt
+                            .as_deref()
+                            .map(|id| (message, original_run_id, id)),
                         QueueEntryRecord {
                             message_id: message.id.clone(),
                             agent_id: message.agent_id.clone(),
@@ -8301,8 +8361,9 @@ impl RuntimeHandle {
                             .map(|artifacts| vec![artifacts.brief.clone()])
                             .unwrap_or_default(),
                         u64::try_from(processing_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 match &settlement {
                     Ok(TerminalSettlementDisposition::Intended) => tracing::info!(
                         message_id = %message.id,
@@ -8799,7 +8860,7 @@ impl RuntimeHandle {
                 .map(|binding| self.inner.storage.read_turn_by_id(&binding.turn_id))
                 .transpose()?
                 .flatten();
-            let (canonical_attachment, has_batch_attachment, retired_operator_replay) =
+            let (canonical_attachment, has_batch_attachment, retired_operator_replay, open_source) =
                 self.inner.runtime_db.read_for_preparation(|tx| {
                     let canonical =
                         crate::runtime_db::task_result_settlement::canonical_live_turn_id_tx(
@@ -8833,7 +8894,11 @@ impl RuntimeHandle {
                         }
                         _ => None,
                     };
-                    Ok((canonical, has_batch, retired_operator_replay))
+                    let open_source = followup_requires_replay_authority(&message)
+                        && crate::runtime_db::transitions::TerminalSettlementFence::has_open_turn_for_message_tx(
+                            tx, &agent_id, &message.id,
+                        )?;
+                    Ok((canonical, has_batch, retired_operator_replay, open_source))
                 })?;
             let attachment_turn_id = canonical_attachment.or_else(|| {
                 // A recovery dispatch can crash before its first batch. Close
@@ -8870,6 +8935,7 @@ impl RuntimeHandle {
                             if admitted == &activation_id))
                 .then(|| turn.turn_id.clone())
             });
+            let bound_turn_id = bound_turn.as_ref().map(|turn| turn.turn_id.clone());
             let source_turn = attachment_turn_id
                 .as_deref()
                 .or(message.turn_id.as_deref())
@@ -8893,6 +8959,16 @@ impl RuntimeHandle {
                     terminal.kind == crate::types::TurnTerminalKind::Completed
                 })
             });
+            let unresolved_followup = followup_requires_replay_authority(&message)
+                && !initial_provider_recovery
+                && (open_source
+                    || has_batch_attachment
+                    || attempt.turn_id.is_some()
+                    || guard
+                        .state
+                        .current_execution_binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.source_message_id == message.id));
             let interrupted_attachment = if terminal_turn.is_none()
                 && matches!(
                     attempt.state,
@@ -8904,10 +8980,29 @@ impl RuntimeHandle {
                     .filter(|turn| {
                         attachment_turn_id.as_deref() == Some(turn.turn_id.as_str())
                             && turn.terminal.is_none()
+                            && (!unresolved_followup
+                                || (turn.run_id.is_some()
+                                    && attempt
+                                        .run_id
+                                        .as_ref()
+                                        .is_none_or(|run| turn.run_id.as_ref() == Some(run))
+                                    && bound_turn_id.as_ref().is_none_or(|id| id == &turn.turn_id)
+                                    && turn.effective_owner() == owner
+                                    && turn
+                                        .trigger
+                                        .as_ref()
+                                        .and_then(|trigger| trigger.message_id.as_ref())
+                                        == Some(&message.id)
+                                    && attempt
+                                        .turn_id
+                                        .as_ref()
+                                        .is_none_or(|id| id == &turn.turn_id)))
                     })
                     .cloned()
                     .map(|mut turn| {
-                        let reason = if retired_operator_replay == Some(false) {
+                        let reason = if unresolved_followup {
+                            "bound_followup_without_replay_authority"
+                        } else if retired_operator_replay == Some(false) {
                             "runtime_recovery_operator_dispatch_uncertain"
                         } else {
                             "interrupted_queue_claim_reentry"
@@ -8973,6 +9068,8 @@ impl RuntimeHandle {
                         unsettled_claim::ReplayFence::CurrentCanonicalLifecycle
                     } else if initial_provider_recovery {
                         unsettled_claim::ReplayFence::InitialProviderRecovery
+                    } else if unresolved_followup {
+                        unsettled_claim::ReplayFence::Ambiguous
                     } else if work_queue_claim || canonical_first_attempt {
                         unsettled_claim::ReplayFence::ExactReplayable
                     } else {
@@ -9037,6 +9134,20 @@ impl RuntimeHandle {
                 entry.status = QueueEntryStatus::Quarantined;
                 entry.updated_at = self.now();
                 let message_id = entry.message_id.clone();
+                let interruption = (unresolved_followup || retired_operator_replay.is_some())
+                    .then_some(interrupted_attachment)
+                    .flatten();
+                let fence = if unresolved_followup {
+                    interruption.as_ref().map(|turn| {
+                        crate::runtime_db::transitions::TerminalSettlementFence::for_bound_failure(
+                            &self.inner.runtime_db, &guard.input_evidence_scope(), &entry, &message,
+                            turn.run_id.as_deref().context("missing bound run")?,
+                            &turn.turn_id, &activation_id, true,
+                        ).map(Box::new)
+                    }).transpose()?
+                } else {
+                    None
+                };
                 let execution_protocol =
                     crate::runtime_db::transitions::ExecutionProtocolTransition {
                         bootstrap: None,
@@ -9067,9 +9178,7 @@ impl RuntimeHandle {
                                 agent_state: None,
                                 message_evidence: Vec::new(),
                                 transcript_entries: Vec::new(),
-                                turn_record: terminal_turn.cloned().or_else(|| {
-                                    retired_operator_replay.and(interrupted_attachment.clone())
-                                }),
+                                turn_record: interruption.clone(),
                                 audit_events: vec![AuditEvent::legacy(
                                     "unsettled_claim_reconciled",
                                     serde_json::json!({
@@ -9079,7 +9188,7 @@ impl RuntimeHandle {
                                         "work_item_id": work_item_id,
                                         "decision": "interrupt_and_quarantine",
                                         "reason": reason,
-                                        "terminal_turn_id": interrupted_attachment.as_ref().map(|turn| &turn.turn_id),
+                                        "terminal_turn_id": interruption.as_ref().map(|turn| &turn.turn_id),
                                         "recovery_generation": u32::from(
                                             attempt.recovery_of_attempt_id.is_some()
                                         ),
@@ -9089,7 +9198,7 @@ impl RuntimeHandle {
                                 notify_scheduler: true,
                                 fault: self.take_transition_fault(),
                                 brief_evidence: Vec::new(),
-                            })); prepared.execution_protocol = Clone::clone(&execution_protocol); prepared })
+                            })); prepared.execution_protocol = Clone::clone(&execution_protocol); prepared.terminal_settlement_fence = fence; prepared })
                     .await?;
                 if commit.applied {
                     recovered += 1;

@@ -599,6 +599,293 @@ impl AgentProvider for DetachedCompletionThenWaitProvider {
     }
 }
 
+#[tokio::test]
+async fn bound_followup_settles_without_resident_history() -> Result<()> {
+    check_bound_followup(None, Attachment::Missing).await
+}
+
+#[tokio::test]
+async fn bound_followup_recovers_after_rollback() -> Result<()> {
+    check_bound_followup(Some(TransitionFaultPoint::BeforeCommit), Attachment::Unique).await
+}
+
+#[tokio::test]
+async fn bound_followup_quarantines_missing_attachment() -> Result<()> {
+    check_bound_followup(
+        Some(TransitionFaultPoint::BeforeCommit),
+        Attachment::Missing,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn bound_followup_quarantines_ambiguous_attachment() -> Result<()> {
+    check_bound_followup(
+        Some(TransitionFaultPoint::BeforeCommit),
+        Attachment::Ambiguous,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn bound_followup_reads_back_lost_receipt() -> Result<()> {
+    check_bound_followup(
+        Some(TransitionFaultPoint::TerminalCommitAckLost),
+        Attachment::Missing,
+    )
+    .await
+}
+
+#[derive(PartialEq)]
+enum Attachment {
+    Missing,
+    Unique,
+    Ambiguous,
+}
+
+async fn check_bound_followup(
+    fault: Option<TransitionFaultPoint>,
+    attachment: Attachment,
+) -> Result<()> {
+    let dir = tempdir()?;
+    let workspace = tempdir()?;
+    let new_runtime = |provider: Arc<dyn AgentProvider>| {
+        RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider,
+            "default".into(),
+            continuation_context_config(),
+        )
+    };
+    let seed = new_runtime(Arc::new(StubProvider::new("unused")))?;
+    let active = seed
+        .create_work_item("continue".into(), None, None, vec![])
+        .await?;
+    seed.pick_work_item(active.id.clone()).await?;
+    let detached = seed
+        .create_work_item("deliver".into(), None, None, vec![])
+        .await?;
+    drop(seed);
+    let provider = Arc::new(CompleteWorkItemReportProvider {
+        work_item_id: detached.id.clone(),
+        report_text: None,
+        validate_detached_sequence: true,
+        calls: Mutex::new(0),
+    });
+    let runtime = new_runtime(provider.clone())?;
+    let mut message = MessageEnvelope::new(
+        "default",
+        MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: "test".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "deliver independent result".into(),
+        },
+    );
+    message.work_item_id = Some(active.id);
+    runtime.enqueue(message).await?;
+    let scheduler = scheduler_executor::SchedulerDecisionExecutor::new(&runtime);
+    let scheduler_executor::RunLoopPoll::Message(scheduled) = scheduler.poll().await? else {
+        bail!("followup not claimed");
+    };
+    let message = scheduled.message;
+    let run = scheduled.running_state.current_run_id.unwrap();
+    let transition = runtime
+        .process_message_with_plan_deferred(
+            message.clone(),
+            scheduled.dispatch_plan,
+            &scheduled.scheduler_decision,
+        )
+        .await?;
+    assert!(transition.provider_recovery_message.is_none());
+    assert_eq!(*provider.calls.lock().await, 3);
+    let result = runtime
+        .latest_work_item(&detached.id)
+        .await?
+        .unwrap()
+        .result_brief_id
+        .unwrap();
+    let error = {
+        let mut guard = runtime.begin_mutation().await?;
+        let inputs = guard.capture_input_evidence()?;
+        assert!(guard
+            .queue
+            .peek_next_matching(|m| m.id == message.id)
+            .is_none());
+        guard.state.current_run_id = Some("different-run".into());
+        let conflict = runtime
+            .retry_started_dispatch(&guard, &message, &inputs, None)
+            .unwrap_err();
+        assert!(
+            conflict.to_string().contains("unfinished different run"),
+            "{conflict:#}"
+        );
+        guard.state.current_run_id = Some(run.clone());
+        guard.unprepare_input_evidence_fixture().await?;
+        guard.capture_input_evidence().err().unwrap()
+    };
+    let db = &runtime.inner.runtime_db;
+    let turn_id = &transition.terminal.turn_id;
+    let turn = || {
+        runtime
+            .inner
+            .storage
+            .read_turn_by_id(turn_id)
+            .map(Option::unwrap)
+    };
+    assert!(turn()?.terminal.is_none());
+    let rollback = fault == Some(TransitionFaultPoint::BeforeCommit);
+    if let Some(fault) = fault {
+        runtime.inject_next_terminal_transition_fault(fault);
+        if rollback {
+            runtime
+                .inner
+                .terminal_transition_faults
+                .lock()
+                .unwrap()
+                .push_back(fault);
+        }
+    }
+    let settlement = runtime
+        .finish_scheduled_message_processing(&message, &run, std::time::Instant::now(), Err(error))
+        .await;
+    if rollback {
+        let err = settlement.unwrap_err();
+        assert!(
+            runtime
+                .inner
+                .terminal_transition_faults
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{err:#}"
+        );
+        assert!(turn()?.terminal.is_none());
+        assert_eq!(
+            db.queue_entries().latest(&message.id)?.unwrap().status,
+            QueueEntryStatus::Dequeued
+        );
+        // A followup can fail before its first live batch. Exercise both
+        // that natural case and a durable batch attachment for this A/T.
+        if attachment != Attachment::Missing {
+            let mut attached = turn()?;
+            let activation_id = scheduler_executor::canonical_activation_id(&message.id);
+            attached
+                .live_input_batches
+                .push(crate::types::LiveInputBatchRecord {
+                    safe_point: crate::types::LiveInputSafePoint::new(&activation_id, 1),
+                    activation_id,
+                    cutoff: runtime.now(),
+                    max_items: 8,
+                    max_bytes: 4096,
+                    rendered_bytes: 0,
+                    result_identities: vec![],
+                    ordinary_message_ids: vec![],
+                    items: vec![],
+                });
+            db.transaction(|tx| {
+                assert_eq!(tx.execute("UPDATE turn_records SET payload_json=?1 WHERE turn_id=?2", rusqlite::params![serde_json::to_string(&attached)?, turn_id])?, 1);
+                if attachment == Attachment::Ambiguous {
+                    tx.execute("INSERT INTO turn_records(turn_id, turn_index, agent_id, created_at, payload_json)
+                        SELECT 'other-turn', turn_index+1, agent_id, created_at, json_set(payload_json,'$.turn_id','other-turn')
+                        FROM turn_records WHERE turn_id=?1", [turn_id])?;
+                }
+                Ok(())
+            })?;
+        }
+        runtime.record_runtime_loop_failure(&err).await;
+    } else {
+        settlement?;
+    }
+    for _ in 0..2 {
+        runtime.bootstrap_with_startup_observation(None).await?;
+    }
+    let entry = db.queue_entries().latest(&message.id)?.unwrap();
+    assert_eq!(entry.status, QueueEntryStatus::Quarantined);
+    assert_eq!(
+        turn()?.terminal.map(|t| t.kind),
+        (!rollback || attachment == Attachment::Unique).then_some(TurnTerminalKind::Interrupted)
+    );
+    assert_eq!(
+        runtime
+            .latest_work_item(&detached.id)
+            .await?
+            .unwrap()
+            .result_brief_id
+            .as_ref(),
+        Some(&result)
+    );
+    assert_eq!(
+        runtime
+            .recent_briefs(20)
+            .await?
+            .iter()
+            .filter(|b| b.id == result)
+            .count(),
+        1
+    );
+    let protocol = db
+        .transitions()
+        .load_execution_protocol_state_if_initialized("default")?
+        .unwrap();
+    let attempts: Vec<_> = protocol
+        .attempts
+        .values()
+        .filter(|a| a.source_message_id.as_ref() == Some(&message.id))
+        .collect();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].state,
+        crate::domain::execution_protocol::ExecutionAttemptState::Interrupted
+    );
+    let events = runtime.storage().read_recent_events(200)?;
+    let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count("unsettled_claim_reconciled"), usize::from(rollback));
+    assert_eq!(count("turn_terminal_aborted"), 0);
+    assert_eq!(count("completion_report_request_completed"), 1);
+    assert_eq!(*provider.calls.lock().await, 3);
+    assert!(runtime
+        .inner
+        .agent
+        .lock()
+        .await
+        .queue
+        .peek_next_matching(|m| m.id == message.id)
+        .is_none());
+    let mut next = MessageEnvelope::new(
+        "default",
+        MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: "test".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "independent input".into(),
+        },
+    );
+    next.work_item_id = message.work_item_id.clone();
+    let next = runtime.enqueue(next).await?;
+    use scheduler_executor::RunLoopPoll;
+    match scheduler.poll().await? {
+        RunLoopPoll::Message(claimed) => assert_eq!(claimed.message.id, next.id),
+        RunLoopPoll::Idle => bail!(
+            "idle after enqueue: {:?}",
+            db.queue_entries().latest(&next.id)?
+        ),
+        RunLoopPoll::Stopped(..) => bail!("runtime stopped"),
+        RunLoopPoll::AuthorityBlocked => bail!("authority blocked"),
+        _ => bail!("independent input was blocked"),
+    }
+    Ok(())
+}
+
 async fn assert_detached_completion_continues_current_execution(
     report_text: Option<&str>,
     expected_provider_calls: usize,
