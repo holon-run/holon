@@ -1204,27 +1204,61 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn bootstrap_recovered(&self) -> Result<AgentState> {
-        // A past deadline is not a receipt. Resolve historical evidence outside
-        // mutation ownership and discard it if the publication changed.
-        let consumed = match self.runtime.inner.mutation_owner.capture()? {
-            Some(root) if self.completed_sleep_wake(&root.state)? => Some(root.token),
-            _ => None,
-        };
-        let mut guard = self.runtime.begin_mutation().await?;
-        let facts = BootstrapRecoveryFacts {
-            queued_messages: guard.queue.len(),
-        };
-        let clear_sleep = consumed.is_some()
-            && facts.queued_messages == 0
-            && consumed == Some(guard.capture_published_root()?.token);
-        if clear_sleep {
-            guard.state.sleeping_until = None;
+        let deadline =
+            tokio::time::Instant::now() + self.runtime.bootstrap_reconcile_wait_timeout();
+        self.bootstrap_recovered_until(deadline).await
+    }
+
+    pub(super) async fn bootstrap_recovered_until(
+        &self,
+        reconcile_deadline: tokio::time::Instant,
+    ) -> Result<AgentState> {
+        loop {
+            // A past deadline is not a receipt. Resolve historical evidence outside
+            // mutation ownership and discard it if the publication changed.
+            // Wait out any concurrent commit or pending prior reconciliation instead
+            // of failing bootstrap on a retryable `NeedsReconcile` window.
+            let consumed = match self
+                .runtime
+                .capture_published_root_reconciling_until(reconcile_deadline)
+                .await?
+            {
+                Some(root) if self.completed_sleep_wake(&root.state)? => Some(root.token),
+                _ => None,
+            };
+            let mut guard = match self.runtime.begin_mutation().await {
+                Ok(guard) => guard,
+                Err(error)
+                    if RuntimeHandle::is_retryable_needs_reconcile(&error)
+                        && self.runtime.accepts_execution_admission()
+                        && tokio::time::Instant::now() < reconcile_deadline =>
+                {
+                    let remaining =
+                        reconcile_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(
+                        remaining.min(RuntimeHandle::BOOTSTRAP_RECONCILE_POLL_INTERVAL),
+                    )
+                    .await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let facts = BootstrapRecoveryFacts {
+                queued_messages: guard.queue.len(),
+            };
+            let clear_sleep = consumed.is_some()
+                && facts.queued_messages == 0
+                && consumed == Some(guard.capture_published_root()?.token);
+            if clear_sleep {
+                guard.state.sleeping_until = None;
+            }
+            if apply_bootstrap_recovered_projection(&mut guard.state, facts) || clear_sleep {
+                guard.persist_state(&self.runtime.inner.storage).await?;
+            }
+            return Ok(guard.state.clone());
         }
-        if apply_bootstrap_recovered_projection(&mut guard.state, facts) || clear_sleep {
-            guard.persist_state(&self.runtime.inner.storage).await?;
-        }
-        Ok(guard.state.clone())
     }
 
     fn completed_sleep_wake(&self, state: &AgentState) -> Result<bool> {

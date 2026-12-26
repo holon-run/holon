@@ -3234,3 +3234,50 @@ fn source_invalid_rejection_race_fixture(
         Ok(())
     })
 }
+
+#[tokio::test]
+async fn bootstrap_recovered_waits_for_concurrent_committing_mutation() -> Result<()> {
+    use crate::runtime::http_test_support::queue_mutation_witness;
+    use crate::runtime::mutation_owner::{
+        MutationOwner, MutationReservation, WitnessUnknownResolution,
+    };
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime::tests::support::LifecycleHarness;
+
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime().clone();
+    let owner = runtime.inner.mutation_owner.clone();
+    let scope = InputEvidenceScope {
+        agent_id: owner.agent_id().to_owned(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    let witness = queue_mutation_witness("concurrent-commit-bootstrap", scope, runtime.now())?;
+    let mut reservations = MutationOwner::reserve_all(vec![owner]).await?;
+    let key = MutationReservation::begin_all_with_witness(
+        &mut reservations,
+        "concurrent-commit-bootstrap".into(),
+        witness.clone(),
+    )?
+    .remove(0);
+
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        witness.finish_original_attempt();
+        let resolution =
+            MutationReservation::resolve_input_unknown(&mut reservations, &key, &witness, None)
+                .expect("resolve uncommitted witness");
+        assert_eq!(resolution, WitnessUnknownResolution::NotCommitted);
+        drop(reservations);
+    });
+
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        SchedulerDecisionExecutor::new(&runtime).bootstrap_recovered(),
+    )
+    .await
+    .expect("bootstrap_recovered timed out")?;
+    releaser.await?;
+    assert_eq!(recovered.id, "default");
+    assert!(recovered.last_runtime_failure.is_none());
+    Ok(())
+}

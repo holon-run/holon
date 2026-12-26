@@ -928,6 +928,8 @@ struct RuntimeInner {
     recovered_timers: Mutex<Option<resident_scheduling::CapturedScheduling>>,
     bootstrap_result: StdMutex<Option<std::result::Result<(), BootstrapFailure>>>,
     bootstrap_notify: Notify,
+    #[cfg(test)]
+    bootstrap_reconcile_wait_timeout_override: StdMutex<Option<std::time::Duration>>,
     in_startup_bootstrap: AtomicBool,
     startup_rebuilt_commit_groups: StdMutex<std::collections::BTreeSet<String>>,
     startup_quarantine_fenced: AtomicBool,
@@ -3573,6 +3575,102 @@ impl RuntimeHandle {
             // Wait for normal publication without holding the state lock.
             // Unknown outcomes remain fenced rather than borrowing a DB row.
             self.reconcile_posture_observation().await?;
+        }
+    }
+
+    pub(super) const BOOTSTRAP_RECONCILE_WAIT_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(5);
+    pub(super) const BOOTSTRAP_RECONCILE_POLL_INTERVAL: std::time::Duration =
+        std::time::Duration::from_millis(20);
+
+    pub(super) fn is_retryable_needs_reconcile(error: &anyhow::Error) -> bool {
+        error.chain().any(|source| {
+            matches!(
+                source.downcast_ref::<mutation_owner::MutationOwnerError>(),
+                Some(mutation_owner::MutationOwnerError::NeedsReconcile(_))
+            )
+        })
+    }
+
+    pub(super) fn bootstrap_reconcile_wait_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(timeout) = *self
+            .inner
+            .bootstrap_reconcile_wait_timeout_override
+            .lock()
+            .unwrap()
+        {
+            return timeout;
+        }
+        Self::BOOTSTRAP_RECONCILE_WAIT_TIMEOUT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bootstrap_reconcile_wait_timeout_for_test(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) {
+        *self
+            .inner
+            .bootstrap_reconcile_wait_timeout_override
+            .lock()
+            .unwrap() = timeout;
+    }
+
+    /// Bounded wait for a retryable `NeedsReconcile` (`agent_reconciliation_pending`)
+    /// during runtime bootstrap. Unrecoverable reconciliation errors fail immediately,
+    /// and a persistent `NeedsReconcile` surfaces once the deadline expires.
+    pub(super) async fn reconcile_posture_observation_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut logged = false;
+        loop {
+            match self.reconcile_posture_observation().await {
+                Ok(()) => return Ok(()),
+                Err(error) if Self::is_retryable_needs_reconcile(&error) => {
+                    let now = tokio::time::Instant::now();
+                    if !self.accepts_execution_admission() || now >= deadline {
+                        return Err(error);
+                    }
+                    if !logged {
+                        logged = true;
+                        tracing::info!(
+                            agent_id = %self.inner.mutation_owner.agent_id(),
+                            "waiting for pending prior mutation reconciliation during runtime bootstrap"
+                        );
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    tokio::time::sleep(remaining.min(Self::BOOTSTRAP_RECONCILE_POLL_INTERVAL))
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Capture the current published snapshot during bootstrap, waiting boundedly
+    /// for any in-flight commit or pending reconciliation to settle before retrying.
+    pub(super) async fn capture_published_root_reconciling_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Arc<resident_state::AgentSnapshot>>> {
+        let mut reconciled_once = false;
+        loop {
+            match self.inner.mutation_owner.capture() {
+                Ok(root) => return Ok(root),
+                Err(error @ mutation_owner::MutationOwnerError::NeedsReconcile(_)) => {
+                    if reconciled_once
+                        && (!self.accepts_execution_admission()
+                            || tokio::time::Instant::now() >= deadline)
+                    {
+                        return Err(error.into());
+                    }
+                    self.reconcile_posture_observation_until(deadline).await?;
+                    reconciled_once = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -9388,14 +9486,18 @@ impl RuntimeHandle {
                 .store(true, Ordering::Release);
             let _bootstrap_scope_guard =
                 StartupBootstrapScopeGuard(&self.inner.in_startup_bootstrap);
+            let bootstrap_reconcile_deadline =
+                tokio::time::Instant::now() + self.bootstrap_reconcile_wait_timeout();
             let bootstrap = observe_startup_phase(observation, "runtime.bootstrap", async {
-                self.reconcile_posture_observation().await?;
+                self.reconcile_posture_observation_until(bootstrap_reconcile_deadline)
+                    .await?;
                 self.reconcile_loaded_control_obligations().await?;
                 self.bootstrap_recovery(observation).await?;
                 observe_startup_phase(
                     observation,
                     "runtime.bootstrap.scheduler",
-                    scheduler_executor::SchedulerDecisionExecutor::new(self).bootstrap_recovered(),
+                    scheduler_executor::SchedulerDecisionExecutor::new(self)
+                        .bootstrap_recovered_until(bootstrap_reconcile_deadline),
                 )
                 .await?;
                 observe_startup_phase(
