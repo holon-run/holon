@@ -1573,11 +1573,81 @@ async fn binding_prepare_and_outcome_across_purge_and_same_name_recreation_creat
         .unwrap();
     assert_eq!(agent_private_audit_count(&state, agent_id), 1);
 
-    // Drive prepare -> [full deletion purge + same-name recreation] -> outcome.
+    // 1. Purge-only window: prepare -> [full deletion purge to Deleted] -> outcome.
+    //    After purge and outcome append, the deleted agent must have zero private rows.
+    let purged_only_id = "purged-window-5938";
+    let purged_first =
+        seed_supervised_ephemeral_child(&state.host, &parent_id, purged_only_id).unwrap();
+    assert_eq!(purged_first.incarnation, 1);
+    state
+        .host
+        .runtime_db()
+        .audit_events()
+        .append(
+            Some(purged_only_id),
+            &AuditEvent::legacy("agent_heartbeat", serde_json::json!({"incarnation": 1})),
+        )
+        .unwrap();
+    assert_eq!(agent_private_audit_count(&state, purged_only_id), 1);
+
+    let state_for_purge = state.clone();
+    let handle = tokio::runtime::Handle::current();
+    let purge_only_result = tokio::task::spawn_blocking(move || {
+        connectors::save_audited_connector_change(
+            &state_for_purge,
+            connectors::BINDING_AUDIT_KIND,
+            serde_json::json!({
+                "source": "operator-caller",
+                "agent_id": purged_only_id,
+                "connector_id": "alpha",
+                "operation": "unbind",
+                "tools": ["*"],
+                "events": [],
+                "event_scopes": [],
+            }),
+            || {
+                handle.block_on(async {
+                    let (_, _, _) = state_for_purge
+                        .host
+                        .begin_public_agent_deletion(purged_only_id, false, "operator")
+                        .await
+                        .unwrap();
+                    execute_deletion_job_for_agent(&state_for_purge.host, purged_only_id)
+                        .await
+                        .unwrap();
+                    let (deleted_id, deleted_job) = state_for_purge
+                        .host
+                        .operator_agent_deletion_status(purged_only_id)
+                        .unwrap();
+                    assert_eq!(deleted_id.status, AgentRegistryStatus::Deleted);
+                    assert_eq!(deleted_job.unwrap().status, AgentDeletionStatus::Completed);
+                    assert_eq!(
+                        agent_private_audit_count(&state_for_purge, purged_only_id),
+                        0
+                    );
+                });
+                Ok(crate::config::PersistedConfigSaveOutcome::Durable)
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert!(purge_only_result.is_ok(), "{purge_only_result:?}");
+    assert_eq!(agent_private_audit_count(&state, purged_only_id), 0);
+    let host_events_after_purge = host_scoped_audit_events(&state);
+    let purge_intent = host_events_after_purge
+        .iter()
+        .find(|event| {
+            event.kind == "connector_binding_write"
+                && event.data["agent_id"] == purged_only_id
+                && event.data["operation"] == "unbind"
+        })
+        .expect("prepared binding audit for purged agent must be host-scoped");
+    assert_outcome_for_intent(&host_events_after_purge, purge_intent, "applied");
+
+    // 2. Purge + same-name recreation window: prepare -> [full purge + recreate inc 2] -> outcome.
     let state_for_blocking = state.clone();
     let handle = tokio::runtime::Handle::current();
-    let count_after_recreate = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
-    let count_for_blocking = std::sync::Arc::clone(&count_after_recreate);
     let save_result = tokio::task::spawn_blocking(move || {
         connectors::save_audited_connector_change(
             &state_for_blocking,
@@ -1616,10 +1686,6 @@ async fn binding_prepare_and_outcome_across_purge_and_same_name_recreation_creat
                         .await
                         .unwrap();
                     assert_eq!(recreated.identity.incarnation, 2);
-                    count_for_blocking.store(
-                        agent_private_audit_count(&state_for_blocking, agent_id),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
                 });
                 Ok(crate::config::PersistedConfigSaveOutcome::Durable)
             },
@@ -1629,22 +1695,26 @@ async fn binding_prepare_and_outcome_across_purge_and_same_name_recreation_creat
     .unwrap();
     assert!(save_result.is_ok(), "{save_result:?}");
 
-    // Neither the purged incarnation 1 nor recreated incarnation 2 receives a connector
-    // private audit row (the recreated agent's private count is unchanged after outcome).
-    let expected_private_count = count_after_recreate.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(expected_private_count >= 0);
-    assert_eq!(
-        agent_private_audit_count(&state, agent_id),
-        expected_private_count
-    );
-    assert!(
-        audit_events(&state, Some(agent_id)).iter().all(|event| {
-            !matches!(
-                event.kind.as_str(),
-                "connector_binding_write" | "connector_write_outcome" | "connector_sync"
+    // Neither the purged incarnation 1 nor recreated incarnation 2 may receive any
+    // connector private audit row (recreation's own async lifecycle events belong
+    // strictly to incarnation 2 and must never include connector_* kinds).
+    let unexpected_private_rows: i64 = {
+        let connection = rusqlite::Connection::open(state.host.config().runtime_db_path()).unwrap();
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events \
+                 WHERE agent_id = ?1 \
+                   AND (kind LIKE 'connector_%' \
+                        OR identity_incarnation IS NULL \
+                        OR identity_incarnation != 2)",
+                [agent_id],
+                |row| row.get(0),
             )
-        }),
-        "no connector audit event may appear in the target agent's private audit stream"
+            .unwrap()
+    };
+    assert_eq!(
+        unexpected_private_rows, 0,
+        "no connector or pre-recreation private audit row may exist for recreated agent"
     );
     let host_events = host_scoped_audit_events(&state);
     let intent = host_events
