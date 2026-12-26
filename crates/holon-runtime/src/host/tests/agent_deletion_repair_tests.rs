@@ -1807,6 +1807,60 @@ fn build_legacy_repair_audit(
 }
 
 #[tokio::test]
+async fn repair_replay_ignores_clock_skew_on_an_earlier_applied_audit() {
+    let (_home, host) = test_host();
+    let agent_id = "limbo-skew";
+    let identity = seed_ephemeral_limbo_child(&host, agent_id, 2);
+    let job = insert_deletion_job(
+        &host,
+        agent_id,
+        "del-skew",
+        AgentDeletionStatus::Quarantined,
+        AgentDeletionPhase::Archive,
+        identity.revision,
+        1,
+    );
+
+    // A previous apply for this same job came from a clock running ahead.
+    let prior = build_legacy_repair_audit(
+        "prior-skew",
+        agent_id,
+        &job.deletion_id,
+        identity.incarnation,
+        job.phase,
+        "applied",
+        Utc::now() + chrono::Duration::days(1),
+    );
+    host.runtime_db()
+        .transaction(|tx| {
+            let mut event = holon_domain::AuditEvent::legacy(
+                "agent_deletion_repair",
+                serde_json::to_value(&prior)?,
+            );
+            event.id = prior.audit_id.clone();
+            event.created_at = prior.created_at;
+            crate::runtime_db::evidence::append_audit_event_tx(tx, None, &event)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let inspect = host.inspect_deletion_repair(agent_id).await.unwrap();
+    let request = repair_request_from(&inspect, true);
+    let applied = host
+        .apply_deletion_repair(agent_id, "operator", &request)
+        .await
+        .unwrap();
+    assert!(applied.applied && !applied.idempotent);
+    let replay = host
+        .apply_deletion_repair(agent_id, "operator", &request)
+        .await
+        .unwrap();
+    assert!(replay.applied && replay.idempotent);
+    assert_eq!(replay.audit_id, applied.audit_id);
+    assert_eq!(repair_audit_count(&host, agent_id), 2);
+}
+
+#[tokio::test]
 async fn legacy_regressed_post_index_jobs_with_multiple_target_audits_recover_via_repair() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
@@ -1839,7 +1893,16 @@ async fn legacy_regressed_post_index_jobs_with_multiple_target_audits_recover_vi
         // Simulate the legacy-version bug state: multiple target-scoped repair
         // audits written after Index, plus job regressed to Fence/Quiesce and
         // parked on `unknown_runtime_state`.
-        let now = Utc::now();
+        let mut regressed = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(regressed.phase, AgentDeletionPhase::Home);
+        // Home was parked after Index. Share its timestamp and let audit
+        // append order distinguish the legacy events, not elapsed time.
+        let parked_at = regressed.updated_at;
         let legacy_ids = [
             format!("legacy-dryrun-{agent_id}"),
             format!("legacy-apply-1-{agent_id}"),
@@ -1855,7 +1918,7 @@ async fn legacy_regressed_post_index_jobs_with_multiple_target_audits_recover_vi
                 child.incarnation,
                 AgentDeletionPhase::Home,
                 "dry_run",
-                now + chrono::Duration::milliseconds(10),
+                parked_at,
             ),
             true,
         );
@@ -1869,7 +1932,7 @@ async fn legacy_regressed_post_index_jobs_with_multiple_target_audits_recover_vi
                 child.incarnation,
                 AgentDeletionPhase::Home,
                 "applied",
-                now + chrono::Duration::milliseconds(20),
+                parked_at,
             ),
             true,
         );
@@ -1883,23 +1946,17 @@ async fn legacy_regressed_post_index_jobs_with_multiple_target_audits_recover_vi
                 child.incarnation,
                 regressed_phase,
                 "applied",
-                now + chrono::Duration::milliseconds(30),
+                parked_at,
             ),
             false,
         );
 
-        let mut regressed = host
-            .runtime_db()
-            .agent_deletions()
-            .latest_for_agent(agent_id)
-            .unwrap()
-            .unwrap();
         regressed.phase = regressed_phase;
         regressed.status = AgentDeletionStatus::NeedsAttention;
         regressed.failure_kind = Some(crate::types::AgentDeletionFailureKind::TerminalInvariant);
         regressed.last_error = Some("agent_cleanup_blocked: unknown_runtime_state".into());
         regressed.attempts = 3;
-        regressed.updated_at = now + chrono::Duration::milliseconds(40);
+        regressed.updated_at = Utc::now();
         host.runtime_db()
             .agent_deletions()
             .update(&regressed)
