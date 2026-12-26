@@ -143,8 +143,12 @@ async fn task_stale_baseline_reprepares_and_retries_only_the_frozen_command() ->
     use crate::runtime_db::{
         repositories::upsert_task_tx,
         task_snapshot::{self as tasks, TaskWriteBaselineStale},
+        tracing_test_support::run_tracing_test_in_child,
     };
     use std::collections::BTreeSet;
+    if run_tracing_test_in_child()? {
+        return Ok(());
+    }
     let f = Fixture::new()?;
     let scheduled = f.claim().await?;
     let mut mutation = f.runtime.begin_mutation().await?;

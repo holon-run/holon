@@ -199,13 +199,15 @@ mod tests;
 #[cfg(all(
     test,
     any(
+        holon_lib_test_shard = "a",
         holon_lib_test_shard = "b",
         holon_lib_test_shard = "d",
+        holon_lib_test_shard = "e",
         holon_lib_test_shard = "core-b"
     )
 ))]
 pub(crate) mod tracing_test_support;
-#[cfg(test)]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "e")))]
 pub(crate) mod write_log_probe;
 
 use std::{
