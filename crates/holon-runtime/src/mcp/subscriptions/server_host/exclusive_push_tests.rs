@@ -41,7 +41,7 @@ use uxc_mcp::{
 };
 
 #[test]
-fn structured_termination_parses_closed_fields_and_ignores_untrusted_message_text() {
+fn structured_termination_parses_closed_fields_and_ignores_untrusted_data_keys() {
     let term = parse_structured_termination(
         Some(-32602),
         Some(&json!({
@@ -50,6 +50,7 @@ fn structured_termination_parses_closed_fields_and_ignores_untrusted_message_tex
             "scope": "subscription",
             "retryable": false
         })),
+        None,
     )
     .expect("structured termination");
     assert_eq!(term.code, StructuredStreamErrorCode::InvalidCursor);
@@ -60,6 +61,7 @@ fn structured_termination_parses_closed_fields_and_ignores_untrusted_message_tex
     // Mid-stream GET_UPDATES_CONFLICT preserves host scope, retryable, and retryAfterMs.
     let conflict = map_stream_rejected(
         -32000,
+        None,
         Some(&json!({
             "schemaVersion": 1,
             "code": "GET_UPDATES_CONFLICT",
@@ -91,6 +93,7 @@ fn structured_termination_parses_closed_fields_and_ignores_untrusted_message_tex
     // Mid-stream CURSOR_EXPIRED (single-stream overflow) preserves subscription scope.
     let expired = map_stream_rejected(
         -32000,
+        None,
         Some(&json!({
             "schemaVersion": 1,
             "code": "CURSOR_EXPIRED",
@@ -192,6 +195,7 @@ async fn invalid_cursor_preserves_scene_without_gap_or_retry_and_refuses_baselin
                 "scope": "subscription",
                 "retryable": false
             })),
+            None,
         ),
     });
 
@@ -282,6 +286,7 @@ async fn gap_persistence_failure_blocks_baseline_reset_until_gap_durably_persist
                     "scope": "stream",
                     "retryable": false
                 })),
+                None,
             ),
         });
 
@@ -437,7 +442,7 @@ async fn gap_persistence_failure_blocks_baseline_reset_until_gap_durably_persist
 
 #[test]
 fn map_stream_rejected_without_code_respects_data_retryable_false() {
-    match map_stream_rejected(-32001, Some(&json!({"retryable": false}))) {
+    match map_stream_rejected(-32001, None, Some(&json!({"retryable": false}))) {
         StreamReadError::StreamFailed {
             retryable,
             termination,
@@ -448,7 +453,7 @@ fn map_stream_rejected_without_code_respects_data_retryable_false() {
         }
         other => panic!("unexpected mapping: {other:?}"),
     }
-    match map_stream_rejected(-32001, Some(&json!({"retryable": true}))) {
+    match map_stream_rejected(-32001, None, Some(&json!({"retryable": true}))) {
         StreamReadError::StreamFailed { retryable, .. } => {
             assert!(retryable);
         }
@@ -715,6 +720,7 @@ async fn structured_host_scope_error_triggers_shared_connection_recovery() {
                 "scope": "host",
                 "retryable": true
             })),
+            None,
         ),
     });
 
@@ -848,6 +854,7 @@ async fn gap_persistence_retry_loop_retires_when_binding_ttl_expires() {
                     "scope": "stream",
                     "retryable": false
                 })),
+                None,
             ),
         });
 
@@ -929,6 +936,7 @@ async fn mid_stream_host_scope_error_honors_retry_after_and_preserves_supervisor
                         "retryable": true,
                         "retryAfterMs": 180
                     })),
+                    None,
                 ),
             });
     }
@@ -996,6 +1004,7 @@ async fn mid_stream_host_scope_error_honors_retry_after_and_preserves_supervisor
         sid1,
         FakeStreamFrame::Err(map_stream_rejected(
             -32000,
+            None,
             Some(&json!({
                 "schemaVersion": 1,
                 "code": "GET_UPDATES_CONFLICT",

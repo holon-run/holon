@@ -33,6 +33,7 @@ pub mod uxc_adapter;
 mod exclusive_push_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod real_multiplex_tests;
+mod stream_error_message;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
 
@@ -147,7 +148,9 @@ impl StructuredStreamErrorCode {
 }
 
 /// Sanitized structured termination metadata extracted strictly from closed
-/// JSON-RPC `error.data` fields.
+/// JSON-RPC `error.data` fields, plus an optional redacted diagnostic derived
+/// from the untrusted `error.message` for structured `events/stream`
+/// rejections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuredStreamTermination {
     pub json_rpc_code: Option<i64>,
@@ -155,6 +158,9 @@ pub struct StructuredStreamTermination {
     pub scope: Option<StructuredStreamErrorScope>,
     pub retryable: bool,
     pub retry_after_ms: Option<u64>,
+    /// Bounded single-line snippet of the untrusted server `error.message`,
+    /// produced only by [`stream_error_message::sanitize`].
+    pub message_snippet: Option<String>,
 }
 
 /// Sanitized transport-level errors distinguishing shared connection failure
@@ -1513,8 +1519,16 @@ fn spawn_bounded_stream_pump(
                             summary: "MCP event stream disconnected".to_owned(),
                             kind: None,
                         },
-                        EventStreamEndReason::Rejected { code, data, .. } => {
-                            match uxc_adapter::map_stream_rejected(code, data.as_ref()) {
+                        EventStreamEndReason::Rejected {
+                            code,
+                            message,
+                            data,
+                        } => {
+                            match uxc_adapter::map_stream_rejected(
+                                code,
+                                Some(message.as_str()),
+                                data.as_ref(),
+                            ) {
                                 StreamReadError::StreamFailed {
                                     summary,
                                     kind,
