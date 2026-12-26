@@ -368,6 +368,11 @@ calibration:
   delta is deducted once from the projection's effective bounds for that single
   request—never reused across epochs, never treating the uncalibrated `+30%`
   `unknown_tokenizer_text_margin` as a measured delta, and never double-deducted.
+  When `!output_headroom_insufficient`, pre-send re-evaluation stops after
+  Stage-1 hysteresis projection (leaving the request unchanged without
+  re-counting when Stage 1 suppresses a baseline-saturated soft trigger while
+  hard bounds hold), reserving Stage-2 strict tail/tool caps and Stage-3
+  `recent_turns` reprojection strictly for `output_headroom_insufficient`.
   Final pre-send admission still relies on re-counting / wire preview.
 - **OpenAI `/responses/compact` coordination**:
   - Anthropic `clear_tool_uses_20250919` remains off by default.
