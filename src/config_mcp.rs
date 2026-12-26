@@ -341,7 +341,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
         ConfigConnectorCommands::Remove { connector_id } => {
             super::mcp::validate_segment(&connector_id, "connector ID")?;
             client
-                .delete_control_json(&control_path(&["connectors", &connector_id]), &json!({}))
+                .delete_control(&control_path(&["connectors", &connector_id]))
                 .await
         }
         ConfigConnectorCommands::Bind {
@@ -492,7 +492,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             };
             super::mcp::validate_segment(&version, "connector package version")?;
             let path = control_path(&["connector-packages", source, &id, &version]);
-            client.delete_control_json(&path, &json!({})).await
+            client.delete_control(&path).await
         }
         ConfigConnectorCommands::Upgrade {
             connector_id,

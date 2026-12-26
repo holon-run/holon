@@ -327,9 +327,8 @@ async fn apply(
                                     "subscriptions",
                                     created_id,
                                 ]);
-                            if let Err(rollback_err) = client
-                                .delete_control_json::<_, Value>(del_url.path(), &json!({}))
-                                .await
+                            if let Err(rollback_err) =
+                                client.delete_control::<Value>(del_url.path()).await
                             {
                                 rollback_failures.push(format!("{created_id}: {rollback_err}"));
                             }

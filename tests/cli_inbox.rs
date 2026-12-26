@@ -21,7 +21,7 @@ use holon::{
     },
 };
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, process::Command, task::JoinHandle};
+use tokio::{io::AsyncReadExt, net::TcpListener, process::Command, task::JoinHandle};
 
 const CALLER: &str = "fixture-agent";
 
@@ -876,8 +876,76 @@ async fn inbox_sub_add_list_status_and_remove_hit_expected_routes() {
         Method::DELETE,
         "/api/control/agents/fixture-agent/inbox/subscriptions/mcp:abc123",
         Some(CALLER),
-        Some(json!({})),
+        None,
     );
+}
+
+#[tokio::test]
+async fn inbox_sub_remove_repeats_the_same_bodyless_request() {
+    let fixture = Fixture::new().await;
+    let revoked =
+        json!({"ok": true, "binding_id": "mcp:abc123", "status": "revoked", "generation": 2});
+    fixture.respond(StatusCode::OK, revoked.clone());
+    fixture.respond(StatusCode::OK, revoked.clone());
+    for _ in 0..2 {
+        assert_json_output(
+            run(fixture.caller_command(&["sub", "remove", "mcp:abc123"])).await,
+            &revoked,
+        );
+    }
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_request(
+            request,
+            Method::DELETE,
+            "/api/control/agents/fixture-agent/inbox/subscriptions/mcp:abc123",
+            Some(CALLER),
+            None,
+        );
+    }
+}
+
+#[tokio::test]
+async fn inbox_sub_remove_reports_an_unconfirmed_outcome_when_the_response_is_lost() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dropper = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).await;
+        // Drop the connection without answering: the revoke may be committed.
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
+    // Never inherit ambient caller declarations, auth or config.
+    command
+        .env_clear()
+        .env("HOME", home.path())
+        .env("HOLON_HOME", home.path())
+        .env("HOLON_HTTP_ADDR", addr.to_string())
+        .env("HOLON_CONTROL_TOKEN", "fixture-token")
+        .env("HOLON_AGENT_ID", "fixture-cli-config")
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env(HOLON_CALLER_AGENT_ID_ENV, CALLER)
+        .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction")
+        .current_dir(home.path())
+        .kill_on_drop(true)
+        .arg("inbox")
+        .args(["sub", "remove", "mcp:abc123"]);
+
+    let output = run(command).await;
+    dropper.await.unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("outcome is unconfirmed"), "{stderr}");
+    assert!(
+        stderr.contains("holon inbox sub status mcp:abc123"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("holon inbox sub list"), "{stderr}");
+    assert!(!stderr.contains("not revoked"), "{stderr}");
+    assert!(String::from_utf8(output.stdout).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1230,7 +1298,7 @@ async fn inbox_follow_pr_rolls_back_newly_created_subscription_on_partial_failur
         Method::DELETE,
         &format!("{BASE}/subscriptions/mcp:created-activity"),
         Some(CALLER),
-        Some(json!({})),
+        None,
     );
 }
 
