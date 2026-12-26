@@ -61,11 +61,47 @@ live and retained directly owned records in the identity creation
 transaction. This does not change validation for a legitimate identity with
 an empty continuity binding or the explicit recreation of a deleted Agent.
 
-Schema migrations evolve canonical tables directly. When a migration upgrades an
-existing database across schema versions, the runtime should preserve a verified
-pre-upgrade backup before mutating durable state, and steady-state readers
-should consume canonical formats rather than carrying permanent per-migration
-payload exceptions.
+Schema migrations evolve canonical tables directly. Steady-state readers
+consume canonical formats rather than carrying permanent per-migration payload
+exceptions.
+
+### Upgrade and recovery contract
+
+Before changing an existing database, inspect the entire ledger and pending
+range, including missing steps and feature-history reconciliation. Reject
+invalid history. Require one verified pre-upgrade backup before any repair,
+unclassified, destructive or data-rewriting step, even in a mixed range.
+Backup failure blocks migration. Fresh initialization and unchanged schemas
+need no upgrade snapshot.
+
+Only a range consisting entirely of reviewed, reversible additions marked
+`backward_compatible` with a working recovery path can omit both copy and
+verification. There is no global override. Review must establish alternating
+reads and writes by **all** supported versions since the last incompatible
+boundary, not just adjacent binaries or transactional DDL. Compatibility
+preserves subsequent compatible writes; it is not point-in-time recovery.
+
+The first contract migration adds `schema_migrations.backward_compatible`
+(integer, default zero) in its own transaction. Do not edit published
+migrations or infer compatibility for old rows. Record the declaration with
+the migration atomically from then on. This bootstrap itself requires a
+backup: pre-contract binaries cannot interpret the declaration.
+
+Normal daemon, CLI and migrator opens of newer schemas require an exact
+known prefix and a contiguous suffix explicitly marked integer `1` at
+every step. Missing or invalid metadata fails closed. Never reconcile,
+replay, renumber or truncate such history. Exact-version maintenance gates
+remain strict.
+
+The only pre-contract exception is an isolated v152 → v153 upgrade.
+After stopping all clients and excluding writers, take and verify a full
+backup, then transactionally remove **only** the v153 marker for an exact
+v152 history plus `queue_injection_requests` and its exact standalone table.
+Keep the table and all writes. The original v152 binary ignores those
+hints. Re-upgrade with the updated migrator, which rejects conflicting
+tables. Revalidate hints against live queue and turn state before use;
+they never authorize delivery. Never automatically downgrade or apply this
+exception to v154 or later.
 
 ## Goals
 
