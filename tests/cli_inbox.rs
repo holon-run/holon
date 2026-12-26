@@ -24,6 +24,103 @@ use serde_json::{json, Value};
 use tokio::{net::TcpListener, process::Command, task::JoinHandle};
 
 const CALLER: &str = "fixture-agent";
+
+fn follow_responses(fixture: &Fixture, tool: &str, data: Value) {
+    fixture.respond(
+        StatusCode::OK,
+        json!({"items":[{"connector_id":"chat","granted_events":["chat.messages"]}]}),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({"connector_id":"chat","tool_name":tool,"is_error":false,"structured_content":data}),
+    );
+}
+
+fn chat_feed() -> Value {
+    json!({"event_name":"chat.messages","arguments":{"room":"team"},"delivery":"stream","policy":"quiet","retire_on_terminal":false})
+}
+
+#[tokio::test]
+async fn inbox_follow_catalog_and_preview_do_not_subscribe() {
+    let fixture = Fixture::new().await;
+    let catalog = json!({"version":1,"templates":[{"name":"room","target":"name"}]});
+    follow_responses(&fixture, "follow_list", catalog.clone());
+    assert_json_output(
+        run(fixture.caller_command(&["follow", "chat", "--list"])).await,
+        &catalog,
+    );
+    follow_responses(
+        &fixture,
+        "follow_expand",
+        json!({"version":1,"subscriptions":[chat_feed()]}),
+    );
+    fixture.respond(StatusCode::OK, json!({"items":[]}));
+    assert_json_output(
+        run(fixture.caller_command(&["follow", "chat", "room", "team", "--dry-run"])).await,
+        &json!({"ok":true,"agent_id":CALLER,"connector_id":"chat","template":"room","target":"team","dry_run":true,"subscriptions":[{"action":"create","subscription":chat_feed()}]}),
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 5);
+    assert_request(
+        &requests[3],
+        Method::POST,
+        &format!("/api/control/agents/{CALLER}/connectors/chat/tools/call"),
+        Some(CALLER),
+        Some(json!({"tool_name":"follow_expand","arguments":{"template":"room","target":"team"}})),
+    );
+    assert_eq!(requests[4].method, Method::GET);
+}
+
+#[tokio::test]
+async fn inbox_follow_rejects_bad_plans_before_any_add() {
+    for bad in [
+        json!({"connector_id":"elsewhere"}),
+        json!({"event_name":"other"}),
+        json!({"delivery":"exec"}),
+        json!({"arguments":null}),
+        json!({}),
+    ] {
+        let fixture = Fixture::new().await;
+        let mut feed = chat_feed();
+        feed.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        follow_responses(
+            &fixture,
+            "follow_expand",
+            json!({"version":1,"subscriptions":[chat_feed(),feed]}),
+        );
+        let output = run(fixture.caller_command(&["follow", "chat", "room", "team"])).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(fixture.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn inbox_follow_applies_plugin_arguments_to_selected_connector() {
+    let fixture = Fixture::new().await;
+    follow_responses(
+        &fixture,
+        "follow_expand",
+        json!({"version":1,"subscriptions":[chat_feed()]}),
+    );
+    fixture.respond(StatusCode::OK, json!({"items":[]}));
+    fixture.respond(
+        StatusCode::OK,
+        json!({"binding_id":"b","created":true,"status":"active"}),
+    );
+    let output = run(fixture.caller_command(&["follow", "chat", "room", "team"])).await;
+    assert!(output.status.success());
+    let mut body = chat_feed();
+    body["connector_id"] = json!("chat");
+    assert_request(
+        &fixture.requests()[3],
+        Method::POST,
+        &format!("{BASE}/subscriptions"),
+        Some(CALLER),
+        Some(body),
+    );
+}
 const BASE: &str = "/api/control/agents/fixture-agent/inbox";
 
 #[derive(Debug)]

@@ -815,6 +815,7 @@ fn validate_remote_targets_and_inputs(
                 | InboxCommands::Ack { agent, .. }
                 | InboxCommands::Webhook { agent, .. }
                 | InboxCommands::Subscribe { agent, .. }
+                | InboxCommands::Follow { agent, .. }
                 | InboxCommands::FollowPr { agent, .. }
                 | InboxCommands::Sub { agent, .. } => agent.as_deref(),
             };
