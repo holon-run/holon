@@ -5,6 +5,41 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-27
+
+Pinned payload: SHA-256
+`396d190aa21034d5c368c53b59910c162510b93b9265092b42ccb86d0deef974`,
+7,507,677 bytes, sampled December 26, 2026 20:38 UTC, against main
+`bdcc1c778238`. Pinned refresh (with `--supplement-path`): 16 drafted /
+65 retained / 1 removed / 137 deferred. **No route changes were adopted this
+cycle**; all refresh products stayed in the isolated draft, so the checked-in
+catalog remains exactly at HEAD. The coverage gate re-passed at the unchanged
+627-route baseline (validate: 1087 models, stale=0; supplement 66 models).
+
+The upstream snapshot grew from the December 25 pin reported last cycle
+(10,839 → 10,860 upstream model IDs) and is again dominated by unmapped
+aggregator providers. All sixteen drafted candidates repeat the declared
+classes (five Macaron V1.1 international variants, seven OpenAI healthcare
+variants, `gemini-4-argon`, `stepaudio-3-chat`, Volcengine dated internal IDs
+`glm-5-4-261123` / `kimi-k3-1-pro-261024`); the `openai/gpt-realtime-2.1`
+MissingUpstream removal is rejected a seventeenth time (the official model
+page still lists the live 128,000-context / 32,000-output model). Upstream
+field drift is not copied without endpoint-specific evidence: `gemini`
+`gemini-4-carbon` output 32,768 → 65,536 retains 32,768 for the direct
+non-streaming REST long-decode policy (the deprecated Argon entry has no
+direct google route; its opencode-go routes remain unknown capacity); `zai` /
+`zhipuai` GLM-4.5V context 64,000 → 65,536 retains 64,000;
+`volcengine/doubao-seed-evolving` modality/effort drift applies only to the
+unregistered default entry and does not establish Coding Plan / Plan
+capacity. Tencent TokenHub
+[announcement 2632](https://cloud.tencent.com/announce/detail/2632)
+schedules `deepseek-v4.1-flash-1017` / `deepseek-v4.1-flash` retirement for
+2027-01-22, and
+[announcement 2636](https://cloud.tencent.com/announce/detail/2636) records
+the same-ID Hy4 → Hy4.1 flash upgrade; neither changes a current route.
+No new exact-endpoint evidence resolved the 18 remaining builtin capacity
+candidates; they stay recorded as unconfirmed.
+
 ## Incremental review: 2026-12-26
 
 Pinned payload: SHA-256
