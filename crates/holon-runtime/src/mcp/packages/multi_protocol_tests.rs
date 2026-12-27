@@ -1065,7 +1065,9 @@ async fn remote_mcp_oauth_catalog_package_installs_and_locks_oauth_auth() {
     let (origin, _) = serve_catalog(index_json, files).await;
     let http = catalog_http_client().unwrap();
     let index = fetch_catalog_index(&http, &origin).await.unwrap();
-    let (connector, version, _) = index.version("demo-remote-mcp-oauth", Some("1.0.0")).unwrap();
+    let (connector, version, _) = index
+        .version("demo-remote-mcp-oauth", Some("1.0.0"))
+        .unwrap();
     let (outcome, lock) = install_version(
         &http,
         home.path(),
