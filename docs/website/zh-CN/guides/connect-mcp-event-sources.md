@@ -77,7 +77,7 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
     holon config credentials import github-mcp --from gh
     ```
 
-  - **远程 MCP OAuth（桌面回环）：** Holon 会从 `--endpoint` 发现 OAuth protected-resource 与授权服务器元数据，并在服务器支持时动态注册客户端。默认的 `authorization_code` 流程会在 `127.0.0.1` 上打开临时回环监听、打印授权 URL 并尝试打开浏览器（传 `--redirect-uri` 则改为手动粘贴回调 URL；也可以使用 `--flow device_code` 或 `--flow client_credentials`；已有客户端注册时传 `--client-id` 和 `--client-secret-stdin`）：
+  - **远程 MCP OAuth（桌面回环）：** Holon 会从 `--endpoint` 发现 OAuth protected-resource 与授权服务器元数据，并在服务器支持时动态注册客户端。默认的 `authorization_code` 流程会在 `127.0.0.1` 上打开临时回环监听、打印授权 URL 并尝试打开浏览器（传 `--redirect-uri` 则改为手动粘贴回调 URL；也可以使用 `--flow device_code` 或 `--flow client_credentials`；已有客户端注册时传 `--client-id` 和 `--client-secret-stdin`，或在 device-code 动态注册需要仅用于注册的重定向 URI 时传 `--registration-redirect-uri`）：
 
     ```bash
     holon config credentials oauth login team-events \

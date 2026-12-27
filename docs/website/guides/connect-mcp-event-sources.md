@@ -169,7 +169,9 @@ For all package commands and confirmation flags, see
     prints the authorization URL, and attempts to open a browser (pass
     `--redirect-uri` to paste the callback URL manually instead, or use
     `--flow device_code` / `--flow client_credentials`; pass `--client-id` and
-    `--client-secret-stdin` for an existing client registration):
+    `--client-secret-stdin` for an existing client registration, or
+    `--registration-redirect-uri` when device-code dynamic registration needs
+    a registration-only redirect URI):
 
     ```bash
     holon config credentials oauth login team-events \

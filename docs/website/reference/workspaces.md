@@ -53,7 +53,8 @@ view. Listing neither grants workspace access nor depends on the memory index.
 
 ### Status
 
-`holon workspace status [--agent <id>] [--output auto|json|text]` reads the
+`holon workspace status [--agent <id>] [--include-removed] [--git-status]
+[--refresh] [--output auto|json|text]` reads the
 target agent's workspace state through
 `GET /api/control/agents/{agent_id}/workspace/state`. It returns the same
 `WorkspaceStateResult` payload as the `GetWorkspaceState` built-in tool: the
@@ -64,6 +65,14 @@ concurrent-writer warnings and completeness). When connected to an older
 server lacking `workspace_capabilities.non_exclusive_write`, the CLI marks
 legacy or unknown semantics instead of assuming shared writes. The built-in
 tool is not removed.
+By default, historical soft-deleted (`removed`) execution-root tombstones are
+omitted (an active projection tombstone visible to the agent is always
+retained), and linked worktrees report durable historical `last_cleanup`
+evidence instead of live Git checks. `--include-removed` includes historical
+tombstones, `--git-status` runs live per-worktree `git status` checks, and
+`--refresh` bypasses the host's short-lived read-only Git display cache;
+`--refresh` alone refreshes worktree inventory and marker scans without running
+`git status`.
 
 ### Switch
 

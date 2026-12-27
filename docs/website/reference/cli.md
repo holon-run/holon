@@ -1568,6 +1568,7 @@ cancelled or completed timers.
 
 ```bash
 holon workspace status --agent reviewer
+holon workspace status --agent reviewer --include-removed --git-status
 holon workspace switch --agent reviewer --workspace-id ws_1234567890
 holon workspace switch --agent reviewer --execution-root-id git_worktree_root:ws_1:/repo/path
 holon workspace switch --agent reviewer --path /home/user/src/project --cwd /home/user/src/project/crates
@@ -1581,7 +1582,14 @@ holon workspace worktree remove --agent reviewer --path /home/user/worktrees/pro
 `holon workspace status` reads the target agent's workspace state through
 `GET /api/control/agents/{agent_id}/workspace/state` and prints the same
 `WorkspaceStateResult` payload as the `GetWorkspaceState` built-in tool
-(attached workspaces, active projection, execution roots, occupancies).
+(attached workspaces, active projection, execution roots, occupancies). By
+default it omits historical soft-deleted (`removed`) execution-root tombstones
+(except an active projection tombstone that is visible to the agent) and skips
+live `git status` checks on linked worktrees. `--include-removed` includes
+those historical tombstones, `--git-status` runs the live per-worktree checks,
+and `--refresh` bypasses the host's short-lived read-only Git display cache.
+`--refresh` alone refreshes worktree inventory and marker scans without running
+`git status`.
 `holon workspace switch` activates an attached workspace, a registered
 execution root, or a path inside an attached workspace through
 `POST /api/control/agents/{agent_id}/workspace/switch` with the same runtime
