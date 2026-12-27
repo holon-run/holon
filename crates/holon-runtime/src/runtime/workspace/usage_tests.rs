@@ -246,6 +246,205 @@ fn make_worktree_root(
     }
 }
 
+#[tokio::test]
+async fn workspace_state_projects_production_scale_usage_once_per_workspace() {
+    use crate::types::{
+        WorkspaceRootUsageView, WorkspaceUsageCompletenessKind, WorkspaceUsageHolderView,
+        WorkspaceUsageReasonView, WorktreeSession,
+    };
+    use std::{cell::Cell, sync::Arc, time::Instant};
+
+    let fx = UsageFixture::new();
+    let mut config = (*fx.registry.config()).clone();
+    config.default_agent_explicitly_configured = false;
+    let host = crate::host::RuntimeHost::new_with_provider(
+        config,
+        Arc::new(crate::provider::StubProvider::new("unused")),
+    )
+    .unwrap();
+    let runtime = host.default_runtime().await.unwrap();
+    let repo = fx._home.path().join("scale");
+    std::fs::create_dir(&repo).unwrap();
+    let ws = host.ensure_workspace_entry(repo.clone()).unwrap();
+    runtime.attach_workspace(&ws).await.unwrap();
+    let mut roots = Vec::new();
+    for i in 0..607 {
+        let path = fx._home.path().join(format!("checkout-{i}"));
+        std::fs::create_dir(&path).unwrap();
+        let entry = make_worktree_root(
+            &ws.workspace_id,
+            &format!("scale_{i:03}"),
+            &path,
+            &format!("gen_{i}"),
+            Utc::now(),
+        );
+        fx.db.execution_root_entries().upsert(&entry).unwrap();
+        roots.push(entry);
+    }
+    for i in 0..574 {
+        fx.upsert_identity(
+            &format!("holder_{i}"),
+            1,
+            AgentVisibility::Public,
+            AgentRegistryStatus::Active,
+        );
+    }
+    fx.db
+        .transaction(|tx| {
+            for i in 0..1514 {
+                let mut state = AgentState::new(format!("holder_{i}"));
+                state.attached_workspaces = vec![ws.workspace_id.clone()];
+                if i < 574 {
+                    state.active_workspace_entry =
+                        Some(fx.active_entry(&roots[i], WorkspaceAccessMode::ExclusiveWrite));
+                }
+                if i < 100 {
+                    state.worktree_session = Some(WorktreeSession {
+                        original_cwd: repo.clone(),
+                        original_branch: "main".into(),
+                        worktree_path: roots[i].filesystem_path.clone(),
+                        worktree_branch: format!("branch-{i}"),
+                    });
+                }
+                crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let start = Instant::now();
+    let result = runtime.workspace_state_result().await.unwrap();
+    let elapsed = start.elapsed();
+    eprintln!(
+        "workspace_state_result(607 roots, 1514 attached, 574 active, 100 legacy): {elapsed:?}"
+    );
+    // Independent wire baseline: one write holder per occupied checkout, with
+    // the legacy reason coalesced, and an explicit empty view for the rest.
+    let views = result
+        .usage
+        .iter()
+        .filter(|v| {
+            v.execution_root_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("scale_"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(views.len(), roots.len());
+    for (i, (view, root)) in views.iter().zip(&roots).enumerate() {
+        let mut reasons = vec![WorkspaceUsageReasonView::ActiveSelection {
+            execution_root_id: root.execution_root_id.clone(),
+            projection_kind: root.root_kind,
+            intent: WorkspaceUsageIntent::Write,
+            exclusive: false,
+        }];
+        if i < 100 {
+            reasons.push(WorkspaceUsageReasonView::LegacyWorktreeSession {
+                worktree_path: Some(root.filesystem_path.clone()),
+            });
+        }
+        let holder = WorkspaceUsageHolderView {
+            agent_id: format!("holder_{i}"),
+            incarnation: Some(1),
+            workspace_id: ws.workspace_id.clone(),
+            execution_root_id: Some(root.execution_root_id.clone()),
+            execution_root_path: Some(root.filesystem_path.clone()),
+            root_generation: Some(format!("gen_{i}")),
+            intent: WorkspaceUsageIntent::Write,
+            exclusive: false,
+            reasons,
+        };
+        assert_eq!(
+            **view,
+            WorkspaceRootUsageView {
+                workspace_id: ws.workspace_id.clone(),
+                execution_root_id: Some(root.execution_root_id.clone()),
+                completeness: WorkspaceUsageCompletenessKind::Complete,
+                exclusive: false,
+                holders: if i < 574 { vec![holder] } else { vec![] },
+                redacted_holder_count: 0,
+                has_redacted_write_intent: false,
+                uncertainty_count: 0,
+                uncertainty_kinds: vec![],
+                concurrent_write_warning: None,
+            }
+        );
+    }
+    assert!(
+        elapsed.as_millis() < 500,
+        "workspace state took {elapsed:?}"
+    );
+
+    thread_local! { static QUERIES: Cell<usize> = const { Cell::new(0) }; }
+    let queries = roots
+        .iter()
+        .map(|root| {
+            WorkspaceUsageQuery::for_workspace(&ws.workspace_id)
+                .with_execution_root(&root.execution_root_id)
+        })
+        .collect::<Vec<_>>();
+    let mut conn = fx.db.connection().unwrap();
+    QUERIES.set(0);
+    conn.trace(Some(|_| QUERIES.set(QUERIES.get() + 1)));
+    usage::query_workspace_display_usage_batch_on(&conn, &queries, &[]).unwrap();
+    eprintln!("display batch statements: {}", QUERIES.get());
+    assert!(QUERIES.get() <= 10);
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_usage_aliases_cover_ancestors_but_legacy_only_keeps_deepest_ties() {
+    let fx = UsageFixture::new();
+    let nested = fx.root_a1.filesystem_path.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let alias = fx._home.path().join("alias");
+    std::os::unix::fs::symlink(&nested, &alias).unwrap();
+    for id in ["nested_a", "nested_b"] {
+        let entry = make_worktree_root(&fx.ws_a, id, &nested, id, Utc::now());
+        fx.db.execution_root_entries().upsert(&entry).unwrap();
+    }
+
+    fx.upsert_identity(
+        "alice",
+        1,
+        AgentVisibility::Public,
+        AgentRegistryStatus::Active,
+    );
+    let mut state = AgentState::new("alice");
+    let mut active = fx.active_entry(&fx.root_b1, WorkspaceAccessMode::SharedRead);
+    active.cwd = alias.join("missing");
+    state.worktree_session = Some(crate::types::WorktreeSession {
+        original_cwd: active.execution_root.clone(),
+        original_branch: "main".into(),
+        worktree_path: active.cwd.clone(),
+        worktree_branch: "nested".into(),
+    });
+    state.active_workspace_entry = Some(active);
+    fx.upsert_state(&state);
+
+    let queries = ["nested_b", "root_a1", "root_a2", "nested_a"]
+        .map(|id| WorkspaceUsageQuery::for_workspace(&fx.ws_a).with_execution_root(id));
+    let views = usage::query_workspace_display_usage_batch(&fx.db, &queries, &[]).unwrap();
+    for (view, legacy_root) in views
+        .iter()
+        .zip([Some("nested_b"), None, None, Some("nested_a")])
+    {
+        let mut ids = view
+            .holders
+            .iter()
+            .map(|holder| holder.execution_root_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        if view.query.execution_root_id.as_deref() == Some("root_a2") {
+            assert!(ids.is_empty());
+        } else if let Some(id) = legacy_root {
+            assert_eq!(ids, [id, "root_b1"]);
+        } else {
+            assert_eq!(ids, ["root_b1"]);
+        }
+    }
+}
+
 #[test]
 fn workspace_usage_coalesces_same_holder_sources_and_isolates_incarnations_and_roots() {
     let fx = UsageFixture::new();
