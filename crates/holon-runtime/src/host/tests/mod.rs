@@ -94,6 +94,8 @@ include!("supervised_child_recovery_tests.rs");
 include!("runtime_construction_tests.rs");
 include!("supervised_invocation_monitor_tests.rs");
 include!("runtime_lifecycle_tests.rs");
+#[cfg(holon_lib_test_shard = "d")]
+mod restart_review_tests;
 include!("bootstrap_inactive_queue_recovery_tests.rs");
 #[cfg(holon_lib_test_shard = "d")]
 #[path = "agent_deletion_repair_tests.rs"]
