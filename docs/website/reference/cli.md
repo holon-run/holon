@@ -1211,10 +1211,11 @@ configuration details.
 The official connector catalog is published at
 `https://holon.run/connectors/` with a versioned index and searchable catalog
 pages. It publishes OpenAPI packages (such as `billing`) and four official MCP
-stdio packages at version `0.2.0`: `agentinbox-github-mcp`,
-`agentinbox-email-mcp`, `agentinbox-telegram-mcp`, and
-`agentinbox-feishu-mcp`. `holon config connector catalog` fetches the index
-from that catalog origin without installing or launching anything.
+stdio packages: `agentinbox-github-mcp`, `agentinbox-telegram-mcp`, and
+`agentinbox-feishu-mcp` at version `0.3.0` (with `0.2.0` still published), plus
+`agentinbox-email-mcp` at version `0.2.0`. `holon config connector catalog`
+fetches the index from that catalog origin without installing or launching
+anything.
 
 ```bash
 # Discover packages published in the catalog
@@ -1223,7 +1224,7 @@ holon config connector catalog --id billing
 
 # Download and verify one exact version into the local package store
 holon config connector install billing --version 1.0.0
-holon config connector install agentinbox-github-mcp --version 0.2.0
+holon config connector install agentinbox-github-mcp --version 0.3.0
 
 # Import a custom OpenAPI 3 document from a file, a paste, or a URL
 holon config connector import billing-custom --version 1.0.0 \
@@ -1250,7 +1251,7 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
 
 # Register an MCP stdio package instance, review, approve launch, sync, and bind
 holon config connector add github \
-  --package agentinbox-github-mcp@0.2.0 \
+  --package agentinbox-github-mcp@0.3.0 \
   --credential github-token
 holon config connector show github
 holon config connector approve-launch github

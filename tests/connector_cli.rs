@@ -3183,6 +3183,10 @@ async fn serve_checked_in_s6_phase1_catalog(
         include_bytes!("../connectors/agentinbox-github-mcp/0.2.0/connector.yaml").to_vec();
     let github_readme =
         include_bytes!("../connectors/agentinbox-github-mcp/0.2.0/README.md").to_vec();
+    let github_0_3_0_manifest =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.3.0/connector.yaml").to_vec();
+    let github_0_3_0_readme =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.3.0/README.md").to_vec();
     let email_manifest =
         include_bytes!("../connectors/agentinbox-email-mcp/0.2.0/connector.yaml").to_vec();
     let email_readme =
@@ -3218,6 +3222,14 @@ async fn serve_checked_in_s6_phase1_catalog(
         &[
             ("connector.yaml", github_manifest),
             ("README.md", github_readme),
+        ],
+    );
+    let github_0_3_0_files = records(
+        "agentinbox-github-mcp",
+        "0.3.0",
+        &[
+            ("connector.yaml", github_0_3_0_manifest),
+            ("README.md", github_0_3_0_readme),
         ],
     );
     let email_files = records(
@@ -3284,6 +3296,21 @@ async fn serve_checked_in_s6_phase1_catalog(
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": github_files,
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.3.0"],
+                    "config": [
+                        {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
+                    ],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": github_0_3_0_files,
                 }],
             },
             {
@@ -3464,6 +3491,20 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
     let billing_installed =
         edit(home, &base, &["install", "billing", "--version", "1.0.0"]).await?;
     assert_eq!(billing_installed["protocol"], "openapi3");
+    // 2b. The latest GitHub release is 0.3.0: a bare install resolves to it while
+    // the pinned 0.2.0 package above stays installed.
+    let gh_latest_installed = edit(home, &base, &["install", "agentinbox-github-mcp"]).await?;
+    assert_eq!(gh_latest_installed["version"], "0.3.0");
+    let installed_with_latest = edit(home, &base, &["installed"]).await?;
+    let mut gh_installed_versions: Vec<&str> = installed_with_latest["packages"]
+        .as_array()
+        .context("packages array")?
+        .iter()
+        .filter(|package| package["id"].as_str() == Some("agentinbox-github-mcp"))
+        .filter_map(|package| package["version"].as_str())
+        .collect();
+    gh_installed_versions.sort_unstable();
+    assert_eq!(gh_installed_versions, vec!["0.2.0", "0.3.0"]);
 
     // 3. GitHub: optional credential allows staged configure, preview, and launch approval;
     // changing credential/config later resets launch approval.
@@ -3775,6 +3816,18 @@ async fn serve_checked_in_s6_phase2_catalog(
         include_bytes!("../connectors/agentinbox-feishu-mcp/0.2.0/connector.yaml").to_vec();
     let feishu_readme =
         include_bytes!("../connectors/agentinbox-feishu-mcp/0.2.0/README.md").to_vec();
+    let telegram_0_3_0_manifest =
+        include_bytes!("../connectors/agentinbox-telegram-mcp/0.3.0/connector.yaml").to_vec();
+    let telegram_0_3_0_readme =
+        include_bytes!("../connectors/agentinbox-telegram-mcp/0.3.0/README.md").to_vec();
+    let feishu_0_3_0_manifest =
+        include_bytes!("../connectors/agentinbox-feishu-mcp/0.3.0/connector.yaml").to_vec();
+    let feishu_0_3_0_readme =
+        include_bytes!("../connectors/agentinbox-feishu-mcp/0.3.0/README.md").to_vec();
+    let github_0_3_0_manifest =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.3.0/connector.yaml").to_vec();
+    let github_0_3_0_readme =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.3.0/README.md").to_vec();
 
     let python_yaml = serde_json::to_string(python_bin)?;
     let probe_arg_yaml = serde_json::to_string(probe_script_path)?;
@@ -3941,6 +3994,30 @@ requires:
             ("README.md", feishu_readme),
         ],
     );
+    let telegram_0_3_0_files = records(
+        "agentinbox-telegram-mcp",
+        "0.3.0",
+        &[
+            ("connector.yaml", telegram_0_3_0_manifest),
+            ("README.md", telegram_0_3_0_readme),
+        ],
+    );
+    let feishu_0_3_0_files = records(
+        "agentinbox-feishu-mcp",
+        "0.3.0",
+        &[
+            ("connector.yaml", feishu_0_3_0_manifest),
+            ("README.md", feishu_0_3_0_readme),
+        ],
+    );
+    let github_0_3_0_files = records(
+        "agentinbox-github-mcp",
+        "0.3.0",
+        &[
+            ("connector.yaml", github_0_3_0_manifest),
+            ("README.md", github_0_3_0_readme),
+        ],
+    );
     let probe_files = records(
         "env-probe-mcp",
         "0.1.0",
@@ -4040,6 +4117,32 @@ requires:
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": feishu_files,
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.3.0"],
+                    "config": [
+                        {
+                            "name": "feishuApiBase",
+                            "type": "enum",
+                            "env": "FEISHU_API_BASE",
+                            "required": true,
+                            "values": [
+                                "https://open.feishu.cn/open-apis",
+                                "https://open.larksuite.com/open-apis",
+                            ],
+                            "default": "https://open.feishu.cn/open-apis",
+                        },
+                    ],
+                    "credentials": [
+                        {"name": "app_id", "sensitive": true, "env": "FEISHU_APP_ID", "required": true},
+                        {"name": "app_secret", "sensitive": true, "env": "FEISHU_APP_SECRET", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": feishu_0_3_0_files,
                 }],
             },
             {
@@ -4062,6 +4165,21 @@ requires:
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": github_files,
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.3.0"],
+                    "config": [
+                        {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
+                    ],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": github_0_3_0_files,
                 }],
             },
             {
@@ -4084,6 +4202,21 @@ requires:
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": telegram_files,
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.3.0"],
+                    "config": [
+                        {"name": "telegramApiBase", "type": "string", "env": "TELEGRAM_API_BASE", "required": false, "default": "https://api.telegram.org"},
+                    ],
+                    "credentials": [
+                        {"name": "botToken", "sensitive": true, "env": "TELEGRAM_BOT_TOKEN", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": telegram_0_3_0_files,
                 }],
             },
             {
@@ -4376,6 +4509,19 @@ async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_s
             String::from_utf8_lossy(&out.stderr),
             String::from_utf8_lossy(&out.stdout),
         );
+    }
+
+    // 2b. 0.3.0 is the latest AgentInbox release for GitHub, Telegram, and Feishu:
+    // a bare install resolves to it while the pinned 0.2.0 packages above stay
+    // installed. Email has no 0.3.0 release and still resolves to 0.2.0.
+    for (pkg, latest) in [
+        ("agentinbox-github-mcp", "0.3.0"),
+        ("agentinbox-telegram-mcp", "0.3.0"),
+        ("agentinbox-feishu-mcp", "0.3.0"),
+        ("agentinbox-email-mcp", "0.2.0"),
+    ] {
+        let installed = edit(home, &base, &["install", pkg]).await?;
+        assert_eq!(installed["version"], latest, "{pkg} latest version");
     }
 
     // 3. Registry MCP stdio clean-env isolation under genuinely polluted parent env:
@@ -6773,6 +6919,7 @@ async fn jsonrpc_package_enforces_confirmed_full_endpoint_on_install_reload_swit
 async fn cli_and_http_catalog_categories_filter_text_output_and_upgrade_regression() -> Result<()> {
     use axum::response::IntoResponse as _;
 
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
     let config = fixture_config()?;
     let home = &config.config().home_dir;
     fs::write(

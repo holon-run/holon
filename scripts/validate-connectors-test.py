@@ -211,10 +211,10 @@ class CatalogValidationTests(unittest.TestCase):
             ],
         )
         self.assertEqual(sorted(connectors["billing"]), ["1.0.0", "2.0.0"])
-        self.assertEqual(sorted(connectors["agentinbox-github-mcp"]), ["0.2.0"])
+        self.assertEqual(sorted(connectors["agentinbox-github-mcp"]), ["0.2.0", "0.3.0"])
         self.assertEqual(sorted(connectors["agentinbox-email-mcp"]), ["0.2.0"])
-        self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.2.0"])
-        self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.2.0"])
+        self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.2.0", "0.3.0"])
+        self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.2.0", "0.3.0"])
 
         github = connectors["agentinbox-github-mcp"]["0.2.0"]
         self.assertEqual(github["protocol"], "mcp")
@@ -289,6 +289,29 @@ class CatalogValidationTests(unittest.TestCase):
                 ("app_secret", "FEISHU_APP_SECRET", "true"),
             ],
         )
+
+        # 0.3.0 only re-pins the package for github, telegram, and feishu: the
+        # config, credential, and permission boundaries stay as released in 0.2.0.
+        for plugin in ("github", "telegram", "feishu"):
+            connector = connectors[f"agentinbox-{plugin}-mcp"]
+            previous = connector["0.2.0"]
+            current = connector["0.3.0"]
+            self.assertEqual(current["version"], "0.3.0")
+            self.assertEqual(
+                current["args"],
+                ["-y", f"@holon-run/agentinbox-plugin-{plugin}@0.3.0"],
+            )
+            for field in (
+                "id",
+                "protocol",
+                "transport",
+                "command",
+                "requires",
+                "permissions",
+                "config",
+                "credentials",
+            ):
+                self.assertEqual(current[field], previous[field], f"{plugin}: {field}")
 
     def test_accepts_a_minimal_catalog(self) -> None:
         catalog = self.root / "connectors"
@@ -789,13 +812,14 @@ class HistoryValidationTests(unittest.TestCase):
             ["git", "rev-parse", "HEAD"], cwd=self.root, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-        # Deleting a non-allowlisted 0.2.0 version (even when adding 0.3.0) stays rejected.
+        # Deleting a non-allowlisted 0.2.0 version (even when adding a newer
+        # version) stays rejected.
         v02 = self.catalog / "agentinbox-github-mcp/0.2.0"
-        v03 = self.catalog / "agentinbox-github-mcp/0.3.0"
-        shutil.copytree(v02, v03)
-        manifest = (v03 / "connector.yaml").read_text(encoding="utf-8")
-        (v03 / "connector.yaml").write_text(
-            manifest.replace("version: 0.2.0", "version: 0.3.0").replace("@0.2.0", "@0.3.0"),
+        v04 = self.catalog / "agentinbox-github-mcp/0.4.0"
+        shutil.copytree(v02, v04)
+        manifest = (v04 / "connector.yaml").read_text(encoding="utf-8")
+        (v04 / "connector.yaml").write_text(
+            manifest.replace("version: 0.2.0", "version: 0.4.0").replace("@0.2.0", "@0.4.0"),
             encoding="utf-8",
         )
         shutil.rmtree(v02)
