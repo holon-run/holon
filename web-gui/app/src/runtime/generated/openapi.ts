@@ -3029,6 +3029,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connector-packages/catalog/{connector_id}/icon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get connector catalog icon
+         * @description Fetch the optional catalog-level service logo for one connector. Authenticated control-plane read; returns 128x128 PNG bytes or 404 connector_icon_not_found when the catalog declares no icon.
+         */
+        get: operations["getConnectorCatalogIcon"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connector-packages/import": {
         parameters: {
             query?: never;
@@ -9155,8 +9175,13 @@ export interface components {
         ConnectorCatalogListResponse: {
             connectors: {
                 categories?: string[];
-                id: string;
+                /**
+                 * @description Authenticated control-plane URL for this connector's optional catalog
+                 *      logo. The canonical path is always advertised; the icon route returns
+                 *      `404 connector_icon_not_found` when the catalog has no asset.
+                 */
                 icon_url?: string | null;
+                id: string;
                 latest_version: string;
                 name: string;
                 protocol: string;
@@ -25103,6 +25128,40 @@ export interface operations {
             };
             /** @description Server error JSON response. */
             "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnectorCatalogIcon: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalog-level 128x128 PNG service logo, at most 64 KiB. */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    "X-Content-Type-Options"?: "nosniff";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                };
+            };
+            /** @description Client error JSON response. Missing catalog icon uses 404 connector_icon_not_found. */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };

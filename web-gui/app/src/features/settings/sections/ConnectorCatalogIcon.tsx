@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Globe, Terminal } from "lucide-react";
 
 import type { createRuntimeClient } from "../../../runtime/client";
@@ -24,20 +24,29 @@ export function ConnectorCatalogIcon({
   size = 17,
 }: ConnectorCatalogIconProps) {
   const [iconUrl, setIconUrl] = useState<string | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
+    const revokeObjectUrl = () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
     if (!hasIcon) {
+      revokeObjectUrl();
       setIconUrl(null);
       return;
     }
     const controller = new AbortController();
     let alive = true;
-    let objectUrl: string | null = null;
     client
       .getConnectorCatalogIcon(connectorId, { signal: controller.signal })
       .then(({ blob }) => {
         if (!alive) return;
-        objectUrl = URL.createObjectURL(blob);
+        revokeObjectUrl();
+        const objectUrl = URL.createObjectURL(blob);
+        objectUrlRef.current = objectUrl;
         setIconUrl(objectUrl);
       })
       .catch(() => {
@@ -46,9 +55,17 @@ export function ConnectorCatalogIcon({
     return () => {
       alive = false;
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      revokeObjectUrl();
     };
   }, [client, connectorId, hasIcon]);
+
+  const handleImageError = () => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    setIconUrl(null);
+  };
 
   return (
     <span
@@ -56,7 +73,15 @@ export function ConnectorCatalogIcon({
       aria-hidden="true"
     >
       {iconUrl ? (
-        <img className="connector-service-icon" src={iconUrl} alt="" width={size} height={size} draggable={false} />
+        <img
+          className="connector-service-icon"
+          src={iconUrl}
+          alt=""
+          width={size}
+          height={size}
+          draggable={false}
+          onError={handleImageError}
+        />
       ) : isMcpStdio ? (
         <Terminal size={size} />
       ) : (

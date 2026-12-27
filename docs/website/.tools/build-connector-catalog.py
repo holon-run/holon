@@ -464,7 +464,7 @@ def render_detail(catalog: dict, connector: dict, locale: str, registry: dict | 
         f'summary: {json.dumps(connector["summary"], ensure_ascii=False)}\n---\n',
         '<div class="connector-detail">',
         f'<a class="connector-back" href="{base}/connectors/">← {"全部连接器" if zh else "All connectors"}</a>',
-        f'<div class="connector-detail-head">{logo_html}'
+        f'<div class="connector-heading">{logo_html}'
         f'<h1>{escape(connector["name"])}</h1></div>',
         f'<p>{escape(connector["summary"])}</p>',
         f'<p class="connector-meta"><code>{escape(connector["id"])}</code></p>',

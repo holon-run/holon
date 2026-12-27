@@ -63,3 +63,41 @@ it("renders a fetched catalog logo and falls back to the protocol icon on failur
   });
   container.remove();
 });
+
+it("falls back to the protocol icon when the fetched logo fails to decode", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const createObjectURL = vi.fn(() => "blob:broken-icon");
+  const revokeObjectURL = vi.fn();
+  class TestURL extends URL {}
+  TestURL.createObjectURL = createObjectURL;
+  TestURL.revokeObjectURL = revokeObjectURL;
+  vi.stubGlobal("URL", TestURL);
+  const getConnectorCatalogIcon = vi.fn().mockResolvedValueOnce({
+    blob: new Blob([new Uint8Array([1])], { type: "image/png" }),
+  });
+  const client = { getConnectorCatalogIcon } as unknown as ReturnType<typeof createRuntimeClient>;
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+
+  await act(async () => {
+    root.render(
+      <ConnectorCatalogIcon client={client} connectorId="notion" hasIcon isMcpStdio={false} />,
+    );
+    await Promise.resolve();
+  });
+  const image = container.querySelector("img");
+  expect(image?.getAttribute("src")).toBe("blob:broken-icon");
+
+  await act(async () => {
+    image?.dispatchEvent(new Event("error"));
+  });
+  expect(container.querySelector("img")).toBeNull();
+  expect(container.querySelector("svg")).not.toBeNull();
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:broken-icon");
+
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});

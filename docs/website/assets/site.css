@@ -3310,14 +3310,14 @@ article:has(.blog-article-layout) {
 }
 
 .connector-entry-head,
-.connector-detail-head {
+.connector-heading {
   display: flex;
   align-items: center;
   gap: 0.65rem;
 }
 
 .connector-entry-head h2,
-.connector-detail-head h1 {
+.connector-heading h1 {
   margin: 0;
 }
 
@@ -3329,7 +3329,7 @@ article:has(.blog-article-layout) {
   border-radius: 7px;
 }
 
-.connector-detail-head .connector-logo {
+.connector-heading .connector-logo {
   width: 48px;
   height: 48px;
   border-radius: 10px;

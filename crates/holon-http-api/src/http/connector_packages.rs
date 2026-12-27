@@ -485,7 +485,8 @@ pub(super) async fn catalog_icon(
     headers: HeaderMap,
 ) -> HttpResult<Response> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    validate_segment(&connector_id, "connector package id")?;
+    ConnectorPackageSource::validate_package_id(&connector_id)
+        .map_err(|error| bad_request(error.to_string()))?;
     let origin =
         packages::resolve_catalog_origin().map_err(|error| bad_request(error.to_string()))?;
     let http = packages::catalog_http_client().map_err(error_response)?;

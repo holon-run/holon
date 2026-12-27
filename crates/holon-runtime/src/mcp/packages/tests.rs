@@ -448,7 +448,7 @@ fn validates_catalog_icon_png_shape_and_bounds() {
 async fn fetches_catalog_icon_and_reports_missing_or_invalid_assets() {
     let http = catalog_http_client().unwrap();
     let png = test_png_header(128, 128);
-    let (origin, _) =
+    let (origin, counter) =
         serve_catalog(billing_index(), vec![("icons/billing.png", png.clone())]).await;
     assert_eq!(
         fetch_catalog_icon(&http, &origin, "billing", "icons/billing.png")
@@ -462,6 +462,21 @@ async fn fetches_catalog_icon_and_reports_missing_or_invalid_assets() {
             .unwrap(),
         None
     );
+    let requests_before_invalid = counter.load(Ordering::SeqCst);
+    for invalid in ["../billing", "billing/extra", "Bad_ID", "-billing"] {
+        let error = fetch_catalog_icon(&http, &origin, invalid, &format!("icons/{invalid}.png"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid connector package id"),
+            "{invalid}: {error}"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            requests_before_invalid,
+            "{invalid}: invalid connector id must not reach the catalog origin"
+        );
+    }
     let (origin, _) = serve_catalog(
         billing_index(),
         vec![("icons/billing.png", b"invalid".to_vec())],

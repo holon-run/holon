@@ -2030,6 +2030,29 @@
   },
   {
     "method": "get",
+    "path": "/api/control/connector-packages/catalog/{connector_id}/icon",
+    "handler": "catalog_icon",
+    "operation_id": "getConnectorCatalogIcon",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json",
+      "image/png"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/connector-packages/{source}/{id}/{version}/export",
     "handler": "export",
     "operation_id": "exportConnectorPackage",

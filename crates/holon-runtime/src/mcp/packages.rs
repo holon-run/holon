@@ -2162,6 +2162,7 @@ pub async fn fetch_catalog_icon(
     connector_id: &str,
     icon_path: &str,
 ) -> Result<Option<Vec<u8>>> {
+    ConnectorPackageSource::validate_package_id(connector_id)?;
     let expected = format!("icons/{connector_id}.png");
     ensure!(
         icon_path == expected,

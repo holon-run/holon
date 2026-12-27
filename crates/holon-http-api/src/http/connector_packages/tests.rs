@@ -1277,7 +1277,7 @@ async fn catalog_exposes_and_serves_icon_png_without_index_key() {
     png.extend_from_slice(&128u32.to_be_bytes());
     let mut files = billing_files();
     files.push(("icons/billing.png", png.clone()));
-    let (origin, _counter, server) = serve_catalog(billing_index(), files).await;
+    let (origin, counter, server) = serve_catalog(billing_index(), files).await;
     let _env = OriginGuard::new(&origin);
     let app = router(test_state(home.path()));
 
@@ -1317,6 +1317,23 @@ async fn catalog_exposes_and_serves_icon_png_without_index_key() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
     assert_eq!(missing["code"], "connector_icon_not_found");
+
+    let requests_before_invalid = counter.load(Ordering::SeqCst);
+    for invalid in ["Bad_ID", "bad%2Fid", "..%2Fbilling"] {
+        let (status, error) = request_json(
+            &app,
+            "GET",
+            &format!("/api/control/connector-packages/catalog/{invalid}/icon"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {error}");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            requests_before_invalid,
+            "{invalid}: invalid connector id must not reach the catalog origin"
+        );
+    }
     server.abort();
     let _ = server.await;
 }
