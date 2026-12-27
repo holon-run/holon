@@ -463,8 +463,7 @@ pub(crate) fn purge_private_history_with_batch_rows(
             );
 
             if idx >= selections.len() {
-                write_proof_with_state_tx(tx, agent_id, expected_incarnation, true, false, now)?;
-                assert_private_history_cleared_tx(tx, agent_id)?;
+                finish_purge_tx(tx, agent_id, expected_incarnation, now)?;
                 Ok((true, idx))
             } else {
                 if !proof.purge_started {
@@ -640,6 +639,56 @@ pub(crate) fn export_private_history(
         "incarnation": expected_incarnation,
         "tables": tables,
     }))
+}
+
+fn finish_purge_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    incarnation: u64,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    write_proof_with_state_tx(tx, agent_id, incarnation, true, false, now)?;
+    assert_private_history_cleared_tx(tx, agent_id)
+}
+
+pub(super) const SEALED_PROJECTIONS: [&str; 4] = [
+    "agent_brief_read_cursors",
+    "memory_index_cursors",
+    "operator_notifications",
+    "operator_inbox_recent",
+];
+
+pub(super) fn check_sealed_projections_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    incarnation: u64,
+) -> Result<()> {
+    fenced_identity_tx(tx, agent_id, incarnation)?;
+    assert_execution_settled_tx(tx, agent_id)?;
+    assert_no_live_resources_tx(tx, agent_id)?;
+    assert_payload_ownership_tx(tx, agent_id)?;
+    assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
+        tx, agent_id, None, None, true,
+    )
+}
+
+pub(super) fn purge_sealed_projections_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    incarnation: u64,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    check_sealed_projections_tx(tx, agent_id, incarnation)?;
+    for (table, predicate) in private_history_selections_tx(tx)? {
+        if SEALED_PROJECTIONS.contains(&table) {
+            tx.execute(
+                &batched_delete_sql(table, &predicate),
+                params![agent_id, i64::MAX],
+            )?;
+        }
+    }
+    assert_private_history_cleared_after_proof_tx(tx, agent_id, None)?;
+    finish_purge_tx(tx, agent_id, incarnation, now)
 }
 
 fn private_history_selections_tx(tx: &Transaction<'_>) -> Result<Vec<(&'static str, String)>> {
@@ -1241,10 +1290,11 @@ pub(crate) fn assert_private_history_cleared_except_proven_repair_audits_tx(
         agent_id,
         None,
         Some(proven_legacy_repair_audit_ids),
+        false,
     )
 }
 
-fn assert_private_history_cleared_after_proof_tx(
+pub(crate) fn assert_private_history_cleared_after_proof_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
@@ -1254,6 +1304,7 @@ fn assert_private_history_cleared_after_proof_tx(
         agent_id,
         precomputed_auto_mismatches,
         None,
+        false,
     )
 }
 
@@ -1262,10 +1313,14 @@ fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
     agent_id: &str,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
     proven_legacy_repair_audit_ids: Option<&std::collections::BTreeSet<String>>,
+    inspecting_sealed_projections: bool,
 ) -> Result<()> {
     assert_safe_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     assert_search_schema_tx(tx)?;
     for (table, owner) in PRIVATE_TABLES {
+        if inspecting_sealed_projections && SEALED_PROJECTIONS.contains(table) {
+            continue;
+        }
         if !table_exists(tx, table)? {
             continue;
         }

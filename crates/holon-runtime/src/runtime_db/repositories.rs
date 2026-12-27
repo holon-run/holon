@@ -2905,137 +2905,9 @@ impl AgentDeletionRepository<'_> {
         &self,
         job: &AgentDeletionJob,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob)> {
-        let result = self.db.transaction(|tx| {
-            let job_payload = tx
-                .query_row(
-                    "SELECT payload_json FROM agent_deletion_jobs WHERE deletion_id = ?1",
-                    [&job.deletion_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .ok_or_else(|| anyhow!("deletion job {} not found", job.deletion_id))?;
-            let mut completed_job: AgentDeletionJob = serde_json::from_str(&job_payload)
-                .context("decoding deletion job for finalization")?;
-            let payload = tx
-                .query_row(
-                    "SELECT payload_json,
-                            COALESCE(json_extract(payload_json, '$.status'), '')
-                     FROM agent_identities WHERE agent_id = ?1",
-                    [&completed_job.agent_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| anyhow!("agent {} not found", completed_job.agent_id))?;
-            let (payload, stored_status) = payload;
-            let mut identity = decode_agent_identity_payload(&payload)?;
-            if completed_job.status == AgentDeletionStatus::Completed {
-                // Idempotent re-entry: the job already reached its terminal
-                // state, but the registry entry must still converge to the
-                // same terminal state. Legacy rows can carry the pre-rename
-                // `archived` status text (decoded as `Deleted` above), and a
-                // crash window can leave `Deleting`; either shape keeps the
-                // completed-deletion invariant violated forever, so drive the
-                // entry to the canonical tombstone here. A sanctioned
-                // reincarnation (active identity with a reincarnation
-                // reservation source) is exempt: tombstoning it here would
-                // destroy the re-created agent its completed predecessor
-                // sanctioned.
-                let reservation_source: Option<String> = tx
-                    .query_row(
-                        "SELECT source FROM agent_identity_reservations WHERE agent_id = ?1",
-                        [&completed_job.agent_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let sanctioned_reincarnation = identity.status == AgentRegistryStatus::Active
-                    && reservation_source.as_deref() == Some("reincarnation");
-                if sanctioned_reincarnation {
-                    // The completed predecessor job is already terminal and
-                    // the living incarnation owns the registry, reservation,
-                    // and supervision state: converge nothing.
-                    return Ok((identity, completed_job));
-                }
-                let now = std::cmp::max(
-                    Utc::now(),
-                    std::cmp::max(identity.updated_at, completed_job.updated_at)
-                        + chrono::Duration::nanoseconds(1),
-                );
-                ensure_deleted_tombstone_tx(tx, &mut identity, &stored_status, now)?;
-                transition_supervision_state_tx(
-                    tx,
-                    &completed_job.agent_id,
-                    AgentSupervisionState::Closed,
-                    identity.revision,
-                    identity.updated_at,
-                )?;
-                return Ok((identity, completed_job));
-            }
-            if completed_job.mode == AgentDeletionMode::CleanupRepair {
-                anyhow::ensure!(
-                    identity.status == AgentRegistryStatus::Deleted,
-                    "cleanup-repair job {} requires a deleted identity, found {:?}",
-                    completed_job.deletion_id,
-                    identity.status
-                );
-            }
-            super::agent_deletion_cleanup::assert_private_history_cleared_tx(
-                tx,
-                &completed_job.agent_id,
-            )?;
-            super::agent_deletion_cleanup::handoff::complete_tx(tx, &completed_job, &identity)?;
-            // Home has reclaimed this generation's directories. Until now
-            // these rows have been the commit-time read fence for its files.
-            tx.execute(
-                &format!(
-                    "DELETE FROM {} WHERE agent_id = ?1",
-                    super::agent_deletion_cleanup::FINALIZE_ARTIFACT_TABLE,
-                ),
-                [&completed_job.agent_id],
-            )?;
-            let now = std::cmp::max(
-                Utc::now(),
-                std::cmp::max(identity.updated_at, completed_job.updated_at)
-                    + chrono::Duration::nanoseconds(1),
-            );
-            ensure_deleted_tombstone_tx(tx, &mut identity, &stored_status, now)?;
-            transition_supervision_state_tx(
-                tx,
-                &completed_job.agent_id,
-                AgentSupervisionState::Closed,
-                identity.revision,
-                identity.updated_at,
-            )?;
-            completed_job.status = AgentDeletionStatus::Completed;
-            completed_job.phase = AgentDeletionPhase::Finalize;
-            completed_job.last_error = None;
-            completed_job.next_attempt_at = None;
-            completed_job.updated_at = now;
-            completed_job.completed_at = Some(now);
-            let payload_json = serde_json::to_string(&completed_job)?;
-            let updated = tx.execute(
-                "UPDATE agent_deletion_jobs
-                 SET status = ?1, phase = ?2, updated_at = ?3,
-                     completed_at = ?4, next_attempt_at = ?5, payload_json = ?6
-                 WHERE deletion_id = ?7 AND agent_id = ?8",
-                params![
-                    enum_string(&completed_job.status)?,
-                    enum_string(&completed_job.phase)?,
-                    timestamp(completed_job.updated_at),
-                    completed_job.completed_at.map(timestamp),
-                    completed_job.next_attempt_at.map(timestamp),
-                    payload_json,
-                    completed_job.deletion_id,
-                    completed_job.agent_id,
-                ],
-            )?;
-            anyhow::ensure!(
-                updated == 1,
-                "deletion job {} not found for finalization",
-                completed_job.deletion_id
-            );
-            sync_force_delete_audit_job_state_tx(tx, &completed_job)?;
-            Ok((identity, completed_job))
-        })?;
+        let result = self
+            .db
+            .transaction(|tx| finalize_deletion_job_tx(tx, job))?;
         if result.0.status == AgentRegistryStatus::Active {
             for inc in 1..result.0.incarnation {
                 self.db
@@ -9956,4 +9828,136 @@ impl EvidenceRepository<'_> {
 
 pub(crate) fn upsert_turn_record_tx(tx: &Transaction<'_>, record: &TurnRecord) -> Result<()> {
     holon_storage::turn::upsert_turn_record_tx(tx, record, &super::conversation::REVISION_WRITES)
+}
+
+pub(crate) fn finalize_deletion_job_tx(
+    tx: &rusqlite::Transaction<'_>,
+    job: &AgentDeletionJob,
+) -> Result<(AgentIdentityRecord, AgentDeletionJob)> {
+    let job_payload = tx
+        .query_row(
+            "SELECT payload_json FROM agent_deletion_jobs WHERE deletion_id = ?1",
+            [&job.deletion_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("deletion job {} not found", job.deletion_id))?;
+    let mut completed_job: AgentDeletionJob =
+        serde_json::from_str(&job_payload).context("decoding deletion job for finalization")?;
+    let payload = tx
+        .query_row(
+            "SELECT payload_json,
+                            COALESCE(json_extract(payload_json, '$.status'), '')
+                     FROM agent_identities WHERE agent_id = ?1",
+            [&completed_job.agent_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("agent {} not found", completed_job.agent_id))?;
+    let (payload, stored_status) = payload;
+    let mut identity = decode_agent_identity_payload(&payload)?;
+    if completed_job.status == AgentDeletionStatus::Completed {
+        // Idempotent re-entry: the job already reached its terminal
+        // state, but the registry entry must still converge to the
+        // same terminal state. Legacy rows can carry the pre-rename
+        // `archived` status text (decoded as `Deleted` above), and a
+        // crash window can leave `Deleting`; either shape keeps the
+        // completed-deletion invariant violated forever, so drive the
+        // entry to the canonical tombstone here. A sanctioned
+        // reincarnation (active identity with a reincarnation
+        // reservation source) is exempt: tombstoning it here would
+        // destroy the re-created agent its completed predecessor
+        // sanctioned.
+        let reservation_source: Option<String> = tx
+            .query_row(
+                "SELECT source FROM agent_identity_reservations WHERE agent_id = ?1",
+                [&completed_job.agent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let sanctioned_reincarnation = identity.status == AgentRegistryStatus::Active
+            && reservation_source.as_deref() == Some("reincarnation");
+        if sanctioned_reincarnation {
+            // The completed predecessor job is already terminal and
+            // the living incarnation owns the registry, reservation,
+            // and supervision state: converge nothing.
+            return Ok((identity, completed_job));
+        }
+        let now = std::cmp::max(
+            Utc::now(),
+            std::cmp::max(identity.updated_at, completed_job.updated_at)
+                + chrono::Duration::nanoseconds(1),
+        );
+        ensure_deleted_tombstone_tx(tx, &mut identity, &stored_status, now)?;
+        transition_supervision_state_tx(
+            tx,
+            &completed_job.agent_id,
+            AgentSupervisionState::Closed,
+            identity.revision,
+            identity.updated_at,
+        )?;
+        return Ok((identity, completed_job));
+    }
+    if completed_job.mode == AgentDeletionMode::CleanupRepair {
+        anyhow::ensure!(
+            identity.status == AgentRegistryStatus::Deleted,
+            "cleanup-repair job {} requires a deleted identity, found {:?}",
+            completed_job.deletion_id,
+            identity.status
+        );
+    }
+    super::agent_deletion_cleanup::assert_private_history_cleared_tx(tx, &completed_job.agent_id)?;
+    super::agent_deletion_cleanup::handoff::complete_tx(tx, &completed_job, &identity)?;
+    // Home has reclaimed this generation's directories. Until now
+    // these rows have been the commit-time read fence for its files.
+    tx.execute(
+        &format!(
+            "DELETE FROM {} WHERE agent_id = ?1",
+            super::agent_deletion_cleanup::FINALIZE_ARTIFACT_TABLE,
+        ),
+        [&completed_job.agent_id],
+    )?;
+    let now = std::cmp::max(
+        Utc::now(),
+        std::cmp::max(identity.updated_at, completed_job.updated_at)
+            + chrono::Duration::nanoseconds(1),
+    );
+    ensure_deleted_tombstone_tx(tx, &mut identity, &stored_status, now)?;
+    transition_supervision_state_tx(
+        tx,
+        &completed_job.agent_id,
+        AgentSupervisionState::Closed,
+        identity.revision,
+        identity.updated_at,
+    )?;
+    completed_job.status = AgentDeletionStatus::Completed;
+    completed_job.phase = AgentDeletionPhase::Finalize;
+    completed_job.last_error = None;
+    completed_job.next_attempt_at = None;
+    completed_job.updated_at = now;
+    completed_job.completed_at = Some(now);
+    let payload_json = serde_json::to_string(&completed_job)?;
+    let updated = tx.execute(
+        "UPDATE agent_deletion_jobs
+                 SET status = ?1, phase = ?2, updated_at = ?3,
+                     completed_at = ?4, next_attempt_at = ?5, payload_json = ?6
+                 WHERE deletion_id = ?7 AND agent_id = ?8",
+        params![
+            enum_string(&completed_job.status)?,
+            enum_string(&completed_job.phase)?,
+            timestamp(completed_job.updated_at),
+            completed_job.completed_at.map(timestamp),
+            completed_job.next_attempt_at.map(timestamp),
+            payload_json,
+            completed_job.deletion_id,
+            completed_job.agent_id,
+        ],
+    )?;
+    anyhow::ensure!(
+        updated == 1,
+        "deletion job {} not found for finalization",
+        completed_job.deletion_id
+    );
+    sync_force_delete_audit_job_state_tx(tx, &completed_job)?;
+    Ok((identity, completed_job))
 }

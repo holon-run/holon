@@ -4200,6 +4200,7 @@
                 "description": "Closed next-action vocabulary; never emits a rejected `abandon`.",
                 "enum": [
                   "repair_reconcile",
+                  "finish_deleted_cleanup",
                   "inspect_only",
                   "retry_quarantined",
                   "manual_intervention"
@@ -4235,6 +4236,47 @@
               },
               "safe_to_repair": {
                 "type": "boolean"
+              },
+              "sealed_id_cleanup": {
+                "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
+                "properties": {
+                  "inbox_causes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inbox_records": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "index_cursors": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "notifications": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "read_cursors": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "read_cursors",
+                  "index_cursors",
+                  "notifications",
+                  "inbox_records",
+                  "inbox_causes"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "state": {
                 "enum": [
@@ -9322,6 +9364,7 @@
                 "description": "Closed next-action vocabulary; never emits a rejected `abandon`.",
                 "enum": [
                   "repair_reconcile",
+                  "finish_deleted_cleanup",
                   "inspect_only",
                   "retry_quarantined",
                   "manual_intervention"
@@ -9357,6 +9400,47 @@
               },
               "safe_to_repair": {
                 "type": "boolean"
+              },
+              "sealed_id_cleanup": {
+                "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
+                "properties": {
+                  "inbox_causes": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inbox_records": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "index_cursors": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "notifications": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "read_cursors": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "read_cursors",
+                  "index_cursors",
+                  "notifications",
+                  "inbox_records",
+                  "inbox_causes"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "state": {
                 "enum": [
@@ -36851,6 +36935,7 @@
                     "description": "Closed next-action vocabulary; never emits a rejected `abandon`.",
                     "enum": [
                       "repair_reconcile",
+                      "finish_deleted_cleanup",
                       "inspect_only",
                       "retry_quarantined",
                       "manual_intervention"
@@ -36886,6 +36971,47 @@
                   },
                   "safe_to_repair": {
                     "type": "boolean"
+                  },
+                  "sealed_id_cleanup": {
+                    "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
+                    "properties": {
+                      "inbox_causes": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "inbox_records": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "index_cursors": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "notifications": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "read_cursors": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "read_cursors",
+                      "index_cursors",
+                      "notifications",
+                      "inbox_records",
+                      "inbox_causes"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   },
                   "state": {
                     "enum": [

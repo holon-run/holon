@@ -1750,6 +1750,7 @@ fn build_legacy_repair_audit(
             idempotent: false,
             agent_id: agent_id.to_owned(),
             diagnostic: crate::types::AgentHistoryLimboDiagnostic {
+                sealed_id_cleanup: None,
                 state: crate::types::AgentHistoryLimboState::HistoryLimbo,
                 agent_id: agent_id.to_owned(),
                 identity_status: AgentRegistryStatus::Deleting,
@@ -3308,4 +3309,406 @@ async fn deleted_cleanup_repair_finalize_diagnostics_explain_missing_proof_and_r
     }
 
     host.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #6007: `Deleted` tombstone + `cleanup_repair` stalled at `Finalize` with a
+// missing proof and sealed-ID projections.
+// ---------------------------------------------------------------------------
+
+fn seed_deleted_with_cursor(
+    host: &RuntimeHost,
+    agent_id: &str,
+    incarnation: u64,
+) -> AgentIdentityRecord {
+    let now = Utc::now();
+    let mut identity = AgentIdentityRecord::new(
+        agent_id,
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some("parent".into()),
+        Some(format!("task:spawn:{agent_id}")),
+    );
+    identity.durability = Some(AgentDurability::Ephemeral);
+    identity.incarnation = incarnation;
+    identity.status = AgentRegistryStatus::Deleted;
+    identity.deleted_at = Some(now);
+    host.append_agent_identity(&identity).unwrap();
+    let db = host.runtime_db();
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_episode_continuity WHERE agent_id = ?1",
+            [agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM episode_continuity_seeds WHERE agent_id = ?1",
+            [agent_id],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_brief_read_cursors
+               (principal_id, visibility_scope_id, agent_id, event_log_epoch,
+                read_through_event_seq, revision, updated_at)
+             VALUES ('operator', 'private', ?1, 'epoch-1', 7, 0, ?2)",
+            rusqlite::params![agent_id, now.to_rfc3339()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    identity
+}
+
+fn seed_stalled_deleted_cleanup_repair(
+    host: &RuntimeHost,
+    agent_id: &str,
+    deletion_id: &str,
+    identity: &AgentIdentityRecord,
+) -> AgentDeletionJob {
+    let mut job = insert_deletion_job(
+        host,
+        agent_id,
+        deletion_id,
+        AgentDeletionStatus::NeedsAttention,
+        AgentDeletionPhase::Finalize,
+        identity.revision,
+        1,
+    );
+    job.mode = AgentDeletionMode::CleanupRepair;
+    job.requested_by = "legacy_residue_scanner".into();
+    job.created_at = Utc::now();
+    job.updated_at = job.created_at;
+    job.last_error = Some("private history cleanup proof is missing".into());
+    host.runtime_db().agent_deletions().update(&job).unwrap();
+    job
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_scopes_projection_snapshot_and_cascades() {
+    let (_home, host) = test_host();
+    let agent = "sealed";
+    let identity = seed_deleted_with_cursor(&host, agent, 4);
+    seed_stalled_deleted_cleanup_repair(&host, agent, "del-mixed", &identity);
+    {
+        let db = host.runtime_db();
+        let conn = db.connection().unwrap();
+        // Simulate imported historical projections whose briefs are gone.
+        // The real preflight and apply both run with enforcement enabled.
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO operator_inbox_recent VALUES
+                ('observer','brief','sealed',NULL,1,'t'),
+                ('other','brief','sealed-other',NULL,1,'t');
+             INSERT INTO operator_inbox_causes VALUES
+                ('observer',1,'cause','brief'),('other',1,'cause','brief');
+             PRAGMA foreign_keys=ON;
+             INSERT INTO agent_brief_read_cursors
+                (principal_id,visibility_scope_id,agent_id,event_log_epoch,
+                 read_through_event_seq,revision,updated_at)
+                VALUES ('second','private','sealed','old',2,1,'t');
+             CREATE TABLE IF NOT EXISTS memory_index_cursors(
+                runtime_id TEXT,agent_id TEXT,cursor_kind TEXT,last_change_seq INTEGER,
+                updated_at TEXT, PRIMARY KEY(runtime_id,agent_id,cursor_kind));
+             INSERT INTO memory_index_cursors VALUES ('import','sealed','memory',11,'t');
+             INSERT INTO operator_notifications VALUES
+                ('n','sealed','t',json_object('agent_id','sealed','notification_id','n','message','private-text')),
+                ('n','sealed-other','t',json_object('agent_id','sealed-other','notification_id','n'));",
+        ).unwrap();
+    }
+    let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+    let wire = serde_json::to_value(&inspect.diagnostic).unwrap();
+    assert_eq!(wire["next_action"], "finish_deleted_cleanup", "{wire}");
+    assert_eq!(
+        wire["sealed_id_cleanup"],
+        serde_json::json!({
+            "read_cursors":2,"index_cursors":1,"notifications":1,"inbox_records":1,"inbox_causes":1
+        })
+    );
+    assert!(!wire.to_string().contains("private-text"));
+    let stale = repair_request_from(&inspect, true);
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE operator_inbox_causes SET cause_id='replacement' WHERE principal_id='observer'",
+            [],
+        )
+        .unwrap();
+    assert!(host
+        .apply_deletion_repair(agent, "operator", &stale)
+        .await
+        .is_err());
+    assert_eq!(repair_audit_count(&host, agent), 0);
+    let fresh = host.inspect_deletion_repair(agent).await.unwrap();
+    let request = repair_request_from(&fresh, true);
+    host.apply_deletion_repair(agent, "operator", &request)
+        .await
+        .unwrap();
+    let db = host.runtime_db();
+    let conn = db.connection().unwrap();
+    let remaining: (String, String, String) = conn
+        .query_row(
+            "SELECT (SELECT group_concat(agent_id) FROM operator_notifications),
+                (SELECT group_concat(agent_id) FROM operator_inbox_recent),
+                (SELECT group_concat(principal_id) FROM operator_inbox_causes)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining,
+        ("sealed-other".into(), "sealed-other".into(), "other".into())
+    );
+    let audit: String = conn
+        .query_row(
+            "SELECT data_json FROM audit_events WHERE kind='agent_deletion_repair'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(audit.contains("sealed_id_cleanup") && audit.contains("del-mixed"));
+    assert!(!audit.contains("private-text") && !audit.contains("deleted_cleanup_repair:"));
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_notification_only_rejects_conflict_and_unknown_cascade() {
+    let (_home, host) = test_host();
+    let identity = seed_deleted_with_cursor(&host, "sealed", 2);
+    seed_stalled_deleted_cleanup_repair(&host, "sealed", "del-notify", &identity);
+    let run = |sql: &str| {
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    run("DELETE FROM agent_brief_read_cursors;
+         INSERT INTO operator_notifications VALUES
+            ('n','sealed','t',json_object('agent_id','other','notification_id','n'))");
+    for sql in [
+        "SELECT 1",
+        "UPDATE operator_notifications SET payload_json=json_object('agent_id','sealed','notification_id','n');
+         CREATE TABLE extra_cascade(id TEXT, owner TEXT, FOREIGN KEY(id,owner)
+            REFERENCES operator_notifications(notification_id,agent_id) ON DELETE CASCADE)",
+        "DROP TABLE extra_cascade; UPDATE agent_identity_reservations SET reservation_state='active'",
+    ] {
+        run(sql);
+        let blocked = host.inspect_deletion_repair("sealed").await.unwrap();
+        assert!(!blocked.diagnostic.safe_to_repair);
+        assert!(blocked.diagnostic.confirmation_token.is_none());
+    }
+    run("UPDATE agent_identity_reservations SET reservation_state='retired'");
+    let inspect = host.inspect_deletion_repair("sealed").await.unwrap();
+    let request = repair_request_from(&inspect, true);
+    host.apply_deletion_repair("sealed", "operator", &request)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_rolls_back_verification_and_audit_errors() {
+    for trigger in [
+        "CREATE TRIGGER fail_verify AFTER UPDATE OF status ON agent_deletion_jobs
+         BEGIN INSERT INTO agent_brief_read_cursors
+            (principal_id,visibility_scope_id,agent_id,event_log_epoch,
+             read_through_event_seq,revision,updated_at)
+            VALUES ('late','private','sealed','epoch',1,1,'t'); END",
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events
+         WHEN NEW.kind='agent_deletion_repair' BEGIN SELECT RAISE(ABORT,'audit error'); END",
+    ] {
+        let (_home, host) = test_host();
+        let identity = seed_deleted_with_cursor(&host, "sealed", 1);
+        seed_stalled_deleted_cleanup_repair(&host, "sealed", "del-fail", &identity);
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute_batch(trigger)
+            .unwrap();
+        let inspect = host.inspect_deletion_repair("sealed").await.unwrap();
+        assert!(inspect.diagnostic.safe_to_repair);
+        let request = repair_request_from(&inspect, true);
+        assert!(host
+            .apply_deletion_repair("sealed", "operator", &request)
+            .await
+            .is_err());
+        assert_eq!(repair_audit_count(&host, "sealed"), 0);
+        let after = host.inspect_deletion_repair("sealed").await.unwrap();
+        assert_eq!(
+            after.diagnostic.confirmation_token,
+            request.confirmation_token
+        );
+        assert!(host
+            .create_public_named_agent("sealed", None, None, None)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_apply_completes_job_and_allows_same_name_recreate() {
+    let (_home, host) = test_host();
+    let agent = "deleted-cleanup-repair-finish";
+    let identity = seed_deleted_with_cursor(&host, agent, 1);
+    let job = seed_stalled_deleted_cleanup_repair(&host, agent, "del-cleanup-finish", &identity);
+
+    // Read-only preflight offers a scoped token, never safe_to_delete.
+    let inspect = host
+        .inspect_deletion_repair(agent)
+        .await
+        .expect("deleted cleanup repair finish must return a diagnostic");
+    assert!(inspect.dry_run && !inspect.applied);
+    assert!(
+        inspect.diagnostic.safe_to_repair,
+        "sealed ID should be repairable, blockers={:?}",
+        inspect.diagnostic.blockers
+    );
+    assert!(!inspect.diagnostic.safe_to_delete);
+    let token = inspect
+        .diagnostic
+        .confirmation_token
+        .clone()
+        .expect("scoped confirmation token");
+    assert!(token.starts_with("deleted_cleanup_repair:"));
+    assert_eq!(
+        inspect.diagnostic.verdict,
+        AgentDeletionRepairVerdict::RepairRequired
+    );
+
+    let before_audits = repair_audit_count(&host, agent);
+    let request = repair_request_from(&inspect, true);
+    let applied = host
+        .apply_deletion_repair(agent, "operator", &request)
+        .await
+        .expect("apply must complete the original cleanup_repair job");
+    assert!(applied.applied && !applied.dry_run && !applied.idempotent);
+    assert!(applied.audit_id.is_some());
+
+    // Original job reached a terminal state; identity stays a Deleted tombstone.
+    let completed = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.deletion_id, job.deletion_id);
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+    assert_eq!(
+        host.agent_identity_record(agent).unwrap().unwrap().status,
+        AgentRegistryStatus::Deleted
+    );
+    // Read cursor cleared; exactly one audit row added.
+    let cursors: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agent_brief_read_cursors WHERE agent_id = ?1",
+            [agent],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursors, 0);
+    assert_eq!(repair_audit_count(&host, agent), before_audits + 1);
+
+    // Idempotent replay returns the completed result without new audit.
+    let replay = host
+        .apply_deletion_repair(agent, "operator", &request)
+        .await
+        .expect("replay must be idempotent");
+    assert!(replay.applied && replay.idempotent);
+    assert_eq!(repair_audit_count(&host, agent), before_audits + 1);
+
+    // Same-name recreation now succeeds after the old generation finished.
+    let recreated = host
+        .create_public_named_agent(agent, None, None, None)
+        .await
+        .expect("same-name create must not return deletion_incomplete");
+    assert_eq!(recreated.identity.agent_id, agent);
+    assert!(host
+        .apply_deletion_repair(agent, "operator", &request)
+        .await
+        .is_err());
+    assert_eq!(
+        host.agent_identity_record(agent)
+            .unwrap()
+            .unwrap()
+            .incarnation,
+        2
+    );
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_apply_rejects_changed_evidence() {
+    let (_home, host) = test_host();
+    let agent = "deleted-cleanup-repair-stale";
+    let identity = seed_deleted_with_cursor(&host, agent, 1);
+    seed_stalled_deleted_cleanup_repair(&host, agent, "del-cleanup-stale", &identity);
+
+    let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+    assert!(inspect.diagnostic.safe_to_repair);
+    let request = repair_request_from(&inspect, true);
+
+    // Queue apply behind the same bootstrap lock as recreation. A writer
+    // settling before admission must invalidate the dry-run snapshot.
+    let lock = host.agent_bootstrap_lock(agent);
+    let guard = lock.lock().await;
+    let applying = host.apply_deletion_repair(agent, "operator", &request);
+    tokio::pin!(applying);
+    tokio::select! {
+        biased;
+        result = &mut applying => panic!("apply bypassed lifecycle lock: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE agent_brief_read_cursors SET read_through_event_seq = 99 WHERE agent_id = ?1",
+            [agent],
+        )
+        .unwrap();
+
+    drop(guard);
+    let err = applying
+        .await
+        .expect_err("changed evidence must be rejected");
+    match err {
+        PublicAgentError::StaleRepairEvidence { .. }
+        | PublicAgentError::DeletionRepairBlocked { .. } => {}
+        other => panic!("expected Stale/Blocked, got {other:?}"),
+    }
+    // Zero business writes: job still NeedsAttention, cursor still present.
+    assert_eq!(
+        host.runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentDeletionStatus::NeedsAttention
+    );
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_rejects_cross_action_token() {
+    let (_home, host) = test_host();
+    let agent = "deleted-cleanup-repair-cross-action";
+    let identity = seed_deleted_with_cursor(&host, agent, 1);
+    seed_stalled_deleted_cleanup_repair(&host, agent, "del-cleanup-cross", &identity);
+
+    let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+    let mut request = repair_request_from(&inspect, true);
+    request.confirmation_token = Some(format!(
+        "repair:{}:del-cleanup-cross:deadbeefdeadbeef",
+        agent
+    ));
+    let err = host
+        .apply_deletion_repair(agent, "operator", &request)
+        .await
+        .expect_err("a generic repair token must not authorize the deleted finish action");
+    match err {
+        PublicAgentError::StaleRepairEvidence { .. }
+        | PublicAgentError::DeletionRepairBlocked { .. } => {}
+        other => panic!("expected Stale/Blocked, got {other:?}"),
+    }
 }
