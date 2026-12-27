@@ -467,3 +467,99 @@ fn thought_level_choices_flattens_groups_ignores_non_select_and_forgets_current(
     assert_eq!(session.current_thinking_level(), None);
     assert_eq!(session.thinking_level_choices().len(), 3);
 }
+
+fn sample_mcp_server() -> McpServer {
+    McpServer {
+        name: "docs".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "docs-mcp".into()],
+        env: BTreeMap::from([("MODE".into(), "ro".into())]),
+        extra: Map::new(),
+    }
+}
+
+#[test]
+fn session_params_always_serialize_mcp_servers_and_omit_unset_optionals() {
+    assert_eq!(
+        serde_json::to_value(SessionNewParams::new("/work/repo")).unwrap(),
+        json!({
+            "cwd": "/work/repo",
+            "mcpServers": [],
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(SessionResumeParams::new("s1")).unwrap(),
+        json!({
+            "sessionId": "s1",
+            "mcpServers": [],
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(SessionLoadParams::new("s1")).unwrap(),
+        json!({
+            "sessionId": "s1",
+            "mcpServers": [],
+        })
+    );
+}
+
+#[test]
+fn session_params_serialize_non_empty_mcp_servers() {
+    let expected_server = json!({
+        "name": "docs",
+        "command": "npx",
+        "args": ["-y", "docs-mcp"],
+        "env": {"MODE": "ro"},
+    });
+
+    let mut new_params = SessionNewParams::new("/work/repo");
+    new_params.mcp_servers.push(sample_mcp_server());
+    assert_eq!(
+        serde_json::to_value(new_params).unwrap(),
+        json!({
+            "cwd": "/work/repo",
+            "mcpServers": [expected_server.clone()],
+        })
+    );
+
+    let mut resume_params = SessionResumeParams::new("s1");
+    resume_params.mcp_servers.push(sample_mcp_server());
+    assert_eq!(
+        serde_json::to_value(resume_params).unwrap(),
+        json!({
+            "sessionId": "s1",
+            "mcpServers": [expected_server.clone()],
+        })
+    );
+
+    let mut load_params = SessionLoadParams::new("s1");
+    load_params.mcp_servers.push(sample_mcp_server());
+    assert_eq!(
+        serde_json::to_value(load_params).unwrap(),
+        json!({
+            "sessionId": "s1",
+            "mcpServers": [expected_server],
+        })
+    );
+}
+
+#[test]
+fn session_params_deserialize_when_mcp_servers_field_is_absent() {
+    let new_params: SessionNewParams = serde_json::from_value(json!({
+        "cwd": "/work/repo",
+    }))
+    .unwrap();
+    assert_eq!(new_params, SessionNewParams::new("/work/repo"));
+
+    let resume_params: SessionResumeParams = serde_json::from_value(json!({
+        "sessionId": "s1",
+    }))
+    .unwrap();
+    assert_eq!(resume_params, SessionResumeParams::new("s1"));
+
+    let load_params: SessionLoadParams = serde_json::from_value(json!({
+        "sessionId": "s1",
+    }))
+    .unwrap();
+    assert_eq!(load_params, SessionLoadParams::new("s1"));
+}
