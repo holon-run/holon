@@ -436,14 +436,45 @@ class ConnectorCatalogTests(unittest.TestCase):
             ],
         )
         by_id = {e["id"]: e for e in catalog["connectors"]}
-        self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["version"], "0.2.0")
-        self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["version"], "0.2.0")
-        self.assertEqual(by_id["agentinbox-telegram-mcp"]["versions"][0]["version"], "0.2.0")
-        self.assertEqual(by_id["agentinbox-feishu-mcp"]["versions"][0]["version"], "0.2.0")
-        self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"])
+        # github, telegram, and feishu keep 0.2.0 installable below the latest 0.3.0.
+        self.assertEqual(
+            [v["version"] for v in by_id["agentinbox-github-mcp"]["versions"]],
+            ["0.2.0", "0.3.0"],
+        )
+        self.assertEqual(
+            [v["version"] for v in by_id["agentinbox-email-mcp"]["versions"]],
+            ["0.2.0"],
+        )
+        self.assertEqual(
+            [v["version"] for v in by_id["agentinbox-telegram-mcp"]["versions"]],
+            ["0.2.0", "0.3.0"],
+        )
+        self.assertEqual(
+            [v["version"] for v in by_id["agentinbox-feishu-mcp"]["versions"]],
+            ["0.2.0", "0.3.0"],
+        )
+        self.assertEqual(
+            [(v["version"], v["args"]) for v in by_id["agentinbox-github-mcp"]["versions"]],
+            [
+                ("0.2.0", ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"]),
+                ("0.3.0", ["-y", "@holon-run/agentinbox-plugin-github@0.3.0"]),
+            ],
+        )
         self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"])
-        self.assertEqual(by_id["agentinbox-telegram-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"])
-        self.assertEqual(by_id["agentinbox-feishu-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"])
+        self.assertEqual(
+            [(v["version"], v["args"]) for v in by_id["agentinbox-telegram-mcp"]["versions"]],
+            [
+                ("0.2.0", ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"]),
+                ("0.3.0", ["-y", "@holon-run/agentinbox-plugin-telegram@0.3.0"]),
+            ],
+        )
+        self.assertEqual(
+            [(v["version"], v["args"]) for v in by_id["agentinbox-feishu-mcp"]["versions"]],
+            [
+                ("0.2.0", ["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"]),
+                ("0.3.0", ["-y", "@holon-run/agentinbox-plugin-feishu@0.3.0"]),
+            ],
+        )
         self.assertEqual(
             [f["name"] for f in by_id["agentinbox-email-mcp"]["versions"][0]["config"]],
             ["emailProvider", "imapHost", "imapPort", "mailbox"],

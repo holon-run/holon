@@ -854,6 +854,10 @@ const CHECKED_IN_GITHUB_MANIFEST: &str =
     include_str!("../../../../../connectors/agentinbox-github-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_GITHUB_README: &str =
     include_str!("../../../../../connectors/agentinbox-github-mcp/0.2.0/README.md");
+const CHECKED_IN_GITHUB_0_3_0_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-github-mcp/0.3.0/connector.yaml");
+const CHECKED_IN_GITHUB_0_3_0_README: &str =
+    include_str!("../../../../../connectors/agentinbox-github-mcp/0.3.0/README.md");
 const CHECKED_IN_EMAIL_MANIFEST: &str =
     include_str!("../../../../../connectors/agentinbox-email-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_EMAIL_README: &str =
@@ -890,6 +894,14 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
         (
             "agentinbox-email-mcp/0.2.0/README.md",
             CHECKED_IN_EMAIL_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-github-mcp/0.3.0/connector.yaml",
+            CHECKED_IN_GITHUB_0_3_0_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-github-mcp/0.3.0/README.md",
+            CHECKED_IN_GITHUB_0_3_0_README.as_bytes().to_vec(),
         ),
     ];
     let index = json!({
@@ -943,6 +955,21 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": file_records(&files[3..5]),
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.3.0"],
+                    "config": [
+                        {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
+                    ],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[7..9]),
                 }],
             },
             {
@@ -996,6 +1023,44 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
         gh_spec.args,
         vec!["-y", "@holon-run/agentinbox-plugin-github@0.2.0"]
     );
+    // 0.3.0 is the latest release; the pinned 0.2.0 above stays installable.
+    let (gh3_entry, gh3_v, gh3_is_latest) = parsed.version("agentinbox-github-mcp", None).unwrap();
+    assert!(gh3_is_latest);
+    assert_eq!(gh3_v.version, "0.3.0");
+    assert_eq!(
+        gh3_v.mcp.as_ref().unwrap().args,
+        vec!["-y", "@holon-run/agentinbox-plugin-github@0.3.0"]
+    );
+    let (_, gh3_lock) = install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        gh3_entry,
+        gh3_v,
+    )
+    .await
+    .unwrap();
+    assert_eq!(gh3_lock.version, "0.3.0");
+    let gh3_spec = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-github-mcp",
+        "0.3.0",
+    )
+    .unwrap()
+    .lock
+    .mcp_spec()
+    .unwrap()
+    .clone();
+    // Only the package pin changes between 0.2.0 and 0.3.0: config, credential,
+    // and permission boundaries stay as released in 0.2.0.
+    let mut gh2_spec = gh_spec.clone();
+    let mut gh3_spec_without_args = gh3_spec;
+    gh2_spec.args.clear();
+    gh3_spec_without_args.args.clear();
+    assert_eq!(gh2_spec, gh3_spec_without_args);
+    assert_eq!(gh_v.capabilities, gh3_v.capabilities);
 
     // GitHub: optional credential allows anonymous public launch with default API URL.
     let gh_anon = resolve_mcp_package_launch(gh_spec, &BTreeMap::new(), None).unwrap();
@@ -1226,6 +1291,14 @@ const CHECKED_IN_FEISHU_MANIFEST: &str =
     include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.2.0/connector.yaml");
 const CHECKED_IN_FEISHU_README: &str =
     include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.2.0/README.md");
+const CHECKED_IN_TELEGRAM_0_3_0_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.3.0/connector.yaml");
+const CHECKED_IN_TELEGRAM_0_3_0_README: &str =
+    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.3.0/README.md");
+const CHECKED_IN_FEISHU_0_3_0_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.3.0/connector.yaml");
+const CHECKED_IN_FEISHU_0_3_0_README: &str =
+    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.3.0/README.md");
 
 #[tokio::test]
 async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_and_credential_boundaries(
@@ -1258,6 +1331,22 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
         (
             "agentinbox-feishu-mcp/0.2.0/README.md",
             CHECKED_IN_FEISHU_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-telegram-mcp/0.3.0/connector.yaml",
+            CHECKED_IN_TELEGRAM_0_3_0_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-telegram-mcp/0.3.0/README.md",
+            CHECKED_IN_TELEGRAM_0_3_0_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-feishu-mcp/0.3.0/connector.yaml",
+            CHECKED_IN_FEISHU_0_3_0_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-feishu-mcp/0.3.0/README.md",
+            CHECKED_IN_FEISHU_0_3_0_README.as_bytes().to_vec(),
         ),
     ];
     let index = json!({
@@ -1296,6 +1385,32 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": file_records(&files[5..7]),
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.3.0"],
+                    "config": [
+                        {
+                            "name": "feishuApiBase",
+                            "type": "enum",
+                            "env": "FEISHU_API_BASE",
+                            "required": true,
+                            "values": [
+                                "https://open.feishu.cn/open-apis",
+                                "https://open.larksuite.com/open-apis",
+                            ],
+                            "default": "https://open.feishu.cn/open-apis",
+                        },
+                    ],
+                    "credentials": [
+                        {"name": "app_id", "sensitive": true, "env": "FEISHU_APP_ID", "required": true},
+                        {"name": "app_secret", "sensitive": true, "env": "FEISHU_APP_SECRET", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[9..11]),
                 }],
             },
             {
@@ -1324,6 +1439,27 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
                     "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                     "description": "README.md",
                     "files": file_records(&files[3..5]),
+                }, {
+                    "version": "0.3.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.3.0"],
+                    "config": [
+                        {
+                            "name": "telegramApiBase",
+                            "type": "string",
+                            "env": "TELEGRAM_API_BASE",
+                            "required": false,
+                            "default": "https://api.telegram.org",
+                        },
+                    ],
+                    "credentials": [
+                        {"name": "botToken", "sensitive": true, "env": "TELEGRAM_BOT_TOKEN", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[7..9]),
                 }],
             },
             {
@@ -1376,6 +1512,44 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
         tg_spec.args,
         vec!["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"]
     );
+    // 0.3.0 is the latest release; the pinned 0.2.0 above stays installable.
+    let (tg3_entry, tg3_v, tg3_is_latest) =
+        parsed.version("agentinbox-telegram-mcp", None).unwrap();
+    assert!(tg3_is_latest);
+    assert_eq!(tg3_v.version, "0.3.0");
+    assert_eq!(
+        tg3_v.mcp.as_ref().unwrap().args,
+        vec!["-y", "@holon-run/agentinbox-plugin-telegram@0.3.0"]
+    );
+    install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        tg3_entry,
+        tg3_v,
+    )
+    .await
+    .unwrap();
+    let tg3_spec = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-telegram-mcp",
+        "0.3.0",
+    )
+    .unwrap()
+    .lock
+    .mcp_spec()
+    .unwrap()
+    .clone();
+    // Only the package pin changes between 0.2.0 and 0.3.0: config, credential,
+    // and permission boundaries stay as released in 0.2.0.
+    let mut tg2_spec = tg_spec.clone();
+    let mut tg3_spec_without_args = tg3_spec;
+    tg2_spec.args.clear();
+    tg3_spec_without_args.args.clear();
+    assert_eq!(tg2_spec, tg3_spec_without_args);
+    assert_eq!(tg_v.capabilities, tg3_v.capabilities);
     assert!(
         validate_mcp_package_config_and_credentials(tg_spec, &BTreeMap::new(), None, false).is_ok()
     );
@@ -1445,6 +1619,43 @@ async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_a
         fs_spec.args,
         vec!["-y", "@holon-run/agentinbox-plugin-feishu@0.2.0"]
     );
+    // 0.3.0 is the latest release; the pinned 0.2.0 above stays installable.
+    let (fs3_entry, fs3_v, fs3_is_latest) = parsed.version("agentinbox-feishu-mcp", None).unwrap();
+    assert!(fs3_is_latest);
+    assert_eq!(fs3_v.version, "0.3.0");
+    assert_eq!(
+        fs3_v.mcp.as_ref().unwrap().args,
+        vec!["-y", "@holon-run/agentinbox-plugin-feishu@0.3.0"]
+    );
+    install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        fs3_entry,
+        fs3_v,
+    )
+    .await
+    .unwrap();
+    let fs3_spec = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-feishu-mcp",
+        "0.3.0",
+    )
+    .unwrap()
+    .lock
+    .mcp_spec()
+    .unwrap()
+    .clone();
+    // Only the package pin changes between 0.2.0 and 0.3.0: config, credential,
+    // and permission boundaries stay as released in 0.2.0.
+    let mut fs2_spec = fs_spec.clone();
+    let mut fs3_spec_without_args = fs3_spec;
+    fs2_spec.args.clear();
+    fs3_spec_without_args.args.clear();
+    assert_eq!(fs2_spec, fs3_spec_without_args);
+    assert_eq!(fs_v.capabilities, fs3_v.capabilities);
 
     for bad_base in [
         "http://127.0.0.1:9999/open-apis",

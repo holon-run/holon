@@ -47,8 +47,8 @@ JSON-RPC connectors provide tools only—see
 ## Official MCP connector packages
 
 The official catalog at `https://holon.run/connectors/` publishes four MCP
-stdio packages at version `0.2.0` alongside OpenAPI packages (such as
-`billing`):
+stdio packages (GitHub, Telegram, and Feishu at version `0.3.0`, Email at
+`0.2.0`) alongside OpenAPI packages (such as `billing`):
 
 - `agentinbox-github-mcp` (GitHub MCP)
 - `agentinbox-email-mcp` (Email MCP)
@@ -58,7 +58,7 @@ stdio packages at version `0.2.0` alongside OpenAPI packages (such as
 The same catalog powers the CLI (`holon config connector catalog`), Web GUI
 (**Official catalog**), and HTTP API (`GET /api/control/connector-packages/catalog`).
 Each MCP package declares a literal `command` and `args` (for example
-`npx -y @holon-run/agentinbox-plugin-github@0.2.0`), typed `config` fields
+`npx -y @holon-run/agentinbox-plugin-github@0.3.0`), typed `config` fields
 mapped to child-process `env` names, declared `credentials` slots mapped to
 `env` names, and required `permissions`.
 
@@ -67,10 +67,10 @@ package:
 
 ```bash
 holon config connector catalog
-holon config connector install agentinbox-github-mcp --version 0.2.0
+holon config connector install agentinbox-github-mcp --version 0.3.0
 holon config credentials set --kind bearer_token --stdin github-token
 holon config connector add github \
-  --package agentinbox-github-mcp@0.2.0 \
+  --package agentinbox-github-mcp@0.3.0 \
   --credential github-token
 holon config connector show github
 holon config connector approve-launch github
