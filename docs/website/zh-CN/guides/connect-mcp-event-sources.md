@@ -22,12 +22,13 @@ Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发
 
 ## 官方 MCP 连接器包
 
-官方目录 `https://holon.run/connectors/` 与 OpenAPI 包（例如 `billing`）一起发布四个 MCP stdio 包（GitHub、Telegram、Feishu 版本为 `0.3.0`，Email 版本为 `0.2.0`）：
+官方目录 `https://holon.run/connectors/` 与 OpenAPI 包（例如 `billing`）一起发布五个 MCP stdio 包（GitHub、Telegram、Feishu 版本为 `0.3.0`，Email 版本为 `0.2.0`，WeCom 版本为 `0.1.0`）：
 
 - `agentinbox-github-mcp`（GitHub MCP）
 - `agentinbox-email-mcp`（Email MCP）
 - `agentinbox-telegram-mcp`（Telegram Bot MCP）
 - `agentinbox-feishu-mcp`（飞书 / Lark MCP）
+- `agentinbox-wecom-mcp`（WeCom 智能机器人 MCP）
 
 同一目录同时支撑 CLI（`holon config connector catalog`）、Web GUI（**官方目录**）与 HTTP API（`GET /api/control/connector-packages/catalog`）。每个 MCP 包声明字面量 `command` 与 `args`（例如 `npx -y @holon-run/agentinbox-plugin-github@0.3.0`）、映射到子进程 `env` 名称的类型化 `config` 字段、映射到 `env` 名称的 `credentials` 槽位，以及必需的 `permissions`。
 

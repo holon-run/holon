@@ -11,6 +11,7 @@
     "agentinbox-telegram-mcp",
     "agentinbox-feishu-mcp",
     "agentinbox-email-mcp",
+    "agentinbox-wecom-mcp",
     "matrix",
     "okx-mcp",
     "bybit-public",
@@ -95,6 +96,9 @@
       "developer-tools"
     ],
     "agentinbox-telegram-mcp": [
+      "communication"
+    ],
+    "agentinbox-wecom-mcp": [
       "communication"
     ],
     "billing": [

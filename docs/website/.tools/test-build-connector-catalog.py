@@ -386,7 +386,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(len(billing["versions"]), 3)
         self.assertEqual(len(demo["versions"]), 1)
 
-    def test_builds_checked_in_official_catalog_with_all_four_mcp_presets(self):
+    def test_builds_checked_in_official_catalog_with_all_official_mcp_presets(self):
         real_repo = SCRIPT.parents[3]
         out = self.root / "checked-in-content"
         out.mkdir()
@@ -399,6 +399,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "agentinbox-feishu-mcp",
                 "agentinbox-github-mcp",
                 "agentinbox-telegram-mcp",
+                "agentinbox-wecom-mcp",
                 "billing",
                 "bitget-public",
                 "blockscout",
@@ -454,6 +455,10 @@ class ConnectorCatalogTests(unittest.TestCase):
             ["0.2.0", "0.3.0"],
         )
         self.assertEqual(
+            [v["version"] for v in by_id["agentinbox-wecom-mcp"]["versions"]],
+            ["0.1.0"],
+        )
+        self.assertEqual(
             [(v["version"], v["args"]) for v in by_id["agentinbox-github-mcp"]["versions"]],
             [
                 ("0.2.0", ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"]),
@@ -461,6 +466,10 @@ class ConnectorCatalogTests(unittest.TestCase):
             ],
         )
         self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-email@0.2.0"])
+        self.assertEqual(
+            [(v["version"], v["args"]) for v in by_id["agentinbox-wecom-mcp"]["versions"]],
+            [("0.1.0", ["-y", "@holon-run/agentinbox-plugin-wecom@0.1.0"])],
+        )
         self.assertEqual(
             [(v["version"], v["args"]) for v in by_id["agentinbox-telegram-mcp"]["versions"]],
             [
@@ -482,6 +491,14 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(
             [s["name"] for s in by_id["agentinbox-email-mcp"]["versions"][0]["credentials"]],
             ["emailUsername", "emailPassword"],
+        )
+        wecom_config = by_id["agentinbox-wecom-mcp"]["versions"][0]["config"]
+        self.assertEqual([f["name"] for f in wecom_config], ["wecomGatewayTools"])
+        # No default keeps the office gateway tools disabled until granted explicitly.
+        self.assertNotIn("default", wecom_config[0])
+        self.assertEqual(
+            [s["name"] for s in by_id["agentinbox-wecom-mcp"]["versions"][0]["credentials"]],
+            ["wecomBotId", "wecomBotSecret"],
         )
         self.assertEqual(
             by_id["moralis"]["versions"][0]["baseUrl"],

@@ -1,0 +1,32 @@
+formatVersion: 1
+id: agentinbox-wecom-mcp
+version: 0.1.0
+name: WeCom AI Bot MCP
+summary: Official WeCom AI bot MCP server for live bot messages, streaming replies, and active messages (@holon-run/agentinbox-plugin-wecom@0.1.0).
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - '@holon-run/agentinbox-plugin-wecom@0.1.0'
+config:
+  - name: wecomGatewayTools
+    type: string
+    env: WECOM_GATEWAY_TOOLS
+    required: false
+credentials:
+  - name: wecomBotId
+    sensitive: true
+    env: WECOM_BOT_ID
+    required: true
+  - name: wecomBotSecret
+    sensitive: true
+    env: WECOM_BOT_SECRET
+    required: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

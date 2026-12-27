@@ -174,6 +174,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "agentinbox-feishu-mcp",
                             "agentinbox-github-mcp",
                             "agentinbox-telegram-mcp",
+                            "agentinbox-wecom-mcp",
                             "billing",
                             "bitget-public",
                             "blockscout",
@@ -215,6 +216,7 @@ class CatalogValidationTests(unittest.TestCase):
         self.assertEqual(sorted(connectors["agentinbox-email-mcp"]), ["0.2.0"])
         self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.2.0", "0.3.0"])
         self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.2.0", "0.3.0"])
+        self.assertEqual(sorted(connectors["agentinbox-wecom-mcp"]), ["0.1.0"])
 
         github = connectors["agentinbox-github-mcp"]["0.2.0"]
         self.assertEqual(github["protocol"], "mcp")
@@ -287,6 +289,30 @@ class CatalogValidationTests(unittest.TestCase):
             [
                 ("app_id", "FEISHU_APP_ID", "true"),
                 ("app_secret", "FEISHU_APP_SECRET", "true"),
+            ],
+        )
+
+        # wecom 0.1.0 is the first official preset whose optional config field
+        # carries no default: leaving WECOM_GATEWAY_TOOLS unset is how the
+        # office gateway tools stay disabled.
+        wecom = connectors["agentinbox-wecom-mcp"]["0.1.0"]
+        self.assertEqual(wecom["protocol"], "mcp")
+        self.assertEqual(wecom["command"], "npx")
+        self.assertEqual(
+            wecom["args"],
+            ["-y", "@holon-run/agentinbox-plugin-wecom@0.1.0"],
+        )
+        self.assertEqual([field["name"] for field in wecom["config"]], ["wecomGatewayTools"])
+        gateway_tools = wecom["config"][0]
+        self.assertEqual(gateway_tools["type"], "string")
+        self.assertEqual(gateway_tools["env"], "WECOM_GATEWAY_TOOLS")
+        self.assertIn(gateway_tools["required"], (False, "false"))
+        self.assertNotIn("default", gateway_tools)
+        self.assertEqual(
+            [(slot["name"], slot["env"], slot.get("required", "true")) for slot in wecom["credentials"]],
+            [
+                ("wecomBotId", "WECOM_BOT_ID", "true"),
+                ("wecomBotSecret", "WECOM_BOT_SECRET", "true"),
             ],
         )
 
@@ -1074,6 +1100,7 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
         self.assertEqual(registry["defaults"]["coingecko"], ["finance"])
         self.assertEqual(registry["defaults"]["playwright-mcp"], ["developer-tools"])
         self.assertEqual(registry["defaults"]["agentinbox-email-mcp"], ["communication"])
+        self.assertEqual(registry["defaults"]["agentinbox-wecom-mcp"], ["communication"])
 
     def test_validates_explicit_categories_across_all_five_protocols_and_rejects_invalid(self) -> None:
         catalog = self.make_five_protocol_catalog()
