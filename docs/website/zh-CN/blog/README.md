@@ -28,6 +28,13 @@ order: 4
 <h2 id="blog-arch-title">架构设计与工程实测</h2>
 <p>深入运行时内核、交付防线与本地大模型基准测试。</p>
 </div>
+<a class="blog-story" href="/zh-CN/blog/from-tool-calls-to-events">
+<img src="/assets/event-mcp-agent-loop-zh.svg" width="1000" height="436" style="object-fit: contain" alt="" loading="lazy" decoding="async">
+<div><span class="blog-category">架构设计 · 2026-12-27</span>
+<h3>补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件</h3>
+<p>一个 PR 收到多条评审意见，十几项 CI 检查陆续跑完，什么时候该叫醒 Agent？从 UXC 和 AgentInbox 说起，看看 Holon 如何接收事件、合并唤醒，再让 Agent 接着干。</p>
+<span class="blog-read">阅读文章 <span aria-hidden="true">→</span></span></div>
+</a>
 <a class="blog-story" href="/zh-CN/blog/qwen4-local-agent-benchmark">
 <img src="/assets/qwen4-local-agent-benchmark-cover.webp" width="1280" height="720" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">基准实测 · 2026-12-06</span>
