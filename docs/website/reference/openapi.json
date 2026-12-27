@@ -16608,6 +16608,13 @@
                   },
                   "type": "array"
                 },
+                "icon_url": {
+                  "description": "Authenticated control-plane URL for this connector's optional catalog\n logo. The canonical path is always advertised; the icon route returns\n `404 connector_icon_not_found` when the catalog has no asset.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "id": {
                   "type": "string"
                 },
@@ -58402,6 +58409,68 @@
           }
         ],
         "summary": "List the connector catalog",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/catalog/{connector_id}/icon": {
+      "get": {
+        "description": "Fetch the optional catalog-level service logo for one connector. Authenticated control-plane read; returns 128x128 PNG bytes or 404 connector_icon_not_found when the catalog declares no icon.",
+        "operationId": "getConnectorCatalogIcon",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Catalog-level 128x128 PNG service logo, at most 64 KiB.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "schema": {
+                  "const": "nosniff",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response. Missing catalog icon uses 404 connector_icon_not_found."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get connector catalog icon",
         "tags": [
           "control"
         ]

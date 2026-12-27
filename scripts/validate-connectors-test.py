@@ -522,6 +522,38 @@ class CatalogValidationTests(unittest.TestCase):
         write(catalog / "loose.yaml", "a: b\n")
         self.assert_rejected(catalog, "catalog root")
 
+    def test_validates_catalog_level_icons(self) -> None:
+        def png_header(width: int = 128, height: int = 128) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + (13).to_bytes(4, "big")
+                + b"IHDR"
+                + width.to_bytes(4, "big")
+                + height.to_bytes(4, "big")
+            )
+
+        catalog = self.prepare()
+        write(catalog / "icons/billing.png", "")
+        (catalog / "icons/billing.png").write_bytes(png_header())
+        self.validate(catalog)
+
+        catalog = self.prepare()
+        icons = catalog / "icons"
+        icons.mkdir()
+        (icons / "billing.png").write_bytes(png_header(64, 64))
+        self.assert_rejected(catalog, "must be 128x128")
+
+        (icons / "billing.png").write_bytes(png_header() + b"x" * (64 * 1024))
+        self.assert_rejected(catalog, "exceeds")
+
+        (icons / "billing.png").write_bytes(png_header())
+        (icons / "other.png").write_bytes(png_header())
+        self.assert_rejected(catalog, "no matching connector id")
+
+        (icons / "other.png").write_bytes(png_header())
+        (icons / "other.png").rename(icons / "other.svg")
+        self.assert_rejected(catalog, "filename must be <connector-id>.png")
+
 
 class McpCatalogValidationTests(unittest.TestCase):
     """MCP stdio definitions: isolated fixtures, protocol-strict validation."""

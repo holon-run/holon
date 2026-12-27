@@ -3308,3 +3308,29 @@ article:has(.blog-article-layout) {
   font-weight: 600;
   cursor: pointer;
 }
+
+.connector-entry-head,
+.connector-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.connector-entry-head h2,
+.connector-heading h1 {
+  margin: 0;
+}
+
+.connector-logo {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  border-radius: 7px;
+}
+
+.connector-heading .connector-logo {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+}

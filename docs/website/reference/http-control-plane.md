@@ -1605,6 +1605,15 @@ with `version`, `protocol`, `base_url`, `auth_type`, `capabilities`, and
 `operations`, plus `command`, `args`, `config`, `credentials`, and
 `permissions` for MCP stdio packages where `protocol` is `"mcp"`). Returns
 `502` with `catalog_unavailable` when the catalog origin cannot be reached.
+Each connector row also carries `icon_url` (`/control/connector-packages/catalog/<id>/icon`),
+an authenticated control-plane route for its optional catalog logo.
+
+**`GET /api/control/connector-packages/catalog/{id}/icon`** — Fetch a connector logo
+
+Returns the catalog-level PNG logo (`connectors/icons/<id>.png`) with
+`image/png` and `private` caching, or `404 connector_icon_not_found` when the
+catalog has no valid logo for that connector. Missing or malformed assets never
+fail catalog discovery; clients fall back to the protocol icon.
 
 **`POST /api/control/connector-packages/install`** — Install a connector package
 

@@ -2,13 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowUpCircle,
   CheckCircle2,
-  Globe,
   Package,
   Plug,
   RefreshCw,
   Search,
   Settings2,
-  Terminal,
   Trash2,
   Upload,
   X,
@@ -55,6 +53,7 @@ import {
   packageDefinitionOf,
   upgradeTargets,
 } from "./connector-package-helpers";
+import { ConnectorCatalogIcon } from "./ConnectorCatalogIcon";
 import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal";
 import { ConnectorPackageImportModal } from "./ConnectorPackageImportModal";
 import { ConnectorVersionSwitchModal } from "./ConnectorVersionSwitchModal";
@@ -1026,12 +1025,13 @@ export function ConnectorCatalogPanel({
                   return (
                     <article key={entry.id} className="settings-provider-row connector-catalog-card">
                       <div className="connector-card-head">
-                        <span
-                          className={`connector-icon-tile ${entryIsMcpStdio ? "is-mcp" : "is-openapi"}`}
-                          aria-hidden="true"
-                        >
-                          {entryIsMcpStdio ? <Terminal size={17} /> : <Globe size={17} />}
-                        </span>
+                        <ConnectorCatalogIcon
+                          client={client}
+                          connectorId={entry.id}
+                          hasIcon={Boolean(entry.iconUrl)}
+                          isMcpStdio={entryIsMcpStdio}
+                          size={17}
+                        />
                         <div className="connector-card-title-group">
                           <div className="connector-card-title-row">
                             <strong>{entry.name}</strong>
@@ -1165,6 +1165,7 @@ export function ConnectorCatalogPanel({
                 const rowKey = `${pkg.source}/${pkg.id}@${pkg.version}`;
                 const branch = packageBranchKind(pkg);
                 const isMcpStdio = branch === "mcp_stdio";
+                const catalogEntry = catalog?.connectors.find((entry) => entry.id === pkg.id);
                 const protocolBadgeLabel =
                   branch === "mcp_stdio"
                     ? t("settings.connectors.catalog.protocolMcp")
@@ -1179,12 +1180,13 @@ export function ConnectorCatalogPanel({
                   <article key={rowKey} className="settings-provider-row connector-installed-card">
                     <div className="connector-installed-main">
                       <div className="connector-card-head">
-                        <span
-                          className={`connector-icon-tile ${isMcpStdio ? "is-mcp" : "is-openapi"}`}
-                          aria-hidden="true"
-                        >
-                          {isMcpStdio ? <Terminal size={16} /> : <Globe size={16} />}
-                        </span>
+                        <ConnectorCatalogIcon
+                          client={client}
+                          connectorId={pkg.id}
+                          hasIcon={Boolean(catalogEntry?.iconUrl)}
+                          isMcpStdio={isMcpStdio}
+                          size={16}
+                        />
                         <div className="connector-card-title-group">
                           <div className="connector-card-title-row">
                             <strong>{pkg.name || pkg.id}</strong>

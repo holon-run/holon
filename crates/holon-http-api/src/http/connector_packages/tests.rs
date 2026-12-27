@@ -1265,3 +1265,75 @@ async fn import_paste_accepts_documents_over_the_default_body_limit() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_eq!(value["outcome"], "installed", "{value}");
 }
+
+#[tokio::test]
+async fn catalog_exposes_and_serves_icon_png_without_index_key() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&128u32.to_be_bytes());
+    png.extend_from_slice(&128u32.to_be_bytes());
+    let mut files = billing_files();
+    files.push(("icons/billing.png", png.clone()));
+    let (origin, counter, server) = serve_catalog(billing_index(), files).await;
+    let _env = OriginGuard::new(&origin);
+    let app = router(test_state(home.path()));
+
+    let (status, catalog) =
+        request_json(&app, "GET", "/api/control/connector-packages/catalog", None).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(
+        catalog["connectors"][0]["icon_url"],
+        "/control/connector-packages/catalog/billing/icon"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/control/connector-packages/catalog/billing/icon")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("content-type").unwrap(), "image/png");
+    assert_eq!(
+        response.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), png.as_slice());
+
+    let (status, missing) = request_json(
+        &app,
+        "GET",
+        "/api/control/connector-packages/catalog/absent/icon",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["code"], "connector_icon_not_found");
+
+    let requests_before_invalid = counter.load(Ordering::SeqCst);
+    for invalid in ["Bad_ID", "bad%2Fid", "..%2Fbilling"] {
+        let (status, error) = request_json(
+            &app,
+            "GET",
+            &format!("/api/control/connector-packages/catalog/{invalid}/icon"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {error}");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            requests_before_invalid,
+            "{invalid}: invalid connector id must not reach the catalog origin"
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}

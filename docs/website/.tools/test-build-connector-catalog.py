@@ -551,13 +551,15 @@ class ConnectorCatalogTests(unittest.TestCase):
                 self.assertIn("Finance &amp; Markets", directory)
                 self.assertIn("Developer Tools", directory)
                 self.assertIn("Clear filters", directory)
+            self.assertIn('src="/connectors/icons/notion.png"', directory)
             for cid in ids:
                 detail = (out / locale / "connectors" / cid / "README.md").read_text(encoding="utf-8")
                 self.assertIn('class="connector-detail"', detail)
                 self.assertIn('class="connector-categories"', detail)
                 self.assertIn(cid, detail)
-        # Strict pre-#5806 compatibility: existing official index.json entries
-        # keep the exact original key set with no added `categories` key.
+        # Existing clients reject unknown connector-entry keys: the published
+        # official index keeps its original key set even though the website
+        # renders catalog-level icons from the canonical icons/<id>.png path.
         published_index = json.loads((out / "connectors/index.json").read_text(encoding="utf-8"))
         for entry in published_index["connectors"]:
             self.assertEqual(
@@ -567,6 +569,7 @@ class ConnectorCatalogTests(unittest.TestCase):
             )
             for version in entry["versions"]:
                 self.assertNotIn("categories", version)
+        self.assertTrue((out / "connectors/icons/notion.png").is_file())
         for entry in catalog["connectors"]:
             for version in entry["versions"]:
                 for file in version["files"]:

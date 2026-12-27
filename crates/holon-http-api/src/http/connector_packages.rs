@@ -22,6 +22,7 @@ use crate::config::{
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::Response,
     Json,
 };
 use base64::engine::general_purpose::STANDARD;
@@ -123,6 +124,11 @@ pub struct CatalogConnectorRow {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<String>,
+    /// Authenticated control-plane URL for this connector's optional catalog
+    /// logo. The canonical path is always advertised; the icon route returns
+    /// `404 connector_icon_not_found` when the catalog has no asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     pub latest_version: String,
     pub versions: Vec<CatalogVersionRow>,
 }
@@ -357,6 +363,10 @@ fn catalog_rows(
             summary: connector.summary.clone(),
             protocol: connector.protocol.clone(),
             categories: connector.categories.clone(),
+            icon_url: connector
+                .icon_path
+                .as_ref()
+                .map(|_| format!("/control/connector-packages/catalog/{}/icon", connector.id)),
             latest_version: connector
                 .versions
                 .last()
@@ -465,6 +475,45 @@ pub(super) async fn catalog_index(
         connectors,
         upgrade_notice,
     }))
+}
+
+/// `GET /control/connector-packages/catalog/{connector_id}/icon`: authenticated
+/// catalog-level service logo. Read-only; never touches the local store.
+pub(super) async fn catalog_icon(
+    State(state): State<Arc<AppState>>,
+    Path(connector_id): Path<String>,
+    headers: HeaderMap,
+) -> HttpResult<Response> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    ConnectorPackageSource::validate_package_id(&connector_id)
+        .map_err(|error| bad_request(error.to_string()))?;
+    let origin =
+        packages::resolve_catalog_origin().map_err(|error| bad_request(error.to_string()))?;
+    let http = packages::catalog_http_client().map_err(error_response)?;
+    let icon_path = format!("icons/{connector_id}.png");
+    let bytes = packages::fetch_catalog_icon(&http, &origin, &connector_id, &icon_path)
+        .await
+        .map_err(catalog_error)?
+        .ok_or_else(|| {
+            http_error(
+                StatusCode::NOT_FOUND,
+                HttpErrorEnvelope::new(
+                    "connector_icon_not_found",
+                    format!("catalog has no icon for connector '{connector_id}'"),
+                ),
+            )
+        })?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "image/png")
+        .header("cache-control", "private, max-age=3600")
+        .header("x-content-type-options", "nosniff")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|error| {
+            error_response(anyhow::anyhow!(
+                "failed to build catalog icon response: {error}"
+            ))
+        })
 }
 
 /// `POST /control/connector-packages/install`: download one catalog version

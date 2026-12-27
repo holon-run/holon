@@ -35,6 +35,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +48,10 @@ FORMAT_VERSION = 1
 CONNECTOR_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 ALLOWED_ROOT_FILES = {"connector.schema.json", "index.schema.json", "categories.json", "README.md"}
+ICONS_DIR = "icons"
+ICON_SIZE = 128
+MAX_ICON_BYTES = 64 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 COMMON_MANIFEST_KEYS = {
     "formatVersion", "id", "version", "name", "summary", "categories", "description",
     "protocol", "icon", "requires",
@@ -979,6 +984,9 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
     for entry in sorted(catalog.iterdir()):
         if entry.name in ALLOWED_ROOT_FILES:
             continue
+        if entry.name == ICONS_DIR:
+            validate_catalog_icons(catalog, entry)
+            continue
         if not entry.is_dir():
             fail(str(entry), "only connector id directories and known files may exist at the catalog root")
         if not CONNECTOR_ID.match(entry.name):
@@ -996,6 +1004,12 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
         connectors[entry.name] = versions
     if not connectors:
         fail(str(catalog), "connector catalog is empty")
+    icons_dir = catalog / ICONS_DIR
+    if icons_dir.exists():
+        for icon in sorted(icons_dir.iterdir()):
+            connector_id = icon.name[: -len(".png")]
+            if connector_id not in connectors:
+                fail(str(icon), f"catalog icon {icon.name!r} has no matching connector id")
     # Re-validate defaults against the actual connector id set so dangling ids fail.
     load_and_validate_categories_registry(catalog, set(connectors))
     for connector_id, versions in connectors.items():
@@ -1019,6 +1033,25 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
                      f"({switched}); an MCP id keeps one transport for every version, so "
                      f"publish the new transport under a new id")
     return connectors
+
+
+def validate_catalog_icons(catalog: Path, icons_dir: Path) -> None:
+    if icons_dir.is_symlink() or not icons_dir.is_dir():
+        fail(str(icons_dir), "catalog icons entry must be a directory, not a symlink")
+    for icon in sorted(icons_dir.iterdir()):
+        if icon.is_symlink() or not icon.is_file():
+            fail(str(icon), "catalog icons may contain only regular PNG files")
+        name = icon.name
+        if not name.endswith(".png") or not CONNECTOR_ID.fullmatch(name[: -len(".png")]):
+            fail(str(icon), "catalog icon filename must be <connector-id>.png")
+        data = icon.read_bytes()
+        if len(data) > MAX_ICON_BYTES:
+            fail(str(icon), f"catalog icon exceeds {MAX_ICON_BYTES} bytes")
+        if len(data) < 24 or not data.startswith(PNG_SIGNATURE) or data[12:16] != b"IHDR":
+            fail(str(icon), "catalog icon must be a PNG image")
+        width, height = struct.unpack(">II", data[16:24])
+        if (width, height) != (ICON_SIZE, ICON_SIZE):
+            fail(str(icon), f"catalog icon must be {ICON_SIZE}x{ICON_SIZE} (got {width}x{height})")
 
 
 def catalog_files_at(ref: str) -> dict:

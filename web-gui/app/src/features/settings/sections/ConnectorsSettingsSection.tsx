@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpCircle, Globe, KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Terminal, Trash2, X } from "lucide-react";
+import { ArrowUpCircle, KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -21,6 +21,7 @@ import type {
   SetCredentialOptions,
 } from "../../../runtime/types";
 import { ConnectorCatalogPanel } from "./ConnectorCatalogPanel";
+import { ConnectorCatalogIcon } from "./ConnectorCatalogIcon";
 import { ConnectorBindingsModal } from "./ConnectorBindingsModal";
 import { ConnectorEditorModal } from "./ConnectorEditorModal";
 import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal";
@@ -603,6 +604,7 @@ export function ConnectorsSettingsSection({
               const matchedPreset = identifyConnectorPreset(connector, detail);
               const bindings = detail?.bindings ?? [];
               const packageDetail = packageDefinitionOf(detail?.definition);
+              const catalogEntry = catalogById.get(packageDetail?.id ?? connector.connectorId);
               const isPackageBacked = connector.transport === "package" || Boolean(packageDetail);
               const latestUpgradeVersion = computeUpgradeVersion(
                 packageDetail,
@@ -687,12 +689,13 @@ export function ConnectorsSettingsSection({
                 <article key={connector.connectorId} className="settings-provider-row connector-instance-card">
                   <div className="connector-instance-body">
                     <div className="connector-card-head">
-                      <span
-                        className={`connector-icon-tile ${isMcpLike ? "is-mcp" : "is-openapi"}`}
-                        aria-hidden="true"
-                      >
-                        {isMcpLike ? <Terminal size={16} /> : <Globe size={16} />}
-                      </span>
+                      <ConnectorCatalogIcon
+                        client={client}
+                        connectorId={packageDetail?.id ?? connector.connectorId}
+                        hasIcon={Boolean(catalogEntry?.iconUrl)}
+                        isMcpStdio={isMcpLike}
+                        size={16}
+                      />
                       <div className="connector-card-title-group">
                         <div className="connector-card-title-row">
                           <strong className="connector-instance-id">{connector.connectorId}</strong>

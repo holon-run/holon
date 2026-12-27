@@ -66,6 +66,13 @@ then renders into the isolated content root:
   human-readable description file, and `sourcePath` is the
   repository-relative path of the version's sources at the pinned SHA.
 - `/connectors/<id>/<version>/<file>` — byte-identical fixed resources
+- `/connectors/icons/<id>.png` — byte-identical catalog-level service logos
+  from `connectors/icons/<id>.png`. Logos are presentation metadata outside
+  immutable version directories; directory and detail pages reference them
+  with empty alt text, and connectors without one fall back to protocol icons
+  in clients. `index.schema.json` reserves an optional connector-entry
+  `icon` field (`icons/<id>.png`); the runtime also resolves that canonical
+  path by convention so catalogs can omit the field.
 
 The site builds from a clean checkout: no state from a previous deployment or
 an external registry is required, and old versions remain downloadable
@@ -221,6 +228,12 @@ hierarchy, database, or user-managed tag store:
   maintainers independently choose when to begin publishing explicit
   `categories` in official manifests once the older-client support window has
   passed, without temporary CI publication bans.
+- **Catalog-level icons follow the same boundary**: the optional `icon`
+  connector-entry field is accepted by the new runtime and schema, but the
+  official published index omits it so existing clients keep parsing.
+  Website pages, the runtime catalog API, and the Web GUI resolve the
+  canonical `icons/<id>.png` convention directly and fall back to protocol
+  icons when an asset is absent.
 
 
 ## Trust boundary

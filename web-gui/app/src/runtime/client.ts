@@ -838,6 +838,7 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
       id: connector.id,
       name: connector.name,
       summary: connector.summary,
+      ...(connector.icon_url ? { iconUrl: connector.icon_url } : {}),
       ...(connector.categories?.length ? { categories: connector.categories } : {}),
       latestVersion: connector.latest_version,
       versions: (connector.versions ?? []).map((version) => ({
@@ -2242,6 +2243,37 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { headers: requestHeaders, timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
       );
       return mapConnectorCatalog(response);
+    },
+    async getConnectorCatalogIcon(
+      connectorId: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ApiBinaryResponse> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const path = `/control/connector-packages/catalog/${encodeURIComponent(connectorId)}/icon`;
+      const controller = new AbortController();
+      const timeout = globalThis.setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
+      const transport = new ApiClient({
+        baseUrl: new URL(`${baseUrl}/`, globalThis.location?.href ?? "http://localhost/"),
+        fetch: fetchImpl,
+        headers: requestHeaders,
+      });
+      try {
+        return await transport.requestBinary(path.slice(1), {
+          headers: { Accept: "image/png" },
+          signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+        });
+      } catch (error) {
+        if (error instanceof ApiHttpError) {
+          throw await httpRequestError("GET", path, {
+            status: error.status, headers: error.headers, json: async () => error.body,
+          });
+        }
+        throw error;
+      } finally {
+        globalThis.clearTimeout(timeout);
+      }
     },
     async installConnectorPackage(input: {
       id: string;

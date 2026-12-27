@@ -133,6 +133,8 @@ def read_catalog(repo: Path, sha: str) -> dict:
     root = repo / "connectors"
     connectors = []
     for connector_id in sorted(entry.name for entry in root.iterdir() if entry.is_dir()):
+        if connector_id == "icons":
+            continue
         versions = []
         manifests = {}
         protocol = None
@@ -245,6 +247,9 @@ def read_catalog(repo: Path, sha: str) -> dict:
             "protocol": protocol,
             "versions": versions,
         }
+        icon = root / "icons" / f"{connector_id}.png"
+        if icon.is_file():
+            connector_entry["icon"] = f"icons/{connector_id}.png"
         if "categories" in latest:
             connector_entry["categories"] = list(latest["categories"])
         connectors.append(connector_entry)
@@ -310,6 +315,19 @@ def render_category_badges(categories: list[str], registry: dict | None, locale:
         for slug in categories
     )
     return f'<div class="connector-categories">{tags}</div>'
+
+
+CATALOG_PUBLIC_BASE = "/connectors/"
+
+
+def render_logo(connector: dict, *, size: int = 32) -> str:
+    icon = connector.get("icon")
+    if not icon:
+        return ""
+    return (
+        f'<img class="connector-logo" src="{CATALOG_PUBLIC_BASE}{escape(icon)}" width="{size}" height="{size}" '
+        'alt="" aria-hidden="true" loading="lazy" decoding="async">'
+    )
 
 
 def render_directory(catalog: dict, locale: str, registry: dict | None = None) -> str:
@@ -403,12 +421,14 @@ def render_directory(catalog: dict, locale: str, registry: dict | None = None) -
                 ) if part
             )
             badges_html = render_category_badges(cats, registry, locale)
+            logo_html = render_logo(connector)
             result.append(
                 f'<li class="connector-entry" data-connector-id="{escape(connector["id"])}" '
                 f'data-branch="{escape(branch_key)}" '
                 f'data-connector-categories="{escape(cat_attr)}" '
                 f'data-connector-search="{escape(search_blob)}">'
-                f'<h2><a href="{href}">{escape(connector["name"])}</a></h2>'
+                f'<div class="connector-entry-head">{logo_html}'
+                f'<h2><a href="{href}">{escape(connector["name"])}</a></h2></div>'
                 f'{badges_html}'
                 f'<p>{escape(connector["summary"])}</p>'
                 f'<p class="connector-meta"><code>{escape(connector["id"])}</code> · '
@@ -437,13 +457,15 @@ def render_detail(catalog: dict, connector: dict, locale: str, registry: dict | 
     title = f'{connector["name"]} · {"连接器" if zh else "Connector"}'
     cats = effective_categories(connector, registry)
     badges_html = render_category_badges(cats, registry, locale)
+    logo_html = render_logo(connector, size=48)
     result = [
         "---\n"
         f'title: {json.dumps(title, ensure_ascii=False)}\n'
         f'summary: {json.dumps(connector["summary"], ensure_ascii=False)}\n---\n',
         '<div class="connector-detail">',
         f'<a class="connector-back" href="{base}/connectors/">← {"全部连接器" if zh else "All connectors"}</a>',
-        f'<h1>{escape(connector["name"])}</h1>',
+        f'<div class="connector-heading">{logo_html}'
+        f'<h1>{escape(connector["name"])}</h1></div>',
         f'<p>{escape(connector["summary"])}</p>',
         f'<p class="connector-meta"><code>{escape(connector["id"])}</code></p>',
     ]
@@ -631,8 +653,16 @@ def build(repo: Path, output: Path, sha: str):
                 render_detail(catalog, connector, locale, categories_registry), encoding="utf-8"
             )
     data = content / "connectors"
+    # Existing clients reject unknown connector-entry keys in index.json.
+    # Keep the published key set unchanged; the website and runtime resolve
+    # the canonical icons/<id>.png convention from catalog-level assets.
+    published_catalog = dict(catalog)
+    published_catalog["connectors"] = [
+        {key: value for key, value in connector.items() if key != "icon"}
+        for connector in catalog["connectors"]
+    ]
     (data / "index.json").write_text(
-        json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        json.dumps(published_catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     root = repo / "connectors"
     for connector in display_connectors(catalog):
@@ -643,6 +673,14 @@ def build(repo: Path, output: Path, sha: str):
             for file in version["files"]:
                 name = file["path"].split("/", 2)[2]
                 (version_dir / name).write_bytes((source_dir / name).read_bytes())
+    icons_output = data / "icons"
+    for connector in display_connectors(catalog):
+        icon = connector.get("icon")
+        if not icon:
+            continue
+        icons_output.mkdir(parents=True, exist_ok=True)
+        filename = icon.split("/", 1)[1]
+        (icons_output / filename).write_bytes((root / "icons" / filename).read_bytes())
     return catalog
 
 
