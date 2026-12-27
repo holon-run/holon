@@ -66,7 +66,7 @@ JSONRPC_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "apiSchema", "auth"}
 PROTOCOLS = {"openapi3", "mcp", "graphql", "jsonrpc"}
 TRANSPORTS = {"stdio", "streamable_http"}
 AUTH_TYPES = {"none", "bearer", "basic", "headers"}
-SIMPLE_AUTH_TYPES = {"none", "bearer"}
+SIMPLE_AUTH_TYPES = {"none", "bearer", "oauth"}
 RESERVED_HEADERS = set("""
     host content-length transfer-encoding connection upgrade te trailer proxy-authorization
     accept accept-encoding cookie content-type content-encoding expect keep-alive proxy-connection

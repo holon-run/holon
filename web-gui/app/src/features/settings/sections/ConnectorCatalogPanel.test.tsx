@@ -631,7 +631,7 @@ describe("ConnectorCatalogPanel", () => {
 
   it("rejects configuring an unsupported auth type instead of treating it as none", async () => {
     const panel = await mountPanel({
-      packages: [packageDto({ id: "social", auth_type: "oauth", name: "Social API" })],
+      packages: [packageDto({ id: "social", auth_type: "apikey", name: "Social API" })],
     });
 
     await panel.openInstalledTab();
@@ -641,7 +641,7 @@ describe("ConnectorCatalogPanel", () => {
     await panel.click("Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain(
-      "This GUI cannot configure auth type oauth during the transition",
+      "This GUI cannot configure auth type apikey during the transition",
     );
     expect(dialog.querySelector("select")).toBeNull();
 

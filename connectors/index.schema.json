@@ -57,7 +57,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type"],
-      "properties": { "type": { "enum": ["none", "bearer"] } }
+      "properties": { "type": { "enum": ["none", "bearer", "oauth"] } }
     },
     "fileList": {
       "type": "array",

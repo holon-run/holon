@@ -95,7 +95,10 @@ export function ConnectorPackageConfigureModal({
   const unsupportedAuth = mcpPackage
     ? !mcpSpec
     : !isSupportedPackageAuth(pkg.authType) ||
-      (simpleAuthOnly && pkg.authType !== "none" && pkg.authType !== "bearer") ||
+      (simpleAuthOnly &&
+        pkg.authType !== "none" &&
+        pkg.authType !== "bearer" &&
+        pkg.authType !== "oauth") ||
       (pkg.authType === "headers" && !fields.length);
   const isAnonymous = mcpPackage ? !mcpHasCredentials : isAnonymousPackageAuth(pkg.authType);
   const protocolBadgeLabel =

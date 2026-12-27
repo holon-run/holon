@@ -122,12 +122,16 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 
 - **Remote MCP packages (`transport: streamable_http`):** The catalog schema
   also supports Remote MCP packages (`protocol: mcp`, `transport: streamable_http`,
-  `baseUrl`, `auth: none | bearer`, `permissions: [tools]`, exact capabilities
-  `mcp` and `mcp-streamable-http`). Unlike MCP stdio packages, Remote MCP
-  packages never declare `command`, `args`, `config`, or `credentials` slots,
-  never spawn a local process, and do not use `allow_launch` / `approve-launch`.
-  `bearer` auth binds a token-only `bearer_token` profile and preserves MCP's
-  rejection of HTTP-bound (`http_binding`) profiles. Event subscriptions are
+  `baseUrl`, `auth: none | bearer | oauth`, `permissions: [tools]`, exact
+  capabilities `mcp` and `mcp-streamable-http`). Unlike MCP stdio packages,
+  Remote MCP packages never declare `command`, `args`, `config`, or
+  `credentials` slots, never spawn a local process, and do not use
+  `allow_launch` / `approve-launch`. `bearer` auth binds a token-only
+  `bearer_token` profile and preserves MCP's rejection of HTTP-bound
+  (`http_binding`) profiles. `oauth` auth binds a host-managed OAuth profile
+  (created with `holon config credentials oauth login|start|complete`); the
+  host sends its access token as `Authorization: Bearer` and refreshes it
+  before expiry. Event subscriptions are
   excluded for Remote MCP v1 packages (`permissions: [tools]` only). Switching
   versions marks `tools_unknown: true`, requires `--confirm-binding <AGENT_ID>`
   for every bound agent, and evicts pooled sessions and discovery caches.
