@@ -214,6 +214,53 @@ impl InboxStore {
         finish_binding(tx, scope.binding_id)
     }
 
+    /// Compare against the stream's last committed progress, not a fresh read
+    /// after termination. A stale worker must not even degrade its successor.
+    pub fn record_mcp_cursor_expiry_if_current(
+        &mut self,
+        scope: BindingScope<'_>,
+        config: &serde_json::Value,
+        expected_checkpoint: Option<&str>,
+        allow_new_baseline: bool,
+        persist_gap: bool,
+        still_live: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let binding = scoped_binding(&tx, scope)?;
+        if binding.spec.kind != BindingKind::McpSubscription
+            || !matches!(
+                binding.spec.status,
+                BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+            )
+            || &binding.spec.config != config
+            || binding.remote_checkpoint.as_deref() != expected_checkpoint
+            || !still_live()
+        {
+            return Ok(false);
+        }
+        let evidence = if allow_new_baseline {
+            McpSubscriptionFailureKind::CursorExpired
+        } else {
+            McpSubscriptionFailureKind::CursorExpiredStopped
+        };
+        tx.execute(
+            "UPDATE inbox_bindings SET status='degraded',mcp_failure_kind=?2,
+             last_error=?3,stop_reason=NULL,updated_at=?4,
+             gap_detected=CASE WHEN ?5 THEN 1 ELSE gap_detected END,
+             remote_checkpoint=CASE WHEN ?5 AND ?6 THEN NULL ELSE remote_checkpoint END
+             WHERE binding_id=?1",
+            params![
+                scope.binding_id, evidence.sql(),
+                if persist_gap { "MCP events/stream: CURSOR_EXPIRED" } else {
+                    "failed to persist cursor_expired gap; preserving old cursor until gap is durably recorded"
+                },
+                stamp(Utc::now()), persist_gap, allow_new_baseline
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn set_binding_status(
         &mut self,
         scope: BindingScope<'_>,

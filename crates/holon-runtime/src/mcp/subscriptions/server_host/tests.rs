@@ -99,6 +99,7 @@ pub(super) struct FakeServerState {
     pub(super) close_count: usize,
     pub(super) next_stream_id: usize,
     pub(super) opened_streams: Vec<OpenedStreamRecord>,
+    pub(super) attempted_cursors: Vec<Option<String>>,
     stream_controls: HashMap<usize, FakeStreamControl>,
     /// Optional per-call `open_stream` override errors (FIFO).
     pub(super) next_open_errors: VecDeque<EventTransportError>,
@@ -122,6 +123,7 @@ impl FakeServerState {
             close_count: 0,
             next_stream_id: 1,
             opened_streams: Vec::new(),
+            attempted_cursors: Vec::new(),
             stream_controls: HashMap::new(),
             next_open_errors: VecDeque::new(),
             poll_calls: Vec::new(),
@@ -248,6 +250,7 @@ impl MultiplexedEventConnection for FakeMultiplexedConnection {
         let cancelled = Arc::new(AtomicBool::new(false));
         let changed = {
             let mut guard = self.state.lock().unwrap();
+            guard.attempted_cursors.push(params.cursor.clone());
             if let Some(err) = guard.next_open_errors.pop_front() {
                 return Err(err);
             }
@@ -397,7 +400,17 @@ pub(super) async fn insert_persisted_binding(
         filters: None,
         exclusive: None,
     };
-    let config_val = serde_json::to_value(&sub_cfg).unwrap();
+    persist_fixture(host, agent_id, binding_id, &sub_cfg, initial_checkpoint).await
+}
+
+pub(super) async fn persist_fixture(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: String,
+    sub_cfg: &PersistedMcpSubscriptionConfig,
+    initial_checkpoint: Option<&str>,
+) -> InboxBinding {
+    let config_val = serde_json::to_value(sub_cfg).unwrap();
     let owner = agent_id.to_owned();
     let bid = binding_id.clone();
     let cp = initial_checkpoint.map(str::to_owned);

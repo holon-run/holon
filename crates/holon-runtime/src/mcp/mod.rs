@@ -302,6 +302,7 @@ pub struct McpSubscriptionDiagnosis {
 #[serde(rename_all = "snake_case")]
 pub enum McpSubscriptionReasonCode {
     Healthy,
+    CursorExpired,
     Opening,
     RetiredOnTerminal,
     Expired,

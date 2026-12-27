@@ -1253,6 +1253,28 @@ values: `"host"`, `"stream"`, `"subscription"`, `"protocol"`.
   and never carries the raw message, credentials, or other unvalidated
   `error.data` fields. Masking is best effort and cannot recognise unmarked
   secrets.
+- `CURSOR_EXPIRED` on a verified `exclusive` `standard_push`/`live_only` stream
+  is the only case where Holon automatically replaces rejected cursor progress.
+  Either the stream open or an in-progress stream terminating with an explicit
+  stream-scoped `CURSOR_EXPIRED` triggers one guarded recovery transaction: it
+  re-checks owner/binding/generation, authorization/lease/instance ownership,
+  and that the rejected checkpoint is unchanged, then records a sanitized
+  `degraded` + `CURSOR_EXPIRED` (`gap_detected=1`) state and clears only that
+  invalid checkpoint. It never retries the expired cursor and never clears
+  newer progress. If persistence fails, only persistence is retried. After
+  commit, even following a crash, the absent checkpoint selects a cursorless
+  stream. A committed `/active` installs its baseline and clears the current
+  failure, but leaves the generation's historical gap visible. The gap alone
+  never suppresses resume with a newer checkpoint. `INVALID_CURSOR`,
+  authentication/argument failures, unstructured errors, and non-`live_only`
+  sources keep their prior stop and progress-preservation behavior. A cursorless
+  stream rejected with `CURSOR_EXPIRED` before `/active` stops instead of looping.
+  Doctor reports `cursor_expired` with automatic recovery `possible` only
+  for eligible recovery, otherwise `not_possible`. Recovery cannot replay
+  events missed in the gap; check upstream even after health returns to normal.
+  `retryable=false` never retries the old cursor; restart backoff reuses
+  `initial_restart_backoff`..`max_restart_backoff` and is only reset by stable
+  operation or a committed event, not by a single `/active`.
 - UXC MUST NOT downgrade a structured error or non-null `gap` into a successful
   empty page.
 

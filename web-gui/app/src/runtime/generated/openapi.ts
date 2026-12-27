@@ -12938,7 +12938,7 @@ export interface components {
                     automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
                     next_step: string;
                     /** @enum {string} */
-                    reason_code: "healthy" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    reason_code: "healthy" | "cursor_expired" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
                     rebuild_guidance?: string | null;
                 };
                 gap_detected: boolean;
@@ -12962,7 +12962,7 @@ export interface components {
                     automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
                     next_step: string;
                     /** @enum {string} */
-                    reason_code: "healthy" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    reason_code: "healthy" | "cursor_expired" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
                     rebuild_guidance?: string | null;
                 };
                 gap_detected: boolean;

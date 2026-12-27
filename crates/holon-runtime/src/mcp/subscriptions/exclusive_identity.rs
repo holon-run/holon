@@ -65,6 +65,10 @@ impl ExclusivePushSourceKind {
         }
     }
 
+    pub const fn is_live_only(self) -> bool {
+        matches!(self, Self::Feishu)
+    }
+
     pub const fn recovery_mode_label(self) -> &'static str {
         match self {
             Self::Telegram => "offset",
