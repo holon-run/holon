@@ -149,8 +149,9 @@ holon agent create reviewer-acp \
 
 - `--harness-profile`, `--acp-role`, and `--acp-model` require `--driver acp`.
   Passing any of them without `--driver acp` exits with a CLI argument error.
-- An `acp` agent runs turns through an external harness process (the built-in
-  `antigravity` profile runs `agy acp`).
+- An `acp` agent runs turns through an external harness process. Built-in
+  harness profiles cover `antigravity` (`agy acp`), `dsh`, `codex`, and
+  `claude-code`; configure other harnesses under `runtime.acp.profiles`.
 - `--acp-model` saves a per-agent ACP model request at creation time. The
   harness decides whether to accept that model; if it rejects the request, the
   turn fails instead of silently falling back to another model.

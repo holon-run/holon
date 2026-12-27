@@ -1101,9 +1101,9 @@ with custom header templates.
 
 Connector access grants permission to use all tools and events declared by that
 connector instance; it does **not** automatically start event subscriptions.
-Event subscriptions are managed separately via `holon inbox sub` or
-`holon inbox follow-pr`, and subscription cursor/generation/status state is
-never stored in `config.json`.
+Event subscriptions are managed separately via `holon inbox sub`, `holon inbox
+follow`, or `holon inbox follow-pr`, and subscription cursor/generation/status
+state is never stored in `config.json`.
 
 **Legacy `connectors.bindings` migration:** Existing `connectors.bindings`
 entries (`tools`, `events`, `allowed_arguments`, `allowed_delivery`) continue
@@ -1214,7 +1214,7 @@ Choose the adapter explicitly, for example `holon agent create helper --driver a
 
 These three adapters require a single trusted execution root. They do **not** provide OS isolation. Full access, additional roots and approval bypass are rejected. Only use advertised model IDs and thinking levels. If negotiation fails, check adapter version, login and available options rather than disabling approvals. After an uncertain prompt outcome inspect the workspace before retrying; the session is discarded, not replayed.
 
-Agents using the `acp` execution driver run model turns inside an external harness process such as `agy acp` (built-in profile: `antigravity`). Configure harness defaults under `runtime.acp` and per-profile overrides under `runtime.acp.profiles.<name>` in `config.json` in Holon home. A legacy top-level `acp` is ignored with a warning and is not migrated automatically.
+Agents using the `acp` execution driver run model turns inside an external harness process such as `agy acp` (built-in profiles: `antigravity`, `dsh`, `codex`, and `claude-code`; the default is `antigravity`). Configure harness defaults under `runtime.acp` and per-profile overrides under `runtime.acp.profiles.<name>` in `config.json` in Holon home. A legacy top-level `acp` is ignored with a warning and is not migrated automatically.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
