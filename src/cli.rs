@@ -79,6 +79,12 @@ pub enum ConfigCredentialOauthCommands {
         flow: ConfigCredentialOauthFlow,
         #[arg(long)]
         redirect_uri: Option<String>,
+        #[arg(
+            long,
+            value_name = "URI",
+            help = "Redirect URI sent only with dynamic client registration (device_code flow); the login itself never uses a callback"
+        )]
+        registration_redirect_uri: Option<String>,
         #[command(flatten)]
         options: ConfigCredentialOauthOptions,
     },

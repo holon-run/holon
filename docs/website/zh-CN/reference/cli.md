@@ -964,12 +964,21 @@ holon config credentials oauth start team-mcp \
   --redirect-uri https://app.example.com/callback
 holon config credentials oauth complete team-mcp --session-id <SESSION_ID>
 
+# 通过动态客户端注册完成 Device Code 登录
+holon config credentials oauth login team-mcp \
+  --endpoint https://mcp.example.com/mcp \
+  --flow device_code \
+  --scope mcp \
+  --registration-redirect-uri http://127.0.0.1:8765/callback
+
 # 刷新或删除本地 OAuth 状态
 holon config credentials oauth refresh team-mcp
 holon config credentials oauth logout team-mcp
 ```
 
-`import --from gh` 会针对指定主机运行 `gh auth token` 并显式存储 token；`gh` 必须已完成认证。`oauth login` 还支持 `--redirect-uri`（改为提示粘贴回调 URL，而不是监听回环）、`--flow device_code` 和 `--flow client_credentials`，以及 `--scope`、`--client-id` 和 `--client-secret-stdin`。省略 `--authorization-response` 时，`oauth complete` 会从标准输入读取回调 URL 或 code（优先使用完整回调 URL，以便执行 `state` 与 issuer 校验）。`oauth refresh` 需要 refresh token；`oauth logout` 只删除本地 profile 与登录会话状态，不会在提供方撤销授权。
+`import --from gh` 会针对指定主机运行 `gh auth token` 并显式存储 token；`gh` 必须已完成认证。`oauth login` 还支持 `--redirect-uri`（改为提示粘贴回调 URL，而不是监听回环）、`--flow device_code` 和 `--flow client_credentials`，以及 `--scope`、`--client-id`、`--client-secret-stdin` 和 `--registration-redirect-uri`。省略 `--authorization-response` 时，`oauth complete` 会从标准输入读取回调 URL 或 code（优先使用完整回调 URL，以便执行 `state` 与 issuer 校验）。`oauth refresh` 需要 refresh token；`oauth logout` 只删除本地 profile 与登录会话状态，不会在提供方撤销授权。
+
+使用 `--flow device_code` 且未提供 `--client-id` 时，`oauth login` 会动态注册客户端。对于拒绝不带该字段的注册请求的服务商，`--registration-redirect-uri` 会补充一条仅用于注册的 `redirect_uris`；它不会启动回调监听，也不改变设备码流程。省略该参数时，设备码注册请求不带 `redirect_uris`。
 
 ### 连接器配置
 

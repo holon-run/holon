@@ -2123,6 +2123,13 @@
         "required": false
       },
       {
+        "long": "registration-redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "resource-metadata-url",
         "short": null,
         "default_value": null,

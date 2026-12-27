@@ -1139,6 +1139,13 @@ holon config credentials oauth start team-mcp \
   --redirect-uri https://app.example.com/callback
 holon config credentials oauth complete team-mcp --session-id <SESSION_ID>
 
+# Device Code login through dynamic client registration
+holon config credentials oauth login team-mcp \
+  --endpoint https://mcp.example.com/mcp \
+  --flow device_code \
+  --scope mcp \
+  --registration-redirect-uri http://127.0.0.1:8765/callback
+
 # Refresh or remove local OAuth state
 holon config credentials oauth refresh team-mcp
 holon config credentials oauth logout team-mcp
@@ -1148,11 +1155,18 @@ holon config credentials oauth logout team-mcp
 token explicitly; `gh` must already be authenticated. `oauth login` also
 supports `--redirect-uri` (prompts for the callback URL instead of listening on
 loopback), `--flow device_code`, and `--flow client_credentials`, plus
-`--scope`, `--client-id`, and `--client-secret-stdin`. `oauth complete` reads
+`--scope`, `--client-id`, `--client-secret-stdin`, and
+`--registration-redirect-uri`. `oauth complete` reads
 the callback URL or code from stdin when `--authorization-response` is omitted
 (prefer the full callback URL so `state` and issuer validation run).
 `oauth refresh` requires a refresh token, and `oauth logout` removes only local
 profile and session state without revoking consent at the provider.
+
+With `--flow device_code` and no `--client-id`, `oauth login` registers the
+client dynamically. `--registration-redirect-uri` adds a registration-only
+`redirect_uris` entry for providers that reject a registration without one; it
+does not open a callback listener or otherwise change the device code flow.
+Without it, the device code registration request sends no `redirect_uris`.
 
 ### Connector configuration
 
