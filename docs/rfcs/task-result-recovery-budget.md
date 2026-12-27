@@ -98,6 +98,15 @@ the delay or reset the budget. Scanner rechecks are not admissions.
 
 ## Scanner convergence
 
+When a provider chain releases its last consumer, Queue may settle an
+activation only if **every** remaining admission has the same proven terminal
+disposition. A terminal parent or missing deadline alone is insufficient.
+An independent Result continuation instead gets a durable recheck for that
+exact result identity, no earlier than its admission backoff. This neither
+spends nor resets an admission, changes the consuming waiter, nor grants a
+new provider successor. The Task write set and audit commit with Queue;
+the ordinary scanner revalidates delivery authority when the recheck is due.
+
 The scanner checks the published unsettled Result deadlines before preparing
 individual records. Its queue and obligation observations use reader
 transactions. A pending obligation that cannot currently advance keeps its

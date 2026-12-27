@@ -95,6 +95,450 @@ fn provider_recovery_budget_commands(
     (admission, command)
 }
 
+fn failed_result_consumer(
+    db: &RuntimeDb,
+) -> Result<(QueueTransitionCommand, ExecutionProtocolTransition)> {
+    failed_result_consumer_with_reentry(db, false, None)
+}
+
+fn failed_result_consumer_with_reentry(
+    db: &RuntimeDb,
+    terminal_reentry: bool,
+    scope: Option<&InputEvidenceScope>,
+) -> Result<(QueueTransitionCommand, ExecutionProtocolTransition)> {
+    use crate::{
+        domain::execution_protocol::ConversationOutcome,
+        types::{IdleInputBatchItem, IdleInputBatchRecord, TurnOwner, TurnTerminalKind},
+    };
+    let source = message("consumer");
+    let (admit, mut command) = provider_recovery_budget_commands(&source, &source.id, 9);
+    db.transitions().commit_queue(&admit)?;
+    let turn = command.turn_record.as_mut().unwrap();
+    turn.owner = Some(TurnOwner::AgentLifecycle {
+        agent_id: "agent-a".into(),
+    });
+    turn.idle_input_batch = Some(IdleInputBatchRecord {
+        anchor_message_id: source.id.clone(),
+        activation_id: Some("attempt-execution".into()),
+        sender_agent_id: source.agent_id.clone(),
+        cutoff: source.created_at,
+        max_items: 8,
+        max_bytes: 1024,
+        rendered_bytes: 0,
+        items: ["consumer", "result"]
+            .into_iter()
+            .map(|id| IdleInputBatchItem {
+                message_id: id.into(),
+                source_ref: format!("message:{id}"),
+                rendered: String::new(),
+            })
+            .collect(),
+    });
+    turn.input_message_ids.push("result".into());
+    let mut parent = TurnRecord::new("agent-a", "turn-parent", 1);
+    parent.terminal = turn.terminal.clone();
+    parent.terminal.as_mut().unwrap().kind = TurnTerminalKind::Completed;
+    db.turn_records().upsert(&parent)?;
+    let mut result = message("result");
+    result.kind = crate::types::MessageKind::TaskResult;
+    result.origin = crate::types::MessageOrigin::Task {
+        task_id: "task-execution".into(),
+    };
+    result.authority_class = AuthorityClass::RuntimeInstruction;
+    result.task_id = Some("task-execution".into());
+    result.admission_context = Some(crate::types::AdmissionContext::RuntimeOwned);
+    result.delivery_surface = Some(crate::types::MessageDeliverySurface::TaskRejoin);
+    let mut completed = task("task-execution", TaskStatus::Completed);
+    completed.work_item_id = None;
+    completed.parent_message_id = Some(result.id.clone());
+    completed.detail = Some(serde_json::json!({
+        "rejoin_obligation_id": completed.id,
+        "rejoin_generation": 1,
+        "parent_turn_id": "turn-parent",
+        "terminal_reentry": terminal_reentry,
+    }));
+    db.evidence().append_message(&result)?;
+    use crate::runtime::resident_task::{TaskCaptureRequest, TaskFamily, TaskKey};
+    use crate::runtime_db::{repositories, task_result_settlement as results, task_snapshot};
+    let pending =
+        results::TaskResultSettlementRecord::pending(&completed, &result, source.created_at)?
+            .unwrap();
+    let keys = std::collections::BTreeSet::from([
+        TaskKey::new(TaskFamily::Task, &completed.id),
+        TaskKey::new(TaskFamily::ResultSettlement, &pending.result_identity),
+    ]);
+    let state = db.agent_states().latest(&source.agent_id)?;
+    db.transaction(|tx| {
+        // A prepared Queue observes only rows published in its own incarnation.
+        let proof = scope.map(|scope| task_snapshot::prepare_task_write_tx(tx, scope, &keys)).transpose()?;
+        repositories::upsert_task_tx(tx, &completed)?;
+        results::upsert_pending_tx(tx, &pending)?;
+        tx.execute("UPDATE task_result_settlements SET state='caller_admitted',activation_id='attempt-execution',admitted_at=?1,next_recheck_at=NULL,payload_json=json_set(payload_json,'$.state','caller_admitted','$.activation_id','attempt-execution','$.admitted_at',?1,'$.next_recheck_at',NULL) WHERE message_id='result'", [source.created_at.to_rfc3339()])?;
+        if let Some(proof) = proof {
+            task_snapshot::register_task_writes_tx(tx, &proof, &keys, state.as_ref().unwrap(), &task_snapshot::TaskDomainLoadRequest {
+                recovery_at: None,
+                query: Default::default(),
+                capture: TaskCaptureRequest::current(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            })?;
+        }
+        Ok(())
+    })?;
+    let mut admission = execution_admission(&source.id, "attempt-execution", "unused");
+    let ExecutionProtocolCommand::Admit(grant) = admission.commands.remove(0) else {
+        unreachable!()
+    };
+    let mut attempt = grant.attempt;
+    attempt.binding = ExecutionBinding::AgentLifecycle {
+        agent_id: source.agent_id.clone(),
+    };
+    attempt.turn_id = Some(turn.turn_id.clone());
+    let mut bootstrap = ExecutionProtocolState::empty("agent-a");
+    bootstrap
+        .attempts
+        .insert(attempt.attempt_id.clone(), attempt);
+    let execution = ExecutionProtocolTransition {
+        bootstrap: Some(bootstrap),
+        commands: vec![ExecutionProtocolCommand::Settle(SettleExecution {
+            outcome: ExecutionOutcomeRecord {
+                outcome_id: "failed-outcome".into(),
+                attempt_id: "attempt-execution".into(),
+                outcome: ExecutionOutcome::Conversation(ConversationOutcome::Paused {
+                    reason: "deferred_to_fallback".into(),
+                }),
+                created_at: source.created_at.to_rfc3339(),
+            },
+        })],
+    };
+    Ok((command, execution))
+}
+
+fn suppress_successor(db: &RuntimeDb) -> Result<()> {
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO provider_recovery_budget_baselines(agent_id, root_message_id, legacy_used, stop_reason) VALUES ('agent-a','consumer',8,'limit')", [])?;
+        Ok(())
+    })
+}
+
+#[test]
+fn provider_recovery_suppression_releases_failed_consumer() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let (mut command, execution) = failed_result_consumer(&db)?;
+    suppress_successor(&db)?;
+    command.fault = Some(TransitionFaultPoint::BeforeCommit);
+    assert!(db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)
+        .is_err());
+    assert!(db
+        .task_result_settlements()
+        .latest_for_message("result")?
+        .unwrap()
+        .disposition
+        .is_none());
+    assert!(db.audit_events().recent(Some("agent-a"), 10)?.is_empty());
+    command.fault = None;
+    let commit = db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    assert!(commit.applied && commit.effects.queued_messages.is_empty());
+    let grant = db
+        .task_result_settlements()
+        .latest_for_message("result")?
+        .unwrap();
+    assert_eq!(
+        grant.disposition,
+        Some(crate::runtime_db::TaskResultSettlementDisposition::InvalidOrStale)
+    );
+    db.transaction(|tx| {
+        crate::runtime_db::agent_deletion_cleanup::assert_execution_settled_tx(tx, "agent-a")
+    })?;
+    assert!(commit
+        .effects
+        .task_write_keys
+        .contains(&crate::runtime::resident_task::TaskKey::new(
+            crate::runtime::resident_task::TaskFamily::ResultSettlement,
+            &grant.result_identity
+        )));
+    db.transitions().commit_queue(&command)?;
+    assert_eq!(
+        db.recover_interrupted_runtime_state_at_startup()?
+            .historical_admissions_settled,
+        0
+    );
+    let audits = db.audit_events().recent(Some("agent-a"), 10)?;
+    let releases: Vec<_> = audits
+        .iter()
+        .filter(|a| a.kind == "provider_result_responsibility_released")
+        .collect();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].data["activation_id"], "attempt-execution");
+    assert_eq!(releases[0].data["count"], 1);
+    assert_eq!(releases[0].data["disposition"], "invalid_or_stale");
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_release_waits_for_unclaimed_successor_to_terminate() -> Result<()> {
+    use crate::runtime_db::evidence::{upsert_agent_identity_tx, upsert_agent_state_tx};
+    let (_dir, db) = runtime_db()?;
+    let scope = InputEvidenceScope {
+        agent_id: "agent-a".into(),
+        identity_incarnation: 1,
+    };
+    db.transaction(|tx| {
+        upsert_agent_identity_tx(
+            tx,
+            &AgentIdentityRecord::new(
+                &scope.agent_id,
+                AgentKind::Named,
+                AgentVisibility::Public,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            ),
+        )?;
+        upsert_agent_state_tx(tx, &AgentState::new(&scope.agent_id))
+    })?;
+    let (command, execution) = failed_result_consumer_with_reentry(&db, false, Some(&scope))?;
+    let commit = db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    assert_eq!(commit.effects.queued_messages.len(), 1);
+    let grant = db
+        .task_result_settlements()
+        .latest_for_message("result")?
+        .unwrap();
+    assert_eq!(grant.disposition, None);
+    assert_eq!(grant.next_recheck_at, None);
+    let successor = &command.message_evidence[0];
+    let (mut drop, _) = provider_recovery_budget_commands(successor, "consumer", 10);
+    drop.operation = QueueOperation::Settle;
+    drop.message_evidence.clear();
+    let QueueMutation::Upsert(record) = &mut drop.mutation else {
+        unreachable!()
+    };
+    record.status = QueueEntryStatus::Dropped;
+    let state = db.agent_states().latest(&scope.agent_id)?.unwrap();
+    let budget =
+        crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
+    let before = db.transaction(|tx| {
+        crate::runtime_db::task_recovery::prepare_bootstrap_task_domains_tx(
+            tx,
+            &scope,
+            &state,
+            &crate::runtime::resident_task::TaskCaptureRequest::current(),
+            &[],
+            4096,
+            4 * 1024 * 1024,
+            &budget,
+        )
+        .map(|domains| domains.resident)
+    })?;
+    assert!(before
+        .coverage()
+        .unsettled_result_ids
+        .contains(&grant.result_identity));
+    let prepared = PreparedInputTransition::queue(
+        scope.clone(),
+        "drop-unclaimed-successor".into(),
+        record.updated_at,
+        PreparedQueueTransition::new(drop),
+    )?;
+    let InputMutationExecution::Committed { value, .. } = db
+        .transitions_in_scope(&scope)
+        .commit_prepared_transition(&prepared)?
+    else {
+        panic!("expected an original successor drop")
+    };
+    let durable = db
+        .task_result_settlements()
+        .latest_for_message("result")?
+        .unwrap();
+    assert_eq!(
+        durable.disposition,
+        Some(crate::runtime_db::TaskResultSettlementDisposition::InvalidOrStale)
+    );
+    let after = before.with_committed(&value.effects.task_delta.unwrap())?;
+    assert!(after.coverage().unsettled_complete);
+    assert!(!after
+        .coverage()
+        .unsettled_result_ids
+        .contains(&durable.result_identity));
+    assert!(!after
+        .coverage()
+        .activation_result_ids
+        .contains_key("attempt-execution"));
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_release_returns_independent_reentry_to_due_results() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let (command, execution) = failed_result_consumer_with_reentry(&db, true, None)?;
+    suppress_successor(&db)?;
+    let commit = db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    assert!(commit.effects.queued_messages.is_empty());
+    let now = command.turn_record.unwrap().terminal.unwrap().completed_at;
+    let due = db
+        .task_result_settlements()
+        .due_deferred("agent-a", now, 8)?;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].message_id, "result");
+    assert_eq!(due[0].activation_id.as_deref(), Some("attempt-execution"));
+    assert_eq!(due[0].disposition, None);
+    assert_eq!(due[0].recovery_attempts, 0);
+    assert_eq!(
+        db.task_result_settlements()
+            .next_recheck_at("agent-a")?
+            .map(|at| at.timestamp_millis()),
+        Some(now.timestamp_millis())
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_release_protects_replay_waiter_and_changed_generation() -> Result<()> {
+    for guard in ["replay", "waiter", "generation", "mixed"] {
+        let (_dir, db) = runtime_db()?;
+        let (command, execution) = failed_result_consumer(&db)?;
+        suppress_successor(&db)?;
+        match guard {
+            "replay" => {
+                let mut queue = queue_mutation_record(&command.mutation).clone();
+                queue.message_id = "result".into();
+                queue.status = QueueEntryStatus::Interrupted;
+                db.queue_entries().upsert(&queue)?;
+            }
+            "waiter" => {
+                db.work_items().insert_new(&work_item("other"))?;
+                db.wait_conditions()
+                    .upsert(&wait_condition("wait", "other", "task-execution"))?;
+            }
+            "generation" => {
+                db.transaction(|tx| {
+                    tx.execute(
+                        "UPDATE tasks SET payload_json=json_set(payload_json,
+                         '$.detail.rejoin_generation',2) WHERE task_id='task-execution'",
+                        [],
+                    )?;
+                    Ok(())
+                })?;
+            }
+            _ => {
+                let mut other = db
+                    .task_result_settlements()
+                    .latest_for_message("result")?
+                    .unwrap();
+                other.result_identity = "other-identity".into();
+                other.task_id = "other-task".into();
+                other.message_id = "other-result".into();
+                other.next_recheck_at = Some(Utc::now());
+                db.transaction(|tx| {
+                    holon_storage::task_result_settlement::insert_pending_tx(tx, &other)?;
+                    Ok(())
+                })?;
+            }
+        }
+        db.transitions()
+            .commit_queue_with_execution_protocol(&command, &execution)?;
+        let grant = db
+            .task_result_settlements()
+            .latest_for_message("result")?
+            .unwrap();
+        assert_eq!(grant.disposition, None, "{guard}");
+        assert_eq!(grant.next_recheck_at, None, "{guard}");
+    }
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_release_keeps_consumer_with_already_scheduled_deadline() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let (command, execution) = failed_result_consumer(&db)?;
+    suppress_successor(&db)?;
+    db.transaction(|tx| {
+        let deadline = "2099-01-01T00:00:00Z";
+        tx.execute(
+            "UPDATE task_result_settlements SET next_recheck_at=?1,
+               payload_json=json_set(payload_json,'$.next_recheck_at',?1)
+             WHERE message_id='result'",
+            [deadline],
+        )?;
+        Ok(())
+    })?;
+    let commit = db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    assert!(commit.applied && commit.effects.queued_messages.is_empty());
+    let latest = db
+        .task_result_settlements()
+        .latest_for_message("result")?
+        .unwrap();
+    // An existing owner-scheduled deadline is never preempted by the release.
+    assert_eq!(latest.disposition, None);
+    assert_eq!(
+        latest.next_recheck_at.map(|at| at.to_rfc3339()),
+        Some("2099-01-01T00:00:00+00:00".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_release_keeps_paused_consumer() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let (command, execution) = failed_result_consumer(&db)?;
+    suppress_successor(&db)?;
+    db.transaction(|tx| {
+        let now = "2026-01-01T00:00:00Z";
+        tx.execute(
+            "UPDATE task_result_settlements SET recovery_paused_at=?1,
+               deferred_reason='recovery_budget_exhausted',
+               payload_json=json_set(payload_json,'$.recovery_paused_at',?1,'$.deferred_reason','recovery_budget_exhausted')
+             WHERE message_id='result'",
+            [now],
+        )?;
+        Ok(())
+    })?;
+    let commit = db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    assert!(commit.applied && commit.effects.queued_messages.is_empty());
+    let latest = db
+        .task_result_settlements()
+        .latest_for_message("result")?
+        .unwrap();
+    assert_eq!(latest.disposition, None);
+    assert!(latest.recovery_paused_at.is_some());
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_release_keeps_live_consumer_attempt() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let (command, mut execution) = failed_result_consumer(&db)?;
+    suppress_successor(&db)?;
+    // A still-open execution attempt owns the admitted Result; the release
+    // cannot prove a failed consumer turn.
+    execution.commands.clear();
+    let commit = db
+        .transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    assert!(commit.applied);
+    assert_eq!(
+        db.task_result_settlements()
+            .latest_for_message("result")?
+            .unwrap()
+            .disposition,
+        None
+    );
+    Ok(())
+}
+
 #[test]
 fn provider_recovery_successor_budget_survives_restart_and_settlement_retry() -> Result<()> {
     fn settle(

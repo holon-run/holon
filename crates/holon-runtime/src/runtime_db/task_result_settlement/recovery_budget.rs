@@ -79,7 +79,7 @@ pub(crate) fn candidates_for_owner_tx(
         .collect()
 }
 
-fn recheck_delay(attempts: u32) -> Duration {
+pub(super) fn recheck_delay(attempts: u32) -> Duration {
     Duration::seconds(30 * (1_i64 << attempts.min(TASK_RESULT_RECOVERY_LIMIT - 1)))
 }
 

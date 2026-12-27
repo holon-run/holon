@@ -332,13 +332,21 @@ pub(super) fn prepare_task_transaction_tx<'tx, 'connection, 'command: 'tx>(
         p.bootstrap.as_ref().is_some_and(|p| !p.attempts.is_empty())
             || p.commands.iter().any(|c| attempt_id(c).is_some())
     });
-    let has_result = matches!(
-        prepared.command.as_ref(),
-        InputTransitionCommand::TaskResult(_)
-            | InputTransitionCommand::LiveInputAttachment(_)
-            | InputTransitionCommand::LiveInputRecovery(_)
-            | InputTransitionCommand::ProviderResultHandoff(_)
-    ) || matches!(prepared.command.as_ref(), InputTransitionCommand::Queue(q)
+    let provider_consumers = match prepared.command.as_ref() {
+        InputTransitionCommand::Queue(queue) => {
+            result::provider_release::consumers_tx(tx, &queue.command)?
+        }
+        _ => Default::default(),
+    };
+    let has_result = !provider_consumers.is_empty()
+        || matches!(
+            prepared.command.as_ref(),
+            InputTransitionCommand::TaskResult(_)
+                | InputTransitionCommand::LiveInputAttachment(_)
+                | InputTransitionCommand::LiveInputRecovery(_)
+                | InputTransitionCommand::ProviderResultHandoff(_)
+        )
+        || matches!(prepared.command.as_ref(), InputTransitionCommand::Queue(q)
         if q.task_result_settlement.is_some());
     if !matches!(prepared.command.as_ref(), InputTransitionCommand::Task(_))
         && !has_attempt
@@ -457,9 +465,10 @@ pub(super) fn prepare_task_transaction_tx<'tx, 'connection, 'command: 'tx>(
     if let InputTransitionCommand::Task(task) = prepared.command.as_ref() {
         candidates.insert(TaskKey::new(TaskFamily::Task, &task.command.task.id));
     }
+    // Include untransferred predecessors even if a successor is discarded
+    // without an execution attempt of its own.
+    let mut activations: BTreeSet<_> = provider_consumers.keys().map(String::as_str).collect();
     if let Some(protocol) = protocol {
-        // Only affected original attempt addresses, not the latest protocol tail.
-        let mut activations = BTreeSet::new();
         for command in &protocol.commands {
             if let Some(id) = attempt_id(command) {
                 activations.insert(id);
@@ -468,11 +477,11 @@ pub(super) fn prepare_task_transaction_tx<'tx, 'connection, 'command: 'tx>(
         if let Some(state) = &protocol.bootstrap {
             activations.extend(state.attempts.keys().map(String::as_str));
         }
-        for id in activations {
-            let mut query = tx.prepare("SELECT result_identity FROM task_result_settlements WHERE agent_id=?1 AND activation_id=?2 ORDER BY result_identity")?;
-            for id in query.query_map(params![scope.agent_id, id], |r| r.get::<_, String>(0))? {
-                candidates.insert(TaskKey::new(TaskFamily::ResultSettlement, id?));
-            }
+    }
+    for id in activations {
+        let mut query = tx.prepare("SELECT result_identity FROM task_result_settlements WHERE agent_id=?1 AND activation_id=?2 ORDER BY result_identity")?;
+        for id in query.query_map(params![scope.agent_id, id], |r| r.get::<_, String>(0))? {
+            candidates.insert(TaskKey::new(TaskFamily::ResultSettlement, id?));
         }
     }
     let mut allowed = tasks::qualified_task_recovery_selectors_tx(tx, scope, &candidates)?;

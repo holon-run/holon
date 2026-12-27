@@ -647,7 +647,8 @@ mod turn_lifecycle;
 mod wait;
 mod work_item;
 
-use queue::{queue_mutation_record, validate_queue_operation};
+pub(super) use queue::queue_mutation_record;
+use queue::validate_queue_operation;
 pub(super) use transition_commit::{active_input_scope_tx, agent_state_tx, inject_fault};
 use transition_commit::{
     committed_input_payload_tx, finish_transition_tx, finish_transition_with_writer_tx,
