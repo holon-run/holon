@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
-  Pencil,
   Plug,
   Plus,
   Radio,
@@ -180,7 +179,7 @@ interface AgentConnectorsDataState {
   subscriptions: AgentInboxSubscriptionSummary[];
   loading: boolean;
   error?: string;
-  refresh: () => Promise<void>;
+  refresh: () => Promise<Set<string> | undefined>;
 }
 
 function useAgentConnectorsData(
@@ -225,6 +224,9 @@ function useAgentConnectorsData(
         if (entry) nextDetails[entry[0]] = entry[1];
       }
       setDetailsById(nextDetails);
+      return new Set(boundList.filter((item) =>
+        classifyAgentConnectorBinding(agentId, nextDetails[item.connectorId], item).hasDirect,
+      ).map((item) => item.connectorId));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -238,40 +240,6 @@ function useAgentConnectorsData(
   }, [autoLoad, refresh]);
 
   return { connectors, detailsById, subscriptions, loading, error, refresh };
-}
-
-interface ScopeEditorState {
-  connectorId: string;
-  allTools: boolean;
-  selectedTools: string[];
-  manualTool: string;
-  selectedEvents: string[];
-  manualEvent: string;
-}
-
-function createScopeEditorState(
-  connectorId: string,
-  directBinding?: ConnectorBindingSummary,
-): ScopeEditorState {
-  if (!directBinding) {
-    return {
-      connectorId,
-      allTools: true,
-      selectedTools: [],
-      manualTool: "",
-      selectedEvents: [],
-      manualEvent: "",
-    };
-  }
-  const allTools = directBinding.tools.includes("*");
-  return {
-    connectorId,
-    allTools,
-    selectedTools: allTools ? [] : [...directBinding.tools],
-    manualTool: "",
-    selectedEvents: directBinding.events.map((event) => event.eventName),
-    manualEvent: "",
-  };
 }
 
 function stopReasonTranslationKey(
@@ -556,16 +524,8 @@ export function AgentConnectorManagerPanel({
   const [hostConnectors, setHostConnectors] = useState<ConnectorSummary[]>([]);
   const [hostConnectorsLoading, setHostConnectorsLoading] = useState(false);
   const [bindOpen, setBindOpen] = useState(false);
-  const [bindDraft, setBindDraft] = useState<ScopeEditorState>({
-    connectorId: "",
-    allTools: true,
-    selectedTools: [],
-    manualTool: "",
-    selectedEvents: [],
-    manualEvent: "",
-  });
-  const [bindDetail, setBindDetail] = useState<ConnectorDetail | undefined>();
-  const [editingScope, setEditingScope] = useState<ScopeEditorState | null>(null);
+  const [selectedId, setSelectedId] = useState("");
+  const [confirmDirectId, setConfirmDirectId] = useState<string>();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [savingBind, setSavingBind] = useState(false);
   const [actionError, setActionError] = useState<string | undefined>();
@@ -591,73 +551,84 @@ export function AgentConnectorManagerPanel({
     [orphanSubscriptions],
   );
 
+  const busy = savingBind || loading || hostConnectorsLoading || busyId !== null;
+  function unavailableReason(item: ConnectorSummary) {
+    if (!item.enabled) return t("rightPanel.connectors.healthDisabled");
+    if (item.allowLaunch === false) return t("rightPanel.connectors.healthApprovalPending");
+    if (boundConnectorIds.has(item.connectorId)) return t("rightPanel.connectors.alreadyAccessible");
+    return null;
+  }
+  const candidates = hostConnectors.filter((item) => !unavailableReason(item));
+  const canSave = candidates.some((item) => item.connectorId === selectedId);
+
   async function openQuickBind() {
-    setBindOpen((prev) => !prev);
-    if (bindOpen) return;
     setActionError(undefined);
+    setStatusMessage(undefined);
+    setConfirmDirectId(undefined);
+    if (bindOpen) {
+      setBindOpen(false);
+      return;
+    }
     setHostConnectorsLoading(true);
+    setBindOpen(true);
     try {
       const list = await client.listConnectors();
       setHostConnectors(list);
-      const firstCandidate =
-        list.find((item) => !boundConnectorIds.has(item.connectorId)) ?? list[0];
-      const nextId = firstCandidate?.connectorId ?? "";
-      setBindDraft(createScopeEditorState(nextId));
-      if (nextId) {
-        const detail = await client.getConnector(nextId).catch(() => undefined);
-        setBindDetail(detail);
-      } else {
-        setBindDetail(undefined);
-      }
+      setSelectedId(list.find((item) => !unavailableReason(item))?.connectorId ?? "");
     } catch (err) {
+      setBindOpen(false);
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setHostConnectorsLoading(false);
     }
   }
 
-  async function handleSelectBindConnector(nextConnectorId: string) {
-    setBindDraft(createScopeEditorState(nextConnectorId));
-    if (!nextConnectorId) {
-      setBindDetail(undefined);
-      return;
-    }
-    const detail = detailsById[nextConnectorId]
-      ?? (await client.getConnector(nextConnectorId).catch(() => undefined));
-    setBindDetail(detail);
-  }
-
-  async function submitScopeState(state: ScopeEditorState) {
-    const tools = state.allTools ? ["*"] : state.selectedTools;
-    const events = state.selectedEvents.map((eventName) => ({ event_name: eventName }));
-    if (!state.connectorId) {
-      setActionError(t("rightPanel.connectors.selectConnectorRequired"));
-      return;
-    }
-    if (tools.length === 0 && events.length === 0) {
-      setActionError(t("settings.connectors.bindingScopeRequired"));
-      return;
-    }
+  async function saveBinding(connectorId: string) {
     setSavingBind(true);
     setActionError(undefined);
     setStatusMessage(undefined);
     try {
-      await client.upsertAgentConnectorBinding(agentId, state.connectorId, { tools, events });
-      setStatusMessage(t("rightPanel.connectors.boundSuccess", { connectorId: state.connectorId }));
-      setBindOpen(false);
-      setEditingScope(null);
-      // Invalidate cached live tool list for this connector
-      setToolsByConnector((prev) => {
-        const next = { ...prev };
-        delete next[state.connectorId];
-        return next;
+      const result = await client.upsertAgentConnectorBinding(agentId, connectorId, {
+        tools: ["*"], events: [],
       });
-      await refresh();
+      if (!result.bound) {
+        setActionError(t("rightPanel.connectors.bindRejected", { connectorId }));
+        return;
+      }
+      setBindOpen(false);
+      setConfirmDirectId(undefined);
+      const directIds = await refresh();
+      if (directIds?.has(connectorId)) {
+        setStatusMessage(t("rightPanel.connectors.boundSuccess", { connectorId }));
+      } else {
+        setActionError(t("rightPanel.connectors.bindUnconfirmed", { connectorId }));
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingBind(false);
     }
+  }
+
+  function bindingConfirmation(connectorId: string) {
+    return (
+      <>
+        <p className="inspector-muted">{t("rightPanel.connectors.bindingNotice", { connectorId, agentId })}</p>
+        <div className="settings-inline-actions">
+          <Button type="button" variant="accent" size="sm" disabled={busy || Boolean(error)}
+            onClick={() => void saveBinding(connectorId)}>
+            {savingBind ? t("common.saving") : t("settings.connectors.saveBindingAction")}
+          </Button>
+          <Button type="button" variant="ghost" size="sm" disabled={savingBind} onClick={() => {
+            setBindOpen(false);
+            setConfirmDirectId(undefined);
+            setActionError(undefined);
+          }}>
+            {t("common.cancel")}
+          </Button>
+        </div>
+      </>
+    );
   }
 
   async function handleUnbindDirect(connectorId: string) {
@@ -748,167 +719,6 @@ export function AgentConnectorManagerPanel({
     }
   }
 
-  function renderScopeControls(
-    state: ScopeEditorState,
-    setState: (updater: (prev: ScopeEditorState) => ScopeEditorState) => void,
-    detail: ConnectorDetail | undefined,
-    onCancel: () => void,
-  ) {
-    const cachedTools = detail?.catalog?.tools ?? [];
-    const cachedEvents = detail?.catalog?.events ?? [];
-    return (
-      <div className="agent-connector-scope-form">
-        <div className="settings-inline-actions">
-          <label className="agent-connector-radio">
-            <input
-              type="radio"
-              checked={state.allTools}
-              onChange={() => setState((prev) => ({ ...prev, allTools: true }))}
-            />
-            <span>{t("settings.connectors.allToolsOption")}</span>
-          </label>
-          <label className="agent-connector-radio">
-            <input
-              type="radio"
-              checked={!state.allTools}
-              onChange={() => setState((prev) => ({ ...prev, allTools: false }))}
-            />
-            <span>{t("settings.connectors.selectedToolsOption")}</span>
-          </label>
-        </div>
-
-        {!state.allTools ? (
-          <div className="agent-connector-scope-picks">
-            {cachedTools.length > 0 ? (
-              <div className="agent-connector-chip-list">
-                {cachedTools.map((tool) => {
-                  const checked = state.selectedTools.includes(tool.name);
-                  return (
-                    <label key={tool.name} className="agent-connector-check-chip">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setState((prev) => ({
-                            ...prev,
-                            selectedTools: checked
-                              ? prev.selectedTools.filter((n) => n !== tool.name)
-                              : [...prev.selectedTools, tool.name],
-                          }))
-                        }
-                      />
-                      <code>{tool.name}</code>
-                    </label>
-                  );
-                })}
-              </div>
-            ) : null}
-            <div className="settings-inline-actions">
-              <input
-                type="text"
-                value={state.manualTool}
-                onChange={(e) => setState((prev) => ({ ...prev, manualTool: e.target.value }))}
-                placeholder={t("settings.connectors.manualToolPlaceholder")}
-              />
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  const trimmed = state.manualTool.trim();
-                  if (!trimmed) return;
-                  setState((prev) => ({
-                    ...prev,
-                    selectedTools: prev.selectedTools.includes(trimmed)
-                      ? prev.selectedTools
-                      : [...prev.selectedTools, trimmed],
-                    manualTool: "",
-                  }));
-                }}
-              >
-                {t("settings.connectors.addToolAction")}
-              </Button>
-            </div>
-            {state.selectedTools.length > 0 ? (
-              <p className="inspector-muted">
-                {t("settings.connectors.toolsBadge", { tools: state.selectedTools.join(", ") })}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-
-        <div className="agent-connector-scope-picks">
-          <span className="inspector-muted">{t("settings.connectors.eventScopeLabel")}</span>
-          {cachedEvents.length > 0 ? (
-            <div className="agent-connector-chip-list">
-              {cachedEvents.map((ev) => {
-                const checked = state.selectedEvents.includes(ev.name);
-                return (
-                  <label key={ev.name} className="agent-connector-check-chip">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setState((prev) => ({
-                          ...prev,
-                          selectedEvents: checked
-                            ? prev.selectedEvents.filter((n) => n !== ev.name)
-                            : [...prev.selectedEvents, ev.name],
-                        }))
-                      }
-                    />
-                    <code>{ev.name}</code>
-                  </label>
-                );
-              })}
-            </div>
-          ) : null}
-          <div className="settings-inline-actions">
-            <input
-              type="text"
-              value={state.manualEvent}
-              onChange={(e) => setState((prev) => ({ ...prev, manualEvent: e.target.value }))}
-              placeholder={t("settings.connectors.manualEventPlaceholder")}
-            />
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                const trimmed = state.manualEvent.trim();
-                if (!trimmed) return;
-                setState((prev) => ({
-                  ...prev,
-                  selectedEvents: prev.selectedEvents.includes(trimmed)
-                    ? prev.selectedEvents
-                    : [...prev.selectedEvents, trimmed],
-                  manualEvent: "",
-                }));
-              }}
-            >
-              {t("settings.connectors.addEventAction")}
-            </Button>
-          </div>
-        </div>
-
-        <div className="settings-inline-actions">
-          <Button
-            type="button"
-            variant="accent"
-            size="sm"
-            disabled={savingBind}
-            onClick={() => void submitScopeState(state)}
-          >
-            {savingBind ? t("common.saving") : t("settings.connectors.saveBindingAction")}
-          </Button>
-          <Button type="button" variant="ghost" size="sm" disabled={savingBind} onClick={onCancel}>
-            {t("common.cancel")}
-          </Button>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <section className="agent-skill-manager agent-connector-manager" aria-label={t("rightPanel.connectors.managerTitle")}>
       <div className="agent-skill-manager-head">
@@ -920,11 +730,18 @@ export function AgentConnectorManagerPanel({
       </div>
 
       <div className="settings-inline-actions">
-        <Button type="button" variant="accent" size="sm" onClick={() => void openQuickBind()}>
+        <Button type="button" variant="accent" size="sm" disabled={busy || Boolean(error)}
+          aria-expanded={bindOpen} onClick={() => void openQuickBind()}>
           <Plus size={14} aria-hidden="true" />
           {t("rightPanel.connectors.bindConnectorAction")}
         </Button>
-        <Button type="button" variant="secondary" size="sm" disabled={loading} onClick={() => void refresh()}>
+        <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => {
+          setBindOpen(false);
+          setConfirmDirectId(undefined);
+          setActionError(undefined);
+          setStatusMessage(undefined);
+          void refresh();
+        }}>
           <RefreshCw size={14} aria-hidden="true" />
           {loading ? t("common.refreshing") : t("common.refresh")}
         </Button>
@@ -937,7 +754,7 @@ export function AgentConnectorManagerPanel({
       </div>
 
       {error ? <p className="inspector-error">{error}</p> : null}
-      {actionError ? <p className="inspector-error">{actionError}</p> : null}
+      {actionError ? <p className="inspector-error" role="alert">{actionError}</p> : null}
       {statusMessage ? <p className="inspector-muted" role="status">{statusMessage}</p> : null}
 
       {bindOpen ? (
@@ -961,22 +778,27 @@ export function AgentConnectorManagerPanel({
                 <span>{t("settings.connectors.connectorIdLabel")}</span>
                 <select
                   aria-label={t("settings.connectors.connectorIdLabel")}
-                  value={bindDraft.connectorId}
-                  onChange={(e) => void handleSelectBindConnector(e.target.value)}
+                  disabled={busy}
+                  value={canSave ? selectedId : ""}
+                  onChange={(e) => {
+                    setSelectedId(e.target.value);
+                    setActionError(undefined);
+                  }}
                 >
-                  {hostConnectors.map((item) => (
-                    <option key={item.connectorId} value={item.connectorId}>
-                      {item.connectorId} ({item.transport})
-                    </option>
-                  ))}
+                  {!canSave ? <option value="" disabled>{t("rightPanel.connectors.selectConnectorRequired")}</option> : null}
+                  {hostConnectors.map((item) => {
+                    const reason = unavailableReason(item);
+                    return (
+                      <option key={item.connectorId} value={item.connectorId} disabled={Boolean(reason)}>
+                        {item.connectorId} ({item.transport}){reason ? ` — ${reason}` : ""}
+                      </option>
+                    );
+                  })}
                 </select>
               </label>
-              {renderScopeControls(
-                bindDraft,
-                (updater) => setBindDraft(updater),
-                bindDetail,
-                () => setBindOpen(false),
-              )}
+              {candidates.length === 0 ? (
+                <p className="inspector-muted">{t("rightPanel.connectors.noCandidates")}</p>
+              ) : canSave ? bindingConfirmation(selectedId) : null}
             </>
           )}
         </div>
@@ -990,8 +812,6 @@ export function AgentConnectorManagerPanel({
             const detail = detailsById[connector.connectorId];
             const cls = classifyAgentConnectorBinding(agentId, detail, connector);
             const capabilities = resolveConnectorCapabilityCounts(detail);
-            const isBusy = busyId === connector.connectorId;
-            const isEditing = editingScope?.connectorId === connector.connectorId;
             const toolsOpen = Boolean(expandedTools[connector.connectorId]);
             const loadedTools = toolsByConnector[connector.connectorId];
             const toolsLoading = Boolean(toolsLoadingByConnector[connector.connectorId]);
@@ -1057,29 +877,23 @@ export function AgentConnectorManagerPanel({
                 ) : null}
 
                 <div className="settings-inline-actions">
+                  {cls.hasWildcard && !cls.hasDirect && confirmDirectId !== connector.connectorId ? (
+                    <Button type="button" variant="secondary" size="sm" disabled={busy || Boolean(error)}
+                      onClick={() => {
+                        setBindOpen(false);
+                        setActionError(undefined);
+                        setStatusMessage(undefined);
+                        setConfirmDirectId(connector.connectorId);
+                      }}>
+                      <Plus size={12} aria-hidden="true" />
+                      {t("rightPanel.connectors.addDirectAction")}
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
-                    disabled={isBusy}
-                    onClick={() =>
-                      setEditingScope(
-                        isEditing
-                          ? null
-                          : createScopeEditorState(connector.connectorId, cls.directBinding),
-                      )
-                    }
-                  >
-                    <Pencil size={12} aria-hidden="true" />
-                    {cls.hasDirect
-                      ? t("rightPanel.connectors.editScopeAction")
-                      : t("rightPanel.connectors.addDirectOverrideAction")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={isBusy}
+                    disabled={busy}
                     onClick={() => void handleSyncConnector(connector.connectorId)}
                   >
                     <RefreshCw size={12} aria-hidden="true" />
@@ -1100,7 +914,7 @@ export function AgentConnectorManagerPanel({
                       variant="outline"
                       size="sm"
                       className="btn-danger-outline"
-                      disabled={isBusy}
+                      disabled={busy}
                       onClick={() => void handleUnbindDirect(connector.connectorId)}
                     >
                       <Trash2 size={12} aria-hidden="true" />
@@ -1114,15 +928,8 @@ export function AgentConnectorManagerPanel({
                   ) : null}
                 </div>
 
-                {isEditing && editingScope ? (
-                  renderScopeControls(
-                    editingScope,
-                    (updater) => setEditingScope((prev) => (prev ? updater(prev) : prev)),
-                    detail,
-                    () => setEditingScope(null),
-                  )
-                ) : null}
-
+                {cls.hasWildcard && !cls.hasDirect && confirmDirectId === connector.connectorId
+                  ? bindingConfirmation(connector.connectorId) : null}
                 {toolsOpen ? (
                   <div className="agent-connector-tools-preview">
                     {toolsLoading ? (

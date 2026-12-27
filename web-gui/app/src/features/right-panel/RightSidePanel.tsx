@@ -502,6 +502,7 @@ export function RightSidePanel({
           />
         ) : connectorManagerActive ? (
           <AgentConnectorManagerPanel
+            key={`${connectionSessionKey}::${agent.id}`}
             agentId={agent.id}
             connection={connection}
             onOpenConnectorSettings={onOpenConnectorSettings}
