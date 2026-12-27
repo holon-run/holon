@@ -954,6 +954,8 @@ export interface ConnectorCatalogEntry {
   id: string;
   name: string;
   summary: string;
+  /** Authenticated control-plane URL for the optional catalog logo. */
+  iconUrl?: string;
   categories?: string[];
   latestVersion: string;
   versions: ConnectorCatalogVersion[];

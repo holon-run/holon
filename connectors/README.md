@@ -13,6 +13,8 @@ connectors/
   connector.schema.json     # manifest format schema (format v1)
   index.schema.json         # published /connectors/index.json schema (v1)
   categories.json           # controlled category vocabulary (EN/zh-CN), official default mappings, and displayOrder ranking
+  icons/
+    <id>.png                # optional catalog-level service logo (128x128 PNG, <= 64 KiB)
   <id>/
     <version>/              # stable three-part version, immutable once released
       connector.yaml        # manifest: id, version, protocol, [categories], baseUrl, auth, requires
@@ -37,6 +39,14 @@ python3 scripts/validate-connectors.py --base origin/main
   a new version.
 - No symlinks, no path traversal (`..`/absolute paths), no subdirectories
   inside a version directory, and no undeclared files.
+- A catalog-level logo lives at `connectors/icons/<id>.png`, is a 128x128 PNG
+  no larger than 64 KiB, and uses the connector id as its filename. The
+  website and runtime resolve that canonical path directly; the index schema
+  also reserves an optional `"icon": "icons/<id>.png"` connector-entry field
+  for catalogs that declare it explicitly. The official index omits the new
+  key for compatibility with existing clients. Icons are presentation
+  metadata outside immutable version directories; connectors without one fall
+  back to their protocol icon.
 - Only auditable configuration templates: no executable bundles, no shell
   wrappers, no arbitrary environment maps, and no credentials (field names
   such as `apiKey`, `token`, or `password` are rejected).

@@ -230,6 +230,10 @@ const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Cap on the fetched index document itself.
 const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap for one catalog-level connector icon. Icons are optional presentation
+/// metadata fetched only when the control UI requests them.
+pub const MAX_CATALOG_ICON_BYTES: u64 = 64 * 1024;
+const CATALOG_ICON_SIZE: u32 = 128;
 
 /// Capabilities required by OpenAPI 3 HTTP packages.
 pub const OPENAPI3_CAPABILITIES: [&str; 2] = ["http", "openapi3"];
@@ -666,6 +670,11 @@ pub struct CatalogConnectorEntry {
     pub name: String,
     pub summary: String,
     pub protocol: String,
+    /// Canonical catalog-relative PNG path (`icons/<id>.png`) for an optional
+    /// service logo. Official indexes omit the optional `icon` field for
+    /// compatibility, so the canonical convention is always resolved here.
+    /// Never written to package locks or install state.
+    pub icon_path: Option<String>,
     /// Effective display categories: explicit index categories take precedence;
     /// otherwise official-source default mapping by id; empty if uncategorized
     /// or non-official source. Display-only and never written to locks.
@@ -1780,7 +1789,7 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
         for key in conn_obj.keys() {
             if !matches!(
                 key.as_str(),
-                "id" | "name" | "summary" | "categories" | "protocol" | "versions"
+                "id" | "name" | "summary" | "categories" | "icon" | "protocol" | "versions"
             ) {
                 if FORBIDDEN_MANIFEST_KEYS.contains(&key.as_str()) {
                     bail!(
@@ -1799,6 +1808,18 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
         let name = validate_index_string(conn_obj.get("name").unwrap_or(&Value::Null), "name")?;
         let summary =
             validate_index_string(conn_obj.get("summary").unwrap_or(&Value::Null), "summary")?;
+        let expected_icon = format!("icons/{id}.png");
+        let icon_path = match conn_obj.get("icon") {
+            Some(raw_icon) => {
+                let path = validate_index_string(raw_icon, "icon")?;
+                ensure!(
+                    path == expected_icon,
+                    "catalog connector '{id}' icon must be '{expected_icon}'"
+                );
+                Some(path)
+            }
+            None => Some(expected_icon),
+        };
         let explicit_categories = match conn_obj.get("categories") {
             Some(raw_categories) => Some(validate_json_categories(
                 raw_categories,
@@ -2083,6 +2104,7 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
                 name,
                 summary,
                 protocol,
+                icon_path,
                 categories,
                 versions,
             },
@@ -2126,6 +2148,79 @@ pub async fn fetch_catalog_index(http: &reqwest::Client, origin: &str) -> Result
         bail!("catalog index {url} exceeds {MAX_INDEX_BYTES} bytes");
     }
     parse_catalog_index(origin, &bytes)
+}
+
+/// Fetch one catalog-level connector icon as PNG bytes from the catalog origin.
+///
+/// The URL is derived from the validated `icon` field (`icons/<id>.png`) under
+/// the fixed catalog base path; callers cannot supply an arbitrary URL. The
+/// response is capped and shape-checked so malformed assets fall back to the
+/// protocol icon in UI clients.
+pub async fn fetch_catalog_icon(
+    http: &reqwest::Client,
+    origin: &str,
+    connector_id: &str,
+    icon_path: &str,
+) -> Result<Option<Vec<u8>>> {
+    let expected = format!("icons/{connector_id}.png");
+    ensure!(
+        icon_path == expected,
+        "catalog connector '{connector_id}' icon path must be '{expected}'"
+    );
+    let url = format!("{origin}{CATALOG_BASE_PATH}{icon_path}");
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("catalog icon {url} is unreachable"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        bail!("catalog icon fetch failed: {url} returned HTTP {status}");
+    }
+    if let Some(declared) = response.content_length() {
+        ensure!(
+            declared <= MAX_CATALOG_ICON_BYTES,
+            "catalog icon {url} declares {declared} bytes, over the {MAX_CATALOG_ICON_BYTES} byte cap"
+        );
+    }
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("catalog icon {url} read failed"))?
+    {
+        ensure!(
+            bytes.len() as u64 + chunk.len() as u64 <= MAX_CATALOG_ICON_BYTES,
+            "catalog icon {url} exceeds the {MAX_CATALOG_ICON_BYTES} byte cap"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    validate_catalog_icon_bytes(&bytes)
+        .with_context(|| format!("catalog icon {url} is invalid"))?;
+    Ok(Some(bytes))
+}
+
+/// Validate that catalog icon bytes are a 128x128 PNG.
+pub fn validate_catalog_icon_bytes(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        (bytes.len() as u64) <= MAX_CATALOG_ICON_BYTES,
+        "catalog icon exceeds {MAX_CATALOG_ICON_BYTES} bytes"
+    );
+    ensure!(
+        bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR",
+        "catalog icon must be a PNG image"
+    );
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    ensure!(
+        width == CATALOG_ICON_SIZE && height == CATALOG_ICON_SIZE,
+        "catalog icon must be {CATALOG_ICON_SIZE}x{CATALOG_ICON_SIZE} (got {width}x{height})"
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

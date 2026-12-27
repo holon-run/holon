@@ -9156,6 +9156,7 @@ export interface components {
             connectors: {
                 categories?: string[];
                 id: string;
+                icon_url?: string | null;
                 latest_version: string;
                 name: string;
                 protocol: string;

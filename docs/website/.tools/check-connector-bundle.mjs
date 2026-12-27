@@ -61,7 +61,12 @@ assert.equal(
   await readFile(path.join(here, "dist/content/connectors/index.json"), "utf8"),
   "served /connectors/index.json must be byte-identical to the built index",
 );
+for (const connector of index.connectors) {
+  assert.ok(!("icon" in connector),
+    "official index connector entries must keep the original key set for existing clients");
+}
 
+const iconRoutes = new Set();
 for (const prefix of ["", "/zh-CN"]) {
   const directory = await fetchRoute(`${prefix}/connectors/`);
   const directoryText = await directory.text();
@@ -70,6 +75,9 @@ for (const prefix of ["", "/zh-CN"]) {
   assert.ok(directoryText.includes('data-connector-category=""'), `${prefix}: directory page includes All category filter`);
   assert.ok(directoryText.includes("connector-catalog.js"), `${prefix}: directory page loads catalog filter script`);
   assert.ok(!directoryText.includes("connector-detail"), `${prefix}: directory must not render detail markup`);
+  for (const match of directoryText.matchAll(/src="(\/connectors\/icons\/[a-z0-9-]+\.png)"/g)) {
+    iconRoutes.add(match[1]);
+  }
   for (const connector of index.connectors) {
     const detail = await fetchRoute(`${prefix}/connectors/${connector.id}/`);
     const detailText = await detail.text();
@@ -186,6 +194,12 @@ for (const connector of index.connectors) {
   if (connector.protocol === "mcp") {
     assert.equal(mcpTransports.size, 1, `mcp connector ${connector.id} must keep one transport across all versions`);
   }
+}
+assert.ok(iconRoutes.size > 0, "connector directory must reference catalog-level icon assets");
+for (const route of iconRoutes) {
+  const response = await fetchRoute(route, "image/png");
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.ok(bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), `${route}: must serve a PNG`);
 }
 
 console.log(

@@ -861,6 +861,10 @@ pub fn router(state: AppState) -> Router {
             get(connector_packages::catalog_index),
         )
         .route(
+            "/control/connector-packages/catalog/{connector_id}/icon",
+            get(connector_packages::catalog_icon),
+        )
+        .route(
             "/control/connector-packages/install",
             post(connector_packages::install),
         )

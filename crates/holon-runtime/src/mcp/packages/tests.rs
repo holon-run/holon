@@ -378,6 +378,103 @@ async fn a_known_same_version_with_a_different_digest_is_rejected() {
 }
 
 #[test]
+fn catalog_validates_optional_icon_and_defaults_to_canonical_path() {
+    let mut index = billing_index();
+    index["connectors"][0]["icon"] = json!("icons/billing.png");
+    let parsed =
+        parse_catalog_index(DEFAULT_CATALOG_ORIGIN, &serde_json::to_vec(&index).unwrap()).unwrap();
+    assert_eq!(
+        parsed
+            .connectors
+            .get("billing")
+            .unwrap()
+            .icon_path
+            .as_deref(),
+        Some("icons/billing.png")
+    );
+    let without_icon = parse_catalog_index(
+        DEFAULT_CATALOG_ORIGIN,
+        &serde_json::to_vec(&billing_index()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        without_icon
+            .connectors
+            .get("billing")
+            .unwrap()
+            .icon_path
+            .as_deref(),
+        Some("icons/billing.png")
+    );
+    for bad in [
+        "../icons/billing.png",
+        "icons/other.png",
+        "https://evil.example.com/billing.png",
+    ] {
+        let mut invalid = billing_index();
+        invalid["connectors"][0]["icon"] = json!(bad);
+        assert!(
+            parse_catalog_index(
+                DEFAULT_CATALOG_ORIGIN,
+                &serde_json::to_vec(&invalid).unwrap()
+            )
+            .is_err(),
+            "icon path {bad} must be rejected"
+        );
+    }
+}
+
+fn test_png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn validates_catalog_icon_png_shape_and_bounds() {
+    let valid = test_png_header(128, 128);
+    validate_catalog_icon_bytes(&valid).unwrap();
+    assert!(validate_catalog_icon_bytes(&test_png_header(64, 64)).is_err());
+    assert!(validate_catalog_icon_bytes(b"not a png").is_err());
+    let mut oversized = valid;
+    oversized.resize(MAX_CATALOG_ICON_BYTES as usize + 1, 0);
+    assert!(validate_catalog_icon_bytes(&oversized).is_err());
+}
+
+#[tokio::test]
+async fn fetches_catalog_icon_and_reports_missing_or_invalid_assets() {
+    let http = catalog_http_client().unwrap();
+    let png = test_png_header(128, 128);
+    let (origin, _) =
+        serve_catalog(billing_index(), vec![("icons/billing.png", png.clone())]).await;
+    assert_eq!(
+        fetch_catalog_icon(&http, &origin, "billing", "icons/billing.png")
+            .await
+            .unwrap(),
+        Some(png)
+    );
+    assert_eq!(
+        fetch_catalog_icon(&http, &origin, "missing", "icons/missing.png")
+            .await
+            .unwrap(),
+        None
+    );
+    let (origin, _) = serve_catalog(
+        billing_index(),
+        vec![("icons/billing.png", b"invalid".to_vec())],
+    )
+    .await;
+    assert!(
+        fetch_catalog_icon(&http, &origin, "billing", "icons/billing.png")
+            .await
+            .is_err()
+    );
+}
+
+#[test]
 fn catalog_rejects_malformed_or_unsupported_auth_without_echoing_it() {
     for auth in [
         json!({"type":"unknown"}),

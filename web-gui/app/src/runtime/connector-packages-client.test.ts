@@ -656,4 +656,45 @@ describe("connector package client methods", () => {
     });
     expect(plan.confirmationsRequired?.bindings).toEqual(["agent-1"]);
   });
+
+  it("maps catalog icons and fetches PNG bytes through the authenticated control route", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          origin: "https://holon.run",
+          connectors: [
+            {
+              id: "billing",
+              name: "Billing API",
+              summary: "Invoices and payments",
+              icon_url: "/control/connector-packages/catalog/billing/icon",
+              latest_version: "1.0.0",
+              versions: [],
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" }), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        }),
+      );
+    const client = createRuntimeClient({
+      baseUrl: "https://runtime.example",
+      token: "operator-token",
+      fetchImpl: fetchMock,
+    });
+
+    const catalog = await client.getConnectorCatalog();
+    expect(catalog.connectors[0].iconUrl).toBe("/control/connector-packages/catalog/billing/icon");
+
+    const icon = await client.getConnectorCatalogIcon("billing");
+    expect(icon.blob.type).toBe("image/png");
+    const iconRequest = requestOf(fetchMock, 1);
+    expect(iconRequest.url).toBe(`${control}/connector-packages/catalog/billing/icon`);
+    expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("authorization")).toBe("Bearer operator-token");
+    expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("accept")).toBe("image/png");
+  });
 });

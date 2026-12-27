@@ -1924,6 +1924,18 @@
   color: var(--muted);
   border: 1px solid var(--line);
 }
+.connector-icon-tile.has-icon {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 3px;
+}
+.connector-service-icon {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  object-fit: contain;
+}
 .connector-card-title-group {
   display: grid;
   gap: 3px;

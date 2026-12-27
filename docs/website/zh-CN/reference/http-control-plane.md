@@ -1396,6 +1396,13 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 从内置目录源发现连接器包，不修改本地包仓库。传入 `?id=<package_id>` 可筛选单个连接器包。返回 `{ origin, connectors }`，每个连接器条目包含 `id`、`name`、`summary`、`latest_version`、`protocol` 与 `versions`（每项包含 `version`、`protocol`、`base_url`、`auth_type`、`capabilities` 与 `operations`，MCP stdio 包在 `protocol` 为 `"mcp"` 时还包含 `command`、`args`、`config`、`credentials` 与 `permissions`）。目录源不可达时返回 `502 catalog_unavailable`。
 
+每个连接器条目还包含 `icon_url`（`/control/connector-packages/catalog/<id>/icon`），
+指向需控制平面准入的目录级 logo 路由。
+
+**`GET /api/control/connector-packages/catalog/{id}/icon`** — 获取连接器 logo
+
+返回目录级 PNG logo（`connectors/icons/<id>.png`），响应类型为 `image/png` 并使用 `private` 缓存；该连接器没有合法 logo 时返回 `404 connector_icon_not_found`。缺失或损坏的图标不会影响目录发现，客户端会回退到协议图标。
+
 **`POST /api/control/connector-packages/install`** — 安装连接器包
 
 下载并校验一个目录包到本地包仓库。请求体：

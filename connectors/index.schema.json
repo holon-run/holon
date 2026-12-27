@@ -83,6 +83,11 @@
         "name": { "type": "string", "minLength": 1 },
         "summary": { "type": "string", "minLength": 1 },
         "categories": { "$ref": "#/$defs/categories" },
+        "icon": {
+          "type": "string",
+          "pattern": "^icons/[a-z0-9]+(?:-[a-z0-9]+)*\\.png$",
+          "description": "Optional catalog-level service logo, relative to basePath. The file must be a 128x128 PNG no larger than 64 KiB, and its filename stem must equal the connector id. Catalog icons are presentation metadata outside immutable version directories; connectors without an icon fall back to their protocol icon."
+        },
         "protocol": {
           "enum": ["openapi3", "mcp", "graphql", "jsonrpc"],
           "description": "Client protocol every version of this id targets. Fixed per id: switching protocol requires publishing a new connector id."

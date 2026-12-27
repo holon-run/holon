@@ -29,6 +29,7 @@ enum ResponseKind {
     EventStream,
     OpenMetrics,
     Avatar,
+    ConnectorIcon,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,10 @@ enum MetadataSource {
 // schema routes stay on the conservative manual baseline until their DTO
 // contracts are tightened in follow-up work.
 const ROUTES: &[RouteSpec] = &[
+    RouteSpec {
+        response_kind: ResponseKind::ConnectorIcon,
+        ..route("get", "/control/connector-packages/catalog/{connector_id}/icon", "getConnectorCatalogIcon", "control", "Get connector catalog icon", "Fetch the optional catalog-level service logo for one connector. Authenticated control-plane read; returns 128x128 PNG bytes or 404 connector_icon_not_found when the catalog declares no icon.", None, AuthKind::Control)
+    },
     RouteSpec {
         response_kind: ResponseKind::Avatar,
         ..route("get", "/agents/{agent_id}/avatar", "agentAvatar", "agents", "Versioned agent avatar", "Read deterministic built-in artwork without loading the Agent. Session and current target access are checked before cached or conditional responses. See RFC agent-avatar-resources.", None, AuthKind::RemoteAccess)
@@ -1194,6 +1199,22 @@ fn responses(kind: ResponseKind, response_schema: Option<&str>) -> Value {
             "5XX": {
                 "description":"Server error JSON response.",
                 "content":{"application/json":{"schema":{"$ref":"#/components/schemas/ErrorResponse"}}}
+            }
+        }),
+        ResponseKind::ConnectorIcon => json!({
+            "200": {
+                "description": "Catalog-level 128x128 PNG service logo, at most 64 KiB.",
+                "headers": {
+                    "Cache-Control": {"schema":{"type":"string"}},
+                    "X-Content-Type-Options": {"schema":{"type":"string","const":"nosniff"}}
+                },
+                "content": {
+                    "image/png": {"schema":{"type":"string","format":"binary"}}
+                }
+            },
+            "4XX": {
+                "description": "Client error JSON response. Missing catalog icon uses 404 connector_icon_not_found.",
+                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
             }
         }),
         ResponseKind::NoContent => json!({
