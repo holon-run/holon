@@ -45,7 +45,21 @@ struct Mock {
     registrations: AtomicUsize,
     exchanges: AtomicUsize,
     device_polls: AtomicUsize,
+    device_requests: AtomicUsize,
+    device_forms: Mutex<Vec<FormFields>>,
+    last_registration: Mutex<Option<Value>>,
     well_known: bool,
+    advertise_device: bool,
+    require_registration_redirect: bool,
+}
+
+#[derive(Default)]
+struct MockOptions {
+    well_known: bool,
+    /// Whether server metadata advertises the device authorization endpoint.
+    advertise_device: bool,
+    /// Reject registrations without a non-empty `redirect_uris`, as some providers do.
+    require_registration_redirect: bool,
 }
 
 struct ExpectedCode {
@@ -102,24 +116,52 @@ async fn resource(State(mock): State<Arc<Mock>>) -> Json<Value> {
 }
 
 async fn metadata(State(mock): State<Arc<Mock>>) -> Json<Value> {
-    Json(json!({
+    let mut metadata = json!({
         "issuer": mock.issuer(),
         "authorization_endpoint": format!("{}/authorize", mock.base),
         "token_endpoint": format!("{}/token", mock.base),
         "registration_endpoint": format!("{}/register", mock.base),
-        "device_authorization_endpoint": format!("{}/device", mock.base),
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic"],
         "authorization_response_iss_parameter_supported": true,
-    }))
+    });
+    if mock.advertise_device {
+        metadata["device_authorization_endpoint"] = json!(format!("{}/device", mock.base));
+    }
+    Json(metadata)
 }
 
 async fn register(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
-    if body["response_types"] != json!(["code"])
-        || body["grant_types"] != json!(["authorization_code", "refresh_token"])
-        || body["token_endpoint_auth_method"] != "none"
-        || !body["redirect_uris"][0].is_string()
-    {
+    let redirect_uris = body["redirect_uris"]
+        .as_array()
+        .is_some_and(|uris| !uris.is_empty() && uris.iter().all(Value::is_string));
+    *mock.last_registration.lock().unwrap() = Some(body.clone());
+    // The description echoes a device secret; the CLI must not repeat server text.
+    if mock.require_registration_redirect && !redirect_uris {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_client_metadata",
+                "error_description": format!(
+                    "redirect_uris must be a non-empty string array. request {}",
+                    mock.device_code
+                ),
+            })),
+        )
+            .into_response();
+    }
+    let authorization_code = body["response_types"] == json!(["code"])
+        && body["grant_types"] == json!(["authorization_code", "refresh_token"])
+        && body["token_endpoint_auth_method"] == "none"
+        && redirect_uris;
+    let device_code = body["response_types"] == json!([])
+        && body["grant_types"]
+            == json!([
+                "urn:ietf:params:oauth:grant-type:device_code",
+                "refresh_token"
+            ])
+        && body["token_endpoint_auth_method"] == "none";
+    if !authorization_code && !device_code {
         return mock.reject();
     }
     mock.registrations.fetch_add(1, SeqCst);
@@ -131,7 +173,12 @@ async fn register(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Res
 }
 
 async fn device(State(mock): State<Arc<Mock>>, Form(form): Form<FormFields>) -> Response {
-    if !has(&form, "client_id", CLIENT) || !has(&form, "resource", &mock.resource()) {
+    mock.device_requests.fetch_add(1, SeqCst);
+    mock.device_forms.lock().unwrap().push(form.clone());
+    if !has(&form, "client_id", CLIENT)
+        || !has(&form, "resource", &mock.resource())
+        || form.contains_key("redirect_uri")
+    {
         return mock.reject();
     }
     Json(json!({
@@ -205,6 +252,20 @@ async fn token(
 }
 
 async fn server(well_known: bool) -> Result<(Arc<Mock>, tokio::task::JoinHandle<()>)> {
+    start_mock(MockOptions {
+        well_known,
+        advertise_device: true,
+        require_registration_redirect: false,
+    })
+    .await
+}
+
+async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::JoinHandle<()>)> {
+    let MockOptions {
+        well_known,
+        advertise_device,
+        require_registration_redirect,
+    } = options;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let mock = Arc::new(Mock {
         base: format!("http://{}", listener.local_addr()?),
@@ -217,7 +278,12 @@ async fn server(well_known: bool) -> Result<(Arc<Mock>, tokio::task::JoinHandle<
         registrations: AtomicUsize::new(0),
         exchanges: AtomicUsize::new(0),
         device_polls: AtomicUsize::new(0),
+        device_requests: AtomicUsize::new(0),
+        device_forms: Mutex::new(Vec::new()),
+        last_registration: Mutex::new(None),
         well_known,
+        advertise_device,
+        require_registration_redirect,
     });
     let app = Router::new()
         .route("/mcp", get(probe))
@@ -573,6 +639,10 @@ async fn device_code_and_client_credentials_use_isolated_profiles() -> Result<()
         mock.device_polls.load(SeqCst) == 2,
         "device authorization did not wait for approval"
     );
+    ensure!(
+        mock.registrations.load(SeqCst) == 0,
+        "explicit --client-id must skip client registration"
+    );
     let machine = run(
         home.path(),
         &[
@@ -593,6 +663,188 @@ async fn device_code_and_client_credentials_use_isolated_profiles() -> Result<()
     ensure!(
         !home.path().join(".uxc").exists(),
         "legacy credential store created"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_code_registration_omits_redirect_uris_by_default() -> Result<()> {
+    let (mock, _server) = server(true).await?;
+    let home = tempfile::tempdir()?;
+    let resource = mock.resource();
+    let output = run(
+        home.path(),
+        &[
+            "login",
+            "device",
+            "--endpoint",
+            &resource,
+            "--flow",
+            "device_code",
+        ],
+        None,
+    )
+    .await?;
+    success(&output, &mock)?;
+    let registered = mock
+        .last_registration
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| anyhow!("no registration request"))?;
+    ensure!(
+        registered.get("redirect_uris").is_none()
+            && registered["grant_types"]
+                == json!([
+                    "urn:ietf:params:oauth:grant-type:device_code",
+                    "refresh_token"
+                ])
+            && registered["response_types"] == json!([]),
+        "default device code registration changed: {registered}"
+    );
+    ensure!(
+        mock.registrations.load(SeqCst) == 1 && mock.device_requests.load(SeqCst) == 1,
+        "device code login did not register once before requesting a device code"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_code_registration_redirect_uri_is_diagnosed_then_accepted() -> Result<()> {
+    // The server omits the device endpoint from metadata and, like some
+    // providers, rejects dynamic registration without a non-empty `redirect_uris`.
+    let (mock, _server) = start_mock(MockOptions {
+        well_known: true,
+        require_registration_redirect: true,
+        ..Default::default()
+    })
+    .await?;
+    let home = tempfile::tempdir()?;
+    let resource = mock.resource();
+    let device_endpoint = format!("{}/device", mock.base);
+    let credentials = home.path().join("holon/credentials.json");
+    let mut login = vec![
+        "login",
+        "weibo",
+        "--endpoint",
+        &resource,
+        "--flow",
+        "device_code",
+        "--scope",
+        "mcp",
+        "--device-authorization-endpoint",
+        &device_endpoint,
+    ];
+
+    let rejected = run(home.path(), &login, None).await?;
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    redacted(&rejected, &mock, &[])?;
+    ensure!(
+        !rejected.status.success()
+            && [
+                "OAuth client registration",
+                "HTTP 400",
+                "invalid_client_metadata",
+                "non-empty `redirect_uris`",
+                "--registration-redirect-uri",
+            ]
+            .iter()
+            .all(|expected| stderr.contains(expected)),
+        "missing registration redirect URI was not diagnosed: {stderr}"
+    );
+    ensure!(
+        mock.device_requests.load(SeqCst) == 0,
+        "device authorization was requested after a rejected registration"
+    );
+    let stored = match fs::read(&credentials) {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(
+        stored.is_none_or(|stored| stored["profiles"]["weibo"].is_null()),
+        "rejected registration left a credential profile behind"
+    );
+
+    const REGISTRATION_REDIRECT: &str = "http://127.0.0.1:8765/callback";
+    login.extend(["--registration-redirect-uri", REGISTRATION_REDIRECT]);
+    let output = run(home.path(), &login, None).await?;
+    success(&output, &mock)?;
+    let registered = mock
+        .last_registration
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| anyhow!("no registration request"))?;
+    ensure!(
+        registered["redirect_uris"] == json!([REGISTRATION_REDIRECT])
+            && registered["grant_types"]
+                == json!([
+                    "urn:ietf:params:oauth:grant-type:device_code",
+                    "refresh_token"
+                ])
+            && registered["response_types"] == json!([]),
+        "unexpected device code registration metadata: {registered}"
+    );
+    let forms = mock.device_forms.lock().unwrap().clone();
+    ensure!(
+        forms.len() == 1
+            && has(&forms[0], "client_id", CLIENT)
+            && has(&forms[0], "scope", "mcp")
+            && !forms[0].contains_key("redirect_uri"),
+        "device authorization did not use the registered client without a callback: {forms:?}"
+    );
+    ensure!(
+        mock.device_polls.load(SeqCst) == 2,
+        "device authorization did not wait for approval"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.contains(&format!("{}/verify", mock.base)) && stderr.contains("USER-CODE"),
+        "device verification instructions were not shown"
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&credentials)?)?;
+    ensure!(
+        stored["profiles"]["weibo"]["oauth"]["access_token"].as_str() == Some(&mock.access),
+        "device code login did not store credentials for MCP use"
+    );
+
+    // Registration-only and flow callback URIs stay tied to their own flow.
+    for (args, expected) in [
+        (
+            vec![
+                "login",
+                "weibo",
+                "--endpoint",
+                &resource,
+                "--registration-redirect-uri",
+                REGISTRATION_REDIRECT,
+            ],
+            "--registration-redirect-uri",
+        ),
+        (
+            vec![
+                "login",
+                "weibo",
+                "--endpoint",
+                &resource,
+                "--flow",
+                "device_code",
+                "--redirect-uri",
+                REDIRECT,
+            ],
+            "--redirect-uri",
+        ),
+    ] {
+        let output = run(home.path(), &args, None).await?;
+        ensure!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(expected),
+            "mismatched redirect option was accepted"
+        );
+    }
+    ensure!(
+        mock.registrations.load(SeqCst) == 1,
+        "a mismatched redirect option reached client registration"
     );
     Ok(())
 }

@@ -75,22 +75,39 @@ pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) 
             profile,
             flow,
             redirect_uri,
+            registration_redirect_uri,
             mut options,
         } => {
             let profile = normalize_credential_profile_id(&profile)?;
             tracing::debug!(?caller, operation = "login", %profile, ?flow, "oauth credential operation");
             let http = protocol::http()?;
             if flow == Flow::AuthorizationCode {
+                if registration_redirect_uri.is_some() {
+                    bail!("--registration-redirect-uri is only supported with --flow device_code");
+                }
                 login_pkce(path, &http, profile, options, redirect_uri).await
             } else {
                 if redirect_uri.is_some() {
                     bail!("--redirect-uri is only supported with authorization_code");
                 }
+                if registration_redirect_uri.is_some() && flow != Flow::DeviceCode {
+                    bail!("--registration-redirect-uri is only supported with --flow device_code");
+                }
+                let registration_redirect = match registration_redirect_uri {
+                    Some(value) => Some(registration_redirect(&value)?),
+                    None => None,
+                };
                 let provider = protocol::discover(&http, &options, flow).await?;
                 let scopes = scopes(&options.scope)?;
                 let secret = client_secret(&mut options)?;
                 let identity = provider
-                    .identity(&http, options.client_id, secret, flow, None)
+                    .identity(
+                        &http,
+                        options.client_id,
+                        secret,
+                        flow,
+                        registration_redirect.as_ref(),
+                    )
                     .await?;
                 let issued = match flow {
                     Flow::DeviceCode => device_login(&http, &provider, &identity, &scopes).await?,
@@ -140,6 +157,14 @@ fn redirect(value: &str) -> Result<Url> {
     let redirect = protocol::url(value, "redirect URI")?;
     if redirect.query().is_some() {
         bail!("OAuth redirect URI must not include a query");
+    }
+    Ok(redirect)
+}
+
+fn registration_redirect(value: &str) -> Result<Url> {
+    let redirect = protocol::url(value, "registration redirect URI")?;
+    if redirect.query().is_some() {
+        bail!("OAuth registration redirect URI must not include a query");
     }
     Ok(redirect)
 }
