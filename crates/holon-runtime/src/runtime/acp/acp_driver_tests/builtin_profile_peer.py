@@ -52,7 +52,7 @@ for line in sys.stdin:
                       agentCapabilities=dict(loadSession=case != "fresh"), authMethods=[])
     elif method in ("session/new", "session/load"):
         assert Path(params["cwd"]).resolve() == Path.cwd()
-        assert not params.get("additionalDirectories") and "_meta" not in params
+        assert "additionalDirectories" not in params and "_meta" not in params
         if case == "auth":
             print("secret-fixture", file=sys.stderr)
             send(id=request["id"], error=dict(code=-32000, message="secret-fixture"))

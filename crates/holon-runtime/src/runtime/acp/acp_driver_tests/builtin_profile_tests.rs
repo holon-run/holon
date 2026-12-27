@@ -119,9 +119,38 @@ async fn builtin_profiles_accept_only_the_active_execution_root() -> Result<()> 
     assert_eq!(attached.attached_workspaces.len(), 2);
 
     let config = crate::config::AcpConfigFile::default();
+    let handshake = holon_acp::Handshake::default();
     for name in PROFILES {
         let binding = binding(name);
-        resolve_profile(&config, &binding, &home)?;
+        let resolved = resolve_profile(&config, &binding, &home)?;
+        assert!(
+            execution_binding(&home, resolved.spec.policy).1.is_empty(),
+            "{name}: active workspace must not appear in execution_binding additional_dirs"
+        );
+        let (request, _) = launch_request(&resolved, &home)?;
+        assert!(
+            request.additional_directories.is_empty(),
+            "{name}: active workspace must not appear in launch_request additional_directories"
+        );
+        for (kind, serialized) in [
+            (
+                "session/new",
+                serde_json::to_value(session_new_params(&home, &resolved, &handshake))?,
+            ),
+            (
+                "session/load",
+                serde_json::to_value(session_load_params("s", &home, &resolved))?,
+            ),
+            (
+                "session/resume",
+                serde_json::to_value(session_resume_params("s", &home, &resolved))?,
+            ),
+        ] {
+            assert!(
+                serialized.get("additionalDirectories").is_none(),
+                "{name}: {kind} must omit additionalDirectories for active workspace only: {serialized}"
+            );
+        }
         for exec in [&attached, &other_workspace, &worktree] {
             let err = resolve_profile(&config, &binding, exec)
                 .err()
@@ -130,9 +159,73 @@ async fn builtin_profiles_accept_only_the_active_execution_root() -> Result<()> 
                 err.to_string(),
                 format!("ACP profile `{name}` requires a single execution root; remove additional workspaces")
             );
+            assert!(
+                !execution_binding(exec, resolved.spec.policy).1.is_empty(),
+                "{name}: mismatched workspace ID, worktree, or second workspace must not be excluded"
+            );
         }
     }
-    resolve_profile(&config, &binding("antigravity"), &attached)?;
+    let legacy_home = resolve_profile(&config, &binding("antigravity"), &home)?;
+    let expected_home_dir = vec![runtime.agent_home().to_string_lossy().into_owned()];
+    assert_eq!(
+        execution_binding(&home, legacy_home.spec.policy).1,
+        expected_home_dir
+    );
+    assert_eq!(
+        launch_request(&legacy_home, &home)?
+            .0
+            .additional_directories,
+        expected_home_dir
+    );
+    assert_eq!(
+        serde_json::to_value(session_new_params(&home, &legacy_home, &handshake))?
+            ["additionalDirectories"],
+        serde_json::json!(expected_home_dir)
+    );
+    let legacy_attached = resolve_profile(&config, &binding("antigravity"), &attached)?;
+    assert_eq!(
+        execution_binding(&attached, legacy_attached.spec.policy)
+            .1
+            .len(),
+        2
+    );
+    assert_eq!(
+        launch_request(&legacy_attached, &attached)?
+            .0
+            .additional_directories
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn builtin_profiles_real_agent_execution_omits_active_workspace_from_session_wire(
+) -> Result<()> {
+    for profile in PROFILES {
+        let (_home, _host, runtime) =
+            crate::runtime::http_test_support::host_backed_test_runtime().await;
+        let root = runtime.agent_home();
+        let exec = runtime
+            .effective_execution(crate::system::ExecutionScopeKind::AgentTurn)
+            .await?;
+        assert_eq!(exec.attached_workspaces.len(), 1);
+        setup(&runtime, &root, profile);
+        for msg in ["first", "second", "after idle"] {
+            if msg == "after idle" {
+                runtime.retire_acp_session("idle").await;
+            }
+            assert_eq!(
+                run(&runtime, &exec, profile, msg, CancellationToken::new()).await?,
+                "answer"
+            );
+        }
+        runtime.retire_acp_session("test").await;
+        let log = fs::read_to_string(root.join("wire"))?;
+        assert_eq!(log.matches("session/new").count(), 1);
+        assert_eq!(log.matches("session/load").count(), 1);
+        assert_eq!(log.matches("session/prompt").count(), 3);
+    }
     Ok(())
 }
 
