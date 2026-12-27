@@ -11,6 +11,7 @@
     "agentinbox-telegram-mcp",
     "agentinbox-feishu-mcp",
     "agentinbox-email-mcp",
+    "agentinbox-gitea-mcp",
     "agentinbox-wecom-mcp",
     "matrix",
     "okx-mcp",
@@ -91,6 +92,9 @@
     "agentinbox-feishu-mcp": [
       "communication",
       "productivity"
+    ],
+    "agentinbox-gitea-mcp": [
+      "developer-tools"
     ],
     "agentinbox-github-mcp": [
       "developer-tools"

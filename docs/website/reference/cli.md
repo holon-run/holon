@@ -1210,11 +1210,11 @@ configuration details.
 
 The official connector catalog is published at
 `https://holon.run/connectors/` with a versioned index and searchable catalog
-pages. It publishes OpenAPI packages (such as `billing`) and five official MCP
+pages. It publishes OpenAPI packages (such as `billing`) and six official MCP
 stdio packages: `agentinbox-github-mcp`, `agentinbox-telegram-mcp`, and
 `agentinbox-feishu-mcp` at version `0.3.0` (with `0.2.0` still published), plus
-`agentinbox-email-mcp` at version `0.2.0`, and `agentinbox-wecom-mcp` at version
-`0.1.0`. `holon config connector catalog`
+`agentinbox-email-mcp` at version `0.2.0`, and `agentinbox-wecom-mcp` and
+`agentinbox-gitea-mcp` at version `0.1.0`. `holon config connector catalog`
 fetches the index from that catalog origin without installing or launching
 anything.
 
