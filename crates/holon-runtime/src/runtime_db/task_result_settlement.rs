@@ -66,6 +66,7 @@ pub(crate) use obligation::{
     TaskResultObligation,
 };
 mod provider_handoff;
+pub(in crate::runtime_db) mod provider_release;
 pub(crate) use provider_handoff::transfer_provider_admitted_tx;
 pub(crate) mod recovery_budget;
 mod recovery_observation;

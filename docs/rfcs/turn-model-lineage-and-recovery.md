@@ -790,6 +790,20 @@ Recovery audit lifecycle is explicit:
 An unrelated, failed, empty, or no-op turn does not supersede recovery. A
 recovery that is already dequeued is never cancelled by this reconciliation.
 
+### Result ownership at chain exit
+
+For `deferred_to_fallback` and `provider_failed_needs_recovery`, only a
+committed successor keeps responsibility for the failed consumer's admissions.
+A proposed successor suppressed by the Queue budget is not a handoff. If an
+enqueued successor terminates before handoff, its final non-replayable Queue
+transition follows the recorded successor edges back to the still-bound
+consumers. The producer's parent Turn is not a substitute for this evidence.
+
+Queue checks the final mutation, canonical attempts and attached Turns in
+the same transaction as settlement. It does not reclaim transferred, paused,
+scheduled or replayable admissions. See [Result recovery](task-result-recovery-budget.md#scanner-convergence)
+for the distinction between terminal settlement and an independent recheck.
+
 ## 6. Provider State Rules
 
 ### 6.1 Continuation State Is Lineage-Scoped

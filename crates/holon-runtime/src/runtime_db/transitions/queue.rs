@@ -1326,6 +1326,13 @@ impl RuntimeTransitionRepository<'_> {
                 }
             }
         }
+        let mut release_audits = Vec::new();
+        db::task_result_settlement::provider_release::release_tx(
+            tx,
+            command,
+            &mut task_write_keys,
+            &mut release_audits,
+        )?;
         for entry in &command.transcript_entries {
             writer.append_transcript_entry(tx, entry)?;
         }
@@ -1368,12 +1375,14 @@ impl RuntimeTransitionRepository<'_> {
             final_brief_reply,
         )?);
         index_changes.extend(message_index_changes);
+        let mut audits = command.audit_events.clone();
+        audits.extend(release_audits);
         let mut commit = finish_transition_with_writer_tx(
             tx,
             &mut writer,
             applied,
             &command.agent_id,
-            &command.audit_events,
+            &audits,
             &index_changes,
             command.fault,
             PostCommitEffects {
@@ -1639,7 +1648,7 @@ pub(super) fn validate_queue_mutation_tx(
     Ok(())
 }
 
-pub(super) fn queue_mutation_record(mutation: &QueueMutation) -> &QueueEntryRecord {
+pub(in crate::runtime_db) fn queue_mutation_record(mutation: &QueueMutation) -> &QueueEntryRecord {
     match mutation {
         QueueMutation::Consume(record) | QueueMutation::Upsert(record) => record,
         QueueMutation::CompareAndSet { record, .. }
