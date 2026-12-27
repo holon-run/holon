@@ -238,7 +238,9 @@ fn builtin_profiles_format_non_auth_errors_without_auth_help() {
         assert_ne!(rpc_desc.code, "auth_error");
 
         // Sensitive text in RPC message (including builtin credential env assignments
-        // such as `CLAUDE_CODE_OAUTH_TOKEN=...`) and `data` is redacted/dropped.
+        // such as `CLAUDE_CODE_OAUTH_TOKEN=...` and standalone credential CLI flags
+        // such as `--password` / `--token` with space-separated values) and `data`
+        // is redacted/dropped.
         let mut sensitive_messages = vec![
             (
                 "Authorization: Bearer rpc-secret-token".to_string(),
@@ -250,6 +252,22 @@ fn builtin_profiles_format_non_auth_errors_without_auth_help() {
             ),
             (
                 "Invalid option CLAUDE_CODE_OAUTH_TOKEN example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option --password example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option --token example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option password = example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option --api-key example-private-value".to_string(),
                 "example-private-value",
             ),
         ];

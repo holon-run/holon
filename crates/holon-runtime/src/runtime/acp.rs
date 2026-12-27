@@ -2471,6 +2471,64 @@ fn format_stderr_tail_for_operator(tail: &str) -> Option<String> {
 /// leaving room for the operation, harness, code, and compatibility suffix.
 const ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS: usize = 240;
 
+fn is_sensitive_credential_key(raw: &str) -> bool {
+    let key = raw
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';' | ':' | '='
+            )
+        })
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "credential",
+        "cookie",
+        "apikey",
+        "api_key",
+        "api-key",
+        "authorization",
+        "bearer",
+        "jwt",
+        "oauth",
+        "passphrase",
+        "_key",
+        "-key",
+        "_auth",
+        "-auth",
+        "_cred",
+        "-cred",
+        "_pass",
+        "-pass",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+        || matches!(
+            key.as_str(),
+            "key" | "keys" | "auth" | "cred" | "creds" | "pass"
+        )
+}
+
+fn is_env_var_assignment(token: &str) -> bool {
+    let Some((lhs, rhs)) = token.split_once('=') else {
+        return false;
+    };
+    !rhs.is_empty()
+        && lhs.contains('_')
+        && lhs.bytes().any(|b| b.is_ascii_uppercase())
+        && lhs
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn rpc_message_contains_sensitive_content(
     message: &str,
     registry: &holon_acp::AcpHarnessRegistry,
@@ -2488,26 +2546,6 @@ fn rpc_message_contains_sensitive_content(
             !env_lower.is_empty() && lower.contains(&env_lower)
         });
     if mentions_builtin_credential_env {
-        return true;
-    }
-
-    if lower.contains("oauth_token")
-        || lower.contains("oauth-token")
-        || lower.contains("refresh_token")
-        || lower.contains("refresh-token")
-        || lower.contains("id_token")
-        || lower.contains("id-token")
-        || lower.contains("auth_token")
-        || lower.contains("auth-token")
-        || lower.contains("session_token")
-        || lower.contains("session-token")
-        || lower.contains("client_secret")
-        || lower.contains("client-secret")
-        || lower.contains("private_key")
-        || lower.contains("private-key")
-        || lower.contains("cookie:")
-        || lower.contains("set-cookie:")
-    {
         return true;
     }
 
@@ -2532,36 +2570,18 @@ fn rpc_message_contains_sensitive_content(
             "xoxb-",
             "xoxp-",
             "AIza",
+            "eyJ",
         ]
         .iter()
         .any(|prefix| token.starts_with(prefix))
         {
             return true;
         }
+        if is_sensitive_credential_key(token) || is_env_var_assignment(token) {
+            return true;
+        }
         if let Some((lhs, _rhs)) = token.split_once('=').or_else(|| token.split_once(':')) {
-            let key = lhs.trim_start_matches('-').to_ascii_lowercase();
-            if [
-                "token",
-                "secret",
-                "password",
-                "passwd",
-                "pwd",
-                "credential",
-                "cred",
-                "cookie",
-                "apikey",
-                "api_key",
-                "api-key",
-                "auth",
-                "jwt",
-                "bearer",
-                "_key",
-                "-key",
-            ]
-            .iter()
-            .any(|needle| key.contains(needle))
-                || key == "key"
-            {
+            if is_sensitive_credential_key(lhs) {
                 return true;
             }
         }
