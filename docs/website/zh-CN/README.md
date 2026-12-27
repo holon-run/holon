@@ -1,6 +1,6 @@
 ---
-title: 运行在你自己电脑上的开源 AI 助手
-summary: "开源、本地优先的 Rust 常驻 AI Agent（Always-on AI Agent）工作台——提供显式工作项（WorkItem）、事件驱动等待/唤醒与可靠的持续跟进。"
+title: 一个人，一支 AI 团队
+summary: "Holon 是面向个人开发者和一人公司的开源 AI 团队工作台。部署在自己的电脑或服务器上，让不同的 Agent 长期分工，离开电脑后也能持续跟进。"
 order: 1
 ---
 
@@ -8,15 +8,15 @@ order: 1
 <section class="home-hero">
 <div class="home-hero__copy">
 
-<p class="home-eyebrow">为需要持续跟进的工作而建</p>
+<p class="home-eyebrow">面向个人开发者和一人公司</p>
 
-# 在你的电脑或<span class="home-nowrap">服务器上，</span>创建并运行常驻 AI 助手。
+# 一个人，<span class="home-nowrap">一支 AI 团队。</span>
 
-<p class="home-hero__lede">开源、本地优先的 Rust 常驻 Agent 工作台，面向个人与团队。分配显式工作项（WorkItem）、跨会话保留持久状态，让 Agent 基于事件等待与唤醒持续跟进工作。</p>
+<p class="home-hero__lede"><strong>你离开电脑，团队依然在岗。</strong><br>用开源的 Holon 在自己的电脑或服务器上组建 AI 团队。让不同的 Agent 长期负责研发、测试、文档和运营，遇到需要你决定的事再来找你。</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">安装并开始</a>
-<a class="home-button home-button--quiet" href="#capabilities">了解工作原理 ↓</a>
+<a class="home-button home-button--quiet" href="#release-example">看团队如何协作 ↓</a>
 </div>
 
 <div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
@@ -33,7 +33,8 @@ order: 1
 </div>
 
 </div>
-<div class="home-stage" data-stage-tabs>
+<div class="home-stage" data-stage-tabs id="release-example">
+<h2 class="home-stage__title">协作示例：v0.62 可以发布了吗？</h2>
 <div class="home-stage__bar">
 <div class="home-stage-tablist" role="tablist" aria-label="工作台界面切换" hidden>
 <button type="button" role="tab" data-stage-tab="web" aria-selected="true">Web 工作台</button>
@@ -109,10 +110,11 @@ order: 1
 </div>
 </div>
 <div class="home-stage__callouts">
-<div class="home-stage__callout"><span>01 · 多角色协同</span><strong>Holon Bot 统筹专业队友</strong><p>从默认主助手起步，将代码审阅、技术文档、内容与增长交给有名有姓的常驻角色。</p></div>
-<div class="home-stage__callout"><span>02 · WORKITEM</span><strong>保存计划与分工清单</strong><p>目标、各角色已完成产出与待交接事项绑定在同一工作项上，跨会话与多天不丢失。</p></div>
-<div class="home-stage__callout"><span>03 · 等待与唤醒</span><strong>等 CI、等回传、按需拍板</strong><p>等待外部检查、角色回传或人工确认时安静挂起，条件满足后沿着已有进度原地恢复。</p></div>
+<div class="home-stage__callout"><span>01 · 代码审阅</span><strong>还差一项检查</strong><p>Leo 正在跟进 PR #128。CI 还没跑完，暂时不能发版。</p></div>
+<div class="home-stage__callout"><span>02 · 文档与运营</span><strong>两份材料已经可以看了</strong><p>趁着 CI 还在跑，Maya 更新了使用指南，Nora 写好了发布公告草稿。</p></div>
+<div class="home-stage__callout"><span>03 · 由你决定</span><strong>现在就能审稿</strong><p>你在手机上看一眼 Holon Bot 的汇总，就可以先审稿，等检查结果出来再决定何时发布。</p></div>
 </div>
+<a href="#capabilities">了解团队如何等到结果再继续 ↓</a>
 </div>
 </section>
 
@@ -182,32 +184,32 @@ holon onboard && holon daemon start
 <div class="home-section__intro">
 <p class="home-kicker">Holon 如何工作</p>
 
-## 开始处理，等待结果，接着推进。
+## 下次发版，还是这支团队。
 
-需要持续跟进的工作，往往要经历多次行动与等待。Holon 保留每一步进展，让 Agent 在收到新信息后接着做，也让你随时了解工作到了哪一步。
+每个 Agent 都有自己的指令、技能和记忆。长期职责交给固定的 Agent，临时检查可以委派给子 Agent。
 
 </div>
 <div class="home-capability-system">
 <article class="home-capability-main">
-<div class="home-capability-main__heading"><span>01</span><small>WorkItem｜工作项</small></div>
-<h3>保留目标和进度，回来接着推进。</h3>
-<p>Holon 用工作项（WorkItem）保存目标、计划、进度，以及正在等待的结果。无论是等订单状态更新，还是等同事完成测试，收到反馈后，Agent 都能沿着已有进度继续处理。</p>
+<div class="home-capability-main__heading"><span>01</span><small>角色分工与委派</small></div>
+<h3>约定谁负责什么。</h3>
+<p>让代码审阅 Agent 报告失败的检查，让文档 Agent 核对安装步骤。交代任务时，告诉它们哪些内容要先给你看。</p>
 <div class="home-state-sequence" aria-label="持续协作过程"><span>定目标</span><i>→</i><span>记进展</span><i>→</i><span>等变化</span><i>→</i><span>接着做</span><i>→</i><span>交结果</span></div>
 <footer>WorkItem · 目标 · 计划 · 进度 · 等待条件 · 完成简报</footer>
 </article>
 <div class="home-capability-support">
-<article class="home-capability-row"><span>02</span><div><small>事件与定时安排</small><h3>响应新消息，也按时行动。</h3><p>通过 Webhook 接入外部系统事件，或设置定时任务，让 Agent 按约定开始处理。工作中也可以等待结果或反馈，条件满足后再继续。</p></div></article>
-<article class="home-capability-row"><span>03</span><div><small>职责与记忆</small><h3>让同一个 Agent 持续负责。</h3><p>为每个 Agent 定义职责，单独配置技能（Skills）和指令，保留各自的记忆。下次回来，仍然可以找它继续处理负责的事务。</p></div></article>
-<article class="home-capability-row"><span>04</span><div><small>多 Agent 分工</small><h3>分配任务，汇集结果。</h3><p>把调查、审阅、测试等任务交给不同 Agent，也可以创建子 Agent 并行处理。跟踪各项任务，收到结果后继续推进整体工作。</p></div></article>
+<article class="home-capability-row"><span>02</span><div><small>工作项（WorkItem）</small><h3>看清还有什么没做完。</h3><p>工作项里保留了目标、计划、进度和待回传的结果。哪些已经完成，哪些还等你确认，随时都能查。</p></div></article>
+<article class="home-capability-row"><span>03</span><div><small>事件与定时任务</small><h3>CI 跑完，接着审。</h3><p>通过 Webhook 接入检查结果，指定哪些事件可以唤醒审阅 Agent。也可以安排它定期检查。</p></div></article>
+<article class="home-capability-row"><span>04</span><div><small>常驻运行时</small><h3>关掉客户端，工作照常进行。</h3><p>Holon 的 Rust 运行时在你自己的机器上运行。保持主机开机、不休眠，运行时在线，Agent 就能在你离开后响应新消息。</p></div></article>
 </div>
 </div>
 </section>
 
 <section class="home-section home-product">
 <div class="home-section__intro home-section__intro--narrow">
-<p class="home-kicker">个人使用，也能团队共享</p>
+<p class="home-kicker">多人协作</p>
 
-## 一个常驻运行时，<span class="home-nowrap">多端随时接入，</span><span class="home-nowrap">支持团队协作。</span>
+## 也可以和同事共享 Agent。
 
 在个人电脑或团队 Linux 服务器上运行 Holon。无论通过浏览器、终端（TUI）还是手机连接，看到的都是同一份实时任务进度与上下文。
 
@@ -236,7 +238,7 @@ holon onboard && holon daemon start
 
 ## 从理解 Holon，到用它做事。
 
-先动手完成一项任务，再看看团队怎样共享助手，并了解 Holon 的产品思路。
+了解如何给多个 Agent 分工，配置常驻代码审阅员，或与同事共用一个 Agent。
 
 </div>
 <div class="home-reading-grid">
@@ -269,9 +271,9 @@ holon onboard && holon daemon start
 <div>
 <p class="home-kicker">从这里继续</p>
 
-## 先交给 Agent 一件你不想反复盯着的事。
+## 给你的第一个 Agent 找个搭档。
 
-选一件需要持续跟进的工作，约定交付结果和需要你参与的时刻。从第一次安排，到下一次事件或反馈，让 Agent 沿着进度继续。
+找两份匿名用户反馈，请一个 Agent 找出大家都在问的问题。把问题和原文交给另一个 Agent 起草 FAQ，再由你对照原文核实，决定是否采用。
 
 </div>
 <div class="home-final__actions">

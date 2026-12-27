@@ -1,6 +1,6 @@
 # Holon
 
-> Open-source, local-first Rust workbench for always-on AI agents — explicit work items (`WorkItem`), event-driven wait/wake (`WaitFor`), linked `git worktree` isolation, and explicit origin/trust boundaries.
+> Holon is an open-source, self-hosted workbench for solo developers and one-person companies to build and manage an always-on AI team. Its local-first Rust agent runtime supports explicit work items (`WorkItem`), event-driven wait/wake (`WaitFor`), linked `git worktree` isolation, and explicit origin/trust boundaries.
 
  Every page on `https://holon.run` supports native Markdown negotiation (`Accept: text/markdown`) as well as direct `.md` routes. Full-text search is available at `https://holon.run/api/search?q=<query>`.
 

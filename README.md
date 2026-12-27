@@ -4,9 +4,11 @@ English | [中文](README.zh-CN.md)
 
 [![Release](https://img.shields.io/github/v/release/holon-run/holon?sort=semver)](https://github.com/holon-run/holon/releases/latest)[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Run self-hosted, always-on AI agents on your own computer or server.**
+**Build and run your own always-on AI team.**
 
-Holon is an open-source, local-first workbench for always-on AI agents, powered by its own **Rust agent runtime**. Individuals and teams can assign explicit work items, keep durable state across sessions, and let agents wait on events and follow through—without wrapping a third-party coding CLI.
+Holon is an open-source workbench for solo developers and one-person companies. Run it on your own computer or server. Give one agent responsibility for code review, another for docs, and a third for release announcements. While the reviewer waits for CI, you can read the drafts on your phone and decide when to ship.
+
+Holon's local-first, event-driven **Rust agent runtime** keeps working when you close the client. As long as the host and runtime stay online, agents can resume a saved work item when a subscribed event arrives. The same agents can handle your next release.
 
 > Evaluating self-hosted AI assistants or agent runtimes? Read [Architecture comparison: self-hosted AI assistants vs. agent runtimes](docs/website/concepts/architecture-comparison.md).
 
@@ -14,13 +16,11 @@ Holon is an open-source, local-first workbench for always-on AI agents, powered 
 
 | Capability | What it means |
 |---|---|
-| **Continuous agent workspace** | Each agent has its own continuous working context in Holon, instead of restarting with every terminal, request, or client connection. |
+| **Roles and delegation** | Give each agent its own instructions, skills, and memory. Delegate a one-off check to a subagent or return to a dedicated agent for recurring work. |
 | **Work-first task model** | Holon organizes tasks, waits, execution progress, and final delivery as explicit Work, instead of leaving them scattered across conversations. |
 | **Event-driven wait and wake** | Agents can wait for task results, external events, or operator input, then return to the corresponding work when the condition is satisfied. |
 | **Explicit context and trust boundaries** | Holon distinguishes operator input, external events, tool results, and internal execution traces so information from different origins is not mixed together. |
 | **Local-first execution environment** | Holon is built for local repositories, shell, worktrees, and development toolchains, letting agents execute tasks in the real working environment. |
-
-> Keep agent work alive in your local workspace.
 
 ## Quickstart
 
