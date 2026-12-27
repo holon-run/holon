@@ -29716,6 +29716,7 @@
                     "reason_code": {
                       "enum": [
                         "healthy",
+                        "cursor_expired",
                         "opening",
                         "retired_on_terminal",
                         "expired",
@@ -29830,6 +29831,7 @@
                   "reason_code": {
                     "enum": [
                       "healthy",
+                      "cursor_expired",
                       "opening",
                       "retired_on_terminal",
                       "expired",
