@@ -1892,6 +1892,7 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
         .await?
         .remote_checkpoint
         .clone();
+    assert!(cp_before_drop.is_some());
     gap_hook.fail.store(true, Ordering::SeqCst);
     mock.drop_all_ws();
     fs_wait_for(
@@ -1916,35 +1917,12 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
         .await
         .is_err());
 
-    // Now allow gap persistence -> resume triggers CURSOR_EXPIRED -> persists gap preserving old cursor!
+    // Once the gap can be committed, expiry must recover without a manual baseline reset.
     gap_hook.fail.store(false, Ordering::SeqCst);
     host.mcp_resume_subscription("fs-rec-1", &sub1.binding_id)
         .await?;
     fs_wait_for(
-        "sub1 persists live_only gap",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            let bid = sub1.binding_id.clone();
-            async move {
-                let s = host.mcp_subscription_status("fs-rec-1", &bid).await?;
-                Ok(s.gap_detected && s.status == BindingStatus::Degraded)
-            }
-        },
-    )
-    .await?;
-    assert_eq!(
-        host.mcp_subscription_status("fs-rec-1", &sub1.binding_id)
-            .await?
-            .remote_checkpoint,
-        cp_before_drop
-    );
-
-    // Explicit baseline re-establishment opens fresh live_only baseline and delivers ev_post_ws!
-    host.mcp_reestablish_subscription_baseline("fs-rec-1", &sub1.binding_id)
-        .await?;
-    fs_wait_for(
-        "sub1 active on fresh live_only WS baseline",
+        "sub1 automatically active on fresh live_only WS baseline with gap retained",
         Duration::from_secs(15),
         || {
             let host = host.clone();
@@ -1955,6 +1933,8 @@ async fn feishu_push_live_only_in_window_ws_disconnect_gap_fail_invalid_cursor_a
                 let s = host.mcp_subscription_status("fs-rec-1", &bid).await?;
                 Ok(mock.active_ws_count() == 1
                     && s.status == BindingStatus::Active
+                    && s.gap_detected
+                    && s.last_error.is_none()
                     && s.remote_checkpoint.is_some()
                     && s.remote_checkpoint != old_cp)
             }
