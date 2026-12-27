@@ -2471,10 +2471,121 @@ fn format_stderr_tail_for_operator(tail: &str) -> Option<String> {
 /// leaving room for the operation, harness, code, and compatibility suffix.
 const ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS: usize = 240;
 
-fn format_rpc_message_for_operator(message: &str) -> Option<String> {
-    let sanitized = holon_domain::sanitize_runtime_error_text(message);
+fn rpc_message_contains_sensitive_content(
+    message: &str,
+    registry: &holon_acp::AcpHarnessRegistry,
+) -> bool {
+    let lower = message.to_ascii_lowercase();
+
+    // Never display RPC messages referencing any builtin profile's credential
+    // env var (for example `CLAUDE_CODE_OAUTH_TOKEN` or `DEEPSEEK_API_KEY`).
+    let mentions_builtin_credential_env = registry
+        .names()
+        .filter_map(|name| registry.get(name))
+        .flat_map(|spec| spec.api_key_env.iter())
+        .any(|env_name| {
+            let env_lower = env_name.to_ascii_lowercase();
+            !env_lower.is_empty() && lower.contains(&env_lower)
+        });
+    if mentions_builtin_credential_env {
+        return true;
+    }
+
+    if lower.contains("oauth_token")
+        || lower.contains("oauth-token")
+        || lower.contains("refresh_token")
+        || lower.contains("refresh-token")
+        || lower.contains("id_token")
+        || lower.contains("id-token")
+        || lower.contains("auth_token")
+        || lower.contains("auth-token")
+        || lower.contains("session_token")
+        || lower.contains("session-token")
+        || lower.contains("client_secret")
+        || lower.contains("client-secret")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("cookie:")
+        || lower.contains("set-cookie:")
+    {
+        return true;
+    }
+
+    for raw_token in message.split_whitespace() {
+        let token = raw_token.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';'
+            )
+        });
+        if token.is_empty() {
+            continue;
+        }
+        if [
+            "sk-",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "xoxb-",
+            "xoxp-",
+            "AIza",
+        ]
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
+        {
+            return true;
+        }
+        if let Some((lhs, _rhs)) = token.split_once('=').or_else(|| token.split_once(':')) {
+            let key = lhs.trim_start_matches('-').to_ascii_lowercase();
+            if [
+                "token",
+                "secret",
+                "password",
+                "passwd",
+                "pwd",
+                "credential",
+                "cred",
+                "cookie",
+                "apikey",
+                "api_key",
+                "api-key",
+                "auth",
+                "jwt",
+                "bearer",
+                "_key",
+                "-key",
+            ]
+            .iter()
+            .any(|needle| key.contains(needle))
+                || key == "key"
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn format_rpc_message_for_operator(
+    message: &str,
+    registry: &holon_acp::AcpHarnessRegistry,
+) -> Option<String> {
+    let first_line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let sanitized = holon_domain::sanitize_runtime_error_text(first_line);
     if sanitized.is_empty() {
         return None;
+    }
+    if rpc_message_contains_sensitive_content(first_line, registry)
+        || rpc_message_contains_sensitive_content(&sanitized, registry)
+    {
+        return Some("<redacted-sensitive-error-context>".into());
     }
     if sanitized.chars().count() <= ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS {
         return Some(sanitized);
@@ -2512,10 +2623,12 @@ fn acp_client_error_with_stderr(
             .into();
         }
         let reason = match &error {
-            AcpError::Rpc { code, message, .. } => match format_rpc_message_for_operator(message) {
-                Some(detail) => format!("RPC error {code}: {detail}"),
-                None => format!("RPC error {code}"),
-            },
+            AcpError::Rpc { code, message, .. } => {
+                match format_rpc_message_for_operator(message, &registry) {
+                    Some(detail) => format!("RPC error {code}: {detail}"),
+                    None => format!("RPC error {code}"),
+                }
+            }
             AcpError::Timeout { .. } => "timeout".into(),
             AcpError::Closed | AcpError::Transport(_) => "connection lost".into(),
             _ => "incompatible response or unsupported option".into(),

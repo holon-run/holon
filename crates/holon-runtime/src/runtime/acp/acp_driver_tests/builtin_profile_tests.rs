@@ -237,32 +237,56 @@ fn builtin_profiles_format_non_auth_errors_without_auth_help() {
         }
         assert_ne!(rpc_desc.code, "auth_error");
 
-        // Sensitive text in RPC message and `data` is redacted/dropped.
-        let sensitive_rpc = acp_client_error_with_stderr(
-            name,
-            "ACP session/new failed",
-            AcpError::Rpc {
-                code: -32602,
-                message: "Authorization: Bearer rpc-secret-token".into(),
-                data: Some(serde_json::json!({ "secret": "data-secret-token" })),
-            },
-            None,
-        );
-        let sensitive_desc = crate::runtime_error::describe_runtime_error(&sensitive_rpc);
-        for rendered in [
-            sensitive_rpc.to_string(),
-            sensitive_desc.operator_message.clone(),
-        ] {
-            assert!(
-                rendered.contains("RPC error -32602: <redacted-sensitive-error-context>"),
-                "{name}: expected redacted RPC message: {rendered}"
+        // Sensitive text in RPC message (including builtin credential env assignments
+        // such as `CLAUDE_CODE_OAUTH_TOKEN=...`) and `data` is redacted/dropped.
+        let mut sensitive_messages = vec![
+            (
+                "Authorization: Bearer rpc-secret-token".to_string(),
+                "rpc-secret-token",
+            ),
+            (
+                "Invalid option CLAUDE_CODE_OAUTH_TOKEN=example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option CLAUDE_CODE_OAUTH_TOKEN example-private-value".to_string(),
+                "example-private-value",
+            ),
+        ];
+        for env_name in &spec.api_key_env {
+            sensitive_messages.push((
+                format!("Invalid option {env_name}=example-private-value"),
+                "example-private-value",
+            ));
+        }
+        for (message, secret) in sensitive_messages {
+            let sensitive_rpc = acp_client_error_with_stderr(
+                name,
+                "ACP session/new failed",
+                AcpError::Rpc {
+                    code: -32602,
+                    message,
+                    data: Some(serde_json::json!({ "secret": "data-secret-token" })),
+                },
+                None,
             );
-            assert!(
-                !rendered.contains("rpc-secret-token")
-                    && !rendered.contains("data-secret-token")
-                    && !rendered.contains(auth_help),
-                "{name}: sensitive RPC content or auth help leaked: {rendered}"
-            );
+            let sensitive_desc = crate::runtime_error::describe_runtime_error(&sensitive_rpc);
+            for rendered in [
+                sensitive_rpc.to_string(),
+                sensitive_desc.operator_message.clone(),
+            ] {
+                assert!(
+                    rendered.contains("RPC error -32602: <redacted-sensitive-error-context>"),
+                    "{name}: expected redacted RPC message: {rendered}"
+                );
+                assert!(
+                    !rendered.contains(secret)
+                        && !rendered.contains("CLAUDE_CODE_OAUTH_TOKEN")
+                        && !rendered.contains("data-secret-token")
+                        && !rendered.contains(auth_help),
+                    "{name}: sensitive RPC content or auth help leaked: {rendered}"
+                );
+            }
         }
 
         // Oversized RPC message is bounded so the full operator message stays within budget
