@@ -1988,8 +1988,13 @@ fn resolve_profile_with_host_env(
         };
 
     if spec.policy != HarnessPolicy::LegacyFlags {
+        // The active workspace is also attached. Its canonical root can still
+        // be a second root when execution is projected into a worktree.
         ensure!(
-            execution.attached_workspaces.is_empty(),
+            execution.attached_workspaces.iter().all(|(id, root)| {
+                execution.workspace.workspace_id() == Some(id.as_str())
+                    && root == execution.workspace.execution_root()
+            }),
             "ACP profile `{}` requires a single execution root; remove additional workspaces",
             spec.name
         );
