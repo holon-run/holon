@@ -1,6 +1,6 @@
 {
   "siteTitle": "Holon",
-  "siteDescription": "Open-source, local-first Rust workbench for always-on AI agents — explicit work items, event-driven wait/wake, and reliable follow-through.",
+  "siteDescription": "Build and manage your own always-on AI team with Holon, an open-source, self-hosted workbench powered by an event-driven Rust agent runtime.",
   "siteUrl": "https://holon.run",
   "locales": [
     {
@@ -11,7 +11,7 @@
     {
       "code": "zh-CN",
       "label": "中文",
-    "siteDescription": "开源、本地优先的 Rust 常驻 AI Agent（Always-on AI Agent）工作台——提供显式工作项（WorkItem）、事件驱动等待/唤醒与可靠的持续跟进。",
+    "siteDescription": "用 Holon 组建和管理自己的常驻 AI 团队。开源工作台可自部署在电脑或服务器上，底层采用事件驱动的 Rust Agent 运行时。",
       "topNav": [
         {
           "label": "开始",

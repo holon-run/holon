@@ -1,6 +1,6 @@
 ---
-title: Open-source AI assistants on your own computer
-summary: "Open-source, local-first Rust workbench for always-on AI agents — explicit work items, event-driven wait/wake, and reliable follow-through."
+title: Your own always-on AI team
+summary: "Build an always-on AI team with Holon, an open-source workbench for solo developers and one-person companies. Self-host it on your computer or server."
 order: 1
 ---
 
@@ -8,15 +8,15 @@ order: 1
 <section class="home-hero">
 <div class="home-hero__copy">
 
-<p class="home-eyebrow">Built for work that needs follow-through</p>
+<p class="home-eyebrow">Built for solo developers and one-person companies.</p>
 
-# Create and run AI assistants on your own computer or server.
+# Your own <span class="home-nowrap">always-on AI team.</span>
 
-<p class="home-hero__lede">Open-source, local-first Rust workbench for always-on AI agents. Assign explicit work items, preserve durable state across sessions, and let agents wait on events and follow through.</p>
+<p class="home-hero__lede">Run Holon, an open-source workbench, on your own computer or server. Give agents ongoing roles in engineering, testing, docs, and operations. They follow up while you’re away and bring decisions back to you.</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">Install and start</a>
-<a class="home-button home-button--quiet" href="#capabilities">See how it works ↓</a>
+<a class="home-button home-button--quiet" href="#release-example">See the team at work ↓</a>
 </div>
 
 <div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
@@ -33,7 +33,8 @@ order: 1
 </div>
 
 </div>
-<div class="home-stage" data-stage-tabs>
+<div class="home-stage" data-stage-tabs id="release-example">
+<h2 class="home-stage__title">Release example: Are we ready to ship v0.62?</h2>
 <div class="home-stage__bar">
 <div class="home-stage-tablist" role="tablist" aria-label="Workbench interfaces" hidden>
 <button type="button" role="tab" data-stage-tab="web" aria-selected="true">Web Workbench</button>
@@ -109,10 +110,11 @@ order: 1
 </div>
 </div>
 <div class="home-stage__callouts">
-<div class="home-stage__callout"><span>01 · COORDINATED ROLES</span><strong>Holon Bot + named specialists</strong><p>Start with Holon Bot, then delegate recurring code review, docs, and growth work to dedicated agents.</p></div>
-<div class="home-stage__callout"><span>02 · WORKITEM</span><strong>Saved plan &amp; checklist</strong><p>Goals, completed deliverables, and pending handoffs stay attached to one task across turns and days.</p></div>
-<div class="home-stage__callout"><span>03 · WAIT / WAKE</span><strong>Park on CI or human sign-off</strong><p>Agents sleep cleanly while waiting on webhooks, teammates, or your approval, then resume in place.</p></div>
+<div class="home-stage__callout"><span>01 · Code review</span><strong>One check is still running</strong><p>Leo is tracking PR #128. The release is waiting on CI.</p></div>
+<div class="home-stage__callout"><span>02 · Docs and launch</span><strong>The drafts are ready</strong><p>While CI runs, Maya updates the guides and Nora drafts the announcement.</p></div>
+<div class="home-stage__callout"><span>03 · Your decision</span><strong>Review now, ship later</strong><p>Check Holon Bot’s summary on your phone. You can review the drafts now and decide when to ship.</p></div>
 </div>
+<a href="#capabilities">How the team picks up work after a wait ↓</a>
 </div>
 </section>
 
@@ -121,7 +123,7 @@ order: 1
 <div class="home-start__copy">
 <p class="home-kicker">Quick start</p>
 
-## Install. Configure. Put an assistant to work.
+## Start with one agent.
 
 Install Holon, then run `holon onboard` to configure a model provider and `holon daemon start` to start the background service.
 
@@ -182,32 +184,32 @@ holon onboard && holon daemon start
 <div class="home-section__intro">
 <p class="home-kicker">How Holon works</p>
 
-## Do the work. Wait for results. Pick up where you left off.
+## The same team handles your next release.
 
-Some work takes several rounds of action and waiting. Holon saves progress so agents can continue when new information arrives—and you can see where things stand.
+Give each agent its own instructions, skills, and memory. Keep recurring work with the same agents and delegate a one-off check to a subagent.
 
 </div>
 <div class="home-capability-system">
 <article class="home-capability-main">
-<div class="home-capability-main__heading"><span>01</span><small>WorkItem</small></div>
-<h3>Save progress. Resume the same task.</h3>
-<p>A work item (WorkItem) keeps the goal, plan, progress, and pending results together. Whether an agent is waiting for an order update or a teammate’s test results, it can use the saved progress to continue when the update arrives.</p>
+<div class="home-capability-main__heading"><span>01</span><small>Roles and delegation</small></div>
+<h3>Decide who owns what.</h3>
+<p>Ask your reviewer to flag failing checks and your docs agent to verify the setup guide. Tell them what you want to review before anything goes out.</p>
 <div class="home-state-sequence" aria-label="Steps in an ongoing task"><span>Set a goal</span><i>→</i><span>Save progress</span><i>→</i><span>Wait</span><i>→</i><span>Resume</span><i>→</i><span>Deliver</span></div>
 <footer>WorkItem · goal · plan · progress · pending results · final summary</footer>
 </article>
 <div class="home-capability-support">
-<article class="home-capability-row"><span>02</span><div><small>EVENTS AND SCHEDULES</small><h3>Respond to updates. Act on schedule.</h3><p>Connect external systems through webhooks or set up scheduled tasks. Agents can start work when triggered, then wait for results or feedback before continuing.</p></div></article>
-<article class="home-capability-row"><span>03</span><div><small>ROLES AND MEMORY</small><h3>Give each agent a lasting role.</h3><p>Define what each agent handles, with its own skills, instructions, and memory. Return to the same agent to continue the work you assigned it.</p></div></article>
-<article class="home-capability-row"><span>04</span><div><small>TASK DELEGATION</small><h3>Split up tasks. Bring results together.</h3><p>Assign investigation, review, and testing to different agents, or create subagents to work in parallel. Track their tasks and use the results to move the overall job forward.</p></div></article>
+<article class="home-capability-row"><span>02</span><div><small>WorkItem</small><h3>See what’s still open.</h3><p>Each work item keeps the goal, plan, progress, and pending results together. Check what’s ready and what still needs your input.</p></div></article>
+<article class="home-capability-row"><span>03</span><div><small>Events and schedules</small><h3>Pick up when CI finishes.</h3><p>Connect a webhook and configure which events should wake the reviewer. You can also schedule regular checks.</p></div></article>
+<article class="home-capability-row"><span>04</span><div><small>Always-on runtime</small><h3>Close the client without stopping work.</h3><p>Holon’s Rust runtime runs on your machine. Keep the host awake and the runtime running so agents can respond while you’re away.</p></div></article>
 </div>
 </div>
 </section>
 
 <section class="home-section home-product">
 <div class="home-section__intro home-section__intro--narrow">
-<p class="home-kicker">For you and your team</p>
+<p class="home-kicker">Shared access</p>
 
-## One runtime. Any client. Shared across your team.
+## Share agents with colleagues.
 
 Run Holon on your laptop or a shared Linux server. Connect from the browser, terminal (TUI), or phone to inspect progress, supply context, and steer ongoing work without losing state.
 
@@ -236,7 +238,7 @@ Run Holon on your laptop or a shared Linux server. Connect from the browser, ter
 
 ## See what you can do with Holon.
 
-Start with a hands-on task, see how a team shares an assistant, and get to know Holon.
+Explore ongoing roles, set up a code reviewer, or see how colleagues share an agent.
 
 </div>
 <div class="home-reading-grid">
@@ -269,9 +271,9 @@ Start with a hands-on task, see how a team shares an assistant, and get to know 
 <div>
 <p class="home-kicker">Put your first agent to work</p>
 
-## Start with one task you don't want to keep checking on.
+## Give your first agent a teammate.
 
-Choose a task that needs follow-up. Define the outcome and when to ask for your input. As events and feedback arrive, your agent can keep working from its saved progress.
+Start with two anonymized customer messages. Ask one agent to find a question they have in common. Give the question and both messages to a second agent to draft an FAQ. Check the answer against the originals before you publish.
 
 </div>
 <div class="home-final__actions">

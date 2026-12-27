@@ -1,6 +1,13 @@
 # Holon Project Goals
 
-## One Sentence
+## Product goal
+
+Make it possible for anyone to build and manage their own AI team. Our first
+audience is solo developers and one-person companies. One person should be
+able to assign ongoing responsibilities, see what is waiting, and decide
+what ships without keeping a client open.
+
+## Runtime
 
 Holon is a headless runtime for agents that stay alive, wait for events, and
 resume useful work without losing control of trust boundaries.

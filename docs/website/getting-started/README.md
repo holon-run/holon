@@ -46,13 +46,15 @@ The first-agent walkthrough below covers a named agent and client follow-up,
 with a one-shot alternative for a bounded question. One command invocation can
 include several model and tool turns.
 
-## Evaluate or explore?
+## After your first agent responds
 
-If you're already familiar with Holon or want to jump straight into specifics:
+- **[Build your own AI team](/guides/organize-agent-skills-and-roles)** — give one agent responsibility for feedback and another for documentation. You don’t need team login.
+- **[Share an agent with coworkers](/guides/share-with-your-team)** — set up a shared server and team login so several people can work with the same agent.
+
+## Explore other workflows
 
 - **[Run a long-lived task](/guides/run-long-lived-task)** — track progress, wait for events, and verify completion
 - **[Delegate work to another agent](/guides/delegate-work)** — hand a scoped task to a child agent
-- **[Share with your team](/guides/share-with-your-team)** — deploy to a shared server, enable team login, and collaborate with common AI assistants
 - **[Automate Holon over HTTP](/guides/automate-over-http)** — drive Holon from code
 - **[Concepts](/concepts/)** — agents, reusable roles, workspaces, and continuing work
 - **[CLI reference](/reference/cli.md)** — full command surface

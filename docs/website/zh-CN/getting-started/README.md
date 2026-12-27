@@ -38,13 +38,15 @@ Holon 提供三种与运行时交互的方式：
 
 下方的第一个 Agent 教程涵盖具名 Agent 的创建与客户端跟进，并给出了针对简单提问的单次执行备选方案。单次命令调用内部可以包含多轮模型与工具交互。
 
-## 评估还是探索？
+## 收到第一个 Agent 的回复后
 
-如果你已经熟悉 Holon，或想直接了解特定主题：
+- **[组建自己的 AI 团队](/zh-CN/guides/organize-agent-skills-and-roles)**：让一个 Agent 整理反馈，另一个负责文档。无需配置团队登录。
+- **[和同事共用一个 Agent](/zh-CN/guides/share-with-your-team)**：部署到共享服务器，配置团队登录，让同事也能给这个 Agent 交办任务。
+
+## 探索其他工作方式
 
 - **[运行长生命周期任务](/zh-CN/guides/run-long-lived-task)** — 跟踪进度、等待外部事件并验证完成状态
 - **[委派工作给另一个 Agent](/zh-CN/guides/delegate-work)** — 把有界任务交给子 Agent
-- **[与团队共用](/zh-CN/guides/share-with-your-team)** — 部署到共享服务器、接入团队登录，让全组协同交办任务给同一个 AI 助手
 - **[通过 HTTP 自动化 Holon](/zh-CN/guides/automate-over-http)** — 用代码驱动 Holon
 - **[概念](/zh-CN/concepts/)** — Agent、复用角色、工作区与持续工作的心智模型
 - **[CLI 参考](/zh-CN/reference/cli.md)** — 完整命令行接口

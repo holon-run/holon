@@ -272,8 +272,25 @@ stop it merely to close a client: other agents may still be working.
 
 ## Next steps
 
-The former quick-examples page now redirects here. Use the task-specific guides
-below for work beyond the first successful request.
+### Try a handoff between two agents
+
+Give your first agent these two sample messages:
+
+> “Can I close the web client while a task runs?” and “If I shut down the server, will the agent keep working?” What’s the common question? Explain how the two situations differ.
+
+[Create a second agent](../guides/create-agent.md) to write the FAQ. Paste both messages and the first agent’s notes into its conversation, then ask:
+
+> Draft one FAQ entry. The runtime runs on the server. Closing the web client leaves it running, but shutting down the server stops it. Don’t publish anything.
+
+Check that the answer distinguishes closing the client from stopping the host. You decide whether to use it.
+
+For recurring work, [give each agent a dedicated role](../guides/organize-agent-skills-and-roles.md). For a one-time check, [delegate to a temporary subagent](../guides/delegate-work.md).
+
+### Share an agent with coworkers
+
+If several people need to work with the same agent, [set up a shared server and team login](../guides/share-with-your-team.md). You can skip this when you run multiple agents on your own.
+
+### More setup options
 
 <a id="use-a-template"></a>
 - [Create an agent from a template](../guides/create-agent.md) covers finding

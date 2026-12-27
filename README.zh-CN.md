@@ -4,9 +4,11 @@
 
 [![Release](https://img.shields.io/github/v/release/holon-run/holon?sort=semver)](https://github.com/holon-run/holon/releases/latest)[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**在自己的电脑或服务器上，创建和运行可自部署的常驻 AI Agent（Always-on AI Agent）。**
+**一个人，一支 AI 团队。你离开电脑，团队依然在岗。**
 
-Holon 是开源、本地优先的常驻 AI Agent 工作台，底层由自研 **Rust Agent 运行时**驱动。个人和团队可以分配显式工作项（WorkItem）、跨会话保留持久状态，并让 Agent 基于事件等待与唤醒持续跟进工作，而不是套在第三方编码 CLI 外层的对话壳。
+Holon 是面向个人开发者和一人公司的开源 AI 团队工作台。你可以在自己的电脑或服务器上组建团队，让不同的 Agent 长期负责代码审阅、文档和发布沟通。审阅 Agent 还在等 CI 时，你就能在手机上先看文档和公告草稿，决定何时发布。
+
+Holon 采用本地优先、事件驱动的 **Rust Agent 运行时**。只要主机和运行时保持在线，关掉客户端也不耽误工作。订阅的事件到达后，Agent 可以沿着工作项（WorkItem）中保存的进度继续。下次发版，仍然是这支团队负责。
 
 > 正在选型自部署 AI 助手或对比 Agent 运行时？请参阅英文对照页：[Architecture comparison](docs/website/concepts/architecture-comparison.md)。
 
@@ -14,13 +16,11 @@ Holon 是开源、本地优先的常驻 AI Agent 工作台，底层由自研 **R
 
 | 能力 | 说明 |
 |---|---|
-| **可延续的 Agent 工作现场** | 每个 Agent 在 Holon 中都有自己的连续工作现场，而不是随每次终端、请求或客户端连接重新开始。 |
+| **角色分工与委派** | 每个 Agent 都有自己的指令、技能和记忆。长期职责交给固定的 Agent，临时检查可以委派给子 Agent。 |
 | **Work-first 的任务模型** | Holon 把任务、等待、执行进展和最终交付组织为明确的 Work，而不是散落在一次次对话里。 |
 | **事件驱动的等待与唤醒** | Agent 可以等待任务结果、外部事件或操作者输入，并在条件满足时回到对应工作继续推进。 |
 | **明确的上下文与信任边界** | Holon 区分操作者输入、外部事件、工具结果和内部执行痕迹，避免不同来源的信息被混在一起。 |
 | **本地优先的执行环境** | Holon 面向本地仓库、shell、worktree 和开发工具链，让 Agent 在真实工作环境中执行任务。 |
-
-> Keep agent work alive in your local workspace.
 
 ## 快速开始
 
