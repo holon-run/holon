@@ -1236,6 +1236,23 @@ quarantine for operator review. Exclusive daemon startup applies the same
 provider-entry check before making a retained claim runnable. Existing
 completed settlements are preserved.
 
+Exclusive daemon startup separates **review** from replay. If an interrupted
+operator Turn's source is aborted for a possible external effect, or quarantined
+because provider entry cannot be excluded, the same transaction may append a
+distinct runtime-owned `InternalFollowup` and queued claim. Its stable address
+binds the original incarnation and Turn. Only the transition that settles that
+claim can create it; startup never sweeps historical interruptions. The durable
+queue survives a crash before dispatch and can start a fresh Turn without an
+open WorkItem. Interruption of the review is not an operator interruption.
+
+Selection and claim recheck the original operator evidence, incarnation,
+terminal disposition and original WorkItem, not a substitute focus. Newer user
+input, takeover, cancellation, stop or obsolete ownership preempts review.
+Unprovable sources do not run. The review points to the original request,
+Turn and tool evidence within normal context limits. It grants no authority,
+does not release quarantine or resend a call, and directs the agent to reuse
+saved results, verify uncertain effects and ask before proceeding if unsure.
+
 Automatic dispatch-memory lookup follows the canonical current execution
 binding and its original Turn, source, incarnation and Start receipt. A present
 `State.current_run_id` must match that Turn's physical run. Failure cleanup may

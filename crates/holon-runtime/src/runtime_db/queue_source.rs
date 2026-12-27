@@ -795,6 +795,11 @@ fn read_selected_source_tx(
     {
         return Ok(Rejected(Failure::InvalidPayload, version));
     }
+    // Also runs inside PreparedQueueClaimSource::validate_tx, closing the
+    // selection/claim race with operator ingress and cancellation.
+    if !super::restart_review::admissible_tx(tx, scope, &message)? {
+        return Ok(Rejected(Failure::RequiredFollowupProtocol, version));
+    }
     let links = SelectedSourceLinks::read_tx(tx, scope, &message)?;
     let mut timer_fire_count = None;
     let mut exact_wait_revision = None;
