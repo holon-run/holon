@@ -172,6 +172,7 @@ class CatalogValidationTests(unittest.TestCase):
             [
                             "agentinbox-email-mcp",
                             "agentinbox-feishu-mcp",
+                            "agentinbox-gitea-mcp",
                             "agentinbox-github-mcp",
                             "agentinbox-telegram-mcp",
                             "agentinbox-wecom-mcp",
@@ -217,6 +218,7 @@ class CatalogValidationTests(unittest.TestCase):
         self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.2.0", "0.3.0"])
         self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.2.0", "0.3.0"])
         self.assertEqual(sorted(connectors["agentinbox-wecom-mcp"]), ["0.1.0"])
+        self.assertEqual(sorted(connectors["agentinbox-gitea-mcp"]), ["0.1.0"])
 
         github = connectors["agentinbox-github-mcp"]["0.2.0"]
         self.assertEqual(github["protocol"], "mcp")
@@ -315,6 +317,34 @@ class CatalogValidationTests(unittest.TestCase):
                 ("wecomBotSecret", "WECOM_BOT_SECRET", "true"),
             ],
         )
+
+        # gitea 0.1.0 is the first official preset with a boolean config field:
+        # the comment write opt-in carries an explicit "false" string default,
+        # so add_comment stays disabled until the field is set to true.
+        gitea = connectors["agentinbox-gitea-mcp"]["0.1.0"]
+        self.assertEqual(gitea["protocol"], "mcp")
+        self.assertEqual(gitea["command"], "npx")
+        self.assertEqual(
+            gitea["args"],
+            ["-y", "@holon-run/agentinbox-plugin-gitea@0.1.0"],
+        )
+        self.assertEqual(
+            [(field["name"], field["type"], field["env"]) for field in gitea["config"]],
+            [
+                ("giteaUrl", "string", "GITEA_URL"),
+                ("giteaAllowComments", "boolean", "GITEA_ALLOW_COMMENTS"),
+            ],
+        )
+        self.assertIn(gitea["config"][0]["required"], (True, "true"))
+        allow_comments = gitea["config"][1]
+        self.assertIn(allow_comments["required"], (False, "false"))
+        self.assertEqual(allow_comments["default"], "false")
+        self.assertEqual(
+            [(slot["name"], slot["env"], slot.get("required", "true")) for slot in gitea["credentials"]],
+            [("giteaToken", "GITEA_TOKEN", "false")],
+        )
+        self.assertEqual(gitea["permissions"], ["tools"])
+        self.assertEqual(gitea["requires"]["capabilities"], ["mcp", "mcp-stdio"])
 
         # 0.3.0 only re-pins the package for github, telegram, and feishu: the
         # config, credential, and permission boundaries stay as released in 0.2.0.
@@ -1101,6 +1131,7 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
         self.assertEqual(registry["defaults"]["playwright-mcp"], ["developer-tools"])
         self.assertEqual(registry["defaults"]["agentinbox-email-mcp"], ["communication"])
         self.assertEqual(registry["defaults"]["agentinbox-wecom-mcp"], ["communication"])
+        self.assertEqual(registry["defaults"]["agentinbox-gitea-mcp"], ["developer-tools"])
 
     def test_validates_explicit_categories_across_all_five_protocols_and_rejects_invalid(self) -> None:
         catalog = self.make_five_protocol_catalog()

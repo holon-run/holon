@@ -1002,10 +1002,10 @@ holon config connector remove team-events
 ### 连接器包
 
 官方连接器目录发布在 `https://holon.run/connectors/`，包含版本化索引与可搜索的目录页。
-它发布 OpenAPI 包（例如 `billing`）以及五个官方 MCP stdio 包：
+它发布 OpenAPI 包（例如 `billing`）以及六个官方 MCP stdio 包：
 `agentinbox-github-mcp`、`agentinbox-telegram-mcp` 与 `agentinbox-feishu-mcp`
 版本为 `0.3.0`（`0.2.0` 仍保留发布），`agentinbox-email-mcp` 版本为 `0.2.0`，
-`agentinbox-wecom-mcp` 版本为 `0.1.0`。
+`agentinbox-wecom-mcp` 与 `agentinbox-gitea-mcp` 版本为 `0.1.0`。
 `holon config connector catalog` 会从该目录源拉取索引，不会安装或启动任何内容。
 
 ```bash

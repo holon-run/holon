@@ -397,6 +397,7 @@ class ConnectorCatalogTests(unittest.TestCase):
             [
                 "agentinbox-email-mcp",
                 "agentinbox-feishu-mcp",
+                "agentinbox-gitea-mcp",
                 "agentinbox-github-mcp",
                 "agentinbox-telegram-mcp",
                 "agentinbox-wecom-mcp",
@@ -459,6 +460,10 @@ class ConnectorCatalogTests(unittest.TestCase):
             ["0.1.0"],
         )
         self.assertEqual(
+            [v["version"] for v in by_id["agentinbox-gitea-mcp"]["versions"]],
+            ["0.1.0"],
+        )
+        self.assertEqual(
             [(v["version"], v["args"]) for v in by_id["agentinbox-github-mcp"]["versions"]],
             [
                 ("0.2.0", ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"]),
@@ -469,6 +474,10 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(
             [(v["version"], v["args"]) for v in by_id["agentinbox-wecom-mcp"]["versions"]],
             [("0.1.0", ["-y", "@holon-run/agentinbox-plugin-wecom@0.1.0"])],
+        )
+        self.assertEqual(
+            [(v["version"], v["args"]) for v in by_id["agentinbox-gitea-mcp"]["versions"]],
+            [("0.1.0", ["-y", "@holon-run/agentinbox-plugin-gitea@0.1.0"])],
         )
         self.assertEqual(
             [(v["version"], v["args"]) for v in by_id["agentinbox-telegram-mcp"]["versions"]],
@@ -499,6 +508,20 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(
             [s["name"] for s in by_id["agentinbox-wecom-mcp"]["versions"][0]["credentials"]],
             ["wecomBotId", "wecomBotSecret"],
+        )
+        gitea_config = by_id["agentinbox-gitea-mcp"]["versions"][0]["config"]
+        self.assertEqual(
+            [(f["name"], f["type"], f["env"]) for f in gitea_config],
+            [
+                ("giteaUrl", "string", "GITEA_URL"),
+                ("giteaAllowComments", "boolean", "GITEA_ALLOW_COMMENTS"),
+            ],
+        )
+        # The comment write opt-in defaults to the string "false", so add_comment stays disabled.
+        self.assertEqual(gitea_config[1]["default"], "false")
+        self.assertEqual(
+            [s["name"] for s in by_id["agentinbox-gitea-mcp"]["versions"][0]["credentials"]],
+            ["giteaToken"],
         )
         self.assertEqual(
             by_id["moralis"]["versions"][0]["baseUrl"],

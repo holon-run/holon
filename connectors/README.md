@@ -128,8 +128,8 @@ requires:
 
 Official MCP stdio presets live alongside OpenAPI connectors in this catalog
 (`agentinbox-github-mcp`, `agentinbox-email-mcp`, `agentinbox-telegram-mcp`,
-`agentinbox-feishu-mcp`, and `agentinbox-wecom-mcp`), and all manifests are
-validated by the same CI rules.
+`agentinbox-feishu-mcp`, `agentinbox-wecom-mcp`, and `agentinbox-gitea-mcp`),
+and all manifests are validated by the same CI rules.
 
 Third-party entries follow the same rules. MCP stdio packages are pinned to an
 exact version and launched through `npx -y <package>@<version>`

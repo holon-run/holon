@@ -1,0 +1,33 @@
+formatVersion: 1
+id: agentinbox-gitea-mcp
+version: 0.1.0
+name: Gitea MCP
+summary: Official Gitea MCP server for self-hosted pull request activity and checks events, pull request read/comment tools, and read-only PR follow templates (@holon-run/agentinbox-plugin-gitea@0.1.0).
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - '@holon-run/agentinbox-plugin-gitea@0.1.0'
+config:
+  - name: giteaUrl
+    type: string
+    env: GITEA_URL
+    required: true
+  - name: giteaAllowComments
+    type: boolean
+    env: GITEA_ALLOW_COMMENTS
+    required: false
+    default: "false"
+credentials:
+  - name: giteaToken
+    sensitive: true
+    env: GITEA_TOKEN
+    required: false
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

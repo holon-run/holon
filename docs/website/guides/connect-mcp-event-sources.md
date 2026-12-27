@@ -46,15 +46,17 @@ JSON-RPC connectors provide tools only—see
 
 ## Official MCP connector packages
 
-The official catalog at `https://holon.run/connectors/` publishes five MCP
+The official catalog at `https://holon.run/connectors/` publishes six MCP
 stdio packages (GitHub, Telegram, and Feishu at version `0.3.0`, Email at
-`0.2.0`, and WeCom at `0.1.0`) alongside OpenAPI packages (such as `billing`):
+`0.2.0`, and WeCom and Gitea at `0.1.0`) alongside OpenAPI packages (such as
+`billing`):
 
 - `agentinbox-github-mcp` (GitHub MCP)
 - `agentinbox-email-mcp` (Email MCP)
 - `agentinbox-telegram-mcp` (Telegram Bot MCP)
 - `agentinbox-feishu-mcp` (Feishu / Lark MCP)
 - `agentinbox-wecom-mcp` (WeCom AI Bot MCP)
+- `agentinbox-gitea-mcp` (Gitea MCP)
 
 The same catalog powers the CLI (`holon config connector catalog`), Web GUI
 (**Official catalog**), and HTTP API (`GET /api/control/connector-packages/catalog`).
