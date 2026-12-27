@@ -212,13 +212,16 @@ async fn registration_rejected(
         .error_description
         .as_deref()
         .is_some_and(|description| description.to_ascii_lowercase().contains("redirect_uri"));
-    let hint = if requires_redirect && !sent_redirect {
+    // A redirect URI complaint about a request that sent none is a request for
+    // one; only a URI that was sent can have been rejected as invalid.
+    let redirect_rejected = requires_redirect || rejected.error == "invalid_redirect_uri";
+    let hint = if redirect_rejected && !sent_redirect {
         match flow {
             Flow::DeviceCode => "the server requires a non-empty `redirect_uris` array during registration; pass --registration-redirect-uri",
             Flow::AuthorizationCode => "the server requires a non-empty `redirect_uris` array during registration; pass --redirect-uri",
             Flow::ClientCredentials => "the server requires a non-empty `redirect_uris` array during registration, which this flow does not send",
         }
-    } else if requires_redirect || rejected.error == "invalid_redirect_uri" {
+    } else if redirect_rejected {
         "the server rejected the redirect URI registered for this client"
     } else if flow == Flow::DeviceCode
         && !sent_redirect

@@ -50,7 +50,20 @@ struct Mock {
     last_registration: Mutex<Option<Value>>,
     well_known: bool,
     advertise_device: bool,
-    require_registration_redirect: bool,
+    registration: RegistrationPolicy,
+}
+
+/// How the mock answers a dynamic registration request.
+#[derive(Default)]
+enum RegistrationPolicy {
+    /// Register every client.
+    #[default]
+    Accept,
+    /// Reject a request without a non-empty `redirect_uris`, as some providers
+    /// do, with a description that echoes a device secret.
+    RequireRedirect,
+    /// Reject every request with only the `invalid_redirect_uri` code.
+    RejectRedirect,
 }
 
 #[derive(Default)]
@@ -58,8 +71,7 @@ struct MockOptions {
     well_known: bool,
     /// Whether server metadata advertises the device authorization endpoint.
     advertise_device: bool,
-    /// Reject registrations without a non-empty `redirect_uris`, as some providers do.
-    require_registration_redirect: bool,
+    registration: RegistrationPolicy,
 }
 
 struct ExpectedCode {
@@ -137,18 +149,20 @@ async fn register(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Res
         .is_some_and(|uris| !uris.is_empty() && uris.iter().all(Value::is_string));
     *mock.last_registration.lock().unwrap() = Some(body.clone());
     // The description echoes a device secret; the CLI must not repeat server text.
-    if mock.require_registration_redirect && !redirect_uris {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid_client_metadata",
-                "error_description": format!(
-                    "redirect_uris must be a non-empty string array. request {}",
-                    mock.device_code
-                ),
-            })),
-        )
-            .into_response();
+    let rejection = match mock.registration {
+        RegistrationPolicy::Accept => None,
+        RegistrationPolicy::RequireRedirect if redirect_uris => None,
+        RegistrationPolicy::RequireRedirect => Some(json!({
+            "error": "invalid_client_metadata",
+            "error_description": format!(
+                "redirect_uris must be a non-empty string array. request {}",
+                mock.device_code
+            ),
+        })),
+        RegistrationPolicy::RejectRedirect => Some(json!({ "error": "invalid_redirect_uri" })),
+    };
+    if let Some(error) = rejection {
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     let authorization_code = body["response_types"] == json!(["code"])
         && body["grant_types"] == json!(["authorization_code", "refresh_token"])
@@ -255,7 +269,7 @@ async fn server(well_known: bool) -> Result<(Arc<Mock>, tokio::task::JoinHandle<
     start_mock(MockOptions {
         well_known,
         advertise_device: true,
-        require_registration_redirect: false,
+        registration: RegistrationPolicy::Accept,
     })
     .await
 }
@@ -264,7 +278,7 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
     let MockOptions {
         well_known,
         advertise_device,
-        require_registration_redirect,
+        registration,
     } = options;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let mock = Arc::new(Mock {
@@ -283,7 +297,7 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
         last_registration: Mutex::new(None),
         well_known,
         advertise_device,
-        require_registration_redirect,
+        registration,
     });
     let app = Router::new()
         .route("/mcp", get(probe))
@@ -715,7 +729,7 @@ async fn device_code_registration_redirect_uri_is_diagnosed_then_accepted() -> R
     // providers, rejects dynamic registration without a non-empty `redirect_uris`.
     let (mock, _server) = start_mock(MockOptions {
         well_known: true,
-        require_registration_redirect: true,
+        registration: RegistrationPolicy::RequireRedirect,
         ..Default::default()
     })
     .await?;
@@ -845,6 +859,70 @@ async fn device_code_registration_redirect_uri_is_diagnosed_then_accepted() -> R
     ensure!(
         mock.registrations.load(SeqCst) == 1,
         "a mismatched redirect option reached client registration"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_code_registration_rejection_without_description_follows_the_request() -> Result<()>
+{
+    // Some servers reject a registration with only the `invalid_redirect_uri`
+    // code, so the hint has to come from what the CLI sent, not server text.
+    let (mock, _server) = start_mock(MockOptions {
+        well_known: true,
+        registration: RegistrationPolicy::RejectRedirect,
+        ..Default::default()
+    })
+    .await?;
+    let home = tempfile::tempdir()?;
+    let resource = mock.resource();
+    let device_endpoint = format!("{}/device", mock.base);
+    let mut login = vec![
+        "login",
+        "weibo",
+        "--endpoint",
+        &resource,
+        "--flow",
+        "device_code",
+        "--scope",
+        "mcp",
+        "--device-authorization-endpoint",
+        &device_endpoint,
+    ];
+
+    let rejected = run(home.path(), &login, None).await?;
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    redacted(&rejected, &mock, &[])?;
+    ensure!(
+        !rejected.status.success()
+            && [
+                "OAuth client registration",
+                "HTTP 400",
+                "invalid_redirect_uri",
+                "pass --registration-redirect-uri",
+            ]
+            .iter()
+            .all(|expected| stderr.contains(expected))
+            && !stderr.contains("registered for this client"),
+        "an undescribed registration rejection was not diagnosed: {stderr}"
+    );
+    ensure!(
+        mock.device_requests.load(SeqCst) == 0,
+        "device authorization was requested after a rejected registration"
+    );
+
+    // The same code after a registration-only URI was sent rejects that URI.
+    login.extend([
+        "--registration-redirect-uri",
+        "http://127.0.0.1:8765/callback",
+    ]);
+    let rejected = run(home.path(), &login, None).await?;
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    ensure!(
+        !rejected.status.success()
+            && stderr.contains("rejected the redirect URI registered for this client")
+            && !stderr.contains("pass --registration-redirect-uri"),
+        "a rejected registration-only redirect URI was not diagnosed: {stderr}"
     );
     Ok(())
 }
