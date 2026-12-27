@@ -5,6 +5,56 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-28
+
+Pinned payload: SHA-256
+`4a99785a01527b65b10da2d66b33c4817ab05401fdd1b5a5e72ef075409743e1`,
+7,516,856 bytes, sampled December 27, 2026 20:32 UTC, against main
+`a4b402d03ae5`. Pinned refresh (with `--supplement-path`): 16 drafted /
+65 retained / 1 removed / 137 deferred. **No route changes were adopted this
+cycle**; all refresh products stayed in the isolated draft, so the checked-in
+catalog remains exactly at HEAD. The coverage gate re-passed at the unchanged
+627-route baseline (validate: 1087 models, stale=0; supplement 66 models).
+
+The upstream snapshot grew from the December 26 pin (10,860 → 10,873 upstream
+model IDs across 330 providers; 23 mapped / 307 unmapped providers) and is
+again dominated by unmapped aggregators. The sixteen drafted candidates
+repeat the declined classes (five Macaron V1.1 international variants, seven
+OpenAI healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, and the two
+Volcengine dated internal IDs); the `openai/gpt-realtime-2.1`
+MissingUpstream removal is rejected an eighteenth time (official model page
+still lists the live 128,000/32,000 model, Realtime-only). Upstream field
+drift was not copied without endpoint-specific evidence:
+
+- `gemini` `gemini-4-carbon` output 32,768 → 65,536 retains 32,768 for
+  `gemini@default/gemini-4-carbon`: the direct non-streaming GenerateContent
+  long-decode contract caps Carbon at 32,768 without a continuation token,
+  and the broad model page's 65,536 synchronous default does not override
+  it. The deprecated Argon entry has no direct google route, and its
+  opencode-go routes remain unknown capacity.
+- DashScope's general model page confirms `deepseek-v4.1-flash-1214`
+  1,000,000 / 393,216 values already registered on the default route; the
+  alias release-date drift adds no route. `kimi-k3.1-pro-prime` stays unknown
+  without the Anthropic-compatible endpoint contract; `glm-5.2` 131,072
+  output is not officially confirmed; `qwen-plus-character` has no reviewed
+  route and its 32,768 upstream value is Singapore/global (Beijing 4,096);
+  `glm-5.2-fast-preview` remains deferred; `glm-5.4` video is Chat
+  Completions-only and is not copied into the Anthropic route.
+- `zai` / `zhipuai` `glm-4.5v` context 64,000 → 65,536 retains 64,000
+  because the official page does not confirm the exact integer. BytePlus,
+  Volcengine, Tencent, and StepFun shorthand limits are not converted to
+  exact token integers, and no unknown-capacity field is filled.
+- OpenCode Go's live discovery (42 IDs / 34 chat) does not authorize copying
+  discovery limits into reviewed routes: `iceman-contributor-free` keeps no
+  output limit, the five upstream-new IDs already have reviewed routes, and
+  `subq-savant-1.4` / `1.5` stay runtime-discovered. Four absent registered
+  IDs lack affirmative retirement evidence.
+- Copilot (32 GA models), OpenRouter (496 models; `auto` unchanged),
+  Chutes, Hugging Face, NVIDIA, Together, Fireworks, Cerebras, and Groq
+  show no exact same-endpoint output evidence for a registered route;
+  aggregator/provider-specific limits are not copied. No remaining builtin
+  capacity candidate gained exact endpoint evidence this cycle.
+
 ## Incremental review: 2026-12-27
 
 Pinned payload: SHA-256

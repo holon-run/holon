@@ -9,6 +9,126 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-28: endpoint review
+
+The December 28 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`4a99785a01527b65b10da2d66b33c4817ab05401fdd1b5a5e72ef075409743e1`,
+7,516,856 bytes, sampled **December 27, 2026 20:32 UTC**) against main
+`a4b402d03ae5`. The pinned refresh (with `--supplement-path`) reported
+16 drafted, 65 retained, 1 removed, 137 deferred. **No route changes were
+adopted this cycle.** Refresh products stayed in the isolated draft, so the
+checked-in catalog remains exactly at HEAD.
+
+All sixteen drafted entries repeat previously declined candidates: five
+Macaron V1.1 variants (the Alibaba Cloud release page scopes them to the
+Singapore/international deployment, with no matching Holon endpoint), seven
+OpenAI healthcare variants (the official API model index still lists no such
+IDs, rechecked December 27, 2026 21:35 UTC, and no endpoint contract exists),
+`gemini-4-argon` (Google marks it deprecated and auto-routes existing
+projects to Carbon; no direct route), `stepaudio-3-chat` (the official
+StepAudio page classifies it as an audio conversation model rather than a
+standard text token-context model), and the Volcengine dated internal IDs
+`glm-5-4-261123` / `kimi-k3-1-pro-261024` (aliases of the already-routed
+`glm-5.4` / `kimi-k3.1-pro` models).
+
+The `openai/gpt-realtime-2.1` MissingUpstream removal is rejected an
+eighteenth time. OpenAI's official
+[model page](https://developers.openai.com/api/docs/models/gpt-realtime-2.1.md)
+still lists the live 128,000-context / 32,000-output model with no retirement
+date, and its endpoint table supports only Realtime `v1/realtime` — not Chat
+Completions or Responses. Keep rejecting the removal and keep the model out
+of text routes.
+
+The upstream snapshot grew from the December 26 pin reported last cycle
+(10,860 → 10,873 upstream model IDs across 330 providers; 23 mapped / 307
+unmapped providers) and remains dominated by unmapped aggregators. No
+mapped-provider addition escapes the reviewed classes or gains new
+endpoint-specific evidence.
+
+**Reviewed and unchanged.**
+
+- OpenAI Codex's official
+  [model page](https://developers.openai.com/codex/models.md) again records
+  GPT-5.6 Sol/Terra removed from the picker on December 2 and automatic
+  switching from December 23 (Sol → GPT-6.2 Sol, Terra → GPT-6.1 Terra),
+  with Daybreak Blue and UAE-residency exceptions. Those two routes were
+  already removed in the December 23 recheck, and both replacement routes
+  already exist. The remaining `openai-codex@default/gpt-5.6` and
+  `gpt-5.6-luna` aliases have no documented mapping to Sol/Terra, so they
+  stay unchanged.
+- Anthropic's official models overview and detail pages confirm
+  `claude-opus-5-6` and `claude-sonnet-5-6` with exact 1,000,000 context /
+  128,000 output limits; both are already registered with those values.
+- Google's
+  [Carbon page](https://ai.google.dev/gemini-api/docs/models/gemini-4-carbon.md)
+  states 65,536 default synchronous output / up to 1,048,576 with long
+  decode. `gemini@default/gemini-4-carbon` retains 32,768/32,768 under the
+  previously reviewed direct non-streaming GenerateContent contract, where
+  calls without a continuation token are capped at 32,768 and reject larger
+  values. The broad page does not override that wire-specific limit. Vertex
+  Claude 5.6 confirms the same 1M/128K values, but Holon has no Vertex
+  route. `gemini-3.1-flash-tts-preview` shuts down 2027-01-30 and has no
+  route; the `gemini-3.1-flash-lite-image` function-calling correction
+  affects no existing route field.
+- Mistral and Venice official docs remained unreachable (TLS reset / HTTP
+  000); their routes stay unchanged and unconfirmed, not retired. Upstream
+  `mistral-5-flash` / `mistral-5-nano` already match registered routes.
+- OpenCode Go's live `/v1/models` lists 42 IDs (34 chat), including all seven
+  upstream-new IDs. `deepseek-v4.1-flash-fast`, `glm-5.3-fast`,
+  `kimi-k3.1-pro-fast`, `kimi-k3.2-flash`, and `muse-ember-1.1` already have
+  reviewed routes; `subq-savant-1.4` / `1.5` remain unshelled,
+  runtime-discovered contributor IDs. Discovery limits and the
+  `iceman-contributor-free` context change are not copied into reviewed
+  routes. Four registered IDs absent from discovery have no affirmative
+  retirement notice and stay.
+- StepFun's `stepfun@plan/step-5-preview` and `stepfun@plan/step-router-v1`
+  routes are already removed after their official retirement notices; Step
+  Plan's current list confirms DeepSeek V4.1 Flash and the remaining models.
+  `stepaudio-3-chat` stays rejected as an audio conversation model.
+- Moonshot's `kimi-k2.6`, `kimi-k2.7-code`, and
+  `kimi-k2.7-code-highspeed` still say only "late December 2026" without a
+  firm shutdown date. Kimi Code's new `k3.2-flash` (`kimi-code-plan-cn` /
+  `kimi-code-plan-global`) confirms image/video input, but those plan
+  endpoints remain unregistered and the upstream 1,048,576 output value is
+  rejected.
+- Existing schedules remain unchanged: Qianfan's six retirements 2026-12-31,
+  Tencent TokenHub's `hy3` retirement (2026-12-30), and
+  `kimi-k2.7-code` retirement (2027-01-07) remain confirmed; today's pages
+  did not re-confirm dates for `kimi-k2.6` or `kimi-k2.7-code-highspeed`.
+  Announcement 2632 schedules `deepseek-v4.1-flash-1017` and its undated
+  alias for 2027-01-22, and 2636 records the Hy4 → Hy4.1 flash same-ID
+  upgrade; no current route changes. Tencent's international Token Plan page
+  stayed captcha-blocked and is unconfirmed, not retired.
+- Volcengine's Coding Plan notice confirms `glm-5.3` EOS 2027-01-05 and
+  `kimi-k2.8-preview` / `deepseek-v4-flash` EOS 2027-01-06; routes stay until
+  those dates. BytePlus, Volcengine, Tencent, and StepFun pages mostly give
+  abbreviated K limits; no exact integers were copied.
+- DashScope's `deepseek-v4.1-flash-1214` page confirms 1,000,000 context /
+  393,216 output, already matching the registered default route; the alias
+  release-date drift adds no route. `glm-5.2-fast-preview` remains deferred
+  because the Anthropic-compatible Messages page still omits it. `kimi-k3`
+  video input is explicitly unsupported, `glm-5.4` video support is Chat
+  Completions-only, and `kimi-k3.1-pro-prime` upstream limits lack an
+  Anthropic-compatible endpoint contract. `qwen-plus-character` has no
+  reviewed route; upstream's 32,768 output is Singapore/global while Beijing
+  remains 4,096.
+- MiniMax's intl M Plan / CN Token Plan and StepFun's Step Plan confirm
+  DeepSeek V4.1 Flash membership; all matching routes already exist.
+  Alibaba Token Plan details are unchanged from the December 15 evidence;
+  `qwen4-35b-a3b` and `deepseek-v4.1-flash-1214` routes remain in place.
+- GitHub Copilot's official table lists 32 GA models and matches the
+  upstream +4/-6 diff; Holon has no Copilot routes. OpenRouter's live list
+  has 496 models and `openrouter/auto` is unchanged in the upstream diff;
+  aggregator limits that conflict with vendor data are not copied.
+- Chutes exposes exact `max_output_length: 65536` only for
+  `mistralai/Mistral-Nemo-Instruct-2407-TEE`, not the registered
+  `unsloth/...` ID; pending candidates gain no exact same-endpoint output
+  evidence. Hugging Face's `gpt-oss-120b` provider entries are
+  provider-specific, NVIDIA's `kimi-k2.6` remains without an exact output
+  limit despite its discovery absence, Together/Fireworks/Cerebras/Groq
+  offer only shorthand or unreachable official data, and all remain
+  unconfirmed rather than retired.
+
 ## 2026-12-27: endpoint review
 
 The December 27 Beijing cycle pinned the live `models.dev` payload (SHA-256
