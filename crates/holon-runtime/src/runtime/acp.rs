@@ -1991,10 +1991,10 @@ fn resolve_profile_with_host_env(
         // The active workspace is also attached. Its canonical root can still
         // be a second root when execution is projected into a worktree.
         ensure!(
-            execution.attached_workspaces.iter().all(|(id, root)| {
-                execution.workspace.workspace_id() == Some(id.as_str())
-                    && root == execution.workspace.execution_root()
-            }),
+            execution
+                .attached_workspaces
+                .iter()
+                .all(|(id, root)| is_active_workspace_entry(execution, id, root)),
             "ACP profile `{}` requires a single execution root; remove additional workspaces",
             spec.name
         );
@@ -2363,17 +2363,46 @@ async fn reap_process(
     }
 }
 
+/// Whether an attached workspace entry is the active execution workspace itself.
+///
+/// Both workspace identity and execution root must match: a canonical root
+/// still counts as a separate root when execution is projected into a worktree,
+/// and a different workspace ID on the same path is not the active workspace.
+fn is_active_workspace_entry(
+    execution: &EffectiveExecution,
+    id: &str,
+    root: &std::path::Path,
+) -> bool {
+    execution.workspace.workspace_id() == Some(id) && root == execution.workspace.execution_root()
+}
+
+/// Extract additional workspace directories for the given harness policy.
+///
+/// Single-execution-root profiles exclude the active workspace self-entry so
+/// launch arguments and `session/new` / `session/load` / `session/resume` do
+/// not send `cwd` again as an additional directory. `LegacyFlags` preserves
+/// existing behavior.
+fn additional_directories_for_policy(
+    execution: &EffectiveExecution,
+    policy: HarnessPolicy,
+) -> Vec<String> {
+    execution
+        .attached_workspaces
+        .iter()
+        .filter(|(id, root)| {
+            policy == HarnessPolicy::LegacyFlags || !is_active_workspace_entry(execution, id, root)
+        })
+        .map(|(_, path)| path.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Build the launch command and environment for one harness process.
 fn launch_request(
     profile: &ResolvedProfile,
     execution: &EffectiveExecution,
 ) -> Result<(LaunchRequest, Vec<(String, String)>)> {
     let root = execution.workspace.execution_root().to_path_buf();
-    let additional_directories = execution
-        .attached_workspaces
-        .iter()
-        .map(|(_, path)| path.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
+    let additional_directories = additional_directories_for_policy(execution, profile.spec.policy);
     let request = LaunchRequest {
         workspace_dir: root.to_string_lossy().into_owned(),
         additional_directories,
@@ -3279,7 +3308,10 @@ struct AcpSessionAcquire {
     prompt_role: Option<String>,
 }
 
-fn execution_binding(execution: &EffectiveExecution) -> (String, Vec<String>) {
+fn execution_binding(
+    execution: &EffectiveExecution,
+    policy: HarnessPolicy,
+) -> (String, Vec<String>) {
     let root = execution
         .workspace
         .execution_root_id()
@@ -3291,11 +3323,7 @@ fn execution_binding(execution: &EffectiveExecution) -> (String, Vec<String>) {
                 .to_string_lossy()
                 .into_owned()
         });
-    let additional_dirs = execution
-        .attached_workspaces
-        .iter()
-        .map(|(_, path)| path.to_string_lossy().into_owned())
-        .collect();
+    let additional_dirs = additional_directories_for_policy(execution, policy);
     (root, additional_dirs)
 }
 
@@ -3344,7 +3372,7 @@ fn session_resume_params(
             .to_string_lossy()
             .into_owned(),
     );
-    params.additional_directories = execution_binding(execution).1;
+    params.additional_directories = execution_binding(execution, profile.spec.policy).1;
     params.meta = session_meta(profile);
     params
 }
@@ -3362,7 +3390,7 @@ fn session_load_params(
             .to_string_lossy()
             .into_owned(),
     );
-    params.additional_directories = execution_binding(execution).1;
+    params.additional_directories = execution_binding(execution, profile.spec.policy).1;
     params.meta = session_meta(profile);
     params
 }
@@ -3379,7 +3407,7 @@ fn session_new_params(
             .to_string_lossy()
             .into_owned(),
     );
-    params.additional_directories = execution_binding(execution).1;
+    params.additional_directories = execution_binding(execution, profile.spec.policy).1;
     params.meta = session_meta(profile);
     params.system_prompt = negotiated_role(profile, handshake);
     params
@@ -3753,7 +3781,8 @@ impl super::RuntimeHandle {
         cache_key: Option<super::acp_model::AcpModelCacheKey>,
         has_thinking_request: bool,
     ) -> Result<AcpSessionAcquire> {
-        let (bound_execution_root, bound_additional_dirs) = execution_binding(execution);
+        let (bound_execution_root, bound_additional_dirs) =
+            execution_binding(execution, profile.spec.policy);
         if let Some(resident) = self.inner.acp_session.lock().await.take() {
             if binding_matches(
                 &resident.profile,
@@ -4952,7 +4981,7 @@ impl super::RuntimeHandle {
         if !matches!(&outcome, Outcome::Settled(Ok(_))) {
             control.cancel_and_reap().await;
         } else if quarantine {
-            let (root, dirs) = execution_binding(execution);
+            let (root, dirs) = execution_binding(execution, profile.spec.policy);
             if let Err(error) = self
                 .persist_acp_session_state(
                     &binding.profile,

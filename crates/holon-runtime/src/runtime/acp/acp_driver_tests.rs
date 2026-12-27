@@ -275,7 +275,7 @@ fn permission_gate_does_not_treat_persistent_allow_as_allow_once() {
 fn resume_binding_matches_exact_profile_root_and_dirs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let exec = execution(dir.path(), true);
-    let (root, exec_dirs) = execution_binding(&exec);
+    let (root, exec_dirs) = execution_binding(&exec, HarnessPolicy::LegacyFlags);
     assert_eq!(root, dir.path().to_string_lossy(), "case=execution_binding");
     assert!(
         binding_matches(
