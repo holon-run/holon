@@ -112,7 +112,7 @@ pub(crate) fn consumers_tx(
 
 enum Release {
     Keep,
-    Recheck(DateTime<Utc>),
+    Recheck,
     Settle(TaskResultSettlementDisposition),
 }
 
@@ -172,11 +172,7 @@ fn decide_tx(
     if record.recovery_attempts >= TASK_RESULT_RECOVERY_LIMIT {
         return Ok(Release::Keep);
     }
-    Ok(Release::Recheck(
-        record.last_recovery_admitted_at.map_or(now, |at| {
-            now.max(at + recovery_budget::recheck_delay(record.recovery_attempts))
-        }),
-    ))
+    Ok(Release::Recheck)
 }
 
 pub(crate) fn release_tx(
@@ -216,7 +212,8 @@ pub(crate) fn release_tx(
             continue;
         }
         let mut disposition = None;
-        let mut eligible = 0;
+        let mut unanimous = true;
+        let mut released = Vec::new();
         let limits = TaskResultWriteLimits::default();
         let mut changed = BTreeSet::new();
         for row in &rows {
@@ -247,32 +244,13 @@ pub(crate) fn release_tx(
                 continue;
             }
             match decide_tx(tx, row, now)? {
-                Release::Keep => (),
-                Release::Recheck(deadline) => {
-                    let ack = select_mark_deferred_tx(
-                        tx,
-                        &row.message_id,
-                        "provider_consumer_released",
-                        now,
-                        deadline,
-                        limits,
-                    )?
-                    .materialize(limits)?
-                    .execute()?;
-                    ensure!(
-                        ack.actual_result_ids == BTreeSet::from([row.result_identity.clone()]),
-                        "provider Result recheck changed identity"
-                    );
-                    changed.extend(ack.actual_result_ids);
-                }
-                Release::Settle(d) => {
-                    if *disposition.get_or_insert(d) == d {
-                        eligible += 1;
-                    }
-                }
+                Release::Keep => continue,
+                Release::Recheck => unanimous = false,
+                Release::Settle(d) => unanimous &= *disposition.get_or_insert(d) == d,
             }
+            released.push(row);
         }
-        let settled = disposition.filter(|_| eligible == rows.len());
+        let settled = disposition.filter(|_| unanimous && released.len() == rows.len());
         if let Some(d) = settled {
             let ack =
                 prepare_settle_activation_tx(tx, agent, &activation, d, now, limits)?.execute()?;
@@ -281,6 +259,29 @@ pub(crate) fn release_tx(
                 "provider Result batch changed"
             );
             changed.extend(ack.actual_result_ids);
+        } else {
+            // Settlement is activation-wide, but each released identity needs
+            // a deadline even when a sibling prevents its terminal write.
+            for row in released {
+                let deadline = row.last_recovery_admitted_at.map_or(now, |at| {
+                    now.max(at + recovery_budget::recheck_delay(row.recovery_attempts))
+                });
+                let ack = select_mark_deferred_tx(
+                    tx,
+                    &row.message_id,
+                    "provider_consumer_released",
+                    now,
+                    deadline,
+                    limits,
+                )?
+                .materialize(limits)?
+                .execute()?;
+                ensure!(
+                    ack.actual_result_ids == BTreeSet::from([row.result_identity.clone()]),
+                    "provider Result recheck changed identity"
+                );
+                changed.extend(ack.actual_result_ids);
+            }
         }
         if !changed.is_empty() {
             audits.push(AuditEvent::legacy(

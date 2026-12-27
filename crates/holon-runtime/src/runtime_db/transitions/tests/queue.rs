@@ -139,52 +139,14 @@ fn failed_result_consumer_with_reentry(
     parent.terminal = turn.terminal.clone();
     parent.terminal.as_mut().unwrap().kind = TurnTerminalKind::Completed;
     db.turn_records().upsert(&parent)?;
-    let mut result = message("result");
-    result.kind = crate::types::MessageKind::TaskResult;
-    result.origin = crate::types::MessageOrigin::Task {
-        task_id: "task-execution".into(),
-    };
-    result.authority_class = AuthorityClass::RuntimeInstruction;
-    result.task_id = Some("task-execution".into());
-    result.admission_context = Some(crate::types::AdmissionContext::RuntimeOwned);
-    result.delivery_surface = Some(crate::types::MessageDeliverySurface::TaskRejoin);
-    let mut completed = task("task-execution", TaskStatus::Completed);
-    completed.work_item_id = None;
-    completed.parent_message_id = Some(result.id.clone());
-    completed.detail = Some(serde_json::json!({
-        "rejoin_obligation_id": completed.id,
-        "rejoin_generation": 1,
-        "parent_turn_id": "turn-parent",
-        "terminal_reentry": terminal_reentry,
-    }));
-    db.evidence().append_message(&result)?;
-    use crate::runtime::resident_task::{TaskCaptureRequest, TaskFamily, TaskKey};
-    use crate::runtime_db::{repositories, task_result_settlement as results, task_snapshot};
-    let pending =
-        results::TaskResultSettlementRecord::pending(&completed, &result, source.created_at)?
-            .unwrap();
-    let keys = std::collections::BTreeSet::from([
-        TaskKey::new(TaskFamily::Task, &completed.id),
-        TaskKey::new(TaskFamily::ResultSettlement, &pending.result_identity),
-    ]);
-    let state = db.agent_states().latest(&source.agent_id)?;
-    db.transaction(|tx| {
-        // A prepared Queue observes only rows published in its own incarnation.
-        let proof = scope.map(|scope| task_snapshot::prepare_task_write_tx(tx, scope, &keys)).transpose()?;
-        repositories::upsert_task_tx(tx, &completed)?;
-        results::upsert_pending_tx(tx, &pending)?;
-        tx.execute("UPDATE task_result_settlements SET state='caller_admitted',activation_id='attempt-execution',admitted_at=?1,next_recheck_at=NULL,payload_json=json_set(payload_json,'$.state','caller_admitted','$.activation_id','attempt-execution','$.admitted_at',?1,'$.next_recheck_at',NULL) WHERE message_id='result'", [source.created_at.to_rfc3339()])?;
-        if let Some(proof) = proof {
-            task_snapshot::register_task_writes_tx(tx, &proof, &keys, state.as_ref().unwrap(), &task_snapshot::TaskDomainLoadRequest {
-                recovery_at: None,
-                query: Default::default(),
-                capture: TaskCaptureRequest::current(),
-                record_limit: 4096,
-                byte_limit: 4 * 1024 * 1024,
-            })?;
-        }
-        Ok(())
-    })?;
+    admit_failed_consumer_result(
+        db,
+        &source,
+        "result",
+        "task-execution",
+        terminal_reentry,
+        scope,
+    )?;
     let mut admission = execution_admission(&source.id, "attempt-execution", "unused");
     let ExecutionProtocolCommand::Admit(grant) = admission.commands.remove(0) else {
         unreachable!()
@@ -212,6 +174,62 @@ fn failed_result_consumer_with_reentry(
         })],
     };
     Ok((command, execution))
+}
+
+fn admit_failed_consumer_result(
+    db: &RuntimeDb,
+    source: &MessageEnvelope,
+    message_id: &str,
+    task_id: &str,
+    terminal_reentry: bool,
+    scope: Option<&InputEvidenceScope>,
+) -> Result<()> {
+    let mut result = message(message_id);
+    result.kind = crate::types::MessageKind::TaskResult;
+    result.origin = crate::types::MessageOrigin::Task {
+        task_id: task_id.into(),
+    };
+    result.authority_class = AuthorityClass::RuntimeInstruction;
+    result.task_id = Some(task_id.into());
+    result.admission_context = Some(crate::types::AdmissionContext::RuntimeOwned);
+    result.delivery_surface = Some(crate::types::MessageDeliverySurface::TaskRejoin);
+    let mut completed = task(task_id, TaskStatus::Completed);
+    completed.work_item_id = None;
+    completed.parent_message_id = Some(result.id.clone());
+    completed.detail = Some(serde_json::json!({
+        "rejoin_obligation_id": completed.id,
+        "rejoin_generation": 1,
+        "parent_turn_id": "turn-parent",
+        "terminal_reentry": terminal_reentry,
+    }));
+    db.evidence().append_message(&result)?;
+    use crate::runtime::resident_task::{TaskCaptureRequest, TaskFamily, TaskKey};
+    use crate::runtime_db::{repositories, task_result_settlement as results, task_snapshot};
+    let pending =
+        results::TaskResultSettlementRecord::pending(&completed, &result, source.created_at)?
+            .unwrap();
+    let keys = std::collections::BTreeSet::from([
+        TaskKey::new(TaskFamily::Task, &completed.id),
+        TaskKey::new(TaskFamily::ResultSettlement, &pending.result_identity),
+    ]);
+    let state = db.agent_states().latest(&source.agent_id)?;
+    db.transaction(|tx| {
+        // A prepared Queue observes only rows published in its own incarnation.
+        let proof = scope.map(|scope| task_snapshot::prepare_task_write_tx(tx, scope, &keys)).transpose()?;
+        repositories::upsert_task_tx(tx, &completed)?;
+        results::upsert_pending_tx(tx, &pending)?;
+        tx.execute("UPDATE task_result_settlements SET state='caller_admitted',activation_id='attempt-execution',admitted_at=?1,next_recheck_at=NULL,payload_json=json_set(payload_json,'$.state','caller_admitted','$.activation_id','attempt-execution','$.admitted_at',?1,'$.next_recheck_at',NULL) WHERE message_id=?2", params![source.created_at.to_rfc3339(), message_id])?;
+        if let Some(proof) = proof {
+            task_snapshot::register_task_writes_tx(tx, &proof, &keys, state.as_ref().unwrap(), &task_snapshot::TaskDomainLoadRequest {
+                recovery_at: None,
+                query: Default::default(),
+                capture: TaskCaptureRequest::current(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            })?;
+        }
+        Ok(())
+    })
 }
 
 fn suppress_successor(db: &RuntimeDb) -> Result<()> {
@@ -402,6 +420,53 @@ fn provider_recovery_release_returns_independent_reentry_to_due_results() -> Res
 }
 
 #[test]
+fn provider_recovery_release_rechecks_unsettled_members_of_mixed_activation() -> Result<()> {
+    use crate::runtime_db::TaskResultSettlementDisposition::InvalidOrStale;
+    let (_dir, db) = runtime_db()?;
+    let (mut command, execution) = failed_result_consumer(&db)?;
+    let turn = command.turn_record.as_mut().unwrap();
+    let batch = turn.idle_input_batch.as_mut().unwrap();
+    let mut second = batch.items[1].clone();
+    second.message_id = "result-b".into();
+    second.source_ref = "message:result-b".into();
+    turn.input_message_ids.push(second.message_id.clone());
+    batch.items.push(second);
+    admit_failed_consumer_result(&db, &message("consumer"), "result-b", "task-b", true, None)?;
+
+    db.transitions()
+        .commit_queue_with_execution_protocol(&command, &execution)?;
+    let results = db.task_result_settlements();
+    let successor = &command.message_evidence[0];
+    let (mut drop, _) = provider_recovery_budget_commands(successor, "consumer", 10);
+    drop.operation = QueueOperation::Settle;
+    drop.message_evidence.clear();
+    let QueueMutation::Upsert(record) = &mut drop.mutation else {
+        unreachable!()
+    };
+    record.status = QueueEntryStatus::Dropped;
+    let now = record.updated_at;
+    assert!(results.due_deferred("agent-a", now, 8)?.is_empty());
+    db.transitions().commit_queue(&drop)?;
+
+    let due = results.due_deferred("agent-a", now, 8)?;
+    assert_eq!(due.len(), 2);
+    assert!(due.iter().all(|row| row.disposition.is_none()
+        && row.activation_id.as_deref() == Some("attempt-execution")));
+    // The scanner's message-scoped terminal write must not consume B's grant.
+    let a = due.iter().find(|row| row.message_id == "result").unwrap();
+    assert!(results.settle_owner_unavailable(&a.message_id, InvalidOrStale, now)?);
+    assert_eq!(
+        results.latest_for_message("result")?.unwrap().disposition,
+        Some(InvalidOrStale)
+    );
+    let remaining = results.due_deferred("agent-a", now, 8)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].message_id, "result-b");
+    assert_eq!(remaining[0].recovery_attempts, 0);
+    Ok(())
+}
+
+#[test]
 fn provider_recovery_release_protects_replay_waiter_and_changed_generation() -> Result<()> {
     for guard in ["replay", "waiter", "generation", "mixed"] {
         let (_dir, db) = runtime_db()?;
@@ -451,7 +516,14 @@ fn provider_recovery_release_protects_replay_waiter_and_changed_generation() -> 
             .latest_for_message("result")?
             .unwrap();
         assert_eq!(grant.disposition, None, "{guard}");
-        assert_eq!(grant.next_recheck_at, None, "{guard}");
+        if guard == "mixed" {
+            assert_eq!(
+                grant.next_recheck_at,
+                Some(queue_mutation_record(&command.mutation).updated_at)
+            );
+        } else {
+            assert_eq!(grant.next_recheck_at, None, "{guard}");
+        }
     }
     Ok(())
 }

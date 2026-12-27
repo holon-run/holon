@@ -101,8 +101,10 @@ the delay or reset the budget. Scanner rechecks are not admissions.
 When a provider chain releases its last consumer, Queue may settle an
 activation only if **every** remaining admission has the same proven terminal
 disposition. A terminal parent or missing deadline alone is insufficient.
-An independent Result continuation instead gets a durable recheck for that
-exact result identity, no earlier than its admission backoff. This neither
+If the batch cannot settle, each released identity gets a durable recheck
+no earlier than its admission backoff. This includes terminal candidates
+that the scanner can settle individually, not just independent Result
+continuations. Protected siblings retain their existing state. This neither
 spends nor resets an admission, changes the consuming waiter, nor grants a
 new provider successor. The Task write set and audit commit with Queue;
 the ordinary scanner revalidates delivery authority when the recheck is due.
