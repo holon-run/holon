@@ -211,7 +211,9 @@ holon (v0.61.0)
 │   │   ├── status  Show status and health for one MCP event subscription
 │   │   ├── doctor  Diagnose MCP event subscription health (read-only)
 │   │   └── remove  Remove an MCP event subscription
-│   └── subscribe  Open or idempotently resume an MCP event subscription (shorthand for sub add)
+│   ├── subscribe  Open or idempotently resume an MCP event subscription (shorthand for sub add)
+│   ├── follow     List a connector's follow templates or expand one into inbox subscriptions
+│   └── follow-pr  Follow a GitHub pull request by creating or resuming narrow PR subscriptions (requires connector access)
 ├── connector    Discover and invoke host-managed connector tools (alias: mcp)
 │   ├── list     List connector instances bound to an agent
 │   ├── tools    List exposed tools on a bound connector
@@ -1630,17 +1632,30 @@ holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] doctor [BINDING_ID]
 holon inbox sub [--agent ID] remove <BINDING_ID>
 holon inbox subscribe <EVENT_NAME> ...
+holon inbox follow <CONNECTOR> --list [--agent ID]
+holon inbox follow <CONNECTOR> <TEMPLATE> <TARGET> [--dry-run] [--agent ID]
 holon inbox follow-pr <OWNER/REPO#NUMBER> [--connector ID] [--agent ID]
 ```
 
 `holon inbox` reads an agent's persisted inbox ledger and manages dedicated
 inbox webhook bindings and MCP event subscriptions. `holon inbox status`
 aggregates inbox watermarks, available connector access, and active
-subscriptions in one view. `holon inbox follow-pr OWNER/REPO#NUMBER` requires
-connector access and creates or reuses only the two narrow per-PR subscriptions
-(`github.pr.activity` and `github.pr.checks_settled`), rolling back newly
-created subscriptions on partial failure and failing on configuration conflict.
-Omit `--agent <AGENT>` to
+subscriptions in one view. `holon inbox follow <CONNECTOR> --list` calls the
+connector's read-only `follow_list` tool and returns its follow catalog
+(`{version, templates}`); template names and target syntax are defined by the
+connector. With both `<TEMPLATE>` and `<TARGET>`, `holon inbox follow` calls
+`follow_expand` and applies the resulting v1 plan of 1–16 subscriptions on that
+connector. Holon validates the plan, requires event access for every feed, and
+rejects duplicate feeds; with `--dry-run` it prints the planned `create`,
+`resume`, or `reuse` actions without changing subscriptions. Applying the plan
+reuses compatible active subscriptions, resumes matching paused or degraded
+ones, and creates missing ones. Multiple existing matches for one feed, or
+incompatible settings on an active or degraded match, fail before any change;
+on partial failure, only subscriptions created by that call are rolled back.
+`holon inbox follow-pr OWNER/REPO#NUMBER` is the GitHub pull-request shorthand:
+it requires connector access and creates or reuses only the two narrow per-PR
+subscriptions (`github.pr.activity` and `github.pr.checks_settled`), with the
+same conflict and rollback behavior. Omit `--agent <AGENT>` to
 target the calling agent in agent subprocess mode (malformed `HOLON_CALLER_*`
 variables fail closed) or the configured default agent in operator mode. An
 explicit target takes precedence. Webhook management requires the target's

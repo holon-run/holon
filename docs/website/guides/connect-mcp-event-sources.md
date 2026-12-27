@@ -30,10 +30,11 @@ for external event sources and tools:
 - Access uses a two-layer model under `$HOLON_HOME/config.json`: canonical
   `connectors.access` grants connector-wide access per `(agent, connector)` to
   all tools and events declared by a connector instance, while event
-  subscriptions (`holon inbox sub` / `holon inbox follow-pr`) are managed
-  separately and decide which events actually feed an agent's inbox. Connector
-  access alone does not start event delivery. Event `allowed_arguments` values
-  are advisory metadata, not an authorization check.
+  subscriptions (`holon inbox sub`, `holon inbox follow`, and
+  `holon inbox follow-pr`) are managed separately and decide which events
+  actually feed an agent's inbox. Connector access alone does not start event
+  delivery. Event `allowed_arguments` values are advisory metadata, not an
+  authorization check.
 
 Holon does not bundle connector plugins inside the runtime binary; official MCP
 stdio packages are published in the connector catalog at
@@ -387,11 +388,11 @@ Holon uses a two-layer model:
 1. **Connector access (`connectors.access`)**: whether an agent may use a
    connector instance's declared tools and events. Access alone **never**
    starts event delivery.
-2. **Event subscriptions (`holon inbox sub` / `holon inbox follow-pr`)**:
-   which specific events, arguments, and delivery policies actively feed that
-   agent's inbox. Agents create, inspect, update, and remove their own
-   subscriptions on demand; ordinary PR creation, reviews, WorkItems, or
-   `WaitFor` do not create subscriptions automatically.
+2. **Event subscriptions (`holon inbox sub`, `holon inbox follow`, and
+   `holon inbox follow-pr`)**: which specific events, arguments, and delivery
+   policies actively feed that agent's inbox. Agents create, inspect, update,
+   and remove their own subscriptions on demand; ordinary PR creation, reviews,
+   WorkItems, or `WaitFor` do not create subscriptions automatically.
 
 Access and legacy migration rules:
 
@@ -440,10 +441,30 @@ connector access, and active subscriptions in one view.
 ## 4. Subscribe to events
 
 Open an MCP event subscription feeding the agent's inbox (supported for MCP
-connectors only). For following a single GitHub PR, use the high-level
-`holon inbox follow-pr` command, which requires connector access and creates or
-reuses only the two narrow per-PR feeds (`github.pr.activity` and
-`github.pr.checks_settled`):
+connectors only).
+
+Connectors can publish follow templates for common subscription patterns. List
+a connector's templates, preview an expansion, and apply it on that connector:
+
+```bash
+holon inbox follow team-events --list --agent main
+holon inbox follow team-events <TEMPLATE> <TARGET> --dry-run --agent main
+holon inbox follow team-events <TEMPLATE> <TARGET> --agent main
+```
+
+`--list` calls the connector's read-only `follow_list` tool and prints its
+template catalog. Expanding a template calls `follow_expand` and validates the
+returned plan of 1–16 same-connector subscriptions, including event access for
+every feed. Applying the plan reuses compatible active subscriptions, resumes
+matching paused or degraded ones, and creates missing ones; `--dry-run` reports
+the planned `create`, `resume`, or `reuse` actions without changing anything.
+Validation and conflict checks fail before any change, and a partial failure
+rolls back only subscriptions created by that call. Template names and target
+syntax are defined by the connector.
+
+For a single GitHub PR, the high-level `holon inbox follow-pr` command requires
+connector access and creates or reuses only the two narrow per-PR feeds
+(`github.pr.activity` and `github.pr.checks_settled`):
 
 ```bash
 holon inbox follow-pr owner/repo#42 --connector github-work --agent main

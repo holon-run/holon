@@ -109,7 +109,7 @@ holon agent create reviewer-acp \
 ```
 
 - `--harness-profile`、`--acp-role` 与 `--acp-model` 都要求同时指定 `--driver acp`。缺少 `--driver acp` 时，只要传入其中任一选项，CLI 就会以参数错误退出。
-- `acp` Agent 通过外部 harness 进程运行轮次（内置的 `antigravity` profile 会运行 `agy acp`）。
+- `acp` Agent 通过外部 harness 进程运行轮次。内置 harness profile 包括 `antigravity`（运行 `agy acp`）、`dsh`、`codex` 与 `claude-code`；其他 harness 可在 `runtime.acp.profiles` 下配置。
 - `--acp-model` 会在创建时保存一条 Agent 级 ACP 模型请求。是否接受该模型由 harness 决定；如果 harness 拒绝请求，该轮会失败，而不会静默回退到其他模型。
 - ACP Agent 不使用 Holon 顶层的 provider 模型路由。可通过 harness profile、`--acp-model` 或 Web GUI 的**模型**控件选择或更改其模型。
 

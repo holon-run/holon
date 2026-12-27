@@ -16,7 +16,7 @@ order: 108
 
 - MCP 服务器的入站事件直接落入目标 Agent 的持久化 inbox 账本，不需要额外部署 Webhook 桥接服务，也不会在每次轮询周期唤醒 Agent。
 - 按需工具调用由 runtime 宿主代为转发，Agent 可以拉取外部上下文或发送回复，但它的 shell 环境中不会出现原始 API token 或 OAuth 凭据。
-- 访问权限采用两层模型：`$HOLON_HOME/config.json` 中的规范配置 `connectors.access` 按 `(agent, connector)` 授予连接器级（connector-wide）访问权限，允许 Agent 使用该连接器实例声明的全部工具与事件；事件订阅（`holon inbox sub` / `holon inbox follow-pr`）则单独管理，决定哪些事件实际投递到 Agent 的 inbox。仅有访问权限**不会**自动开始事件投递。事件 `allowed_arguments` 只是提示性元数据，不参与准入判断。
+- 访问权限采用两层模型：`$HOLON_HOME/config.json` 中的规范配置 `connectors.access` 按 `(agent, connector)` 授予连接器级（connector-wide）访问权限，允许 Agent 使用该连接器实例声明的全部工具与事件；事件订阅（`holon inbox sub`、`holon inbox follow` 与 `holon inbox follow-pr`）则单独管理，决定哪些事件实际投递到 Agent 的 inbox。仅有访问权限**不会**自动开始事件投递。事件 `allowed_arguments` 只是提示性元数据，不参与准入判断。
 
 Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发布在连接器目录 `https://holon.run/connectors/` 中。事件名称、投递模式和工具名称均由你接入的 MCP 服务器定义。只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件订阅；OpenAPI、GraphQL 和 JSON-RPC 连接器仅提供工具，请参阅[将 HTTP API 接入为 Agent 工具](/zh-CN/guides/connect-http-connectors.md)。
 
@@ -204,7 +204,7 @@ holon config connector bind --agent main --connector team-events
 Holon 采用清晰的两层模型：
 
 1. **Connector access（`connectors.access`）**：Agent 是否可以使用某个连接器实例声明的工具和事件。仅有访问权限**不会**自动开始事件投递。
-2. **Event subscription（`holon inbox sub` / `holon inbox follow-pr`）**：Agent 当前实际跟踪哪些事件、参数和投递策略。Agent 在需要跟踪新仓库或 PR 时按需创建、检查、更新或移除自己的订阅；普通的 PR 创建、审阅、WorkItem 或 `WaitFor` 不会自动创建订阅。
+2. **Event subscription（`holon inbox sub` / `holon inbox follow` / `holon inbox follow-pr`）**：Agent 当前实际跟踪哪些事件、参数和投递策略。Agent 在需要跟踪新仓库或 PR 时按需创建、检查、更新或移除自己的订阅；普通的 PR 创建、审阅、WorkItem 或 `WaitFor` 不会自动创建订阅。
 
 访问权限与旧版配置迁移规则：
 
@@ -229,7 +229,19 @@ holon connector tools team-events --agent main
 
 ## 4. 订阅事件
 
-创建一条向目标 Agent inbox 投递事件的 MCP 事件订阅（仅支持 MCP 连接器）。如果只需要跟进单个 GitHub PR，推荐直接使用高层命令 `holon inbox follow-pr`（要求已有 connector access，只创建或复用精确的 `github.pr.activity` 与 `github.pr.checks_settled` 两条窄订阅）：
+创建一条向目标 Agent inbox 投递事件的 MCP 事件订阅（仅支持 MCP 连接器）。
+
+连接器可以发布 follow 模板，用来描述常见的多条订阅组合。可以列出某个连接器的模板、预览展开结果，并在该连接器上应用：
+
+```bash
+holon inbox follow team-events --list --agent main
+holon inbox follow team-events <TEMPLATE> <TARGET> --dry-run --agent main
+holon inbox follow team-events <TEMPLATE> <TARGET> --agent main
+```
+
+`--list` 调用连接器只读工具 `follow_list` 并输出模板目录。展开模板会调用 `follow_expand`，校验返回的 1–16 条同连接器订阅计划（包括每条 feed 的事件访问权限）。正式应用会复用兼容的活跃订阅、恢复匹配的暂停或降级订阅，并创建缺失项；`--dry-run` 只输出计划中的 `create`、`resume` 或 `reuse` 动作，不修改任何内容。校验与冲突检查会在任何变更前失败，部分失败时只回滚本次新建的订阅。模板名与目标格式由连接器定义。
+
+如果只需要跟进单个 GitHub PR，高层命令 `holon inbox follow-pr` 要求已有 connector access，只创建或复用精确的 `github.pr.activity` 与 `github.pr.checks_settled` 两条窄订阅：
 
 ```bash
 holon inbox follow-pr owner/repo#42 --connector github-work --agent main

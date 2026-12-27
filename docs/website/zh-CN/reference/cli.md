@@ -206,7 +206,9 @@ holon (v0.61.0)
 │   │   ├── status  显示单条 MCP 事件订阅的状态与健康信息
 │   │   ├── doctor  只读诊断 MCP 事件订阅的健康状况
 │   │   └── remove  移除一条 MCP 事件订阅
-│   └── subscribe 开启或幂等恢复一条 MCP 事件订阅（`sub add` 的快捷写法）
+│   ├── subscribe 开启或幂等恢复一条 MCP 事件订阅（`sub add` 的快捷写法）
+│   ├── follow    列出连接器的 follow 模板或将其展开为 inbox 订阅
+│   └── follow-pr 创建或恢复单 PR 窄订阅以跟进 GitHub pull request（需要 connector access）
 ├── connector    发现并调用由宿主托管的连接器工具（别名：mcp）
 │   ├── list     列出绑定到 Agent 的连接器实例
 │   ├── tools    列出已绑定连接器上暴露的工具
@@ -1368,11 +1370,18 @@ holon inbox sub [--agent ID] status <BINDING_ID>
 holon inbox sub [--agent ID] doctor [BINDING_ID]
 holon inbox sub [--agent ID] remove <BINDING_ID>
 holon inbox subscribe <EVENT_NAME> ...
+holon inbox follow <CONNECTOR> --list [--agent ID]
+holon inbox follow <CONNECTOR> <TEMPLATE> <TARGET> [--dry-run] [--agent ID]
 holon inbox follow-pr <OWNER/REPO#NUMBER> [--connector ID] [--agent ID]
 ```
 
 `holon inbox` 用于读取 Agent 的持久化收件箱账本，并管理专用收件箱 Webhook 绑定与 MCP 事件订阅。
-`holon inbox status` 会聚合展示收件箱水位、可用 connector access 与活跃订阅。`holon inbox follow-pr OWNER/REPO#NUMBER` 要求目标 Agent 已有 connector access，仅创建或复用精确的 `github.pr.activity` 与 `github.pr.checks_settled` 两条窄订阅；配置冲突时报错，部分失败时回滚本次新建项。
+`holon inbox status` 会聚合展示收件箱水位、可用 connector access 与活跃订阅。
+
+`holon inbox follow <CONNECTOR> --list` 调用连接器只读工具 `follow_list`，返回其 follow 模板目录（`{version, templates}`）；模板名与目标格式由连接器定义。同时传入 `<TEMPLATE>` 与 `<TARGET>` 时，`holon inbox follow` 调用 `follow_expand`，并在该连接器上应用返回的 v1 计划（1–16 条订阅）。Holon 会校验计划、要求每条 feed 都有事件访问权限并拒绝重复 feed；使用 `--dry-run` 时只打印计划中的 `create`、`resume` 或 `reuse` 动作，不修改订阅。正式执行会复用兼容的活跃订阅、恢复匹配的暂停或降级订阅，并创建缺失项。同一 feed 存在多条匹配，或活跃/降级订阅的设置不兼容时，会在任何变更前失败；部分失败时只回滚本次新建的订阅。
+
+`holon inbox follow-pr OWNER/REPO#NUMBER` 是 GitHub PR 的快捷命令：要求目标 Agent 已有 connector access，仅创建或复用精确的 `github.pr.activity` 与 `github.pr.checks_settled` 两条窄订阅，冲突与回滚行为同上。
+
 省略 `--agent <AGENT>` 时，Agent 子进程模式默认作用于调用方自身（格式异常的
 `HOLON_CALLER_*` 环境变量会按 fail-closed 拒绝），操作者模式默认作用于已配置的默认
 Agent。显式目标优先；`webhook` 子命令要求目标 Agent 具备
