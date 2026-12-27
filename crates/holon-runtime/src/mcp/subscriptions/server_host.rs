@@ -26,6 +26,7 @@
 //! - Exclusive single-consumer event sources (`source_host.rs`, `#5554`).
 //! - Raw stdio framing or second-layer MCP multiplexing (owned by `uxc-mcp`).
 
+mod cursor_expiry;
 pub mod keys;
 pub mod uxc_adapter;
 
@@ -990,6 +991,7 @@ impl InstanceLiveness {
 /// persisted config, credential revision (under `CredentialStoreLock`),
 /// effective grants, resolved version, and execution environment atomically
 /// before writing to `inbox.db`.
+#[derive(Clone)]
 pub(crate) struct StreamFence {
     pub(crate) cancel: CancellationToken,
     pub(crate) config: Value,
@@ -1662,6 +1664,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
     let server_host = host.inner.mcp_host.server_host.clone();
     let tuning = server_host.tuning();
     let mut outer_backoff = tuning.initial_restart_backoff;
+    // A single /active or heartbeat is not evidence that epoch churn has stopped.
+    let mut expiry_backoff = tuning.initial_restart_backoff;
     let mut was_ever_active = false;
     let mut saw_replay_cursor = false;
     let mut pending_non_replayable_gap = false;
@@ -2163,6 +2167,30 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 stream_params.cursor = current.remote_checkpoint.clone();
             }
 
+            let make_fence = || StreamFence {
+                cancel: cancel.clone(),
+                config: current.spec.config.clone(),
+                owner_agent_id: owner_agent_id.clone(),
+                connector_id: sub_cfg.connector_id.clone(),
+                instance_key: lease.key().clone(),
+                conn_epoch: connected.conn_epoch,
+                liveness: lease.liveness(),
+                exclusive_source: is_admitted_exclusive_push,
+                exclusive_fence: exclusive_lease.as_ref().map(|g| g.fence()),
+                isolation_context: tuning.isolation_context.clone(),
+            };
+
+            let mut expiry = cursor_expiry::Expiry {
+                host: &host,
+                tuning: &tuning,
+                binding_id: &binding_id,
+                generation,
+                subscription: &sub_cfg,
+                fence: make_fence(),
+                checkpoint: current.remote_checkpoint.clone(),
+            };
+            let resumed = stream_params.cursor.is_some();
+            let mut active_since = None;
             let open_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -2210,26 +2238,21 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     lease.report_connection_lost(connected.conn_epoch, &summary, kind);
                     continue 'instance_loop;
                 }
-                Err(EventTransportError::CursorExpired {
-                    summary,
-                    termination: _,
+                Err(EventTransportError::CursorExpired { termination, .. })
+                | Err(EventTransportError::StreamRejected {
+                    termination:
+                        termination @ Some(StructuredStreamTermination {
+                            code: StructuredStreamErrorCode::CursorExpired,
+                            ..
+                        }),
+                    ..
                 }) => {
-                    // Never retry an expired cursor and never clear old
-                    // progress before persisting a sanitized gap. If gap
-                    // persistence fails, record degraded health and retry
-                    // persisting the gap with backoff instead of swallowing.
-                    persist_cursor_expired_gap_until_saved(
-                        &host,
-                        &tuning,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &summary,
-                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                        sub_cfg.expires_at,
-                        &cancel,
-                    )
-                    .await;
+                    if expiry
+                        .recover(termination.as_ref(), resumed, &mut expiry_backoff)
+                        .await
+                    {
+                        continue 'instance_loop;
+                    }
                     break 'instance_loop HostLoopAction::Stop;
                 }
                 Err(EventTransportError::StreamRejected {
@@ -2244,27 +2267,9 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     let is_invalid_cursor = termination
                         .as_ref()
                         .is_some_and(|t| t.code == StructuredStreamErrorCode::InvalidCursor);
-                    let is_cursor_expired = termination
-                        .as_ref()
-                        .is_some_and(|t| t.code == StructuredStreamErrorCode::CursorExpired);
                     let is_host_scope = termination
                         .as_ref()
                         .is_some_and(|t| t.scope == Some(StructuredStreamErrorScope::Host));
-                    if is_cursor_expired {
-                        persist_cursor_expired_gap_until_saved(
-                            &host,
-                            &tuning,
-                            &owner_agent_id,
-                            &binding_id,
-                            generation,
-                            &summary,
-                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                            sub_cfg.expires_at,
-                            &cancel,
-                        )
-                        .await;
-                        break 'instance_loop HostLoopAction::Stop;
-                    }
                     record_health_degraded(
                         &host,
                         &owner_agent_id,
@@ -2316,19 +2321,6 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 tuning.auth_recheck_interval,
             );
             recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-            let make_fence = || StreamFence {
-                cancel: cancel.clone(),
-                config: current.spec.config.clone(),
-                owner_agent_id: owner_agent_id.clone(),
-                connector_id: sub_cfg.connector_id.clone(),
-                instance_key: lease.key().clone(),
-                conn_epoch: connected.conn_epoch,
-                liveness: lease.liveness(),
-                exclusive_source: is_admitted_exclusive_push,
-                exclusive_fence: exclusive_lease.as_ref().map(|g| g.fence()),
-                isolation_context: tuning.isolation_context.clone(),
-            };
 
             let stream_outcome = 'messages: loop {
                 if pump_state.overflowed.load(Ordering::Acquire) {
@@ -2404,7 +2396,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                             &transport_kind,
                             &[],
                             McpBatchProgress::Stream {
-                                checkpoint: cursor,
+                                checkpoint: cursor.clone(),
                                 gap_detected: gap,
                                 activate_opening: true,
                                 fence: Some(make_fence()),
@@ -2415,6 +2407,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                             Ok(_) => {
                                 was_ever_active = true;
                                 pending_non_replayable_gap = false;
+                                expiry.checkpoint = cursor.or(expiry.checkpoint);
+                                active_since = Some(tokio::time::Instant::now());
                                 reestablish_baseline = false;
                                 stream_backoff = tuning.initial_restart_backoff;
                                 lease.mark_epoch_healthy(connected.conn_epoch);
@@ -2431,6 +2425,16 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         }
                     }
                     Some(EventStreamMessage::Event(item)) => {
+                        if active_since.is_none()
+                            && (reestablish_baseline
+                                || (!resumed
+                                    && expiry
+                                        .fence
+                                        .exclusive_source
+                                        .is_some_and(ExclusivePushSourceKind::is_live_only)))
+                        {
+                            break 'messages StreamLoopOutcome::RetryStream;
+                        }
                         if let Some(hook) = &tuning.delivery_hook {
                             match hook.before_commit(&binding_id, &item).await {
                                 StreamHookDecision::Proceed => {}
@@ -2459,7 +2463,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                             &transport_kind,
                             &[item],
                             McpBatchProgress::Stream {
-                                checkpoint: cursor,
+                                checkpoint: cursor.clone(),
                                 gap_detected: gap,
                                 activate_opening: !was_ever_active,
                                 fence: Some(make_fence()),
@@ -2472,6 +2476,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 pending_non_replayable_gap = false;
                                 stream_backoff = tuning.initial_restart_backoff;
                                 lease.mark_epoch_healthy(connected.conn_epoch);
+                                expiry.checkpoint = cursor.or(expiry.checkpoint);
+                                expiry_backoff = tuning.initial_restart_backoff;
                                 if outcome.inserted > 0 {
                                     host.notify_inbox_wake();
                                 }
@@ -2500,7 +2506,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         }
                     }
                     Some(EventStreamMessage::Heartbeat { cursor }) => {
-                        if was_ever_active {
+                        if active_since.is_some() {
                             if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
                                 saw_replay_cursor = true;
                                 match commit_mcp_items(
@@ -2512,7 +2518,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                     &transport_kind,
                                     &[],
                                     McpBatchProgress::Stream {
-                                        checkpoint: Some(cursor),
+                                        checkpoint: Some(cursor.clone()),
                                         gap_detected: None,
                                         activate_opening: false,
                                         fence: Some(make_fence()),
@@ -2521,6 +2527,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 .await
                                 {
                                     Ok(_) => {
+                                        expiry.checkpoint = Some(cursor);
                                         stream_backoff = tuning.initial_restart_backoff;
                                     }
                                     Err(CommitError::StopWorker) => {
@@ -2706,18 +2713,21 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         .as_ref()
                         .is_some_and(|t| t.scope == Some(StructuredStreamErrorScope::Host));
                     if is_cursor_expired {
-                        persist_cursor_expired_gap_until_saved(
-                            &host,
-                            &tuning,
-                            &owner_agent_id,
-                            &binding_id,
-                            generation,
-                            &summary,
-                            kind.or(Some(McpSubscriptionFailureKind::InvalidConfiguration)),
-                            sub_cfg.expires_at,
-                            &cancel,
-                        )
-                        .await;
+                        if active_since.is_some_and(|start: tokio::time::Instant| {
+                            start.elapsed() >= tuning.max_restart_backoff
+                        }) {
+                            expiry_backoff = tuning.initial_restart_backoff;
+                        }
+                        if expiry
+                            .recover(
+                                termination.as_ref(),
+                                resumed || active_since.is_some(),
+                                &mut expiry_backoff,
+                            )
+                            .await
+                        {
+                            continue 'instance_loop;
+                        }
                         break 'instance_loop HostLoopAction::Stop;
                     }
                     record_health_degraded(
@@ -2837,82 +2847,6 @@ async fn persist_stream_gap(
     persist_binding_gap(host, owner_agent_id, binding_id, generation, summary, kind)
         .await
         .map_err(|_| ())
-}
-
-/// Durably persist a `CURSOR_EXPIRED` gap without ever retrying the expired
-/// cursor or clearing old progress. If persistence fails transiently, record
-/// degraded diagnostic health (never leaving the binding `Active` with no
-/// error) and retry persisting the gap with bounded backoff until saved or
-/// cancelled.
-#[allow(clippy::too_many_arguments)]
-async fn persist_cursor_expired_gap_until_saved(
-    host: &RuntimeHost,
-    tuning: &ServerHostTuning,
-    owner_agent_id: &str,
-    binding_id: &str,
-    generation: u64,
-    summary: &str,
-    kind: Option<McpSubscriptionFailureKind>,
-    expires_at: Option<DateTime<Utc>>,
-    cancel: &CancellationToken,
-) {
-    let mut backoff = tuning.initial_restart_backoff;
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        if expires_at.is_some_and(|exp| Utc::now() >= exp) {
-            retire_subscription(
-                host,
-                owner_agent_id,
-                binding_id,
-                generation,
-                Some(BindingStopReason::Expired),
-                None,
-            )
-            .await;
-            return;
-        }
-        if persist_stream_gap(
-            host,
-            tuning,
-            owner_agent_id,
-            binding_id,
-            generation,
-            summary,
-            kind,
-        )
-        .await
-        .is_ok()
-        {
-            return;
-        }
-        record_health_degraded(
-            host,
-            owner_agent_id,
-            binding_id,
-            generation,
-            "failed to persist cursor_expired gap; preserving old cursor until gap is durably recorded",
-            kind,
-        )
-        .await;
-        if sleep_or_cancel(backoff, expires_at, cancel).await {
-            return;
-        }
-        if expires_at.is_some_and(|exp| Utc::now() >= exp) {
-            retire_subscription(
-                host,
-                owner_agent_id,
-                binding_id,
-                generation,
-                Some(BindingStopReason::Expired),
-                None,
-            )
-            .await;
-            return;
-        }
-        backoff = (backoff * 2).min(tuning.max_restart_backoff);
-    }
 }
 
 enum HostLoopAction {

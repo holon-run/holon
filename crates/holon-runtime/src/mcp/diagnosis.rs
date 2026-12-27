@@ -97,6 +97,7 @@ pub(super) fn summarize(
         },
         (_, BindingStatus::Opening, _) => Reason::Opening,
         (_, BindingStatus::Degraded, _) => match row.failure_kind {
+            Some(Failure::CursorExpired | Failure::CursorExpiredStopped) => Reason::CursorExpired,
             Some(Failure::InvalidConfiguration) => Reason::InvalidConfiguration,
             Some(Failure::CredentialsUnavailable) => Reason::CredentialsUnavailable,
             Some(Failure::TemporaryNetworkFailure) => Reason::TemporaryNetworkFailure,
@@ -123,7 +124,18 @@ pub(super) fn summarize(
     };
 
     let mut diagnosis = guidance(reason, row.status);
-    if target_backpressure && row.status == BindingStatus::Degraded {
+    if reason == Reason::CursorExpired {
+        if row.failure_kind == Some(Failure::CursorExpired) {
+            diagnosis.automatic_recovery = Recovery::Possible;
+            diagnosis
+                .next_step
+                .insert_str(0, "The worker can open a fresh live baseline. ");
+        } else {
+            diagnosis
+                .next_step
+                .insert_str(0, "Automatic baseline recovery stopped. ");
+        }
+    } else if target_backpressure && row.status == BindingStatus::Degraded {
         diagnosis.automatic_recovery = Recovery::Possible;
         diagnosis.next_step = "This subscription's inbox quota is full; pending deliveries are queued in order and will resume automatically after unread entries are acknowledged.".into();
         diagnosis.rebuild_guidance = None;
@@ -140,6 +152,10 @@ pub(super) fn summarize(
         diagnosis.rebuild_guidance = Some(REBUILD.into());
     }
 
+    if reason == Reason::Healthy && gap_detected {
+        diagnosis.next_step = "Collection is healthy. A previous gap remains; check the upstream source for missed events.".into();
+    }
+
     McpSubscriptionDiagnosticItem {
         binding_id: row.binding_id,
         status: row.status,
@@ -154,6 +170,11 @@ pub(super) fn summarize(
 fn guidance(reason: Reason, status: BindingStatus) -> McpSubscriptionDiagnosis {
     let (recovery, next, rebuild) = match reason {
         Reason::Healthy => (Recovery::NotNeeded, "No action needed.", false),
+        Reason::CursorExpired => (
+            Recovery::NotPossible,
+            "The stream cursor expired. Events in the gap may be missing; check upstream. Repeating sub add with the same arguments is idempotent. Assess the impact on history before any manual rebuild.",
+            false,
+        ),
         Reason::Opening => (Recovery::Possible, "Wait for the existing worker to open the subscription, then check status again.", false),
         Reason::RetiredOnTerminal => (
             Recovery::NotNeeded,

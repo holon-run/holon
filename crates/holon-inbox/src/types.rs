@@ -234,6 +234,9 @@ sql_enum!(NotifyPolicy { Coalesced => "coalesced", Quiet => "quiet" });
 /// unclassified failures have no evidence; `last_error` is not a fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpSubscriptionFailureKind {
+    CursorExpired,
+    /// Same diagnosis, but the worker cannot establish a fresh baseline.
+    CursorExpiredStopped,
     InvalidConfiguration,
     CredentialsUnavailable,
     TemporaryNetworkFailure,
@@ -243,6 +246,8 @@ pub enum McpSubscriptionFailureKind {
 impl McpSubscriptionFailureKind {
     pub(crate) fn sql(self) -> &'static str {
         match self {
+            Self::CursorExpired => "cursor_expired",
+            Self::CursorExpiredStopped => "cursor_expired_stopped",
             Self::InvalidConfiguration => "invalid_configuration",
             Self::CredentialsUnavailable => "credentials_unavailable",
             Self::TemporaryNetworkFailure => "temporary_network_failure",
@@ -252,6 +257,8 @@ impl McpSubscriptionFailureKind {
 
     pub(crate) fn from_sql(value: &str) -> Option<Self> {
         match value {
+            "cursor_expired" => Some(Self::CursorExpired),
+            "cursor_expired_stopped" => Some(Self::CursorExpiredStopped),
             "invalid_configuration" => Some(Self::InvalidConfiguration),
             "credentials_unavailable" => Some(Self::CredentialsUnavailable),
             "temporary_network_failure" => Some(Self::TemporaryNetworkFailure),

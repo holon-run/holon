@@ -14,6 +14,7 @@ use super::{
     ServerHostTuning, ServerInstanceKey, ServerInstanceSpec, StreamReadError,
     StructuredStreamErrorCode, StructuredStreamErrorScope,
 };
+
 use crate::mcp::{
     subscriptions::{
         exclusive_lease::ExclusiveCollectorCoordinator, source_host::ExclusiveHostKey,
@@ -39,6 +40,215 @@ use uxc_mcp::{
     EventStreamMessage, ListEventsParams, ListEventsResult, PollEventsParams, PollEventsResult,
     StreamEventsParams,
 };
+
+#[tokio::test]
+async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection() {
+    use super::tests::{entry_count, persist_fixture};
+    use crate::mcp::{McpSubscriptionReasonCode as Reason, McpSubscriptionRecovery as Recovery};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+
+    const EVENT: &str = "feishu.mentions";
+    const WAIT: Duration = Duration::from_secs(8);
+    let app = Router::new()
+        .route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(|| async {
+                Json(json!({"code":0,"tenant_access_token":"test-token","expire":7200}))
+            }),
+        )
+        .route(
+            "/open-apis/bot/v3/info",
+            get(|| async { Json(json!({"code":0,"bot":{"open_id":"ou_verified_bot_001"}})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = TempDir::new().unwrap();
+    let mut connectors = push_test_connectors("fs", EVENT);
+    connectors["instances"]["fs"]["program"] = json!("agentinbox-feishu-mcp");
+    connectors["instances"]["fs"]["env"] = json!({
+        "FEISHU_APP_ID":"cli_test", "FEISHU_APP_SECRET":"test-secret",
+        "FEISHU_API_BASE":format!("http://{addr}/open-apis")
+    });
+    write_config(tmp.path(), connectors);
+    let host = build_host(tmp.path());
+    let state = FakeServerState::new(vec![descriptor(EVENT, &["push"], None)]);
+    let hook = Arc::new(FailingGapHook {
+        should_fail: AtomicBool::new(true),
+        attempts: AtomicUsize::new(0),
+    });
+    let mut tuning = fast_tuning(8);
+    tuning.initial_restart_backoff = Duration::from_millis(100);
+    tuning.max_restart_backoff = Duration::from_millis(400);
+    tuning.gap_persist_hook = Some(hook.clone());
+    host.inner
+        .mcp_host
+        .server_host
+        .configure_for_test(FakeMultiplexedFactory::new(state.clone()), tuning);
+    let config = PersistedMcpSubscriptionConfig {
+        connector_id: "fs".into(),
+        event_name: EVENT.into(),
+        arguments: Map::new(),
+        delivery_mode: "push".into(),
+        retire_on_terminal: false,
+        expires_at: None,
+        filters: None,
+        exclusive: Some(PersistedExclusiveSubscriptionMetadata {
+            exclusive_host_key: format!(
+                "host:v1:feishu-mcp:127.0.0.1%3A{}:feishu_app:cli_test",
+                addr.port()
+            ),
+            stream_key: "push:v1:feishu-mcp:test".into(),
+            trusted_provider_id: "feishu-mcp".into(),
+            recovery_mode: "live_only".into(),
+            intake_scope_digest: "sha256:test".into(),
+            collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: None,
+            pre_migration_stream_key: None,
+        }),
+    };
+    let id = holon_inbox::mcp_subscription_binding_id("default", "fs", EVENT, "{}");
+    let binding = persist_fixture(&host, "default", id.clone(), &config, Some("old-secret")).await;
+    let spawn = |cancel| {
+        tokio::spawn(super::run_hosted_stream_worker(
+            host.clone(),
+            "default".into(),
+            id.clone(),
+            binding.generation,
+            config.clone(),
+            cancel,
+        ))
+    };
+    let data =
+        json!({"code":"CURSOR_EXPIRED","scope":"stream","retryable":false,"raw":"test-secret"});
+    let reject = || EventTransportError::CursorExpired {
+        summary: "test-secret".into(),
+        termination: parse_structured_termination(Some(-32000), Some(&data), None),
+    };
+    let doctor = || async {
+        let rows = host
+            .mcp_subscription_diagnostics("default", Some(&id))
+            .await
+            .unwrap();
+        assert!(!serde_json::to_string(&rows).unwrap().contains("secret"));
+        rows.into_iter().next().unwrap().diagnosis
+    };
+    let active = |sid, cursor: &str| {
+        send_frame(
+            &state,
+            sid,
+            FakeStreamFrame::Msg(EventStreamMessage::Active {
+                cursor: Some(cursor.into()),
+                truncated: false,
+                heartbeat_ms: Some(1000),
+            }),
+        )
+    };
+    let opened = |n: usize| {
+        let state = state.clone();
+        async move {
+            wait_until_async(WAIT, || async {
+                state.lock().unwrap().opened_streams.len() == n
+            })
+            .await;
+            let sid = state.lock().unwrap().opened_streams[n - 1].stream_id;
+            sid
+        }
+    };
+    state.lock().unwrap().next_open_errors.push_back(reject());
+    let cancel = CancellationToken::new();
+    let worker = spawn(cancel.clone());
+    wait_until_async(WAIT, || async {
+        hook.attempts.load(Ordering::SeqCst) >= 2 || worker.is_finished()
+    })
+    .await;
+    let before = get_binding(&host, "default", &id).await;
+    assert_eq!(before.remote_checkpoint.as_deref(), Some("old-secret"));
+    assert!(!before.gap_detected);
+    assert_eq!(
+        state.lock().unwrap().attempted_cursors,
+        [Some("old-secret".into())],
+        "{:?}",
+        before.last_error
+    );
+    hook.should_fail.store(false, Ordering::SeqCst);
+    let sid = opened(1usize).await;
+    let after = get_binding(&host, "default", &id).await;
+    assert!(after.gap_detected && after.remote_checkpoint.is_none());
+    assert_eq!(after.spec.status, BindingStatus::Degraded);
+    let diagnosis = doctor().await;
+    assert_eq!(diagnosis.reason_code, Reason::CursorExpired);
+    assert_eq!(diagnosis.automatic_recovery, Recovery::Possible);
+    assert!(!after.last_error.unwrap().contains("secret"));
+    active(sid, "new");
+    send_frame(
+        &state,
+        sid,
+        FakeStreamFrame::Msg(EventStreamMessage::Event(make_event(
+            "e1",
+            EVENT,
+            Some("next"),
+        ))),
+    );
+    wait_until_async(WAIT, || async {
+        entry_count(&host, "default", &id).await == 1
+    })
+    .await;
+    let recovered = get_binding(&host, "default", &id).await;
+    assert!(recovered.gap_detected && recovered.last_error.is_none());
+    assert_eq!(recovered.generation, binding.generation);
+    assert_eq!(doctor().await.reason_code, Reason::Healthy);
+    assert!(doctor().await.next_step.contains("gap"));
+    cancel.cancel();
+    worker.await.unwrap();
+
+    // A historical gap never suppresses a valid resume. Expire the new
+    // cursor online, then lose the worker before /active on its replacement.
+    let cancel = CancellationToken::new();
+    let worker = spawn(cancel.clone());
+    let mut sid = opened(2).await;
+    // A flapping stream that reaches /active but commits no events must
+    // not reset the expiry backoff on every successful handshake.
+    for (n, delay_ms) in [(3, 100), (4, 200), (5, 400)] {
+        let started = Instant::now();
+        active(sid, "online");
+        send_frame(
+            &state,
+            sid,
+            FakeStreamFrame::Err(map_stream_rejected(-32000, None, Some(&data))),
+        );
+        sid = opened(n).await;
+        assert!(started.elapsed() >= Duration::from_millis(delay_ms));
+    }
+    cancel.cancel();
+    worker.await.unwrap();
+    state.lock().unwrap().next_open_errors.push_back(reject());
+    tokio::time::timeout(WAIT, spawn(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().attempted_cursors,
+        [
+            Some("old-secret".into()),
+            None,
+            Some("next".into()),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+    let stopped = doctor().await;
+    assert_eq!(stopped.reason_code, Reason::CursorExpired);
+    assert_eq!(stopped.automatic_recovery, Recovery::NotPossible);
+    assert!(stopped.next_step.contains("idempotent"));
+    assert_eq!(entry_count(&host, "default", &id).await, 1);
+    server.abort();
+}
 
 #[test]
 fn structured_termination_parses_closed_fields_and_ignores_untrusted_data_keys() {
@@ -110,7 +320,7 @@ fn structured_termination_parses_closed_fields_and_ignores_untrusted_data_keys()
             cursor_expired,
             termination: Some(term),
         } => {
-            assert_eq!(kind, Some(McpSubscriptionFailureKind::InvalidConfiguration));
+            assert_eq!(kind, Some(McpSubscriptionFailureKind::CursorExpired));
             assert!(!retryable);
             assert!(cursor_expired);
             assert_eq!(term.code, StructuredStreamErrorCode::CursorExpired);

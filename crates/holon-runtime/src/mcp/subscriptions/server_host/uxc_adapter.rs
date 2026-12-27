@@ -185,8 +185,8 @@ fn failure_kind_for_code(
     fallback: Option<McpSubscriptionFailureKind>,
 ) -> Option<McpSubscriptionFailureKind> {
     match code {
+        StructuredStreamErrorCode::CursorExpired => Some(McpSubscriptionFailureKind::CursorExpired),
         StructuredStreamErrorCode::InvalidCursor
-        | StructuredStreamErrorCode::CursorExpired
         | StructuredStreamErrorCode::InvalidArguments
         | StructuredStreamErrorCode::UnsupportedContractVersion => {
             Some(McpSubscriptionFailureKind::InvalidConfiguration)

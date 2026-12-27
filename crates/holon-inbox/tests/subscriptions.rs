@@ -3,6 +3,106 @@ use holon_inbox::*;
 use serde_json::json;
 
 #[test]
+fn cursor_expiry_invalidates_only_the_current_live_checkpoint() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let now = Utc::now();
+    let config = json!({"connector_id":"fs","event_name":"mentions","delivery_mode":"push"});
+    let opts = McpSubscriptionOptions {
+        notify_policy: NotifyPolicy::Coalesced,
+        quiet_window_ms: 0,
+        max_hold_ms: 0,
+        config: config.clone(),
+    };
+    let scope = BindingScope {
+        owner_agent_id: "a",
+        binding_id: "mcp:one",
+        generation: 1,
+    };
+    let peer = BindingScope {
+        binding_id: "mcp:two",
+        ..scope
+    };
+    for key in [scope, peer] {
+        store
+            .ensure_mcp_subscription_binding("a", key.binding_id, opts.clone(), now)
+            .unwrap();
+        store
+            .activate_and_ingest_batch(
+                key,
+                &[],
+                BatchProgress {
+                    remote_checkpoint: Some("new"),
+                    gap_detected: None,
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let mut expire = |key, expected, live| {
+        store.record_mcp_cursor_expiry_if_current(key, &config, Some(expected), true, true, || live)
+    };
+    assert!(!expire(scope, "stale", true).unwrap());
+    assert!(!expire(scope, "new", false).unwrap());
+    assert!(matches!(
+        expire(
+            BindingScope {
+                generation: 2,
+                ..scope
+            },
+            "new",
+            true
+        ),
+        Err(InboxError::StaleGeneration { .. })
+    ));
+    assert!(matches!(
+        expire(
+            BindingScope {
+                owner_agent_id: "b",
+                ..scope
+            },
+            "new",
+            true
+        ),
+        Err(InboxError::ScopeMismatch)
+    ));
+    assert!(expire(scope, "new", true).unwrap());
+    let rows = store.mcp_subscription_diagnostic_rows("a", None).unwrap();
+    assert_eq!(
+        rows[0].failure_kind,
+        Some(McpSubscriptionFailureKind::CursorExpired)
+    );
+    assert!(rows[0].gap_detected && !rows[0].has_checkpoint);
+    assert_eq!(rows[1].status, BindingStatus::Active);
+    assert!(!rows[1].gap_detected && rows[1].has_checkpoint);
+    assert_eq!(rows[1].failure_kind, None);
+    // No inference from legacy error text or a historical gap.
+    for legacy in [None, Some(McpSubscriptionFailureKind::InvalidConfiguration)] {
+        store
+            .set_mcp_subscription_failure(scope, "CURSOR_EXPIRED", legacy, now)
+            .unwrap();
+        let rows = store
+            .mcp_subscription_diagnostic_rows("a", Some(scope.binding_id))
+            .unwrap();
+        assert_eq!(rows[0].failure_kind, legacy);
+        assert!(rows[0].gap_detected && !rows[0].has_checkpoint);
+    }
+    store
+        .retire_mcp_subscription_binding(
+            peer,
+            Some(BindingStopReason::AuthorizationRevoked),
+            None,
+            now,
+        )
+        .unwrap();
+    assert!(!store
+        .record_mcp_cursor_expiry_if_current(peer, &config, Some("new"), true, true, || true)
+        .unwrap());
+    let retired = store.get_binding("a", peer.binding_id).unwrap().unwrap();
+    assert_eq!(retired.remote_checkpoint.as_deref(), Some("new"));
+    assert!(!retired.gap_detected);
+}
+
+#[test]
 fn subscription_binding_id_preserves_identity_across_connector_field_rename() {
     assert_eq!(
         mcp_subscription_binding_id("agent-1", "github-work", "github.ci.settled", r#"{"pr":1}"#),
