@@ -89,6 +89,53 @@ fn setup(runtime: &RuntimeHandle, root: &std::path::Path, profile: &str) {
     runtime.set_acp_config_for_test(config);
 }
 
+#[tokio::test]
+async fn builtin_profiles_accept_only_the_active_execution_root() -> Result<()> {
+    let (_home, host, runtime) =
+        crate::runtime::http_test_support::host_backed_test_runtime().await;
+    let scope = crate::system::ExecutionScopeKind::AgentTurn;
+    let home = runtime.effective_execution(scope).await?;
+    let home_id = crate::types::agent_home_workspace_id(&host.config().default_agent_id);
+    assert_eq!(home.workspace.workspace_id(), Some(home_id.as_str()));
+    assert_eq!(home.attached_workspaces, [(home_id, runtime.agent_home())]);
+
+    // Same path, different workspace ID.
+    let other = execution(&runtime.agent_home(), true);
+    let other_workspace = runtime
+        .effective_execution_for_workspace(scope, other.workspace)
+        .await?;
+    // Same workspace ID, distinct worktree and attached canonical root.
+    let project = tempdir()?;
+    let root = project.path().to_path_buf();
+    let view = runtime.workspace_view_for_root(root.clone(), root.clone(), Some(root.clone()))?;
+    let worktree = runtime
+        .effective_execution_for_workspace(scope, view)
+        .await?;
+
+    runtime
+        .attach_workspace(&host.ensure_workspace_entry(root)?)
+        .await?;
+    let attached = runtime.effective_execution(scope).await?;
+    assert_eq!(attached.attached_workspaces.len(), 2);
+
+    let config = crate::config::AcpConfigFile::default();
+    for name in PROFILES {
+        let binding = binding(name);
+        resolve_profile(&config, &binding, &home)?;
+        for exec in [&attached, &other_workspace, &worktree] {
+            let err = resolve_profile(&config, &binding, exec)
+                .err()
+                .expect("additional workspace or root must be rejected");
+            assert_eq!(
+                err.to_string(),
+                format!("ACP profile `{name}` requires a single execution root; remove additional workspaces")
+            );
+        }
+    }
+    resolve_profile(&config, &binding("antigravity"), &attached)?;
+    Ok(())
+}
+
 #[test]
 fn builtin_profiles_enforce_boundaries_and_filter_credentials() {
     let dir = tempdir().unwrap();
