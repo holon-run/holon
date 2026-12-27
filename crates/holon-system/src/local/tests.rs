@@ -475,3 +475,104 @@ async fn pty_exclusive_env_policy_replaces_the_host_environment() {
     );
     assert!(seen.contains_key("PATH"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_timeout_and_cancellation_terminate_entire_process_group() {
+    fn pid_is_gone(pid: i32) -> bool {
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    let (dir, execution) = effective_execution();
+    let system = LocalSystem::new();
+
+    // 1. Explicit timeout kills the spawned shell AND its background grandchild process.
+    let pid_file_timeout = dir.path().join("grandchild_timeout.pid");
+    let cmd_timeout = format!("sleep 30 & echo $! > {}; wait", pid_file_timeout.display());
+    let err = system
+        .run(
+            &execution,
+            ProcessRequest {
+                program: ProgramInvocation::Shell {
+                    command: cmd_timeout,
+                    shell: Some("sh".into()),
+                    login: false,
+                },
+                cwd: None,
+                env: vec![],
+                env_policy: ProcessEnvPolicy::default(),
+                stdin: StdioSpec::Null,
+                tty: false,
+                capture: CaptureSpec::BOTH,
+                timeout: Some(Duration::from_millis(150)),
+                purpose: ProcessPurpose::InternalGit,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("process timed out"),
+        "expected timeout error, got: {err:#}"
+    );
+    let grandchild_pid: i32 = std::fs::read_to_string(&pid_file_timeout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !pid_is_gone(grandchild_pid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        pid_is_gone(grandchild_pid),
+        "grandchild pid {grandchild_pid} must be killed and reaped on timeout"
+    );
+
+    // 2. Future cancellation (dropping `run`) also kills and reaps the entire process group.
+    let pid_file_cancel = dir.path().join("grandchild_cancel.pid");
+    let cmd_cancel = format!("sleep 30 & echo $! > {}; wait", pid_file_cancel.display());
+    let system_cancel = LocalSystem::new();
+    let task = tokio::spawn(async move {
+        system_cancel
+            .run(
+                &execution,
+                ProcessRequest {
+                    program: ProgramInvocation::Shell {
+                        command: cmd_cancel,
+                        shell: Some("sh".into()),
+                        login: false,
+                    },
+                    cwd: None,
+                    env: vec![],
+                    env_policy: ProcessEnvPolicy::default(),
+                    stdin: StdioSpec::Null,
+                    tty: false,
+                    capture: CaptureSpec::BOTH,
+                    timeout: Some(Duration::from_secs(30)),
+                    purpose: ProcessPurpose::InternalGit,
+                },
+            )
+            .await
+    });
+    let wait_pid_deadline = Instant::now() + Duration::from_secs(2);
+    while !pid_file_cancel.exists() && Instant::now() < wait_pid_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cancel_grandchild_pid: i32 = std::fs::read_to_string(&pid_file_cancel)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    task.abort();
+    let _ = task.await;
+
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while !pid_is_gone(cancel_grandchild_pid) && Instant::now() < cancel_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        pid_is_gone(cancel_grandchild_pid),
+        "grandchild pid {cancel_grandchild_pid} must be killed and reaped on cancellation"
+    );
+}

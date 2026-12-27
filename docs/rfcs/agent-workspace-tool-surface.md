@@ -63,31 +63,65 @@ creation. A concurrent execution still protects its original root.
 
 ## Read Surface
 
-`GetWorkspaceState` returns attached bindings, the active projection,
-registered execution roots, worktree provenance and lifecycle metadata, and
-current users, the basis for each reference, and Git cleanup evidence when
-available. Distinguish an incomplete inspection from an empty user list.
+`GetWorkspaceState` (along with `GET /api/control/agents/{agent_id}/workspace/state`
+and `holon workspace status`) returns attached bindings, the active projection,
+registered execution roots, worktree provenance and lifecycle metadata, current
+users, the basis for each reference, and Git cleanup evidence when available.
+Distinguish an incomplete inspection from an empty user list.
 
-The result is derived from durable runtime state and refreshed against live Git
-state. Retained and removed artifacts remain inspectable. Linked worktree
-artifacts report live `availability` (`available`, `removed`, or `unavailable`):
-actively removed tombstones report `removed`; missing directories (including
-lingering Git records), replaced directories, and identity mismatches report
-`unavailable` without inferring safe cleanup and without overwriting last-known
-branch or commit metadata. Pure state reads trigger no recovery mutation.
+All three surfaces accept three unified boolean options that default to `false`:
 
-Each read uses a request-local Git inventory: `git worktree list` runs at most
-once per workspace with inspectable live Git roots, including a failed attempt.
-Each listed live root still gets its own status check. A later read retries the
-inventory; there is no cross-request cache or transactional snapshot across Git
-commands. Removed roots retain their durable evidence without Git inspection,
-and roots registered by the agent remain visible after detaching the binding.
-The inventory only enriches already visible registered roots; it does not add
-roots or expand the attached-workspace-or-registering-agent visibility rule.
-List failures preserve each root's historical branch/head/detached metadata and
-produce per-root inspection evidence. Missing roots and status failures remain
-local to the affected root, not cached workspace failures.
-Cleanup operations continue to perform their own fresh safety checks.
+- `include_removed` (CLI `--include-removed`): omit historical soft-deleted
+  (`removed`) execution-root tombstones by default, except when the agent's
+  `active` projection currently points to that exact `(workspace_id,
+  execution_root_id)` pair and the root is already visible to the agent. Missing,
+  unavailable, and retained-dirty non-removed roots remain visible by default.
+  Passing `include_removed=true` returns all visible historical tombstones;
+  removed tombstones never trigger Git probes or usage queries.
+- `include_git_status` (CLI `--git-status`): skip per-worktree `git status`
+  working-tree scans by default (`0` `git status` subprocesses), preserving only
+  durable historical `last_cleanup` evidence on available roots rather than
+  synthesizing `"clean"`. Passing `include_git_status=true` inspects live
+  per-worktree working-tree dirty state (`clean` or `dirty`, changed files, and
+  lock notes).
+- `refresh` (CLI `--refresh`): bypass the `RuntimeHost` short-lived read-only Git
+  display cache. Passing `refresh=true` alone (`include_git_status=false`) still
+  executes `0` `git status` subprocesses and refreshes only worktree inventory
+  and common-dir marker tables; combining `include_git_status=true` and
+  `refresh=true` (`--git-status --refresh`) forces fresh live `git status`
+  inspections.
+
+The result is derived from durable runtime state inside a short read snapshot
+that is released before any Git or filesystem inspection, and is strictly
+scoped to `attached_workspaces` or worktrees registered by the exact `(agent_id,
+identity_incarnation)` (`active` is never an authorization grant). Linked
+worktree artifacts report live `availability` (`available`, `removed`, or
+`unavailable`): actively removed tombstones report `removed`; missing
+directories (including lingering Git records), moved directories, replaced
+directories, and identity mismatches report `unavailable` without inferring safe
+cleanup and without overwriting last-known branch or commit metadata. Pure state
+reads trigger no recovery mutation.
+
+Across agents on the same `RuntimeHost`, display reads share a bounded,
+short-TTL (`15s`), singleflight read-only Git inspection cache for `git
+--no-optional-locks worktree list --porcelain`, common-dir generation marker
+scans, and opt-in `git --no-optional-locks status --porcelain=v1
+--untracked-files=all` results, fenced by monotonic epochs that advance on
+`refresh=true` and on workspace/worktree mutations (`AttachWorkspace`,
+`DetachWorkspace`, `SwitchWorkspace`, `CreateWorktree`, `RemoveWorktree`, and
+task/deletion/reconciliation worktree archival). Callers after an invalidation or
+`refresh=true` never join an older in-flight query, late older results never
+overwrite newer entries, errors are never cached across requests or served via
+stale fallback, and warm `git status` cache hits preserve the original
+`inspected_at` observation timestamp. Every read still checks agent visibility
+and verifies real-time filesystem directory presence, `.git` link metadata, and
+live worktree generation off the async worker before accepting any cached
+inventory or status entry; legacy roots without a generation token never reuse
+cached `git status` across requests. Display Git commands share bounded
+concurrency across workspaces and terminate/reap their process group on timeout
+or cancellation. Destructive cleanup, handoff, reconciliation, and admission
+operations never read this display cache and always perform their own fresh,
+strict safety checks.
 
 Content-free `workspace.state.*` attribution stages distinguish initial agent
 lock wait and clone, registry reads, Git inventory and status, usage reads,

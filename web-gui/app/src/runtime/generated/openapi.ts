@@ -2918,7 +2918,7 @@ export interface paths {
         };
         /**
          * Workspace state
-         * @description Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and non-exclusive usage (`intent: read|write`, `exclusive: false`, independent `effective_access`). Concurrent writers on the same root can interfere; create a separate worktree when isolation matters. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.
+         * @description Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and non-exclusive usage (`intent: read|write`, `exclusive: false`, independent `effective_access`). Defaults to `include_removed=false`, `include_git_status=false`, and `refresh=false`, omitting inactive soft-deleted tombstones and skipping per-worktree `git status` subprocesses unless explicitly requested. Concurrent writers on the same root can interfere; create a separate worktree when isolation matters. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.
          */
         get: operations["workspaceState"];
         put?: never;
@@ -24854,7 +24854,14 @@ export interface operations {
     };
     workspaceState: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Include historical soft-deleted (`removed`) execution-root tombstones in `execution_roots` (an active projection tombstone that is visible to the agent is always retained). */
+                include_removed?: boolean;
+                /** @description Run live per-worktree `git status` working-tree checks on available linked worktrees instead of returning durable historical `last_cleanup` evidence only. */
+                include_git_status?: boolean;
+                /** @description Bypass the host's short-lived read-only Git display cache. Alone (`include_git_status=false`), refreshes only worktree inventory and marker scans without running `git status`. */
+                refresh?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Agent id. */

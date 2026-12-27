@@ -943,7 +943,17 @@ async fn active_remove_rejects_all_unsafe_preconditions_preserving_dir_and_ref_t
         expected_ref_oid
     );
 
-    let state = runtime.workspace_state_result().await?;
+    let default_state = runtime.workspace_state_result().await?;
+    assert!(!default_state
+        .execution_roots
+        .iter()
+        .any(|entry| entry.execution_root_id == wt_id));
+    let state = runtime
+        .workspace_state_result_with_options(crate::types::WorkspaceStateOptions {
+            include_removed: true,
+            ..Default::default()
+        })
+        .await?;
     let root = state
         .execution_roots
         .iter()

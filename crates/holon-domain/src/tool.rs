@@ -452,6 +452,22 @@ pub struct UseWorkspaceResult {
     pub summary_text: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceStateOptions {
+    /// Include historical soft-deleted (`removed`) execution-root tombstones in
+    /// `execution_roots`. Defaults to `false` (retaining any visible `active`
+    /// projection tombstone).
+    pub include_removed: bool,
+    /// Inspect live per-worktree working-tree dirty state (`git status`) for
+    /// available linked worktrees. Defaults to `false`.
+    pub include_git_status: bool,
+    /// Bypass the host's short-lived read-only Git display cache. Alone
+    /// (`include_git_status = false`), refreshes only Git worktree inventory
+    /// and marker scans without running `git status`.
+    pub refresh: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct WorkspaceStateResult {
     pub agent_id: String,

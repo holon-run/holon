@@ -17,13 +17,18 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 
 ## Workspace Status, Switch, and Worktrees
 
-- `holon workspace status [--agent <id>] [--output auto|json|text]` returns the
+- `holon workspace status [--agent <id>] [--include-removed] [--git-status] [--refresh] [--output auto|json|text]` returns the
   same `WorkspaceStateResult` payload as
   `GET /api/control/agents/{agent_id}/workspace/state` (bindings, active
   projection with `intent: read|write`, `exclusive: false`, independent
-  `effective_access`, execution roots, and derived non-exclusive usage). Omitted
-  `--agent` targets the declared caller in agent mode or the configured default
-  in operator mode. When talking to an older server lacking
+  `effective_access`, execution roots, and derived non-exclusive usage). By
+  default it omits inactive soft-deleted execution-root tombstones and skips
+  per-worktree `git status` subprocesses (`--include-removed` includes visible
+  historical tombstones; `--git-status` inspects live per-worktree dirty state;
+  `--refresh` bypasses the short-lived read-only Git display cache without
+  enabling `git status` unless `--git-status` is also set). Omitted `--agent`
+  targets the declared caller in agent mode or the configured default in
+  operator mode. When talking to an older server lacking
   `workspace_capabilities.non_exclusive_write`, output marks legacy or unknown
   semantics rather than assuming shared writes.
 - `holon workspace switch [--agent <id>] (--workspace-id <id> | --execution-root-id <id> | --path <dir>) [--cwd <dir>] [--intent read|write] [--exclusive false] [--output auto|json|text]`

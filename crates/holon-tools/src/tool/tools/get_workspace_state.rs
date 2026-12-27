@@ -17,9 +17,36 @@ use std::collections::HashSet;
 
 pub const NAME: &str = crate::tool::names::GET_WORKSPACE_STATE;
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct GetWorkspaceStateArgs {}
+pub struct GetWorkspaceStateArgs {
+    /// Include historical soft-deleted (`removed`) execution-root tombstones in
+    /// `execution_roots`. Defaults to `false` (retaining any visible `active`
+    /// projection tombstone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_removed: Option<bool>,
+    /// Inspect live per-worktree working-tree dirty state (`git status`) for
+    /// available linked worktrees. Defaults to `false` so routine workspace
+    /// reads run zero `git status` subprocesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_git_status: Option<bool>,
+    /// Bypass the host's short-lived read-only Git display cache. Alone
+    /// (`include_git_status=false`), refreshes only Git worktree inventory and
+    /// marker scans without running `git status`; combine with
+    /// `include_git_status=true` to force fresh per-worktree `git status` reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<bool>,
+}
+
+impl GetWorkspaceStateArgs {
+    pub fn options(&self) -> holon_domain::WorkspaceStateOptions {
+        holon_domain::WorkspaceStateOptions {
+            include_removed: self.include_removed.unwrap_or(false),
+            include_git_status: self.include_git_status.unwrap_or(false),
+            refresh: self.refresh.unwrap_or(false),
+        }
+    }
+}
 
 pub fn definition() -> Result<BuiltinToolDefinition> {
     Ok(BuiltinToolDefinition {

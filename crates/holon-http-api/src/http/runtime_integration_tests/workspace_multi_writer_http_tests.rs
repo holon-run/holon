@@ -38,9 +38,23 @@ async fn get_workspace_state(
     target: &str,
     caller: Option<&str>,
 ) -> (StatusCode, Value) {
-    let mut builder = Request::builder()
-        .method("GET")
-        .uri(format!("/api/control/agents/{target}/workspace/state"));
+    get_workspace_state_with_query(app, target, caller, "").await
+}
+
+async fn get_workspace_state_with_query(
+    app: &axum::Router,
+    target: &str,
+    caller: Option<&str>,
+    query: &str,
+) -> (StatusCode, Value) {
+    let suffix = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    let mut builder = Request::builder().method("GET").uri(format!(
+        "/api/control/agents/{target}/workspace/state{suffix}"
+    ));
     if let Some(caller) = caller {
         builder = builder.header(HOLON_CALLER_AGENT_ID_HEADER, caller);
     }
@@ -198,4 +212,27 @@ async fn workspace_switch_and_state_http_enforce_non_exclusive_multi_writer_and_
     assert_eq!(read_body["effective_access"], "read_only");
     assert_eq!(read_body["access_mode"], "shared_read");
     assert!(host.workspace_occupancies().unwrap().is_empty());
+
+    // 6. Query parameters `include_removed`, `include_git_status`, and `refresh`
+    //    are accepted across the peer control-plane matrix, while unknown query
+    //    parameters fail closed with 400 Bad Request.
+    for caller in [None, Some("writer-a"), Some("writer-b")] {
+        let (ok_status, ok_body) = get_workspace_state_with_query(
+            &app,
+            "writer-b",
+            caller,
+            "include_removed=true&include_git_status=true&refresh=true",
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK, "caller={caller:?}: {ok_body}");
+        assert_eq!(ok_body["agent_id"], "writer-b");
+
+        let (bad_status, bad_body) =
+            get_workspace_state_with_query(&app, "writer-b", caller, "unknown_option=true").await;
+        assert_eq!(
+            bad_status,
+            StatusCode::BAD_REQUEST,
+            "caller={caller:?} must reject unknown query param: {bad_body}"
+        );
+    }
 }

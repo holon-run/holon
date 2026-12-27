@@ -446,6 +446,8 @@ impl RuntimeHost {
                 } else {
                     archive_absent_with_real_references(db, workspace, &root, &live_executions)?;
                 }
+                self.workspace_state_git_cache()
+                    .invalidate_workspace(&workspace.workspace_id);
                 let next_step = if let Some(holder) = deleting_projections.first() {
                     format!(
                         "Registration archived; to continue the parked deletion job run: \

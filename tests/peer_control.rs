@@ -1163,6 +1163,45 @@ async fn u6_workspace_state_switch_and_worktree_commands_preserve_peer_target_se
         let execution_root_id = created["execution_root_id"].as_str().unwrap().to_string();
         let worktree_path = created["worktree_path"].as_str().unwrap().to_string();
 
+        // Default `workspace status` skips live `git status` (`last_cleanup` omitted),
+        // while `--git-status --refresh` reports live clean working-tree evidence.
+        let status_live_default = f
+            .cli(
+                caller,
+                &["workspace", "status", "--agent", B, "--output", "json"],
+            )
+            .await?;
+        let default_root = status_live_default["execution_roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["execution_root_id"] == execution_root_id)
+            .expect("live worktree present in default workspace status");
+        assert!(default_root["worktree"]["last_cleanup"].is_null());
+
+        let status_live_git = f
+            .cli(
+                caller,
+                &[
+                    "workspace",
+                    "status",
+                    "--agent",
+                    B,
+                    "--git-status",
+                    "--refresh",
+                    "--output",
+                    "json",
+                ],
+            )
+            .await?;
+        let git_root = status_live_git["execution_roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["execution_root_id"] == execution_root_id)
+            .expect("live worktree present in --git-status workspace status");
+        assert_eq!(git_root["worktree"]["last_cleanup"]["status"], "clean");
+
         let listed = f
             .cli(
                 caller,
@@ -1224,6 +1263,42 @@ async fn u6_workspace_state_switch_and_worktree_commands_preserve_peer_target_se
         assert_eq!(removed["removed"], true);
         assert_eq!(removed["branch_deleted"], false);
         assert!(removed["branch_retained_reason"].as_str().is_some());
+
+        let after_remove_default = f
+            .cli(
+                caller,
+                &["workspace", "status", "--agent", B, "--output", "json"],
+            )
+            .await?;
+        assert!(
+            !after_remove_default["execution_roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["execution_root_id"] == execution_root_id),
+            "inactive removed worktree tombstone must be omitted by default"
+        );
+        let after_remove_included = f
+            .cli(
+                caller,
+                &[
+                    "workspace",
+                    "status",
+                    "--agent",
+                    B,
+                    "--include-removed",
+                    "--output",
+                    "json",
+                ],
+            )
+            .await?;
+        let tombstone_row = after_remove_included["execution_roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["execution_root_id"] == execution_root_id)
+            .expect("removed worktree tombstone must appear with --include-removed");
+        assert!(tombstone_row["removed_at"].is_string());
 
         // Switch back to the canonical root so the next iteration starts from
         // the same state.

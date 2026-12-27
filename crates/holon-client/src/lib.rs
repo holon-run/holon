@@ -1917,8 +1917,36 @@ impl LocalClient {
         &self,
         agent_id: &str,
     ) -> Result<holon_domain::WorkspaceStateResult> {
-        self.get_control_json(&format!("/control/agents/{agent_id}/workspace/state"))
+        self.workspace_state_with_options(agent_id, holon_domain::WorkspaceStateOptions::default())
             .await
+    }
+
+    /// Read the target agent's workspace state with explicit tombstones, live
+    /// `git status`, or display-cache refresh options.
+    pub async fn workspace_state_with_options(
+        &self,
+        agent_id: &str,
+        options: holon_domain::WorkspaceStateOptions,
+    ) -> Result<holon_domain::WorkspaceStateResult> {
+        let mut query = Vec::new();
+        if options.include_removed {
+            query.push("include_removed=true");
+        }
+        if options.include_git_status {
+            query.push("include_git_status=true");
+        }
+        if options.refresh {
+            query.push("refresh=true");
+        }
+        let path = if query.is_empty() {
+            format!("/control/agents/{agent_id}/workspace/state")
+        } else {
+            format!(
+                "/control/agents/{agent_id}/workspace/state?{}",
+                query.join("&")
+            )
+        };
+        self.get_control_json(&path).await
     }
 
     /// Classify the server's workspace write-exclusivity semantics from

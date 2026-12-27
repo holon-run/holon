@@ -2,6 +2,7 @@ mod acp;
 pub(crate) use acp::{probe_acp_profile_models, AcpDriverBinding};
 pub(crate) mod acp_model;
 pub(crate) mod acp_model_cache;
+pub(crate) mod workspace_git_cache;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) use acp::real_agy_smoke::Observation as AcpSmokeObservation;
 pub use acp::AcpInteractionOutcome;
@@ -871,6 +872,7 @@ struct RuntimeInner {
     acp_session: Mutex<Option<Box<acp::AcpResidentSession>>>,
     acp_model_live: std::sync::Mutex<Option<acp_model::LiveAcpModel>>,
     acp_model_cache: Arc<acp_model_cache::AcpModelDiscoveryCache>,
+    workspace_state_git_cache: Arc<workspace_git_cache::WorkspaceStateGitCache>,
     /// Pending operator-facing ACP permission and elicitation requests.
     acp_interactions: Mutex<std::collections::BTreeMap<String, acp::PendingAcpInteraction>>,
     /// Recently settled interactions, retained briefly so a late operator
