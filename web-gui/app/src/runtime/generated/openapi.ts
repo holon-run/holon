@@ -5671,13 +5671,26 @@ export interface components {
                  * @description Closed next-action vocabulary; never emits a rejected `abandon`.
                  * @enum {string}
                  */
-                next_action: "repair_reconcile" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                next_action: "repair_reconcile" | "finish_deleted_cleanup" | "inspect_only" | "retry_quarantined" | "manual_intervention";
                 /** @enum {string|null} */
                 observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
                 projection_status: string;
                 runtime_presence: string;
                 safe_to_delete: boolean;
                 safe_to_repair: boolean;
+                /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
+                sealed_id_cleanup?: {
+                    /** Format: uint64 */
+                    inbox_causes: number;
+                    /** Format: uint64 */
+                    inbox_records: number;
+                    /** Format: uint64 */
+                    index_cursors: number;
+                    /** Format: uint64 */
+                    notifications: number;
+                    /** Format: uint64 */
+                    read_cursors: number;
+                } | null;
                 /** @enum {string} */
                 state: "history_limbo";
                 /**
@@ -7184,13 +7197,26 @@ export interface components {
                  * @description Closed next-action vocabulary; never emits a rejected `abandon`.
                  * @enum {string}
                  */
-                next_action: "repair_reconcile" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                next_action: "repair_reconcile" | "finish_deleted_cleanup" | "inspect_only" | "retry_quarantined" | "manual_intervention";
                 /** @enum {string|null} */
                 observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
                 projection_status: string;
                 runtime_presence: string;
                 safe_to_delete: boolean;
                 safe_to_repair: boolean;
+                /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
+                sealed_id_cleanup?: {
+                    /** Format: uint64 */
+                    inbox_causes: number;
+                    /** Format: uint64 */
+                    inbox_records: number;
+                    /** Format: uint64 */
+                    index_cursors: number;
+                    /** Format: uint64 */
+                    notifications: number;
+                    /** Format: uint64 */
+                    read_cursors: number;
+                } | null;
                 /** @enum {string} */
                 state: "history_limbo";
                 /**
@@ -15156,13 +15182,26 @@ export interface components {
                      * @description Closed next-action vocabulary; never emits a rejected `abandon`.
                      * @enum {string}
                      */
-                    next_action: "repair_reconcile" | "inspect_only" | "retry_quarantined" | "manual_intervention";
+                    next_action: "repair_reconcile" | "finish_deleted_cleanup" | "inspect_only" | "retry_quarantined" | "manual_intervention";
                     /** @enum {string|null} */
                     observed_phase?: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize" | null;
                     projection_status: string;
                     runtime_presence: string;
                     safe_to_delete: boolean;
                     safe_to_repair: boolean;
+                    /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
+                    sealed_id_cleanup?: {
+                        /** Format: uint64 */
+                        inbox_causes: number;
+                        /** Format: uint64 */
+                        inbox_records: number;
+                        /** Format: uint64 */
+                        index_cursors: number;
+                        /** Format: uint64 */
+                        notifications: number;
+                        /** Format: uint64 */
+                        read_cursors: number;
+                    } | null;
                     /** @enum {string} */
                     state: "history_limbo";
                     /**
