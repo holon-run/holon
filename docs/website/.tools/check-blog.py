@@ -20,6 +20,7 @@ ARTICLES = {
     "why-agents-need-skill-isolation",
     "local-model-agent-benchmark",
     "qwen4-local-agent-benchmark",
+    "from-tool-calls-to-events",
 }
 CJK = re.compile(r"[\u3400-\u9fff]")
 DRAFT = re.compile(

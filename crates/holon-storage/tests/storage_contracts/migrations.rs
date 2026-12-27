@@ -587,3 +587,140 @@ fn workspace_usage_agent_states_indexes_supports_sparse_schemas_and_corrupt_agen
 
     Ok(())
 }
+
+#[test]
+fn workspace_state_execution_root_indexes_supports_sparse_schemas_and_corrupt_history() -> Result<()>
+{
+    let compat_migration = MIGRATIONS
+        .iter()
+        .find(|row| row.version == 155)
+        .expect("migration_backward_compatibility migration registered");
+    let migration = MIGRATIONS
+        .iter()
+        .find(|row| {
+            row.name == holon_storage::migrations::WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME
+        })
+        .expect("workspace_state_execution_root_indexes migration registered");
+
+    // 1. Sparse schema without `execution_root_entries` (or missing columns) is a clean no-op.
+    let mut sparse = Connection::open_in_memory()?;
+    ensure_migration_table(&sparse)?;
+    apply_migration(&mut sparse, compat_migration, |_, _| Ok(()))?;
+    for _ in 0..2 {
+        apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
+    }
+    sparse.execute_batch(
+        "CREATE TABLE execution_root_entries (
+            execution_root_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );",
+    )?;
+    apply_migration(&mut sparse, migration, |_, _| Ok(()))?;
+    assert_eq!(
+        sparse.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_execution_root_entries_%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
+    );
+
+    // 2. Full `execution_root_entries` schema indexes active, registrar, and malformed rows
+    //    while leaving corrupt rows writable.
+    let mut conn = Connection::open_in_memory()?;
+    ensure_migration_table(&conn)?;
+    apply_migration(&mut conn, compat_migration, |_, _| Ok(()))?;
+    conn.execute_batch(
+        "CREATE TABLE execution_root_entries (
+            execution_root_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            filesystem_path TEXT NOT NULL,
+            root_kind TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            removed_at TEXT,
+            payload_json TEXT NOT NULL
+        );
+        INSERT INTO execution_root_entries VALUES
+            ('root_active_ws', 'ws_a', '/tmp/a1', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL,
+             '{\"execution_root_id\":\"root_active_ws\",\"workspace_id\":\"ws_a\",\"worktree\":{\"registered_by_agent_id\":\"agent_1\"}}'),
+            ('root_removed_ws', 'ws_a', '/tmp/a2', 'git_worktree_root', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z',
+             '{\"execution_root_id\":\"root_removed_ws\",\"workspace_id\":\"ws_a\",\"removed_at\":\"2026-01-02T00:00:00Z\",\"worktree\":{\"registered_by_agent_id\":\"agent_1\"}}'),
+            ('root_non_obj', 'ws_b', '/tmp/b1', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL, '[]'),
+            ('root_bad_wt', 'ws_b', '/tmp/b2', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL, '{\"worktree\":123}'),
+            ('root_bad_reg', 'ws_b', '/tmp/b3', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL, '{\"worktree\":{\"registered_by_agent_id\":99}}'),
+            ('root_corrupt_pre', 'ws_b', '/tmp/b4', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL, '{broken');",
+    )?;
+
+    for _ in 0..2 {
+        apply_migration(&mut conn, migration, |_, _| Ok(()))?;
+    }
+    conn.execute(
+        "INSERT INTO execution_root_entries VALUES
+            ('root_corrupt_post', 'ws_b', '/tmp/b5', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL, ']corrupt')",
+        [],
+    )?;
+
+    let active_ws: Vec<String> = conn
+        .prepare(
+            "SELECT execution_root_id
+             FROM execution_root_entries INDEXED BY idx_execution_root_entries_workspace_active
+             WHERE workspace_id = 'ws_a' AND removed_at IS NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(active_ws, vec!["root_active_ws"]);
+
+    let registrar_active: Vec<String> = conn
+        .prepare(
+            "SELECT execution_root_id
+             FROM execution_root_entries INDEXED BY idx_execution_root_entries_registrar
+             WHERE CASE
+                     WHEN json_valid(payload_json) THEN
+                       json_extract(payload_json, '$.worktree.registered_by_agent_id') IS NOT NULL
+                     ELSE 0
+                   END
+               AND (CASE
+                     WHEN json_valid(payload_json) THEN
+                       json_extract(payload_json, '$.worktree.registered_by_agent_id')
+                     ELSE NULL
+                   END) = 'agent_1'
+               AND removed_at IS NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(registrar_active, vec!["root_active_ws"]);
+
+    let malformed: Vec<String> = conn
+        .prepare(
+            "SELECT execution_root_id
+             FROM execution_root_entries INDEXED BY idx_execution_root_entries_malformed
+             WHERE CASE
+                     WHEN json_valid(payload_json) THEN
+                       json_type(payload_json) != 'object'
+                       OR (
+                         json_extract(payload_json, '$.worktree') IS NOT NULL
+                         AND json_type(payload_json, '$.worktree') != 'object'
+                       )
+                       OR (
+                         json_extract(payload_json, '$.worktree.registered_by_agent_id') IS NOT NULL
+                         AND json_type(payload_json, '$.worktree.registered_by_agent_id') != 'text'
+                       )
+                     ELSE 1
+                   END
+             ORDER BY execution_root_id ASC",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        malformed,
+        vec![
+            "root_bad_reg",
+            "root_bad_wt",
+            "root_corrupt_post",
+            "root_corrupt_pre",
+            "root_non_obj",
+        ]
+    );
+
+    Ok(())
+}

@@ -578,6 +578,8 @@ impl Attempt {
                             &live_post_fail,
                         )
                         .map_err(|_| "removal_unconfirmed")?;
+                        host.workspace_state_git_cache()
+                            .invalidate_workspace(&workspace.workspace_id);
                         return Ok("removed");
                     }
                     // Re-verify registration hash parity, absence of newly
@@ -623,6 +625,8 @@ impl Attempt {
                             &live_post_fail,
                         )
                         .map_err(|_| "removal_unconfirmed")?;
+                        host.workspace_state_git_cache()
+                            .invalidate_workspace(&workspace.workspace_id);
                         return Ok("removed");
                     }
                     return Err(InspectError::Reason("removal_unconfirmed"));
@@ -633,6 +637,8 @@ impl Attempt {
         let live_for_archive = host.live_execution_observations();
         evidence::archive_absent_with_real_references(db, &workspace, &root, &live_for_archive)
             .map_err(|_| "removal_unconfirmed")?;
+        host.workspace_state_git_cache()
+            .invalidate_workspace(&workspace.workspace_id);
         Ok("removed")
     }
 }

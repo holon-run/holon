@@ -205,6 +205,15 @@ impl RuntimeDb {
                             while let Some(row) = rows.next()? {
                                 visit(db::current_read_writes::CurrentFamily::Queue, row.get_ref(0)?.as_str()?)?;
                             }
+                            // Reserve possible new addresses before mutating any claims.
+                            let mut turns = tx.prepare(
+                                "SELECT turn_id FROM turn_records WHERE agent_id=?1 AND terminal_kind IS NULL",
+                            )?;
+                            let mut rows = turns.query([&scope.agent_id])?;
+                            while let Some(row) = rows.next()? {
+                                let id = db::restart_review::message_id(scope, row.get_ref(0)?.as_str()?);
+                                visit(db::current_read_writes::CurrentFamily::Queue, &id)?;
+                            }
                             Ok(())
                         },
                     )?;
@@ -338,6 +347,7 @@ impl RuntimeDb {
                         &turn.turn_id,
                         trigger_message_id.as_deref(),
                     )?;
+                let mut settled_indeterminate = false;
                 let (reason, reason_class) = if operator_aborted {
                     report.operator_aborted_turns += 1;
                     ("operator_aborted", "operator_aborted")
@@ -376,6 +386,7 @@ impl RuntimeDb {
                                 &queue,
                                 "startup recovery settled indeterminate external side effect",
                             )? {
+                                settled_indeterminate = true;
                                 let previous = current_queue_writes.insert(queue.message_id.clone(), queue);
                                 if operator_dispatch_uncertain && previous.is_none() {
                                     report.queue_entries_changed += 1;
@@ -437,6 +448,22 @@ impl RuntimeDb {
                     for tool in interrupted_tools {
                         let actual = db::evidence::committed_tool_tx(tx, &turn.agent_id, &tool.id)?;
                         entry.push(db::input_evidence_snapshot::CanonicalInputEvidence::ToolExecution(actual));
+                    }
+                }
+                if settled_indeterminate {
+                    if let Some(scope) = startup_current_recovery_scope(input_scopes, &turn.agent_id) {
+                        if let Some((message, queue)) = db::restart_review::enqueue_tx(
+                            tx, scope, &turn, pending_call_id.as_deref(), recovered_at,
+                        )? {
+                            current_queue_writes.insert(queue.message_id.clone(), queue);
+                            input_facts.entry(turn.agent_id.clone()).or_default().push(
+                                db::input_evidence_snapshot::CanonicalInputEvidence::Message(message),
+                            );
+                            report.queue_entries_changed += 1;
+                            if !report.recovered_queue_agent_ids.contains(&turn.agent_id) {
+                                report.recovered_queue_agent_ids.push(turn.agent_id.clone());
+                            }
+                        }
                     }
                 }
                 let event = AuditEvent {
@@ -691,6 +718,8 @@ impl RuntimeDb {
                                 use db::input_evidence_snapshot::CanonicalInputEvidence as Fact;
                                 use crate::runtime::resident_input_evidence::{InputEvidenceKey as Key,InputEvidenceFamily as Family};
                                 match fact {
+                                    // The scoped writer above inserted this new address.
+                                    Fact::Message(_)=>true,
                                     Fact::Turn(x)=>members.contains(&Key::new(Family::Turn,&x.turn_id)),
                                     Fact::ToolExecution(x)=>members.contains(&Key::new(Family::ToolExecution,&x.id)),
                                     Fact::Attempt(x)=>members.contains(&Key::new(Family::Attempt,&x.attempt_id)),

@@ -28,6 +28,13 @@ order: 4
 <h2 id="blog-arch-title">Architecture &amp; benchmarks</h2>
 <p>Runtime internals, verification layers, and local model evaluations.</p>
 </div>
+<a class="blog-story" href="/blog/from-tool-calls-to-events">
+<img src="/assets/event-mcp-agent-loop-en.svg" width="1000" height="436" style="object-fit: contain" alt="" loading="lazy" decoding="async">
+<div><span class="blog-category">ARCHITECTURE · 2026-12-27</span>
+<h3>The Other Half of Agent Connectivity: From Calling Tools to Receiving Events</h3>
+<p>A pull request gets several review comments and a dozen CI results. When should the agent wake up? We trace how UXC and AgentInbox became part of Holon and how the runtime batches events before resuming work.</p>
+<span class="blog-read">Read the article <span aria-hidden="true">→</span></span></div>
+</a>
 <a class="blog-story" href="/blog/qwen4-local-agent-benchmark">
 <img src="/assets/qwen4-local-agent-benchmark-cover.webp" width="1280" height="720" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">BENCHMARK · 2026-12-06</span>

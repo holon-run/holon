@@ -384,6 +384,8 @@ impl RuntimeHandle {
                     }),
                     &live_executions,
                 )?;
+                self.workspace_state_git_cache()
+                    .invalidate_workspace(&workspace.workspace_id);
                 metadata["cleanup_status"] = serde_json::json!("already_removed");
                 metadata["cleanup_reason"] = serde_json::json!("worktree_path_missing");
                 metadata["auto_cleaned_up"] = serde_json::json!(true);

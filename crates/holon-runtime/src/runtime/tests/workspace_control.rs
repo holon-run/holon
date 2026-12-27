@@ -10,6 +10,7 @@ use crate::types::{WorkspaceOccupancyRecord, WorktreeProvenance};
 
 mod decoupled_lifecycle_5184;
 mod explicit_removal;
+mod state_cache_and_tombstones_5981;
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -632,8 +633,20 @@ async fn remove_worktree_retains_dirty_then_removes_clean_without_deleting_branc
     assert!(!removed.branch_deleted);
     assert!(!worktree_path.exists());
     assert!(!git(repo.path(), &["branch", "--list", "feature/remove"]).is_empty());
-    assert!(runtime
+    // Default (`include_removed = false`) omits inactive removed tombstones.
+    assert!(!runtime
         .workspace_state_result()
+        .await
+        .unwrap()
+        .execution_roots
+        .iter()
+        .any(|entry| entry.execution_root_id == execution_root_id));
+    // Explicit `include_removed = true` surfaces the historical tombstone.
+    assert!(runtime
+        .workspace_state_result_with_options(crate::types::WorkspaceStateOptions {
+            include_removed: true,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .execution_roots
@@ -1400,7 +1413,35 @@ async fn workspace_state_refresh_preserves_retained_roots_and_removed_evidence()
         .await
         .unwrap();
 
-    let state = runtime.workspace_state_result().await.unwrap();
+    // Default read omits inactive `removed` tombstone and skips `git status`.
+    let default_state = runtime.workspace_state_result().await.unwrap();
+    assert!(!default_state
+        .execution_roots
+        .iter()
+        .any(|entry| entry.execution_root_id == roots["removed"].0));
+    assert!(
+        default_state
+            .execution_roots
+            .iter()
+            .find(|entry| entry.execution_root_id == roots["clean"].0)
+            .unwrap()
+            .worktree
+            .as_ref()
+            .unwrap()
+            .last_cleanup
+            .is_none(),
+        "default read (include_git_status=false) must not fabricate clean status"
+    );
+
+    let full_opts = crate::types::WorkspaceStateOptions {
+        include_removed: true,
+        include_git_status: true,
+        refresh: true,
+    };
+    let state = runtime
+        .workspace_state_result_with_options(full_opts)
+        .await
+        .unwrap();
     assert!(!state
         .attached_workspace_ids
         .contains(&workspace.workspace_id));
@@ -1460,9 +1501,10 @@ async fn workspace_state_refresh_preserves_retained_roots_and_removed_evidence()
     let tombstone = serde_json::to_value(root("removed")).unwrap();
     assert!(root("removed").removed_at.is_some());
 
-    // Only the disposable fixture loses Git metadata; a later read must retry.
+    // Only the disposable fixture loses Git metadata; a later read with refresh must retry
+    // and never fall back to the earlier cached inventory/status.
     std::fs::rename(repo.path().join(".git"), repo.path().join("hidden-git")).unwrap();
-    let failed = runtime.workspace_state_result().await;
+    let failed = runtime.workspace_state_result_with_options(full_opts).await;
     std::fs::rename(repo.path().join("hidden-git"), repo.path().join(".git")).unwrap();
     let failed = failed.unwrap();
     for label in ["missing", "status-failed", "clean", "dirty", "detached"] {
@@ -1494,7 +1536,10 @@ async fn workspace_state_refresh_preserves_retained_roots_and_removed_evidence()
 
     std::fs::remove_file(roots["dirty"].1.join("dirty.txt")).unwrap();
     git(&roots["dirty"].1, &["checkout", "--detach"]);
-    let refreshed = runtime.workspace_state_result().await.unwrap();
+    let refreshed = runtime
+        .workspace_state_result_with_options(full_opts)
+        .await
+        .unwrap();
     let dirty = refreshed
         .execution_roots
         .iter()

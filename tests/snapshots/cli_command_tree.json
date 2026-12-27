@@ -2123,6 +2123,13 @@
         "required": false
       },
       {
+        "long": "registration-redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "resource-metadata-url",
         "short": null,
         "default_value": null,
@@ -6732,6 +6739,26 @@
         "required": false
       },
       {
+        "long": "git-status",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "include-removed",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "output",
         "short": null,
         "default_value": "auto",
@@ -6739,6 +6766,16 @@
           "auto",
           "json",
           "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "refresh",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
         ],
         "required": false
       }

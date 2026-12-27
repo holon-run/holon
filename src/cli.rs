@@ -79,6 +79,12 @@ pub enum ConfigCredentialOauthCommands {
         flow: ConfigCredentialOauthFlow,
         #[arg(long)]
         redirect_uri: Option<String>,
+        #[arg(
+            long,
+            value_name = "URI",
+            help = "Redirect URI sent only with dynamic client registration (device_code flow); the login itself never uses a callback"
+        )]
+        registration_redirect_uri: Option<String>,
         #[command(flatten)]
         options: ConfigCredentialOauthOptions,
     },
@@ -1968,6 +1974,15 @@ pub enum WorkspaceCommands {
         /// Target agent (agent mode: defaults to the caller itself)
         #[arg(long, value_name = "ID")]
         agent: Option<String>,
+        /// Include historical soft-deleted (`removed`) execution-root tombstones
+        #[arg(long)]
+        include_removed: bool,
+        /// Inspect live per-worktree working-tree dirty state (`git status`)
+        #[arg(long)]
+        git_status: bool,
+        /// Bypass the host's short-lived read-only Git display cache
+        #[arg(long)]
+        refresh: bool,
         /// Output format
         #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
         output: WorkspaceOutputFormat,

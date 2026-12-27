@@ -403,6 +403,9 @@ impl FrozenWorktreeCleanup<'_> {
             self.finishing_task,
             &live_executions,
         )?;
+        if let Some(cache) = host.as_ref().and_then(|h| h.workspace_state_git_cache()) {
+            cache.invalidate_workspace(&workspace.workspace_id);
+        }
         let branch_ref = format!("refs/heads/{}", artifact.worktree_branch);
         let output = match self
             .system
@@ -537,6 +540,13 @@ async fn cleanup_metadata(
                 adapter.finishing_task,
                 &live_executions,
             )?;
+            if let Some(cache) = registry
+                .host
+                .as_ref()
+                .and_then(|h| h.workspace_state_git_cache())
+            {
+                cache.invalidate_workspace(&workspace.workspace_id);
+            }
             return Ok::<_, anyhow::Error>(true);
         }
         evidence::verify_live_generation(&workspace, &root)?;

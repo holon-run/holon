@@ -492,6 +492,9 @@ impl RuntimeHost {
                         acp_model_cache_path,
                     ),
                 ),
+                workspace_state_git_cache: Arc::new(
+                    crate::runtime::workspace_git_cache::WorkspaceStateGitCache::new(),
+                ),
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                 acp_smoke: Mutex::new(None),
                 #[cfg(test)]

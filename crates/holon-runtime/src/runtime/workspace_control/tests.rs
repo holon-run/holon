@@ -20,67 +20,82 @@ fn sanitizes_worktree_label() {
 
 #[tokio::test]
 async fn workspace_git_inventory_loads_once_per_workspace() {
-    let mut inventory = WorkspaceGitInventory::default();
-    let calls = std::cell::Cell::new(0);
+    let cache = WorkspaceStateGitCache::new();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let key_one = WorkspaceInventoryKey {
+        workspace_id: "workspace-one".into(),
+        workspace_anchor: PathBuf::from("/repo"),
+    };
     for path in ["/repo/first", "/repo/second"] {
-        let records = inventory
-            .records("workspace-one", async {
-                calls.set(calls.get() + 1);
-                Ok(vec![
-                    GitWorktreeRecord {
-                        path: PathBuf::from("/repo/first"),
-                        head: Some("first".into()),
-                        ..Default::default()
-                    },
-                    GitWorktreeRecord {
-                        path: PathBuf::from("/repo/second"),
-                        head: Some("second".into()),
-                        ..Default::default()
-                    },
-                ])
+        let (records, _) = cache
+            .get_or_load_inventory(key_one.clone(), false, || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    let mut map = HashMap::new();
+                    map.insert(
+                        PathBuf::from("/repo/first"),
+                        GitWorktreeRecord {
+                            path: PathBuf::from("/repo/first"),
+                            head: Some("first".into()),
+                            ..Default::default()
+                        },
+                    );
+                    map.insert(
+                        PathBuf::from("/repo/second"),
+                        GitWorktreeRecord {
+                            path: PathBuf::from("/repo/second"),
+                            head: Some("second".into()),
+                            ..Default::default()
+                        },
+                    );
+                    Ok(Arc::new(map))
+                }
             })
             .await
-            .as_ref()
             .unwrap();
         assert!(records.contains_key(Path::new(path)));
     }
-    assert_eq!(calls.get(), 1);
-    let other = inventory
-        .records("workspace-two", async {
-            calls.set(calls.get() + 1);
-            Ok(Vec::new())
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let key_two = WorkspaceInventoryKey {
+        workspace_id: "workspace-two".into(),
+        workspace_anchor: PathBuf::from("/repo-two"),
+    };
+    let (other, _) = cache
+        .get_or_load_inventory(key_two, false, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(Arc::new(HashMap::new())) }
         })
         .await
-        .as_ref()
         .unwrap();
     assert!(other.is_empty());
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
 async fn workspace_git_inventory_reuses_failure_but_next_query_retries() {
-    let calls = std::cell::Cell::new(0);
-    let mut inventory = WorkspaceGitInventory::default();
-    for _ in 0..2 {
-        let error = inventory
-            .records("workspace", async {
-                calls.set(calls.get() + 1);
-                Err(anyhow!("inventory unavailable"))
-            })
-            .await
-            .as_ref()
-            .unwrap_err();
-        assert_eq!(error, "inventory unavailable");
-    }
-    assert_eq!(calls.get(), 1);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let cache = WorkspaceStateGitCache::new();
+    let key = WorkspaceInventoryKey {
+        workspace_id: "workspace".into(),
+        workspace_anchor: PathBuf::from("/repo"),
+    };
+    let error = cache
+        .get_or_load_inventory(key.clone(), false, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err("inventory unavailable".into()) }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error, "inventory unavailable");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    let mut next_query = WorkspaceGitInventory::default();
-    assert!(next_query
-        .records("workspace", async {
-            calls.set(calls.get() + 1);
-            Ok(Vec::new())
+    // Failures are never cached across queries: the next query retries cleanly.
+    assert!(cache
+        .get_or_load_inventory(key, false, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(Arc::new(HashMap::new())) }
         })
         .await
         .is_ok());
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

@@ -72,6 +72,7 @@ pub(crate) mod reclamation_reminders;
 #[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a")))]
 pub(crate) mod rejected_source_fault_fixture;
 pub mod repositories;
+mod restart_review;
 pub mod retention;
 pub mod retired_scheduler_cleanup;
 pub(crate) mod safe_cleanup;

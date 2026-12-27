@@ -1548,14 +1548,6 @@ async fn check_operator_dispatch_reader_pressure(after_provider: bool, cold_rest
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == "provider_round_completed")
-            .count(),
-        1,
-        "provider must run only once across failure and recovery"
-    );
     let mut turns = storage.read_recent_turns(5).unwrap();
     turns.retain(|turn| {
         turn.trigger
@@ -1565,6 +1557,26 @@ async fn check_operator_dispatch_reader_pressure(after_provider: bool, cold_rest
     });
     turns.sort_by_key(|turn| turn.turn_index);
     assert_eq!(turns.len(), if after_provider { 1 } else { 2 });
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "provider_round_completed"
+                && turns
+                    .iter()
+                    .any(|t| event.data["turn_index"] == t.turn_index))
+            .count(),
+        1,
+        "provider must run only once for the operator dispatch"
+    );
+    if cold_restart {
+        let reviews = storage
+            .read_recent_messages(10)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.source_refs.get("source_message_id") == Some(&message.id))
+            .count();
+        assert_eq!(reviews, usize::from(after_provider));
+    }
     let original = &turns[0];
     assert_eq!(
         original.terminal.as_ref().map(|terminal| terminal.kind),

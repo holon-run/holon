@@ -9,6 +9,23 @@ use std::{net::IpAddr, time::Duration};
 const MAX_RESPONSE: usize = 128 * 1024;
 const CLIENT_NAME: &str = "Holon";
 
+// Error codes the CLI repeats from a rejected registration. Anything else in an
+// error body stays unreported because a provider may echo credentials there.
+const REGISTRATION_ERRORS: &[&str] = &[
+    "invalid_redirect_uri",
+    "invalid_client_metadata",
+    "invalid_software_statement",
+    "unapproved_software_statement",
+    "invalid_client",
+    "invalid_request",
+    "invalid_scope",
+    "invalid_token",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "server_error",
+    "temporarily_unavailable",
+];
+
 #[derive(Default, Deserialize)]
 struct ResourceMetadata {
     resource: String,
@@ -52,6 +69,13 @@ struct Registration {
     client_id: String,
     client_secret: Option<String>,
     token_endpoint_auth_method: Option<AuthMethod>,
+}
+
+#[derive(Deserialize)]
+struct RegistrationError {
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +186,55 @@ async fn success<T: DeserializeOwned>(response: Response, stage: &str) -> Result
         bail!("{stage} rejected with HTTP {}", response.status().as_u16());
     }
     json_body(response, stage).await
+}
+
+/// Describes a rejected registration without repeating server text: a provider
+/// may echo credentials in an error body, so hints are authored here from the
+/// known error code, the request that was sent, and one protocol field name.
+async fn registration_rejected(
+    response: Response,
+    flow: Flow,
+    sent_redirect: bool,
+) -> anyhow::Error {
+    let status = response.status().as_u16();
+    let Some(rejected) = json_body::<RegistrationError>(response, "OAuth client registration")
+        .await
+        .ok()
+    else {
+        return anyhow!("OAuth client registration rejected with HTTP {status}");
+    };
+    if !REGISTRATION_ERRORS.contains(&rejected.error.as_str()) {
+        return anyhow!(
+            "OAuth client registration rejected with HTTP {status}; the server error code was withheld"
+        );
+    }
+    let requires_redirect = rejected
+        .error_description
+        .as_deref()
+        .is_some_and(|description| description.to_ascii_lowercase().contains("redirect_uri"));
+    // A redirect URI complaint about a request that sent none is a request for
+    // one; only a URI that was sent can have been rejected as invalid.
+    let redirect_rejected = requires_redirect || rejected.error == "invalid_redirect_uri";
+    let hint = if redirect_rejected && !sent_redirect {
+        match flow {
+            Flow::DeviceCode => "the server requires a non-empty `redirect_uris` array during registration; pass --registration-redirect-uri",
+            Flow::AuthorizationCode => "the server requires a non-empty `redirect_uris` array during registration; pass --redirect-uri",
+            Flow::ClientCredentials => "the server requires a non-empty `redirect_uris` array during registration, which this flow does not send",
+        }
+    } else if redirect_rejected {
+        "the server rejected the redirect URI registered for this client"
+    } else if flow == Flow::DeviceCode
+        && !sent_redirect
+        && rejected.error == "invalid_client_metadata"
+    {
+        "the server rejected the client metadata sent during dynamic registration; if it requires a registration-only redirect URI, pass --registration-redirect-uri"
+    } else {
+        "the server rejected the client metadata sent during dynamic registration"
+    };
+    anyhow!(
+        "OAuth client registration rejected with HTTP {status} ({}); {hint}",
+        rejected.error
+    )
 }
 
 async fn optional_metadata<T: DeserializeOwned>(http: &Client, url: Url) -> Result<Option<T>> {
@@ -343,6 +416,8 @@ pub(super) async fn discover(http: &Client, options: &Options, flow: Flow) -> Re
 }
 
 impl Provider {
+    /// `redirect` is registration metadata only: the flow's callback for
+    /// `authorization_code`, or a registration-only URI for `device_code`.
     pub async fn identity(
         &self,
         http: &Client,
@@ -397,7 +472,7 @@ impl Provider {
             "client_name": CLIENT_NAME,
             "grant_types": if flow == Flow::ClientCredentials { vec![grant] } else { vec![grant, "refresh_token"] },
             "token_endpoint_auth_method": method,
-            "response_types": if redirect.is_some() { vec!["code"] } else { vec![] },
+            "response_types": if flow == Flow::AuthorizationCode { vec!["code"] } else { vec![] },
         });
         if let Some(redirect) = redirect {
             request["redirect_uris"] = json!([redirect.as_str()]);
@@ -407,6 +482,9 @@ impl Provider {
             "OAuth client registration",
         )
         .await?;
+        if !response.status().is_success() {
+            return Err(registration_rejected(response, flow, redirect.is_some()).await);
+        }
         let registered: Registration = success(response, "OAuth client registration").await?;
         if registered.client_id.trim().is_empty()
             || registered.client_id.chars().any(char::is_control)
