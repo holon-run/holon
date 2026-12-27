@@ -2466,6 +2466,160 @@ fn format_stderr_tail_for_operator(tail: &str) -> Option<String> {
     Some(bounded)
 }
 
+/// Keep the leading portion of a sanitized RPC error message inside the
+/// 512-char `sanitize_runtime_error_text` operator-message budget while
+/// leaving room for the operation, harness, code, and compatibility suffix.
+const ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS: usize = 240;
+
+fn is_sensitive_credential_key(raw: &str) -> bool {
+    let key = raw
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';' | ':' | '='
+            )
+        })
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "credential",
+        "cookie",
+        "apikey",
+        "api_key",
+        "api-key",
+        "authorization",
+        "bearer",
+        "jwt",
+        "oauth",
+        "passphrase",
+        "_key",
+        "-key",
+        "_auth",
+        "-auth",
+        "_cred",
+        "-cred",
+        "_pass",
+        "-pass",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+        || matches!(
+            key.as_str(),
+            "key" | "keys" | "auth" | "cred" | "creds" | "pass"
+        )
+}
+
+fn is_env_var_assignment(token: &str) -> bool {
+    let Some((lhs, rhs)) = token.split_once('=') else {
+        return false;
+    };
+    !rhs.is_empty()
+        && lhs.contains('_')
+        && lhs.bytes().any(|b| b.is_ascii_uppercase())
+        && lhs
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn rpc_message_contains_sensitive_content(
+    message: &str,
+    registry: &holon_acp::AcpHarnessRegistry,
+) -> bool {
+    let lower = message.to_ascii_lowercase();
+
+    // Never display RPC messages referencing any builtin profile's credential
+    // env var (for example `CLAUDE_CODE_OAUTH_TOKEN` or `DEEPSEEK_API_KEY`).
+    let mentions_builtin_credential_env = registry
+        .names()
+        .filter_map(|name| registry.get(name))
+        .flat_map(|spec| spec.api_key_env.iter())
+        .any(|env_name| {
+            let env_lower = env_name.to_ascii_lowercase();
+            !env_lower.is_empty() && lower.contains(&env_lower)
+        });
+    if mentions_builtin_credential_env {
+        return true;
+    }
+
+    for raw_token in message.split_whitespace() {
+        let token = raw_token.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';'
+            )
+        });
+        if token.is_empty() {
+            continue;
+        }
+        if [
+            "sk-",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "xoxb-",
+            "xoxp-",
+            "AIza",
+            "eyJ",
+        ]
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
+        {
+            return true;
+        }
+        if is_sensitive_credential_key(token) || is_env_var_assignment(token) {
+            return true;
+        }
+        if let Some((lhs, _rhs)) = token.split_once('=').or_else(|| token.split_once(':')) {
+            if is_sensitive_credential_key(lhs) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn format_rpc_message_for_operator(
+    message: &str,
+    registry: &holon_acp::AcpHarnessRegistry,
+) -> Option<String> {
+    let first_line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let sanitized = holon_domain::sanitize_runtime_error_text(first_line);
+    if sanitized.is_empty() {
+        return None;
+    }
+    if rpc_message_contains_sensitive_content(first_line, registry)
+        || rpc_message_contains_sensitive_content(&sanitized, registry)
+    {
+        return Some("<redacted-sensitive-error-context>".into());
+    }
+    if sanitized.chars().count() <= ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS {
+        return Some(sanitized);
+    }
+    let mut bounded = String::with_capacity(ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS + 4);
+    bounded.extend(
+        sanitized
+            .chars()
+            .take(ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS.saturating_sub(1)),
+    );
+    bounded.push('…');
+    Some(bounded)
+}
+
 fn acp_client_error_with_stderr(
     harness: &str,
     operation: &'static str,
@@ -2478,9 +2632,9 @@ fn acp_client_error_with_stderr(
         .filter(|s| s.policy != HarnessPolicy::LegacyFlags)
     {
         // Adapter errors and stderr can echo secrets, including CLI credentials.
-        let help = spec.auth_help.as_deref().unwrap_or_default();
         if error.is_authentication_required() {
             use crate::runtime_error::{RuntimeError, RuntimeErrorDomain};
+            let help = spec.auth_help.as_deref().unwrap_or_default();
             return RuntimeError::new(
                 RuntimeErrorDomain::Runtime,
                 "auth_error",
@@ -2489,13 +2643,18 @@ fn acp_client_error_with_stderr(
             .into();
         }
         let reason = match &error {
-            AcpError::Rpc { code, .. } => format!("RPC error {code}"),
+            AcpError::Rpc { code, message, .. } => {
+                match format_rpc_message_for_operator(message, &registry) {
+                    Some(detail) => format!("RPC error {code}: {detail}"),
+                    None => format!("RPC error {code}"),
+                }
+            }
             AcpError::Timeout { .. } => "timeout".into(),
             AcpError::Closed | AcpError::Transport(_) => "connection lost".into(),
             _ => "incompatible response or unsupported option".into(),
         };
         return anyhow!(
-            "{operation}: ACP harness `{harness}`: {reason}; check `{}` and CLI compatibility (ACP v1); {help}",
+            "{operation}: ACP harness `{harness}`: {reason}; check `{}` and CLI compatibility (ACP v1)",
             spec.program
         );
     }

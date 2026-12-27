@@ -184,6 +184,228 @@ fn builtin_profiles_enforce_boundaries_and_filter_credentials() {
     }
 }
 
+#[test]
+fn builtin_profiles_format_non_auth_errors_without_auth_help() {
+    let registry = holon_acp::AcpHarnessRegistry::with_builtin_profiles();
+    let invalid_params_data = serde_json::json!({
+        "_errors": [],
+        "mcpServers": { "_errors": ["Required value is missing"] },
+    });
+
+    for name in PROFILES {
+        let spec = registry.get(name).expect("builtin profile spec");
+        let auth_help = spec.auth_help.as_deref().expect("builtin auth_help");
+
+        // Non-auth RPC error (e.g. -32602 Invalid params) preserves code + sanitized message,
+        // drops raw `data` and stderr, and omits credential guidance.
+        let rpc_error = acp_client_error_with_stderr(
+            name,
+            "ACP session/new failed",
+            AcpError::from_rpc(
+                holon_acp::RpcError {
+                    code: -32602,
+                    message: "Invalid params".into(),
+                    data: Some(invalid_params_data.clone()),
+                },
+                None,
+            ),
+            Some("Authorization: Bearer stderr-secret".into()),
+        );
+        let rpc_desc = crate::runtime_error::describe_runtime_error(&rpc_error);
+        let expected_compat = format!("check `{}` and CLI compatibility (ACP v1)", spec.program);
+        for rendered in [rpc_error.to_string(), rpc_desc.operator_message.clone()] {
+            assert!(
+                rendered.contains("RPC error -32602: Invalid params"),
+                "{name}: expected code and message: {rendered}"
+            );
+            assert!(
+                rendered.contains(&expected_compat),
+                "{name}: expected compatibility hint: {rendered}"
+            );
+            assert!(
+                !rendered.contains(auth_help)
+                    && !rendered.contains("configure ")
+                    && !rendered.contains("sign in"),
+                "{name}: non-auth RPC error must not include auth help: {rendered}"
+            );
+            assert!(
+                !rendered.contains("mcpServers")
+                    && !rendered.contains("Required value is missing")
+                    && !rendered.contains("stderr-secret"),
+                "{name}: raw RPC data and stderr must not leak: {rendered}"
+            );
+        }
+        assert_ne!(rpc_desc.code, "auth_error");
+
+        // Sensitive text in RPC message (including builtin credential env assignments
+        // such as `CLAUDE_CODE_OAUTH_TOKEN=...` and standalone credential CLI flags
+        // such as `--password` / `--token` with space-separated values) and `data`
+        // is redacted/dropped.
+        let mut sensitive_messages = vec![
+            (
+                "Authorization: Bearer rpc-secret-token".to_string(),
+                "rpc-secret-token",
+            ),
+            (
+                "Invalid option CLAUDE_CODE_OAUTH_TOKEN=example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option CLAUDE_CODE_OAUTH_TOKEN example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option --password example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option --token example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option password = example-private-value".to_string(),
+                "example-private-value",
+            ),
+            (
+                "Invalid option --api-key example-private-value".to_string(),
+                "example-private-value",
+            ),
+        ];
+        for env_name in &spec.api_key_env {
+            sensitive_messages.push((
+                format!("Invalid option {env_name}=example-private-value"),
+                "example-private-value",
+            ));
+        }
+        for (message, secret) in sensitive_messages {
+            let sensitive_rpc = acp_client_error_with_stderr(
+                name,
+                "ACP session/new failed",
+                AcpError::Rpc {
+                    code: -32602,
+                    message,
+                    data: Some(serde_json::json!({ "secret": "data-secret-token" })),
+                },
+                None,
+            );
+            let sensitive_desc = crate::runtime_error::describe_runtime_error(&sensitive_rpc);
+            for rendered in [
+                sensitive_rpc.to_string(),
+                sensitive_desc.operator_message.clone(),
+            ] {
+                assert!(
+                    rendered.contains("RPC error -32602: <redacted-sensitive-error-context>"),
+                    "{name}: expected redacted RPC message: {rendered}"
+                );
+                assert!(
+                    !rendered.contains(secret)
+                        && !rendered.contains("CLAUDE_CODE_OAUTH_TOKEN")
+                        && !rendered.contains("data-secret-token")
+                        && !rendered.contains(auth_help),
+                    "{name}: sensitive RPC content or auth help leaked: {rendered}"
+                );
+            }
+        }
+
+        // Oversized RPC message is bounded so the full operator message stays within budget
+        // and preserves the trailing compatibility hint.
+        let oversized_rpc = acp_client_error_with_stderr(
+            name,
+            "ACP session/prompt failed; outcome uncertain, do not automatically retry",
+            AcpError::Rpc {
+                code: -32602,
+                message: format!("Invalid params: {}", "x".repeat(600)),
+                data: None,
+            },
+            None,
+        );
+        let oversized_desc = crate::runtime_error::describe_runtime_error(&oversized_rpc);
+        assert!(
+            oversized_desc.operator_message.chars().count() <= 512,
+            "{name}: operator_message exceeded budget: {}",
+            oversized_desc.operator_message.chars().count()
+        );
+        assert!(
+            oversized_desc
+                .operator_message
+                .contains("RPC error -32602: Invalid params:")
+                && oversized_desc.operator_message.contains('…')
+                && oversized_desc.operator_message.contains(&expected_compat)
+                && !oversized_desc.operator_message.contains(auth_help),
+            "{name}: unexpected bounded RPC error: {}",
+            oversized_desc.operator_message
+        );
+
+        // Blank RPC message omits trailing colon.
+        let blank_rpc = acp_client_error_with_stderr(
+            name,
+            "ACP session/new failed",
+            AcpError::Rpc {
+                code: -32602,
+                message: "  \n\t  ".into(),
+                data: None,
+            },
+            None,
+        )
+        .to_string();
+        assert!(
+            blank_rpc.contains(&format!("RPC error -32602; {expected_compat}"))
+                && !blank_rpc.contains(auth_help),
+            "{name}: unexpected blank RPC error: {blank_rpc}"
+        );
+
+        // Other non-auth errors retain actionable non-credential wording.
+        for (error, expected_reason) in [
+            (
+                AcpError::Timeout {
+                    method: "session/new".into(),
+                },
+                "timeout",
+            ),
+            (AcpError::Closed, "connection lost"),
+            (AcpError::Transport("broken pipe".into()), "connection lost"),
+            (
+                AcpError::Protocol("unexpected frame".into()),
+                "incompatible response or unsupported option",
+            ),
+        ] {
+            let rendered =
+                acp_client_error_with_stderr(name, "ACP session/new failed", error, None)
+                    .to_string();
+            assert!(
+                rendered.contains(expected_reason)
+                    && rendered.contains(&expected_compat)
+                    && !rendered.contains(auth_help),
+                "{name}: unexpected non-auth error: {rendered}"
+            );
+        }
+
+        // AuthenticationRequired continues to return structured `auth_error` with `auth_help`.
+        let auth_error = acp_client_error_with_stderr(
+            name,
+            "ACP session/new failed",
+            AcpError::AuthenticationRequired {
+                message: "private".into(),
+                auth_methods: vec!["gemini-api-key".into()],
+            },
+            Some("private".into()),
+        );
+        let auth_desc = crate::runtime_error::describe_runtime_error(&auth_error);
+        assert_eq!(
+            auth_desc.domain,
+            crate::runtime_error::RuntimeErrorDomain::Runtime
+        );
+        assert_eq!(auth_desc.code, "auth_error");
+        assert!(
+            auth_desc.operator_message.contains(auth_help)
+                && !auth_desc.operator_message.contains("private")
+                && !auth_desc.operator_message.contains("gemini"),
+            "{name}: unexpected auth_error: {}",
+            auth_desc.operator_message
+        );
+    }
+}
+
 #[tokio::test]
 async fn builtin_profiles_real_stdio_negotiate_and_reopen_without_replay() -> Result<()> {
     for profile in PROFILES {
