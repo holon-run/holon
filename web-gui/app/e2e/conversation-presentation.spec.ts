@@ -593,6 +593,37 @@ test("empty executed turns stay compact with accessible icon controls", async ({
   }
 });
 
+test("truncated operator messages expand on demand without hovering or opening execution details", async ({ page, context, request }, info) => {
+  const session = sessionFor(info, "long-input");
+  await context.addCookies([{ name: "holon_e2e_session", value: session, domain: "127.0.0.1", path: "/" }]);
+  const body = { type: "text", text: `${"长消息正文。".repeat(500)}\n\n**End of input**` };
+  await request.post(`/__e2e__/conversation?session=${encodeURIComponent(session)}`, { data: { agentId,
+    turns: [turn("long", 1, {
+      inputs: [{ message_id: "long-input", preview: JSON.stringify(body).slice(0, 690) }],
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "none", reason: { kind: "reducer_only", reason: "done" } }, settled: true,
+    })],
+  } });
+  const requested: string[] = [];
+  await page.route("**/api/agents/bootstrap-agent/messages:batchGet", async (route) => {
+    requested.push(...route.request().postDataJSON().message_ids);
+    await route.fulfill({ json: { messages: [{ id: "long-input", agent_id: agentId, body }], missing_message_ids: [] } });
+  });
+  await page.goto(`/agents/${agentId}/conversation`);
+  const bubble = page.locator('[data-turn-id="long"] .conversation-input-line');
+  const expand = bubble.getByRole("button", { name: "Show full message" });
+  await expect(expand).toHaveAttribute("aria-expanded", "false");
+  await expect(bubble.locator(".conversation-input-actions")).toHaveCSS("opacity", "1");
+  expect(requested).toEqual([]);
+  await expand.click();
+  await expect(bubble.locator("strong")).toHaveText("End of input");
+  await bubble.getByRole("button", { name: "Collapse message" }).click();
+  await expect(bubble).not.toContainText("End of input");
+  await expand.click();
+  await expect(bubble).toContainText("End of input");
+  expect(requested).toEqual(["long-input"]);
+});
+
 test("collapsed source inspection is independent from the compact execution disclosure", async ({ page, context, request }, info) => {
   const session = sessionFor(info, "compact-header");
   await context.addCookies([{ name: "holon_e2e_session", value: session, domain: "127.0.0.1", path: "/" }]);

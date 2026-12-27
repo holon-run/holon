@@ -1181,6 +1181,7 @@ export function AgentPage({
                   selectedActivityId={conversation.selectedActivityId}
                   onLoadToolDetail={conversation.onLoadToolDetail}
                   onInspectActivity={conversation.onInspectActivity}
+                  onLoadMessageText={conversation.onLoadMessageText}
                   onLoadBrief={conversation.onLoadBrief}
                   onLoadDetail={conversation.onLoadDetail}
                   onLoadOlderActivities={conversation.onLoadOlderActivities}
