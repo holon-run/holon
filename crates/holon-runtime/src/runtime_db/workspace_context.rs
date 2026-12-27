@@ -94,6 +94,59 @@ impl RuntimeDb {
         self.with_workspace_context(|_| Ok(()))
     }
 
+    /// Read visible `execution_root_entries` and only their referenced
+    /// (`attached ∪ visible_roots`) `workspace_entries` inside one short
+    /// `DEFERRED` read transaction on the reader pool, releasing the SQLite
+    /// snapshot before any async Git or filesystem probes (#5981).
+    pub(crate) fn load_workspace_state_records(
+        &self,
+        agent_id: &str,
+        identity_incarnation: u64,
+        attached_workspaces: &[String],
+        active_projection: Option<(&str, &str)>,
+        include_removed: bool,
+    ) -> Result<(
+        Vec<crate::types::WorkspaceEntry>,
+        Vec<crate::types::ExecutionRootEntry>,
+    )> {
+        self.with_read(|connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+                .context("begin workspace_state short read snapshot")?;
+            let execution_roots = {
+                let mut timer =
+                    crate::diagnostics::attribution::WORKSPACE_STATE_ROOT_RECORDS.start();
+                let roots =
+                    holon_storage::workspace_context::visible_execution_roots_for_workspace_state_on(
+                        &tx,
+                        agent_id,
+                        identity_incarnation,
+                        attached_workspaces,
+                        active_projection,
+                        include_removed,
+                    )?;
+                timer.rows(roots.len());
+                roots
+            };
+            let workspaces = {
+                let mut timer =
+                    crate::diagnostics::attribution::WORKSPACE_STATE_WORKSPACE_RECORDS.start();
+                let mut ids = std::collections::BTreeSet::new();
+                for id in attached_workspaces {
+                    ids.insert(id.as_str());
+                }
+                for entry in &execution_roots {
+                    ids.insert(entry.workspace_id.as_str());
+                }
+                let map = holon_storage::workspace_context::workspace_entries_for_ids(&tx, &ids)?;
+                let workspaces: Vec<crate::types::WorkspaceEntry> = map.into_values().collect();
+                timer.rows(workspaces.len());
+                workspaces
+            };
+            Ok((workspaces, execution_roots))
+        })
+    }
+
     /// The callback only copies selected material; contention never waits on a writer.
     pub(crate) fn with_workspace_context<T>(
         &self,

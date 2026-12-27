@@ -115,7 +115,11 @@ fn v155_to_v156_agent_states_index_skips_backup_and_supports_bidirectional_write
     );
     assert_eq!(plan.reason, "reviewed compatible range");
 
-    migrate(&mut db, |_, _| Ok(()))?;
+    let step_156 = MIGRATIONS
+        .iter()
+        .find(|m| m.version == WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION)
+        .unwrap();
+    apply_migration(&mut db, step_156, |_, _| Ok(()))?;
     let flag: i64 = db.query_row(
         "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
         [WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION],
@@ -165,6 +169,100 @@ fn v155_to_v156_agent_states_index_skips_backup_and_supports_bidirectional_write
             "v155_writer_run",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn v155_and_v156_to_v157_execution_root_indexes_skip_backup_and_support_bidirectional_writes(
+) -> Result<()> {
+    for base_version in [
+        MIGRATION_COMPATIBILITY_VERSION,
+        WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION,
+    ] {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE execution_root_entries (
+                execution_root_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                filesystem_path TEXT NOT NULL,
+                root_kind TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                removed_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO execution_root_entries VALUES
+                ('er_active', 'ws_a', '/tmp/a', 'git_worktree_root', '2026-01-01T00:00:00Z', NULL,
+                 '{\"execution_root_id\":\"er_active\",\"workspace_id\":\"ws_a\",\"worktree\":{\"registered_by_agent_id\":\"agent_a\"}}'),
+                ('er_tombstone', 'ws_a', '/tmp/b', 'git_worktree_root', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z',
+                 '{\"execution_root_id\":\"er_tombstone\",\"workspace_id\":\"ws_a\",\"removed_at\":\"2026-01-02T00:00:00Z\",\"worktree\":{\"registered_by_agent_id\":\"agent_a\"}}');",
+        )?;
+        seed(&db, 154)?;
+        for version in 155..=base_version {
+            let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
+            apply_migration(&mut db, step, |_, _| Ok(()))?;
+        }
+
+        let plan = inspect_upgrade(&db)?;
+        assert_eq!(plan.current, base_version);
+        assert!(
+            !plan.verified_backup,
+            "v{base_version} -> v157 additive index upgrade must skip verified backup"
+        );
+        assert_eq!(plan.reason, "reviewed compatible range");
+
+        for version in (base_version + 1)..=WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION {
+            let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
+            apply_migration(&mut db, step, |_, _| Ok(()))?;
+        }
+        let flag: i64 = db.query_row(
+            "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
+            [WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION],
+            |row| row.get(0),
+        )?;
+        assert_eq!(flag, 1);
+
+        // Older v155/v156 binaries inspecting a v157 database accept the extra
+        // compatible history without downgrading schema_migrations, and writes
+        // from older binaries keep all v157 indexes coherent.
+        assert!(check_history(
+            &db,
+            WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION,
+            base_version,
+        )?);
+        db.execute_batch(
+            "INSERT INTO execution_root_entries VALUES
+                ('er_old_writer_live', 'ws_b', '/tmp/c', 'git_worktree_root', '2026-01-03T00:00:00Z', NULL,
+                 '{\"execution_root_id\":\"er_old_writer_live\",\"workspace_id\":\"ws_b\",\"worktree\":{\"registered_by_agent_id\":\"agent_a\"}}'),
+                ('er_old_writer_corrupt', 'ws_b', '/tmp/d', 'git_worktree_root', '2026-01-03T00:00:00Z', NULL,
+                 '{bad-json');",
+        )?;
+        let ledger_max: i64 =
+            db.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(ledger_max, WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION);
+
+        let reg_live: Vec<String> = db
+            .prepare(
+                "SELECT execution_root_id
+                 FROM execution_root_entries INDEXED BY idx_execution_root_entries_registrar
+                 WHERE CASE
+                         WHEN json_valid(payload_json) THEN
+                           json_extract(payload_json, '$.worktree.registered_by_agent_id') IS NOT NULL
+                         ELSE 0
+                       END
+                   AND (CASE
+                         WHEN json_valid(payload_json) THEN
+                           json_extract(payload_json, '$.worktree.registered_by_agent_id')
+                         ELSE NULL
+                       END) = 'agent_a'
+                   AND removed_at IS NULL
+                 ORDER BY execution_root_id ASC",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(reg_live, vec!["er_active", "er_old_writer_live"]);
+    }
     Ok(())
 }
 

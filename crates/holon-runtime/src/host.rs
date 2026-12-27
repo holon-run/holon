@@ -529,6 +529,7 @@ pub(crate) struct HostInner {
     static_provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     acp_model_refresh: crate::runtime::acp_model::AcpModelRefreshCoordinator,
     acp_model_cache: Arc<crate::runtime::acp_model_cache::AcpModelDiscoveryCache>,
+    workspace_state_git_cache: Arc<crate::runtime::workspace_git_cache::WorkspaceStateGitCache>,
     // The smoke probe spans multiple turns even when the host reclaims and
     // replaces the agent's runtime between them.
     #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -892,11 +893,25 @@ impl RuntimeHostBridge {
             .upgrade()
             .map(|inner| inner.acp_model_cache.clone())
     }
+
+    pub(crate) fn workspace_state_git_cache(
+        &self,
+    ) -> Option<Arc<crate::runtime::workspace_git_cache::WorkspaceStateGitCache>> {
+        self.inner
+            .upgrade()
+            .map(|inner| inner.workspace_state_git_cache.clone())
+    }
 }
 
 impl RuntimeHost {
     pub fn acp_model_cache(&self) -> &Arc<crate::runtime::acp_model_cache::AcpModelDiscoveryCache> {
         &self.inner.acp_model_cache
+    }
+
+    pub(crate) fn workspace_state_git_cache(
+        &self,
+    ) -> &Arc<crate::runtime::workspace_git_cache::WorkspaceStateGitCache> {
+        &self.inner.workspace_state_git_cache
     }
 }
 

@@ -560,9 +560,7 @@ pub(crate) fn query_workspace_usage_batch_on(
     )
 }
 
-/// Derive multiple display-only workspace/root usage views on an already-open
-/// SQLite connection or transaction using the indexed active-candidate fast
-/// path (#5956).
+#[cfg(test)]
 pub(crate) fn query_workspace_display_usage_batch_on(
     connection: &Connection,
     queries: &[WorkspaceUsageQuery],

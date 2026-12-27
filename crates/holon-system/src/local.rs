@@ -330,16 +330,100 @@ impl ProcessHost for LocalSystem {
     ) -> Result<ProcessResult> {
         let mut command = self.build_command(execution, &req)?;
         let started = Instant::now();
-        let output = match req.timeout {
-            Some(timeout) => tokio::time::timeout(timeout, command.output())
-                .await
-                .context("process timed out")??,
-            None => command.output().await?,
+        let mut child = command.spawn().context("failed to spawn process")?;
+        #[cfg(unix)]
+        let pgid = child.id();
+
+        struct ManagedRunChild {
+            child: Option<tokio::process::Child>,
+            #[cfg(unix)]
+            pgid: Option<u32>,
+            armed: bool,
+        }
+
+        impl Drop for ManagedRunChild {
+            fn drop(&mut self) {
+                if self.armed {
+                    #[cfg(unix)]
+                    if let Some(pgid) = self.pgid {
+                        let _ =
+                            LocalSystem::send_process_group_signal(pgid, libc::SIGKILL, "SIGKILL");
+                    }
+                    if let Some(mut child) = self.child.take() {
+                        #[cfg(not(unix))]
+                        let _ = child.start_kill();
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = child.wait().await;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let mut managed = ManagedRunChild {
+            child: Some(child),
+            #[cfg(unix)]
+            pgid,
+            armed: true,
         };
+
+        let read_stdout = async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_stderr = async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+
+        let outcome = match req.timeout {
+            Some(timeout) => {
+                let wait_fut = async {
+                    let child_ref = managed.child.as_mut().expect("managed child present");
+                    tokio::try_join!(child_ref.wait(), read_stdout, read_stderr)
+                };
+                match tokio::time::timeout(timeout, wait_fut).await {
+                    Ok(joined) => {
+                        managed.armed = false;
+                        joined?
+                    }
+                    Err(_) => {
+                        managed.armed = false;
+                        #[cfg(unix)]
+                        if let Some(pgid) = pgid {
+                            let _ = Self::send_process_group_signal(pgid, libc::SIGKILL, "SIGKILL");
+                        }
+                        if let Some(mut child) = managed.child.take() {
+                            #[cfg(not(unix))]
+                            let _ = child.start_kill();
+                            let _ = child.wait().await;
+                        }
+                        return Err(anyhow!("process timed out"));
+                    }
+                }
+            }
+            None => {
+                let child_ref = managed.child.as_mut().expect("managed child present");
+                let joined = tokio::try_join!(child_ref.wait(), read_stdout, read_stderr)?;
+                managed.armed = false;
+                joined
+            }
+        };
+
         Ok(ProcessResult {
-            exit_status: output.status,
-            stdout: output.stdout,
-            stderr: output.stderr,
+            exit_status: outcome.0,
+            stdout: outcome.1,
+            stderr: outcome.2,
             duration: started.elapsed(),
         })
     }

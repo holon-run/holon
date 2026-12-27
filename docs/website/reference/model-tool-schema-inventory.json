@@ -8177,12 +8177,34 @@
       "stability": "stable"
     },
     {
-      "description": "Read the current agent's workspace lifecycle state. Returns attached workspace\nbindings, the active projection and cwd (with `intent: read|write`,\n`exclusive: false`, and independent `effective_access`), durable\nexecution-root/worktree records (including retained or removed artifacts), and\nderived non-exclusive usage (`usage`, including reference reasons, completeness,\nand concurrent-writer warnings). Concurrent authorized writers can share a root\nand changes can interfere; use `CreateWorktree` when filesystem isolation\nmatters. The model-facing receipt is a bounded summary that prioritizes the\nactive root, roots with active usage, and recent roots; use `output_ref` when\nthe complete canonical evidence is required.\n",
+      "description": "Read the current agent's workspace lifecycle state. Returns attached workspace\nbindings, the active projection and cwd (with `intent: read|write`,\n`exclusive: false`, and independent `effective_access`), durable\nexecution-root/worktree records (active, unavailable, and retained roots by\ndefault; pass `include_removed=true` to include historical soft-deleted\ntombstones beyond an active tombstone), and derived non-exclusive usage\n(`usage`, including reference reasons, completeness, and concurrent-writer\nwarnings). By default `include_git_status=false` skips per-worktree `git status`\nsubprocesses and preserves durable historical `last_cleanup` evidence; pass\n`include_git_status=true` to inspect live working-tree dirty state, and\n`refresh=true` to bypass the host's short-lived read-only Git display cache\n(`refresh=true` alone refreshes worktree inventory without running `git status`).\nConcurrent authorized writers can share a root and changes can interfere; use\n`CreateWorktree` when filesystem isolation matters. The model-facing receipt is\na bounded summary that prioritizes the active root, roots with active usage, and\nrecent roots; use `output_ref` when the complete canonical evidence is required.\n",
       "family": "local_environment",
       "freeform_grammar": null,
       "input_schema": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "include_git_status": {
+            "description": "Inspect live per-worktree working-tree dirty state (`git status`) for\n available linked worktrees. Defaults to `false` so routine workspace\n reads run zero `git status` subprocesses.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_removed": {
+            "description": "Include historical soft-deleted (`removed`) execution-root tombstones in\n `execution_roots`. Defaults to `false` (retaining any visible `active`\n projection tombstone).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "refresh": {
+            "description": "Bypass the host's short-lived read-only Git display cache. Alone\n (`include_git_status=false`), refreshes only Git worktree inventory and\n marker scans without running `git status`; combine with\n `include_git_status=true` to force fresh per-worktree `git status` reads.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
         "required": [],
         "type": "object"
       },

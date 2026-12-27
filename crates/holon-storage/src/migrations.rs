@@ -5396,6 +5396,11 @@ ALTER TABLE provider_quota_incidents
         name: WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME,
         sql: "",
     },
+    Migration {
+        version: WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION,
+        name: WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5418,6 +5423,9 @@ pub const WORKSPACE_USAGE_ACTIVE_REFERENCE_INDEXES_NAME: &str =
     "workspace_usage_active_reference_indexes";
 pub const WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION: i64 = 156;
 pub const WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME: &str = "workspace_usage_agent_states_indexes";
+pub const WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION: i64 = 157;
+pub const WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME: &str =
+    "workspace_state_execution_root_indexes";
 
 /// Durable safe-point injection requests for the pending-queue management
 /// API (#5859). A request is an ordering hint only: delivery still goes
@@ -6601,6 +6609,9 @@ fn apply_migration_transaction(
     if migration.name == WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME {
         migrate_workspace_usage_agent_states_indexes(transaction)?;
     }
+    if migration.name == WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME {
+        migrate_workspace_state_execution_root_indexes(transaction)?;
+    }
     if migration.version >= MIGRATION_COMPATIBILITY_VERSION {
         transaction.execute(
             "INSERT INTO schema_migrations (version, name, applied_at, backward_compatible)
@@ -7105,6 +7116,64 @@ fn migrate_workspace_usage_agent_states_indexes(transaction: &Transaction<'_>) -
                    OR json_extract(payload_json, '$.active_workspace_entry') IS NOT NULL
                    OR json_extract(payload_json, '$.worktree_session') IS NOT NULL
                    OR json_extract(payload_json, '$.current_run_id') IS NOT NULL
+                 ELSE 1
+               END;",
+    )?;
+    Ok(())
+}
+
+/// Additive partial/expression indexes for scoped `workspace_state` execution-root
+/// visibility and malformed-JSON fail-closed detection (#5981).
+fn migrate_workspace_state_execution_root_indexes(transaction: &Transaction<'_>) -> Result<()> {
+    if !table_exists_tx(transaction, "execution_root_entries")? {
+        return Ok(());
+    }
+    let columns = transaction
+        .prepare("PRAGMA table_info(execution_root_entries)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let has_required_columns = [
+        "execution_root_id",
+        "workspace_id",
+        "removed_at",
+        "payload_json",
+    ]
+    .iter()
+    .all(|expected| columns.iter().any(|col| col == expected));
+    if !has_required_columns {
+        return Ok(());
+    }
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_execution_root_entries_workspace_active
+         ON execution_root_entries(workspace_id)
+         WHERE removed_at IS NULL;
+
+         CREATE INDEX IF NOT EXISTS idx_execution_root_entries_registrar
+         ON execution_root_entries(
+           (CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json, '$.worktree.registered_by_agent_id')
+                 ELSE NULL END),
+           removed_at
+         )
+         WHERE CASE
+                 WHEN json_valid(payload_json) THEN
+                   json_extract(payload_json, '$.worktree.registered_by_agent_id') IS NOT NULL
+                 ELSE 0
+               END;
+
+         CREATE INDEX IF NOT EXISTS idx_execution_root_entries_malformed
+         ON execution_root_entries(execution_root_id)
+         WHERE CASE
+                 WHEN json_valid(payload_json) THEN
+                   json_type(payload_json) != 'object'
+                   OR (
+                     json_extract(payload_json, '$.worktree') IS NOT NULL
+                     AND json_type(payload_json, '$.worktree') != 'object'
+                   )
+                   OR (
+                     json_extract(payload_json, '$.worktree.registered_by_agent_id') IS NOT NULL
+                     AND json_type(payload_json, '$.worktree.registered_by_agent_id') != 'text'
+                   )
                  ELSE 1
                END;",
     )?;

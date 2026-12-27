@@ -14,8 +14,10 @@ pub(crate) async fn execute(
     _authority_class: &AuthorityClass,
     input: &Value,
 ) -> Result<crate::tool::ToolResult> {
-    let _: GetWorkspaceStateArgs = parse_tool_args(NAME, input)?;
-    let state = runtime.workspace_state_result().await?;
+    let args: GetWorkspaceStateArgs = parse_tool_args(NAME, input)?;
+    let state = runtime
+        .workspace_state_result_with_options(args.options())
+        .await?;
     let _serialize = crate::diagnostics::attribution::WORKSPACE_STATE_SERIALIZE.start();
     serialize_success(NAME, &state)
 }

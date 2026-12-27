@@ -169,14 +169,62 @@ pub(crate) fn run_git(path: &Path, args: &[&str]) -> Result<std::process::Output
         return Err(io::Error::from(io::ErrorKind::TimedOut).into());
     }
     tokio::runtime::Handle::current().block_on(async {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
         let mut command = tokio::process::Command::from(command);
         command
             .kill_on_drop(true)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null());
-        Ok(tokio::time::timeout(remaining, command.output())
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn()?;
+        #[cfg(unix)]
+        let pgid = child.id();
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let wait_fut = async {
+            let read_out = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    tokio::io::AsyncReadExt::read_to_end(pipe, &mut buf).await?;
+                }
+                Ok::<Vec<u8>, io::Error>(buf)
+            };
+            let read_err = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    tokio::io::AsyncReadExt::read_to_end(pipe, &mut buf).await?;
+                }
+                Ok::<Vec<u8>, io::Error>(buf)
+            };
+            tokio::try_join!(child.wait(), read_out, read_err)
+        };
+        match tokio::time::timeout(remaining, wait_fut).await {
+            Ok(joined) => {
+                let (status, stdout, stderr) = joined?;
+                Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                })
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pgid) = pgid {
+                    unsafe {
+                        let _ = libc::kill(-(pgid as i32), libc::SIGKILL);
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(io::Error::from(io::ErrorKind::TimedOut).into())
+            }
+        }
     })
 }
 
@@ -755,7 +803,7 @@ fn normalize_lexical(base: &Path, target: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-fn read_admin_gitdir_checkout(admin: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn read_admin_gitdir_checkout(admin: &Path) -> Result<Option<PathBuf>> {
     let gitdir_file = admin.join("gitdir");
     let (_, contents) = read_bounded_ordinary_file(&gitdir_file)?;
     let text = std::str::from_utf8(&contents).context("non-UTF-8 worktree gitdir file")?;
@@ -773,7 +821,9 @@ fn read_admin_gitdir_checkout(admin: &Path) -> Result<Option<PathBuf>> {
     }))
 }
 
-fn scan_worktree_markers(common_dir: &Path) -> HashMap<String, (PathBuf, Option<PathBuf>)> {
+pub(super) fn scan_worktree_markers(
+    common_dir: &Path,
+) -> HashMap<String, (PathBuf, Option<PathBuf>)> {
     let mut found = HashMap::new();
     let worktrees_dir = common_dir.join("worktrees");
     let Ok(entries) = fs::read_dir(&worktrees_dir) else {

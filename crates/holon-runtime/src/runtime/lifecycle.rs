@@ -1519,6 +1519,8 @@ impl RuntimeHandle {
         guard.persist_state(&self.inner.storage).await?;
         let state = guard.state.clone();
         drop(guard);
+        self.workspace_state_git_cache()
+            .invalidate_workspace(&workspace.workspace_id);
         self.append_original_audit_event(AuditEvent::legacy(
             "workspace_attached",
             serde_json::json!({
@@ -1589,6 +1591,8 @@ impl RuntimeHandle {
             guard.persist_state(&self.inner.storage).await?;
             guard.state.id.clone()
         };
+        self.workspace_state_git_cache()
+            .invalidate_workspace(workspace_id);
 
         self.append_original_audit_event(AuditEvent::legacy(
             "workspace_detached",
@@ -1850,6 +1854,12 @@ impl RuntimeHandle {
             guard.state.projection_recovery_notice = None;
             guard.persist_state(&self.inner.storage).await?;
         }
+        if let Some(prev) = state.active_workspace_entry.as_ref() {
+            self.workspace_state_git_cache()
+                .invalidate_workspace(&prev.workspace_id);
+        }
+        self.workspace_state_git_cache()
+            .invalidate_workspace(&workspace.workspace_id);
         let state = self.agent_state().await?;
         self.sync_effective_skill_roots_for_state(&state).await?;
         self.append_original_audit_event(AuditEvent::legacy(
@@ -1894,6 +1904,11 @@ impl RuntimeHandle {
         if entry.workspace_id != crate::types::agent_home_workspace_id(&guard.state.id) {
             guard.state.projection_recovery_notice = None;
         }
+        let previous_workspace_id = guard
+            .state
+            .active_workspace_entry
+            .as_ref()
+            .map(|prev| prev.workspace_id.clone());
         guard.state.active_workspace_entry = Some(entry.clone());
         guard.state.worktree_session = worktree_session;
         if let Err(error) = guard.persist_state(&self.inner.storage).await {
@@ -1903,6 +1918,13 @@ impl RuntimeHandle {
                 return Err(error);
             }
         }
+        drop(guard);
+        if let Some(prev_ws) = previous_workspace_id.as_deref() {
+            self.workspace_state_git_cache()
+                .invalidate_workspace(prev_ws);
+        }
+        self.workspace_state_git_cache()
+            .invalidate_workspace(&entry.workspace_id);
         Ok(())
     }
 

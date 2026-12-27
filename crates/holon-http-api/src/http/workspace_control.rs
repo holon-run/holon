@@ -14,7 +14,7 @@ use super::{
     error_response, normalize_optional_non_empty, ApiJson, AppState,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -23,7 +23,8 @@ use holon_client::wire::{
     RemoveWorktreeRequest, SwitchWorkspaceRequest,
 };
 use holon_domain::{
-    CreateWorktreeResult, RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceStateResult,
+    CreateWorktreeResult, RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceStateOptions,
+    WorkspaceStateResult,
 };
 use holon_runtime::runtime::{
     ExistingWorktreePolicy, RuntimeHandle, WorkspaceSwitchAccessRequest, WorkspaceSwitchTarget,
@@ -43,16 +44,21 @@ pub async fn workspace_state(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    query: Result<Query<WorkspaceStateOptions>, QueryRejection>,
 ) -> HttpResult<Json<WorkspaceStateResult>> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let _ = declared_control_caller(&headers)?;
+    let Query(options) = query.map_err(|err| bad_request(err.body_text()))?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
         .await
         .map_err(agent_access_error)?;
     Ok(Json(
-        runtime.workspace_state().await.map_err(error_response)?,
+        runtime
+            .workspace_state_with_options(options)
+            .await
+            .map_err(error_response)?,
     ))
 }
 

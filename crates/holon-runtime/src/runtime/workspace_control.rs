@@ -1,9 +1,13 @@
 use super::worktree_evidence::CurrentCheckout;
 use super::*;
 
-use std::collections::hash_map::Entry;
+use futures_util::stream::{self, StreamExt};
 use std::ffi::OsString;
 
+use super::workspace_git_cache::{
+    CachedWorktreeStatus, WorkspaceInventoryKey, WorkspaceStateGitCache, WorktreeStatusKey,
+    DISPLAY_GIT_COMMAND_TIMEOUT, MAX_CONCURRENT_WORKTREE_INSPECTIONS,
+};
 use crate::diagnostics::attribution;
 use crate::runtime_error::RuntimeError;
 use crate::system::{
@@ -14,8 +18,9 @@ use crate::tool::error::LifecycleRejection;
 use crate::types::{
     AttachWorkspaceResult, CreateWorktreeResult, DetachWorkspaceResult, ExecutionRootEntry,
     RemoveWorktreeResult, SwitchWorkspaceResult, WorkspaceActiveProjection, WorkspaceCapabilities,
-    WorkspaceRootUsageView, WorkspaceStateResult, WorktreeArtifactMetadata, WorktreeAvailability,
-    WorktreeCleanupEvidence, WorktreeProvenance, WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE,
+    WorkspaceRootUsageView, WorkspaceStateOptions, WorkspaceStateResult, WorktreeArtifactMetadata,
+    WorktreeAvailability, WorktreeCleanupEvidence, WorktreeProvenance,
+    WORKSPACE_EXCLUSIVITY_REMOVED_GUIDANCE,
 };
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -113,38 +118,25 @@ pub(crate) struct GitWorktreeRecord {
     pub(crate) locked: Option<String>,
 }
 
-#[derive(Default)]
-struct WorkspaceGitInventory {
-    workspaces: HashMap<String, std::result::Result<HashMap<PathBuf, GitWorktreeRecord>, String>>,
-}
-
-impl WorkspaceGitInventory {
-    async fn records(
-        &mut self,
-        workspace_id: &str,
-        load: impl std::future::Future<Output = Result<Vec<GitWorktreeRecord>>>,
-    ) -> &std::result::Result<HashMap<PathBuf, GitWorktreeRecord>, String> {
-        match self.workspaces.entry(workspace_id.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(
-                load.await
-                    .map(|records| {
-                        records
-                            .into_iter()
-                            .map(|record| (record.path.clone(), record))
-                            .collect()
-                    })
-                    .map_err(|error| error.to_string()),
-            ),
-        }
-    }
-}
-
 impl RuntimeHandle {
+    pub(crate) fn workspace_state_git_cache(&self) -> &Arc<WorkspaceStateGitCache> {
+        &self.inner.workspace_state_git_cache
+    }
+
     /// Control-plane workspace state read, aligned with the `GetWorkspaceState`
     /// built-in tool. Exposed for the HTTP control surface and CLI.
     pub async fn workspace_state(&self) -> Result<WorkspaceStateResult> {
-        self.workspace_state_result().await
+        self.workspace_state_with_options(WorkspaceStateOptions::default())
+            .await
+    }
+
+    /// Control-plane workspace state read with explicit tombstones, opt-in live
+    /// `git status`, or display-cache refresh options (#5981).
+    pub async fn workspace_state_with_options(
+        &self,
+        options: WorkspaceStateOptions,
+    ) -> Result<WorkspaceStateResult> {
+        self.workspace_state_result_with_options(options).await
     }
 
     /// Control-plane workspace switch, aligned with the `SwitchWorkspace`
@@ -937,6 +929,97 @@ impl RuntimeHandle {
     }
 
     pub(crate) async fn workspace_state_result(&self) -> Result<WorkspaceStateResult> {
+        self.workspace_state_result_with_options(WorkspaceStateOptions::default())
+            .await
+    }
+
+    pub(crate) async fn workspace_state_result_with_options(
+        &self,
+        options: WorkspaceStateOptions,
+    ) -> Result<WorkspaceStateResult> {
+        enum FsIdentityProbe {
+            CachedInventoryMismatch,
+            Moved(PathBuf),
+            MissingWithAdminDir,
+            MissingNeedsMarkerScan,
+            VerifiedPresent,
+        }
+
+        fn probe_worktree_fs_and_identity_blocking(
+            workspace: &WorkspaceEntry,
+            entry: &ExecutionRootEntry,
+            has_listed_record: bool,
+            inventory_from_cache: bool,
+        ) -> Result<FsIdentityProbe> {
+            let dir_present = match super::worktree_evidence::ordinary_directory_classified(
+                &entry.filesystem_path,
+            ) {
+                Ok(meta) => meta.is_some(),
+                Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
+                    anyhow::bail!("permission_denied: {detail}");
+                }
+                Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
+                    anyhow::bail!("path_not_directory: {detail}");
+                }
+                Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
+                    anyhow::bail!("mount_or_repository_uncertain: {detail}");
+                }
+            };
+            if inventory_from_cache && dir_present != has_listed_record {
+                return Ok(FsIdentityProbe::CachedInventoryMismatch);
+            }
+            if !dir_present {
+                if let Some(admin) = entry
+                    .worktree
+                    .as_ref()
+                    .and_then(|tree| tree.git_dir.as_deref())
+                {
+                    if matches!(
+                        super::worktree_evidence::ordinary_directory_classified(admin),
+                        Ok(Some(_))
+                    ) {
+                        if let Ok(Some(target)) =
+                            super::worktree_evidence::read_admin_gitdir_checkout(admin)
+                        {
+                            if target != entry.filesystem_path {
+                                return Ok(FsIdentityProbe::Moved(target));
+                            }
+                        }
+                        return Ok(FsIdentityProbe::MissingWithAdminDir);
+                    }
+                }
+                return Ok(FsIdentityProbe::MissingNeedsMarkerScan);
+            }
+            if !has_listed_record {
+                anyhow::bail!(
+                    "worktree is missing from live git state; path is occupied by an unregistered directory"
+                );
+            }
+            if matches!(
+                std::fs::symlink_metadata(entry.filesystem_path.join(".git")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ) {
+                anyhow::bail!("worktree path is not a git repository (missing .git metadata)");
+            }
+            super::worktree_evidence::with_git_budget(DISPLAY_GIT_COMMAND_TIMEOUT, || {
+                super::worktree_evidence::verify_live_generation_without_inventory(workspace, entry)
+            })
+            .map_err(
+                |error| match super::worktree_evidence::classify_evidence_error(&error) {
+                    super::worktree_evidence::WorktreeProbe::PermissionDenied { detail } => {
+                        anyhow!("permission_denied: {detail}")
+                    }
+                    super::worktree_evidence::WorktreeProbe::MountOrRepositoryUncertain {
+                        detail,
+                    } => {
+                        anyhow!("mount_or_repository_uncertain: {detail}")
+                    }
+                    _ => anyhow!("worktree identity mismatch: {error}"),
+                },
+            )?;
+            Ok(FsIdentityProbe::VerifiedPresent)
+        }
+
         let _total = attribution::WORKSPACE_STATE_TOTAL.start();
         let state = {
             let lock_wait = attribution::WORKSPACE_STATE_AGENT_LOCK.start();
@@ -945,66 +1028,33 @@ impl RuntimeHandle {
             let _clone = attribution::WORKSPACE_STATE_AGENT_CLONE.start();
             guard.state.clone()
         };
-        let all_roots = {
-            let mut timer = attribution::WORKSPACE_STATE_ROOT_RECORDS.start();
-            let roots = self
-                .inner
-                .runtime_db
-                .execution_root_entries()
-                .latest_all()?;
-            timer.rows(roots.len());
-            roots
-        };
-        let related_workspace_ids = all_roots
-            .iter()
-            .filter(|entry| {
-                state
-                    .attached_workspaces
-                    .iter()
-                    .any(|workspace_id| workspace_id == &entry.workspace_id)
-                    || entry.worktree.as_ref().is_some_and(|tree| {
-                        tree.registered_by_agent_id.as_ref() == Some(&state.id)
-                            && tree.registered_by_incarnation == Some(self.instance_incarnation())
-                    })
-            })
-            .map(|entry| entry.workspace_id.clone())
-            .collect::<HashSet<_>>();
-        let workspaces = {
-            let mut timer = attribution::WORKSPACE_STATE_WORKSPACE_RECORDS.start();
-            let workspaces = self.inner.storage.latest_workspace_entries()?;
-            timer.rows(workspaces.len());
-            workspaces
-        };
-        let mut workspaces = workspaces
-            .into_iter()
-            .filter(|workspace| {
-                state
-                    .attached_workspaces
-                    .iter()
-                    .any(|workspace_id| workspace_id == &workspace.workspace_id)
-                    || related_workspace_ids.contains(&workspace.workspace_id)
-            })
-            .collect::<Vec<_>>();
-        workspaces.sort_by(|left, right| left.workspace_id.cmp(&right.workspace_id));
+        let active_projection = state.active_workspace_entry.as_ref().map(|entry| {
+            (
+                entry.workspace_id.as_str(),
+                entry.execution_root_id.as_str(),
+            )
+        });
+        let (workspaces, mut execution_roots) =
+            self.inner.runtime_db.load_workspace_state_records(
+                &state.id,
+                self.instance_incarnation(),
+                &state.attached_workspaces,
+                active_projection,
+                options.include_removed,
+            )?;
 
-        let mut execution_roots = all_roots
-            .into_iter()
-            .filter(|entry| {
-                state
-                    .attached_workspaces
-                    .iter()
-                    .any(|workspace_id| workspace_id == &entry.workspace_id)
-                    || entry.worktree.as_ref().is_some_and(|tree| {
-                        tree.registered_by_agent_id.as_ref() == Some(&state.id)
-                            && tree.registered_by_incarnation == Some(self.instance_incarnation())
-                    })
-            })
-            .collect::<Vec<_>>();
-        let mut inventory = WorkspaceGitInventory::default();
-        for entry in execution_roots
-            .iter_mut()
-            .filter(|entry| entry.root_kind == WorkspaceProjectionKind::GitWorktreeRoot)
-        {
+        let workspaces_by_id: HashMap<String, WorkspaceEntry> = workspaces
+            .iter()
+            .cloned()
+            .map(|ws| (ws.workspace_id.clone(), ws))
+            .collect();
+        let cache = self.workspace_state_git_cache();
+
+        let mut inspect_indices = Vec::new();
+        for (idx, entry) in execution_roots.iter_mut().enumerate() {
+            if entry.root_kind != WorkspaceProjectionKind::GitWorktreeRoot {
+                continue;
+            }
             if entry.removed_at.is_some() {
                 if let Some(worktree) = entry.worktree.as_mut() {
                     worktree.availability = Some(WorktreeAvailability::Removed);
@@ -1043,144 +1093,357 @@ impl RuntimeHandle {
                 });
                 continue;
             }
-            let Some(workspace) = workspaces
-                .iter()
-                .find(|workspace| workspace.workspace_id == entry.workspace_id)
-            else {
+            if !workspaces_by_id.contains_key(&entry.workspace_id) {
                 worktree.availability = Some(WorktreeAvailability::Unavailable);
                 continue;
-            };
-            let entry_snapshot = entry.clone();
-            let workspace_snapshot = workspace.clone();
-            let inspection = async {
-                let records = inventory
-                    .records(&workspace.workspace_id, async {
-                        let mut timer = attribution::WORKSPACE_STATE_GIT_LIST.start();
-                        let records = self.git_worktree_records(workspace).await?;
-                        timer.rows(records.len());
-                        Ok(records)
-                    })
-                    .await
-                    .as_ref()
-                    .map_err(|error| anyhow!("{error}"))?;
-                let dir_present = match super::worktree_evidence::ordinary_directory_classified(
-                    &entry_snapshot.filesystem_path,
-                ) {
-                    Ok(meta) => meta.is_some(),
-                    Err(super::worktree_evidence::PathProbeError::PermissionDenied(detail)) => {
-                        anyhow::bail!("permission_denied: {detail}");
-                    }
-                    Err(super::worktree_evidence::PathProbeError::NotDirectory(detail)) => {
-                        anyhow::bail!("path_not_directory: {detail}");
-                    }
-                    Err(super::worktree_evidence::PathProbeError::Io(detail)) => {
-                        anyhow::bail!("mount_or_repository_uncertain: {detail}");
-                    }
-                };
-                let listed_record = records.get(&entry_snapshot.filesystem_path).cloned();
-                if !dir_present {
-                    if let Some(moved_to) =
-                        super::worktree_evidence::detect_moved_worktree(&entry_snapshot)
-                    {
-                        anyhow::bail!(
-                            "worktree_moved: worktree directory moved to {}",
-                            moved_to.display()
-                        );
-                    }
-                    if listed_record.is_some()
-                        || entry_snapshot
-                            .worktree
-                            .as_ref()
-                            .and_then(|tree| tree.git_dir.as_deref())
-                            .is_some_and(|admin| {
-                                matches!(
-                                    super::worktree_evidence::ordinary_directory_classified(admin),
-                                    Ok(Some(_))
-                                )
-                            })
-                    {
-                        anyhow::bail!(
-                            "worktree directory is missing while Git worktree record still exists"
-                        );
-                    }
-                    anyhow::bail!("worktree is missing from live git state");
-                }
-                let record = listed_record.ok_or_else(|| {
-                    anyhow!(
-                        "worktree is missing from live git state; path is occupied by an unregistered directory"
-                    )
-                })?;
-                if matches!(
-                    std::fs::symlink_metadata(entry_snapshot.filesystem_path.join(".git")),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                ) {
-                    anyhow::bail!("worktree path is not a git repository (missing .git metadata)");
-                }
-                tokio::task::spawn_blocking(move || {
-                    super::worktree_evidence::verify_live_generation_without_inventory(
-                        &workspace_snapshot,
-                        &entry_snapshot,
-                    )
-                })
-                .await
-                .map_err(|error| anyhow!("worktree identity check failed: {error}"))?
-                .map_err(|error| match super::worktree_evidence::classify_evidence_error(&error) {
-                    super::worktree_evidence::WorktreeProbe::PermissionDenied { detail } => {
-                        anyhow!("permission_denied: {detail}")
-                    }
-                    super::worktree_evidence::WorktreeProbe::MountOrRepositoryUncertain {
-                        detail,
-                    } => {
-                        anyhow!("mount_or_repository_uncertain: {detail}")
-                    }
-                    _ => anyhow!("worktree identity mismatch: {error}"),
-                })?;
-                let changed_files = {
-                    let mut timer = attribution::WORKSPACE_STATE_GIT_STATUS.start();
-                    let files = self.changed_files(workspace, &record.path).await?;
-                    timer.rows(files.len());
-                    files
-                };
-                Ok::<_, anyhow::Error>((record, changed_files))
             }
-            .await;
-            let worktree = entry
-                .worktree
-                .as_mut()
-                .expect("worktree metadata inserted above");
-            match inspection {
-                Ok((record, changed_files)) => {
-                    worktree.availability = Some(WorktreeAvailability::Available);
-                    worktree.branch = record
-                        .branch_ref
-                        .as_deref()
-                        .and_then(short_branch_name)
-                        .map(str::to_owned);
-                    worktree.branch_ref = record.branch_ref;
-                    worktree.head_commit = record.head;
-                    worktree.detached = record.detached;
-                    worktree.last_cleanup = Some(WorktreeCleanupEvidence {
-                        status: if changed_files.is_empty() {
-                            "clean".into()
-                        } else {
-                            "dirty".into()
-                        },
-                        changed_files,
-                        error: record
-                            .locked
-                            .filter(|reason| !reason.is_empty())
-                            .map(|reason| format!("worktree is locked: {reason}")),
-                        inspected_at: chrono::Utc::now(),
-                    });
+            inspect_indices.push(idx);
+        }
+
+        if !inspect_indices.is_empty() {
+            if options.refresh {
+                let mut refreshed_common_dirs = HashSet::new();
+                for &idx in &inspect_indices {
+                    if let Some(common_dir) = execution_roots[idx]
+                        .worktree
+                        .as_ref()
+                        .and_then(|tree| tree.git_common_dir.as_ref())
+                    {
+                        if refreshed_common_dirs.insert(common_dir.clone()) {
+                            cache.invalidate_common_dir(common_dir);
+                        }
+                    }
                 }
-                Err(error) => {
-                    worktree.availability = Some(WorktreeAvailability::Unavailable);
-                    worktree.last_cleanup = Some(WorktreeCleanupEvidence {
-                        status: "inspection_failed".into(),
-                        changed_files: Vec::new(),
-                        error: Some(error.to_string()),
-                        inspected_at: chrono::Utc::now(),
-                    });
+            }
+
+            let mut distinct_workspaces = Vec::new();
+            let mut seen_workspaces = HashSet::new();
+            for &idx in &inspect_indices {
+                let ws_id = &execution_roots[idx].workspace_id;
+                if seen_workspaces.insert(ws_id.clone()) {
+                    if let Some(ws) = workspaces_by_id.get(ws_id) {
+                        distinct_workspaces.push(ws.clone());
+                    }
+                }
+            }
+
+            let inventory_pairs = stream::iter(distinct_workspaces)
+                .map(|ws| {
+                    let ws_id = ws.workspace_id.clone();
+                    let key = WorkspaceInventoryKey {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_anchor: ws.workspace_anchor.clone(),
+                    };
+                    async move {
+                        let loaded = cache
+                            .get_or_load_inventory(key, options.refresh, || {
+                                let ws_for_load = ws.clone();
+                                async move {
+                                    let _permit = cache.acquire_inspection_permit().await;
+                                    let mut timer = attribution::WORKSPACE_STATE_GIT_LIST.start();
+                                    let records = self
+                                        .display_git_worktree_records(&ws_for_load)
+                                        .await
+                                        .map_err(|err| err.to_string())?;
+                                    timer.rows(records.len());
+                                    let map = records
+                                        .into_iter()
+                                        .map(|record| (record.path.clone(), record))
+                                        .collect();
+                                    Ok(Arc::new(map))
+                                }
+                            })
+                            .await;
+                        (ws_id, loaded)
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_WORKTREE_INSPECTIONS)
+                .collect::<Vec<_>>()
+                .await;
+            let inventories: HashMap<
+                String,
+                std::result::Result<(Arc<HashMap<PathBuf, GitWorktreeRecord>>, bool), String>,
+            > = inventory_pairs.into_iter().collect();
+
+            let root_tasks = inspect_indices
+                .into_iter()
+                .map(|idx| {
+                    let entry_snapshot = execution_roots[idx].clone();
+                    let workspace_snapshot = workspaces_by_id
+                        .get(&entry_snapshot.workspace_id)
+                        .cloned()
+                        .expect("workspace verified above");
+                    let ws_inventory = inventories
+                        .get(&entry_snapshot.workspace_id)
+                        .cloned()
+                        .expect("workspace inventory loaded above");
+                    async move {
+                        let inspection = async {
+                            let (mut records, mut from_cache) =
+                                ws_inventory.map_err(|error| anyhow!("{error}"))?;
+                            let probe = loop {
+                                let has_listed =
+                                    records.contains_key(&entry_snapshot.filesystem_path);
+                                let ws_for_probe = workspace_snapshot.clone();
+                                let entry_for_probe = entry_snapshot.clone();
+                                let outcome = {
+                                    let _permit = cache.acquire_inspection_permit().await;
+                                    tokio::task::spawn_blocking(move || {
+                                        probe_worktree_fs_and_identity_blocking(
+                                            &ws_for_probe,
+                                            &entry_for_probe,
+                                            has_listed,
+                                            from_cache,
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|error| {
+                                        anyhow!("worktree identity check failed: {error}")
+                                    })??
+                                };
+                                match outcome {
+                                    FsIdentityProbe::CachedInventoryMismatch => {
+                                        let key = WorkspaceInventoryKey {
+                                            workspace_id: workspace_snapshot.workspace_id.clone(),
+                                            workspace_anchor: workspace_snapshot
+                                                .workspace_anchor
+                                                .clone(),
+                                        };
+                                        let (fresh_records, _) = cache
+                                            .get_or_load_inventory(key, true, || {
+                                                let ws_for_load = workspace_snapshot.clone();
+                                                async move {
+                                                    let _permit =
+                                                        cache.acquire_inspection_permit().await;
+                                                    let mut timer =
+                                                        attribution::WORKSPACE_STATE_GIT_LIST
+                                                            .start();
+                                                    let list = self
+                                                        .display_git_worktree_records(&ws_for_load)
+                                                        .await
+                                                        .map_err(|err| err.to_string())?;
+                                                    timer.rows(list.len());
+                                                    Ok(Arc::new(
+                                                        list.into_iter()
+                                                            .map(|r| (r.path.clone(), r))
+                                                            .collect(),
+                                                    ))
+                                                }
+                                            })
+                                            .await
+                                            .map_err(|error| anyhow!("{error}"))?;
+                                        records = fresh_records;
+                                        from_cache = false;
+                                    }
+                                    other => break other,
+                                }
+                            };
+
+                            match probe {
+                                FsIdentityProbe::CachedInventoryMismatch => {
+                                    unreachable!("handled in loop")
+                                }
+                                FsIdentityProbe::Moved(moved_to) => {
+                                    anyhow::bail!(
+                                        "worktree_moved: worktree directory moved to {}",
+                                        moved_to.display()
+                                    );
+                                }
+                                FsIdentityProbe::MissingWithAdminDir => {
+                                    anyhow::bail!(
+                                        "worktree directory is missing while Git worktree record still exists"
+                                    );
+                                }
+                                FsIdentityProbe::MissingNeedsMarkerScan => {
+                                    if let Some(worktree) = entry_snapshot.worktree.as_ref() {
+                                        if let (Some(common), Some(generation)) = (
+                                            worktree.git_common_dir.as_ref(),
+                                            worktree.generation.as_ref(),
+                                        ) {
+                                            let common_path = common.clone();
+                                            let (markers, _) = cache
+                                                .get_or_load_common_dir_markers(
+                                                    common_path.clone(),
+                                                    false,
+                                                    || {
+                                                        let scan_dir = common_path.clone();
+                                                        async move {
+                                                            let _permit = cache
+                                                                .acquire_inspection_permit()
+                                                                .await;
+                                                            tokio::task::spawn_blocking(move || {
+                                                                Arc::new(
+                                                                    super::worktree_evidence::scan_worktree_markers(
+                                                                        &scan_dir,
+                                                                    ),
+                                                                )
+                                                            })
+                                                            .await
+                                                            .map_err(|err| err.to_string())
+                                                        }
+                                                    },
+                                                )
+                                                .await
+                                                .map_err(|err| anyhow!("{err}"))?;
+                                            if let Some((_, Some(moved_to))) =
+                                                markers.get(&generation.token)
+                                            {
+                                                if moved_to.as_path()
+                                                    != entry_snapshot.filesystem_path.as_path()
+                                                {
+                                                    anyhow::bail!(
+                                                        "worktree_moved: worktree directory moved to {}",
+                                                        moved_to.display()
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if records.contains_key(&entry_snapshot.filesystem_path) {
+                                        anyhow::bail!(
+                                            "worktree directory is missing while Git worktree record still exists"
+                                        );
+                                    }
+                                    anyhow::bail!("worktree is missing from live git state");
+                                }
+                                FsIdentityProbe::VerifiedPresent => {}
+                            }
+
+                            let record = records
+                                .get(&entry_snapshot.filesystem_path)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "worktree is missing from live git state; path is occupied by an unregistered directory"
+                                    )
+                                })?;
+
+                            let maybe_status = if options.include_git_status {
+                                let generation_token = entry_snapshot
+                                    .worktree
+                                    .as_ref()
+                                    .and_then(|tree| tree.generation.as_ref())
+                                    .map(|gen| gen.token.clone());
+                                let status = match generation_token {
+                                    Some(token) => {
+                                        let key = WorktreeStatusKey {
+                                            workspace_id: workspace_snapshot.workspace_id.clone(),
+                                            execution_root_id: entry_snapshot
+                                                .execution_root_id
+                                                .clone(),
+                                            filesystem_path: record.path.clone(),
+                                            generation_token: token,
+                                            head_commit: record.head.clone(),
+                                            branch_ref: record.branch_ref.clone(),
+                                            detached: record.detached,
+                                            locked: record.locked.clone(),
+                                        };
+                                        let ws_for_status = workspace_snapshot.clone();
+                                        let path_for_status = record.path.clone();
+                                        let (cached_status, _) = cache
+                                            .get_or_load_worktree_status(
+                                                key,
+                                                options.refresh,
+                                                || {
+                                                    let ws_s = ws_for_status.clone();
+                                                    let path_s = path_for_status.clone();
+                                                    async move {
+                                                        let _permit = cache
+                                                            .acquire_inspection_permit()
+                                                            .await;
+                                                        let mut timer = attribution::WORKSPACE_STATE_GIT_STATUS.start();
+                                                        let changed_files = self
+                                                            .display_changed_files(&ws_s, &path_s)
+                                                            .await
+                                                            .map_err(|err| err.to_string())?;
+                                                        timer.rows(changed_files.len());
+                                                        Ok(CachedWorktreeStatus {
+                                                            changed_files,
+                                                            inspected_at: chrono::Utc::now(),
+                                                        })
+                                                    }
+                                                },
+                                            )
+                                            .await
+                                            .map_err(|err| anyhow!("{err}"))?;
+                                        cached_status
+                                    }
+                                    None => {
+                                        let _permit = cache.acquire_inspection_permit().await;
+                                        let mut timer =
+                                            attribution::WORKSPACE_STATE_GIT_STATUS.start();
+                                        let changed_files = self
+                                            .display_changed_files(
+                                                &workspace_snapshot,
+                                                &record.path,
+                                            )
+                                            .await?;
+                                        timer.rows(changed_files.len());
+                                        CachedWorktreeStatus {
+                                            changed_files,
+                                            inspected_at: chrono::Utc::now(),
+                                        }
+                                    }
+                                };
+                                Some(status)
+                            } else {
+                                None
+                            };
+
+                            Ok::<_, anyhow::Error>((record, maybe_status))
+                        }
+                        .await;
+                        (idx, inspection)
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            let root_outcomes = stream::iter(root_tasks)
+                .buffer_unordered(MAX_CONCURRENT_WORKTREE_INSPECTIONS)
+                .collect::<Vec<_>>()
+                .await;
+
+            for (idx, inspection) in root_outcomes {
+                let worktree = execution_roots[idx]
+                    .worktree
+                    .as_mut()
+                    .expect("worktree metadata inserted above");
+                match inspection {
+                    Ok((record, maybe_status)) => {
+                        worktree.availability = Some(WorktreeAvailability::Available);
+                        worktree.branch = record
+                            .branch_ref
+                            .as_deref()
+                            .and_then(short_branch_name)
+                            .map(str::to_owned);
+                        worktree.branch_ref = record.branch_ref;
+                        worktree.head_commit = record.head;
+                        worktree.detached = record.detached;
+                        if let Some(status) = maybe_status {
+                            worktree.last_cleanup = Some(WorktreeCleanupEvidence {
+                                status: if status.changed_files.is_empty() {
+                                    "clean".into()
+                                } else {
+                                    "dirty".into()
+                                },
+                                changed_files: status.changed_files,
+                                error: record
+                                    .locked
+                                    .filter(|reason| !reason.is_empty())
+                                    .map(|reason| format!("worktree is locked: {reason}")),
+                                inspected_at: status.inspected_at,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        worktree.availability = Some(WorktreeAvailability::Unavailable);
+                        worktree.last_cleanup = Some(WorktreeCleanupEvidence {
+                            status: "inspection_failed".into(),
+                            changed_files: Vec::new(),
+                            error: Some(error.to_string()),
+                            inspected_at: chrono::Utc::now(),
+                        });
+                    }
                 }
             }
         }
@@ -1200,12 +1463,19 @@ impl RuntimeHandle {
             let mut queried_roots = Vec::<(String, String)>::new();
             let mut seen_roots = HashSet::<(String, String)>::new();
             if let Some(active) = state.active_workspace_entry.as_ref() {
-                let key = (
-                    active.workspace_id.clone(),
-                    active.execution_root_id.clone(),
-                );
-                if seen_roots.insert(key.clone()) {
-                    queried_roots.push(key);
+                let active_is_removed_tombstone = execution_roots.iter().any(|entry| {
+                    entry.removed_at.is_some()
+                        && entry.workspace_id == active.workspace_id
+                        && entry.execution_root_id == active.execution_root_id
+                });
+                if !active_is_removed_tombstone {
+                    let key = (
+                        active.workspace_id.clone(),
+                        active.execution_root_id.clone(),
+                    );
+                    if seen_roots.insert(key.clone()) {
+                        queried_roots.push(key);
+                    }
                 }
             }
             for entry in &execution_roots {
@@ -2263,7 +2533,10 @@ impl RuntimeHandle {
             evidence,
             None,
             &live_executions,
-        )
+        )?;
+        self.workspace_state_git_cache()
+            .invalidate_workspace(&workspace.workspace_id);
+        Ok(())
     }
 
     async fn explicit_removal_record(
@@ -2752,6 +3025,8 @@ impl RuntimeHandle {
                 &live_executions,
                 post_switch_allowance,
             )?;
+            self.workspace_state_git_cache()
+                .invalidate_workspace(&workspace.workspace_id);
             return Ok(RemoveWorktreeResult {
                 execution_root_id: resolved_execution_root_id,
                 disposition: "retired_registration".into(),
@@ -2814,6 +3089,8 @@ impl RuntimeHandle {
                 .runtime_db
                 .execution_root_entries()
                 .upsert(&entry)?;
+            self.workspace_state_git_cache()
+                .invalidate_workspace(&workspace.workspace_id);
             self.append_audit_event(
                 "worktree_cleanup_retained",
                 serde_json::json!({
@@ -2944,6 +3221,8 @@ impl RuntimeHandle {
             &live_executions,
             post_switch_allowance,
         )?;
+        self.workspace_state_git_cache()
+            .invalidate_workspace(&workspace.workspace_id);
         let mut branch_deleted = false;
         if branch_policy == WorktreeBranchPolicy::DeleteIfMerged && branch_retained_reason.is_none()
         {
@@ -3264,22 +3543,61 @@ impl RuntimeHandle {
             removed_at: None,
         };
         repository.upsert(&entry)?;
+        self.workspace_state_git_cache()
+            .invalidate_workspace(&workspace.workspace_id);
         Ok(entry)
     }
 
-    async fn changed_files(
+    async fn display_changed_files(
         &self,
         workspace: &WorkspaceEntry,
         worktree_path: &Path,
     ) -> Result<Vec<String>> {
         let status = self
-            .git_stdout_at(
+            .run_display_git_stdout_at(
                 workspace,
                 worktree_path,
                 &["status", "--porcelain=v1", "--untracked-files=all"],
             )
             .await?;
         Ok(parse_porcelain_status_paths(&status))
+    }
+
+    async fn display_git_worktree_records(
+        &self,
+        workspace: &WorkspaceEntry,
+    ) -> Result<Vec<GitWorktreeRecord>> {
+        let text = self
+            .run_display_git_stdout_at(
+                workspace,
+                &workspace.workspace_anchor,
+                &["worktree", "list", "--porcelain"],
+            )
+            .await?;
+        parse_git_worktree_records(&text)
+    }
+
+    async fn run_display_git_stdout_at(
+        &self,
+        workspace: &WorkspaceEntry,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<String> {
+        let mut display_args = Vec::with_capacity(args.len() + 1);
+        display_args.push(OsString::from("--no-optional-locks"));
+        display_args.extend(args.iter().map(OsString::from));
+        let output = self
+            .run_git_with_timeout(
+                workspace,
+                &display_args,
+                Some(cwd.to_path_buf()),
+                Some(DISPLAY_GIT_COMMAND_TIMEOUT),
+            )
+            .await?;
+        if !output.success {
+            return Err(anyhow!("git {} failed: {}", args.join(" "), output.stderr));
+        }
+        Ok(output.stdout)
     }
 
     async fn removal_dirty_files(
@@ -3369,6 +3687,16 @@ impl RuntimeHandle {
         args: &[OsString],
         cwd: Option<PathBuf>,
     ) -> Result<GitCommandOutput> {
+        self.run_git_with_timeout(workspace, args, cwd, None).await
+    }
+
+    async fn run_git_with_timeout(
+        &self,
+        workspace: &WorkspaceEntry,
+        args: &[OsString],
+        cwd: Option<PathBuf>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<GitCommandOutput> {
         let execution_root_id = Self::build_execution_root_id(
             &workspace.workspace_id,
             WorkspaceProjectionKind::CanonicalRoot,
@@ -3402,7 +3730,7 @@ impl RuntimeHandle {
                     stdin: StdioSpec::Null,
                     tty: false,
                     capture: CaptureSpec::BOTH,
-                    timeout: None,
+                    timeout,
                     purpose: ProcessPurpose::InternalGit,
                 },
             )

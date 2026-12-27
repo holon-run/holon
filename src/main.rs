@@ -5393,10 +5393,25 @@ async fn handle_workspace_command(
                 .reconcile_workspace_roots(&workspace_id, apply)
                 .await?,
         )?),
-        WorkspaceCommands::Status { agent, output } => {
+        WorkspaceCommands::Status {
+            agent,
+            include_removed,
+            git_status,
+            refresh,
+            output,
+        } => {
             let output = holon::cli::resolve_json_output(json, output)?;
             let agent = cli_target_agent(client, config, agent)?;
-            let state = client.workspace_state(&agent).await?;
+            let state = client
+                .workspace_state_with_options(
+                    &agent,
+                    holon::types::WorkspaceStateOptions {
+                        include_removed,
+                        include_git_status: git_status,
+                        refresh,
+                    },
+                )
+                .await?;
             emit_workspace_command_output(
                 output,
                 caller.as_deref(),

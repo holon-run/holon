@@ -1970,6 +1970,21 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "include_git_status",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_removed",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "refresh",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,

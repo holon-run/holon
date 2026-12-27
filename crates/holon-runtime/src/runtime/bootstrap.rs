@@ -991,6 +991,10 @@ impl RuntimeHandle {
                     storage.data_dir().join("acp-model-cache.json"),
                 ))
             });
+        let workspace_state_git_cache = host_bridge
+            .as_ref()
+            .and_then(|bridge| bridge.workspace_state_git_cache())
+            .unwrap_or_else(|| Arc::new(super::workspace_git_cache::WorkspaceStateGitCache::new()));
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 identity_incarnation,
@@ -1019,6 +1023,7 @@ impl RuntimeHandle {
                 acp_session: Mutex::new(None),
                 acp_model_live: std::sync::Mutex::new(None),
                 acp_model_cache,
+                workspace_state_git_cache,
                 acp_interactions: Mutex::new(std::collections::BTreeMap::new()),
                 acp_settled_interactions: Mutex::new(std::collections::BTreeMap::new()),
                 #[cfg(test)]
