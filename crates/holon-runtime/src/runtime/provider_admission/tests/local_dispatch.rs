@@ -1260,7 +1260,7 @@ async fn unsafe_pause_denial_scenario() {
                 "cooling first permits legal reselection"
             );
             admission
-                .availability_pause(&clean, reason, Some(expected_deadline))
+                .availability_pause(&clean, reason, Some(expected_deadline), None)
                 .unwrap()
         } else {
             None

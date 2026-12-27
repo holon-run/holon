@@ -10,6 +10,7 @@ mod dispatch_admission;
 mod payment_required;
 mod repair_blocks;
 mod revision_diagnostics;
+mod transient;
 
 fn now() -> DateTime<Utc> {
     "2026-10-24T17:00:00Z".parse().unwrap()

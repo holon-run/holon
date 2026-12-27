@@ -29,6 +29,14 @@ pub struct ProviderRecoveryBinding {
 }
 
 impl ProviderRecoveryBinding {
+    pub(super) fn matches_parking(raw: &str, parking: &ProviderQueueParking) -> bool {
+        serde_json::from_str::<Self>(raw).is_ok_and(|binding| {
+            binding.agent_id == parking.agent_id
+                && binding.chain_fingerprint == parking.chain_fingerprint
+                && binding.key().as_deref().ok() == Some(parking.episode_key.as_str())
+        })
+    }
+
     pub fn from_root_attempt(attempt: &ExecutionAttempt, chain_fingerprint: &str) -> Result<Self> {
         let root_message_id = attempt
             .source_message_id
@@ -160,6 +168,16 @@ pub struct ProviderRecoveryEpisode {
 }
 
 impl ProviderRecoveryEpisode {
+    pub(crate) fn is_successor_of(&self, previous: &Self) -> bool {
+        self.key == previous.key
+            && self.epoch == previous.epoch
+            && self.revision == previous.revision + 1
+    }
+
+    pub(super) fn parking_revision(&self) -> i64 {
+        self.revision
+    }
+
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -898,12 +916,13 @@ impl RuntimeDb {
                 return Ok(Reservation::Denied(Denial::ScopeAlreadyAttempted));
             }
             Ok(
-                match reserve_admission(
+                match reserve_admission_with_backoffs(
                     tx,
                     scopes,
                     now,
                     lease_duration,
                     episode.kind == ProviderRecoveryBudgetKind::Operator,
+                    Some(&self.provider_backoffs),
                 )? {
                     ProviderAdmissionReservation::Granted(lease) => Reservation::Granted(lease),
                     ProviderAdmissionReservation::Blocked(blocked) => Reservation::Blocked(blocked),
@@ -989,12 +1008,13 @@ impl RuntimeDb {
             };
             tx.execute_batch("SAVEPOINT provider_recovery_admission")?;
             let result = (|| -> Result<Admission> {
-                let admission = match reserve_admission(
+                let admission = match reserve_admission_with_backoffs(
                     tx,
                     scopes,
                     now,
                     lease_duration,
                     episode.kind == ProviderRecoveryBudgetKind::Operator,
+                    Some(&self.provider_backoffs),
                 )? {
                     ProviderAdmissionReservation::Granted(lease) => lease,
                     ProviderAdmissionReservation::Blocked(_) if !allow_probe => {
@@ -1072,11 +1092,12 @@ impl RuntimeDb {
                 !normalized.is_empty(),
                 "provider admission requires a scope"
             );
-            if let Some(blocked) = blocked_with_policy(
+            if let Some(blocked) = blocked_with_backoffs(
                 connection,
                 &normalized,
                 now,
                 !resolved && episode.kind == ProviderRecoveryBudgetKind::Operator,
+                Some(&self.provider_backoffs),
             )? {
                 return Ok(Preview::Blocked(blocked));
             }
