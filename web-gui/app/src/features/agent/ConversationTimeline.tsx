@@ -64,7 +64,7 @@ export interface ConversationTimelineActions {
   onLoadDetail: (turnId: string) => void;
   onLoadOlderActivities: (turnId: string) => void;
   onRetry: () => void;
-  /** Resolves the full message text for copy actions; the conversation read
+  /** Resolves the full message text for expansion and copy; the conversation read
    *  model only carries byte-bounded previews. */
   onLoadMessageText?: (messageId: string) => Promise<string | null>;
   onInspectActivity?: (activity: AgentTimelineActivity) => void;
@@ -651,9 +651,7 @@ function InputTimestamp({ timestamp }: { timestamp?: string | null }) {
   );
 }
 
-/** Operator prompt bubble. The copy action mirrors the reply card: it copies
- *  the displayed text, upgrading to the full message body when the read-model
- *  preview was byte-truncated. */
+/** Operator prompt bubble. Expansion and copy share the same lazy message read. */
 export function ConversationInputLine({ input, onLoadMessageText }: {
   input: TurnInputSummary;
   onLoadMessageText?: ConversationTimelineActions["onLoadMessageText"];
@@ -661,22 +659,49 @@ export function ConversationInputLine({ input, onLoadMessageText }: {
   const { t } = useTranslation();
   const copyText = useCopyText();
   const [copied, setCopied] = useState(false);
-  const text = parseInputPreview(input.preview);
-  const copyMessage = async () => {
-    let body = text;
-    if (isInputPreviewTruncated(input.preview) && onLoadMessageText) {
-      try { body = (await onLoadMessageText(input.message_id)) ?? text; }
-      catch { /* Keep the bounded preview when the full text is unavailable. */ }
+  const [disclosure, setDisclosure] = useState<"collapsed" | "loading" | "expanded" | "failed">("collapsed");
+  const [fullText, setFullText] = useState<string | null>(null);
+  const pending = useRef<Promise<string | null> | null>(null);
+  const preview = parseInputPreview(input.preview);
+  const canExpand = onLoadMessageText && isInputPreviewTruncated(input.preview);
+  const expanded = disclosure === "expanded";
+  const loadFullText = async () => {
+    if (!canExpand) return null;
+    if (fullText) return fullText;
+    try {
+      pending.current ??= onLoadMessageText(input.message_id);
+      const body = await pending.current;
+      if (body) setFullText(body);
+      return body;
+    } catch {
+      return null;
+    } finally {
+      pending.current = null;
     }
+  };
+  const toggleMessage = async () => {
+    if (expanded) return setDisclosure("collapsed");
+    setDisclosure("loading");
+    setDisclosure(await loadFullText() ? "expanded" : "failed");
+  };
+  const copyMessage = async () => {
+    const body = canExpand ? (await loadFullText()) || preview : preview;
     try { setCopied(await copyText(body)); }
     catch { setCopied(false); }
   };
   return (
     <div className="conversation-input-line" data-conversation-anchor={`input:${input.message_id}`}>
       <InputSender input={input} />
-      <MarkdownContent text={text} />
-      {text ? (
+      <MarkdownContent text={expanded && fullText ? fullText : preview} />
+      {preview ? (
         <div className="conversation-input-actions">
+          {canExpand ? (
+            <button type="button" className="conversation-input-toggle" aria-expanded={expanded}
+              disabled={disclosure === "loading"} onClick={toggleMessage}>
+              {expanded ? t("agentPage.collapseMessage") : disclosure === "loading" ? t("common.loading")
+                : disclosure === "failed" ? t("agentPage.retryFullMessage") : t("agentPage.expandMessage")}
+            </button>
+          ) : null}
           <button type="button" aria-label={t(copied ? "agentPage.messageCopied" : "agentPage.copyMessage")}
             onClick={copyMessage}>
             {copied ? <Check size={13} /> : <Copy size={13} />}

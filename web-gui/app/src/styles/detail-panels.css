@@ -1217,8 +1217,14 @@
   padding: 4px;
 }
 
+.conversation-input-actions .conversation-input-toggle {
+  margin-right: auto;
+  color: var(--accent);
+  font-size: 13px;
+}
+
 @media (hover: hover) {
-  .conversation-input-actions {
+  .conversation-input-actions:not(:has(.conversation-input-toggle)) {
     opacity: 0;
     transition: opacity 0.15s ease;
   }

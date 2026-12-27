@@ -23,7 +23,7 @@ let container: HTMLElement | undefined;
 let root: Root | undefined;
 
 afterEach(() => {
-  root?.unmount();
+  act(() => root?.unmount());
   container?.remove();
   container = undefined;
   mocks.write.mockReset();
@@ -48,7 +48,7 @@ function truncatedPreview(): string {
 }
 
 async function clickCopy() {
-  const button = document.querySelector<HTMLButtonElement>(".conversation-input-actions button");
+  const button = document.querySelector<HTMLButtonElement>('.conversation-input-actions button[aria-label="Copy message"]');
   expect(button).not.toBeNull();
   await act(async () => {
     button!.click();
@@ -65,6 +65,7 @@ describe("ConversationInputLine copy action", () => {
     await clickCopy();
 
     expect(onLoadMessageText).not.toHaveBeenCalled();
+    expect(document.querySelector(".conversation-input-toggle")).toBeNull();
     expect(mocks.write).toHaveBeenCalledWith("帮我检查发布");
     expect(document.querySelector(".conversation-input-actions button")?.getAttribute("aria-label")).toBe("Message copied");
   });
@@ -93,6 +94,26 @@ describe("ConversationInputLine copy action", () => {
     const copied = mocks.write.mock.calls[0][0];
     expect(copied).toContain("Truncated operator prompt");
     expect(copied).toMatch(/…$/);
+  });
+
+  it("shares the pending read with copy and keeps the preview available for retry", async () => {
+    let reject!: (error: Error) => void;
+    const load = vi.fn<() => Promise<string | null>>()
+      .mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValueOnce("complete message");
+    mocks.write.mockResolvedValue(true);
+    render(<ConversationInputLine input={input(truncatedPreview())} onLoadMessageText={load} />);
+    const toggle = document.querySelector<HTMLButtonElement>(".conversation-input-toggle")!;
+    act(() => toggle.click());
+    expect(toggle.disabled).toBe(true);
+    await clickCopy();
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => reject(new Error("offline")));
+    expect(toggle.textContent).toContain("Retry");
+    expect(container?.querySelector("p")?.textContent).toMatch(/…$/);
+    expect(mocks.write).toHaveBeenCalledWith(container?.querySelector("p")?.textContent);
+    await act(async () => toggle.click());
+    expect(container?.querySelector("p")?.textContent).toBe("complete message");
   });
 
   it("hides the copy action for preview-empty messages", () => {
