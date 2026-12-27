@@ -1,8 +1,9 @@
 # Daily beta train
 
-Every day a beta build of `main` is cut, trialed in a real environment for 24
-hours, and — if it stays healthy — promoted to a stable release. The whole
-loop is automatic; there is no human confirmation gate.
+Every day a beta build of `main` is cut, verified as an upgrade on the demo
+environment, observed on a live holon node for 24 hours, and — if it stays
+healthy — promoted to a stable release. The whole loop is automatic; there is
+no human confirmation gate.
 
 ## Channel contract
 
@@ -11,13 +12,15 @@ channel:
 
 | Channel | What it is | Who installs it |
 |---|---|---|
-| beta | A `vX.Y.Z-beta.<date>` GitHub **prerelease**. It is only tagged after the Release E2E attestation for the candidate SHA is green, and the demo canary additionally requires the `[smoke: passed]` marker in the release body (written by the real-library smoke, or by the startup-only smoke when the candidate does not change the runtime database schema). | `demo.holon.run` (Railway), upgraded by the release orchestrator |
-| stable | A normal GitHub release, cut only after the previous day's beta passed the 24h demo trial, with the standard dual verification (Release E2E attestation + main CI) and full channel verification. | The operator's own machines, one stage behind the canary |
+| beta | A `vX.Y.Z-beta.<date>` GitHub **prerelease**. It is only tagged after the Release E2E attestation for the candidate SHA is green, and the beta release additionally requires the `[smoke: passed]` marker in the release body (written by the real-library smoke, or by the startup-only smoke when the candidate does not change the runtime database schema). | `demo.holon.run` (Railway), upgraded by the release orchestrator |
+| stable | A normal GitHub release, cut only after the previous day's beta passed the 24h live-node observation gate, with the standard dual verification (Release E2E attestation + main CI) and full channel verification. | The operator's own machines, one stage behind the canary |
 
-The rollout order (canary first, owner machines after promotion) is enforced by
-the channels, not by machine-to-machine communication. A workstation that may be
-powered off (the Mac) is deliberately not part of the gate: the canary lives in
-the always-on Railway demo service.
+The rollout order (beta upgrade verification first, owner machines after
+promotion) is enforced by the channels, not by machine-to-machine
+communication. `demo.holon.run` (Railway) is the always-on upgrade-verification
+target; the 24h observation gate runs on the live holon node `holon-ops`
+upgrades to each published beta, so the gate reflects real usage. A workstation
+that may be powered off (the Mac) is deliberately not part of the gate.
 
 ## Daily timeline (Beijing = UTC+8)
 
@@ -33,8 +36,9 @@ E2E.
 | 03:00 Beijing (19:00 UTC) | `holon-release` timer | Dispatch `beta-train.yml` (`workflow_dispatch`). Preflight refuses to run unless the latest scheduled E2E run is green and less than 36h old; then requires no open `priority:critical` (P0) issues, new commits on `main` in the last 24h, the tag free, main push CI green on HEAD, and no queued/running Release workflow (milestone releases keep the stable slot). Dispatches the Release E2E attestation (`candidate_ref` = main HEAD, `release_tag` = the beta tag, `previous_ref` = latest stable). Discovery tolerates GitHub's run-index lag for ~16 minutes via `scripts/beta_train_attestation_discover.sh`, which cross-checks the REST list and `gh run list` but still binds every candidate to `created_at >= dispatch_at`; the attestation artifact remains the identity gate. |
 | ~03:10–06:00 Beijing (19:10Z–22:00Z) | `beta-train.yml` | When the attestation is green and its artifact is bound to this candidate SHA + tag, tags `vX.Y.Z-beta.<date>` on main HEAD, then dispatches the Release workflow on that tag (a `GITHUB_TOKEN` tag push does not trigger the tag-push workflow). Release runs in **beta mode**: CLI binaries + GHCR `:beta` + `:<version>` image, GitHub prerelease, no latest/Homebrew/appcast/mobile apps. An interrupted train resumes: an existing tag without a prerelease is re-dispatched instead of skipped, and Release updates the existing prerelease in place. |
 | after publish | `scripts/beta-real-lib-smoke.sh` (runs on the real-library Linux host) | Snapshots the live daemon home's runtime database (consistent sqlite `VACUUM INTO` of `state/runtime.sqlite`; unlike `.backup`, concurrent daemon writes do not restart the copy, so a large live home still completes) into a zero-credential sandbox — no `config.json`, `credentials.json`, or model-discovery cache is copied, and the serve environment is scrubbed (`env -i`), so no agent in the sandbox can make a model call or take any external action while the real database shape is still what gets migrated — then boots the published beta against it and flips the release-body marker to `[smoke: passed]`. A pre-made offline copy can be passed with `--db`/`SMOKE_DB_PATH` to skip the snapshot step. When the candidate changes no runtime database schema/migration, run it with `--startup-only --schema-base <N>` instead: it boots the beta against a fresh credential-free database, requires the fresh `schema_migrations` max version to still be `N`, and flips the marker to `[smoke: passed] <stamp> startup-only smoke (fresh database schema <N> unchanged; linux-amd64)`. A newer or older schema version exits 2 without touching the marker and requires the full real-library snapshot smoke. |
-| after publish | `scripts/demo-trial.sh run --image ghcr.io/holon-run/holon:<version-tag>` | Requires the candidate beta version (explicit `--expect-version` or a version-bearing image tag), points the Railway demo service at the beta image, waits for **this** deployment (bound to the new deployment id, not the mutable source image) to succeed, verifies the running daemon reports that `product_version`, and a live agent round-trip. The 24h trial starts here. |
-| next day 02:40 Beijing | `holon-release` timer | Promotion gate: attestation green, the demo ran the beta for ≥20h without a failed deployment or restart loop, the agent round-trip is healthy at the end of the window, no release-blocking issue, stable slot free. Pass → stable promotion. Fail → the beta dies; the next train restarts from the new `main`. |
+| after publish | `scripts/demo-trial.sh run --image ghcr.io/holon-run/holon:<version-tag>` | Requires the candidate beta version (explicit `--expect-version` or a version-bearing image tag), points the Railway demo service at the beta image, waits for **this** deployment (bound to the new deployment id, not the mutable source image) to succeed, verifies the running daemon reports that `product_version`, and a live agent round-trip. This is an immediate upgrade verification (pass/fail), not a 24h window; the 24h observation clock starts when `holon-ops` upgrades the live holon node to this beta. |
+| after publish | `holon-ops` | Upgrades the live holon node (tailnet `holon.service`) to the published beta through its controlled upgrade path. The 24h observation clock starts at the upgraded daemon's `control/runtime/status` `started_at`. |
+| next day 02:40 Beijing | `holon-release` timer | Promotion gate: attestation green, the demo upgrade verification passed, and the live holon node ran the beta for 24h (from the upgrade's `started_at`) with unchanged `started_at`/`pid` (`MainPID`), `NRestarts=0`, `healthy=true`, real agent/work activity, no release-blocking failure, no open `priority:critical` issue, stable slot free. Pass → stable promotion. Fail → the beta dies; the next train restarts from the new `main`. |
 | after stable verification | owner machine(s) | `channel-upgrade.sh` installs the new stable and restarts. |
 
 The real-library smoke's port wait is migration-aware: `SMOKE_STARTUP_WAIT_SECS`
@@ -81,11 +85,13 @@ last green main CI is outside `ci.yml`'s push paths. Inheritance replaces only
 that one evidence point; attestation, tagging, and the Release handoff are
 unchanged.
 
-## Demo canary on Railway
+## Demo upgrade verification (Railway)
 
-`demo.holon.run` is the always-on trial environment: a Railway service built
-from this repository's `Dockerfile` with one persistent volume, so the beta runs
-against the same real library that a user would upgrade. Requirements:
+`demo.holon.run` is the always-on upgrade-verification target: a Railway
+service built from this repository's `Dockerfile` with one persistent volume,
+so the beta runs against the same real library that a user would upgrade. It
+verifies that the published artifact upgrades and serves correctly; it is not
+the 24h observation gate. Requirements:
 
 - `RAILWAY_TOKEN` for the workspace that owns the demo service (discovery is by
   the `demo.holon.run` custom domain, so no project IDs are hardcoded).
@@ -107,8 +113,9 @@ manifest, not the index. A tag reference
 digest, so compare it with the published index digest. In the tag-reference
 case, also confirm that the published index's `linux/amd64` child manifest
 equals the published `linux/amd64` manifest digest. Compare the reported
-value literally in both cases: any other value fails the canary, because a
-rebuilt or derived image produces a digest that matches no published tag.
+value literally in both cases: any other value fails the upgrade verification,
+because a rebuilt or derived image produces a digest that matches no published
+tag.
 
 ```bash
 scripts/demo-trial.sh discover            # project/environment/service for demo.holon.run
@@ -119,8 +126,32 @@ scripts/demo-trial.sh run --image ghcr.io/holon-run/holon:0.62.0-beta.20261124 \
 ```
 
 `verify` fails loudly on an unhealthy control status, a different
-`product_version`, or no agent reply inside the probe budget. A failed demo
-upgrade blocks promotion and leaves the stable channel untouched.
+`product_version`, or no agent reply inside the probe budget. The demo is the
+upgrade-verification target, not the promotion gate; the 24h observation gate
+runs on the live holon node.
+
+## Live holon node 24h observation gate
+
+The 24h observation gate runs on the live holon node `holon-ops` operates (a
+tailnet `holon.service` node that carries real agent/work traffic), not on the
+demo. After each beta publish, `holon-ops` upgrades the node to the published
+beta through its controlled upgrade path. The upgrade restarts the daemon and
+interrupts in-flight turns/tasks; timing and protection are ops' call.
+
+The observation window is the 24h starting at the upgraded daemon's
+`control/runtime/status` `started_at`. At the gate the release orchestrator
+verifies:
+
+- `product_version` equals the candidate beta's full label including the
+  commit short SHA (for example `0.65.0-beta.20261227 (15fcc5e1a53b)`);
+- `started_at` and `pid` (matched against systemd `MainPID`) are unchanged,
+  with `NRestarts=0` and `healthy=true`;
+- the window carried real agent/work activity and no release-blocking failure;
+- no open `priority:critical` issue and the stable slot is free.
+
+PASS → `holon-ops` cross-confirms and promotes `last_good` to that beta, and
+stable promotion proceeds. FAIL → the beta dies; the next train restarts from
+the new `main`.
 
 ## Machine setup
 
@@ -205,9 +236,12 @@ restarts the Mac daemon). The previous binary is always kept at
   differs from the recorded baseline) → the marker stays `[smoke: pending]`,
   beta machines never upgrade, and the failure needs a fix before any
   promotion.
-- Demo deployment failed, or the demo is unhealthy / cannot complete the agent
-  round-trip at the gate → no stable promotion; owner machines stay on the last
-  verified stable.
-- Beta binaries may contain forward schema migrations: a canary that took a
+- Demo upgrade verification failed, or the demo is unhealthy / cannot complete
+  the agent round-trip → the beta is not promoted; owner machines stay on the
+  last verified stable.
+- Live holon node observation gate failed (identity mismatch, unexpected
+  restart, or a release-blocking failure during the 24h window) → no stable
+  promotion; owner machines stay on the last verified stable.
+- Beta binaries may contain forward schema migrations: a node that took a
   migration cannot simply downgrade. Rollback for beta machines means
-  restoring the pre-trial backup, not swapping the binary back.
+  restoring the pre-upgrade backup, not swapping the binary back.

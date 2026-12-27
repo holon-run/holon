@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Demo canary upgrade and verification for the daily beta train.
+# Demo upgrade verification for the daily beta train.
 #
 # The demo node (https://demo.holon.run) is a Railway service built from this
-# repository's Dockerfile. It is the beta canary: the release orchestrator
-# upgrades it to the daily beta, verifies the rollout plus a live agent
-# round-trip, lets the beta run for the 24h trial window, and only then
-# promotes the beta to stable.
+# repository's Dockerfile. It is the beta upgrade-verification target: the
+# release orchestrator upgrades it to the daily beta and verifies the rollout
+# plus a live agent round-trip. It is not the 24h observation gate; that gate
+# runs on the live holon node (see docs/beta-train.md).
 #
 # Commands:
 #   discover                       Print the Railway project/environment/service
@@ -20,7 +20,7 @@
 #                                  upgrade followed by verify (daily timer path).
 #                                  The candidate beta version is required: pass
 #                                  it explicitly or use a version-bearing image
-#                                  tag; the trial clock only starts after this
+#                                  tag; verification only counts after this
 #                                  deployment succeeds and the running daemon
 #                                  reports that version.
 #
@@ -127,7 +127,7 @@ wait_for_deployment() { # <environmentId> <serviceId> <image> <previousDeploymen
     log "deployment ${deploy_status} (${current_id}); source image ${current_image}"
     if [ "$current_id" = "$before_id" ]; then
       # The pre-upgrade deployment is still the latest one; a stale instance
-      # staying online must never be mistaken for this trial starting.
+      # staying online must never be mistaken for this upgrade starting.
       log "waiting for the new deployment (previous ${before_id} still latest)"
       sleep 15
       continue
@@ -266,7 +266,7 @@ case "$SCENARIO" in
   verify) verify "$EXPECT" ;;
   run)
     [ -n "$IMAGE" ] || die "run needs --image <ref>"
-    # The trial may only start for the verified candidate version: require it
+    # Verification may only run for the candidate version: require it
     # explicitly, or derive it from a version-bearing image tag.
     if [ -z "$EXPECT" ]; then
       case "$IMAGE" in
@@ -275,7 +275,7 @@ case "$SCENARIO" in
       esac
     fi
     upgrade "$IMAGE"
-    log "this deployment succeeded and reports the expected version; the 24h trial window starts now"
+    log "this deployment succeeded and reports the expected version; upgrade verification passed"
     verify "$EXPECT"
     ;;
   ''|-h|--help) usage ;;
