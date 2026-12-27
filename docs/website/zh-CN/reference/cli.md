@@ -1308,6 +1308,7 @@ fail-closed，并在 JSON 模式下输出 `invalid_caller_context`。
 
 ```bash
 holon workspace status --agent reviewer
+holon workspace status --agent reviewer --include-removed --git-status
 holon workspace switch --agent reviewer --workspace-id ws_1234567890
 holon workspace switch --agent reviewer --execution-root-id git_worktree_root:ws_1:/repo/path
 holon workspace switch --agent reviewer --path /home/user/src/project --cwd /home/user/src/project/crates
@@ -1321,6 +1322,11 @@ holon workspace worktree remove --agent reviewer --path /home/user/worktrees/pro
 `holon workspace status` 通过 `GET /api/control/agents/{agent_id}/workspace/state`
 读取目标 Agent 的工作区状态，并输出与内置工具 `GetWorkspaceState` 一致的
 `WorkspaceStateResult` 载荷（已附加工作区、活动投影、执行根、占用情况）。
+默认省略历史上已软删除（`removed`）的执行根 tombstone（但 Agent 可见的活动投影
+tombstone 始终保留），并跳过对链接 Worktree 的实时 `git status` 检查。
+`--include-removed` 会纳入这些历史 tombstone，`--git-status` 执行逐 Worktree
+的实时检查，`--refresh` 则绕过宿主短生命周期的只读 Git 展示缓存。单独使用
+`--refresh` 时只刷新 Worktree 清单与标记扫描，不运行 `git status`。
 `holon workspace switch` 通过 `POST /api/control/agents/{agent_id}/workspace/switch`
 激活已附加的 Workspace、已登记的执行根或其内部路径，并完整复用 `SwitchWorkspace`
 工具的运行时校验：`--workspace-id`、`--execution-root-id`、`--path` 三者恰好

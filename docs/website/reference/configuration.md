@@ -397,7 +397,10 @@ profiles (for example, to bind a connector instance with
   callback URL. `--flow device_code` and `--flow client_credentials` are also
   available (`--redirect-uri` is rejected for both), along with `--scope`,
   `--client-id`, `--client-secret-stdin` (reads from redirected stdin; refuses
-  an interactive terminal), and discovery overrides (`--issuer`,
+  an interactive terminal), `--registration-redirect-uri` (adds a
+  registration-only `redirect_uris` entry for device-code dynamic registration
+  when a provider requires one; it opens no callback listener), and discovery
+  overrides (`--issuer`,
   `--authorization-endpoint`, `--token-endpoint`, `--registration-endpoint`,
   `--resource-metadata-url`, `--device-authorization-endpoint`).
 - **Headless PKCE login (`oauth start` + `oauth complete`)**:

@@ -1131,6 +1131,14 @@ Reads the target agent's active workspace, execution root, cwd, attached
 workspaces, registered worktrees, and occupancy. Returns the same
 `WorkspaceStateResult` payload as the `GetWorkspaceState` built-in tool; the
 tool is not removed.
+Optional query parameters control tombstones, live Git checks, and cache
+refresh: `include_removed=true` includes historical soft-deleted (`removed`)
+execution-root tombstones (an active projection tombstone visible to the agent
+is always retained); `include_git_status=true` runs live per-worktree
+`git status` checks on available linked worktrees instead of returning durable
+historical `last_cleanup` evidence only; and `refresh=true` bypasses the host's
+short-lived read-only Git display cache. `refresh=true` alone refreshes worktree
+inventory and marker scans without running `git status`.
 
 **`POST /api/control/agents/:id/workspace/switch`** — Switch workspace
 

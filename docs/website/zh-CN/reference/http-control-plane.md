@@ -995,6 +995,13 @@ origin 类型、权限类别、`waiting_ms`、`position_in_priority`）；绝不
 读取目标 Agent 的活动 Workspace、执行根、cwd、已附加 Workspace、已登记
 Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 `WorkspaceStateResult` 载荷；该工具不会被移除。
+可选查询参数控制 tombstone、实时 Git 检查与缓存刷新：
+`include_removed=true` 纳入历史上已软删除（`removed`）的执行根 tombstone
+（Agent 可见的活动投影 tombstone 始终保留）；`include_git_status=true` 对可用
+的链接 Worktree 执行逐 Worktree 的实时 `git status` 检查，而不是只返回持久化
+的历史 `last_cleanup` 证据；`refresh=true` 绕过宿主短生命周期的只读 Git 展示
+缓存。单独使用 `refresh=true` 时只刷新 Worktree 清单与标记扫描，不运行
+`git status`。
 
 **`POST /api/control/agents/:id/workspace/switch`** — 切换 workspace
 

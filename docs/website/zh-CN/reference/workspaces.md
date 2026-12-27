@@ -47,7 +47,8 @@ Agent 时不会退回全局视图。列表查询既不授予工作区访问权�
 
 ### 状态（status）
 
-`holon workspace status [--agent <id>] [--output auto|json|text]` 通过
+`holon workspace status [--agent <id>] [--include-removed] [--git-status]
+[--refresh] [--output auto|json|text]` 通过
 `GET /api/control/agents/{agent_id}/workspace/state` 读取目标 Agent 的工作区
 状态，返回与内置工具 `GetWorkspaceState` 相同的 `WorkspaceStateResult`
 载荷：活动工作区投影（`intent: read|write`、`exclusive: false`，以及独立的
@@ -55,6 +56,12 @@ Agent 时不会退回全局视图。列表查询既不授予工作区访问权�
 派生的非独占使用（`usage`，含并发写入者警告与完整性）。连接到缺少
 `workspace_capabilities.non_exclusive_write` 的旧服务器时，CLI 会标记为
 legacy 或未知语义，而不是假设支持共享写入。该内置工具不会被移除。
+默认情况下，历史上已软删除（`removed`）的执行根 tombstone 会被省略（Agent
+可见的活动投影 tombstone 始终保留），链接 Worktree 只返回持久化的历史
+`last_cleanup` 证据，而不是执行实时 Git 检查。`--include-removed` 会纳入历史
+tombstone，`--git-status` 执行逐 Worktree 的实时 `git status` 检查，
+`--refresh` 则绕过宿主短生命周期的只读 Git 展示缓存；单独使用 `--refresh`
+时只刷新 Worktree 清单与标记扫描，不运行 `git status`。
 
 ### 切换（switch）
 
