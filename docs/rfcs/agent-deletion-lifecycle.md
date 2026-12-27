@@ -1158,3 +1158,53 @@ then retry the existing job. A parent replay likewise cannot downgrade an
 operator-admitted `DeleteAgentData` job.
 
 See [subagent residency and reclamation](./subagent-residency-and-reclamation.md).
+
+## Finishing a stalled cleanup for a sealed ID (#6007)
+
+`holon agent deletion-repair <id> --json` (GET
+`/api/control/agents/{agent_id}/deletion/repair`) is read-only. General
+reconciliation still excludes `Deleted`. A separate action,
+`diagnostic.next_action = finish_deleted_cleanup`, reports `safe_to_repair=true`
+and `safe_to_delete=false` only when:
+
+- The current `Deleted` tombstone and retired reservation seal the ID. Its
+  unique job is `cleanup_repair` in `needs_attention / finalize`, with matching
+  agent, deletion ID and expected identity revision, and a missing cleanup proof.
+- There is no runtime, live execution, outstanding delivery, open supervision,
+  unsettled handoff or other live resource. Ownership and cascade checks pass.
+- The remaining private state is a nonempty subset of the projections below.
+  Other private history (including retained briefs) blocks this action.
+
+As with normal deletion, **one ID owns one private store**. This action clears
+all its local projections across observers and generations, including imported
+rows. It does not infer a row's generation from its epoch, age, or surviving
+history. It cannot retract notifications sent outside the runtime.
+`diagnostic.sealed_id_cleanup` describes the exact scope by count:
+
+| Field | Selection |
+| --- | --- |
+| `read_cursors` | `agent_brief_read_cursors.agent_id` |
+| `index_cursors` | `memory_index_cursors.agent_id` |
+| `notifications` | `operator_notifications.agent_id` |
+| `inbox_records` | `operator_inbox_recent.agent_id` |
+| `inbox_causes` | Only causes cascading from those inbox rows by `(principal_id, brief_id)` |
+
+Review the counts before explicit `--apply` (POST the same endpoint with
+`apply=true`). Supply the returned `expected_incarnation`, `deletion_id`,
+`observed_phase`, `identity_revision`, `job_revision`, `evidence_revision`,
+`evidence_hash` and `confirmation_token` using the corresponding hyphenated
+CLI flags. The action-specific token binds the original job, tombstone,
+resource and proof assessment, and full typed projection snapshot including
+cascades. It does not confer authority or expire by time. On any drift,
+inspect again. A blocked diagnostic provides reasons, not a token.
+
+Apply takes the lifecycle locks and rechecks the evidence inside the write
+transaction. It checks settlement, purges just the confirmed projections,
+verifies clearance and records proof through the normal cleanup path, then
+finalizes the original job. The host audit includes operator, job, incarnation,
+sealed-ID scope, counts, digest and result, not private values or the token.
+Verification or audit failure rolls back the transaction. No Index/Home replay,
+identity restoration or recreation occurs. A verified identical retry returns
+the completed result without another purge or audit. The `Deleted` tombstone
+remains until a separate ordinary create passes the unchanged recreation gate;
+a stale request cannot act on the new incarnation.

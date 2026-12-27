@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn deletion_repair_preserves_sealed_id_confirmation_and_finalize_evidence() {
+    let args = ["holon", "agent", "deletion-repair", "sealed", "--json"];
+    let inspect = Cli::try_parse_from(args).unwrap();
+    assert!(matches!(
+        inspect.command,
+        Commands::Agent {
+            command: Some(AgentCommands::DeletionRepair {
+                apply: false,
+                confirmation_token: None,
+                ..
+            })
+        }
+    ));
+    let apply = Cli::try_parse_from(args.into_iter().chain([
+        "--apply",
+        "--observed-phase",
+        "finalize",
+        "--expected-incarnation",
+        "4",
+        "--deletion-id",
+        "original",
+        "--identity-revision",
+        "7",
+        "--job-revision",
+        "9",
+        "--evidence-revision",
+        "11",
+        "--evidence-hash",
+        "snapshot",
+        "--confirmation-token",
+        "deleted_cleanup_repair:opaque",
+    ]))
+    .unwrap();
+    assert!(matches!(apply.command, Commands::Agent {
+        command: Some(AgentCommands::DeletionRepair {
+            apply:true, observed_phase:Some(phase), expected_incarnation:Some(4),
+            deletion_id:Some(id), identity_revision:Some(7),job_revision:Some(9),
+            evidence_revision:Some(11), evidence_hash:Some(hash),confirmation_token:Some(token),
+            ..
+        })
+    } if phase=="finalize" && id=="original" && hash=="snapshot" && token=="deleted_cleanup_repair:opaque"));
+}
+
+#[test]
 fn agent_send_invoke_enqueue_parse_flags_and_reject_invalid_combinations() {
     // `holon agent send`
     let cli = Cli::try_parse_from([

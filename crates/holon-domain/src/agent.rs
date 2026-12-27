@@ -1788,6 +1788,7 @@ pub enum AgentDeletionRepairVerdict {
 #[serde(rename_all = "snake_case")]
 pub enum AgentDeletionRepairNextAction {
     RepairReconcile,
+    FinishDeletedCleanup,
     InspectOnly,
     RetryQuarantined,
     ManualIntervention,
@@ -1821,6 +1822,9 @@ pub struct AgentDeletionRepairBeforeAfter {
 /// a stopped deletion job eligible for reconcile.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentHistoryLimboDiagnostic {
+    /// All local projections cleared for the sealed ID, across observers and incarnations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_id_cleanup: Option<SealedIdCleanup>,
     pub state: AgentHistoryLimboState,
     pub agent_id: String,
     pub identity_status: AgentRegistryStatus,
@@ -1907,6 +1911,15 @@ pub struct AgentDeletionRepairAudit {
     /// response without partial writes or re-derived evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_response: Option<Box<AgentDeletionRepairResponse>>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SealedIdCleanup {
+    pub read_cursors: u64,
+    pub index_cursors: u64,
+    pub notifications: u64,
+    pub inbox_records: u64,
+    pub inbox_causes: u64,
 }
 
 /// Read-only preflight classification for explicit safe cleanup of an ephemeral

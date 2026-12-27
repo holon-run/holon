@@ -5,6 +5,8 @@
 //! Repair only reattaches `Deleting`/`Deleted` cleanup. It never restores
 //! `Active`, never bypasses Workspace handoff, and always records an audit row.
 
+mod sealed;
+
 use std::collections::BTreeSet;
 
 use anyhow::{ensure, Context, Result};
@@ -160,6 +162,7 @@ fn evidence_hash(
     target_phase: Option<AgentDeletionPhase>,
     proven_legacy_audits: &[ProvenLegacyRepairAudit],
     live_execution_blockers: &[String],
+    sealed_suffix: &str,
 ) -> String {
     let job_part = match job {
         Some(job) => format!(
@@ -190,7 +193,7 @@ fn evidence_hash(
         format!("|live_exec={}", live_execution_blockers.join(","))
     };
     sha256_hex(&format!(
-        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}{recovery_suffix}{live_exec_suffix}",
+        "deletion-repair-v2|{agent_id}|{}|{}|{:?}|{job_part}|projection={projection_present}|relations={relations_present}|irreversible={irreversible}|runtime_present={runtime_present}{recovery_suffix}{live_exec_suffix}{sealed_suffix}",
         identity.incarnation, identity.revision, identity.status
     ))
 }
@@ -594,6 +597,7 @@ struct RepairFacts {
     target_phase: Option<AgentDeletionPhase>,
     proven_legacy_audits: Vec<ProvenLegacyRepairAudit>,
     post_purge_verified: bool,
+    deleted_finish: Option<sealed::Assessment>,
 }
 
 fn has_canonical_relation_source(
@@ -669,6 +673,29 @@ fn finish_facts_tx(
     let (live_execution_blockers, live_execution_missing_evidence) =
         live_execution_blockers_for_target(live_executions, agent_id, identity.incarnation);
     let job_revision = job.as_ref().map(job_revision).unwrap_or(0);
+    let mut deleted_finish = if identity.status == AgentRegistryStatus::Deleted
+        && matches!(proof, CleanupProofRead::Missing)
+    {
+        job.as_ref()
+            .map(|job| sealed::inspect(tx, &identity, job))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    if let Some(finish) = &mut deleted_finish {
+        // The entire ID must be sealed, even if a live holder reports a
+        // different incarnation than the tombstone.
+        if live_executions.iter().any(|obs| {
+            obs.holder_agent_id == agent_id && obs.state != WorkspaceExecutionState::Exited
+        }) {
+            finish.blocker = Some("deleted_cleanup_live_holder".into());
+        }
+    }
+    let sealed_suffix = deleted_finish
+        .as_ref()
+        .map(|a| format!("|finish_deleted_cleanup={}", a.digest))
+        .unwrap_or_default();
     let hash = evidence_hash(
         agent_id,
         &identity,
@@ -680,6 +707,7 @@ fn finish_facts_tx(
         assessment.target_phase,
         &assessment.proven_legacy_audits,
         &live_execution_blockers,
+        &sealed_suffix,
     );
     Ok(RepairFacts {
         identity,
@@ -698,6 +726,7 @@ fn finish_facts_tx(
         target_phase: assessment.target_phase,
         proven_legacy_audits: assessment.proven_legacy_audits,
         post_purge_verified: assessment.post_purge_verified,
+        deleted_finish,
     })
 }
 
@@ -844,6 +873,14 @@ fn blockers_and_missing_evidence_tx(
     missing_evidence.extend(facts.live_execution_missing_evidence.iter().cloned());
     blockers.extend(facts.proof_blockers.iter().cloned());
     let _ = &facts.proof;
+    if let Some(finish) = &facts.deleted_finish {
+        if let Some(reason) = &finish.blocker {
+            blockers.push(reason.clone());
+        }
+        if finish.blocker.is_none() && blockers.is_empty() {
+            return Ok((blockers, missing_evidence));
+        }
+    }
     if facts.identity.status == AgentRegistryStatus::Deleted {
         blockers.push("identity_already_deleted".to_owned());
         if facts.job.as_ref().is_some_and(|job| {
@@ -983,6 +1020,8 @@ fn build_diagnostic_from_facts_tx(
     let safe_to_repair = needs_repair && !has_blockers;
     let safe_to_delete = facts.identity.status == AgentRegistryStatus::Deleting && !has_blockers;
 
+    let finish = facts.deleted_finish.is_some() && !has_blockers;
+    let safe_to_repair = safe_to_repair || finish;
     let verdict = if workspace_blocked {
         AgentDeletionRepairVerdict::BlockedWorkspaceHandoff
     } else if has_blockers || !safe_to_repair {
@@ -990,7 +1029,9 @@ fn build_diagnostic_from_facts_tx(
     } else {
         AgentDeletionRepairVerdict::RepairRequired
     };
-    let next_action = if safe_to_repair {
+    let next_action = if finish {
+        AgentDeletionRepairNextAction::FinishDeletedCleanup
+    } else if safe_to_repair {
         AgentDeletionRepairNextAction::RepairReconcile
     } else if facts.job.as_ref().is_some_and(|job| {
         job.status == AgentDeletionStatus::Quarantined && job.force_delete_audit.is_some()
@@ -1008,20 +1049,33 @@ fn build_diagnostic_from_facts_tx(
         facts.job.as_ref(),
         facts.projection_present,
     );
-    let after = planned_after(&before, facts.target_phase, safe_to_repair);
+    let after = if finish {
+        AgentDeletionRepairBeforeAfter {
+            deletion_status: Some(AgentDeletionStatus::Completed),
+            ..before.clone()
+        }
+    } else {
+        planned_after(&before, facts.target_phase, safe_to_repair)
+    };
     let confirmation_token = if safe_to_repair {
-        facts.job.as_ref().map(|job| {
-            format!(
-                "repair:{}:{}:{}",
-                agent_id,
-                job.deletion_id,
-                &facts.evidence_hash[..16]
-            )
-        })
+        if finish {
+            Some(sealed::token(&facts.evidence_hash))
+        } else {
+            let prefix = "repair";
+            facts.job.as_ref().map(|job| {
+                format!(
+                    "{prefix}:{}:{}:{}",
+                    agent_id,
+                    job.deletion_id,
+                    &facts.evidence_hash[..16]
+                )
+            })
+        }
     } else {
         None
     };
     let diagnostic = AgentHistoryLimboDiagnostic {
+        sealed_id_cleanup: facts.deleted_finish.as_ref().map(|a| a.counts.clone()),
         state: AgentHistoryLimboState::HistoryLimbo,
         agent_id: agent_id.to_owned(),
         identity_status: facts.identity.status,
@@ -1300,6 +1354,7 @@ pub(crate) fn inspect_deletion_repair_with_live_executions(
 }
 
 fn find_applied_replay_tx(
+    operator: &str,
     tx: &Transaction<'_>,
     agent_id: &str,
     current_identity: &AgentIdentityRecord,
@@ -1390,6 +1445,30 @@ fn find_applied_replay_tx(
         }
         if validate_evidence(request, &response.diagnostic, agent_id).is_err() {
             continue;
+        }
+        if response.diagnostic.sealed_id_cleanup.is_some() {
+            if current_identity.status != AgentRegistryStatus::Deleted
+                || current_identity.revision != request.identity_revision
+                || job.expected_identity_revision != current_identity.revision
+                || job.mode != AgentDeletionMode::CleanupRepair
+                || job.status != AgentDeletionStatus::Completed
+                || job.phase != AgentDeletionPhase::Finalize
+                || job.completed_at.is_none()
+                || job.agent_id != agent_id
+                || audit.scope != format!("finish_deleted_cleanup:{}", job.deletion_id)
+                || audit.operator != operator
+                || !response.applied
+                || response.after.deletion_status != Some(AgentDeletionStatus::Completed)
+            {
+                return Ok(None);
+            }
+            assert_private_history_cleared_tx(tx, agent_id)?;
+            if request.confirmation_token.as_deref() != Some(&sealed::token(&audit.evidence_hash)) {
+                return Err(stale(
+                    agent_id,
+                    "missing or mismatched sealed cleanup token",
+                ));
+            }
         }
         response.applied = true;
         response.dry_run = false;
@@ -1524,14 +1603,14 @@ pub(crate) fn apply_deletion_repair_with_live_executions(
         let current_job = latest_job_tx(tx, agent_id)?;
         if request.apply {
             if let Some(mut replay) = find_applied_replay_tx(
-                tx,
+                operator, tx,
                 agent_id,
                 &current_identity,
                 current_job.as_ref(),
                 request,
                 runtime_present,
             )? {
-                if request.confirmation_token.as_deref()
+                if replay.diagnostic.sealed_id_cleanup.is_none() && request.confirmation_token.as_deref()
                     != replay.diagnostic.confirmation_token.as_deref()
                 {
                     return Err(stale(
@@ -1564,6 +1643,9 @@ pub(crate) fn apply_deletion_repair_with_live_executions(
             }
             .into());
         }
+        if !request.apply && diagnostic.sealed_id_cleanup.is_some() {
+            return Ok(AgentDeletionRepairResponse {applied:false, dry_run:true,idempotent:false,agent_id:agent_id.to_owned(),before:diagnostic.before.clone(),after:diagnostic.after.clone(),diagnostic,audit_id:None});
+        }
         if !request.apply {
             let now = Utc::now();
             let audit = audit_record(agent_id, operator, &diagnostic, "dry_run", None, now);
@@ -1585,12 +1667,12 @@ pub(crate) fn apply_deletion_repair_with_live_executions(
         if request.confirmation_token.as_deref() != Some(expected_token) {
             return Err(stale(
                 agent_id,
-                format!(
-                    "confirmation_token missing or mismatched; dry-run token is {expected_token}"
-                ),
+                "confirmation_token missing or mismatched",
             ));
         }
-
+        if diagnostic.next_action == AgentDeletionRepairNextAction::FinishDeletedCleanup {
+            return sealed::apply(tx, agent_id, operator, diagnostic, &facts);
+        }
         let now = Utc::now();
         let Some(mut job) = facts.job.clone() else {
             return Err(DeletionRepairError::Blocked {
