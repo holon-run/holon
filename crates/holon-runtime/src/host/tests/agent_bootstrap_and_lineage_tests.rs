@@ -592,7 +592,7 @@ async fn private_child_spawn_accepts_explicit_model_selection() {
     .unwrap();
 
     let child = host.get_or_create_agent(&spawned.agent_id).await.unwrap();
-    let child_summary = child.agent_summary().await.unwrap();
+    let child_summary = agent_summary_settled(&child).await;
     assert_eq!(
         child_summary
             .model
