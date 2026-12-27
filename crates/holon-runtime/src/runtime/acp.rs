@@ -2466,6 +2466,29 @@ fn format_stderr_tail_for_operator(tail: &str) -> Option<String> {
     Some(bounded)
 }
 
+/// Keep the leading portion of a sanitized RPC error message inside the
+/// 512-char `sanitize_runtime_error_text` operator-message budget while
+/// leaving room for the operation, harness, code, and compatibility suffix.
+const ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS: usize = 240;
+
+fn format_rpc_message_for_operator(message: &str) -> Option<String> {
+    let sanitized = holon_domain::sanitize_runtime_error_text(message);
+    if sanitized.is_empty() {
+        return None;
+    }
+    if sanitized.chars().count() <= ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS {
+        return Some(sanitized);
+    }
+    let mut bounded = String::with_capacity(ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS + 4);
+    bounded.extend(
+        sanitized
+            .chars()
+            .take(ACP_RPC_MESSAGE_OPERATOR_MAX_CHARS.saturating_sub(1)),
+    );
+    bounded.push('…');
+    Some(bounded)
+}
+
 fn acp_client_error_with_stderr(
     harness: &str,
     operation: &'static str,
@@ -2478,9 +2501,9 @@ fn acp_client_error_with_stderr(
         .filter(|s| s.policy != HarnessPolicy::LegacyFlags)
     {
         // Adapter errors and stderr can echo secrets, including CLI credentials.
-        let help = spec.auth_help.as_deref().unwrap_or_default();
         if error.is_authentication_required() {
             use crate::runtime_error::{RuntimeError, RuntimeErrorDomain};
+            let help = spec.auth_help.as_deref().unwrap_or_default();
             return RuntimeError::new(
                 RuntimeErrorDomain::Runtime,
                 "auth_error",
@@ -2489,13 +2512,16 @@ fn acp_client_error_with_stderr(
             .into();
         }
         let reason = match &error {
-            AcpError::Rpc { code, .. } => format!("RPC error {code}"),
+            AcpError::Rpc { code, message, .. } => match format_rpc_message_for_operator(message) {
+                Some(detail) => format!("RPC error {code}: {detail}"),
+                None => format!("RPC error {code}"),
+            },
             AcpError::Timeout { .. } => "timeout".into(),
             AcpError::Closed | AcpError::Transport(_) => "connection lost".into(),
             _ => "incompatible response or unsupported option".into(),
         };
         return anyhow!(
-            "{operation}: ACP harness `{harness}`: {reason}; check `{}` and CLI compatibility (ACP v1); {help}",
+            "{operation}: ACP harness `{harness}`: {reason}; check `{}` and CLI compatibility (ACP v1)",
             spec.program
         );
     }
