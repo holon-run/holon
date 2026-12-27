@@ -20,6 +20,7 @@ use crate::{
         ProviderRecoveryAdmissionPreview, ProviderRecoveryBinding, ProviderRecoveryBudgetKind,
         ProviderRecoveryBudgetState, ProviderRecoveryDispatch, ProviderRecoveryDispatchAdmission,
         ProviderRecoveryDispatchDenial, ProviderRecoveryEpisode, ProviderRecoveryRequestOutcome,
+        TransientParking,
     },
     runtime_db::RuntimeDb,
     types::{
@@ -86,6 +87,7 @@ enum ProviderCandidateSelection {
     Cooling {
         not_before: DateTime<Utc>,
         untried: bool,
+        source: Option<TransientParking>,
     },
 }
 
@@ -97,7 +99,7 @@ pub(super) enum CoolingContinuation {
 
 enum CoolingReplanOutcome {
     Reselect(ModelRouteRef),
-    Wait(DateTime<Utc>),
+    Wait(DateTime<Utc>, Option<TransientParking>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -564,7 +566,7 @@ impl ProviderTurnAdmission {
         let pause = if matches!(reason, LocalDispatchDenial::ScopeCooling { .. }) {
             None
         } else {
-            self.availability_pause(state, reason, None)?
+            self.availability_pause(state, reason, None, None)?
         };
         Err(DispatchDeferred(reason, pause).into())
     }
@@ -574,6 +576,7 @@ impl ProviderTurnAdmission {
         state: &RequestState,
         reason: LocalDispatchDenial,
         deadline: Option<DateTime<Utc>>,
+        source: Option<&TransientParking>,
     ) -> Result<Option<Box<ProviderDispatchPause>>> {
         let mut pause = None;
         if reason.is_availability_pause()
@@ -614,7 +617,10 @@ impl ProviderTurnAdmission {
                 }
                 .into(),
             };
-            self.db.park_provider_queue(&parking)?;
+            self.db.park_provider_queue_with_source(
+                &parking,
+                source.map(|source| (&episode, source)),
+            )?;
             pause = Some(Box::new(ProviderDispatchPause {
                 parking,
                 attempt_id: self.attempt.attempt_id.clone(),
@@ -1502,8 +1508,8 @@ impl RuntimeHandle {
         error.context(runtime_error)
     }
 
-    /// Before publishing the runtime, reconcile copies of legacy server
-    /// deadlines. A later successful probe can retire the shared incident.
+    /// Before publishing the runtime, recheck attributed local waits and
+    /// reconcile legacy server deadlines without granting a dispatch.
     pub(super) fn restore_provider_parking_deadlines(&self) -> Result<()> {
         let agent = self
             .inner
@@ -1519,6 +1525,15 @@ impl RuntimeHandle {
             return Ok(());
         }
         if let Some(chain) = self.provider_admission_chain(&agent.state)? {
+            self.inner.runtime_db.recheck_transient_parking(
+                &agent.state.id,
+                &chain.fingerprint,
+                chain
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.scopes.as_slice()),
+                self.now(),
+            )?;
             self.inner.runtime_db.restore_provider_parking_deadlines(
                 &agent.state.id,
                 &chain.fingerprint,
@@ -1797,6 +1812,7 @@ impl RuntimeHandle {
                         .not_before
                         .context("provider pause deadline missing")?,
                     episode.state == ProviderRecoveryBudgetState::BudgetExhausted,
+                    None,
                 )?;
                 return Ok(ProviderTurnGate::Parked(parked));
             }
@@ -1822,7 +1838,7 @@ impl RuntimeHandle {
         episode: &ProviderRecoveryEpisode,
         excluded: &std::collections::BTreeSet<String>,
     ) -> Result<ProviderTurnGate> {
-        let (not_before, untried) = match self.available_provider_turn_candidate(
+        let (not_before, untried, source) = match self.available_provider_turn_candidate(
             message, attempt, inputs, protocol, chain, episode, excluded,
         )? {
             ProviderCandidateSelection::Granted(admission) => {
@@ -1834,12 +1850,13 @@ impl RuntimeHandle {
             ProviderCandidateSelection::Cooling {
                 not_before,
                 untried,
-            } => (not_before, untried),
+                source,
+            } => (not_before, untried, source),
             // No scope deadline remains; the existing failed-epoch floor owns
             // the pause. This is not a synthetic scope cooldown.
-            ProviderCandidateSelection::Exhausted => (self.now(), false),
+            ProviderCandidateSelection::Exhausted => (self.now(), false, None),
         };
-        self.inner.runtime_db.park_provider_recovery_episode(
+        let changed = self.inner.runtime_db.park_provider_recovery_episode(
             episode,
             not_before,
             untried,
@@ -1858,6 +1875,11 @@ impl RuntimeHandle {
                 .not_before
                 .context("parked provider deadline missing")?,
             parked.state == ProviderRecoveryBudgetState::BudgetExhausted,
+            source.as_ref().filter(|_| {
+                changed
+                    && episode.state == ProviderRecoveryBudgetState::Ready
+                    && parked.is_successor_of(episode)
+            }),
         )?;
         Ok(ProviderTurnGate::Parked(parked))
     }
@@ -1917,6 +1939,7 @@ impl RuntimeHandle {
             order.sort_by_key(|index| cooling.contains(index));
         }
         let mut earliest: Option<DateTime<Utc>> = None;
+        let mut source = None;
         let mut untried = false;
         let mut attempted_candidates = 0;
         let mut pending_forward = false;
@@ -1926,9 +1949,11 @@ impl RuntimeHandle {
                 .inner
                 .runtime_db
                 .provider_admission_blocked(&candidate.scopes, now)?;
-            if let Some(blocked) = blocked.as_ref() {
-                earliest =
-                    Some(earliest.map_or(blocked.not_before, |at| at.min(blocked.not_before)));
+            if let Some(blocked) = blocked {
+                if earliest.is_none_or(|at| blocked.not_before < at) {
+                    earliest = Some(blocked.not_before);
+                    source = TransientParking::from_block(blocked, &candidate.scopes)?;
+                }
             }
             if excluded.contains(&candidate.model.as_string()) {
                 if requested == Some(&candidate.model) {
@@ -2000,8 +2025,10 @@ impl RuntimeHandle {
                     if requested == Some(&candidate.model) {
                         reselection_reason = Some("requested_candidate_cooling");
                     }
-                    earliest =
-                        Some(earliest.map_or(blocked.not_before, |at| at.min(blocked.not_before)));
+                    if earliest.is_none_or(|at| blocked.not_before < at) {
+                        earliest = Some(blocked.not_before);
+                        source = TransientParking::from_block(blocked, &candidate.scopes)?;
+                    }
                 }
                 ProviderRecoveryAdmissionPreview::Denied(reason) => {
                     // A canonical or budget denial is not a cooldown deadline.
@@ -2015,6 +2042,7 @@ impl RuntimeHandle {
             return Ok(ProviderCandidateSelection::Cooling {
                 not_before,
                 untried,
+                source,
             });
         }
         if attempted_candidates == len
@@ -2134,13 +2162,14 @@ impl RuntimeHandle {
             }
             // A continuation has already crossed its source replay boundary.
             // Exhausted candidate selection must not mutate it into source parking.
-            ProviderCandidateSelection::Cooling { not_before, .. } => {
-                Ok(CoolingReplanOutcome::Wait(
-                    episode
-                        .not_before
-                        .map_or(not_before, |floor| floor.max(not_before)),
-                ))
-            }
+            ProviderCandidateSelection::Cooling {
+                not_before, source, ..
+            } => Ok(CoolingReplanOutcome::Wait(
+                episode
+                    .not_before
+                    .map_or(not_before, |floor| floor.max(not_before)),
+                source,
+            )),
             // Local replan exclusions are not a failed-epoch exhaustion proof.
             ProviderCandidateSelection::Exhausted => {
                 Err(DispatchDeferred(LocalDispatchDenial::NoEligibleCandidate, None).into())
@@ -2176,6 +2205,7 @@ impl RuntimeHandle {
                 return Err(error);
             }
         }
+        let mut source = None;
         // A first send has no completed round to port to another candidate.
         if may_reselect || round == 1 {
             match self
@@ -2186,7 +2216,10 @@ impl RuntimeHandle {
                 CoolingReplanOutcome::Reselect(model) => {
                     return Ok(CoolingContinuation::Reselect(model));
                 }
-                CoolingReplanOutcome::Wait(not_before) => cooling_until = not_before,
+                CoolingReplanOutcome::Wait(not_before, copy) => {
+                    cooling_until = not_before;
+                    source = copy;
+                }
             }
         }
         let reason = dispatch_denial(&error)
@@ -2197,7 +2230,7 @@ impl RuntimeHandle {
                 .state
                 .lock()
                 .map_err(|_| anyhow!("provider admission poisoned"))?;
-            current.availability_pause(&state, reason, Some(cooling_until))
+            current.availability_pause(&state, reason, Some(cooling_until), source.as_ref())
         };
         let failure = match pause {
             Ok(Some(pause)) => return Err(error.context(DispatchDeferred(reason, Some(pause)))),
@@ -2441,6 +2474,7 @@ impl RuntimeHandle {
         episode: &ProviderRecoveryEpisode,
         not_before: DateTime<Utc>,
         exhausted: bool,
+        source: Option<&TransientParking>,
     ) -> Result<Option<AuditEvent>> {
         let parking = ProviderQueueParking {
             agent_id: message.agent_id.clone(),
@@ -2455,7 +2489,11 @@ impl RuntimeHandle {
             }
             .into(),
         };
-        if self.inner.runtime_db.park_provider_queue(&parking)? {
+        if self
+            .inner
+            .runtime_db
+            .park_provider_queue_with_source(&parking, source.map(|source| (episode, source)))?
+        {
             Ok(Some(AuditEvent::legacy(
                 "provider_queue_parked",
                 serde_json::json!({

@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod transient;
+pub(crate) use transient::TransientParking;
+
 #[path = "stopped_pause_memory.rs"]
 mod stopped_pause_memory;
 pub(crate) use stopped_pause_memory::{
@@ -25,7 +28,7 @@ impl<'a> StoppedProviderPauseAck<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderQueueParking {
     pub agent_id: String,
     pub message_id: String,
@@ -337,6 +340,14 @@ impl RuntimeDb {
     /// Replaying an unchanged condition does not write or move its deadline.
     /// The caller supplies the canonical gate's deadline, not a new wake-relative floor.
     pub fn park_provider_queue(&self, record: &ProviderQueueParking) -> Result<bool> {
+        self.park_provider_queue_with_source(record, None)
+    }
+
+    pub(crate) fn park_provider_queue_with_source(
+        &self,
+        record: &ProviderQueueParking,
+        source: Option<(&ProviderRecoveryEpisode, &TransientParking)>,
+    ) -> Result<bool> {
         record.validate()?;
         self.transaction(|tx| {
             if read_parking(tx, &record.agent_id, &record.message_id)?.as_ref() == Some(record) {
@@ -360,6 +371,7 @@ impl RuntimeDb {
                     record.reason,
                 ],
             )?;
+            transient::write_copy(tx, record, source)?;
             Ok(true)
         })
     }
@@ -374,6 +386,7 @@ impl RuntimeDb {
 
     pub fn clear_provider_queue_parking(&self, agent_id: &str, message_id: &str) -> Result<()> {
         self.transaction(|tx| {
+            transient::clear_copy(tx, agent_id, message_id)?;
             tx.execute(
                 "DELETE FROM provider_queue_parking WHERE agent_id = ?1 AND message_id = ?2",
                 params![agent_id, message_id],
@@ -384,6 +397,7 @@ impl RuntimeDb {
 
     pub fn clear_agent_provider_queue_parking(&self, agent_id: &str) -> Result<()> {
         self.transaction(|tx| {
+            transient::clear_agent(tx, agent_id)?;
             tx.execute(
                 "DELETE FROM provider_queue_parking WHERE agent_id = ?1",
                 [agent_id],

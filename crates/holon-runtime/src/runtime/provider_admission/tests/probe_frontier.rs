@@ -70,6 +70,83 @@ async fn provider_admission_requires_captured_original_root_before_budget_mutati
 }
 
 #[tokio::test]
+async fn restart_rechecks_a_queued_transient_wait_without_dispatching() {
+    let server = OutageServer::start(false).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut config = config_with_urls(home.path(), [&server.url, &server.url]);
+    config.fallback_models.clear();
+    let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+    let clock = Arc::new(TestClock::new(now));
+    let runtime = open_runtime_with_clock(home.path(), config.clone(), clock.clone());
+    let chain = runtime
+        .provider_admission_chain(&runtime.agent_state().await.unwrap())
+        .unwrap()
+        .unwrap();
+    let candidate = &chain.candidates[0];
+    let db = runtime.runtime_db();
+    let ProviderAdmissionReservation::Granted(lease) = db
+        .reserve_provider_admission(&candidate.scopes, now, PROBE_LEASE)
+        .unwrap()
+    else {
+        panic!("initially healthy candidate");
+    };
+    assert!(db
+        .record_provider_admission_failure(
+            &lease,
+            &candidate.rate_limit,
+            ProviderCooldownPolicy::TransientQuota,
+            now,
+            None,
+            &candidate.model.as_string(),
+        )
+        .unwrap());
+    // Authenticated operator probes may bypass the local delay.
+    let input = MessageEnvelope::new(
+        "default",
+        MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: "test_followup".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "continue".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::RuntimeSystem,
+        AdmissionContext::RuntimeOwned,
+    );
+    let message = runtime.enqueue(input).await.unwrap();
+    assert!(matches!(
+        SchedulerDecisionExecutor::new(&runtime)
+            .poll()
+            .await
+            .unwrap(),
+        RunLoopPoll::Idle
+    ));
+    let parking = db
+        .provider_queue_parking("default", &message.id)
+        .unwrap()
+        .unwrap();
+    assert!(parking.not_before > now);
+    drop(runtime);
+    let restarted = open_runtime_with_clock(home.path(), config, clock);
+    assert_eq!(server.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(&restarted)
+        .poll()
+        .await
+        .unwrap()
+    else {
+        panic!("the original wait must now be eligible for a normal admission check");
+    };
+    assert_eq!(scheduled.message.id, message.id);
+    let admission = scheduled.dispatch_plan.provider_admission.unwrap();
+    assert_eq!(admission.episode().unwrap().total_requests, 0);
+    assert_eq!(server.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn pending_fallback_probe_does_not_wrap_to_failed_primary_after_restart() {
     probe_frontier(false).await;
 }
@@ -146,12 +223,14 @@ async fn probe_frontier(primary_recovers: bool) {
             &fallback.model.as_string(),
         )
         .unwrap());
-    // Admission includes the existing server-deadline safety jitter.
-    let fallback_deadline = db
-        .provider_admission_blocked(&fallback.scopes, now)
-        .unwrap()
-        .unwrap()
-        .not_before;
+    // Safety jitter is local; only B's absolute server floor survives restart.
+    assert!(
+        db.provider_admission_blocked(&fallback.scopes, now)
+            .unwrap()
+            .unwrap()
+            .not_before
+            > fallback_deadline
+    );
     assert!(db
         .park_provider_recovery_episode(
             &admission.episode().unwrap(),

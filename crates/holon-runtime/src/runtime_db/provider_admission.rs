@@ -6,8 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
 use holon_storage::provider_admission::{
-    self as admission, blocked_with_policy, has_unresolved_scope, lease_is_valid,
-    rekey_legacy_quota_incident, reserve_admission, LegacyQuotaIncidentRekey, ScopeKind,
+    self as admission, blocked_with_backoffs, has_unresolved_scope, lease_is_valid,
+    rekey_legacy_quota_incident, reserve_admission_with_backoffs, LegacyQuotaIncidentRekey,
+    ScopeKind,
 };
 pub use holon_storage::provider_admission::{
     ProviderAdmissionBlocked, ProviderAdmissionLease, ProviderAdmissionReservation,
@@ -166,7 +167,15 @@ impl RuntimeDb {
         scopes: &[ProviderAdmissionScope],
         now: DateTime<Utc>,
     ) -> Result<Option<ProviderAdmissionBlocked>> {
-        self.with_read(|connection| blocked_with_policy(connection, scopes, now, false))
+        self.with_read(|connection| {
+            blocked_with_backoffs(
+                connection,
+                scopes,
+                now,
+                false,
+                Some(&self.provider_backoffs),
+            )
+        })
     }
 
     /// Claim all applicable scopes atomically. Reads and rejected claims do not
@@ -177,7 +186,16 @@ impl RuntimeDb {
         now: DateTime<Utc>,
         lease_duration: Duration,
     ) -> Result<ProviderAdmissionReservation> {
-        self.transaction(|tx| reserve_admission(tx, scopes, now, lease_duration, false))
+        self.transaction(|tx| {
+            reserve_admission_with_backoffs(
+                tx,
+                scopes,
+                now,
+                lease_duration,
+                false,
+                Some(&self.provider_backoffs),
+            )
+        })
     }
 
     /// Must be composed with durable episode charging at the dispatch boundary.
@@ -234,7 +252,7 @@ impl RuntimeDb {
         cause: Option<&ProviderCooldownCause>,
     ) -> Result<bool> {
         self.transaction(|tx| {
-            admission::record_failure(
+            admission::record_failure_with_backoffs(
                 tx,
                 lease,
                 failed_scope,
@@ -243,6 +261,7 @@ impl RuntimeDb {
                 server_not_before,
                 model_ref,
                 cause,
+                Some(&self.provider_backoffs),
             )
         })
     }

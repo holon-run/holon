@@ -203,6 +203,34 @@ impl ProviderCooldownPolicy {
 pub struct ProviderAdmissionBlocked {
     pub scope: ProviderAdmissionScope,
     pub not_before: DateTime<Utc>,
+    pub transient: Option<TransientCopy>,
+}
+
+/// Opaque evidence for a queue copy, not permission to probe.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransientCopy {
+    scope: String,
+    generation: String,
+    revision: i64,
+    pub deadline: DateTime<Utc>,
+}
+
+/// One per runtime, shared by its readers and writer. The generation does
+/// not change when a probe is reserved and released without dispatching.
+#[derive(Default)]
+pub struct ProviderBackoffs {
+    local: std::sync::Mutex<std::collections::BTreeMap<ProviderAdmissionScope, TransientCopy>>,
+}
+
+impl TransientCopy {
+    /// Validate the exact source under the parking writer's transaction.
+    pub fn matches(&self, connection: &Connection, scope: &ProviderAdmissionScope) -> Result<bool> {
+        Ok(self.scope == repair_key(scope)
+            && read_state(connection, scope)?
+                .and_then(|state| state.transient)
+                .as_ref()
+                == Some(self))
+    }
 }
 
 /// Safe shared-failure metadata, never an upstream error or request dump.
@@ -252,6 +280,7 @@ pub enum ProviderAdmissionReservation {
 
 struct ScopeState {
     revision: i64,
+    transient: Option<TransientCopy>,
     failures: i64,
     legacy_deadlines: Vec<DeadlineRepair>,
     next_retry_at: Option<DateTime<Utc>>,
@@ -263,6 +292,24 @@ struct ScopeState {
 }
 
 impl ScopeState {
+    fn apply_local(
+        &mut self,
+        scope: &ProviderAdmissionScope,
+        backoffs: &ProviderBackoffs,
+    ) -> Result<()> {
+        if let Some(copy) = &self.transient {
+            let local = backoffs
+                .local
+                .lock()
+                .map_err(|_| anyhow::anyhow!("provider backoff poisoned"))?;
+            self.next_retry_at = local
+                .get(scope)
+                .filter(|entry| entry.generation == copy.generation)
+                .map(|entry| entry.deadline);
+        }
+        Ok(())
+    }
+
     fn blocked_until_with_policy(
         &self,
         now: DateTime<Utc>,
@@ -364,7 +411,8 @@ fn read_state(
         .query_row(
             &format!(
                 "SELECT revision, consecutive_failures, next_retry_at, server_not_before,
-                        probe_token, probe_lease_until, resolved_at IS NOT NULL, cooldown_policy, last_failed_at
+                        probe_token, probe_lease_until, resolved_at IS NOT NULL, cooldown_policy, last_failed_at,
+                        incident_id, last_failure_kind
                  FROM {} WHERE identity_key = ?1",
                 scope.table()
             ),
@@ -380,12 +428,26 @@ fn read_state(
                     row.get::<_, bool>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             },
         )
         .optional()?;
     raw.map(
-        |(revision, failures, next, server, token, lease, resolved, policy, failed)| {
+        |(
+            revision,
+            failures,
+            next,
+            server,
+            token,
+            lease,
+            resolved,
+            policy,
+            failed,
+            incident,
+            kind,
+        )| {
             let parse = |value: Option<String>| -> Result<Option<DateTime<Utc>>> {
                 value
                     .map(|value| {
@@ -405,7 +467,8 @@ fn read_state(
             let mut next_retry_at = parse(next)?;
             let mut server_not_before = parse(server)?;
             let (old_retry, old_server) = (next_retry_at, server_not_before);
-            if let (Some(policy), Some(failed)) = (policy, parse(failed)?) {
+            let failed = parse(failed)?;
+            if let (Some(policy), Some(failed)) = (policy, failed) {
                 bound_throttle(
                     policy,
                     failed,
@@ -431,8 +494,54 @@ fn read_state(
                     }
                 }
             }
+            // Only split exact products of the known writer. Unexplained
+            // inherited floors and incomplete legacy rows stay conservative.
+            let transient = match (policy, failed, next_retry_at) {
+                (
+                    Some(
+                        policy @ (ProviderCooldownPolicy::TransientQuota
+                        | ProviderCooldownPolicy::Transport),
+                    ),
+                    Some(failed),
+                    Some(deadline),
+                ) if !resolved
+                    && failures > 0
+                    && !incident.is_empty()
+                    && kind.as_deref() == Some(policy.failure_kind())
+                    && matches!(
+                        (scope.kind(), policy),
+                        (ScopeKind::Transport, ProviderCooldownPolicy::Transport)
+                            | (
+                                ScopeKind::Quota | ScopeKind::RouteThrottle,
+                                ProviderCooldownPolicy::TransientQuota
+                            )
+                    ) =>
+                {
+                    let local = failed.checked_add_signed(policy.delay(failures, scope.key()));
+                    let mut padded = server_not_before
+                        .map(|until| padded_server_deadline(scope, failed, until))
+                        .unwrap_or(failed);
+                    if policy == ProviderCooldownPolicy::TransientQuota {
+                        padded = padded.min(failed + SHARED_THROTTLE_WINDOW);
+                    }
+                    (local.map(|value| value.max(padded)) == Some(deadline)).then(|| {
+                        TransientCopy {
+                            scope: repair_key(scope),
+                            generation: format!(
+                                "{incident}:{failures}:{}:{}",
+                                failed.timestamp_millis(),
+                                policy.as_str()
+                            ),
+                            revision,
+                            deadline,
+                        }
+                    })
+                }
+                _ => None,
+            };
             Ok(ScopeState {
                 revision,
+                transient,
                 failures,
                 legacy_deadlines,
                 next_retry_at,
@@ -453,11 +562,25 @@ pub fn blocked_with_policy(
     now: DateTime<Utc>,
     allow_policy_probe: bool,
 ) -> Result<Option<ProviderAdmissionBlocked>> {
+    blocked_with_backoffs(connection, scopes, now, allow_policy_probe, None)
+}
+
+pub fn blocked_with_backoffs(
+    connection: &Connection,
+    scopes: &[ProviderAdmissionScope],
+    now: DateTime<Utc>,
+    allow_policy_probe: bool,
+    backoffs: Option<&ProviderBackoffs>,
+) -> Result<Option<ProviderAdmissionBlocked>> {
     let mut result: Option<ProviderAdmissionBlocked> = None;
     for scope in scopes {
-        if let Some(until) = read_state(connection, scope)?
-            .and_then(|state| state.blocked_until_with_policy(now, allow_policy_probe))
-        {
+        let Some(mut state) = read_state(connection, scope)? else {
+            continue;
+        };
+        if let Some(backoffs) = backoffs {
+            state.apply_local(scope, backoffs)?;
+        }
+        if let Some(until) = state.blocked_until_with_policy(now, allow_policy_probe) {
             if result
                 .as_ref()
                 .is_none_or(|current| until > current.not_before)
@@ -465,6 +588,11 @@ pub fn blocked_with_policy(
                 result = Some(ProviderAdmissionBlocked {
                     scope: scope.clone(),
                     not_before: until,
+                    transient: state.transient.filter(|copy| {
+                        !allow_policy_probe
+                            && copy.deadline == until
+                            && state.next_retry_at == Some(until)
+                    }),
                 });
             }
         }
@@ -479,6 +607,17 @@ pub fn reserve_admission(
     lease_duration: Duration,
     allow_policy_probe: bool,
 ) -> Result<ProviderAdmissionReservation> {
+    reserve_admission_with_backoffs(tx, scopes, now, lease_duration, allow_policy_probe, None)
+}
+
+pub fn reserve_admission_with_backoffs(
+    tx: &Transaction<'_>,
+    scopes: &[ProviderAdmissionScope],
+    now: DateTime<Utc>,
+    lease_duration: Duration,
+    allow_policy_probe: bool,
+    backoffs: Option<&ProviderBackoffs>,
+) -> Result<ProviderAdmissionReservation> {
     ensure!(!scopes.is_empty(), "provider admission requires a scope");
     ensure!(
         lease_duration > Duration::zero(),
@@ -490,7 +629,7 @@ pub fn reserve_admission(
     let mut scopes = scopes.to_vec();
     scopes.sort();
     scopes.dedup();
-    if let Some(blocked) = blocked_with_policy(tx, &scopes, now, allow_policy_probe)? {
+    if let Some(blocked) = blocked_with_backoffs(tx, &scopes, now, allow_policy_probe, backoffs)? {
         return Ok(ProviderAdmissionReservation::Blocked(blocked));
     }
     let mut leases = Vec::with_capacity(scopes.len());
@@ -664,6 +803,31 @@ pub fn record_failure(
     model_ref: &str,
     cause: Option<&ProviderCooldownCause>,
 ) -> Result<bool> {
+    record_failure_with_backoffs(
+        tx,
+        lease,
+        failed_scope,
+        policy,
+        now,
+        server_not_before,
+        model_ref,
+        cause,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_failure_with_backoffs(
+    tx: &Transaction<'_>,
+    lease: &ProviderAdmissionLease,
+    failed_scope: &ProviderAdmissionScope,
+    policy: ProviderCooldownPolicy,
+    now: DateTime<Utc>,
+    server_not_before: Option<DateTime<Utc>>,
+    model_ref: &str,
+    cause: Option<&ProviderCooldownCause>,
+    backoffs: Option<&ProviderBackoffs>,
+) -> Result<bool> {
     ensure!(
         matches!(
             (failed_scope.kind, policy),
@@ -689,7 +853,10 @@ pub fn record_failure(
         .iter()
         .find(|scope| scope.scope == *failed_scope)
         .context("failed scope was not admitted")?;
-    let state = read_state(tx, failed_scope)?.context("provider admission row missing")?;
+    let mut state = read_state(tx, failed_scope)?.context("provider admission row missing")?;
+    if let Some(backoffs) = backoffs {
+        state.apply_local(failed_scope, backoffs)?;
+    }
     if !state.matches(scope, now) {
         release_probes(tx, lease, Some(failed_scope))?;
         return Ok(false);
@@ -759,6 +926,18 @@ pub fn record_failure(
         ],
     )?;
     release_probes(tx, lease, Some(failed_scope))?;
+    if let Some(backoffs) = backoffs {
+        if let Some(copy) = read_state(tx, failed_scope)?.and_then(|state| state.transient) {
+            // Publish before commit under the serialized writer. The incident
+            // generation fences readers of earlier or rolled-back snapshots.
+            let mut local = backoffs
+                .local
+                .lock()
+                .map_err(|_| anyhow::anyhow!("provider backoff poisoned"))?;
+            local.retain(|_, entry| entry.deadline > now);
+            local.insert(failed_scope.clone(), copy);
+        }
+    }
     Ok(true)
 }
 

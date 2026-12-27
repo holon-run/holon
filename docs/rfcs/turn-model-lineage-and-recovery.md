@@ -397,7 +397,27 @@ consume no request. A non-network error does not replenish an already active
 recovery sequence. Complete usable responses end that sequence; other failures
 outside a recovery sequence keep their existing policies.
 
-`holon-storage` owns the shared cooldown rows and probe lease operations.
+`holon-storage` owns the durable incident rows and probe lease operations.
+The runtime owns transient backoff in memory, shared by agents on the same
+runtime DB handle and keyed by the existing scope and failure generation.
+For `TransientQuota` and `Transport` (including connection failures, timeouts
+and 5xx), a fresh instance does not inherit local pacing. It still observes
+the durable server floor and live lease, and an unresolved incident still
+requires an atomic, revision-fenced probe. A failed probe starts new local
+pacing. Explicit hard quota, payment, credential and contract policies retain
+their durable recovery rules. A 429 alone does not establish hard quota.
+
+The combined `next_retry_at` remains audit and downgrade evidence. Recognizable
+transient copies are not active cooldown diagnostics after restart. Ambiguous
+older rows retain conservative bounded behavior; rollback may restore the old
+wait. Neither restart nor jitter can move a 429 server deadline past fifteen
+minutes from the original failure. Other server hints retain their policy.
+Startup may shorten a copied queue wait only with matching typed provenance,
+scope, incident version, recovery binding, episode revision and exact deadlines.
+Independent epoch and budget floors survive. This is a scheduling recheck,
+not a send, replay grant, lease renewal or budget reset. Preparation stays
+read-only; normal fenced dispatch and replay checks remain mandatory.
+
 The runtime supplies the same serialized quota identity used by existing
 incidents, including its confidence. The recovery budget remains in the
 runtime and composes lease reservation and validation with dispatch charging

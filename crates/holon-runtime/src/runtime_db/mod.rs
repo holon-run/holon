@@ -304,6 +304,7 @@ pub struct ConversationInputAssignmentRollbackReport {
 
 #[derive(Clone)]
 pub struct RuntimeDb {
+    provider_backoffs: std::sync::Arc<holon_storage::provider_admission::ProviderBackoffs>,
     path: PathBuf,
     lock_path: PathBuf,
     // Readers close before the append sender; physical readers also retain state.
@@ -533,6 +534,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
         })
     }
@@ -584,6 +586,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -638,6 +641,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -704,6 +708,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -771,6 +776,7 @@ impl RuntimeDb {
             ),
             retention_cursors: std::sync::Arc::default(),
             evidence_cache: std::sync::Arc::default(),
+            provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
