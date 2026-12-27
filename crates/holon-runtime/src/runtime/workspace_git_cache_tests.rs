@@ -395,3 +395,251 @@ async fn empty_generation_never_reuses_cached_status_and_capacity_is_bounded() {
         );
     }
 }
+
+#[tokio::test]
+async fn invalidated_evicted_flight_finishing_out_of_order_never_resurrects_or_clears_reloaded_slot(
+) {
+    let cache = Arc::new(WorkspaceStateGitCache::with_limits(
+        Duration::from_secs(30),
+        1,
+        1,
+        1,
+        4,
+    ));
+    let key_a = status_key("root_a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let key_b = status_key("root_b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let ts_old = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let ts_new = DateTime::parse_from_rfc3339("2026-06-01T12:05:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // Case 1: Stale `Ok` completion after per-key invalidation -> capacity-1 eviction -> reload
+    // (where recreated slot for `key_a` resets back to epoch 0) must NOT overwrite `new_a`,
+    // while still notifying original pre-invalidation waiters.
+    let old_ok_started = Arc::new(Notify::new());
+    let release_old_ok = Arc::new(Notify::new());
+    let leader_ok = {
+        let cache = cache.clone();
+        let key_a = key_a.clone();
+        let started = old_ok_started.clone();
+        let release = release_old_ok.clone();
+        tokio::spawn(async move {
+            cache
+                .get_or_load_worktree_status(key_a, false, || {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(CachedWorktreeStatus {
+                            changed_files: vec!["stale_a.rs".into()],
+                            inspected_at: ts_old,
+                        })
+                    }
+                })
+                .await
+        })
+    };
+    old_ok_started.notified().await;
+
+    let follower_ok = {
+        let cache = cache.clone();
+        let key_a = key_a.clone();
+        tokio::spawn(async move {
+            cache
+                .get_or_load_worktree_status(key_a, false, || async {
+                    unreachable!("pre-invalidation follower must join active flight");
+                })
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let joined = cache
+            .statuses
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key_a)
+            .and_then(|slot| slot.in_flight.as_ref())
+            .is_some_and(|flight| flight.joined_followers.load(Ordering::SeqCst) >= 1);
+        if joined {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pre-invalidation follower to join"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Invalidate `key_a` by key (leaves `global_epoch == 0`, bumps `key_a` slot to epoch 1),
+    // then load `key_b` in capacity-1 cache to evict `key_a`'s idle invalidated slot.
+    cache.invalidate_execution_root("root_a");
+    cache
+        .get_or_load_worktree_status(key_b.clone(), false, || async move {
+            Ok(CachedWorktreeStatus {
+                changed_files: vec!["b.rs".into()],
+                inspected_at: ts_new,
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!cache
+        .statuses
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .contains_key(&key_a));
+
+    // Reload `key_a`: its recreated slot starts back at `epoch == 0` and caches `new_a.rs`.
+    let (reloaded, reloaded_hit) = cache
+        .get_or_load_worktree_status(key_a.clone(), false, || async move {
+            Ok(CachedWorktreeStatus {
+                changed_files: vec!["new_a.rs".into()],
+                inspected_at: ts_new,
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!reloaded_hit);
+    assert_eq!(reloaded.changed_files, vec!["new_a.rs".to_string()]);
+
+    // Release the first `key_a` load (`epoch == 0`): original leader and joined follower
+    // still receive its result, but cache writeback is skipped because `flight_id` no longer owns the slot.
+    release_old_ok.notify_one();
+    let (leader_val, leader_hit) = leader_ok.await.unwrap().unwrap();
+    let (follower_val, follower_hit) = follower_ok.await.unwrap().unwrap();
+    assert!(!leader_hit);
+    assert!(follower_hit);
+    assert_eq!(leader_val.changed_files, vec!["stale_a.rs".to_string()]);
+    assert_eq!(follower_val.changed_files, vec!["stale_a.rs".to_string()]);
+
+    let (cached_after_old_ok, hit_after_old_ok) = cache
+        .get_or_load_worktree_status(key_a.clone(), false, || async {
+            unreachable!("reloaded entry must remain cached and uncorrupted");
+        })
+        .await
+        .unwrap();
+    assert!(hit_after_old_ok);
+    assert_eq!(
+        cached_after_old_ok.changed_files,
+        vec!["new_a.rs".to_string()]
+    );
+    assert_eq!(cached_after_old_ok.inspected_at, ts_new);
+
+    // Case 2: Stale `Err` completion after invalidation -> eviction -> reload must NOT clear `new_a`.
+    cache.invalidate_execution_root("root_a");
+    let old_err_started = Arc::new(Notify::new());
+    let release_old_err = Arc::new(Notify::new());
+    let leader_err = {
+        let cache = cache.clone();
+        let key_a = key_a.clone();
+        let started = old_err_started.clone();
+        let release = release_old_err.clone();
+        tokio::spawn(async move {
+            cache
+                .get_or_load_worktree_status(key_a, false, || {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Err("stale load failed".into())
+                    }
+                })
+                .await
+        })
+    };
+    old_err_started.notified().await;
+    cache.invalidate_execution_root("root_a");
+    cache
+        .get_or_load_worktree_status(key_b.clone(), false, || async move {
+            Ok(CachedWorktreeStatus {
+                changed_files: vec!["b2.rs".into()],
+                inspected_at: ts_new,
+            })
+        })
+        .await
+        .unwrap();
+    cache
+        .get_or_load_worktree_status(key_a.clone(), false, || async move {
+            Ok(CachedWorktreeStatus {
+                changed_files: vec!["new_a_after_err.rs".into()],
+                inspected_at: ts_new,
+            })
+        })
+        .await
+        .unwrap();
+
+    release_old_err.notify_one();
+    let old_err = leader_err.await.unwrap().unwrap_err();
+    assert_eq!(old_err, "stale load failed");
+
+    let (cached_after_old_err, hit_after_old_err) = cache
+        .get_or_load_worktree_status(key_a.clone(), false, || async {
+            unreachable!("stale error must not clear reloaded entry");
+        })
+        .await
+        .unwrap();
+    assert!(hit_after_old_err);
+    assert_eq!(
+        cached_after_old_err.changed_files,
+        vec!["new_a_after_err.rs".to_string()]
+    );
+
+    // Case 3: Missing slot on completion (when `key_b` still occupies capacity-1 cache)
+    // must NOT recreate `key_a` or evict `key_b`.
+    cache.invalidate_execution_root("root_a");
+    let evicted_started = Arc::new(Notify::new());
+    let release_evicted = Arc::new(Notify::new());
+    let leader_evicted = {
+        let cache = cache.clone();
+        let key_a = key_a.clone();
+        let started = evicted_started.clone();
+        let release = release_evicted.clone();
+        tokio::spawn(async move {
+            cache
+                .get_or_load_worktree_status(key_a, false, || {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(CachedWorktreeStatus {
+                            changed_files: vec!["zombie_a.rs".into()],
+                            inspected_at: ts_old,
+                        })
+                    }
+                })
+                .await
+        })
+    };
+    evicted_started.notified().await;
+    cache.invalidate_execution_root("root_a");
+    cache
+        .get_or_load_worktree_status(key_b.clone(), false, || async move {
+            Ok(CachedWorktreeStatus {
+                changed_files: vec!["b_kept.rs".into()],
+                inspected_at: ts_new,
+            })
+        })
+        .await
+        .unwrap();
+
+    release_evicted.notify_one();
+    let _ = leader_evicted.await.unwrap().unwrap();
+
+    let (b_cached, b_hit) = cache
+        .get_or_load_worktree_status(key_b, false, || async {
+            unreachable!("evicted flight completion must not evict current occupant key_b");
+        })
+        .await
+        .unwrap();
+    assert!(b_hit);
+    assert_eq!(b_cached.changed_files, vec!["b_kept.rs".to_string()]);
+}

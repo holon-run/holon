@@ -115,7 +115,11 @@ fn v155_to_v156_agent_states_index_skips_backup_and_supports_bidirectional_write
     );
     assert_eq!(plan.reason, "reviewed compatible range");
 
-    migrate(&mut db, |_, _| Ok(()))?;
+    let step_156 = MIGRATIONS
+        .iter()
+        .find(|m| m.version == WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION)
+        .unwrap();
+    apply_migration(&mut db, step_156, |_, _| Ok(()))?;
     let flag: i64 = db.query_row(
         "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
         [WORKSPACE_USAGE_AGENT_STATES_INDEXES_VERSION],
@@ -206,7 +210,10 @@ fn v155_and_v156_to_v157_execution_root_indexes_skip_backup_and_support_bidirect
         );
         assert_eq!(plan.reason, "reviewed compatible range");
 
-        migrate(&mut db, |_, _| Ok(()))?;
+        for version in (base_version + 1)..=WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION {
+            let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
+            apply_migration(&mut db, step, |_, _| Ok(()))?;
+        }
         let flag: i64 = db.query_row(
             "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
             [WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION],

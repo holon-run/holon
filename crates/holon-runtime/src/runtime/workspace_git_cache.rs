@@ -152,7 +152,10 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedTtlSingleflightCache<K, V> {
             .state
             .lock()
             .expect("workspace git cache mutex poisoned");
-        guard.global_epoch = guard.global_epoch.wrapping_add(1).max(1);
+        guard.global_epoch = guard
+            .global_epoch
+            .checked_add(1)
+            .expect("workspace git cache global_epoch overflow");
         let global_epoch = guard.global_epoch;
         for slot in guard.entries.values_mut() {
             slot.epoch = slot.epoch.max(global_epoch);
@@ -170,7 +173,11 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedTtlSingleflightCache<K, V> {
         let global_epoch = guard.global_epoch;
         for (key, slot) in guard.entries.iter_mut() {
             if predicate(key) {
-                slot.epoch = slot.epoch.max(global_epoch) + 1;
+                slot.epoch = slot
+                    .epoch
+                    .max(global_epoch)
+                    .checked_add(1)
+                    .expect("workspace git cache slot epoch overflow");
                 slot.cached = None;
                 slot.in_flight = None;
             }
@@ -223,12 +230,19 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedTtlSingleflightCache<K, V> {
             .expect("workspace git cache mutex poisoned");
         self.ensure_capacity_locked(&mut guard, key);
         let global_epoch = guard.global_epoch;
-        guard.next_flight_id = guard.next_flight_id.wrapping_add(1).max(1);
+        guard.next_flight_id = guard
+            .next_flight_id
+            .checked_add(1)
+            .expect("workspace git cache flight_id overflow");
         let next_flight_id = guard.next_flight_id;
         let slot = guard.entries.entry(key.clone()).or_default();
 
         if refresh {
-            slot.epoch = slot.epoch.max(global_epoch) + 1;
+            slot.epoch = slot
+                .epoch
+                .max(global_epoch)
+                .checked_add(1)
+                .expect("workspace git cache slot epoch overflow");
             slot.cached = None;
             slot.in_flight = None;
             let epoch = slot.epoch;
@@ -318,22 +332,23 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedTtlSingleflightCache<K, V> {
             .state
             .lock()
             .expect("workspace git cache mutex poisoned");
-        self.ensure_capacity_locked(&mut guard, key);
         let global_epoch = guard.global_epoch;
-        let slot = guard.entries.entry(key.clone()).or_default();
+        let Some(slot) = guard.entries.get_mut(key) else {
+            return;
+        };
         let current_epoch = slot.epoch.max(global_epoch);
         slot.epoch = current_epoch;
-        if slot
+        if !slot
             .in_flight
             .as_ref()
             .is_some_and(|flight| flight.flight_id == flight_id)
         {
-            slot.in_flight = None;
+            return;
         }
-        // Only write back if this fetch still belongs to the latest epoch for this key.
-        // Late pre-refresh or pre-invalidation results are dropped without touching
-        // newer cached values. Failed fetches clear any same-epoch cache and never
-        // fall back to older data.
+        slot.in_flight = None;
+        // Write back only when this flight is still the active in-flight owner of an
+        // un-evicted slot in the current epoch. Evicted, invalidated, or superseded
+        // flights skip cache writeback while still notifying their original waiters.
         if current_epoch == epoch {
             match result {
                 Ok(value) => {
