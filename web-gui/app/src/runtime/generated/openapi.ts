@@ -5746,6 +5746,13 @@ export interface components {
                 irreversible_cleanup_started: boolean;
                 /** Format: uint64 */
                 job_revision?: number | null;
+                /**
+                 * @description Historical job metadata accepted as legacy residue for a sealed-ID
+                 *      cleanup. Only present when the finished job still carries
+                 *      `completed_at` / stale `required_input`. These fields are metadata,
+                 *      never cleanup proof, and must deserialize to the same list on replay.
+                 */
+                legacy_job_metadata?: string[];
                 missing_evidence?: string[];
                 /**
                  * @description Closed next-action vocabulary; never emits a rejected `abandon`.
@@ -7272,6 +7279,13 @@ export interface components {
                 irreversible_cleanup_started: boolean;
                 /** Format: uint64 */
                 job_revision?: number | null;
+                /**
+                 * @description Historical job metadata accepted as legacy residue for a sealed-ID
+                 *      cleanup. Only present when the finished job still carries
+                 *      `completed_at` / stale `required_input`. These fields are metadata,
+                 *      never cleanup proof, and must deserialize to the same list on replay.
+                 */
+                legacy_job_metadata?: string[];
                 missing_evidence?: string[];
                 /**
                  * @description Closed next-action vocabulary; never emits a rejected `abandon`.
@@ -15358,6 +15372,13 @@ export interface components {
                     irreversible_cleanup_started: boolean;
                     /** Format: uint64 */
                     job_revision?: number | null;
+                    /**
+                     * @description Historical job metadata accepted as legacy residue for a sealed-ID
+                     *      cleanup. Only present when the finished job still carries
+                     *      `completed_at` / stale `required_input`. These fields are metadata,
+                     *      never cleanup proof, and must deserialize to the same list on replay.
+                     */
+                    legacy_job_metadata?: string[];
                     missing_evidence?: string[];
                     /**
                      * @description Closed next-action vocabulary; never emits a rejected `abandon`.
