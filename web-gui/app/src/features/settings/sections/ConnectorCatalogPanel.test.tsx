@@ -241,6 +241,7 @@ async function mountPanel(options: HarnessOptions = {}) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
   const refresh = vi.fn(async (): Promise<void> => {});
+  const onRefreshCredentialStore = vi.fn(async (): Promise<void> => {});
   const onSetCredential = vi.fn(
     async (): Promise<CredentialMutationResult> => ({ reloadGeneration: 1 }),
   );
@@ -267,6 +268,7 @@ async function mountPanel(options: HarnessOptions = {}) {
           }
         }
         onSetCredential={onSetCredential}
+        onRefreshCredentialStore={onRefreshCredentialStore}
         onRefreshConnectors={refresh}
         onOpenCredentials={onOpenCredentials}
         onOpenConnectors={options.onOpenConnectors}
@@ -345,6 +347,7 @@ async function mountPanel(options: HarnessOptions = {}) {
     fetchMock,
     requests,
     refresh,
+    onRefreshCredentialStore,
     onSetCredential,
     onOpenCredentials,
     onOpenBindings,
@@ -807,6 +810,288 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({
       credential_profile: "weibo-mcp-oauth",
     });
+  });
+
+  it("keeps tracking and completes when cancel returns cancelled=false while host is persisting", async () => {
+    let cancelReturned = false;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "weibo-mcp",
+          name: "Weibo MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://mcp.weibo.example/mcp",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: true } }),
+      onOAuthDeviceStart: (_url, body) => ({
+        body: {
+          ok: true,
+          login_id: "job_persisting_1",
+          profile: body.profile,
+          verification_uri: "https://auth.weibo.example/verify",
+          user_code: "PERSIST-1",
+          interval: 0.1,
+          expires_at: "2027-12-28T12:00:00Z",
+          job: {
+            id: "job_persisting_1",
+            kind: "connector_package.oauth.device_login",
+            status: "running",
+            phase: "waiting_for_user",
+          },
+        },
+      }),
+      onOAuthDeviceCancel: (jobId) => {
+        cancelReturned = true;
+        return {
+          body: {
+            ok: true,
+            cancelled: false,
+            job: {
+              id: jobId,
+              status: "running",
+              phase: "persisting_credentials",
+            },
+          },
+        };
+      },
+      onGetJob: (jobId) => ({
+        body: {
+          ok: true,
+          job: cancelReturned
+            ? {
+                id: jobId,
+                status: "completed",
+                phase: "completed",
+                result: { profile: "weibo-mcp-oauth", kind: "oauth", configured: true },
+              }
+            : {
+                id: jobId,
+                status: "running",
+                phase: "waiting_for_user",
+              },
+        },
+      }),
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+
+    await panel.click("Sign in with Device Code", dialog);
+    expect(dialog.textContent).toContain("PERSIST-1");
+
+    await panel.click("Cancel authorization", dialog);
+    // Must not claim cancelled when the server refused cancellation (already persisting).
+    expect(dialog.textContent).not.toContain("OAuth Device Code authorization was cancelled");
+    expect(dialog.textContent).toContain("Cancellation was not confirmed");
+    expect(dialog.textContent).toContain("Waiting for authorization");
+
+    for (
+      let tick = 0;
+      tick < 10 && !dialog.textContent?.includes("Authorized and saved OAuth profile");
+      tick += 1
+    ) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("Authorized and saved OAuth profile weibo-mcp-oauth");
+    expect(panel.onRefreshCredentialStore).toHaveBeenCalledTimes(1);
+    expect(select.value).toBe("weibo-mcp-oauth");
+  });
+
+  it("keeps tracking and warns when cancel request fails while job is still running", async () => {
+    let pollCallsAfterFailedCancel = 0;
+    let cancelFailed = false;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "weibo-mcp",
+          name: "Weibo MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://mcp.weibo.example/mcp",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: true } }),
+      onOAuthDeviceStart: (_url, body) => ({
+        body: {
+          ok: true,
+          login_id: "job_cancel_err_1",
+          profile: body.profile,
+          verification_uri: "https://auth.weibo.example/verify",
+          user_code: "NETERR-1",
+          interval: 0.1,
+          expires_at: "2027-12-28T12:00:00Z",
+          job: {
+            id: "job_cancel_err_1",
+            kind: "connector_package.oauth.device_login",
+            status: "running",
+            phase: "waiting_for_user",
+          },
+        },
+      }),
+      onOAuthDeviceCancel: () => {
+        cancelFailed = true;
+        return {
+          status: 503,
+          body: { ok: false, error: "host temporarily unreachable" },
+        };
+      },
+      onGetJob: (jobId) => {
+        if (cancelFailed) {
+          pollCallsAfterFailedCancel += 1;
+          if (pollCallsAfterFailedCancel >= 2) {
+            return {
+              body: {
+                ok: true,
+                job: {
+                  id: jobId,
+                  status: "completed",
+                  phase: "completed",
+                  result: { profile: "weibo-mcp-oauth", kind: "oauth", configured: true },
+                },
+              },
+            };
+          }
+        }
+        return {
+          body: {
+            ok: true,
+            job: { id: jobId, status: "running", phase: "waiting_for_user" },
+          },
+        };
+      },
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+
+    await panel.click("Sign in with Device Code", dialog);
+    await panel.click("Cancel authorization", dialog);
+
+    // Must NOT report cancelled on cancel request failure; stays in waiting with warning.
+    expect(dialog.textContent).not.toContain("OAuth Device Code authorization was cancelled");
+    expect(dialog.textContent).toContain("Could not confirm cancellation with the host");
+    expect(dialog.textContent).toContain("Waiting for authorization");
+
+    for (
+      let tick = 0;
+      tick < 10 && !dialog.textContent?.includes("Authorized and saved OAuth profile");
+      tick += 1
+    ) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("Authorized and saved OAuth profile weibo-mcp-oauth");
+    expect(panel.onRefreshCredentialStore).toHaveBeenCalledTimes(1);
+    expect(select.value).toBe("weibo-mcp-oauth");
+  });
+
+  it("defers expiration to server job status even after browser clock passes expiresAt", async () => {
+    let jobCalls = 0;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "weibo-mcp",
+          name: "Weibo MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://mcp.weibo.example/mcp",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: true } }),
+      onOAuthDeviceStart: (_url, body) => ({
+        body: {
+          ok: true,
+          login_id: "job_clock_1",
+          profile: body.profile,
+          verification_uri: "https://auth.weibo.example/verify",
+          user_code: "CLOCK-1",
+          interval: 5,
+          expires_at: "2026-12-28T12:00:10Z",
+          job: {
+            id: "job_clock_1",
+            kind: "connector_package.oauth.device_login",
+            status: "running",
+            phase: "waiting_for_user",
+          },
+        },
+      }),
+      onGetJob: (jobId) => {
+        jobCalls += 1;
+        if (jobCalls === 1) {
+          // Transient poll failure even after browser clock passed expiresAt must keep recovery path.
+          return { status: 503, body: { ok: false, error: "temporary outage" } };
+        }
+        return {
+          body: {
+            ok: true,
+            job: {
+              id: jobId,
+              status: "completed",
+              phase: "completed",
+              result: { profile: "weibo-mcp-oauth", kind: "oauth", configured: true },
+            },
+          },
+        };
+      },
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    vi.setSystemTime(new Date("2026-12-28T12:00:00Z"));
+
+    const clickWithFakeTimers = async (text: string, scope: ParentNode = panel.container) => {
+      const buttons = Array.from(scope.querySelectorAll("button")).filter(
+        (button) => button.textContent?.trim() === text,
+      );
+      expect(buttons, text).toHaveLength(1);
+      await act(async () => {
+        buttons[0].click();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    };
+
+    await clickWithFakeTimers("Sign in with Device Code", dialog);
+    expect(dialog.textContent).toContain("CLOCK-1");
+
+    // Advance browser clock well past expires_at (simulating background tab throttling).
+    vi.setSystemTime(new Date("2026-12-28T12:05:00Z"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    // Transient getJob error past expiresAt must NOT claim expired; preserves recovery.
+    expect(jobCalls).toBe(1);
+    expect(dialog.textContent).not.toContain("expired");
+    expect(dialog.textContent).toContain("Could not reach the host to check authorization status");
+    expect(dialog.textContent).toContain("Check status now");
+
+    // Next poll (or manual Check status now) receives authoritative server completed state.
+    await clickWithFakeTimers("Check status now", dialog);
+    expect(jobCalls).toBe(2);
+    expect(dialog.textContent).toContain("Authorized and saved OAuth profile weibo-mcp-oauth");
+    expect(panel.onRefreshCredentialStore).toHaveBeenCalledTimes(1);
+    expect(select.value).toBe("weibo-mcp-oauth");
   });
 
   it("requires a bearer credential profile in a separate step before registration", async () => {

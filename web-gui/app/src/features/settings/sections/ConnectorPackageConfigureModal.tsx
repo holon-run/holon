@@ -71,12 +71,19 @@ type OAuthDeviceLoginState =
       userCode: string;
       interval: number;
       expiresAt: string;
+      notice?: string;
     }
   | { status: "completed"; profile: string }
   | { status: "cancelled"; profile: string; message: string }
   | { status: "denied"; profile: string; error: string }
   | { status: "expired"; profile: string; error: string }
   | { status: "failed"; profile: string; error: string };
+
+interface ActiveDeviceLoginSession {
+  jobId: string;
+  profile: string;
+  pollIntervalMs: number;
+}
 
 function safeVerificationUrl(raw: string | undefined): string | null {
   if (!raw) return null;
@@ -182,7 +189,7 @@ export function ConnectorPackageConfigureModal({
   const [deviceScopes, setDeviceScopes] = useState("");
   const [deviceRegistrationRedirectUri, setDeviceRegistrationRedirectUri] = useState("");
 
-  const activeDeviceJobRef = useRef<string | null>(null);
+  const activeDeviceSessionRef = useRef<ActiveDeviceLoginSession | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const unmountedRef = useRef(false);
 
@@ -198,8 +205,8 @@ export function ConnectorPackageConfigureModal({
     return () => {
       unmountedRef.current = true;
       clearPollTimer();
-      const activeJobId = activeDeviceJobRef.current;
-      activeDeviceJobRef.current = null;
+      const activeJobId = activeDeviceSessionRef.current?.jobId;
+      activeDeviceSessionRef.current = null;
       if (activeJobId && client) {
         void client.cancelConnectorPackageOAuthDeviceLogin(activeJobId).catch(() => {});
       }
@@ -241,6 +248,129 @@ export function ConnectorPackageConfigureModal({
   const formBusy = busy || deviceLoginInFlight;
   const closeBlocked = busy || deviceLogin.status === "starting" || deviceCancelling;
 
+  const applyDeviceJobState = useCallback(
+    async (
+      jobId: string,
+      targetProfile: string,
+      job: {
+        status?: "queued" | "running" | "completed" | "failed";
+        phase?: string;
+        summary?: string;
+        error?: string | null;
+      },
+    ): Promise<boolean> => {
+      if (unmountedRef.current || activeDeviceSessionRef.current?.jobId !== jobId) {
+        return true;
+      }
+      if (job.status === "completed") {
+        activeDeviceSessionRef.current = null;
+        clearPollTimer();
+        try {
+          await onRefreshCredentials?.();
+        } catch {
+          // The profile is already persisted on the host; still select it.
+        }
+        if (unmountedRef.current) return true;
+        setCredentialProfile(targetProfile);
+        setDeviceLogin({ status: "completed", profile: targetProfile });
+        return true;
+      }
+      if (job.status === "failed") {
+        activeDeviceSessionRef.current = null;
+        clearPollTimer();
+        if (job.phase === "denied") {
+          setDeviceLogin({
+            status: "denied",
+            profile: targetProfile,
+            error: job.error || t("settings.connectors.package.oauthDeviceDenied"),
+          });
+        } else if (job.phase === "expired") {
+          setDeviceLogin({
+            status: "expired",
+            profile: targetProfile,
+            error: job.error || t("settings.connectors.package.oauthDeviceExpired"),
+          });
+        } else if (job.phase === "cancelled") {
+          setDeviceLogin({
+            status: "cancelled",
+            profile: targetProfile,
+            message: job.error || t("settings.connectors.package.oauthDeviceCancelled"),
+          });
+        } else {
+          setDeviceLogin({
+            status: "failed",
+            profile: targetProfile,
+            error: job.error || job.summary || t("settings.connectors.package.oauthDeviceFailed"),
+          });
+        }
+        return true;
+      }
+      return false;
+    },
+    [clearPollTimer, onRefreshCredentials, t],
+  );
+
+  const pollDeviceJobRef = useRef<(jobId: string) => Promise<void>>(async () => {});
+
+  const scheduleDevicePoll = useCallback(
+    (jobId: string, pollIntervalMs: number) => {
+      clearPollTimer();
+      pollTimerRef.current = globalThis.setTimeout(() => {
+        void pollDeviceJobRef.current(jobId);
+      }, pollIntervalMs);
+    },
+    [clearPollTimer],
+  );
+
+  async function pollDeviceJob(jobId: string): Promise<void> {
+    const session = activeDeviceSessionRef.current;
+    if (unmountedRef.current || !session || session.jobId !== jobId || !client) return;
+    clearPollTimer();
+    try {
+      const job = await client.getJob(jobId);
+      if (unmountedRef.current || activeDeviceSessionRef.current?.jobId !== jobId) return;
+      const terminal = await applyDeviceJobState(jobId, session.profile, job);
+      if (terminal) return;
+      if (job.phase === "waiting_for_user") {
+        setDeviceLogin((current) =>
+          current.status === "waiting" && current.jobId === jobId && current.notice
+            ? { ...current, notice: undefined }
+            : current,
+        );
+      }
+    } catch (error) {
+      if (unmountedRef.current || activeDeviceSessionRef.current?.jobId !== jobId) return;
+      if ((error as { status?: number } | null)?.status === 404) {
+        activeDeviceSessionRef.current = null;
+        clearPollTimer();
+        try {
+          await onRefreshCredentials?.();
+        } catch {
+          // Best-effort refresh so any profile saved before a host restart appears.
+        }
+        if (unmountedRef.current) return;
+        setDeviceLogin({
+          status: "failed",
+          profile: session.profile,
+          error: t("settings.connectors.package.oauthDeviceJobNotFound"),
+        });
+        return;
+      }
+      setDeviceLogin((current) =>
+        current.status === "waiting" && current.jobId === jobId
+          ? {
+              ...current,
+              notice: t("settings.connectors.package.oauthDeviceStatusCheckFailed"),
+            }
+          : current,
+      );
+    }
+    if (!unmountedRef.current && activeDeviceSessionRef.current?.jobId === jobId) {
+      scheduleDevicePoll(jobId, session.pollIntervalMs);
+    }
+  }
+  pollDeviceJobRef.current = pollDeviceJob;
+
   async function handleStartDeviceLogin() {
     if (!client) return;
     const profile = newProfileId.trim();
@@ -256,7 +386,7 @@ export function ConnectorPackageConfigureModal({
       return;
     }
     clearPollTimer();
-    activeDeviceJobRef.current = null;
+    activeDeviceSessionRef.current = null;
     setDeviceLogin({ status: "starting", profile });
     try {
       const scopes = deviceScopes
@@ -282,8 +412,7 @@ export function ConnectorPackageConfigureModal({
       const jobId = started.jobId;
       const targetProfile = started.profile || profile;
       const pollIntervalMs = Math.max((started.interval || 5) * 1000, 100);
-      const expiresAtMs = started.expiresAt ? Date.parse(started.expiresAt) : Number.NaN;
-      activeDeviceJobRef.current = jobId;
+      activeDeviceSessionRef.current = { jobId, profile: targetProfile, pollIntervalMs };
       setDeviceLogin({
         status: "waiting",
         profile: targetProfile,
@@ -294,92 +423,7 @@ export function ConnectorPackageConfigureModal({
         interval: started.interval,
         expiresAt: started.expiresAt,
       });
-
-      const schedulePoll = () => {
-        clearPollTimer();
-        pollTimerRef.current = globalThis.setTimeout(() => {
-          void poll();
-        }, pollIntervalMs);
-      };
-
-      const poll = async (): Promise<void> => {
-        if (unmountedRef.current || activeDeviceJobRef.current !== jobId) return;
-        if (Number.isFinite(expiresAtMs) && Date.now() > expiresAtMs) {
-          activeDeviceJobRef.current = null;
-          clearPollTimer();
-          void client.cancelConnectorPackageOAuthDeviceLogin(jobId).catch(() => {});
-          setDeviceLogin({
-            status: "expired",
-            profile: targetProfile,
-            error: t("settings.connectors.package.oauthDeviceExpired"),
-          });
-          return;
-        }
-        try {
-          const job = await client.getJob(jobId);
-          if (unmountedRef.current || activeDeviceJobRef.current !== jobId) return;
-          if (job.status === "completed") {
-            activeDeviceJobRef.current = null;
-            clearPollTimer();
-            try {
-              await onRefreshCredentials?.();
-            } catch {
-              // The profile is already persisted on the host; still select it.
-            }
-            if (unmountedRef.current) return;
-            setCredentialProfile(targetProfile);
-            setDeviceLogin({ status: "completed", profile: targetProfile });
-            return;
-          }
-          if (job.status === "failed") {
-            activeDeviceJobRef.current = null;
-            clearPollTimer();
-            if (job.phase === "denied") {
-              setDeviceLogin({
-                status: "denied",
-                profile: targetProfile,
-                error: job.error || t("settings.connectors.package.oauthDeviceDenied"),
-              });
-            } else if (job.phase === "expired") {
-              setDeviceLogin({
-                status: "expired",
-                profile: targetProfile,
-                error: job.error || t("settings.connectors.package.oauthDeviceExpired"),
-              });
-            } else if (job.phase === "cancelled") {
-              setDeviceLogin({
-                status: "cancelled",
-                profile: targetProfile,
-                message: job.error || t("settings.connectors.package.oauthDeviceCancelled"),
-              });
-            } else {
-              setDeviceLogin({
-                status: "failed",
-                profile: targetProfile,
-                error: job.error || job.summary || t("settings.connectors.package.oauthDeviceFailed"),
-              });
-            }
-            return;
-          }
-        } catch {
-          if (unmountedRef.current || activeDeviceJobRef.current !== jobId) return;
-          if (Number.isFinite(expiresAtMs) && Date.now() > expiresAtMs) {
-            activeDeviceJobRef.current = null;
-            clearPollTimer();
-            setDeviceLogin({
-              status: "expired",
-              profile: targetProfile,
-              error: t("settings.connectors.package.oauthDeviceExpired"),
-            });
-            return;
-          }
-        }
-        if (!unmountedRef.current && activeDeviceJobRef.current === jobId) {
-          schedulePoll();
-        }
-      };
-
-      schedulePoll();
+      scheduleDevicePoll(jobId, pollIntervalMs);
     } catch (error) {
       if (unmountedRef.current) return;
       setDeviceLogin({
@@ -394,32 +438,53 @@ export function ConnectorPackageConfigureModal({
   }
 
   async function handleCancelDeviceLogin() {
+    const session = activeDeviceSessionRef.current;
+    if (!session || !client) return;
+    const { jobId, profile, pollIntervalMs } = session;
     clearPollTimer();
-    const jobId = activeDeviceJobRef.current;
-    activeDeviceJobRef.current = null;
-    const profile = deviceLogin.status === "waiting" ? deviceLogin.profile : newProfileId.trim();
-    if (!jobId || !client) {
-      setDeviceLogin({
-        status: "cancelled",
-        profile,
-        message: t("settings.connectors.package.oauthDeviceCancelled"),
-      });
-      return;
-    }
     setDeviceCancelling(true);
     try {
-      await client.cancelConnectorPackageOAuthDeviceLogin(jobId);
-    } catch {
-      // Even if the cancel request fails transiently, stop local polling and
-      // allow the user to retry cleanly without binding any profile.
-    } finally {
-      if (!unmountedRef.current) {
-        setDeviceCancelling(false);
+      const result = await client.cancelConnectorPackageOAuthDeviceLogin(jobId);
+      if (unmountedRef.current || activeDeviceSessionRef.current?.jobId !== jobId) return;
+      if (result.cancelled || (result.status === "failed" && result.phase === "cancelled")) {
+        activeDeviceSessionRef.current = null;
+        clearPollTimer();
         setDeviceLogin({
           status: "cancelled",
           profile,
           message: t("settings.connectors.package.oauthDeviceCancelled"),
         });
+        return;
+      }
+      const terminal = await applyDeviceJobState(jobId, profile, {
+        status: result.status,
+        phase: result.phase,
+        error: result.error,
+      });
+      if (terminal) return;
+      setDeviceLogin((current) =>
+        current.status === "waiting" && current.jobId === jobId
+          ? {
+              ...current,
+              notice: t("settings.connectors.package.oauthDeviceCancelNotConfirmedPersisting"),
+            }
+          : current,
+      );
+      scheduleDevicePoll(jobId, pollIntervalMs);
+    } catch {
+      if (unmountedRef.current || activeDeviceSessionRef.current?.jobId !== jobId) return;
+      setDeviceLogin((current) =>
+        current.status === "waiting" && current.jobId === jobId
+          ? {
+              ...current,
+              notice: t("settings.connectors.package.oauthDeviceCancelRequestFailed"),
+            }
+          : current,
+      );
+      scheduleDevicePoll(jobId, pollIntervalMs);
+    } finally {
+      if (!unmountedRef.current) {
+        setDeviceCancelling(false);
       }
     }
   }
@@ -427,8 +492,8 @@ export function ConnectorPackageConfigureModal({
   function handleModalClose() {
     if (closeBlocked) return;
     clearPollTimer();
-    const activeJobId = activeDeviceJobRef.current;
-    activeDeviceJobRef.current = null;
+    const activeJobId = activeDeviceSessionRef.current?.jobId;
+    activeDeviceSessionRef.current = null;
     if (activeJobId && client) {
       void client.cancelConnectorPackageOAuthDeviceLogin(activeJobId).catch(() => {});
     }
@@ -938,6 +1003,11 @@ export function ConnectorPackageConfigureModal({
 
                         {deviceLogin.status === "waiting" ? (
                           <div className="settings-device-login-panel" role="status">
+                            {deviceLogin.notice ? (
+                              <div className="settings-error-banner" role="alert">
+                                {deviceLogin.notice}
+                              </div>
+                            ) : null}
                             <p className="settings-muted">
                               <span>
                                 {t("settings.connectors.package.oauthDeviceVerificationUriLabel")}:{" "}
@@ -993,6 +1063,16 @@ export function ConnectorPackageConfigureModal({
                                   ? t("settings.connectors.package.oauthDeviceCodeCopied")
                                   : t("settings.connectors.package.oauthDeviceCopyCodeAction")}
                               </Button>
+                              {deviceLogin.notice ? (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  disabled={deviceCancelling}
+                                  onClick={() => void pollDeviceJob(deviceLogin.jobId)}
+                                >
+                                  {t("settings.connectors.package.oauthDeviceCheckStatusAction")}
+                                </Button>
+                              ) : null}
                               <Button
                                 type="button"
                                 variant="outline"
