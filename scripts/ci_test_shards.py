@@ -44,7 +44,7 @@ CONCURRENT_TEST_TARGETS = frozenset(
     }
 )
 
-# HTTP control-plane suites (slowest integration binary lives here).
+# Control plane, daemon lifecycle and runtime integration suites.
 CONTROL_SHARD = (
     "http_control",
     "http_client",
@@ -52,10 +52,26 @@ CONTROL_SHARD = (
     "http_ingress",
     "http_callback",
     "http_operator_transport",
+    "http_desktop",
+    "http_file_references",
+    "peer_control",
+    "force_delete_peer_control",
+    "daemon_listen_first_startup",
+    "golden_db_recovery",
+    "live_agent_state_acceptance",
+    "runtime_compaction",
+    "runtime_subagents",
+    "runtime_subagents_interleave",
+    "runtime_workspace_worktree",
+    "worktree_storage_test",
+    "wt201_multiple_worktree_tasks",
+    "wt202_worktree_task_summary",
+    "wt203_task_owned_worktree_cleanup",
+    "wt205_worktree_lifecycle_edge_cases",
 )
 
-# CLI contracts, snapshot gates, and the `holon run` end-to-end suite.
-CLI_SHARD = (
+# Keep the CLI-only PR scope independent of the full matrix's load distribution.
+FOCUSED_CLI_TARGETS = (
     "cli_json_contract",
     "daemon_serve_profile",
     "run_once",
@@ -67,13 +83,21 @@ CLI_SHARD = (
     "tool_schema_inventory_snapshot",
     "cli_exit_codes",
     "release_version_contract",
-)
-# These application-facing targets stay in misc during a full sweep.
-APP_CLI_TARGETS = (
     "agent_relation_backfill_cli",
     "daemon_provider_recovery",
     "tail_observation",
     "tui_startup",
+)
+CLI_SHARD = FOCUSED_CLI_TARGETS + (
+    "agent_cli_control",
+    "agent_status_deprecation_cli",
+    "agent_tree_and_list_filters_cli",
+    "cli_inbox",
+    "cli_readonly_migration_guard",
+    "daemon_cli_contract",
+    "daemon_validate_startup_cli",
+    "deletion_decoupling_cli_contract",
+    "remote_profile_cli",
 )
 
 EXPLICIT_TARGETS = frozenset(CONCURRENT_TEST_TARGETS)
@@ -406,6 +430,8 @@ def suite_members(suite: str, all_targets: list[str]) -> list[str] | None:
     if suite == "control":
         return list(CONTROL_SHARD)
     if suite == "cli":
+        if os.environ.get("CI_CLI_ONLY") == "true":
+            return list(FOCUSED_CLI_TARGETS)
         return list(CLI_SHARD)
     if suite == "misc":
         return [name for name in all_targets if name not in EXPLICIT_TARGETS]
@@ -443,11 +469,6 @@ def suite_command(suite: str, all_targets: list[str], test_threads: str | None) 
     if suite == CRATE_SHARD:
         raise ValueError("crates shard must use crate_test_commands, not one cargo invocation")
     members = suite_members(suite, all_targets)
-    if suite == "cli" and os.environ.get("CI_CLI_ONLY") == "true":
-        missing = set(APP_CLI_TARGETS) - set(all_targets)
-        if missing:
-            raise ValueError(f"unknown application integration targets: {sorted(missing)}")
-        members += APP_CLI_TARGETS
     command = ["cargo", "test"]
     if members is None:
         command += ["--lib", "--bins"]

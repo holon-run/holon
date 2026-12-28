@@ -588,6 +588,23 @@ async fn second() {
             (True, ["holon-tui"], False),
         )
 
+    def test_root_snapshot_changes_preserve_affected_crate_selection(self):
+        for path in selection.ROOT_SNAPSHOTS:
+            with self.subTest(path=path):
+                self.assertEqual(self.select(path), (True, [], False))
+                self.assertIn("cli", self.plan(path)["rust_test_shards"])
+                self.assertNotIn("crates", self.plan(path)["rust_test_shards"])
+        self.assertEqual(self.select(
+            "crates/holon-runtime/src/runtime.rs", "docs/website/reference/openapi.json",
+            "tests/snapshots/http_route_inventory.json", "web-gui/app/src/runtime/generated/openapi.ts",
+        ), (True, ["holon-http-api"], False))
+        self.assertEqual(self.select(
+            "tests/snapshots/cli_command_tree.json", "crates/holon-tui/src/tests.rs",
+        ), (True, ["holon-tui"], False))
+        self.assertEqual(self.select(
+            "docs/website/reference/openapi.json", "tests/fixtures/client-wire/status.json",
+        ), (True, None, False))
+
     def test_unclassified_paths_and_package_metadata_run_the_full_suite(self):
         for paths in (
             (),
@@ -596,7 +613,8 @@ async fn second() {
             ("tests/fixtures/client-wire/status.json",),
             ("tests/common/mod.rs",),
             ("tests/test_ci_rust_selection.py",),
-            ("docs/website/reference/openapi.json",),
+            ("docs/website/reference/unknown.json",),
+            ("tests/snapshots/unknown.json",),
             ("docs/website/assets/logo.png",),
             ("web-gui/app/dist/index.html",),
             ("web-gui/app/src/runtime/fixture.json",),

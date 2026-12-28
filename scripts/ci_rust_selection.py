@@ -61,6 +61,15 @@ def reverse_dependencies(manifests):
 
 
 SESSION_EVENTS = "web-gui/app/src/runtime/session-events.ts"
+# These exact snapshots are read by the root integration tests in the CLI shard.
+ROOT_SNAPSHOTS = {
+    "docs/website/reference/model-tool-schema-inventory.json",
+    "docs/website/reference/openapi.json",
+    "docs/website/reference/runtime-status-enum-inventory.json",
+    "tests/snapshots/cli_command_tree.json",
+    "tests/snapshots/http_route_inventory.json",
+    "tests/snapshots/prompt_topology_inventory.json",
+}
 
 
 def rust_input(path):
@@ -86,7 +95,7 @@ def select(paths, manifests, dependency_graph):
             return True, None, False
         if not rust_input(path):
             continue
-        if str(path) == SESSION_EVENTS:
+        if str(path) == SESSION_EVENTS or str(path) in ROOT_SNAPSHOTS:
             tests.add("holon")
         elif path.parts[0] == "src":
             production.add("holon")
