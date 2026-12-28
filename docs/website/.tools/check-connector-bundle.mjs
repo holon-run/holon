@@ -71,6 +71,7 @@ for (const prefix of ["", "/zh-CN"]) {
   const directory = await fetchRoute(`${prefix}/connectors/`);
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
+  assert.ok(!directoryText.includes('class="catalog-page"'), `${prefix}: no duplicate default listing below the connector directory`);
   assert.ok(directoryText.includes("data-connector-category-filters"), `${prefix}: directory page renders category filters`);
   assert.ok(directoryText.includes('data-connector-category=""'), `${prefix}: directory page includes All category filter`);
   assert.ok(directoryText.includes("connector-catalog.js"), `${prefix}: directory page loads catalog filter script`);
