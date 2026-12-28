@@ -131,7 +131,8 @@ The Dashboard provides a runtime overview:
   command, workdir, and output. Task events (creation, status updates,
   completion) refresh the list in real time.
 - **Quick actions** — create a blank agent or instantiate one from a template,
-  optionally set a display name, attach workspaces, and open agent detail.
+  optionally set a display name and execution driver, attach workspaces, and
+  open agent detail.
 - **Agent lifecycle** — start, stop, and delete agents from the dashboard.
   Creation shows progress and any failure. Before deleting, preserve needed
   results and review the confirmation and any blockers. Include private
@@ -214,7 +215,13 @@ Agent Templates is available as a tab under **Settings → Library**, from the
   description, and source information (local, remote URL, or synced source).
 - **Create Agent** — Click a template to open the Create Agent dialog
   pre-filled with the template selector. The agent is initialized with the
-  template's role contract and pre-installed skills.
+  template's role contract and pre-installed skills. The **Execution driver**
+  field defaults to **Automatic (template or Native)**, which follows the
+  template and falls back to Native when no driver is set. Choose **Native** to
+  force Holon's native driver, or **ACP** to select a harness profile and an
+  optional ACP model ID. For ACP, the runtime reports the built-in profile
+  choices and marks its configured default; it does not check whether the
+  harness is installed or authenticated.
 - **Remote sources** — View and manage configured remote template sources
   (GitHub repositories). The daemon syncs templates from these sources at
   startup.
@@ -455,12 +462,21 @@ Connector Catalog — showing the installed-package count), and **Advanced**
     (existing instances are never taken over), fill typed configuration
     parameters declared by MCP packages (showing each target `env` name), and
     select or create a credential profile stored in Holon `credentials.json`.
-    For HTTP packages the GUI configures `none` and `bearer` auth. For MCP stdio
-    packages it saves a single credential slot as a `bearer_token` profile, or
-    a profile with named fields for multiple slots, and leaves the profile
-    unset for anonymous packages. Registering saves the instance only; no
-    agent has access until you add a binding, and MCP package instances start
-    with launch approval off.
+    For non-OAuth HTTP packages the GUI configures `none` and `bearer` auth.
+    For `oauth` packages it keeps the existing host OAuth profile selector and,
+    when the authorization server advertises `device_authorization_endpoint`,
+    adds **Sign in with Device Code**. Open the verification URL and enter the
+    user code to authorize a new OAuth profile; **Advanced OAuth options**
+    accept optional scopes and a registration-only redirect URI for providers
+    whose dynamic client registration requires one. On success the dialog
+    creates the profile, stores it in `credentials.json`, and selects it;
+    register the instance to finish. Cancelling, denying, or letting the code
+    expire before the host begins saving credentials creates no profile, so you
+    can retry immediately. For MCP stdio packages the GUI saves a single
+    credential slot as a `bearer_token` profile, or a profile with named fields
+    for multiple slots, and leaves the profile unset for anonymous packages.
+    Registering saves the instance only; no agent has access until you add a
+    binding, and MCP package instances start with launch approval off.
   - **MCP package launch approval** — review the declared command and arguments
     on an MCP package instance, then use **Approve launch** or
     **Revoke launch**. Switching an MCP package version when command,

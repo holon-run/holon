@@ -1450,6 +1450,28 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 从本地仓库移除一个已安装包，并返回 `{ source, id, version, removed }`。只要有连接器实例仍引用该精确版本，就以 `409 package_in_use` 失败。绝不会删除凭据 profile。
 
+**`GET /api/control/connector-packages/:source/:id/:version/oauth/device`** — 检查 OAuth Device Code 支持
+
+检查已安装的 `auth: oauth` 包（不包含 MCP stdio 包）的授权服务器是否声明 `device_authorization_endpoint`。该路由只读，返回 `{ supported, issuer?, scopes_supported? }`，不会创建凭据，也不会修改连接器配置。
+
+**`POST /api/control/connector-packages/:source/:id/:version/oauth/device/start`** — 发起 OAuth Device Code 登录
+
+为已安装的 `auth: oauth` 包发起 Device Code 登录。请求体：
+
+```json
+{
+  "profile": "weibo-mcp",
+  "scopes": ["mcp:read"],
+  "registration_redirect_uri": "https://example.invalid/callback"
+}
+```
+
+`profile` 必填，且必须是尚未存在的 OAuth 凭据配置 ID。`scopes` 与 `registration_redirect_uri` 可选；`registration_redirect_uri` 仅在动态客户端注册时使用，不会启动回调监听。宿主会完成 OAuth 元数据发现、注册公共 device-code 客户端并申请设备码，然后返回 `202` 及 `ok`、`login_id`、`profile`、`verification_uri`、可选的 `verification_uri_complete`、`user_code`、`interval`、`expires_at` 与后台 `job`。凭据配置已存在时返回 `409 credential_profile_exists`，同一配置已有登录在途时返回 `409 device_login_in_progress`。通过 `GET /api/jobs/:job_id` 查询状态。后台任务只在授权成功后把 OAuth 凭据配置写入 `$HOLON_HOME/credentials.json` 并调度配置重载。响应使用 `Cache-Control: no-store`。
+
+**`POST /api/control/connector-packages/oauth/device/:job_id/cancel`** — 取消 OAuth Device Code 登录
+
+在凭据写入前取消进行中的连接器包 Device Code 登录，并立即释放该配置 ID 以便重试。返回 `{ ok, cancelled, job }`；如果任务已经开始写入凭据或已进入终态，`cancelled` 为 `false`。取消成功后，任务状态为 `failed`、阶段为 `cancelled`，不会写入 OAuth 凭据配置。未知任务或非设备码登录任务返回 `404 job_not_found`。响应使用 `Cache-Control: no-store`。
+
 **`POST /api/control/connectors/:connector_id/upgrade`** 与 **`POST /api/control/connectors/:connector_id/rollback`** — 升级或回滚基于包的连接器实例
 
 使用 `ConnectorPackageSwitchRequest` 请求体，把基于包的连接器实例切换到另一个包版本：
@@ -1608,7 +1630,9 @@ daemon 在存储准备完成后立即绑定监听（listen-first 启动），直
 **`GET /api/control/runtime/config`** — 运行时配置
 
 返回 `config_file_path`、daemon 当前生效的 `runtime_surface`、实时重载 `reload`
-的 generation 状态以及 `setup` 就绪状态。
+的 generation 状态以及 `setup` 就绪状态。`runtime_surface` 包含
+`available_acp_harness_profiles`（运行时支持的内置 ACP profile ID，不代表本地已
+安装或已认证）以及已配置时出现的 `default_acp_harness_profile`。
 
 **`PATCH /api/control/runtime/config`** — 更新运行时配置
 

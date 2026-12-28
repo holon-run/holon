@@ -1685,6 +1685,49 @@ version, removed }`. Fails with `409 package_in_use` while any connector
 instance still references that exact version. Never deletes credential
 profiles.
 
+**`GET /api/control/connector-packages/:source/:id/:version/oauth/device`** — Check OAuth Device Code support
+
+Checks whether an installed package with `auth: oauth` (MCP stdio packages
+excluded) has an authorization server advertising
+`device_authorization_endpoint`. This route is read-only and returns
+`{ supported, issuer?, scopes_supported? }`; it never creates credentials or
+changes connector configuration.
+
+**`POST /api/control/connector-packages/:source/:id/:version/oauth/device/start`** — Start OAuth Device Code login
+
+Starts a Device Code login for an installed `auth: oauth` package. Request body:
+
+```json
+{
+  "profile": "weibo-mcp",
+  "scopes": ["mcp:read"],
+  "registration_redirect_uri": "https://example.invalid/callback"
+}
+```
+
+`profile` is required and must name a new OAuth credential profile. `scopes` and
+`registration_redirect_uri` are optional. `registration_redirect_uri` is used
+only during dynamic client registration and never starts a callback listener.
+The host discovers OAuth metadata, registers a public device-code client, and
+requests a device code. It returns `202` with `ok`, `login_id`, `profile`,
+`verification_uri`, optional `verification_uri_complete`, `user_code`,
+`interval`, `expires_at`, and a background `job`. The request fails with `409`
+and `credential_profile_exists` when the profile exists, or `409` and
+`device_login_in_progress` when another login has reserved it. Poll
+`GET /api/jobs/:job_id` for status. The background job writes the OAuth profile
+to `$HOLON_HOME/credentials.json` and schedules a configuration reload only
+after authorization succeeds. The response uses `Cache-Control: no-store`.
+
+**`POST /api/control/connector-packages/oauth/device/:job_id/cancel`** — Cancel OAuth Device Code login
+
+Cancels an active connector package Device Code login before credentials are
+persisted and frees the profile ID for immediate retry. Returns `{ ok,
+cancelled, job }`; `cancelled` is `false` when the job has already started
+persisting or reached a terminal state. Once cancelled, the job reports
+`failed` with phase `cancelled`, and no OAuth credential profile is written.
+Returns `404` with `job_not_found` for unknown or non-device-login jobs. The
+response uses `Cache-Control: no-store`.
+
 **`POST /api/control/connectors/:connector_id/upgrade`** and **`POST /api/control/connectors/:connector_id/rollback`** — Upgrade or roll back a package-backed connector instance
 
 Switches a package-backed connector instance to another package version using a
@@ -1884,6 +1927,9 @@ token status, and activity markers.
 
 Returns `config_file_path`, the daemon's current effective `runtime_surface`,
 live `reload` generation status, and `setup` readiness state.
+`runtime_surface` includes `available_acp_harness_profiles` (the built-in ACP
+profile IDs the runtime supports, not a check of local installation or
+authentication) and `default_acp_harness_profile` when configured.
 
 **`PATCH /api/control/runtime/config`** — Update runtime config
 
