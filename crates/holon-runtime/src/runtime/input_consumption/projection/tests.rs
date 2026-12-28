@@ -179,7 +179,7 @@ fn prepared_projection_matches_original_bytes_for_all_body_shapes() -> Result<()
                 (full.rendered.len(), full.rendered.chars().count())
             );
             assert_eq!(project_item(&message, usize::MAX, usize::MAX)?, Some(full));
-            if source.may_preview {
+            if source.preview_limit.is_some() {
                 for chars in [0, 1, source.body_chars.saturating_sub(1)] {
                     let expected = original_item(&message, Some(chars))?;
                     assert_eq!(
@@ -439,6 +439,41 @@ fn compact_is_utf8_safe_versioned_and_keeps_provenance() -> Result<()> {
         assert!(compact.rendered.contains(required), "{required}");
     }
     assert!(compact.rendered.contains(&compact.source_ref));
+    Ok(())
+}
+
+#[test]
+fn routed_instruction_only_accepts_a_full_body_or_a_bare_reference() -> Result<()> {
+    let mut message = required_reply(&"指令".repeat(6000));
+    message.origin = MessageOrigin::System {
+        subsystem: "agent_message".into(),
+    };
+    message.routing_context = Some(serde_json::from_value(serde_json::json!({
+        "message_id": message.id,
+        "sender_agent_id": "waiting-sender",
+        "recipient_agent_id": "default",
+        "reply_to_agent_id": "waiting-sender",
+        "in_reply_to_message_id": "request",
+    }))?);
+    let reference = original_item(&message, Some(0))?;
+    let budget = reference.rendered.len() + 128;
+    assert_eq!(
+        project_item(&message, usize::MAX, budget)?,
+        Some(reference.clone())
+    );
+    validate_projection(&message, &reference)?;
+    assert!(validate_projection(&message, &original_item(&message, Some(1))?).is_err());
+    assert!(project_item(&message, usize::MAX, reference.rendered.len() - 1)?.is_none());
+    message
+        .routing_context
+        .as_mut()
+        .unwrap()
+        .original_sender_agent_id = Some("other".into());
+    assert!(project_item(&message, usize::MAX, budget)?.is_none());
+    let route = message.routing_context.as_mut().unwrap();
+    route.original_sender_agent_id = None;
+    route.in_reply_to_message_id = None;
+    assert!(project_item(&message, usize::MAX, budget)?.is_none());
     Ok(())
 }
 
