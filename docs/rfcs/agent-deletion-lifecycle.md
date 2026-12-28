@@ -1170,6 +1170,14 @@ and `safe_to_delete=false` only when:
 - The current `Deleted` tombstone and retired reservation seal the ID. Its
   unique job is `cleanup_repair` in `needs_attention / finalize`, with matching
   agent, deletion ID and expected identity revision, and a missing cleanup proof.
+- Historical job metadata does not block this action (#6024). A
+  `cleanup_repair` job written by a pre-#6013 terminalizer can still carry a
+  milestone `completed_at` and a stale `required_input` while it is stopped in
+  `needs_attention / finalize`. Those fields are metadata, never cleanup proof,
+  and a stale `abandon_decision` still requires an explicit abandonment. The
+  diagnostic reports the accepted residue in `legacy_job_metadata`, that list
+  is part of the evidence digest the confirmation token binds, and finalizing
+  the job writes the fresh `completed_at` and clears `required_input`.
 - There is no runtime, live execution, outstanding delivery, open supervision,
   unsettled handoff or other live resource. Ownership and cascade checks pass.
 - The remaining private state is a nonempty subset of the projections below.

@@ -1076,6 +1076,11 @@ fn build_diagnostic_from_facts_tx(
     };
     let diagnostic = AgentHistoryLimboDiagnostic {
         sealed_id_cleanup: facts.deleted_finish.as_ref().map(|a| a.counts.clone()),
+        legacy_job_metadata: facts
+            .deleted_finish
+            .as_ref()
+            .map(|a| a.legacy_metadata.clone())
+            .unwrap_or_default(),
         state: AgentHistoryLimboState::HistoryLimbo,
         agent_id: agent_id.to_owned(),
         identity_status: facts.identity.status,

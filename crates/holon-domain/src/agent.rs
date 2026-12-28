@@ -1825,6 +1825,12 @@ pub struct AgentHistoryLimboDiagnostic {
     /// All local projections cleared for the sealed ID, across observers and incarnations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_id_cleanup: Option<SealedIdCleanup>,
+    /// Historical job metadata accepted as legacy residue for a sealed-ID
+    /// cleanup. Only present when the finished job still carries
+    /// `completed_at` / stale `required_input`. These fields are metadata,
+    /// never cleanup proof, and must deserialize to the same list on replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_job_metadata: Vec<String>,
     pub state: AgentHistoryLimboState,
     pub agent_id: String,
     pub identity_status: AgentRegistryStatus,
