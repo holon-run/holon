@@ -4190,6 +4190,13 @@
                   "null"
                 ]
               },
+              "legacy_job_metadata": {
+                "description": "Historical job metadata accepted as legacy residue for a sealed-ID\n cleanup. Only present when the finished job still carries\n `completed_at` / stale `required_input`. These fields are metadata,\n never cleanup proof, and must deserialize to the same list on replay.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "missing_evidence": {
                 "items": {
                   "type": "string"
@@ -9353,6 +9360,13 @@
                   "integer",
                   "null"
                 ]
+              },
+              "legacy_job_metadata": {
+                "description": "Historical job metadata accepted as legacy residue for a sealed-ID\n cleanup. Only present when the finished job still carries\n `completed_at` / stale `required_input`. These fields are metadata,\n never cleanup proof, and must deserialize to the same list on replay.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "missing_evidence": {
                 "items": {
@@ -37260,6 +37274,13 @@
                       "integer",
                       "null"
                     ]
+                  },
+                  "legacy_job_metadata": {
+                    "description": "Historical job metadata accepted as legacy residue for a sealed-ID\n cleanup. Only present when the finished job still carries\n `completed_at` / stale `required_input`. These fields are metadata,\n never cleanup proof, and must deserialize to the same list on replay.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   },
                   "missing_evidence": {
                     "items": {

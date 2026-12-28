@@ -4,6 +4,7 @@ use super::super::agent_deletion_cleanup::{
     check_sealed_projections_tx, purge_sealed_projections_tx, SEALED_PROJECTIONS,
 };
 use super::*;
+use crate::types::AgentDeletionRequiredInput;
 use holon_domain::SealedIdCleanup;
 use rusqlite::types::ValueRef;
 
@@ -11,6 +12,27 @@ pub(super) struct Assessment {
     pub counts: SealedIdCleanup,
     pub digest: String,
     pub blocker: Option<String>,
+    /// The job still carries historical `completed_at` / `required_input`
+    /// residue from a pre-#6013 terminalizer. Only accepted together with
+    /// every other seal invariant; recorded in the diagnostic so the
+    /// operator sees the legacy metadata before applying.
+    pub legacy_metadata: Vec<String>,
+}
+
+// Historical `completed_at` / `required_input` residue is only metadata on a
+// job that is already stopped in `needs_attention / finalize`. The typed job
+// row is already part of the projection snapshot above, so any drift in that
+// metadata between inspect and apply invalidates the confirmation token. This
+// helper only reports which legacy fields are present, from the stored row.
+fn legacy_job_metadata(job: &AgentDeletionJob) -> Vec<String> {
+    let mut legacy = Vec::new();
+    if job.completed_at.is_some() {
+        legacy.push("completed_at".to_owned());
+    }
+    if job.required_input.is_some() {
+        legacy.push("required_input".to_owned());
+    }
+    legacy
 }
 
 pub(super) fn token(hash: &str) -> String {
@@ -130,6 +152,7 @@ pub(super) fn inspect(
         counts: Default::default(),
         digest: String::new(),
         blocker: None,
+        legacy_metadata: Vec::new(),
     };
     let mut hash = Sha256::new();
     let mut counts = [0; 4];
@@ -162,6 +185,7 @@ pub(super) fn inspect(
         snapshot(tx,id,&mut hash,sql)?;
     }
     a.digest = format!("{:x}", hash.finalize());
+    a.legacy_metadata = legacy_job_metadata(job);
     // Reincarnation is strictly revision-increasing. The cleanup job pins
     // the exact tombstone revision; no first-generation assumption is needed.
     let aligned: bool = tx.query_row(
@@ -169,14 +193,15 @@ pub(super) fn inspect(
          JOIN agent_identity_reservations r USING(agent_id)
          WHERE i.agent_id=?1 AND i.status='deleted' AND j.deletion_id=?2
            AND r.reservation_state='retired' AND r.retired_at IS NOT NULL
-           AND j.status='needs_attention' AND j.phase='finalize' AND j.completed_at IS NULL)",
+           AND j.status='needs_attention' AND j.phase='finalize')",
         params![id, job.deletion_id],
         |r| r.get(0),
     )?;
     if !aligned || job.agent_id != *id || job.deletion_id.is_empty() || identity.incarnation == 0
         || identity.deleted_at.is_none() || job.created_at < identity.created_at
-        || job.expected_identity_revision != identity.revision || job.completed_at.is_some()
-        || job.required_input.is_some() || job.workspace_conflict.is_some() {
+        || job.expected_identity_revision != identity.revision
+        || job.required_input == Some(AgentDeletionRequiredInput::AbandonDecision)
+        || job.workspace_conflict.is_some() {
         a.blocker = Some("deleted_cleanup_job_mismatch".into());
     } else if counts == [0;4] {
         return Ok(None);

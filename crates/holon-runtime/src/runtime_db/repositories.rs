@@ -9934,6 +9934,9 @@ pub(crate) fn finalize_deletion_job_tx(
     completed_job.phase = AgentDeletionPhase::Finalize;
     completed_job.last_error = None;
     completed_job.next_attempt_at = None;
+    // A completed job carries no open operator ask; historical residue from a
+    // pre-#6013 terminalizer must not survive finalization.
+    completed_job.required_input = None;
     completed_job.updated_at = now;
     completed_job.completed_at = Some(now);
     let payload_json = serde_json::to_string(&completed_job)?;

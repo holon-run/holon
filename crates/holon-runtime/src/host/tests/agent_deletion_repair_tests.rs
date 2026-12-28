@@ -1751,6 +1751,7 @@ fn build_legacy_repair_audit(
             agent_id: agent_id.to_owned(),
             diagnostic: crate::types::AgentHistoryLimboDiagnostic {
                 sealed_id_cleanup: None,
+                legacy_job_metadata: Vec::new(),
                 state: crate::types::AgentHistoryLimboState::HistoryLimbo,
                 agent_id: agent_id.to_owned(),
                 identity_status: AgentRegistryStatus::Deleting,
@@ -3711,4 +3712,218 @@ async fn deleted_cleanup_repair_rejects_cross_action_token() {
         | PublicAgentError::DeletionRepairBlocked { .. } => {}
         other => panic!("expected Stale/Blocked, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// #6024: a `Deleted` identity whose unique `cleanup_repair` job is stalled at
+// `needs_attention / finalize` but still carries historical `completed_at` and
+// a stale `required_input` from a pre-#6013 terminalizer. This is the exact
+// on-disk shape that was previously rejected `deleted_cleanup_job_mismatch`.
+// ---------------------------------------------------------------------------
+
+fn seed_legacy_terminal_metadata(
+    host: &RuntimeHost,
+    agent_id: &str,
+    deletion_id: &str,
+    identity: &AgentIdentityRecord,
+) -> AgentDeletionJob {
+    let mut job = seed_stalled_deleted_cleanup_repair(host, agent_id, deletion_id, identity);
+    // Historical metadata: a milestone `completed_at` and a stale required
+    // input that predates the cleanup-repair finalize flow. Neither is proof.
+    job.completed_at = Some(Utc::now() - chrono::Duration::days(3));
+    job.required_input = Some(crate::types::AgentDeletionRequiredInput::ManualIntervention);
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE agent_deletion_jobs
+             SET completed_at = ?1, payload_json = ?2
+             WHERE deletion_id = ?3 AND agent_id = ?4",
+            rusqlite::params![
+                job.completed_at.unwrap().to_rfc3339(),
+                serde_json::to_string(&job).unwrap(),
+                deletion_id,
+                agent_id,
+            ],
+        )
+        .unwrap();
+    job
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_accepts_legacy_completed_at_and_stale_required_input() {
+    let (_home, host) = test_host();
+    let agent = "deleted-legacy-metadata";
+    let identity = seed_deleted_with_cursor(&host, agent, 1);
+    let job = seed_legacy_terminal_metadata(&host, agent, "del-legacy-meta", &identity);
+    assert!(job.completed_at.is_some() && job.required_input.is_some());
+
+    // Read-only preflight reports the legacy metadata without treating it as
+    // proof, and still offers a scoped token.
+    let inspect = host
+        .inspect_deletion_repair(agent)
+        .await
+        .expect("legacy metadata diagnostic");
+    assert!(
+        inspect.diagnostic.safe_to_repair,
+        "blockers={:?}",
+        inspect.diagnostic.blockers
+    );
+    assert!(!inspect.diagnostic.safe_to_delete);
+    assert_eq!(
+        inspect.diagnostic.next_action,
+        AgentDeletionRepairNextAction::FinishDeletedCleanup
+    );
+    assert_eq!(
+        inspect.diagnostic.legacy_job_metadata,
+        vec!["completed_at".to_owned(), "required_input".to_owned()]
+    );
+    let token = inspect
+        .diagnostic
+        .confirmation_token
+        .clone()
+        .expect("scoped confirmation token");
+    assert!(token.starts_with("deleted_cleanup_repair:"));
+    // Old rejection never appears for this shape.
+    assert!(!inspect
+        .diagnostic
+        .blockers
+        .iter()
+        .any(|b| b == "deleted_cleanup_job_mismatch"));
+    assert_eq!(repair_audit_count(&host, agent), 0);
+
+    let before_audits = repair_audit_count(&host, agent);
+    let request = repair_request_from(&inspect, true);
+    let applied = host
+        .apply_deletion_repair(agent, "operator", &request)
+        .await
+        .expect("apply must finish the legacy cleanup_repair job");
+    assert!(applied.applied && !applied.dry_run && !applied.idempotent);
+
+    // Original job settles to Completed and a fresh completed_at is written;
+    // the stale required_input is gone.
+    let completed = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.deletion_id, job.deletion_id);
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+    assert!(completed
+        .completed_at
+        .is_some_and(|t| t > job.completed_at.unwrap()));
+    assert_eq!(completed.required_input, None);
+    assert_eq!(
+        host.agent_identity_record(agent).unwrap().unwrap().status,
+        AgentRegistryStatus::Deleted
+    );
+    let cursors: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agent_brief_read_cursors WHERE agent_id = ?1",
+            [agent],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursors, 0);
+    assert_eq!(repair_audit_count(&host, agent), before_audits + 1);
+
+    // Same-name recreation is unblocked after the legacy job finishes.
+    let recreated = host
+        .create_public_named_agent(agent, None, None, None)
+        .await
+        .expect("same-name create must not be blocked after legacy cleanup");
+    assert_eq!(recreated.identity.agent_id, agent);
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_legacy_metadata_rejects_drift_and_wrong_token() {
+    let (_home, host) = test_host();
+    let agent = "deleted-legacy-drift";
+    let identity = seed_deleted_with_cursor(&host, agent, 1);
+    seed_legacy_terminal_metadata(&host, agent, "del-legacy-drift", &identity);
+
+    let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+    assert!(inspect.diagnostic.safe_to_repair);
+    let request = repair_request_from(&inspect, true);
+
+    // A token minted from a different evidence snapshot must not authorize
+    // the finish action for the legacy row.
+    let mut wrong = request.clone();
+    wrong.confirmation_token = Some(format!("deleted_cleanup_repair:{}", "0".repeat(64)));
+    let err = host
+        .apply_deletion_repair(agent, "operator", &wrong)
+        .await
+        .expect_err("wrong token must be rejected");
+    match err {
+        PublicAgentError::StaleRepairEvidence { .. }
+        | PublicAgentError::DeletionRepairBlocked { .. } => {}
+        other => panic!("expected Stale/Blocked, got {other:?}"),
+    }
+    assert_eq!(repair_audit_count(&host, agent), 0);
+
+    // Changing the legacy `required_input` metadata after inspection changes
+    // the snapshot digest and forces a fresh inspect.
+    let mut mutated = request.clone();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE agent_deletion_jobs
+             SET payload_json = json_set(payload_json, '$.required_input', 'abandon_decision')
+             WHERE agent_id = ?1",
+            [agent],
+        )
+        .unwrap();
+    mutated.confirmation_token = inspect.diagnostic.confirmation_token.clone();
+    let err = host
+        .apply_deletion_repair(agent, "operator", &mutated)
+        .await
+        .expect_err("changed legacy metadata must invalidate the snapshot");
+    match err {
+        PublicAgentError::StaleRepairEvidence { .. }
+        | PublicAgentError::DeletionRepairBlocked { .. } => {}
+        other => panic!("expected Stale/Blocked, got {other:?}"),
+    }
+    // Still NeedsAttention and no business write happened.
+    assert_eq!(
+        host.runtime_db()
+            .agent_deletions()
+            .latest_for_agent(agent)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentDeletionStatus::NeedsAttention
+    );
+    assert_eq!(repair_audit_count(&host, agent), 0);
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_legacy_stale_abandon_decision_still_rejected() {
+    let (_home, host) = test_host();
+    let agent = "deleted-legacy-abandon";
+    let identity = seed_deleted_with_cursor(&host, agent, 1);
+    let mut job =
+        seed_stalled_deleted_cleanup_repair(&host, agent, "del-legacy-abandon", &identity);
+    job.completed_at = Some(Utc::now() - chrono::Duration::days(1));
+    job.required_input = Some(crate::types::AgentDeletionRequiredInput::AbandonDecision);
+    host.runtime_db().agent_deletions().update(&job).unwrap();
+
+    // A stale `abandon_decision` is an explicit operator ask, not harmless
+    // legacy metadata: the sealed cleanup finish must stay blocked.
+    let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+    assert!(!inspect.diagnostic.safe_to_repair);
+    assert!(inspect.diagnostic.confirmation_token.is_none());
+    assert!(
+        inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "deleted_cleanup_job_mismatch"),
+        "blockers={:?}",
+        inspect.diagnostic.blockers
+    );
 }
