@@ -395,7 +395,14 @@ profiles (for example, to bind a connector instance with
   (random port), prints the authorization URL, and tries to open the browser;
   passing `--redirect-uri` skips the loopback listener and prompts for the full
   callback URL. `--flow device_code` and `--flow client_credentials` are also
-  available (`--redirect-uri` is rejected for both), along with `--scope`,
+  available (`--redirect-uri` is rejected for both), along with `--scope`
+  (when omitted, both `oauth login` and `oauth start` default to
+  `scopes_supported` from protected-resource metadata, falling back to
+  authorization-server metadata, or omit `scope` when neither advertises
+  scopes; when passed, Holon requests only the specified scopes without merging
+  metadata scopes—prefer explicit `--scope` when using a shared authorization
+  server that advertises broader scopes, especially with non-interactive
+  `client_credentials`),
   `--client-id`, `--client-secret-stdin` (reads from redirected stdin; refuses
   an interactive terminal), `--registration-redirect-uri` (adds a
   registration-only `redirect_uris` entry for device-code dynamic registration

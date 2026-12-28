@@ -47,10 +47,15 @@ struct Mock {
     device_polls: AtomicUsize,
     device_requests: AtomicUsize,
     device_forms: Mutex<Vec<FormFields>>,
+    token_forms: Mutex<Vec<FormFields>>,
+    issued_tokens: Mutex<HashMap<String, Vec<String>>>,
     last_registration: Mutex<Option<Value>>,
     well_known: bool,
     advertise_device: bool,
     registration: RegistrationPolicy,
+    resource_scopes_supported: Option<Vec<String>>,
+    server_scopes_supported: Option<Vec<String>>,
+    require_openid_for_mcp: bool,
 }
 
 /// How the mock answers a dynamic registration request.
@@ -72,12 +77,16 @@ struct MockOptions {
     /// Whether server metadata advertises the device authorization endpoint.
     advertise_device: bool,
     registration: RegistrationPolicy,
+    resource_scopes_supported: Option<Vec<String>>,
+    server_scopes_supported: Option<Vec<String>>,
+    require_openid_for_mcp: bool,
 }
 
 struct ExpectedCode {
     challenge: String,
     redirect: String,
     code: String,
+    scope: Option<String>,
 }
 
 impl Mock {
@@ -98,14 +107,81 @@ impl Mock {
             .into_response()
     }
 
-    fn token(&self, refresh: bool) -> Response {
-        Json(json!({
-            "access_token": if refresh { &self.rotated_access } else { &self.access },
+    fn token_with_scope(&self, refresh: bool, scope: Option<&str>) -> Response {
+        let access_token = if refresh {
+            &self.rotated_access
+        } else {
+            &self.access
+        };
+        let mut body = json!({
+            "access_token": access_token,
             "refresh_token": if refresh { None } else { Some(&self.refresh) },
-            "token_type": "Bearer", "expires_in": 3600, "scope": "read",
-        }))
-        .into_response()
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        });
+        if let Some(scope) = scope {
+            body["scope"] = json!(scope);
+        }
+        let granted = scope
+            .map(|s| s.split_ascii_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        self.issued_tokens
+            .lock()
+            .unwrap()
+            .insert(access_token.clone(), granted);
+        Json(body).into_response()
     }
+
+    fn token(&self, refresh: bool) -> Response {
+        self.token_with_scope(refresh, Some("read"))
+    }
+}
+
+async fn mcp_initialize(
+    State(mock): State<Arc<Mock>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if body.get("method").and_then(Value::as_str) != Some("initialize") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unsupported_method" })),
+        )
+            .into_response();
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let authorized = token.is_some_and(|token| {
+        mock.issued_tokens
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|scopes| {
+                !mock.require_openid_for_mcp || scopes.iter().any(|scope| scope == "openid")
+            })
+    });
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "invalid_token",
+                "error_description": "Authentication failed. The provided bearer token is invalid, expired, or no longer recognized by the server.",
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": body.get("id").cloned().unwrap_or_else(|| json!(1)),
+        "result": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "serverInfo": { "name": "mock-mcp", "version": "0.1.0" },
+        },
+    }))
+    .into_response()
 }
 
 async fn probe(State(mock): State<Arc<Mock>>) -> Response {
@@ -124,7 +200,14 @@ async fn probe(State(mock): State<Arc<Mock>>) -> Response {
 }
 
 async fn resource(State(mock): State<Arc<Mock>>) -> Json<Value> {
-    Json(json!({ "resource": mock.resource(), "authorization_servers": [mock.issuer()] }))
+    let mut body = json!({
+        "resource": mock.resource(),
+        "authorization_servers": [mock.issuer()],
+    });
+    if let Some(scopes) = &mock.resource_scopes_supported {
+        body["scopes_supported"] = json!(scopes);
+    }
+    Json(body)
 }
 
 async fn metadata(State(mock): State<Arc<Mock>>) -> Json<Value> {
@@ -139,6 +222,9 @@ async fn metadata(State(mock): State<Arc<Mock>>) -> Json<Value> {
     });
     if mock.advertise_device {
         metadata["device_authorization_endpoint"] = json!(format!("{}/device", mock.base));
+    }
+    if let Some(scopes) = &mock.server_scopes_supported {
+        metadata["scopes_supported"] = json!(scopes);
     }
     Json(metadata)
 }
@@ -211,6 +297,7 @@ async fn token(
     headers: HeaderMap,
     Form(form): Form<FormFields>,
 ) -> Response {
+    mock.token_forms.lock().unwrap().push(form.clone());
     if !has(&form, "resource", &mock.resource()) {
         return mock.reject();
     }
@@ -226,7 +313,7 @@ async fn token(
                     && URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
                         == expected.challenge
                 {
-                    return mock.token(false);
+                    return mock.token_with_scope(false, expected.scope.as_deref());
                 }
             }
         }
@@ -243,7 +330,13 @@ async fn token(
                 )
                     .into_response();
             }
-            return mock.token(false);
+            let scope = mock
+                .device_forms
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|device_form| device_form.get("scope").cloned());
+            return mock.token_with_scope(false, scope.as_deref());
         }
         Some("client_credentials") => {
             use base64::engine::general_purpose::STANDARD;
@@ -257,7 +350,7 @@ async fn token(
                 == Some(basic.as_str())
                 && !form.contains_key("client_secret")
             {
-                return mock.token(false);
+                return mock.token_with_scope(false, form.get("scope").map(String::as_str));
             }
         }
         _ => {}
@@ -270,6 +363,7 @@ async fn server(well_known: bool) -> Result<(Arc<Mock>, tokio::task::JoinHandle<
         well_known,
         advertise_device: true,
         registration: RegistrationPolicy::Accept,
+        ..Default::default()
     })
     .await
 }
@@ -279,6 +373,9 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
         well_known,
         advertise_device,
         registration,
+        resource_scopes_supported,
+        server_scopes_supported,
+        require_openid_for_mcp,
     } = options;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let mock = Arc::new(Mock {
@@ -294,13 +391,18 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
         device_polls: AtomicUsize::new(0),
         device_requests: AtomicUsize::new(0),
         device_forms: Mutex::new(Vec::new()),
+        token_forms: Mutex::new(Vec::new()),
+        issued_tokens: Mutex::new(HashMap::new()),
         last_registration: Mutex::new(None),
         well_known,
         advertise_device,
         registration,
+        resource_scopes_supported,
+        server_scopes_supported,
+        require_openid_for_mcp,
     });
     let app = Router::new()
-        .route("/mcp", get(probe))
+        .route("/mcp", get(probe).post(mcp_initialize))
         .route("/resource-meta", get(resource))
         .route("/.well-known/oauth-protected-resource/mcp", get(resource))
         .route(
@@ -404,6 +506,7 @@ fn callback(authorize: &Url, mock: &Mock) -> Result<Url> {
         challenge: params["code_challenge"].clone(),
         redirect: redirect.to_string(),
         code: code.clone(),
+        scope: params.get("scope").cloned(),
     });
     redirect
         .query_pairs_mut()
@@ -1137,5 +1240,548 @@ async fn oauth_family_matches_across_callers_with_provenance_and_redaction() -> 
             "login did not record caller provenance"
         );
     }
+    Ok(())
+}
+
+async fn send_mcp_initialize(resource: &str, access_token: &str) -> Result<reqwest::Response> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LIMIT)
+        .build()?;
+    client
+        .post(resource)
+        .bearer_auth(access_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "holon-test", "version": "0.1.0" },
+            },
+        }))
+        .send()
+        .await
+        .map_err(|err| anyhow!("mock MCP initialize request failed: {err}"))
+}
+
+#[tokio::test]
+async fn prm_scopes_supported_defaults_and_explicit_scope_override() -> Result<()> {
+    // PRM advertises openid + read + write, AS advertises a narrower list,
+    // and the mock MCP endpoint requires a token issued with `openid`.
+    let (mock, _server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        resource_scopes_supported: Some(vec!["openid".into(), "read".into(), "write".into()]),
+        server_scopes_supported: Some(vec!["read".into()]),
+        require_openid_for_mcp: true,
+        ..Default::default()
+    })
+    .await?;
+    let home = tempfile::tempdir()?;
+    let resource = mock.resource();
+    let credentials = home.path().join("holon/credentials.json");
+
+    // 1. Omitting --scope on `oauth start` requests all PRM scopes_supported
+    //    and yields a token accepted by MCP `initialize`.
+    let pending = success(
+        &run(
+            home.path(),
+            &[
+                "start",
+                "reader",
+                "--endpoint",
+                &resource,
+                "--redirect-uri",
+                REDIRECT,
+            ],
+            None,
+        )
+        .await?,
+        &mock,
+    )?;
+    ensure!(
+        pending["scopes"] == json!(["openid", "read", "write"]),
+        "unexpected default start scopes: {pending}"
+    );
+    let authorize = Url::parse(pending["authorization_url"].as_str().unwrap_or_default())?;
+    let params: FormFields = authorize.query_pairs().into_owned().collect();
+    ensure!(
+        has(&params, "scope", "openid read write"),
+        "authorization URL did not request PRM scopes_supported: {params:?}"
+    );
+    let good = callback(&authorize, &mock)?;
+    let id = pending["session_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing session ID"))?;
+    let completed = success(
+        &run(
+            home.path(),
+            &["complete", "reader", "--session-id", id],
+            Some(good.as_str()),
+        )
+        .await?,
+        &mock,
+    )?;
+    ensure!(
+        completed["scopes"] == json!(["openid", "read", "write"]),
+        "completed profile did not retain PRM scopes: {completed}"
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&credentials)?)?;
+    let access_token = stored["profiles"]["reader"]["oauth"]["access_token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing stored access token"))?;
+    let init_resp = send_mcp_initialize(&resource, access_token).await?;
+    ensure!(
+        init_resp.status().is_success(),
+        "MCP initialize rejected token issued with default PRM scopes ({})",
+        init_resp.status()
+    );
+    let init_body: Value = init_resp.json().await?;
+    ensure!(
+        init_body["result"]["serverInfo"]["name"] == "mock-mcp",
+        "unexpected MCP initialize response: {init_body}"
+    );
+
+    // 2. Omitting --scope on loopback `oauth login` uses the same PRM defaults.
+    let mut process = cli(home.path())
+        .args(["login", "reader-loopback", "--endpoint", &resource])
+        .spawn()?;
+    let mut stderr = BufReader::new(
+        process
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("missing CLI stderr"))?,
+    )
+    .lines();
+    let loopback_authorize = timeout(LIMIT, async {
+        while let Some(line) = stderr.next_line().await? {
+            if line.starts_with(&mock.base) {
+                return Ok::<_, anyhow::Error>(Url::parse(&line)?);
+            }
+        }
+        Err(anyhow!("CLI did not announce an authorization URL"))
+    })
+    .await??;
+    let loopback_params: FormFields = loopback_authorize.query_pairs().into_owned().collect();
+    ensure!(
+        has(&loopback_params, "scope", "openid read write"),
+        "loopback login authorization URL did not request PRM scopes_supported: {loopback_params:?}"
+    );
+    let loopback_valid = callback(&loopback_authorize, &mock)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LIMIT)
+        .build()?;
+    let cb_resp = client.get(loopback_valid).send().await?;
+    ensure!(
+        cb_resp.status().is_success(),
+        "valid loopback callback rejected"
+    );
+    let loopback_done = success(&timeout(LIMIT, process.wait_with_output()).await??, &mock)?;
+    ensure!(
+        loopback_done["scopes"] == json!(["openid", "read", "write"]),
+        "loopback login did not retain PRM scopes: {loopback_done}"
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&credentials)?)?;
+    let loopback_token = stored["profiles"]["reader-loopback"]["oauth"]["access_token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing loopback access token"))?;
+    let loopback_init = send_mcp_initialize(&resource, loopback_token).await?;
+    ensure!(
+        loopback_init.status().is_success(),
+        "MCP initialize rejected loopback token issued with default PRM scopes"
+    );
+
+    // 3. Explicit --scope read --scope write requests only those two scopes
+    //    without merging PRM scopes, so the openid-gated MCP endpoint rejects it.
+    let restricted = success(
+        &run(
+            home.path(),
+            &[
+                "start",
+                "reader-explicit",
+                "--endpoint",
+                &resource,
+                "--redirect-uri",
+                REDIRECT,
+                "--scope",
+                "read",
+                "--scope",
+                "write",
+            ],
+            None,
+        )
+        .await?,
+        &mock,
+    )?;
+    ensure!(
+        restricted["scopes"] == json!(["read", "write"]),
+        "explicit --scope was merged with metadata scopes: {restricted}"
+    );
+    let restricted_authorize =
+        Url::parse(restricted["authorization_url"].as_str().unwrap_or_default())?;
+    let restricted_params: FormFields = restricted_authorize.query_pairs().into_owned().collect();
+    ensure!(
+        has(&restricted_params, "scope", "read write"),
+        "explicit --scope authorization URL unexpected: {restricted_params:?}"
+    );
+    let restricted_cb = callback(&restricted_authorize, &mock)?;
+    let restricted_id = restricted["session_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing session ID"))?;
+    let restricted_done = success(
+        &run(
+            home.path(),
+            &["complete", "reader-explicit", "--session-id", restricted_id],
+            Some(restricted_cb.as_str()),
+        )
+        .await?,
+        &mock,
+    )?;
+    ensure!(
+        restricted_done["scopes"] == json!(["read", "write"]),
+        "explicit --scope completed profile unexpected: {restricted_done}"
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&credentials)?)?;
+    let restricted_token = stored["profiles"]["reader-explicit"]["oauth"]["access_token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing restricted access token"))?;
+    let rejected_init = send_mcp_initialize(&resource, restricted_token).await?;
+    ensure!(
+        rejected_init.status() == StatusCode::UNAUTHORIZED,
+        "mock MCP initialize should reject token without openid scope, got {}",
+        rejected_init.status()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scopes_supported_fallback_and_non_pkce_flows() -> Result<()> {
+    // 1. PRM omits scopes_supported -> falls back to AS metadata scopes_supported
+    //    (deduplicated) across start, device_code, and client_credentials;
+    //    explicit --scope overrides without merging.
+    let (as_mock, _as_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        resource_scopes_supported: None,
+        server_scopes_supported: Some(vec!["openid".into(), "read".into(), "read".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let home = tempfile::tempdir()?;
+    let as_resource = as_mock.resource();
+
+    let pending = success(
+        &run(
+            home.path(),
+            &[
+                "start",
+                "as-start",
+                "--endpoint",
+                &as_resource,
+                "--redirect-uri",
+                REDIRECT,
+            ],
+            None,
+        )
+        .await?,
+        &as_mock,
+    )?;
+    ensure!(pending["scopes"] == json!(["openid", "read"]));
+    let params: FormFields = Url::parse(pending["authorization_url"].as_str().unwrap_or_default())?
+        .query_pairs()
+        .into_owned()
+        .collect();
+    ensure!(has(&params, "scope", "openid read"));
+
+    let device_out = success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "as-device",
+                "--endpoint",
+                &as_resource,
+                "--flow",
+                "device_code",
+                "--client-id",
+                CLIENT,
+            ],
+            None,
+        )
+        .await?,
+        &as_mock,
+    )?;
+    ensure!(device_out["scopes"] == json!(["openid", "read"]));
+    {
+        let device_forms = as_mock.device_forms.lock().unwrap();
+        ensure!(
+            device_forms.len() == 1 && has(&device_forms[0], "scope", "openid read"),
+            "device_code did not fall back to AS scopes_supported: {device_forms:?}"
+        );
+    }
+
+    let cc_out = success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "as-cc",
+                "--endpoint",
+                &as_resource,
+                "--flow",
+                "client_credentials",
+                "--client-id",
+                CLIENT,
+                "--client-secret-stdin",
+            ],
+            Some(&as_mock.client_secret),
+        )
+        .await?,
+        &as_mock,
+    )?;
+    ensure!(cc_out["scopes"] == json!(["openid", "read"]));
+    {
+        let token_forms = as_mock.token_forms.lock().unwrap();
+        let cc_form = token_forms
+            .iter()
+            .rev()
+            .find(|form| has(form, "grant_type", "client_credentials"))
+            .ok_or_else(|| anyhow!("missing client_credentials token request"))?;
+        ensure!(
+            has(cc_form, "scope", "openid read"),
+            "client_credentials did not fall back to AS scopes_supported: {cc_form:?}"
+        );
+    }
+
+    // Explicit --scope overrides metadata on non-PKCE flows without merging.
+    let explicit_device = success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "as-device-explicit",
+                "--endpoint",
+                &as_resource,
+                "--flow",
+                "device_code",
+                "--client-id",
+                CLIENT,
+                "--scope",
+                "write",
+            ],
+            None,
+        )
+        .await?,
+        &as_mock,
+    )?;
+    ensure!(explicit_device["scopes"] == json!(["write"]));
+    {
+        let device_forms = as_mock.device_forms.lock().unwrap();
+        ensure!(
+            device_forms
+                .last()
+                .is_some_and(|form| has(form, "scope", "write")),
+            "explicit --scope on device_code was merged with metadata: {device_forms:?}"
+        );
+    }
+
+    let explicit_cc = success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "as-cc-explicit",
+                "--endpoint",
+                &as_resource,
+                "--flow",
+                "client_credentials",
+                "--client-id",
+                CLIENT,
+                "--client-secret-stdin",
+                "--scope",
+                "write",
+            ],
+            Some(&as_mock.client_secret),
+        )
+        .await?,
+        &as_mock,
+    )?;
+    ensure!(explicit_cc["scopes"] == json!(["write"]));
+    {
+        let token_forms = as_mock.token_forms.lock().unwrap();
+        let cc_form = token_forms
+            .iter()
+            .rev()
+            .find(|form| has(form, "grant_type", "client_credentials"))
+            .ok_or_else(|| anyhow!("missing explicit client_credentials token request"))?;
+        ensure!(
+            has(cc_form, "scope", "write"),
+            "explicit --scope on client_credentials was merged with metadata: {cc_form:?}"
+        );
+    }
+
+    // 2. PRM scopes_supported applies to device_code and client_credentials as well.
+    let (prm_mock, _prm_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        resource_scopes_supported: Some(vec!["openid".into(), "read".into(), "write".into()]),
+        server_scopes_supported: Some(vec!["read".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let prm_resource = prm_mock.resource();
+    let prm_device = success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "prm-device",
+                "--endpoint",
+                &prm_resource,
+                "--flow",
+                "device_code",
+                "--client-id",
+                CLIENT,
+            ],
+            None,
+        )
+        .await?,
+        &prm_mock,
+    )?;
+    ensure!(prm_device["scopes"] == json!(["openid", "read", "write"]));
+    ensure!(
+        prm_mock
+            .device_forms
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|form| has(form, "scope", "openid read write")),
+        "device_code did not prefer PRM scopes_supported"
+    );
+
+    let prm_cc = success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "prm-cc",
+                "--endpoint",
+                &prm_resource,
+                "--flow",
+                "client_credentials",
+                "--client-id",
+                CLIENT,
+                "--client-secret-stdin",
+            ],
+            Some(&prm_mock.client_secret),
+        )
+        .await?,
+        &prm_mock,
+    )?;
+    ensure!(prm_cc["scopes"] == json!(["openid", "read", "write"]));
+    ensure!(
+        prm_mock
+            .token_forms
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|form| has(form, "grant_type", "client_credentials"))
+            .is_some_and(|form| has(form, "scope", "openid read write")),
+        "client_credentials did not prefer PRM scopes_supported"
+    );
+
+    // 3. Neither PRM nor AS declares scopes_supported -> omit `scope` parameter.
+    let (none_mock, _none_server) = server(true).await?;
+    let none_resource = none_mock.resource();
+    let none_start = success(
+        &run(
+            home.path(),
+            &[
+                "start",
+                "none-start",
+                "--endpoint",
+                &none_resource,
+                "--redirect-uri",
+                REDIRECT,
+            ],
+            None,
+        )
+        .await?,
+        &none_mock,
+    )?;
+    ensure!(none_start["scopes"] == json!([]));
+    let none_params: FormFields =
+        Url::parse(none_start["authorization_url"].as_str().unwrap_or_default())?
+            .query_pairs()
+            .into_owned()
+            .collect();
+    ensure!(
+        !none_params.contains_key("scope"),
+        "start sent scope parameter when neither PRM nor AS advertised scopes_supported: {none_params:?}"
+    );
+
+    success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "none-device",
+                "--endpoint",
+                &none_resource,
+                "--flow",
+                "device_code",
+                "--client-id",
+                CLIENT,
+            ],
+            None,
+        )
+        .await?,
+        &none_mock,
+    )?;
+    ensure!(
+        none_mock
+            .device_forms
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|form| !form.contains_key("scope")),
+        "device_code sent scope parameter when neither metadata advertised scopes_supported"
+    );
+
+    success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "none-cc",
+                "--endpoint",
+                &none_resource,
+                "--flow",
+                "client_credentials",
+                "--client-id",
+                CLIENT,
+                "--client-secret-stdin",
+            ],
+            Some(&none_mock.client_secret),
+        )
+        .await?,
+        &none_mock,
+    )?;
+    ensure!(
+        none_mock
+            .token_forms
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|form| has(form, "grant_type", "client_credentials"))
+            .is_some_and(|form| !form.contains_key("scope")),
+        "client_credentials sent scope parameter when neither metadata advertised scopes_supported"
+    );
+
     Ok(())
 }
