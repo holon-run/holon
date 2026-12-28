@@ -105,7 +105,7 @@ pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) 
                         &http,
                         options.client_id,
                         secret,
-                        flow,
+                        protocol::map_flow(flow),
                         registration_redirect.as_ref(),
                     )
                     .await?;
@@ -234,7 +234,7 @@ async fn start(
             http,
             options.client_id,
             secret,
-            Flow::AuthorizationCode,
+            protocol::map_flow(Flow::AuthorizationCode),
             Some(&redirect),
         )
         .await?;
@@ -507,6 +507,8 @@ async fn device_login(
                 TokenResult::Issued(token) => return Ok(token),
                 TokenResult::Pending => {}
                 TokenResult::SlowDown => interval += Duration::from_secs(5),
+                TokenResult::Denied => bail!("OAuth device authorization denied"),
+                TokenResult::Expired => bail!("OAuth device code expired"),
             }
         }
     })

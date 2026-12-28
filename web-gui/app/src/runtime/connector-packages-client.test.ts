@@ -697,4 +697,112 @@ describe("connector package client methods", () => {
     expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("authorization")).toBe("Bearer operator-token");
     expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("accept")).toBe("image/png");
   });
+
+  it("probes, starts, and cancels connector package OAuth Device Code login", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          supported: true,
+          issuer: "https://auth.example.com",
+          scopes_supported: ["mcp", "read"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          login_id: "job_dev1",
+          profile: "weibo-oauth",
+          verification_uri: "https://auth.example.com/device",
+          verification_uri_complete: "https://auth.example.com/device?user_code=ABCD-1234",
+          user_code: "ABCD-1234",
+          interval: 5,
+          expires_at: "2026-12-28T12:00:00Z",
+          job: {
+            id: "job_dev1",
+            kind: "connector_package.oauth.device_login",
+            status: "running",
+            phase: "waiting_for_user",
+          },
+        }, 202),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          cancelled: true,
+          job: {
+            id: "job_dev1",
+            kind: "connector_package.oauth.device_login",
+            status: "failed",
+            phase: "cancelled",
+            error: "OAuth device authorization was cancelled.",
+          },
+        }),
+      );
+    const client = createRuntimeClient({
+      baseUrl: "https://runtime.example",
+      fetchImpl: fetchMock,
+    });
+
+    const caps = await client.getConnectorPackageOAuthDeviceCapabilities(
+      "official",
+      "weibo-mcp",
+      "0.1.0",
+    );
+    expect(caps).toEqual({
+      supported: true,
+      issuer: "https://auth.example.com",
+      scopesSupported: ["mcp", "read"],
+    });
+    expect(requestOf(fetchMock, 0)).toMatchObject({
+      method: "GET",
+      url: `${control}/connector-packages/official/weibo-mcp/0.1.0/oauth/device`,
+    });
+
+    const started = await client.startConnectorPackageOAuthDeviceLogin(
+      "official",
+      "weibo-mcp",
+      "0.1.0",
+      {
+        profile: "weibo-oauth",
+        scopes: ["mcp"],
+        registrationRedirectUri: "https://callback.invalid/complete",
+      },
+    );
+    expect(started).toEqual({
+      ok: true,
+      loginId: "job_dev1",
+      profile: "weibo-oauth",
+      verificationUri: "https://auth.example.com/device",
+      verificationUriComplete: "https://auth.example.com/device?user_code=ABCD-1234",
+      userCode: "ABCD-1234",
+      interval: 5,
+      expiresAt: "2026-12-28T12:00:00Z",
+      jobId: "job_dev1",
+    });
+    expect(requestOf(fetchMock, 1)).toEqual({
+      method: "POST",
+      url: `${control}/connector-packages/official/weibo-mcp/0.1.0/oauth/device/start`,
+      body: {
+        profile: "weibo-oauth",
+        scopes: ["mcp"],
+        registration_redirect_uri: "https://callback.invalid/complete",
+      },
+    });
+
+    const cancelled = await client.cancelConnectorPackageOAuthDeviceLogin("job_dev1");
+    expect(cancelled).toEqual({
+      ok: true,
+      cancelled: true,
+      jobId: "job_dev1",
+      status: "failed",
+      phase: "cancelled",
+      error: "OAuth device authorization was cancelled.",
+    });
+    expect(requestOf(fetchMock, 2)).toEqual({
+      method: "POST",
+      url: `${control}/connector-packages/oauth/device/job_dev1/cancel`,
+      body: {},
+    });
+  });
 });

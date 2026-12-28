@@ -1212,6 +1212,7 @@ export function SettingsPage({
                 agents={agents}
                 onRefreshConnectors={refreshConnectors}
                 onSetCredential={onSetCredential}
+                onRefreshCredentialStore={onRefreshCredentialStore}
                 onOpenCredentials={() => setActiveTab("credentials")}
                 onOpenCatalog={() => setActiveTab("connectorCatalog")}
                 initialBindingsConnectorId={pendingBindingsConnectorId}
@@ -1241,6 +1242,7 @@ export function SettingsPage({
                 packageInstances={packageInstances}
                 credentialStore={credentialStore}
                 onSetCredential={onSetCredential}
+                onRefreshCredentialStore={onRefreshCredentialStore}
                 onRefreshConnectors={refreshConnectors}
                 onOpenCredentials={() => setActiveTab("credentials")}
                 onOpenConnectors={() => setActiveTab("connectors")}

@@ -1,6 +1,8 @@
 use crate::http::connector_packages::{
     CatalogListResponse, PackageExportResponse, PackageImportRequest, PackageImportResponse,
-    PackageInstallRequest, PackageInstallResponse, PackageListResponse, PackageSwitchRequest,
+    PackageInstallRequest, PackageInstallResponse, PackageListResponse,
+    PackageOAuthDeviceCancelResponse, PackageOAuthDeviceCapabilitiesResponse,
+    PackageOAuthDeviceStartRequest, PackageOAuthDeviceStartResponse, PackageSwitchRequest,
     PackageSwitchResponse, PackageUninstallResponse,
 };
 use crate::http::connectors::{
@@ -163,6 +165,22 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ConnectorPackageExportResponse".into(),
         component_schema::<PackageExportResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthDeviceCapabilitiesResponse".into(),
+        component_schema::<PackageOAuthDeviceCapabilitiesResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthDeviceStartRequest".into(),
+        component_schema::<PackageOAuthDeviceStartRequest>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthDeviceStartResponse".into(),
+        component_schema::<PackageOAuthDeviceStartResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthDeviceCancelResponse".into(),
+        component_schema::<PackageOAuthDeviceCancelResponse>(),
     );
     schemas.insert(
         "ConnectorPackageInstallResponse".into(),

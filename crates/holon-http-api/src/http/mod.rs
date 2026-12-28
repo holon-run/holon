@@ -202,6 +202,7 @@ pub struct AppState {
     pub(crate) models_cache: Arc<agents::ModelsResponseCache>,
     pub(crate) avatar_resources: Arc<avatar::AvatarResources>,
     connector_catalog_gates: Arc<connectors::ConnectorCatalogGates>,
+    connector_oauth_device_jobs: Arc<connector_packages::ConnectorOAuthDeviceJobs>,
 }
 
 pub struct ApiJson<T>(pub(crate) T);
@@ -236,6 +237,7 @@ impl AppState {
         self.projection_gate = other.projection_gate.clone();
         self.models_cache = other.models_cache.clone();
         self.connector_catalog_gates = other.connector_catalog_gates.clone();
+        self.connector_oauth_device_jobs = other.connector_oauth_device_jobs.clone();
         self
     }
 
@@ -309,6 +311,7 @@ impl AppState {
             projection_gate,
             models_cache: Arc::new(agents::ModelsResponseCache::new()),
             connector_catalog_gates: Arc::default(),
+            connector_oauth_device_jobs: Arc::default(),
         }
     }
 
@@ -355,6 +358,7 @@ impl AppState {
             projection_gate,
             models_cache: Arc::new(agents::ModelsResponseCache::new()),
             connector_catalog_gates: Arc::default(),
+            connector_oauth_device_jobs: Arc::default(),
         }
     }
 
@@ -877,6 +881,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/control/connector-packages/{source}/{id}/{version}/export",
             get(connector_packages::export),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}/oauth/device",
+            get(connector_packages::oauth_device_capabilities),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}/oauth/device/start",
+            post(connector_packages::oauth_device_start),
+        )
+        .route(
+            "/control/connector-packages/oauth/device/{job_id}/cancel",
+            post(connector_packages::oauth_device_cancel),
         )
         .route(
             "/control/connector-packages",

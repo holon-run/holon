@@ -2069,6 +2069,22 @@
   },
   {
     "method": "get",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/device",
+    "handler": "oauth_device_capabilities",
+    "operation_id": "getConnectorPackageOAuthDeviceCapabilities",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/connectors",
     "handler": "definitions_list",
     "operation_id": "listConnectors",
@@ -4596,6 +4612,38 @@
     "tag": "control",
     "parameters": [],
     "request_schema": "ConnectorPackageInstallRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/oauth/device/{job_id}/cancel",
+    "handler": "oauth_device_cancel",
+    "operation_id": "cancelConnectorPackageOAuthDeviceLogin",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/device/start",
+    "handler": "oauth_device_start",
+    "operation_id": "startConnectorPackageOAuthDeviceLogin",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageOAuthDeviceStartRequest",
     "request_strict": null,
     "response_content_types": [
       "application/json"

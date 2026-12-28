@@ -62,6 +62,7 @@ interface ConnectorsSettingsSectionProps {
     material: string,
     options?: SetCredentialOptions,
   ) => Promise<CredentialMutationResult | undefined>;
+  onRefreshCredentialStore?: () => Promise<void>;
   onOpenCredentials: () => void;
   /** Opens the global Connector Catalog library view when hosted inside SettingsPage. */
   onOpenCatalog?: () => void;
@@ -81,6 +82,7 @@ export function ConnectorsSettingsSection({
   connectorsError,
   onRefreshConnectors,
   onSetCredential,
+  onRefreshCredentialStore,
   onOpenCredentials,
   onOpenCatalog,
   initialBindingsConnectorId,
@@ -930,6 +932,7 @@ export function ConnectorsSettingsSection({
             existingConnectorIds={connectors.map((connector) => connector.connectorId)}
             credentialStore={credentialStore}
             onSetCredential={onSetCredential}
+            onRefreshCredentialStore={onRefreshCredentialStore}
             onRefreshConnectors={onRefreshConnectors}
             onOpenCredentials={onOpenCredentials}
             onOpenBindings={(connectorId) => void openBindings(connectorId)}
@@ -952,6 +955,7 @@ export function ConnectorsSettingsSection({
       {mcpConfigureTarget ? (
         <ConnectorPackageConfigureModal
           key={`edit-mcp-${mcpConfigureTarget.existingInstance.connectorId}`}
+          connection={connection}
           pkg={mcpConfigureTarget.pkg}
           existingConnectorIds={connectors.map((connector) => connector.connectorId)}
           existingInstance={mcpConfigureTarget.existingInstance}
@@ -959,6 +963,7 @@ export function ConnectorsSettingsSection({
           saving={editorSaving}
           onSave={handleSaveMcpPackageConfig}
           onCreateCredential={onSetCredential}
+          onRefreshCredentials={onRefreshCredentialStore}
           onOpenCredentials={onOpenCredentials}
           onClose={() => setMcpConfigureTarget(null)}
         />

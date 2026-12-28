@@ -1,15 +1,17 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { PackageHttpMapping } from "./PackageHttpMapping";
-import { KeyRound, X } from "lucide-react";
+import { ArrowRight, Check, Copy, KeyRound, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
 import { Button } from "../../../components/ui/Button";
+import { createRuntimeClient } from "../../../runtime/client";
 import type {
   ConnectorDefinitionConfig,
   CredentialMutationResult,
   CredentialStoreState,
   InstalledConnectorPackage,
+  RuntimeConnection,
   SetCredentialOptions,
 } from "../../../runtime/types";
 import {
@@ -39,6 +41,7 @@ interface ExistingPackageInstance {
 }
 
 interface ConnectorPackageConfigureModalProps {
+  connection?: RuntimeConnection;
   pkg: InstalledConnectorPackage;
   existingConnectorIds: string[];
   existingInstance?: ExistingPackageInstance;
@@ -51,8 +54,38 @@ interface ConnectorPackageConfigureModalProps {
     material: string,
     options?: SetCredentialOptions,
   ) => Promise<CredentialMutationResult | undefined>;
+  onRefreshCredentials?: () => Promise<void>;
   onOpenCredentials: () => void;
   onClose: () => void;
+}
+
+type OAuthDeviceLoginState =
+  | { status: "idle" }
+  | { status: "starting"; profile: string }
+  | {
+      status: "waiting";
+      profile: string;
+      jobId: string;
+      verificationUri: string;
+      verificationUriComplete?: string;
+      userCode: string;
+      interval: number;
+      expiresAt: string;
+    }
+  | { status: "completed"; profile: string }
+  | { status: "cancelled"; profile: string; message: string }
+  | { status: "denied"; profile: string; error: string }
+  | { status: "expired"; profile: string; error: string }
+  | { status: "failed"; profile: string; error: string };
+
+function safeVerificationUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -62,6 +95,7 @@ interface ConnectorPackageConfigureModalProps {
  * enables MCP launch by itself.
  */
 export function ConnectorPackageConfigureModal({
+  connection,
   pkg,
   existingConnectorIds,
   existingInstance,
@@ -69,10 +103,15 @@ export function ConnectorPackageConfigureModal({
   saving,
   onSave,
   onCreateCredential,
+  onRefreshCredentials,
   onOpenCredentials,
   onClose,
 }: ConnectorPackageConfigureModalProps) {
   const { t } = useTranslation();
+  const client = useMemo(
+    () => (connection ? createRuntimeClient(connection) : null),
+    [connection],
+  );
   const branch = packageBranchKind(pkg);
   const mcpPackage = isMcpStdioPackage(pkg);
   const remoteMcpPackage = isRemoteMcpPackage(pkg);
@@ -132,10 +171,269 @@ export function ConnectorPackageConfigureModal({
   const [credentialError, setCredentialError] = useState<string | undefined>();
   const [credentialStatus, setCredentialStatus] = useState<string | undefined>();
 
+  const isOAuthPackage = !mcpPackage && pkg.authType === "oauth";
+  const canProbeOAuthDevice = isOAuthPackage && Boolean(client && connection?.baseUrl);
+  const [deviceCapability, setDeviceCapability] = useState<"checking" | "supported" | "unsupported">(
+    () => (canProbeOAuthDevice ? "checking" : "unsupported"),
+  );
+  const [deviceLogin, setDeviceLogin] = useState<OAuthDeviceLoginState>({ status: "idle" });
+  const [deviceCancelling, setDeviceCancelling] = useState(false);
+  const [deviceCodeCopied, setDeviceCodeCopied] = useState(false);
+  const [deviceScopes, setDeviceScopes] = useState("");
+  const [deviceRegistrationRedirectUri, setDeviceRegistrationRedirectUri] = useState("");
+
+  const activeDeviceJobRef = useRef<string | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      globalThis.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      clearPollTimer();
+      const activeJobId = activeDeviceJobRef.current;
+      activeDeviceJobRef.current = null;
+      if (activeJobId && client) {
+        void client.cancelConnectorPackageOAuthDeviceLogin(activeJobId).catch(() => {});
+      }
+    };
+  }, [clearPollTimer, client]);
+
+  useEffect(() => {
+    if (!canProbeOAuthDevice || !client) {
+      setDeviceCapability("unsupported");
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setDeviceCapability("checking");
+    void client
+      .getConnectorPackageOAuthDeviceCapabilities(pkg.source, pkg.id, pkg.version, {
+        signal: controller.signal,
+      })
+      .then((result) => {
+        if (!active) return;
+        setDeviceCapability(result.supported ? "supported" : "unsupported");
+      })
+      .catch(() => {
+        if (!active) return;
+        setDeviceCapability("unsupported");
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [canProbeOAuthDevice, client, pkg.id, pkg.source, pkg.version]);
+
   const profileOptions = new Set(profiles.map((profile) => profile.profile));
   if (credentialProfile) profileOptions.add(credentialProfile);
 
+  const deviceLoginInFlight =
+    deviceLogin.status === "starting" || deviceLogin.status === "waiting" || deviceCancelling;
   const busy = saving || credentialSaving;
+  const formBusy = busy || deviceLoginInFlight;
+  const closeBlocked = busy || deviceLogin.status === "starting" || deviceCancelling;
+
+  async function handleStartDeviceLogin() {
+    if (!client) return;
+    const profile = newProfileId.trim();
+    setCredentialError(undefined);
+    setCredentialStatus(undefined);
+    setDeviceCodeCopied(false);
+    if (!profile) {
+      setCredentialError(t("settings.connectors.package.profileIdRequired"));
+      return;
+    }
+    if (credentialStore.profiles.some((item) => item.profile === profile)) {
+      setCredentialError(t("settings.connectors.package.profileExists"));
+      return;
+    }
+    clearPollTimer();
+    activeDeviceJobRef.current = null;
+    setDeviceLogin({ status: "starting", profile });
+    try {
+      const scopes = deviceScopes
+        .split(/\s+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const started = await client.startConnectorPackageOAuthDeviceLogin(
+        pkg.source,
+        pkg.id,
+        pkg.version,
+        {
+          profile,
+          scopes,
+          registrationRedirectUri: deviceRegistrationRedirectUri.trim() || undefined,
+        },
+      );
+      if (unmountedRef.current) {
+        if (started.jobId) {
+          void client.cancelConnectorPackageOAuthDeviceLogin(started.jobId).catch(() => {});
+        }
+        return;
+      }
+      const jobId = started.jobId;
+      const targetProfile = started.profile || profile;
+      const pollIntervalMs = Math.max((started.interval || 5) * 1000, 100);
+      const expiresAtMs = started.expiresAt ? Date.parse(started.expiresAt) : Number.NaN;
+      activeDeviceJobRef.current = jobId;
+      setDeviceLogin({
+        status: "waiting",
+        profile: targetProfile,
+        jobId,
+        verificationUri: started.verificationUri,
+        verificationUriComplete: started.verificationUriComplete ?? undefined,
+        userCode: started.userCode,
+        interval: started.interval,
+        expiresAt: started.expiresAt,
+      });
+
+      const schedulePoll = () => {
+        clearPollTimer();
+        pollTimerRef.current = globalThis.setTimeout(() => {
+          void poll();
+        }, pollIntervalMs);
+      };
+
+      const poll = async (): Promise<void> => {
+        if (unmountedRef.current || activeDeviceJobRef.current !== jobId) return;
+        if (Number.isFinite(expiresAtMs) && Date.now() > expiresAtMs) {
+          activeDeviceJobRef.current = null;
+          clearPollTimer();
+          void client.cancelConnectorPackageOAuthDeviceLogin(jobId).catch(() => {});
+          setDeviceLogin({
+            status: "expired",
+            profile: targetProfile,
+            error: t("settings.connectors.package.oauthDeviceExpired"),
+          });
+          return;
+        }
+        try {
+          const job = await client.getJob(jobId);
+          if (unmountedRef.current || activeDeviceJobRef.current !== jobId) return;
+          if (job.status === "completed") {
+            activeDeviceJobRef.current = null;
+            clearPollTimer();
+            try {
+              await onRefreshCredentials?.();
+            } catch {
+              // The profile is already persisted on the host; still select it.
+            }
+            if (unmountedRef.current) return;
+            setCredentialProfile(targetProfile);
+            setDeviceLogin({ status: "completed", profile: targetProfile });
+            return;
+          }
+          if (job.status === "failed") {
+            activeDeviceJobRef.current = null;
+            clearPollTimer();
+            if (job.phase === "denied") {
+              setDeviceLogin({
+                status: "denied",
+                profile: targetProfile,
+                error: job.error || t("settings.connectors.package.oauthDeviceDenied"),
+              });
+            } else if (job.phase === "expired") {
+              setDeviceLogin({
+                status: "expired",
+                profile: targetProfile,
+                error: job.error || t("settings.connectors.package.oauthDeviceExpired"),
+              });
+            } else if (job.phase === "cancelled") {
+              setDeviceLogin({
+                status: "cancelled",
+                profile: targetProfile,
+                message: job.error || t("settings.connectors.package.oauthDeviceCancelled"),
+              });
+            } else {
+              setDeviceLogin({
+                status: "failed",
+                profile: targetProfile,
+                error: job.error || job.summary || t("settings.connectors.package.oauthDeviceFailed"),
+              });
+            }
+            return;
+          }
+        } catch {
+          if (unmountedRef.current || activeDeviceJobRef.current !== jobId) return;
+          if (Number.isFinite(expiresAtMs) && Date.now() > expiresAtMs) {
+            activeDeviceJobRef.current = null;
+            clearPollTimer();
+            setDeviceLogin({
+              status: "expired",
+              profile: targetProfile,
+              error: t("settings.connectors.package.oauthDeviceExpired"),
+            });
+            return;
+          }
+        }
+        if (!unmountedRef.current && activeDeviceJobRef.current === jobId) {
+          schedulePoll();
+        }
+      };
+
+      schedulePoll();
+    } catch (error) {
+      if (unmountedRef.current) return;
+      setDeviceLogin({
+        status: "failed",
+        profile,
+        error:
+          error instanceof Error
+            ? error.message
+            : t("settings.connectors.package.oauthDeviceFailed"),
+      });
+    }
+  }
+
+  async function handleCancelDeviceLogin() {
+    clearPollTimer();
+    const jobId = activeDeviceJobRef.current;
+    activeDeviceJobRef.current = null;
+    const profile = deviceLogin.status === "waiting" ? deviceLogin.profile : newProfileId.trim();
+    if (!jobId || !client) {
+      setDeviceLogin({
+        status: "cancelled",
+        profile,
+        message: t("settings.connectors.package.oauthDeviceCancelled"),
+      });
+      return;
+    }
+    setDeviceCancelling(true);
+    try {
+      await client.cancelConnectorPackageOAuthDeviceLogin(jobId);
+    } catch {
+      // Even if the cancel request fails transiently, stop local polling and
+      // allow the user to retry cleanly without binding any profile.
+    } finally {
+      if (!unmountedRef.current) {
+        setDeviceCancelling(false);
+        setDeviceLogin({
+          status: "cancelled",
+          profile,
+          message: t("settings.connectors.package.oauthDeviceCancelled"),
+        });
+      }
+    }
+  }
+
+  function handleModalClose() {
+    if (closeBlocked) return;
+    clearPollTimer();
+    const activeJobId = activeDeviceJobRef.current;
+    activeDeviceJobRef.current = null;
+    if (activeJobId && client) {
+      void client.cancelConnectorPackageOAuthDeviceLogin(activeJobId).catch(() => {});
+    }
+    onClose();
+  }
 
   async function handleCreateCredential() {
     const profile = newProfileId.trim();
@@ -212,6 +510,7 @@ export function ConnectorPackageConfigureModal({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (deviceLoginInFlight) return;
     setFormError(undefined);
     const built = mcpPackage
       ? buildMcpPackageInstanceDefinition({
@@ -249,7 +548,7 @@ export function ConnectorPackageConfigureModal({
       aria-modal="true"
       aria-label={t("settings.connectors.package.configureTitle")}
       onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+        if (event.target === event.currentTarget && !closeBlocked) handleModalClose();
       }}
     >
       <div className="modal-card connector-modal-card">
@@ -267,8 +566,8 @@ export function ConnectorPackageConfigureModal({
             type="button"
             className="modal-close"
             aria-label={t("common.close")}
-            disabled={busy}
-            onClick={onClose}
+            disabled={closeBlocked}
+            onClick={handleModalClose}
           >
             <X size={16} aria-hidden="true" />
           </button>
@@ -523,7 +822,7 @@ export function ConnectorPackageConfigureModal({
                   <span>{t("settings.connectors.credentialProfileLabel")}</span>
                   <select
                     value={credentialProfile}
-                    disabled={busy}
+                    disabled={formBusy}
                     onChange={(event) => setCredentialProfile(event.target.value)}
                   >
                     <option value="">
@@ -538,8 +837,206 @@ export function ConnectorPackageConfigureModal({
                     ))}
                   </select>
                 </label>
-                {!mcpPackage && pkg.authType === "oauth" ? (
-                  <p className="settings-muted">{t("settings.connectors.package.oauthProfileRequired")}</p>
+                {isOAuthPackage ? (
+                  <>
+                    <p className="settings-muted">
+                      {t("settings.connectors.package.oauthProfileRequired")}
+                    </p>
+                    {deviceCapability === "checking" ? (
+                      <p className="settings-muted">
+                        {t("settings.connectors.package.oauthDeviceChecking")}
+                      </p>
+                    ) : null}
+                    {deviceCapability === "supported" ? (
+                      <div className="settings-callout settings-section-stack">
+                        <strong>{t("settings.connectors.package.oauthDeviceHeading")}</strong>
+                        <p className="settings-muted">
+                          {t("settings.connectors.package.oauthDeviceHint")}
+                        </p>
+                        {credentialError ? (
+                          <div className="settings-error-banner">{credentialError}</div>
+                        ) : null}
+                        {deviceLogin.status === "denied" ||
+                        deviceLogin.status === "expired" ||
+                        deviceLogin.status === "failed" ? (
+                          <div className="settings-error-banner" role="alert">
+                            {deviceLogin.error}
+                          </div>
+                        ) : null}
+                        {deviceLogin.status === "cancelled" ? (
+                          <p className="settings-muted" role="status">
+                            {deviceLogin.message}
+                          </p>
+                        ) : null}
+                        {deviceLogin.status === "completed" ? (
+                          <p className="settings-muted" role="status">
+                            {t("settings.connectors.package.oauthDeviceCompleted", {
+                              profile: deviceLogin.profile,
+                            })}
+                          </p>
+                        ) : null}
+
+                        <div className="connector-form-grid">
+                          <label>
+                            <span>{t("settings.connectors.package.profileIdLabel")}</span>
+                            <input
+                              type="text"
+                              value={newProfileId}
+                              disabled={formBusy}
+                              placeholder={`${pkg.id}-${pkg.authType}`}
+                              onChange={(event) => setNewProfileId(event.target.value)}
+                            />
+                          </label>
+                        </div>
+
+                        <details className="connector-disclosure">
+                          <summary>{t("settings.connectors.package.oauthDeviceAdvancedToggle")}</summary>
+                          <div className="connector-disclosure-body settings-section-stack">
+                            <div className="connector-form-grid">
+                              <label>
+                                <span>{t("settings.connectors.package.oauthDeviceScopesLabel")}</span>
+                                <input
+                                  type="text"
+                                  value={deviceScopes}
+                                  disabled={formBusy}
+                                  placeholder={t(
+                                    "settings.connectors.package.oauthDeviceScopesPlaceholder",
+                                  )}
+                                  onChange={(event) => setDeviceScopes(event.target.value)}
+                                />
+                              </label>
+                              <label>
+                                <span>
+                                  {t(
+                                    "settings.connectors.package.oauthDeviceRegistrationRedirectLabel",
+                                  )}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={deviceRegistrationRedirectUri}
+                                  disabled={formBusy}
+                                  placeholder={t(
+                                    "settings.connectors.package.oauthDeviceRegistrationRedirectPlaceholder",
+                                  )}
+                                  onChange={(event) =>
+                                    setDeviceRegistrationRedirectUri(event.target.value)
+                                  }
+                                />
+                              </label>
+                            </div>
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.oauthDeviceRegistrationRedirectHint")}
+                            </p>
+                          </div>
+                        </details>
+
+                        {deviceLogin.status === "starting" ? (
+                          <p className="settings-muted" role="status">
+                            {t("settings.connectors.package.oauthDeviceStarting")}
+                          </p>
+                        ) : null}
+
+                        {deviceLogin.status === "waiting" ? (
+                          <div className="settings-device-login-panel" role="status">
+                            <p className="settings-muted">
+                              <span>
+                                {t("settings.connectors.package.oauthDeviceVerificationUriLabel")}:{" "}
+                              </span>
+                              <code>{deviceLogin.verificationUri}</code>
+                            </p>
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.oauthDeviceUserCodeLabel")}:
+                            </p>
+                            <div className="settings-device-login-code">{deviceLogin.userCode}</div>
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.oauthDeviceWaiting")}
+                            </p>
+                            <div className="settings-inline-actions">
+                              {safeVerificationUrl(
+                                deviceLogin.verificationUriComplete || deviceLogin.verificationUri,
+                              ) ? (
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    const target = safeVerificationUrl(
+                                      deviceLogin.verificationUriComplete ||
+                                        deviceLogin.verificationUri,
+                                    );
+                                    if (target) {
+                                      window.open(target, "_blank", "noopener,noreferrer");
+                                    }
+                                  }}
+                                >
+                                  {t("settings.connectors.package.oauthDeviceOpenVerificationAction")}{" "}
+                                  <ArrowRight size={14} aria-hidden="true" />
+                                </Button>
+                              ) : null}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                onClick={() => {
+                                  if (navigator.clipboard?.writeText) {
+                                    void navigator.clipboard
+                                      .writeText(deviceLogin.userCode)
+                                      .then(() => setDeviceCodeCopied(true))
+                                      .catch(() => {});
+                                  }
+                                }}
+                              >
+                                {deviceCodeCopied ? (
+                                  <Check size={14} aria-hidden="true" />
+                                ) : (
+                                  <Copy size={14} aria-hidden="true" />
+                                )}
+                                {deviceCodeCopied
+                                  ? t("settings.connectors.package.oauthDeviceCodeCopied")
+                                  : t("settings.connectors.package.oauthDeviceCopyCodeAction")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                disabled={deviceCancelling}
+                                onClick={() => void handleCancelDeviceLogin()}
+                              >
+                                {deviceCancelling
+                                  ? t("settings.connectors.package.oauthDeviceCancelling")
+                                  : t("settings.connectors.package.oauthDeviceCancelAction")}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {deviceLogin.status === "idle" ||
+                        deviceLogin.status === "cancelled" ||
+                        deviceLogin.status === "denied" ||
+                        deviceLogin.status === "expired" ||
+                        deviceLogin.status === "failed" ? (
+                          <div className="settings-inline-actions">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              disabled={busy}
+                              onClick={() => void handleStartDeviceLogin()}
+                            >
+                              <KeyRound size={14} aria-hidden="true" />
+                              {deviceLogin.status === "idle"
+                                ? t("settings.connectors.package.oauthDeviceStartAction")
+                                : t("settings.connectors.package.oauthDeviceRetryAction")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              disabled={busy}
+                              onClick={onOpenCredentials}
+                            >
+                              {t("settings.connectors.package.openCredentialsAction")}
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </>
                 ) : (
                   <>
                     <p className="settings-muted">
@@ -616,10 +1113,10 @@ export function ConnectorPackageConfigureModal({
           </div>
 
           <div className="connector-modal-footer">
-            <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
+            <Button type="button" variant="secondary" disabled={closeBlocked} onClick={handleModalClose}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" variant="accent" disabled={busy || unsupportedAuth}>
+            <Button type="submit" variant="accent" disabled={formBusy || unsupportedAuth}>
               {saving ? t("settings.connectors.package.saving") : t("settings.connectors.package.saveAction")}
             </Button>
           </div>

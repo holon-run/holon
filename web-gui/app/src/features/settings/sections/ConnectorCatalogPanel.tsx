@@ -84,6 +84,7 @@ interface ConnectorCatalogPanelProps {
     material: string,
     options?: SetCredentialOptions,
   ) => Promise<CredentialMutationResult | undefined>;
+  onRefreshCredentialStore?: () => Promise<void>;
   onRefreshConnectors: () => Promise<void>;
   onOpenCredentials: () => void;
   onOpenConnectors?: () => void;
@@ -104,6 +105,7 @@ export function ConnectorCatalogPanel({
   credentialStore,
   packageInstances,
   onSetCredential,
+  onRefreshCredentialStore,
   onRefreshConnectors,
   onOpenCredentials,
   onOpenConnectors,
@@ -1334,12 +1336,14 @@ export function ConnectorCatalogPanel({
       {configureTarget ? (
         <ConnectorPackageConfigureModal
           key={`${configureTarget.source}/${configureTarget.id}@${configureTarget.version}`}
+          connection={connection}
           pkg={configureTarget}
           existingConnectorIds={existingConnectorIds}
           credentialStore={credentialStore}
           saving={savingInstance}
           onSave={handleSaveInstance}
           onCreateCredential={onSetCredential}
+          onRefreshCredentials={onRefreshCredentialStore}
           onOpenCredentials={onOpenCredentials}
           onClose={() => setConfigureTarget(null)}
         />

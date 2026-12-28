@@ -117,6 +117,13 @@ interface HarnessOptions {
   onImport?: (body: Record<string, unknown>) => { status?: number; body: unknown };
   onPutConnector?: (connectorId: string, body: Record<string, unknown>) => unknown;
   onGetConnector?: (connectorId: string) => unknown;
+  onOAuthDeviceCapabilities?: (url: string) => { status?: number; body: unknown };
+  onOAuthDeviceStart?: (
+    url: string,
+    body: Record<string, unknown>,
+  ) => { status?: number; body: unknown };
+  onOAuthDeviceCancel?: (jobId: string) => { status?: number; body: unknown };
+  onGetJob?: (jobId: string) => { status?: number; body: unknown };
 }
 
 async function mountPanel(options: HarnessOptions = {}) {
@@ -200,6 +207,33 @@ async function mountPanel(options: HarnessOptions = {}) {
         transport: (body as Record<string, unknown>)?.transport ?? "package",
       };
       return Response.json(response);
+    }
+    if (url.endsWith("/oauth/device") && method === "GET" && options.onOAuthDeviceCapabilities) {
+      const result = options.onOAuthDeviceCapabilities(url);
+      return Response.json(result.body, { status: result.status ?? 200 });
+    }
+    if (url.endsWith("/oauth/device/start") && method === "POST" && options.onOAuthDeviceStart) {
+      const result = options.onOAuthDeviceStart(url, (body ?? {}) as Record<string, unknown>);
+      return Response.json(result.body, { status: result.status ?? 202 });
+    }
+    if (
+      url.startsWith(`${control}/connector-packages/oauth/device/`) &&
+      url.endsWith("/cancel") &&
+      method === "POST" &&
+      options.onOAuthDeviceCancel
+    ) {
+      const jobId = decodeURIComponent(
+        url
+          .slice(`${control}/connector-packages/oauth/device/`.length)
+          .slice(0, -"/cancel".length),
+      );
+      const result = options.onOAuthDeviceCancel(jobId);
+      return Response.json(result.body, { status: result.status ?? 200 });
+    }
+    if (url.startsWith("https://runtime.example/api/jobs/") && method === "GET" && options.onGetJob) {
+      const jobId = decodeURIComponent(url.slice("https://runtime.example/api/jobs/".length));
+      const result = options.onGetJob(jobId);
+      return Response.json(result.body, { status: result.status ?? 200 });
     }
     return Response.json({ error: `unexpected fixture request: ${method} ${url}` }, { status: 404 });
   });
@@ -499,6 +533,280 @@ describe("ConnectorCatalogPanel", () => {
     const request = panel.requests.find((r) => r.method === "PUT");
     if (configured) expect(request?.body).toMatchObject({ credential_profile: "host-login" });
     else expect(request).toBeUndefined();
+  });
+
+  it("hides Device Code sign-in when server metadata does not advertise device_authorization_endpoint", async () => {
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "todoist-mcp",
+          name: "Todoist MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://ai.todoist.net/mcp",
+        }),
+      ],
+      credentialStore: {
+        profiles: [{ profile: "todoist-existing", kind: "oauth", configured: true, hasOauth: true }],
+      },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: false } }),
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).not.toContain("Sign in with OAuth Device Code");
+    expect(dialog.textContent).not.toContain("Sign in with Device Code");
+    expect(dialog.textContent).toContain("Sign in with OAuth on the Holon host");
+
+    // Existing profile selection still works.
+    await panel.select("todoist-existing", dialog);
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({
+      credential_profile: "todoist-existing",
+    });
+  });
+
+  it("completes OAuth Device Code login, binds the new profile, and registers the instance", async () => {
+    let jobPollCount = 0;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "weibo-mcp",
+          name: "Weibo MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://mcp.weibo.example/mcp",
+        }),
+      ],
+      credentialStore: {
+        profiles: [{ profile: "existing-oauth", kind: "oauth", configured: true, hasOauth: true }],
+      },
+      onOAuthDeviceCapabilities: () => ({
+        body: { supported: true, issuer: "https://auth.weibo.example" },
+      }),
+      onOAuthDeviceStart: (_url, body) => ({
+        body: {
+          ok: true,
+          login_id: "job_weibo_1",
+          profile: body.profile,
+          verification_uri: "https://auth.weibo.example/verify",
+          verification_uri_complete: "https://auth.weibo.example/verify?code=WB-9988",
+          user_code: "WB-9988",
+          interval: 0.1,
+          expires_at: "2027-12-28T12:00:00Z",
+          job: {
+            id: "job_weibo_1",
+            kind: "connector_package.oauth.device_login",
+            status: "running",
+            phase: "waiting_for_user",
+          },
+        },
+      }),
+      onGetJob: () => {
+        jobPollCount += 1;
+        if (jobPollCount === 1) {
+          return {
+            body: {
+              ok: true,
+              job: {
+                id: "job_weibo_1",
+                status: "running",
+                phase: "waiting_for_user",
+              },
+            },
+          };
+        }
+        return {
+          body: {
+            ok: true,
+            job: {
+              id: "job_weibo_1",
+              status: "completed",
+              phase: "completed",
+              result: { profile: "weibo-mcp-oauth", kind: "oauth", configured: true },
+            },
+          },
+        };
+      },
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    // Existing profile option stays available alongside Device Code login.
+    expect(dialog.textContent).toContain("existing-oauth");
+    expect(dialog.textContent).toContain("Sign in with OAuth Device Code");
+
+    await panel.click("Sign in with Device Code", dialog);
+    expect(dialog.textContent).toContain("https://auth.weibo.example/verify");
+    expect(dialog.textContent).toContain("WB-9988");
+    expect(dialog.textContent).toContain("Waiting for authorization");
+
+    for (let tick = 0; tick < 10 && !dialog.textContent?.includes("Authorized and saved OAuth profile"); tick += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("Authorized and saved OAuth profile weibo-mcp-oauth");
+
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+    expect(select.value).toBe("weibo-mcp-oauth");
+
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({
+      transport: "package",
+      id: "weibo-mcp",
+      credential_profile: "weibo-mcp-oauth",
+    });
+  });
+
+  it("allows retrying after cancel, denial, and expiration without leaving invalid profile bindings", async () => {
+    let attempt = 0;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "weibo-mcp",
+          name: "Weibo MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://mcp.weibo.example/mcp",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: true } }),
+      onOAuthDeviceStart: (_url, body) => {
+        attempt += 1;
+        return {
+          body: {
+            ok: true,
+            login_id: `job_attempt_${attempt}`,
+            profile: body.profile,
+            verification_uri: "https://auth.weibo.example/verify",
+            user_code: `CODE-${attempt}`,
+            interval: 0.1,
+            expires_at: "2027-12-28T12:00:00Z",
+            job: {
+              id: `job_attempt_${attempt}`,
+              status: "running",
+              phase: "waiting_for_user",
+            },
+          },
+        };
+      },
+      onOAuthDeviceCancel: (jobId) => ({
+        body: {
+          ok: true,
+          cancelled: true,
+          job: {
+            id: jobId,
+            status: "failed",
+            phase: "cancelled",
+            error: "OAuth device authorization was cancelled.",
+          },
+        },
+      }),
+      onGetJob: (jobId) => {
+        if (jobId === "job_attempt_1") {
+          return { body: { ok: true, job: { id: jobId, status: "running", phase: "waiting_for_user" } } };
+        }
+        if (jobId === "job_attempt_2") {
+          return {
+            body: {
+              ok: true,
+              job: {
+                id: jobId,
+                status: "failed",
+                phase: "denied",
+                error: "OAuth device authorization was denied.",
+              },
+            },
+          };
+        }
+        if (jobId === "job_attempt_3") {
+          return {
+            body: {
+              ok: true,
+              job: {
+                id: jobId,
+                status: "failed",
+                phase: "expired",
+                error: "OAuth device code expired. Start a new login to retry.",
+              },
+            },
+          };
+        }
+        return {
+          body: {
+            ok: true,
+            job: {
+              id: jobId,
+              status: "completed",
+              phase: "completed",
+              result: { profile: "weibo-mcp-oauth", kind: "oauth", configured: true },
+            },
+          },
+        };
+      },
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+
+    // 1. Cancel leaves no selected/bound profile.
+    await panel.click("Sign in with Device Code", dialog);
+    expect(dialog.textContent).toContain("CODE-1");
+    await panel.click("Cancel authorization", dialog);
+    expect(
+      panel.requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.url === `${control}/connector-packages/oauth/device/job_attempt_1/cancel`,
+      ),
+    ).toBe(true);
+    expect(dialog.textContent).toContain("OAuth Device Code authorization was cancelled");
+    expect(select.value).toBe("");
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.some((r) => r.method === "PUT")).toBe(false);
+
+    // 2. Denied leaves no selected/bound profile.
+    await panel.click("Retry Device Code sign-in", dialog);
+    for (let tick = 0; tick < 10 && !dialog.textContent?.includes("OAuth device authorization was denied."); tick += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("OAuth device authorization was denied.");
+    expect(select.value).toBe("");
+
+    // 3. Expired leaves no selected/bound profile.
+    await panel.click("Retry Device Code sign-in", dialog);
+    for (let tick = 0; tick < 10 && !dialog.textContent?.includes("OAuth device code expired"); tick += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("OAuth device code expired");
+    expect(select.value).toBe("");
+
+    // 4. Final retry succeeds and binds the profile cleanly.
+    await panel.click("Retry Device Code sign-in", dialog);
+    for (let tick = 0; tick < 10 && !dialog.textContent?.includes("Authorized and saved OAuth profile"); tick += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("Authorized and saved OAuth profile weibo-mcp-oauth");
+    expect(select.value).toBe("weibo-mcp-oauth");
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({
+      credential_profile: "weibo-mcp-oauth",
+    });
   });
 
   it("requires a bearer credential profile in a separate step before registration", async () => {

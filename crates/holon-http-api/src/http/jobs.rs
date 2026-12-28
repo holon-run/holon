@@ -29,7 +29,7 @@ impl JobRegistry {
             .insert(job.id.clone(), job);
     }
 
-    fn get(&self, id: &str) -> Option<JobSnapshot> {
+    pub(super) fn get(&self, id: &str) -> Option<JobSnapshot> {
         self.jobs
             .lock()
             .expect("job registry lock")
@@ -46,7 +46,7 @@ impl JobRegistry {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct JobSnapshot {
     pub id: String,
     pub kind: String,
@@ -63,7 +63,7 @@ pub struct JobSnapshot {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     Queued,
@@ -72,13 +72,13 @@ pub enum JobStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, JsonSchema)]
 pub struct JobProgress {
     pub current: usize,
     pub total: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct JobItem {
     pub id: String,
     pub status: JobStatus,
