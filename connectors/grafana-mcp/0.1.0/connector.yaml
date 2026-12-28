@@ -1,0 +1,36 @@
+formatVersion: 1
+id: grafana-mcp
+version: 0.1.0
+name: Grafana MCP
+summary: Read-only dashboards, datasource queries, alerting, and observability context through Grafana's official MCP server (mcp-grafana@2.10.0).
+description: README.md
+protocol: mcp
+transport: stdio
+command: uvx
+args:
+  - --from
+  - mcp-grafana==2.10.0
+  - mcp-grafana
+  - --disable-write
+  - --usage-stats=disabled
+config:
+  - name: grafanaUrl
+    type: string
+    env: GRAFANA_URL
+    required: true
+  - name: orgId
+    type: integer
+    env: GRAFANA_ORG_ID
+    required: false
+credentials:
+  - name: serviceAccountToken
+    sensitive: true
+    env: GRAFANA_SERVICE_ACCOUNT_TOKEN
+    required: true
+permissions:
+  - tools
+  - resources
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

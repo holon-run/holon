@@ -1,0 +1,24 @@
+formatVersion: 1
+id: microsandbox-mcp
+version: 0.1.0
+name: Microsandbox MCP
+summary: Local microVM sandboxes for isolated command execution, files, snapshots, volumes, and images through the Microsandbox MCP server.
+description: README.md
+protocol: mcp
+transport: stdio
+command: npx
+args:
+  - -y
+  - microsandbox-mcp@0.8.7
+config:
+  - name: hostPaths
+    type: string
+    env: MICROSANDBOX_MCP_HOST_PATHS
+    required: false
+permissions:
+  - tools
+  - resources
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio

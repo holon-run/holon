@@ -14,6 +14,8 @@
     "agentinbox-email-mcp",
     "agentinbox-gitea-mcp",
     "agentinbox-wecom-mcp",
+    "grafana-mcp",
+    "microsandbox-mcp",
     "matrix",
     "okx-mcp",
     "bybit-public",
@@ -214,6 +216,12 @@
     ],
     "todoist-mcp": [
       "productivity"
+    ],
+    "grafana-mcp": [
+      "developer-tools"
+    ],
+    "microsandbox-mcp": [
+      "developer-tools"
     ]
   }
 }
