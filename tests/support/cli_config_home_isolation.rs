@@ -102,6 +102,8 @@ fn runtime_response(home: &Path) -> (StatusCode, Value) {
         ok: true,
         config_file_path: home.join("config.json"),
         runtime_surface: RuntimeConfigSurface {
+            available_acp_harness_profiles: vec![],
+            default_acp_harness_profile: None,
             model_default: "openai@default/gpt-4o".into(),
             model_fallbacks: vec![],
             vision_default: None,

@@ -27,6 +27,52 @@ test.beforeEach(async ({ page, context }, info) => {
   } }));
 });
 
+for (const selection of ["acp", "native", "auto"] as const) {
+  test(`creation submits only ${selection} settings after editing ACP`, async ({ page }) => {
+    await page.route("**/api/control/runtime/config", (route) => route.fulfill({ json: {
+      runtime_surface: selection === "auto" ? {} : {
+        available_acp_harness_profiles: ["codex", "claude-code"],
+        default_acp_harness_profile: "codex",
+      },
+    } }));
+    const endpoint = "**/api/control/agents/driver-agent/create";
+    await page.route(endpoint, (route) => route.fulfill({ status: 400, json: { error: "test" } }));
+    await page.goto("/");
+    const dialog = await openCreate(page, "driver-agent");
+    const driver = dialog.getByRole("combobox", { name: "Execution driver" });
+    await expect(driver).toHaveValue("auto");
+    await driver.selectOption("acp");
+    const model = dialog.getByRole("textbox", { name: /ACP model/ });
+    if (selection === "auto") {
+      // Older runtimes do not advertise a profile list.
+      await dialog.getByRole("textbox", { name: "Harness profile" }).fill("codex");
+    } else {
+      const profile = dialog.getByRole("combobox", { name: "Harness profile" });
+      await expect(profile.locator("option:checked")).toHaveText("Runtime default (codex)");
+      await model.fill("previous-model");
+      await profile.selectOption("claude-code");
+      await expect(model).toHaveValue("");
+    }
+    await model.fill("  harness-model-x  ");
+    if (selection !== "acp") {
+      await driver.selectOption(selection);
+      await expect(model).toHaveCount(0);
+    }
+    const post = page.waitForRequest(endpoint);
+    await dialog.getByRole("button", { name: "Create", exact: true }).click();
+    const body = (await post).postDataJSON();
+    expect(body.template).toBe("test-template");
+    if (selection === "acp") {
+      expect(body.execution_driver).toEqual({ kind: "acp", harness_profile: "claude-code" });
+      expect(body.acp_model).toBe("harness-model-x");
+    } else {
+      expect(body).not.toHaveProperty("acp_model");
+      if (selection === "native") expect(body.execution_driver).toEqual({ kind: "native" });
+      else expect(body).not.toHaveProperty("execution_driver");
+    }
+  });
+}
+
 for (const outcome of ["ready", "degraded", "lost-job"] as const) {
   test(`202 navigates before initialization; ${outcome} remains separate from creation`, async ({ page, request }, info) => {
     const session = sessionFor(info, "creation");
@@ -203,7 +249,7 @@ test("409 is an operation error with an explicit verified existing-agent entry",
   await expect(dialog.getByRole("alert")).toContainText("HTTP 409");
   await expect(dialog).not.toContainText("/home/private");
   await expect(dialog.getByRole("textbox", { name: "Agent ID" })).toHaveValue("bootstrap-agent");
-  await expect(dialog.getByRole("combobox")).toHaveValue("test-template");
+  await expect(dialog.getByRole("combobox", { name: "Template" })).toHaveValue("test-template");
   await expect(dialog.getByRole("button", { name: "Open existing agent" })).not.toBeVisible();
   await dialog.getByRole("button", { name: "Check existing agent" }).click();
   await dialog.getByRole("button", { name: "Open existing agent" }).click();
@@ -265,7 +311,7 @@ test("500 retains form inputs and provides safe diagnostics guidance instead of 
   await expect(dialog).not.toContainText("private_internal_code");
   await expect(dialog).not.toContainText("/home/private");
   await expect(dialog.getByRole("textbox", { name: "Agent ID" })).toHaveValue("reused-agent");
-  await expect(dialog.getByRole("combobox")).toHaveValue("test-template");
+  await expect(dialog.getByRole("combobox", { name: "Template" })).toHaveValue("test-template");
 });
 
 test("300 a settled successful turn retires the creation banner", async ({ page, request }, info) => {

@@ -8,6 +8,7 @@ import {
   type AgentCreationLookup,
   type AgentCreationProgress,
   type AgentCreationResult,
+  type AgentDriverOverride,
 } from "./agent-creation";
 import { hydrateInputActivity, inputPresentation } from "./conversation-input";
 import { readPanelPreferences, writePanelPreferences, rememberPanelView } from "./panel-preferences";
@@ -517,7 +518,7 @@ export interface RuntimeStoreState {
   syncTemplateRemoteSources: () => Promise<boolean>;
   dismissTemplateDiagnostics: () => void;
   dismissTemplateError: () => void;
-  createAgentFromTemplate: (agentId: string, template: string | undefined, name?: string, initialResponseLanguage?: string) => Promise<AgentCreationResult>;
+  createAgentFromTemplate: (agentId: string, template: string | undefined, name?: string, initialResponseLanguage?: string, driver?: AgentDriverOverride) => Promise<AgentCreationResult>;
   lookupCreatedAgent: (agentId: string) => Promise<AgentCreationLookup>;
   refreshAgentCreation: (agentId: string) => Promise<void>;
   dismissAgentCreation: (agentId: string) => void;
@@ -2881,11 +2882,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  createAgentFromTemplate: async (agentId, template, name, initialResponseLanguage) => {
+  createAgentFromTemplate: async (agentId, template, name, initialResponseLanguage, driver) => {
     const request = captureAgentCreationRequest(get);
     let created;
     try {
-      created = await request.client.createAgentFromTemplate(agentId, template, name, initialResponseLanguage);
+      created = await request.client.createAgentFromTemplate(agentId, template, name, initialResponseLanguage, driver);
     } catch (error) {
       if (!isCurrentAgentCreationRequest(get, request)) return { kind: "stale" };
       if (!(error instanceof RuntimeHttpError)) return { kind: "uncertain" };

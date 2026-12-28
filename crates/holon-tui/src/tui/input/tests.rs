@@ -406,6 +406,8 @@ fn slash_help_includes_current_commands() {
 #[test]
 fn onboarding_runtime_config_status_reports_restart_and_rejection() {
     let runtime_surface = holon_client::wire::RuntimeConfigSurface {
+        available_acp_harness_profiles: vec![],
+        default_acp_harness_profile: None,
         model_default: "anthropic/claude-sonnet-4-6".into(),
         model_fallbacks: Vec::new(),
         vision_default: None,

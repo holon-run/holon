@@ -340,6 +340,11 @@ pub enum RuntimeControlAuthMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct RuntimeConfigSurface {
+    /// Supported profile IDs, not a check of local installation or authentication.
+    #[serde(default)]
+    pub available_acp_harness_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_acp_harness_profile: Option<String>,
     pub model_default: String,
     pub model_fallbacks: Vec<String>,
     pub vision_default: Option<String>,

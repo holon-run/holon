@@ -133,6 +133,13 @@ driver selection with the harness model in a sibling `acp_model` field.
 For example: `holon agent create helper --driver acp --harness-profile
 antigravity --acp-model harness-model-x`.
 
+For creation pickers, `GET /api/control/runtime/config` exposes supported
+registry names in `runtime_surface.available_acp_harness_profiles` and the
+configured `default_acp_harness_profile` when set. This is not an installation
+or authentication check. It exposes no profile launch arguments or environment.
+Selecting the runtime default omits `harness_profile`; automatic driver
+selection omits both `execution_driver` and `acp_model`.
+
 ## 2. Object And Lifecycle Mapping
 
 ### 2.1 Objects

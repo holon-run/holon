@@ -535,6 +535,8 @@ export interface RuntimeProviderDiscovery {
 }
 
 export interface RuntimeConfigSurface {
+  availableAcpHarnessProfiles?: string[];
+  defaultAcpHarnessProfile?: string;
   modelDefault: string;
   modelFallbacks: string[];
   visionDefault?: string;

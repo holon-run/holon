@@ -144,6 +144,16 @@ impl holon_client::wire::RuntimeConfigSource for AppConfig {
             .collect::<Vec<_>>();
         model_catalog.sort();
         RuntimeConfigSurface {
+            available_acp_harness_profiles: holon_acp::AcpHarnessRegistry::with_builtin_profiles()
+                .names()
+                .map(str::to_owned)
+                .collect(),
+            default_acp_harness_profile: config
+                .stored_config
+                .runtime
+                .acp
+                .default_harness_profile
+                .clone(),
             model_default: config.default_model.as_string(),
             model_fallbacks: config
                 .fallback_models

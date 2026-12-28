@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BOOTSTRAP_STEPS, bootstrapProgress, type AgentBootstrap, type AgentCreateResponse } from "./agent-creation";
+import { BOOTSTRAP_STEPS, bootstrapProgress, creationDriverFields, type AgentBootstrap, type AgentCreateResponse } from "./agent-creation";
 
 const mocks = vi.hoisted(() => ({
   create: vi.fn(), detail: vi.fn(), job: vi.fn(), refresh: vi.fn(),
@@ -56,9 +56,17 @@ afterEach(async () => {
 });
 
 describe("agent creation boundaries", () => {
+  it("leaves driver and harness defaults to the runtime", () => {
+    expect(creationDriverFields()).toStrictEqual({});
+    expect(creationDriverFields({ kind: "acp", harnessProfile: " ", model: " " }))
+      .toStrictEqual({ execution_driver: { kind: "acp" } });
+    expect(creationDriverFields({ kind: "acp", harnessProfile: " codex " }))
+      .toStrictEqual({ execution_driver: { kind: "acp", harness_profile: "codex" } });
+  });
+
   it("returns accepted before polling and preserves identity/name and catalog diagnostics", async () => {
     expect(await create()).toMatchObject({ kind: "accepted", creation: { identity } });
-    expect(mocks.create).toHaveBeenCalledWith("new-agent", "template", "Display name", undefined);
+    expect(mocks.create).toHaveBeenCalledWith("new-agent", "template", "Display name", undefined, undefined);
     expect(mocks.job).not.toHaveBeenCalled();
     expect(progress().status).toBe("initializing");
     expect(useRuntimeStore.getState().templateCatalogError).toBe("catalog-only");
@@ -70,13 +78,13 @@ describe("agent creation boundaries", () => {
   it("forwards the one-time response language hint to the client", async () => {
     expect(await useRuntimeStore.getState().createAgentFromTemplate("new-agent", "template", "Display name", "zh-CN"))
       .toMatchObject({ kind: "accepted" });
-    expect(mocks.create).toHaveBeenCalledWith("new-agent", "template", "Display name", "zh-CN");
+    expect(mocks.create).toHaveBeenCalledWith("new-agent", "template", "Display name", "zh-CN", undefined);
   });
 
   it("forwards a blank agent without a template", async () => {
     expect(await useRuntimeStore.getState().createAgentFromTemplate("new-agent", undefined, "Display name"))
       .toMatchObject({ kind: "accepted" });
-    expect(mocks.create).toHaveBeenCalledWith("new-agent", undefined, "Display name", undefined);
+    expect(mocks.create).toHaveBeenCalledWith("new-agent", undefined, "Display name", undefined, undefined);
   });
 
   it("accepts degraded receipts without throwing or suggesting another POST", async () => {

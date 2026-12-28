@@ -1,6 +1,7 @@
 import { connectionLocation } from "../runtime/connection-location";
 import { agentAvatarResources } from "../runtime/agent-avatar-resources";
-import type { AgentCreationResult } from "../runtime/agent-creation";
+import type { AgentCreationResult, AgentDriverOverride } from "../runtime/agent-creation";
+import { CreateAgentDriverFields } from "./CreateAgentDriverFields";
 import { shouldDismissAgentCreation } from "../runtime/agent-creation-dismiss";
 import { BLANK_AGENT_TEMPLATE, canSubmitCreateAgent, resolveCreateAgentTemplate } from "./create-agent-template";
 import { HeaderPendingReminder } from "./HeaderPendingReminder";
@@ -162,6 +163,10 @@ export function App() {
   const [createAgentId, setCreateAgentId] = useState("");
   const [createAgentName, setCreateAgentName] = useState("");
   const [createAgentTemplate, setCreateAgentTemplate] = useState("");
+  const [createAgentDriver, setCreateAgentDriver] = useState<AgentDriverOverride>();
+  useLayoutEffect(() => {
+    if (!showCreateAgentModal) setCreateAgentDriver(undefined);
+  }, [showCreateAgentModal]);
   const [createAgentError, setCreateAgentError] = useState<AgentCreationResult>();
   const [createAgentBusy, setCreateAgentBusy] = useState(false);
   const createAgentSubmitting = useRef(false);
@@ -1113,7 +1118,7 @@ export function App() {
     setCreateAgentBusy(true);
     setCreateAgentError(undefined);
     try {
-      const result = await createTemplateAgent(id, tmpl, createAgentName.trim() || undefined);
+      const result = await createTemplateAgent(id, tmpl, createAgentName.trim() || undefined, createAgentDriver);
       if (result.kind === "accepted") {
         setCreateAgentId("");
         setCreateAgentName("");
@@ -1158,10 +1163,10 @@ export function App() {
     }
   }
 
-  async function createTemplateAgent(agentId: string, template: string | undefined, name?: string): Promise<AgentCreationResult> {
+  async function createTemplateAgent(agentId: string, template: string | undefined, name?: string, driver?: AgentDriverOverride): Promise<AgentCreationResult> {
     // One-time hint so the new agent's first default reply follows the UI
     // language selected at creation time.
-    const result = await createAgentFromTemplate(agentId, template, name, initialResponseLanguage(languageMode));
+    const result = await createAgentFromTemplate(agentId, template, name, initialResponseLanguage(languageMode), driver);
     if (result.kind === "accepted") navigateAgent(agentId, undefined, { incarnation: result.creation.identity.incarnation });
     return result;
   }
@@ -2368,7 +2373,7 @@ export function App() {
                 <select
                   value={createAgentTemplate}
                   onChange={(e) => setCreateAgentTemplate(e.target.value)}
-                  disabled={createAgentBusy}
+                  disabled={createAgentBusy || createAgentError?.kind === "uncertain"}
                 >
                   <option value="">{t("app.chooseTemplate")}</option>
                   <option value={BLANK_AGENT_TEMPLATE}>{t("app.blankAgentTemplate")}</option>
@@ -2379,6 +2384,18 @@ export function App() {
                   ))}
                 </select>
               </label>
+              <CreateAgentDriverFields
+                driver={createAgentDriver}
+                disabled={createAgentBusy || createAgentError?.kind === "uncertain"}
+                surface={runtimeConfig.surface}
+                loading={runtimeConfigLoading}
+                onChange={(driver) => {
+                  if (driver?.kind === "acp" && createAgentDriver?.kind !== "acp" && !runtimeConfigLoading) {
+                    void refreshRuntimeConfig();
+                  }
+                  setCreateAgentDriver(driver);
+                }}
+              />
               {createAgentError ? <AgentCreationError key={`${agentCreationContext}:${createAgentId}:${createAgentError.kind}`} result={createAgentError}
                 onCheck={() => lookupCreatedAgent(createAgentId.trim())}
                 onOpen={(identity) => { setShowCreateAgentModal(false); navigateAgent(identity.agent_id, undefined, { incarnation: identity.incarnation }); }} /> : null}

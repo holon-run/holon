@@ -39431,6 +39431,14 @@
           },
           "runtime_surface": {
             "properties": {
+              "available_acp_harness_profiles": {
+                "default": [],
+                "description": "Supported profile IDs, not a check of local installation or authentication.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "available_search_provider_kinds": {
                 "default": [],
                 "items": {
@@ -39719,6 +39727,12 @@
                   "local_onnx"
                 ],
                 "type": "object"
+              },
+              "default_acp_harness_profile": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "default_tool_output_tokens": {
                 "format": "uint32",
@@ -40201,6 +40215,14 @@
           },
           "runtime_surface": {
             "properties": {
+              "available_acp_harness_profiles": {
+                "default": [],
+                "description": "Supported profile IDs, not a check of local installation or authentication.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "available_search_provider_kinds": {
                 "default": [],
                 "items": {
@@ -40489,6 +40511,12 @@
                   "local_onnx"
                 ],
                 "type": "object"
+              },
+              "default_acp_harness_profile": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "default_tool_output_tokens": {
                 "format": "uint32",
