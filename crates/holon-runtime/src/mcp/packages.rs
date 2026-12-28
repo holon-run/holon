@@ -776,6 +776,7 @@ fn auth_type(auth: &HttpConnectorAuth) -> &'static str {
     match auth {
         HttpConnectorAuth::None {} => "none",
         HttpConnectorAuth::Bearer {} => "bearer",
+        HttpConnectorAuth::OAuth {} => "oauth",
         HttpConnectorAuth::Basic {} => "basic",
         HttpConnectorAuth::Headers { .. } => "headers",
     }
@@ -809,6 +810,10 @@ impl CatalogVersionEntry {
                     .auth
                     .as_ref()
                     .ok_or_else(|| anyhow!("openapi3 package is missing auth declaration"))?;
+                ensure!(
+                    !matches!(auth, HttpConnectorAuth::OAuth {}),
+                    "openapi3 packages do not support oauth auth"
+                );
                 http_auth_templates(auth).context("invalid package auth declaration")?;
                 Ok(())
             }
@@ -889,8 +894,12 @@ impl CatalogVersionEntry {
 
 fn validate_simple_http_auth(auth: &HttpConnectorAuth) -> Result<()> {
     match auth {
-        HttpConnectorAuth::None {} | HttpConnectorAuth::Bearer {} => Ok(()),
-        _ => bail!("this connector protocol supports only 'none' or 'bearer' authentication"),
+        HttpConnectorAuth::None {} | HttpConnectorAuth::Bearer {} | HttpConnectorAuth::OAuth {} => {
+            Ok(())
+        }
+        _ => bail!(
+            "this connector protocol supports only 'none', 'bearer', or 'oauth' authentication"
+        ),
     }
 }
 
@@ -2441,6 +2450,18 @@ impl PackageLock {
             ("bearer", _) => bail!(
                 "package requires a bearer token profile without other credentials or mappings"
             ),
+            ("oauth", Some(profile))
+                if profile.kind == CredentialKind::OAuth
+                    && profile.oauth.is_some()
+                    && profile
+                        .oauth
+                        .as_ref()
+                        .and_then(|oauth| oauth.access_token.as_deref())
+                        .is_some_and(|token| !token.trim().is_empty()) =>
+            {
+                Ok(())
+            }
+            ("oauth", _) => bail!("package requires a host-managed OAuth credential profile"),
             ("basic" | "headers", Some(profile))
                 if self.is_openapi() && profile.kind == CredentialKind::ApiKey =>
             {
@@ -2545,7 +2566,9 @@ impl PackageHttpAuth {
         openapi_package_templates(auth).ok()?;
         let headers = match auth {
             HttpConnectorAuth::None {} => vec![],
-            HttpConnectorAuth::Basic {} | HttpConnectorAuth::Bearer {} => vec![PackageHttpHeader {
+            HttpConnectorAuth::Basic {}
+            | HttpConnectorAuth::Bearer {}
+            | HttpConnectorAuth::OAuth {} => vec![PackageHttpHeader {
                 name: "Authorization".into(),
                 template: if matches!(auth, HttpConnectorAuth::Basic {}) {
                     "Basic base64({{username}}:{{password}})"

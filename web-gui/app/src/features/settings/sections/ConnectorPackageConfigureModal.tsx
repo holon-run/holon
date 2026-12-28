@@ -95,7 +95,10 @@ export function ConnectorPackageConfigureModal({
   const unsupportedAuth = mcpPackage
     ? !mcpSpec
     : !isSupportedPackageAuth(pkg.authType) ||
-      (simpleAuthOnly && pkg.authType !== "none" && pkg.authType !== "bearer") ||
+      (simpleAuthOnly &&
+        pkg.authType !== "none" &&
+        pkg.authType !== "bearer" &&
+        pkg.authType !== "oauth") ||
       (pkg.authType === "headers" && !fields.length);
   const isAnonymous = mcpPackage ? !mcpHasCredentials : isAnonymousPackageAuth(pkg.authType);
   const protocolBadgeLabel =
@@ -535,73 +538,79 @@ export function ConnectorPackageConfigureModal({
                     ))}
                   </select>
                 </label>
-                <p className="settings-muted">
-                  {t(
-                    mcpPackage
-                      ? mcpRequiresCredential
-                        ? "settings.connectors.package.mcpProfileRequiredHint"
-                        : "settings.connectors.package.mcpProfileOptionalHint"
-                      : bearer
-                        ? "settings.connectors.package.bearerProfileRequired"
-                        : "settings.connectors.package.apiProfileRequired",
-                  )}
-                </p>
+                {!mcpPackage && pkg.authType === "oauth" ? (
+                  <p className="settings-muted">{t("settings.connectors.package.oauthProfileRequired")}</p>
+                ) : (
+                  <>
+                    <p className="settings-muted">
+                      {t(
+                        mcpPackage
+                          ? mcpRequiresCredential
+                            ? "settings.connectors.package.mcpProfileRequiredHint"
+                            : "settings.connectors.package.mcpProfileOptionalHint"
+                          : bearer
+                            ? "settings.connectors.package.bearerProfileRequired"
+                            : "settings.connectors.package.apiProfileRequired",
+                      )}
+                    </p>
 
-                <div className="settings-callout settings-section-stack">
-                  <strong>{t("settings.connectors.package.createProfileHeading")}</strong>
-                  {credentialError ? (
-                    <div className="settings-error-banner">{credentialError}</div>
-                  ) : null}
-                  {credentialStatus ? <p className="settings-muted">{credentialStatus}</p> : null}
-                  <div className="connector-form-grid">
-                    <label>
-                      <span>{t("settings.connectors.package.profileIdLabel")}</span>
-                      <input
-                        type="text"
-                        value={newProfileId}
-                        disabled={busy}
-                        placeholder={mcpPackage ? `${pkg.id}-cred` : `${pkg.id}-${pkg.authType}`}
-                        onChange={(event) => setNewProfileId(event.target.value)}
-                      />
-                    </label>
-                    {fields.map((key) => {
-                      const slot = mcpSlots.find((item) => item.name === key);
-                      const fieldLabel = mcpPackage && slot
-                        ? `${slot.name} → ${slot.env}`
-                        : bearer
-                          ? t("settings.connectors.package.tokenLabel")
-                          : key;
-                      return (
-                        <label key={key}>
-                          <span>{fieldLabel}</span>
+                    <div className="settings-callout settings-section-stack">
+                      <strong>{t("settings.connectors.package.createProfileHeading")}</strong>
+                      {credentialError ? (
+                        <div className="settings-error-banner">{credentialError}</div>
+                      ) : null}
+                      {credentialStatus ? <p className="settings-muted">{credentialStatus}</p> : null}
+                      <div className="connector-form-grid">
+                        <label>
+                          <span>{t("settings.connectors.package.profileIdLabel")}</span>
                           <input
-                            type="password"
-                            autoComplete="off"
-                            value={Object.hasOwn(values, key) ? values[key] : ""}
+                            type="text"
+                            value={newProfileId}
                             disabled={busy}
-                            onChange={(event) => setValues({ ...values, [key]: event.target.value })}
+                            placeholder={mcpPackage ? `${pkg.id}-cred` : `${pkg.id}-${pkg.authType}`}
+                            onChange={(event) => setNewProfileId(event.target.value)}
                           />
                         </label>
-                      );
-                    })}
-                  </div>
-                  <div className="settings-inline-actions">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      disabled={busy}
-                      onClick={() => void handleCreateCredential()}
-                    >
-                      <KeyRound size={14} aria-hidden="true" />
-                      {credentialSaving
-                        ? t("common.saving")
-                        : t("settings.connectors.package.saveProfileAction")}
-                    </Button>
-                    <Button type="button" variant="ghost" disabled={busy} onClick={onOpenCredentials}>
-                      {t("settings.connectors.package.openCredentialsAction")}
-                    </Button>
-                  </div>
-                </div>
+                        {fields.map((key) => {
+                          const slot = mcpSlots.find((item) => item.name === key);
+                          const fieldLabel = mcpPackage && slot
+                            ? `${slot.name} → ${slot.env}`
+                            : bearer
+                              ? t("settings.connectors.package.tokenLabel")
+                              : key;
+                          return (
+                            <label key={key}>
+                              <span>{fieldLabel}</span>
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                value={Object.hasOwn(values, key) ? values[key] : ""}
+                                disabled={busy}
+                                onChange={(event) => setValues({ ...values, [key]: event.target.value })}
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <div className="settings-inline-actions">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          disabled={busy}
+                          onClick={() => void handleCreateCredential()}
+                        >
+                          <KeyRound size={14} aria-hidden="true" />
+                          {credentialSaving
+                            ? t("common.saving")
+                            : t("settings.connectors.package.saveProfileAction")}
+                        </Button>
+                        <Button type="button" variant="ghost" disabled={busy} onClick={onOpenCredentials}>
+                          {t("settings.connectors.package.openCredentialsAction")}
+                        </Button>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             ) : null}
           </div>

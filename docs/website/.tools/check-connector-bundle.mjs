@@ -71,6 +71,7 @@ for (const prefix of ["", "/zh-CN"]) {
   const directory = await fetchRoute(`${prefix}/connectors/`);
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
+  assert.ok(!directoryText.includes('class="catalog-page"'), `${prefix}: no duplicate default listing below the connector directory`);
   assert.ok(directoryText.includes("data-connector-category-filters"), `${prefix}: directory page renders category filters`);
   assert.ok(directoryText.includes('data-connector-category=""'), `${prefix}: directory page includes All category filter`);
   assert.ok(directoryText.includes("connector-catalog.js"), `${prefix}: directory page loads catalog filter script`);
@@ -117,7 +118,7 @@ for (const connector of index.connectors) {
     } else if (connector.protocol === "graphql") {
       assert.ok(typeof version.baseUrl === "string" && version.baseUrl.startsWith("https://"),
         "graphql entries must declare an https baseUrl");
-      assert.ok(["none", "bearer"].includes(version.auth.type), "graphql auth must be none or bearer");
+      assert.ok(["none", "bearer", "oauth"].includes(version.auth.type), "graphql auth must be none, bearer, or oauth");
       for (const forbidden of ["apiSchema", "operations", "methods", "transport", "command", "args", "config", "credentials", "permissions"]) {
         assert.ok(!(forbidden in version), `graphql entries must not declare ${forbidden}`);
       }
@@ -128,7 +129,7 @@ for (const connector of index.connectors) {
         "jsonrpc entries must declare an https baseUrl");
       assert.ok(typeof version.apiSchema === "string" && version.apiSchema.endsWith(".json"),
         "jsonrpc entries must declare a .json apiSchema");
-      assert.ok(["none", "bearer"].includes(version.auth.type), "jsonrpc auth must be none or bearer");
+      assert.ok(["none", "bearer", "oauth"].includes(version.auth.type), "jsonrpc auth must be none, bearer, or oauth");
       assert.ok(Array.isArray(version.methods) && version.methods.length > 0
         && version.methods.every((name) => typeof name === "string" && name.length > 0),
         "jsonrpc entries must declare a non-empty methods list");
@@ -170,7 +171,7 @@ for (const connector of index.connectors) {
       } else {
         assert.ok(typeof version.baseUrl === "string" && version.baseUrl.startsWith("https://"),
           "remote mcp entries must declare an https baseUrl");
-        assert.ok(["none", "bearer"].includes(version.auth.type), "remote mcp auth must be none or bearer");
+        assert.ok(["none", "bearer", "oauth"].includes(version.auth.type), "remote mcp auth must be none, bearer, or oauth");
         assert.deepEqual(version.permissions, ["tools"],
           "remote mcp entries must declare permissions: ['tools']");
         for (const forbidden of ["command", "args", "config", "credentials", "operations", "methods", "apiSchema", "plugin"]) {

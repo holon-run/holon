@@ -3110,6 +3110,10 @@ async fn context_admission_zero_budget_keeps_source_unclaimed_without_provider_r
                 .unwrap(),
             scheduler_executor::RunLoopPoll::AuthorityBlocked
         ));
+        runtime
+            .operator_state_read_projection(10, 10)
+            .await
+            .unwrap();
     }
     let entries = runtime.storage().latest_queue_entries().unwrap();
     assert_eq!(entries.len(), 1);
@@ -23057,6 +23061,10 @@ async fn operator_interjection_preserves_unified_lifecycle_attempt() {
         .await
         .unwrap()
         .is_empty());
+    runtime
+        .operator_state_read_projection(10, 10)
+        .await
+        .unwrap();
     assert_eq!(
         runtime
             .inner

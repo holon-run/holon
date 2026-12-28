@@ -178,17 +178,19 @@ source schema.
 Format v1 and the single `schema: 1` index also support three remote protocol
 branches alongside OpenAPI 3 and MCP stdio:
 
-| Branch | Required fields (plus `auth: none \| bearer`) | Exact capabilities | Tool source |
+| Branch | Required fields (plus `auth: none \| bearer \| oauth`) | Exact capabilities | Tool source |
 | --- | --- | --- | --- |
 | Remote MCP | `protocol: mcp`, `transport: streamable_http`, `baseUrl`, `permissions: [tools]` | `mcp`, `mcp-streamable-http` | Runtime MCP handshake, `tools/list`, and `tools/call` over the locked endpoint; forbids `command`/`args`/`env`/`config`/`credentials`, local launch, and `allow_launch` |
 | GraphQL | `protocol: graphql`, `baseUrl` | `http`, `graphql` | Runtime introspection against the locked endpoint with structured variable restrictions; forbids `apiSchema` or a second discovery URL |
 | JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema: openrpc.json` | `http`, `jsonrpc` | Verified version-local self-contained OpenRPC JSON document with at least one valid method; rejects external `$ref`, path traversal, and `servers` entries whose resolved endpoint (origin and path) differs from `baseUrl`; never fetched online or fallen back |
 
 - `baseUrl` is the complete HTTPS service endpoint preserving its path.
-- First-version auth for all three branches is `none` or `bearer` only.
+- First-version auth for all three branches is `none`, `bearer`, or `oauth`.
   `none` forbids referencing a credential profile; `bearer` binds a token-only
   `bearer_token` profile on the instance (and Remote MCP preserves MCP's
-  rejection of HTTP-bound `http_binding` profiles).
+  rejection of HTTP-bound `http_binding` profiles); `oauth` binds a
+  host-managed OAuth credential profile whose access token the host refreshes
+  against the profile's `token_endpoint` before expiry.
 - A connector `id` keeps one `protocol` across all versions, and an `mcp` `id`
   also keeps one `transport` (`stdio` or `streamable_http`) across all versions.
 - Index consumers are forward-compatible: unknown future `protocol` entries or

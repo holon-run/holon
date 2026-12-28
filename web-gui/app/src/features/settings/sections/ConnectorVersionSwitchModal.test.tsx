@@ -829,13 +829,13 @@ describe("ConnectorVersionSwitchModal", () => {
     const modal = await mountModal({
       packages: [
         packageDto("1.0.0", "https://billing.example"),
-        packageDto("2.0.0", "https://billing-v2.example", "oauth"),
+        packageDto("2.0.0", "https://billing-v2.example", "apikey"),
       ],
       catalog: () =>
         catalogWith([
           { version: "1.0.0", baseUrl: "https://billing.example", authType: "bearer" },
-          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "oauth" },
-          { version: "3.0.0", baseUrl: "https://billing-v3.example", authType: "oauth" },
+          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "apikey" },
+          { version: "3.0.0", baseUrl: "https://billing-v3.example", authType: "apikey" },
         ]),
       onSwitch: (_endpoint, body) => {
         if (!body.confirm) {
@@ -848,7 +848,7 @@ describe("ConnectorVersionSwitchModal", () => {
                   from: "https://billing.example",
                   to: "https://billing-v3.example",
                 },
-                auth_change: { from: "bearer", to: "oauth" },
+                auth_change: { from: "bearer", to: "apikey" },
                 newly_covered_operations: [],
               }),
               confirmations_required: {
@@ -868,27 +868,27 @@ describe("ConnectorVersionSwitchModal", () => {
     // before any preview, with the newest version selected by default.
     expect(modal.container.textContent).toContain("Current v1.0.0");
     expect(modal.container.textContent).toContain(
-      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+      "This GUI cannot confirm a version switch involving auth type apikey during the transition",
     );
 
     // Read-only preview still works.
     await modal.click("Preview changes");
     expect(modal.container.textContent).toContain("Change preview");
-    expect(modal.container.textContent).toContain("Auth type: bearer → oauth");
+    expect(modal.container.textContent).toContain("Auth type: bearer → apikey");
 
     // Granting every required confirmation still leaves commit disabled.
     const confirmButton = modal.button("Confirm and switch");
     await modal.toggleByLabel(
       "I confirm the target address changes to https://billing-v3.example",
     );
-    await modal.toggleByLabel("I confirm the auth type changes to oauth");
+    await modal.toggleByLabel("I confirm the auth type changes to apikey");
     expect(confirmButton.disabled).toBe(true);
 
     // Selecting another unsupported target keeps the rejection after the plan
     // reset; it cannot be laundered through preview or selection changes.
     await modal.selectOption("2.0.0");
     expect(modal.container.textContent).toContain(
-      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+      "This GUI cannot confirm a version switch involving auth type apikey during the transition",
     );
     expect(modal.container.textContent).not.toContain("Change preview");
 
@@ -947,11 +947,11 @@ describe("ConnectorVersionSwitchModal", () => {
   it("rejects a same-type switch between unsupported auth versions even without an auth change", async () => {
     const modal = await mountModal({
       connector: () => connectorDetail({ credentialProfile: null }),
-      packages: [packageDto("1.0.0", "https://billing.example", "oauth")],
+      packages: [packageDto("1.0.0", "https://billing.example", "apikey")],
       catalog: () =>
         catalogWith([
-          { version: "1.0.0", baseUrl: "https://billing.example", authType: "oauth" },
-          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "oauth" },
+          { version: "1.0.0", baseUrl: "https://billing.example", authType: "apikey" },
+          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "apikey" },
         ]),
       onSwitch: (_endpoint, body) => {
         if (!body.confirm) {
@@ -978,7 +978,7 @@ describe("ConnectorVersionSwitchModal", () => {
 
     // The pinned current version already uses unsupported auth.
     expect(modal.container.textContent).toContain(
-      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+      "This GUI cannot confirm a version switch involving auth type apikey during the transition",
     );
 
     await modal.click("Preview changes");
@@ -997,12 +997,12 @@ describe("ConnectorVersionSwitchModal", () => {
     const modal = await mountModal({
       connector: () => connectorDetail({ version: "2.0.0" }),
       packages: [
-        packageDto("1.0.0", "https://billing.example", "oauth"),
+        packageDto("1.0.0", "https://billing.example", "apikey"),
         packageDto("2.0.0", "https://billing-v2.example"),
       ],
       catalog: () =>
         catalogWith([
-          { version: "1.0.0", baseUrl: "https://billing.example", authType: "oauth" },
+          { version: "1.0.0", baseUrl: "https://billing.example", authType: "apikey" },
           { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "bearer" },
         ]),
       onSwitch: (endpoint, body) => {
@@ -1018,7 +1018,7 @@ describe("ConnectorVersionSwitchModal", () => {
                   from: "https://billing-v2.example",
                   to: "https://billing.example",
                 },
-                auth_change: { from: "bearer", to: "oauth" },
+                auth_change: { from: "bearer", to: "apikey" },
                 newly_covered_operations: [],
               }),
               confirmations_required: {
@@ -1035,9 +1035,9 @@ describe("ConnectorVersionSwitchModal", () => {
     });
 
     expect(modal.container.textContent).toContain("Current v2.0.0");
-    expect(modal.container.textContent).toContain("v1.0.0 · oauth · https://billing.example");
+    expect(modal.container.textContent).toContain("v1.0.0 · apikey · https://billing.example");
     expect(modal.container.textContent).toContain(
-      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+      "This GUI cannot confirm a version switch involving auth type apikey during the transition",
     );
 
     await modal.click("Preview changes");
@@ -1045,7 +1045,7 @@ describe("ConnectorVersionSwitchModal", () => {
     await modal.toggleByLabel(
       "I confirm the target address changes to https://billing.example",
     );
-    await modal.toggleByLabel("I confirm the auth type changes to oauth");
+    await modal.toggleByLabel("I confirm the auth type changes to apikey");
     expect(confirmButton.disabled).toBe(true);
 
     expect(modal.switchRequests()).toHaveLength(1);

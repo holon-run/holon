@@ -209,6 +209,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "okx-mcp",
                             "playwright-mcp",
                             "slack",
+                            "todoist-mcp",
                             "upbit-public",
             ],
         )
@@ -1062,6 +1063,13 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
 
         write(target, REMOTE_MCP_MANIFEST.replace("  - mcp-streamable-http\n", ""))
         self.assert_rejected(catalog, "must require exactly the capabilities")
+
+    def test_accepts_remote_mcp_oauth_auth(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        target = catalog / "demo-remote-mcp/1.0.0/connector.yaml"
+        write(target, REMOTE_MCP_MANIFEST.replace("type: bearer", "type: oauth"))
+        connectors = VALIDATOR["validate_catalog"](catalog)
+        self.assertIn("demo-remote-mcp", connectors)
 
     def test_rejects_same_id_mcp_transport_switch(self) -> None:
         catalog = self.make_five_protocol_catalog()

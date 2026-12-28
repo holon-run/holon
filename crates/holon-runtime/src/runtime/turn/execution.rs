@@ -2824,7 +2824,7 @@ impl RuntimeHandle {
                     if text.len() > budget.bytes
                         || crate::context::estimate_text_tokens(&text) > budget.tokens
                     {
-                        self.inner.storage.append_event(&AuditEvent::legacy(
+                        guard.append_observation_audit_event(AuditEvent::legacy(
                             "input_context_admission_rejected",
                             serde_json::json!({
                                 "agent_id": message.agent_id,
@@ -2833,7 +2833,7 @@ impl RuntimeHandle {
                                 "reason": "complete_operator_interjection_over_budget",
                                 "action": "leave queued; split input or explicitly adjust context budget",
                             }),
-                        ))?;
+                        )).await?;
                         break 'outer;
                     }
                     let turn_id = expected_state

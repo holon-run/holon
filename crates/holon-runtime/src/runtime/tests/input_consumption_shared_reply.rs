@@ -30,6 +30,72 @@ fn current_source_context(request: &ProviderTurnRequest) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn oversized_routed_reply_keeps_original_and_unblocks_next_input() {
+    let provider = Arc::new(SharedReplyProvider::default());
+    let harness = LifecycleHarness::with_provider(provider.clone());
+    let runtime = harness.runtime();
+    let sender = "shared-reply-peer";
+    let mut request = prepare_shared_message(sender, "default", "request", "report results");
+    record_accepted_outbound(runtime, &mut request.record);
+    let mut caller = prepare_shared_message("default", sender, "peer", "")
+        .record
+        .caller;
+    caller.inherited_routing_context = request.message.routing_context;
+    for (key, body) in [
+        ("large", format!("instruction-start {}", "字".repeat(11000))),
+        ("normal", "ordinary-reply-marker".into()),
+    ] {
+        let prepared = AgentMessageDeliveryService::prepare(
+            AgentMessageSendRequest {
+                target_agent_id: "default".into(),
+                content: MessageBody::Text { text: body.clone() },
+                client_idempotency_key: key.into(),
+                correlation_id: None,
+                causation_id: None,
+                requested_priority: None,
+                forward: false,
+                reply_context_id: None,
+            },
+            caller.clone(),
+        )
+        .unwrap();
+        let original = deliver_shared_reply(runtime, None, prepared).await;
+        let batch = process_next(runtime).await.expect("admit queued reply");
+        assert_eq!(batch.input_ids, [original.id.clone()]);
+        let requests = provider.requests.lock().await;
+        let context = current_source_context(requests.last().unwrap());
+        assert!(context.contains(&request.message.id));
+        if key == "large" {
+            assert!(context.contains(&format!("MemoryGet(message:{})", original.id)));
+            assert!(!context.contains("instruction-start"));
+        } else {
+            assert!(context.contains(&body));
+        }
+        drop(requests);
+        assert_eq!(
+            runtime
+                .storage()
+                .read_message_by_id(&original.id)
+                .unwrap()
+                .unwrap()
+                .body,
+            MessageBody::Text { text: body }
+        );
+        runtime
+            .operator_state_read_projection(10, 10)
+            .await
+            .unwrap();
+    }
+    assert_eq!(provider.requests.lock().await.len(), 2);
+    assert!(!runtime
+        .storage()
+        .read_recent_events(128)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "input_context_admission_rejected"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn p1_shared_reply_exact_wait_is_reserved_before_same_owner_overflow() {
     let provider = Arc::new(SharedReplyProvider::default());
     let harness = LifecycleHarness::with_provider(provider);
@@ -1844,16 +1910,7 @@ async fn live_shared_waiter(
         &format!("{id}-request"),
         "observe shared live reply",
     );
-    request.record.outcome = crate::types::AgentMessageDeliveryOutcome::Accepted;
-    request.record.state = crate::types::AgentMessageDeliveryState::Queued;
-    request.record.accepted_at = Some(runtime.now());
-    let boundary = runtime
-        .runtime_db()
-        .transaction(|tx| {
-            crate::runtime_db::agent_message_delivery::insert_delivery_tx(tx, &request.record)?;
-            Ok(tx.last_insert_rowid())
-        })
-        .unwrap();
+    let boundary = record_accepted_outbound(runtime, &mut request.record);
     waiter_in_turn(
         runtime,
         owner,
@@ -1862,6 +1919,22 @@ async fn live_shared_waiter(
         Some((request.record.delivery_id, boundary)),
     )
     .await
+}
+
+fn record_accepted_outbound(
+    runtime: &RuntimeHandle,
+    record: &mut crate::types::AgentMessageDeliveryRecord,
+) -> i64 {
+    record.outcome = crate::types::AgentMessageDeliveryOutcome::Accepted;
+    record.state = crate::types::AgentMessageDeliveryState::Queued;
+    record.accepted_at = Some(runtime.now());
+    runtime
+        .runtime_db()
+        .transaction(|tx| {
+            crate::runtime_db::agent_message_delivery::insert_delivery_tx(tx, record)?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap()
 }
 
 struct LiveSharedReplyProvider {

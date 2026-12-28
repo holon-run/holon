@@ -125,6 +125,11 @@ export function documentationLayout(navigation) {
       const source = page.sourcePath.replace(/^\/?(?:zh-CN\/)?/, "");
       const zh = page.locale === "zh-CN";
 
+      // The searchable connector directory already links to every detail page.
+      if (source === "connectors/README.md") {
+        return next({ ...page, listingEntries: [] });
+      }
+
       // Dedicated reading shell for individual Blog articles (not /blog/ index).
       if (page.kind === "page" && /^blog\/(?!README\.md)[^/]+\.md$/i.test(source)) {
         const items = extractTocItems(page.bodyHtml);

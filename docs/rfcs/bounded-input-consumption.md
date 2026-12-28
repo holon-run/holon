@@ -97,6 +97,14 @@ recoverable original content and complete identity/routing metadata. Without a
 recoverable original reference, reject admission rather than silently consume
 truncated content.
 
+For a runtime-routed agent reply carrying runtime instruction authority, the
+bounded fallback is reference-only (zero body characters). Retain the complete
+route, content version and `MemoryGet` reference, never a partial executable
+instruction. Prefer the full body when it fits. This does not make operator
+input, new agent requests, or runtime recovery guidance previewable. Admission
+rejections keep the source queued and publish their audit through the same
+mutation owner as the observed State.
+
 ## Persistence and per-input settlement
 
 Reuse canonical queue transitions, execution authority, turn input identities,
