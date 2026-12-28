@@ -233,7 +233,7 @@ def render_home(catalog, locale):
         )
     all_label = f'查看全部 {len(catalog["templates"])} 个模板' if zh else f'Explore all {len(catalog["templates"])} templates'
     how = "如何使用模板" if zh else "How to use templates"
-    connectors_label = "浏览 40+ 服务连接器" if zh else "Browse 40+ service connectors"
+    connectors_label = "浏览服务连接器" if zh else "Browse service connectors"
     return (
         f'<section class="home-templates" aria-labelledby="agent-templates">\n'
         '<div class="template-section-heading">'
