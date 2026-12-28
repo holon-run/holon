@@ -149,8 +149,10 @@ For all package commands and confirmation flags, see
     `io.modelcontextprotocol/events` extension.
   - On-demand tool calls require standard MCP tools (`tools/list` and
     `tools/call`).
-- If the server requires authentication, create a credential profile in
-  `$HOLON_HOME/credentials.json` first:
+- If the server requires authentication, configure a credential profile in
+  `$HOLON_HOME/credentials.json` before registering the instance. The Web GUI
+  can also create an OAuth profile during `oauth` package configuration when
+  Device Code is supported:
   - **Bearer token (simplest path):** read the token from stdin and press
     `Ctrl+D`:
 
@@ -197,6 +199,13 @@ For all package commands and confirmation flags, see
       --session-id <SESSION_ID> \
       --authorization-response '<CALLBACK_URL>'
     ```
+
+  - **Remote MCP OAuth in the Web GUI:** when you add an `oauth` connector
+    package, including a Remote MCP package, from the Web GUI catalog, the
+    configuration dialog can create and select the OAuth profile through
+    Device Code if the server advertises `device_authorization_endpoint`. You
+    can still select an existing host OAuth profile, or create one with the CLI
+    commands above when the provider does not support Device Code.
 
   - **Manage OAuth credentials:** force a refresh when a refresh token is
     stored with `holon config credentials oauth refresh <PROFILE>`, or remove

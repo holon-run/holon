@@ -39,6 +39,7 @@ order: 10
 以下两种 Web GUI 方式效果等价，任选其一即可：
 
 - **在 `/templates` 页面创建**：选中已安装的 `code-reviewer` 条目，点击 **Create Agent**，填入空闲 ID `reviewer-demo`（若多个来源存在同名模板，本地安装选择器可能会带后缀）。
+  对话框还提供**执行驱动**选项：保留**自动（沿用模板，未指定时使用 Native）**会跟随模板的驱动设置，模板未指定时使用 Native；选择 **Native** 会强制使用 Holon 的 native 驱动；选择 **ACP** 则可选择执行环境（Harness Profile）与可选的 ACP 模型 ID。详见[使用 Web GUI](use-web-gui.md)。只有在对应执行环境已安装并认证后才应选择 ACP。
 - **通过主 Agent 对话创建**：直接向 `main` 发送指令：
 
   > “请基于 `code-reviewer` 模板创建一个名为 `reviewer-demo` 的新 Agent。不要改动现有 Agent，也先不要挂载代码仓库。”

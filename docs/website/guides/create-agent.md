@@ -55,6 +55,12 @@ Choose one of these equivalent Web GUI paths:
   **Create Agent**, and enter an unused ID such as `reviewer-demo`. Note that
   if two sources define the same template name, the local install selector may
   include a suffix.
+  The same dialog also has an **Execution driver** selector. Leave it on
+  **Automatic (template or Native)** to follow the template and fall back to
+  Native when no driver is set, choose **Native** to force Holon's native
+  driver, or choose **ACP** to select a harness profile and an optional ACP
+  model ID. See [Use the Web GUI](use-web-gui.md) for details. Only select ACP
+  when the harness is installed and authenticated.
 - **In conversation with your primary agent**: Ask `main` to create the new
   instance:
 

@@ -64,7 +64,7 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 - 一个可通过 `streamable_http`（`http://` 或 `https://` 端点）或 `stdio`（本地可执行程序）访问的 MCP 服务器。
   - 事件订阅要求服务器声明 `io.modelcontextprotocol/events` 扩展。
   - 按需工具调用要求服务器提供标准 MCP 工具接口（`tools/list` 和 `tools/call`）。
-- 如果服务器需要认证，先在 `$HOLON_HOME/credentials.json` 中创建凭据 profile：
+- 如果服务器需要认证，请在注册实例前准备好 `$HOLON_HOME/credentials.json` 中的凭据 profile；当服务商支持 Device Code 时，Web GUI 也能在配置 `oauth` 包时创建 OAuth 凭据配置：
   - **Bearer token（最简单）：** 从标准输入读取 token，按 `Ctrl+D` 结束：
 
     ```bash
@@ -95,6 +95,12 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
       --session-id <SESSION_ID> \
       --authorization-response '<CALLBACK_URL>'
     ```
+
+  - **在 Web GUI 中使用 Remote MCP OAuth：** 从 Web GUI 连接器目录添加
+    `oauth` 连接器包（包括 Remote MCP 包）时，如果服务器声明
+    `device_authorization_endpoint`，配置对话框可以直接通过 Device Code
+    创建并选中 OAuth 凭据配置。已有宿主 OAuth 凭据配置仍可选择；服务商不支持
+    Device Code 时，请使用上面的 CLI 命令创建凭据配置。
 
   - **管理 OAuth 凭据：** 存有 refresh token 时，可以用 `holon config credentials oauth refresh <PROFILE>` 强制刷新；用 `holon config credentials oauth logout <PROFILE>` 删除本地 profile 与待完成的登录会话（不会在提供方撤销授权）。
 
