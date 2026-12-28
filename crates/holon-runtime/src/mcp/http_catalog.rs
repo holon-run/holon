@@ -400,6 +400,7 @@ async fn checked_openrpc_document(
         .await
         .map_err(|_| McpError::Protocol {
             json_rpc_code: None,
+            message: None,
         })?;
     validate_openrpc_snapshot_origin(endpoint, &schema)?;
     Ok(schema)
@@ -441,6 +442,7 @@ async fn checked_openapi_document(
         .await
         .map_err(|_| McpError::Protocol {
             json_rpc_code: None,
+            message: None,
         })?;
     validate_openapi_origin(endpoint, &document)?;
     Ok(document)
@@ -698,6 +700,7 @@ fn classify_error(error: ClientError) -> McpError {
         ClientError::Timeout => McpError::Timeout,
         _ => McpError::Protocol {
             json_rpc_code: None,
+            message: None,
         },
     }
 }

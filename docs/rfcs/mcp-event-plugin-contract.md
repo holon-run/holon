@@ -1253,6 +1253,10 @@ values: `"host"`, `"stream"`, `"subscription"`, `"protocol"`.
   and never carries the raw message, credentials, or other unvalidated
   `error.data` fields. Masking is best effort and cannot recognise unmarked
   secrets.
+- The same diagnostic applies when the `events/stream` request is rejected
+  before the stream becomes active: the termination of the still-opening
+  binding records the sanitized snippet under the same rules, so an upstream
+  open-phase rejection is not reduced to a code-only summary.
 - `CURSOR_EXPIRED` on a verified `exclusive` `standard_push`/`live_only` stream
   is the only case where Holon automatically replaces rejected cursor progress.
   Either the stream open or an in-progress stream terminating with an explicit
