@@ -248,7 +248,12 @@ async fn cli_offline_commands_and_migration_stay_in_home() {
     let before = fs::read(&config).unwrap();
     let state = home.path().join("state");
     let db_path = state.join("runtime.sqlite");
-    drop(RuntimeDb::open_for_cli(&db_path, state.join("runtime.lock")).unwrap());
+    let db = RuntimeDb::open_for_cli(&db_path, state.join("runtime.lock")).unwrap();
+    // Checkpoint fixture creation before taking the byte snapshot. The writer can
+    // finish closing after RuntimeDb is dropped.
+    let checkpoint = db.run_wal_checkpoint_pass().unwrap();
+    assert!(!checkpoint.busy);
+    drop(db);
     let db_before = fs::read(&db_path).unwrap();
     let maintenance = RuntimeDbLock::try_lock(state.join("runtime-maintenance.lock")).unwrap();
     let (report, _) = success(cli(home.path(), MIGRATE, None, None).await);
