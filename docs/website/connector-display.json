@@ -161,6 +161,15 @@
         "summary": "通过官方 GoldRush MCP 服务查询多链钱包余额、转账记录与代币元数据。"
       }
     },
+    "grafana-mcp": {
+      "zh-CN": {
+        "summary": "通过 Grafana 官方 MCP 服务以只读方式查询仪表盘、数据源、PromQL/LogQL 指标日志与告警状态。",
+        "note": "默认以 --disable-write 只读模式运行并关闭匿名统计；需配置 Grafana URL 与只读 Service Account Token。"
+      },
+      "en": {
+        "note": "Runs read-only with --disable-write and opts out of anonymous usage statistics; requires a Grafana URL and a service account token."
+      }
+    },
     "helius": {
       "zh-CN": {
         "summary": "通过 X-Api-Key 请求头读取 Helius 提供的 Solana 钱包身份、余额、历史交易与转账数据。"
@@ -194,6 +203,15 @@
     "mempool-space": {
       "zh-CN": {
         "summary": "mempool.space 比特币公共接口，免认证查询内存池状态、手续费估算、地址交易与闪电网络数据。"
+      }
+    },
+    "microsandbox-mcp": {
+      "zh-CN": {
+        "summary": "通过 Microsandbox MCP 服务在本地 microVM 沙箱中隔离执行命令、管理文件、快照、卷与镜像。",
+        "note": "仅本地运行：需要主机具备 KVM 或 Apple Silicon 以及 msb/libkrunfw 运行时；主机路径访问保持 allowlist 策略。"
+      },
+      "en": {
+        "note": "Local-only runtime: requires KVM (Linux) or Apple Silicon plus the msb/libkrunfw runtime; host path access stays allowlisted."
       }
     },
     "moralis": {
