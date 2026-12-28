@@ -6,9 +6,10 @@ the real generator and catalog validator are loaded without invoking their CLIs.
 """
 
 import hashlib
-import shutil
 import importlib.util
 import json
+import re
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -879,6 +880,70 @@ requires:
             self.assertIn(f'data-connector-category="all" aria-pressed="false">{literal_label}', directory)
             self.assertIn('data-connector-id="billing" data-branch="openapi3" data-connector-categories="all"', directory)
             self.assertIn('data-connector-id="demo-mcp" data-branch="mcp:stdio" data-connector-categories=""', directory)
+
+    def test_preferred_category_order_descending_versions_and_display_overrides(self):
+        real_repo = SCRIPT.parents[3]
+        out = self.root / "display-check-content"
+        out.mkdir()
+        BUILDER.build(real_repo, out, SHA)
+
+        zh_dir = (out / "zh-CN/connectors/README.md").read_text(encoding="utf-8")
+        en_dir = (out / "connectors/README.md").read_text(encoding="utf-8")
+        # Engineering & collaboration categories appear ahead of finance & blockchain pills.
+        self.assertLess(
+            zh_dir.index('data-connector-category="developer-tools"'),
+            zh_dir.index('data-connector-category="finance"'),
+        )
+        self.assertLess(
+            en_dir.index('data-connector-category="communication"'),
+            en_dir.index('data-connector-category="blockchain"'),
+        )
+        # Event-wake quick filter and localized Chinese summary appear on zh-CN directory.
+        self.assertIn("data-connector-events-only", zh_dir)
+        self.assertIn("支持事件唤醒", zh_dir)
+        self.assertIn("官方 GitHub MCP 连接器", zh_dir)
+
+        # Multi-version detail page renders newest version (0.3.0) open ahead of collapsed 0.2.0.
+        gh_detail = (out / "zh-CN/connectors/agentinbox-github-mcp/README.md").read_text(encoding="utf-8")
+        self.assertLess(gh_detail.index("0.3.0"), gh_detail.index("历史版本 0.2.0"))
+        self.assertIn("holon config connector install agentinbox-github-mcp --version 0.3.0", gh_detail)
+
+        # Stateful browser MCP detail includes recommended --idle-ttl-secs 300 flag.
+        pw_detail = (out / "zh-CN/connectors/playwright-mcp/README.md").read_text(encoding="utf-8")
+        self.assertIn("--idle-ttl-secs 300", pw_detail)
+
+        # Packages with required slots (e.g. Telegram botToken, Feishu config + credentials)
+        # separate registration from launch approval/sync in both locales, warn against reusing
+        # an existing instance ID, and require binding credentials/config before approve-launch.
+        for prefix, overwrite_word in (("", "overwrites"), ("zh-CN/", "覆盖")):
+            tg_detail = (out / f"{prefix}connectors/agentinbox-telegram-mcp/README.md").read_text(encoding="utf-8")
+            blocks = re.findall(r"<pre><code>([\s\S]*?)</code></pre>", tg_detail)
+            self.assertEqual(len(blocks), 2, f"{prefix}telegram detail must split registration and launch blocks")
+            register_block, launch_block = blocks
+            self.assertIn("holon config connector install agentinbox-telegram-mcp --version 0.3.0", register_block)
+            self.assertIn("holon config connector add &lt;CONNECTOR_ID&gt;", register_block)
+            self.assertIn("--credential &lt;CREDENTIAL_PROFILE&gt;", register_block)
+            self.assertNotIn("approve-launch", register_block)
+            self.assertNotIn("connector sync", register_block)
+            self.assertIn("holon config connector show &lt;CONNECTOR_ID&gt;", launch_block)
+            self.assertIn("holon config connector approve-launch &lt;CONNECTOR_ID&gt;", launch_block)
+            self.assertIn("holon config connector sync &lt;CONNECTOR_ID&gt;", launch_block)
+            self.assertLess(
+                launch_block.index("connector show"),
+                launch_block.index("approve-launch"),
+            )
+            self.assertLess(
+                launch_block.index("approve-launch"),
+                launch_block.index("connector sync"),
+            )
+            install_section = tg_detail.split('<section class="connector-install-box">', 1)[1].split("</section>", 1)[0]
+            self.assertIn("<code>botToken</code>", install_section)
+            self.assertIn(overwrite_word, install_section)
+
+            feishu_detail = (out / f"{prefix}connectors/agentinbox-feishu-mcp/README.md").read_text(encoding="utf-8")
+            feishu_register = re.findall(r"<pre><code>([\s\S]*?)</code></pre>", feishu_detail)[0]
+            self.assertIn("--config feishuApiBase=&lt;FEISHU_API_BASE&gt;", feishu_register)
+            self.assertIn("--credential &lt;CREDENTIAL_PROFILE&gt;", feishu_register)
 
 
 if __name__ == "__main__":

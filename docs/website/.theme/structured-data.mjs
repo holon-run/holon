@@ -85,6 +85,14 @@ export function structuredDataLayout(navigation) {
         output = output.replace(/<meta property="og:type" content="[^"]*">/, '<meta property="og:type" content="article">');
       }
 
+      // Keep brand logo inside the active locale instead of dropping zh-CN readers to root "/".
+      if (zh) {
+        output = output.replace(
+          '<p class="site-header__title"><a href="/">',
+          '<p class="site-header__title"><a href="/zh-CN/">',
+        );
+      }
+
       // Add GitHub repository icon in top header actions.
       const githubLabel = zh ? "在 GitHub 查看源码" : "View Holon on GitHub";
       const githubButton = `<a class="site-header__github" href="${GITHUB_REPO}" aria-label="${githubLabel}" title="GitHub">${GITHUB_ICON_SVG}</a>`;
@@ -95,6 +103,7 @@ export function structuredDataLayout(navigation) {
 
       // Rewrite or remove footer edit links on generated pages so they never 404 on GitHub.
       const templateDetailMatch = source.match(/^templates\/([^/]+)\/README\.md$/);
+      const connectorDetailMatch = source.match(/^connectors\/([^/]+)\/README\.md$/);
       if (templateDetailMatch) {
         const templateId = templateDetailMatch[1];
         const contractHref = `${GITHUB_REPO}/blob/main/agent_templates/${encodeURIComponent(templateId)}/AGENTS.md`;
@@ -103,7 +112,19 @@ export function structuredDataLayout(navigation) {
           /<a class="site-footer__edit-link" href="[^"]*">[\s\S]*?<\/a>/,
           `<a class="site-footer__edit-link" href="${contractHref}">${contractLabel}</a>`,
         );
-      } else if (source === "templates/README.md" || source === "reference/models.md") {
+      } else if (connectorDetailMatch) {
+        const connectorId = connectorDetailMatch[1];
+        const packageHref = `${GITHUB_REPO}/tree/main/connectors/${encodeURIComponent(connectorId)}`;
+        const packageLabel = zh ? "查看连接器包源码" : "View connector package";
+        output = output.replace(
+          /<a class="site-footer__edit-link" href="[^"]*">[\s\S]*?<\/a>/,
+          `<a class="site-footer__edit-link" href="${packageHref}">${packageLabel}</a>`,
+        );
+      } else if (
+        source === "templates/README.md"
+        || source === "connectors/README.md"
+        || source === "reference/models.md"
+      ) {
         output = output.replace(/<a class="site-footer__edit-link" href="[^"]*">[\s\S]*?<\/a>/, "");
       }
 

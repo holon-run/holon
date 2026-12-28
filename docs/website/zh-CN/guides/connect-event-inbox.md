@@ -1,7 +1,7 @@
 ---
-title: "用 Agent Inbox 统一收口外部通知与异步事件"
-summary: 通过 AgentInbox 统一订阅 GitHub、邮件与飞书等多源外部通知，以低噪 wake_hint 唤醒 Agent，在 AGENTS.md 权限边界内分批拉取、去重审阅并清理临时订阅。
-order: 105
+title: "用外部 Agent Inbox 服务收口通知与异步事件（旧版）"
+summary: 针对外部 @holon-run/agentinbox 服务的旧版集成说明；新配置请优先使用 Holon 内置 Inbox 与已绑定的 MCP 事件连接器。
+order: 125
 ---
 
 # 用 Agent Inbox 统一收口外部通知与异步事件

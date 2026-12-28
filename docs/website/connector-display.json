@@ -1,0 +1,250 @@
+{
+  "schema": 1,
+  "connectors": {
+    "agentinbox-email-mcp": {
+      "supportsEvents": true,
+      "zh-CN": {
+        "summary": "官方只读 IMAP 邮件 MCP 连接器，支持新邮件事件唤醒、邮件正文读取与附件安全检查（@holon-run/agentinbox-plugin-email）。",
+        "note": "支持 MCP Events 事件流：绑定到 Agent 后可通过内置 Inbox 订阅新邮件通知并按需唤醒，无需暴露邮箱凭据。"
+      },
+      "en": {
+        "note": "Supports MCP Events: bind this connector to wake agents through Holon's built-in Inbox when matching emails arrive, while keeping credentials in the host store."
+      }
+    },
+    "agentinbox-feishu-mcp": {
+      "supportsEvents": true,
+      "zh-CN": {
+        "summary": "官方飞书 / Lark MCP 连接器，支持机器人 @提及与群聊消息事件唤醒，以及消息回复与附件读取工具（@holon-run/agentinbox-plugin-feishu）。",
+        "note": "支持 MCP Events 事件流：可将飞书机器人提及与会话消息接入内置 Inbox，实现低噪合并唤醒与受控回复。"
+      },
+      "en": {
+        "note": "Supports MCP Events: stream Feishu or Lark bot mentions and chat updates into Holon's built-in Inbox for coalesced wakes and scoped replies."
+      }
+    },
+    "agentinbox-gitea-mcp": {
+      "supportsEvents": true,
+      "zh-CN": {
+        "summary": "官方 Gitea MCP 连接器，支持自托管仓库 PR 动态与检查状态事件、PR 读取与评论工具，以及只读 PR 跟踪模板（@holon-run/agentinbox-plugin-gitea）。",
+        "note": "支持 MCP Events 与 PR 跟踪聚合模板：默认关闭写评论工具，需显式开启 giteaAllowComments 才允许发表评论。"
+      },
+      "en": {
+        "note": "Supports MCP Events and PR follow templates: comment write tools stay disabled by default unless giteaAllowComments is explicitly enabled."
+      }
+    },
+    "agentinbox-github-mcp": {
+      "supportsEvents": true,
+      "zh-CN": {
+        "summary": "官方 GitHub MCP 连接器，支持仓库、PR 与 CI 状态事件流、评审与评论回复工具，以及只读 PR 持续跟进模板（@holon-run/agentinbox-plugin-github）。",
+        "note": "支持 MCP Events 与 PR 跟进模板：可将同一 PR 的评审意见与多路 CI 状态在内置 Inbox 中聚合降噪后按需唤醒 Agent。"
+      },
+      "en": {
+        "note": "Supports MCP Events and PR follow templates: aggregate pull request reviews and CI check runs in Holon's built-in Inbox before waking an agent."
+      }
+    },
+    "agentinbox-telegram-mcp": {
+      "supportsEvents": true,
+      "zh-CN": {
+        "summary": "官方 Telegram Bot MCP 连接器，支持机器人私聊与群组消息事件接入，以及消息与文件回复工具（@holon-run/agentinbox-plugin-telegram）。",
+        "note": "支持 MCP Events 事件流：绑定后可将 Telegram 机器人收到的消息写入内置 Inbox 按需唤醒 Agent。"
+      },
+      "en": {
+        "note": "Supports MCP Events: deliver incoming Telegram bot updates into Holon's built-in Inbox to wake bound agents on demand."
+      }
+    },
+    "agentinbox-wecom-mcp": {
+      "supportsEvents": true,
+      "zh-CN": {
+        "summary": "官方企业微信智能机器人 MCP 连接器，支持实时机器人消息事件、流式回复与主动消息推送（@holon-run/agentinbox-plugin-wecom）。",
+        "note": "支持 MCP Events 事件流：企业微信办公网关工具默认关闭，仅在显式配置 wecomGatewayTools 时按需启用。"
+      },
+      "en": {
+        "note": "Supports MCP Events: WeCom office gateway tools remain disabled until explicitly granted through wecomGatewayTools."
+      }
+    },
+    "billing": {
+      "zh-CN": {
+        "summary": "用于演示连接器打包规范与版本升级契约的示例账单 OpenAPI 服务（含 Bearer 认证与发票读写操作）。"
+      }
+    },
+    "bitget-public": {
+      "zh-CN": {
+        "summary": "Bitget v2 公共现货行情接口，免认证读取交易对报价、深度与成交数据。"
+      }
+    },
+    "blockscout": {
+      "zh-CN": {
+        "summary": "Blockscout 以太坊主网公共区块浏览器接口，免认证查询地址、代币、交易与区块数据。"
+      }
+    },
+    "bybit-public": {
+      "zh-CN": {
+        "summary": "Bybit v5 公共市场行情接口，免认证读取现货与衍生品公开行情数据。"
+      }
+    },
+    "chainbase": {
+      "zh-CN": {
+        "summary": "通过 X-API-KEY 请求头调用 Chainbase 多链账户余额、代币持仓与交易查询接口。"
+      }
+    },
+    "chrome-devtools-mcp": {
+      "recommendedIdleTtlSecs": 300,
+      "zh-CN": {
+        "summary": "通过 Chrome DevTools MCP 运行隔离的无头 Chrome 页面检查、网络抓包与性能诊断。",
+        "note": "有状态浏览器会话提示：注册连接器时建议配置 --idle-ttl-secs 300，使同一浏览器页面在连续多次工具调用之间保持存活，避免每次调用后被回收重置为 about:blank。"
+      },
+      "en": {
+        "note": "Stateful browser session tip: pass --idle-ttl-secs 300 when registering this connector so the headless Chrome tab stays alive across sequential tool calls instead of resetting to about:blank."
+      }
+    },
+    "coinapi": {
+      "zh-CN": {
+        "summary": "通过 X-CoinAPI-Key 请求头读取 CoinAPI 汇率、实时报价、K 线（OHLCV）、成交与订单簿数据。"
+      }
+    },
+    "coingecko": {
+      "zh-CN": {
+        "summary": "使用 Demo API Key 请求头查询 CoinGecko 币种价格、市值榜单、热门趋势与链上流动性池数据。"
+      }
+    },
+    "context7-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Context7 MCP 服务检索最新第三方库与框架文档及配套代码示例。"
+      }
+    },
+    "crypto-com-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Crypto.com 远程 MCP 服务读取实时交易所行情、订单簿、成交明细与 K 线数据。"
+      }
+    },
+    "deepwiki-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 DeepWiki 远程 MCP 服务浏览开源仓库 Wiki 目录结构、文档内容并进行架构问答。"
+      }
+    },
+    "defillama": {
+      "zh-CN": {
+        "summary": "DefiLlama 公共数据分析接口，免认证查询 DeFi 协议锁仓量（TVL）与公链统计数据。"
+      }
+    },
+    "defillama-prices": {
+      "zh-CN": {
+        "summary": "DefiLlama Coins 公共价格接口，免认证查询多链代币当前价格与历史价格快照。"
+      }
+    },
+    "defillama-yields": {
+      "zh-CN": {
+        "summary": "DefiLlama Yields 公共收益池接口，免认证查询 DeFi 流动性池年化收益率统计。"
+      }
+    },
+    "dexscreener": {
+      "zh-CN": {
+        "summary": "DexScreener 公共链上行情接口，免认证查询 DEX 交易对价格、流动性与代币概览。"
+      }
+    },
+    "ethereum-jsonrpc": {
+      "zh-CN": {
+        "summary": "通过公共以太坊主网 JSON-RPC 端点执行只读链上状态、区块与账户查询。"
+      }
+    },
+    "etherscan-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Etherscan 远程 MCP 服务查询地址余额、代币持有者、交易明细与合约元数据。"
+      }
+    },
+    "fxtwitter": {
+      "zh-CN": {
+        "summary": "通过公共 FxTwitter（FxEmbed）接口免认证只读获取 X / Twitter 推文、串推对话、用户主页与热门趋势。"
+      }
+    },
+    "goldrush-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 GoldRush MCP 服务查询多链钱包余额、转账记录与代币元数据。"
+      }
+    },
+    "helius": {
+      "zh-CN": {
+        "summary": "通过 X-Api-Key 请求头读取 Helius 提供的 Solana 钱包身份、余额、历史交易与转账数据。"
+      }
+    },
+    "hive-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Hive Intelligence 远程 MCP 服务进行加密代币发现、价格查询、安全审计与钱包分析。"
+      }
+    },
+    "kraken-public": {
+      "zh-CN": {
+        "summary": "Kraken 公共现货市场接口，免认证查询交易对行情、订单簿深度与近期成交。"
+      }
+    },
+    "kucoin-public": {
+      "zh-CN": {
+        "summary": "KuCoin 公共现货市场接口，免认证读取交易对报价、K 线与市场深度数据。"
+      }
+    },
+    "lifi-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 LI.FI 远程 MCP 服务查询跨链兑换报价、支持的公链与代币目录及 Gas 费价格。"
+      }
+    },
+    "matrix": {
+      "zh-CN": {
+        "summary": "使用访问令牌连接 matrix.org 客户端接口，支持房间状态读取、历史消息拉取与发言。"
+      }
+    },
+    "mempool-space": {
+      "zh-CN": {
+        "summary": "mempool.space 比特币公共接口，免认证查询内存池状态、手续费估算、地址交易与闪电网络数据。"
+      }
+    },
+    "moralis": {
+      "zh-CN": {
+        "summary": "通过 X-API-Key 请求头调用 Moralis 接口，查询 EVM 多链地址余额、代币持仓与钱包历史。"
+      }
+    },
+    "near-jsonrpc": {
+      "zh-CN": {
+        "summary": "通过官方免费 NEAR 主网 JSON-RPC 端点执行只读区块、账户与合约状态查询。"
+      }
+    },
+    "nodit": {
+      "zh-CN": {
+        "summary": "通过 X-API-KEY 请求头调用 Nodit 多链账户余额、交易记录与代币查询接口。"
+      }
+    },
+    "notion": {
+      "zh-CN": {
+        "summary": "接入 Notion 官方公共 API（固定 Notion-Version 请求头），支持工作区搜索、页面与块读取及数据库查询。"
+      }
+    },
+    "okx-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 OKX OnchainOS 远程 MCP 服务查询多链钱包余额、DEX 聚合报价与代币价格。"
+      }
+    },
+    "playwright-mcp": {
+      "recommendedIdleTtlSecs": 300,
+      "zh-CN": {
+        "summary": "通过官方 Playwright MCP 服务驱动隔离的无头浏览器完成网页导航、DOM 快照、截图与交互自动化。",
+        "note": "有状态浏览器会话提示：注册连接器时建议传入 --idle-ttl-secs 300，使浏览器上下文在导航、快照与截图等多步调用之间保持复用，避免单次调用后进程退出回到 about:blank。"
+      },
+      "en": {
+        "note": "Stateful browser session tip: pass --idle-ttl-secs 300 when registering this connector so the Playwright browser context persists across navigate, snapshot, and screenshot calls instead of resetting to about:blank."
+      }
+    },
+    "slack": {
+      "zh-CN": {
+        "summary": "使用 Bot Token 调用 Slack Web API，支持频道列表、消息历史读取、发送消息与表情回应。"
+      }
+    },
+    "todoist-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Todoist 远程托管 MCP 服务管理待办任务、项目、标签、过滤器与提醒事项（支持 OAuth 认证）。"
+      }
+    },
+    "upbit-public": {
+      "zh-CN": {
+        "summary": "Upbit 公共市场接口，免认证读取现货行情报价、K 线与订单簿数据。"
+      }
+    }
+  }
+}

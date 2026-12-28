@@ -26,20 +26,12 @@
           "href": "/zh-CN/connectors/"
         },
         {
-          "label": "博客",
-          "href": "/zh-CN/blog/"
-        },
-        {
-          "label": "概念",
-          "href": "/zh-CN/concepts/"
-        },
-        {
-          "label": "指南",
+          "label": "文档",
           "href": "/zh-CN/guides/"
         },
         {
-          "label": "参考",
-          "href": "/zh-CN/reference/"
+          "label": "博客",
+          "href": "/zh-CN/blog/"
         }
       ],
       "footerNav": [
@@ -96,20 +88,12 @@
       "href": "/connectors/"
     },
     {
-      "label": "Blog",
-      "href": "/blog/"
-    },
-    {
-      "label": "Concepts",
-      "href": "/concepts/"
-    },
-    {
-      "label": "Guides",
+      "label": "Docs",
       "href": "/guides/"
     },
     {
-      "label": "Reference",
-      "href": "/reference/"
+      "label": "Blog",
+      "href": "/blog/"
     }
   ],
   "footerNav": [

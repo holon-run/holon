@@ -10,6 +10,7 @@
   const searchInput = directory.querySelector("#connector-query");
   const protocolWrap = directory.querySelector("[data-branch-wrap]");
   const protocolSelect = directory.querySelector("[data-branch-filter]");
+  const eventsButton = directory.querySelector("[data-connector-events-only]");
   const categoryButtons = [...directory.querySelectorAll("[data-connector-category]")];
   const sections = [...directory.querySelectorAll("[data-connector-section]")];
   const results = directory.querySelector("[data-connector-results]");
@@ -18,6 +19,7 @@
   const entries = [...directory.querySelectorAll(".connector-entry")].map((element) => ({
     element,
     protocol: element.dataset.branch || "",
+    supportsEvents: element.dataset.connectorEvents === "true",
     categories: (element.dataset.connectorCategories || "")
       .split(/\s+/)
       .filter(Boolean),
@@ -28,6 +30,7 @@
 
   let selectedCategory = "";
   let selectedProtocol = "all";
+  let eventsOnly = false;
 
   function applyFilters() {
     const query = (searchInput?.value || "")
@@ -42,19 +45,26 @@
         selectedCategory === "" || entry.categories.includes(selectedCategory);
       const protocolOk =
         selectedProtocol === "all" || entry.protocol === selectedProtocol;
+      const eventsOk = !eventsOnly || entry.supportsEvents;
       const textOk = terms.every((term) => entry.searchText.includes(term));
-      const matched = categoryOk && protocolOk && textOk;
+      const matched = categoryOk && protocolOk && eventsOk && textOk;
       entry.element.hidden = !matched;
       if (matched) visible += 1;
     }
 
     for (const section of sections) {
-      section.hidden = !section.querySelector(".connector-entry:not([hidden])");
+      const sectionVisible = section.querySelectorAll(".connector-entry:not([hidden])").length;
+      section.hidden = sectionVisible === 0;
+      const countBadge = section.querySelector(".connector-section-count");
+      if (countBadge) countBadge.textContent = String(sectionVisible);
     }
 
     for (const button of categoryButtons) {
       const isActive = (button.dataset.connectorCategory ?? "") === selectedCategory;
       button.setAttribute("aria-pressed", isActive ? "true" : "false");
+    }
+    if (eventsButton) {
+      eventsButton.setAttribute("aria-pressed", eventsOnly ? "true" : "false");
     }
 
     if (results) {
@@ -71,6 +81,7 @@
   function clearFilters() {
     selectedCategory = "";
     selectedProtocol = "all";
+    eventsOnly = false;
     if (searchInput) searchInput.value = "";
     if (protocolSelect) protocolSelect.value = "all";
     applyFilters();
@@ -82,6 +93,10 @@
   searchInput?.addEventListener("input", applyFilters);
   protocolSelect?.addEventListener("change", () => {
     selectedProtocol = protocolSelect.value || "all";
+    applyFilters();
+  });
+  eventsButton?.addEventListener("click", () => {
+    eventsOnly = !eventsOnly;
     applyFilters();
   });
   for (const button of categoryButtons) {

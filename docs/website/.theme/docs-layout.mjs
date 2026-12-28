@@ -31,6 +31,93 @@ function estimateReadingMinutes(html, zh) {
   return Math.max(1, Math.round(words / 220));
 }
 
+const CATALOG_SLOT = '<span data-docs-catalog-slot hidden></span>';
+const CATALOG_SLOT_RE = /<span data-docs-catalog-slot\b[^>]*><\/span>/;
+
+function renderGuidesHubHeader(zh) {
+  const jumpsLabel = zh ? "文档分区快捷跳转" : "Documentation sections";
+  const jumps = zh
+    ? [
+        { href: "/zh-CN/getting-started/", label: "开始使用", desc: "3 步跑通首个常驻 Agent" },
+        { href: "/zh-CN/concepts/", label: "核心概念", desc: "运行时对象、事件唤醒与信任边界" },
+        { href: "/zh-CN/reference/", label: "配置与参考", desc: "CLI、HTTP 控制面与 Schema 契约" },
+      ]
+    : [
+        { href: "/getting-started/", label: "Getting started", desc: "Run your first always-on agent in 3 steps" },
+        { href: "/concepts/", label: "Core concepts", desc: "Runtime objects, event wakes, and trust boundaries" },
+        { href: "/reference/", label: "Reference", desc: "CLI syntax, HTTP control plane, and schemas" },
+      ];
+  const eyebrow = zh ? "热门起步工作流" : "Popular starter workflows";
+  const cards = zh
+    ? [
+        {
+          href: "/zh-CN/guides/build-code-reviewer",
+          badge: "研发审阅",
+          title: "搭建持续跟进 PR 的本地 Code Reviewer",
+          detail: "从 code-reviewer 模板创建审阅角色，订阅 GitHub 事件并自动跟进新提交与 CI 检查。",
+        },
+        {
+          href: "/zh-CN/guides/connect-mcp-event-sources",
+          badge: "事件唤醒",
+          title: "接入 MCP 事件源与工具",
+          detail: "绑定 GitHub、飞书、Telegram 或邮件等官方 MCP 连接器，通过内置 Inbox 按需唤醒 Agent。",
+        },
+        {
+          href: "/zh-CN/guides/build-agent-ecosystem-researcher",
+          badge: "长期调研",
+          title: "搭建跨多开源仓库的生态研究员",
+          detail: "复用 research-steward 模板与多工作区机制，自动维护可溯源的长期技术知识库。",
+        },
+        {
+          href: "/zh-CN/guides/connect-ios-client",
+          badge: "移动配对",
+          title: "用 iOS / Android 客户端远程协作",
+          detail: "将手机客户端配对到自部署运行时，离开电脑也能审阅交付物、查看文件与下达决策。",
+        },
+      ]
+    : [
+        {
+          href: "/guides/build-code-reviewer",
+          badge: "Code review",
+          title: "Build a local Code Reviewer that follows PRs",
+          detail: "Instantiate code-reviewer, subscribe to GitHub events, and follow commits and CI checks until merge.",
+        },
+        {
+          href: "/guides/connect-mcp-event-sources",
+          badge: "Event intake",
+          title: "Connect MCP event sources and tools",
+          detail: "Bind official GitHub, Feishu, Telegram, or Email MCP connectors to wake agents via the built-in Inbox.",
+        },
+        {
+          href: "/guides/build-agent-ecosystem-researcher",
+          badge: "Deep research",
+          title: "Build a multi-repo ecosystem researcher",
+          detail: "Pair research-steward with multiple workspaces and mobile link sharing for traceable ongoing research.",
+        },
+        {
+          href: "/guides/connect-ios-client",
+          badge: "Mobile remote",
+          title: "Pair the iOS / Android client with your runtime",
+          detail: "Connect native mobile clients to your self-hosted daemon to inspect deliverables away from your desk.",
+        },
+      ];
+
+  const jumpHtml = jumps
+    .map((item) => `<a class="docs-section-jump" href="${escape(item.href)}"><strong>${escape(item.label)}</strong><span>${escape(item.desc)}</span></a>`)
+    .join("");
+  const cardsHtml = cards
+    .map((card) => `<a class="docs-featured-card" href="${escape(card.href)}"><span class="docs-featured-card__badge">${escape(card.badge)}</span><strong class="docs-featured-card__title">${escape(card.title)}</strong><span class="docs-featured-card__detail">${escape(card.detail)}</span></a>`)
+    .join("");
+  const allHeading = zh ? "全部任务指南" : "All task guides";
+
+  return `<nav class="docs-section-jumps" aria-label="${escape(jumpsLabel)}">${jumpHtml}</nav>
+    <div class="docs-featured-guides">
+      <p class="docs-featured-guides__eyebrow">${escape(eyebrow)}</p>
+      <div class="docs-featured-guides__grid">${cardsHtml}</div>
+    </div>
+    <p class="docs-featured-guides__all">${escape(allHeading)}</p>`;
+}
+
 export function documentationLayout(navigation) {
   return {
     name: "holon-documentation-layout",
@@ -158,6 +245,10 @@ export function documentationLayout(navigation) {
         }
       }
 
+      const featuredHub = source === "guides/README.md" && page.alternateMarkdownPath
+        ? renderGuidesHubHeader(zh)
+        : "";
+
       return next({
         ...page,
         bodyHtml: `<div class="docs-layout${toc ? "" : " docs-layout--no-toc"}">
@@ -166,9 +257,18 @@ export function documentationLayout(navigation) {
             <summary>${labels.menu}</summary><nav aria-label="${labels.docs}">${sidebar}</nav>
           </details>
           ${toc}
-          <div class="docs-content" id="docs-content" tabindex="-1">${topbar}${page.bodyHtml}${pager}</div>
+          <div class="docs-content" id="docs-content" tabindex="-1">${topbar}${page.bodyHtml}${featuredHub}${CATALOG_SLOT}${pager}</div>
         </div><script src="/assets/docs-layout.js" defer></script>`,
       });
+    },
+    transformHtml(html) {
+      if (!CATALOG_SLOT_RE.test(html)) return html;
+      const catalogMatch = html.match(/<section class="catalog-page"(?=[\s>])[\s\S]*?<\/section>/);
+      if (!catalogMatch) {
+        return html.replace(CATALOG_SLOT_RE, "");
+      }
+      const catalogHtml = catalogMatch[0];
+      return html.replace(catalogHtml, "").replace(CATALOG_SLOT_RE, () => catalogHtml);
     },
   };
 }
