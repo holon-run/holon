@@ -4,6 +4,8 @@ const readline = require("node:readline");
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method } = JSON.parse(line);
+  // Notifications carry no id and expect no response.
+  if (id === undefined) return;
   let result;
   if (method === "initialize") {
     // Keep stdout reserved for MCP JSON-RPC.
