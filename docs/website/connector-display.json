@@ -249,6 +249,14 @@
         "note": "Stateful browser session tip: pass --idle-ttl-secs 300 when registering this connector so the Playwright browser context persists across navigate, snapshot, and screenshot calls instead of resetting to about:blank."
       }
     },
+    "readwise-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Readwise 远程托管 MCP 服务搜索、阅读与整理 Readwise 高亮、Reader 文档、标签与 Readwise Books 书籍（支持 OAuth 认证，需 openid scope）。"
+      },
+      "en": {
+        "summary": "Search, read, and manage Readwise highlights, Reader documents and tags, and Readwise Books through the official Readwise hosted MCP server (OAuth; requires the openid scope)."
+      }
+    },
     "slack": {
       "zh-CN": {
         "summary": "使用 Bot Token 调用 Slack Web API，支持频道列表、消息历史读取、发送消息与表情回应。"
