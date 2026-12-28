@@ -21,7 +21,6 @@ order: 1
 
 </div>
 <div class="home-stage" data-stage-tabs id="release-example">
-<h2 class="home-stage__title">Release example: Are we ready to ship v0.62?</h2>
 <div class="home-stage__bar">
 <div class="home-stage-tablist" role="tablist" aria-label="Workbench interfaces" hidden>
 <button type="button" role="tab" data-stage-tab="web" aria-selected="true">Web Workbench</button>

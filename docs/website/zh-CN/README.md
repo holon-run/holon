@@ -21,7 +21,6 @@ order: 1
 
 </div>
 <div class="home-stage" data-stage-tabs id="release-example">
-<h2 class="home-stage__title">协作示例：v0.62 可以发布了吗？</h2>
 <div class="home-stage__bar">
 <div class="home-stage-tablist" role="tablist" aria-label="工作台界面切换" hidden>
 <button type="button" role="tab" data-stage-tab="web" aria-selected="true">Web 工作台</button>
