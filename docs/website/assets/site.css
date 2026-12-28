@@ -3864,3 +3864,155 @@ div:has(> .connector-back) .connector-heading {
     grid-template-columns: 1fr;
   }
 }
+
+/* --- Homepage Product Narrative: Trust Strip, Positioning Coordinate, Key Capabilities & Diagram Cover --- */
+.home-hero__copy:has(.home-trust-strip) {
+  max-width: 54rem;
+}
+
+.home-trust-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.4rem 0.55rem;
+  list-style: none;
+  margin: 1.25rem 0 0;
+  padding: 0;
+}
+
+.home-trust-strip li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.72rem;
+  border: 1px solid rgba(31, 99, 213, 0.14);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.78);
+  color: #264166;
+  font-size: 0.78rem;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.home-trust-strip li::before {
+  width: 0.36rem;
+  height: 0.36rem;
+  border-radius: 50%;
+  background: var(--home-blue);
+  content: "";
+}
+
+.home-positioning-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(1.15rem, 2.4vw, 1.65rem);
+}
+
+.home-positioning-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: clamp(1.4rem, 2.5vw, 1.75rem);
+  border: 1px solid rgba(16, 35, 63, 0.075);
+  border-radius: 20px;
+  background: #f4f7fc;
+}
+
+.home-positioning-card__tag {
+  align-self: flex-start;
+  padding: 0.2rem 0.62rem;
+  border-radius: 999px;
+  background: #e6effd;
+  color: var(--home-blue-dark);
+  font-size: 0.73rem;
+  font-weight: 750;
+  line-height: 1.45;
+}
+
+.home-positioning-card h3 {
+  margin: 0.1rem 0 0;
+  font-size: 1.15rem;
+  line-height: 1.32;
+}
+
+.home-positioning-card p {
+  margin: 0;
+  color: var(--home-muted);
+  font-size: 0.91rem;
+  line-height: 1.68;
+}
+
+.home-positioning-more {
+  margin: 1.4rem 0 0;
+  font-size: 0.9rem;
+  font-weight: 750;
+}
+
+.home-features-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(1.1rem, 2.2vw, 1.45rem);
+}
+
+.home-feature-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1.45rem 1.5rem;
+  border: 1px solid rgba(16, 35, 63, 0.065);
+  border-radius: 18px;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(16, 35, 63, 0.035);
+}
+
+.home-feature-card__num {
+  color: var(--home-blue-dark);
+  font-family: "SFMono-Regular", "SF Mono", Consolas, monospace;
+  font-size: 0.68rem;
+  font-weight: 850;
+  letter-spacing: 0.08em;
+}
+
+.home-feature-card h3 {
+  margin: 0;
+  font-size: 1.06rem;
+  line-height: 1.34;
+}
+
+.home-feature-card p {
+  margin: 0;
+  color: var(--home-muted);
+  font-size: 0.88rem;
+  line-height: 1.65;
+}
+
+.template-home-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 1.5rem;
+  align-items: center;
+}
+
+img.home-reading-card__cover--diagram {
+  object-fit: contain;
+  padding: 0.65rem;
+  background: #f4f8fe;
+}
+
+@media (max-width: 980px) {
+  .home-positioning-grid {
+    grid-template-columns: 1fr;
+  }
+  .home-features-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .home-features-grid {
+    grid-template-columns: 1fr;
+  }
+  .home-trust-strip {
+    justify-content: flex-start;
+  }
+}

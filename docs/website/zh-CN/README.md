@@ -1,6 +1,6 @@
 ---
 title: 一个人，一支 AI 团队
-summary: "Holon 是面向个人开发者和一人公司的开源 AI 团队工作台。部署在自己的电脑或服务器上，让不同的 Agent 长期分工，离开电脑后也能持续跟进。"
+summary: "Holon 是面向独立开发者、一人公司与精简小团队的开源常驻 AI 团队工作台。自部署在电脑或服务器上，连接外部事件与工具，驱动多模型与 ACP 编码 Harness 持续推进工作。"
 order: 1
 ---
 
@@ -8,16 +8,23 @@ order: 1
 <section class="home-hero">
 <div class="home-hero__copy">
 
-<p class="home-eyebrow">面向个人开发者和一人公司</p>
+<p class="home-eyebrow">面向独立开发者、一人公司与精简小团队</p>
 
 # 一个人，<span class="home-nowrap">一支常驻在岗的 AI 团队。</span>
 
-<p class="home-hero__lede">用开源的 Holon 在自己的电脑或服务器上组建 AI 团队。让不同的 Agent 长期负责研发、测试、文档和运营，离开电脑也能持续跟进，遇到需要你决定的事再来找你。</p>
+<p class="home-hero__lede">在自己的电脑或服务器上运行开源的 Holon。给不同 Agent 分配研发、审阅、调研、文档和运营等长期职责，通过内置收件箱持续感知外部事件、调用服务连接器与外部编码 Harness 推进工作，遇到需要拍板的事再来找你或团队成员。</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">安装并开始</a>
-<a class="home-button home-button--quiet" href="#release-example">看团队如何协作 ↓</a>
+<a class="home-button home-button--quiet" href="#positioning">看它与编码 CLI 有何不同 ↓</a>
 </div>
+
+<ul class="home-trust-strip" aria-label="核心运行时特性">
+<li>云端与本地模型（Ollama / vLLM）</li>
+<li>ACP 外部编码 Harness</li>
+<li>40+ 连接器与 Event Inbox</li>
+<li>等待期零 Token 消耗</li>
+</ul>
 
 </div>
 <div class="home-stage" data-stage-tabs id="release-example">
@@ -100,7 +107,6 @@ order: 1
 <div class="home-stage__callout"><span>02 · 文档与运营</span><strong>两份材料已经可以看了</strong><p>趁着 CI 还在跑，Maya 更新了使用指南，Nora 写好了发布公告草稿。</p></div>
 <div class="home-stage__callout"><span>03 · 由你决定</span><strong>现在就能审稿</strong><p>你在手机上看一眼 Holon Bot 的汇总，就可以先审稿，等检查结果出来再决定何时发布。</p></div>
 </div>
-<a href="#capabilities">了解团队如何等到结果再继续 ↓</a>
 </div>
 
 <div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
@@ -117,16 +123,115 @@ order: 1
 </div>
 </section>
 
+<section class="home-section home-positioning-section" id="positioning">
+<div class="home-section__intro">
+<p class="home-kicker">为什么选择 Holon</p>
+
+## 补齐单次编码会话之外的常驻外循环。
+
+你不需要换掉顺手的编码工具。当工作跨越几个小时甚至几天、涉及外部消息变化或需要多人接力时，单靠终端会话或桌面多开窗口很难兜住全局。
+
+</div>
+<div class="home-positioning-grid">
+<article class="home-positioning-card">
+<span class="home-positioning-card__tag">对比单会话编码 CLI（Claude Code · Codex 等）</span>
+<h3>从“人守着会话跑”到“角色常驻跟进”</h3>
+<p>编码 CLI 擅长单次对话内的读写代码与测试，但窗口一关推进就停。Holon 用持久化 <code>WorkItem</code> 记住目标与等待条件，关掉客户端照常跟进；还能通过标准 <strong>ACP 协议</strong>直接拉起外部专业编码 Harness 作为子 Agent 协同干活。</p>
+</article>
+<article class="home-positioning-card">
+<span class="home-positioning-card__tag">对比桌面多开面板（T3 Code · Orca · Cindy 等）</span>
+<h3>从“手动切窗口传话”到“事件降噪唤醒”</h3>
+<p>桌面多开面板方便在一台电脑上并排看多个编码线程，但仍要靠人盯着状态做中转。Holon 内置 <strong>Event Inbox</strong> 与 40+ 服务连接器，自动接收 GitHub PR/CI、飞书、Telegram 与邮件动态，去重聚合后再按需唤醒对应角色。</p>
+</article>
+<article class="home-positioning-card">
+<span class="home-positioning-card__tag">对比碎片化聊天流或封闭云端托管</span>
+<h3>跑在自己环境里的多端与小团队现场</h3>
+<p>代码库、完整本地工具链、模型路由与记忆都留在你自己的电脑或服务器上。同一个常驻服务同时连接 Web、TUI 与手机端，既适合一个人离开工位随时拍板，也支持小团队同事与常驻 Agent 围绕同一工作项接力推进。</p>
+</article>
+</div>
+<p class="home-positioning-more"><a href="/zh-CN/concepts/architecture-comparison">阅读完整的运行时架构与工具选型对比 →</a></p>
+</section>
+
+<section class="home-section home-product" id="architecture">
+<div class="home-section__intro">
+<p class="home-kicker">运行时闭环</p>
+
+## 向外连接事件与工具，向内<span class="home-nowrap">调度多模型</span>与<span class="home-nowrap">外部 Harness。</span>
+
+在开发机或团队 Linux 服务器上启动一个后台服务：左侧接入你和团队成员的多端界面与 40+ 外部服务事件，中间由常驻运行时统一管理收件箱、角色与工作项，右侧按任务特征灵活驱动原生大模型或 ACP 编码 Harness 在工作区落地执行。
+
+</div>
+<figure class="home-architecture-figure">
+<picture class="home-architecture">
+<source media="(max-width: 640px)" srcset="/assets/runtime-architecture-v2-zh-narrow.svg" width="480" height="620">
+<img src="/assets/runtime-architecture-v2-zh.svg" width="1200" height="390" alt="Holon 运行时架构：多端与小团队接入及 40+ 连接器输入事件连接至你的电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents & WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在独立工作区与 Git Worktree 中执行。" loading="lazy" decoding="async">
+</picture>
+</figure>
+<div class="home-team-points">
+<div><h3>双向连接外部系统</h3><p>既能通过内嵌 UXC 按需调用 MCP、OpenAPI、GraphQL 与 JSON-RPC 工具，也能通过内置 Event Inbox 持续订阅外部变更并合并唤醒。</p></div>
+<div><h3>双模执行不绑死单一栈</h3><p>日常值守、调研与跨角色协调可直接跑在原生云端或本地模型上；重度代码实现可通过 ACP 协议委派给外部编码 Harness 执行。</p></div>
+<div><h3>从一个人延伸到小团队</h3><p>先在个人机器上配对手机跨端使用；团队扩大后部署到共享服务器，人类成员与常驻角色在同一个 WorkItem 上共享进展与产物。</p></div>
+</div>
+<p class="home-product__caption">持续跟进需要运行 Holon 的电脑或服务器及后台服务保持开启。<a href="/zh-CN/guides/connect-mcp-event-sources">MCP 事件与连接器指南 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
+</section>
+
+<section class="home-section home-features-section" id="capabilities">
+<div class="home-section__intro">
+<p class="home-kicker">关键特性</p>
+
+## 支撑常驻团队长期运转的六项核心能力。
+
+把长期职责拆解为可核验、可恢复、可扩展的运行时原语，而不是靠超长会话上下文硬撑。
+
+</div>
+<div class="home-features-grid">
+<article class="home-feature-card">
+<span class="home-feature-card__num">01 · EVENT INBOX</span>
+<h3>内置事件收件箱与聚合降噪</h3>
+<p>原生支持 MCP Events（<code>SEP-3415</code>）与内置收件箱 Webhook。利用 <code>follow-pr</code> 等聚合策略与静默窗口把并发 CI 和评论合并后再唤醒 Agent，挂起期间零 Token 消耗。</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">02 · 40+ CONNECTORS</span>
+<h3>多协议连接器目录与宿主凭据代管</h3>
+<p>官方目录提供 GitHub、Gitea、飞书、Telegram、企微、邮件、Todoist、Playwright 等 40+ 声明式包。API Key 与 OAuth 令牌保存在宿主机凭据库，由运行时代理调用。</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">03 · ACP HARNESS DRIVER</span>
+<h3>ACP 驱动外部专业编码 Harness</h3>
+<p>通过 Agent Client Protocol（内置 Antigravity <code>agy acp</code>，支持自定义 ACP Profile）将外部编码 Harness 作为受监督子 Agent 拉起、复用会话上下文并在空闲时自动回收。</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">04 · DURABLE WORKITEMS</span>
+<h3>跨会话、跨重启存活的 WorkItem 账本</h3>
+<p>每个工作项独立记录目标、计划、阶段产物与待确认阻塞原因。无论关闭终端、切换设备还是重启守护进程，任务都能沿着落盘状态原地接着跑。</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">05 · WORKTREES &amp; ROLES</span>
+<h3>Git Worktree 与角色级技能隔离</h3>
+<p>每个常驻角色拥有独立 <code>agent_home</code>、长期记忆与专属 Skills，避免单 Agent 塞满几十个技能导致指令冲突；并行改代码在受控 Git Worktree 分支中隔离验证。</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">06 · SOLO TO SMALL TEAM</span>
+<h3>多端协同与小团队共享现场</h3>
+<p>提供 Web 工作台、终端 TUI、macOS 菜单栏及 iOS / Android 原生客户端；共享服务器部署支持 OIDC 单点登录与操作归因，方便人类成员与 Agent 混合协作。</p>
+</article>
+</div>
+</section>
+
+<!-- TEMPLATES:START -->
+<!-- 模板卡片由 agent_templates 与 template-display.json 生成。 -->
+<!-- TEMPLATES:END -->
+
 <section class="home-section home-start-section" id="install">
 <div class="home-start">
 <div class="home-start__copy">
 <p class="home-kicker">快速开始</p>
 
-## 安装、配置，然后开始。
+## 先从 1 个角色起步，再扩成团队。
 
-安装 Holon 后，运行 `holon onboard` 配置模型，再用 `holon daemon start` 启动后台服务。
+无需预先编排多角色流程。安装 Holon 后运行 `holon onboard` 配置云端或本地模型，再用 `holon daemon start` 启动后台服务。
 
-打开 `http://localhost:7878`，或运行 `holon tui`，创建第一个助手并安排任务。
+打开 `http://localhost:7878` 或运行 `holon tui`，从现成模板创建第一个常驻角色、绑定所需的连接器跑通一件事，之后随时按需添置新搭档。
 
 <p class="home-start__boundary">推荐版本：<a href="https://github.com/holon-run/holon/releases/tag/v0.64.0">v0.64.0</a></p>
 
@@ -179,88 +284,36 @@ holon onboard && holon daemon start
 </div>
 </section>
 
-<section class="home-section home-capability-section" id="capabilities">
-<div class="home-section__intro">
-<p class="home-kicker">Holon 如何工作</p>
-
-## 下次发版，还是这支团队。
-
-每个 Agent 都有自己的指令、技能和记忆。长期职责交给固定的 Agent，临时检查可以委派给子 Agent。
-
-</div>
-<div class="home-capability-system">
-<article class="home-capability-main">
-<div class="home-capability-main__heading"><span>01</span><small>角色分工与委派</small></div>
-<h3>约定谁负责什么。</h3>
-<p>让代码审阅 Agent 报告失败的检查，让文档 Agent 核对安装步骤。交代任务时，告诉它们哪些内容要先给你看。</p>
-<div class="home-state-sequence" aria-label="持续协作过程"><span>定目标</span><i>→</i><span>记进展</span><i>→</i><span>等变化</span><i>→</i><span>接着做</span><i>→</i><span>交结果</span></div>
-<footer>WorkItem · 目标 · 计划 · 进度 · 等待条件 · 完成简报</footer>
-</article>
-<div class="home-capability-support">
-<article class="home-capability-row"><span>02</span><div><small>工作项（WorkItem）</small><h3>看清还有什么没做完。</h3><p>工作项里保留了目标、计划、进度和待回传的结果。哪些已经完成，哪些还等你确认，随时都能查。</p></div></article>
-<article class="home-capability-row"><span>03</span><div><small>事件与定时任务</small><h3>CI 跑完，接着审。</h3><p>通过 Webhook 接入检查结果，指定哪些事件可以唤醒审阅 Agent。也可以安排它定期检查。</p></div></article>
-<article class="home-capability-row"><span>04</span><div><small>常驻运行时</small><h3>关掉客户端，工作照常进行。</h3><p>Holon 的 Rust 运行时在你自己的机器上运行。保持主机开机、不休眠，运行时在线，Agent 就能在你离开后响应新消息。</p></div></article>
-</div>
-</div>
-</section>
-
-<section class="home-section home-product">
-<div class="home-section__intro home-section__intro--narrow">
-<p class="home-kicker">多人协作</p>
-
-## 也可以和同事共享 Agent。
-
-在个人电脑或团队 Linux 服务器上运行 Holon。无论通过浏览器、终端（TUI）还是手机连接，看到的都是同一份实时任务进度与上下文。
-
-</div>
-<figure class="home-architecture-figure">
-<picture class="home-architecture">
-<source media="(max-width: 640px)" srcset="/assets/runtime-architecture-zh-narrow.png" width="480" height="550">
-<img src="/assets/runtime-architecture-zh.png" width="1200" height="350" alt="Holon 运行时架构：TUI、Web UI 与手机端连接到你的机器或服务器上的 Holon 服务，统一管理常驻 Agents、WorkItems 与等待唤醒机制，并在明确授权的工作区内执行。" loading="lazy" decoding="async">
-</picture>
-</figure>
-<div class="home-team-points">
-<div><h3>多端自由切换</h3><p>在终端发起任务，外出时用 iOS 或 Android 查看进展、回复确认，回到电脑在 Web 工作台核对细节。</p></div>
-<div><h3>团队共享常驻 Agent</h3><p>部署到团队服务器后，成员可以向同一个 Agent 补充测试反馈或交接问题，沿着已有 WorkItem 继续推进。</p></div>
-<div><h3>工作区与权限边界清晰</h3><p>不同项目的文件与产物隔离在各自工作区中，Agent 可访问的目录与工具链完全由你的配置决定。</p></div>
-</div>
-<p class="home-product__caption">持续跟进需要运行 Holon 的电脑或服务器及后台服务保持开启。<a href="/zh-CN/concepts/architecture-comparison">运行时架构对比 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
-</section>
-
-<!-- TEMPLATES:START -->
-<!-- 模板卡片由 agent_templates 与 template-display.json 生成。 -->
-<!-- TEMPLATES:END -->
-
 <section class="home-section home-proof">
 <div class="home-proof__intro">
 <p class="home-kicker">精选文章</p>
 
-## 从理解 Holon，到用它做事。
+## 深入了解架构设计与实战工作流。
 
-了解如何给多个 Agent 分工，配置常驻代码审阅员，或与同事共用一个 Agent。
+看看双向事件连接如何避免淹没 Agent、如何搭建持续跟进 PR 的审阅角色，以及小团队如何与共享 Agent 共事。
 
 </div>
 <div class="home-reading-grid">
+<a class="home-reading-card" href="/zh-CN/blog/from-tool-calls-to-events">
+<img class="home-reading-card__cover home-reading-card__cover--diagram" src="/assets/event-mcp-agent-loop-zh.svg" width="1000" height="436" alt="" loading="lazy" decoding="async">
+<span class="home-reading-card__category">01 · 架构设计</span>
+<h3>补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件</h3>
+<p>一个 PR 收到多条评审意见、十几项 CI 陆续跑完，什么时候该叫醒 Agent？解析内置连接器与 Event Inbox 的合并唤醒闭环。</p>
+<span class="home-reading-card__cta">阅读架构解析 →</span>
+</a>
 <a class="home-reading-card" href="/zh-CN/blog/one-pr-one-work-item">
 <img class="home-reading-card__cover" src="/assets/continuous-pr-reviewer-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
-<span class="home-reading-card__category">01 · 工作流</span>
+<span class="home-reading-card__category">02 · 持续工作流</span>
 <h3>不止审一次代码：搭建持续跟进 PR 的 Reviewer</h3>
-<p>从 code-reviewer 模板起步，约定职责与权限，让同一个 Reviewer 持续跟进修订与 CI 直至合并。</p>
+<p>从 code-reviewer 模板起步，约定职责与合并确认门槛，让同一个 Reviewer 持续跟进修订与 CI 直至合并。</p>
 <span class="home-reading-card__cta">配置持续审阅 →</span>
 </a>
 <a class="home-reading-card" href="/zh-CN/blog/agents-in-a-small-team">
 <img class="home-reading-card__cover" src="/assets/team-shared-agents-cover.webp" width="1536" height="1024" alt="" loading="lazy" decoding="async">
-<span class="home-reading-card__category">02 · 团队协作</span>
+<span class="home-reading-card__category">03 · 人机团队</span>
 <h3>个人有了 AI，团队怎样一起工作？</h3>
-<p>从设备故障调查到琴键无声的真机验证，看团队怎样共享 Agent，并根据测试反馈继续调查。</p>
+<p>从设备故障调查到琴键无声的真机验证，看小团队成员怎样共享常驻 Agent，并沿着同一工作项接力排查。</p>
 <span class="home-reading-card__cta">看团队如何协作 →</span>
-</a>
-<a class="home-reading-card" href="/zh-CN/blog/what-is-holon">
-<img class="home-reading-card__cover" src="/assets/holon-agent-workspace-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
-<span class="home-reading-card__category">03 · 产品故事</span>
-<h3>让多个 Agent 在你的工作环境里持续做事</h3>
-<p>从每次叫 AI 帮忙，到让固定角色持续跟进。认识支撑这种协作方式的本地工作台。</p>
-<span class="home-reading-card__cta">认识 Holon →</span>
 </a>
 </div>
 <a class="home-reading-all" href="/zh-CN/blog/">查看全部文章 →</a>
@@ -272,7 +325,7 @@ holon onboard && holon daemon start
 
 ## 先交出一件你不想反复盯着的事。
 
-选一件你平时要手动盯着的日常工作，比如跟进 PR 检查、核对文档变更或定期巡检仓库。从现成模板创建第一个常驻角色，写清哪些动作需要你拍板，剩下的跟进交给它。
+选一件你平时要手动盯着的日常工作，比如跟进 PR 检查、跨仓库技术调研或核对文档变更。从现成模板创建第一个常驻角色，接上所需的连接器，写清哪些节点需要你拍板，剩下的持续跟进交给它。
 
 </div>
 <div class="home-final__actions">
