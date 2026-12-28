@@ -266,6 +266,102 @@ fn v155_and_v156_to_v157_execution_root_indexes_skip_backup_and_support_bidirect
     Ok(())
 }
 
+fn assert_recent_evidence_plans(db: &Connection) -> Result<()> {
+    for table in ["tool_executions", "delivery_summaries"] {
+        let plan = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT payload_json FROM {table}
+                 WHERE agent_id = ?1 ORDER BY created_at DESC, evidence_id DESC LIMIT ?2"
+            ))?
+            .query_map(("agent", 64), |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        assert!(
+            plan.contains(&format!("idx_{table}_agent_latest")),
+            "{plan}"
+        );
+        assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_database_uses_recent_evidence_indexes() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db, |_, _| Ok(()))?;
+    assert_recent_evidence_plans(&db)
+}
+
+#[test]
+fn v157_to_v158_recent_evidence_indexes_skip_backup_and_support_bidirectional_writes() -> Result<()>
+{
+    let mut db = Connection::open_in_memory()?;
+    ensure_migration_table(&db)?;
+    for step in MIGRATIONS
+        .iter()
+        .filter(|m| m.version < RECENT_EVIDENCE_INDEXES_VERSION)
+    {
+        apply_migration(&mut db, step, |_, _| Ok(()))?;
+    }
+    let plan = inspect_upgrade(&db)?;
+    assert_eq!(plan.current, 157);
+    assert!(!plan.verified_backup);
+
+    let insert = |db: &Connection, id: &str| -> Result<()> {
+        for table in ["tool_executions", "delivery_summaries"] {
+            db.execute(
+                &format!(
+                    "INSERT INTO {table} (agent_id, evidence_id, created_at, kind, payload_json)
+                          VALUES ('agent', ?1, '2026-01-01', 'test', ?1)"
+                ),
+                [id],
+            )?;
+        }
+        Ok(())
+    };
+    insert(&db, "a")?;
+    let step = MIGRATIONS
+        .iter()
+        .find(|m| m.version == RECENT_EVIDENCE_INDEXES_VERSION)
+        .unwrap();
+    apply_migration(&mut db, step, |_, _| Ok(()))?;
+    let flag: i64 = db.query_row(
+        "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
+        [step.version],
+        |row| row.get(0),
+    )?;
+    assert_eq!(flag, 1);
+    assert_recent_evidence_plans(&db)?;
+    insert(&db, "b")?;
+    // A v157 binary must accept the extra history and maintain both indexes.
+    assert!(check_history(&db, step.version, plan.current)?);
+    insert(&db, "c")?;
+    for table in ["tool_executions", "delivery_summaries"] {
+        let rows = db
+            .prepare(&format!(
+                "SELECT payload_json FROM {table} INDEXED BY idx_{table}_agent_latest
+             WHERE agent_id = 'agent' ORDER BY created_at DESC, evidence_id DESC LIMIT 64"
+            ))?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, ["c", "b", "a"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn recent_evidence_indexes_tolerate_missing_tables() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    seed(&db, 154)?;
+    for step in MIGRATIONS
+        .iter()
+        .filter(|m| (155..=158).contains(&m.version))
+    {
+        apply_migration(&mut db, step, |_, _| Ok(()))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn offline_recovery_rejects_conflicts_extra_versions_and_concurrent_writer() -> Result<()> {
     let home = tempfile::tempdir()?;

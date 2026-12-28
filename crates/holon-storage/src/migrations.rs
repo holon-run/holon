@@ -5401,6 +5401,11 @@ ALTER TABLE provider_quota_incidents
         name: WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME,
         sql: "",
     },
+    Migration {
+        version: RECENT_EVIDENCE_INDEXES_VERSION,
+        name: RECENT_EVIDENCE_INDEXES_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5426,6 +5431,8 @@ pub const WORKSPACE_USAGE_AGENT_STATES_INDEXES_NAME: &str = "workspace_usage_age
 pub const WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_VERSION: i64 = 157;
 pub const WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME: &str =
     "workspace_state_execution_root_indexes";
+pub const RECENT_EVIDENCE_INDEXES_VERSION: i64 = 158;
+pub const RECENT_EVIDENCE_INDEXES_NAME: &str = "recent_evidence_indexes";
 
 /// Durable safe-point injection requests for the pending-queue management
 /// API (#5859). A request is an ordering hint only: delivery still goes
@@ -6611,6 +6618,9 @@ fn apply_migration_transaction(
     }
     if migration.name == WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME {
         migrate_workspace_state_execution_root_indexes(transaction)?;
+    }
+    if migration.name == RECENT_EVIDENCE_INDEXES_NAME {
+        migrate_recent_evidence_indexes(transaction)?;
     }
     if migration.version >= MIGRATION_COMPATIBILITY_VERSION {
         transaction.execute(
@@ -10555,6 +10565,16 @@ fn migrate_work_item_agent_updated_index(connection: &Connection) -> Result<()> 
             "CREATE INDEX IF NOT EXISTS idx_work_items_agent_updated
              ON work_items(agent_id, updated_at DESC, created_at DESC, work_item_id ASC);",
         )?;
+    }
+    Ok(())
+}
+
+fn migrate_recent_evidence_indexes(connection: &Connection) -> Result<()> {
+    if table_exists_internal(connection, "tool_executions")? {
+        connection.execute_batch(crate::schema::TOOL_EXECUTIONS_AGENT_LATEST_INDEX)?;
+    }
+    if table_exists_internal(connection, "delivery_summaries")? {
+        connection.execute_batch(crate::schema::DELIVERY_SUMMARIES_AGENT_LATEST_INDEX)?;
     }
     Ok(())
 }
