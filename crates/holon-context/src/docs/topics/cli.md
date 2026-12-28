@@ -324,7 +324,10 @@ minutes and can only be used once.
 When `--scope` is omitted, Holon requests `scopes_supported` from
 protected-resource metadata (falling back to authorization-server metadata, or
 omitting `scope` when neither advertises scopes); pass `--scope` to request
-only the specified scopes without merging metadata scopes. Holon discovers
+only the specified scopes without merging metadata scopes. Because a shared
+authorization server may advertise scopes broader than a target resource needs
+(especially for non-interactive `client_credentials`), pass `--scope`
+explicitly when least-privilege access is required. Holon discovers
 OAuth metadata and dynamically registers a client when possible. For an
 existing registration, pass `--client-id` and, if needed, supply its secret via
 `--client-secret-stdin`. Providers can also opt into `login --flow device_code`

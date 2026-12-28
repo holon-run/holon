@@ -109,7 +109,7 @@ pub struct ConfigCredentialOauthOptions {
     #[arg(
         long,
         num_args = 1..,
-        help = "OAuth scopes to request (defaults to protected-resource metadata scopes_supported, falling back to authorization-server metadata when omitted)"
+        help = "OAuth scopes to request (when omitted, defaults to protected-resource metadata scopes_supported, falling back to authorization-server metadata; pass explicitly to restrict scopes on shared authorization servers, especially for non-interactive client_credentials)"
     )]
     pub scope: Vec<String>,
     #[arg(long)]

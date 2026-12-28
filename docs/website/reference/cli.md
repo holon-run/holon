@@ -1161,7 +1161,10 @@ loopback), `--flow device_code`, and `--flow client_credentials`, plus
 request `scopes_supported` from protected-resource metadata, falling back to
 authorization-server metadata, and omit the `scope` parameter if neither
 declares scopes; when `--scope` is passed, Holon requests only the specified
-scopes without merging metadata scopes. `oauth complete` reads
+scopes without merging metadata scopes. Because a shared authorization server
+may advertise scopes broader than the target resource needs—especially for
+non-interactive `--flow client_credentials`—pass `--scope` explicitly when you
+want least-privilege access. `oauth complete` reads
 the callback URL or code from stdin when `--authorization-response` is omitted
 (prefer the full callback URL so `state` and issuer validation run).
 `oauth refresh` requires a refresh token, and `oauth logout` removes only local
