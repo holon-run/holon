@@ -1830,7 +1830,13 @@ for line in sys.stdin:
     msg = json.loads(line)
     req_id = msg.get("id")
     method = msg.get("method")
-    if method == "initialize":
+    if method == "server/discover":
+        # A legacy server rejects unknown methods instead of staying silent, so
+        # the client's modern-protocol probe falls back immediately.
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "initialize":
         resp = {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1946,7 +1952,13 @@ for line in sys.stdin:
     req = json.loads(line)
     method = req.get("method")
     req_id = req.get("id")
-    if method == "initialize":
+    if method == "server/discover":
+        # A legacy server rejects unknown methods instead of staying silent, so
+        # the client's modern-protocol probe falls back immediately.
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "initialize":
         resp = {
             "jsonrpc": "2.0",
             "id": req_id,

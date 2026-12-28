@@ -36,6 +36,8 @@ mod exclusive_push_tests;
 mod real_multiplex_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod real_open_rejection_tests;
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod slow_discover_stdio_tests;
 mod stream_error_message;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
