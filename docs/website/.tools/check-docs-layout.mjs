@@ -31,11 +31,27 @@ let indexes = 0;
 for (const [locale, groups] of Object.entries(navigation)) {
   for (const group of groups) {
     for (const entry of group.pages) {
+      assert.notEqual(entry.subgroup, "More", `No ungrouped fallback in EN nav: ${entry.href}`);
+      assert.notEqual(entry.subgroup, "更多", `No ungrouped fallback in zh-CN nav: ${entry.href}`);
       assert.equal(entry.href.startsWith("/zh-CN/"), locale === "zh-CN");
       const html = await fetchPage(entry.href);
+      if (locale === "zh-CN") {
+        assert.ok(html.includes('<p class="site-header__title"><a href="/zh-CN/">'),
+          `zh-CN brand logo stays in locale: ${entry.href}`);
+      }
       assert.ok(html.includes('<div class="docs-layout'), `Document shell: ${entry.href}`);
       assert.equal((html.match(/<div class="docs-layout/g) || []).length, 1, entry.href);
-      if (entry.href.endsWith("/")) indexes++;
+      if (entry.href.endsWith("/")) {
+        indexes++;
+        const catalogIdx = html.indexOf('<section class="catalog-page"');
+        const pagerIdx = html.indexOf('class="docs-pager"');
+        assert.ok(catalogIdx > html.indexOf('id="docs-content"'),
+          `Section catalog renders inside #docs-content: ${entry.href}`);
+        if (pagerIdx >= 0) {
+          assert.ok(catalogIdx < pagerIdx,
+            `Section catalog precedes Prev/Next pager: ${entry.href}`);
+        }
+      }
       assert.ok(html.includes('id="docs-content" tabindex="-1"'), `Skip target: ${entry.href}`);
       const sidebar = html.match(/<details class="docs-sidebar"[\s\S]*?<\/details>/)?.[0];
       assert.ok(sidebar, `Server-rendered navigation: ${entry.href}`);

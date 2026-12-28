@@ -879,6 +879,37 @@ requires:
             self.assertIn('data-connector-id="billing" data-branch="openapi3" data-connector-categories="all"', directory)
             self.assertIn('data-connector-id="demo-mcp" data-branch="mcp:stdio" data-connector-categories=""', directory)
 
+    def test_preferred_category_order_descending_versions_and_display_overrides(self):
+        real_repo = SCRIPT.parents[3]
+        out = self.root / "display-check-content"
+        out.mkdir()
+        BUILDER.build(real_repo, out, SHA)
+
+        zh_dir = (out / "zh-CN/connectors/README.md").read_text(encoding="utf-8")
+        en_dir = (out / "connectors/README.md").read_text(encoding="utf-8")
+        # Engineering & collaboration categories appear ahead of finance & blockchain pills.
+        self.assertLess(
+            zh_dir.index('data-connector-category="developer-tools"'),
+            zh_dir.index('data-connector-category="finance"'),
+        )
+        self.assertLess(
+            en_dir.index('data-connector-category="communication"'),
+            en_dir.index('data-connector-category="blockchain"'),
+        )
+        # Event-wake quick filter and localized Chinese summary appear on zh-CN directory.
+        self.assertIn("data-connector-events-only", zh_dir)
+        self.assertIn("支持事件唤醒", zh_dir)
+        self.assertIn("官方 GitHub MCP 连接器", zh_dir)
+
+        # Multi-version detail page renders newest version (0.3.0) open ahead of collapsed 0.2.0.
+        gh_detail = (out / "zh-CN/connectors/agentinbox-github-mcp/README.md").read_text(encoding="utf-8")
+        self.assertLess(gh_detail.index("0.3.0"), gh_detail.index("历史版本 0.2.0"))
+        self.assertIn("holon config connector install agentinbox-github-mcp --version 0.3.0", gh_detail)
+
+        # Stateful browser MCP detail includes recommended --idle-ttl-secs 300 flag.
+        pw_detail = (out / "zh-CN/connectors/playwright-mcp/README.md").read_text(encoding="utf-8")
+        self.assertIn("--idle-ttl-secs 300", pw_detail)
+
 
 if __name__ == "__main__":
     unittest.main()

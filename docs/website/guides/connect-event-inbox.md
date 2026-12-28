@@ -1,7 +1,7 @@
 ---
-title: "Unify external notifications and async events with Agent Inbox"
-summary: Connect multi-source GitHub, email, and Feishu notifications through AgentInbox, wake agents with low-noise wake_hint signals, triage inbox batches safely against AGENTS.md boundaries, and clean up temporary subscriptions.
-order: 105
+title: "Unify external notifications and async events with Agent Inbox (Legacy)"
+summary: Legacy guide for the external @holon-run/agentinbox service; for new setups use Holon's built-in Inbox with bound MCP event connectors.
+order: 125
 ---
 
 # Unify external notifications and async events with Agent Inbox

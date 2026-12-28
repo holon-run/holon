@@ -19,19 +19,6 @@ order: 1
 <a class="home-button home-button--quiet" href="#release-example">See the team at work ↓</a>
 </div>
 
-<div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
-<div class="home-mobile__header">
-<h2 id="clients-title">Clients &amp; apps</h2>
-<span>Connect to your running Holon daemon</span>
-</div>
-<div class="home-client-pills">
-<a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">Android APK ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS Menu Bar (.dmg) ↗</a>
-</div>
-<p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS beta via TestFlight ↗</a> · <a href="/concepts/architecture-comparison">Architecture comparison →</a> · <a href="/assets/lite-paper/holon-lite-paper-en.pdf" type="application/pdf" hreflang="en" aria-label="Read the Holon lite paper in English (PDF)">Lite paper (PDF) ↗</a></p>
-</div>
-
 </div>
 <div class="home-stage" data-stage-tabs id="release-example">
 <h2 class="home-stage__title">Release example: Are we ready to ship v0.62?</h2>
@@ -115,6 +102,19 @@ order: 1
 <div class="home-stage__callout"><span>03 · Your decision</span><strong>Review now, ship later</strong><p>Check Holon Bot’s summary on your phone. You can review the drafts now and decide when to ship.</p></div>
 </div>
 <a href="#capabilities">How the team picks up work after a wait ↓</a>
+</div>
+
+<div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
+<div class="home-mobile__header">
+<h2 id="clients-title">Companion apps</h2>
+<span>Pair with your running Holon daemon</span>
+</div>
+<div class="home-client-pills">
+<a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">Android APK ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS Menu Bar (.dmg) ↗</a>
+</div>
+<p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS beta via TestFlight ↗</a></p>
 </div>
 </section>
 
@@ -225,7 +225,7 @@ Run Holon on your laptop or a shared Linux server. Connect from the browser, ter
 <div><h3>Collaborate on shared agents</h3><p>On a team server, teammates can assign tasks to a shared agent, drop in test results, and continue from the saved WorkItem history.</p></div>
 <div><h3>Scoped project workspaces</h3><p>Keep repositories, files, and outputs separated per workspace. Your configuration controls which tools and directories each agent can touch.</p></div>
 </div>
-<p class="home-product__caption">Ongoing work requires the host computer or server and the Holon background daemon to stay running.</p>
+<p class="home-product__caption">Ongoing work requires the host computer or server and the Holon background daemon to stay running. <a href="/concepts/architecture-comparison">Architecture comparison →</a> · <a href="/assets/lite-paper/holon-lite-paper-en.pdf" type="application/pdf" hreflang="en" aria-label="Read the Holon lite paper in English (PDF)">Lite paper (PDF) ↗</a></p>
 </section>
 
 <!-- TEMPLATES:START -->
@@ -269,16 +269,16 @@ Explore ongoing roles, set up a code reviewer, or see how colleagues share an ag
 
 <section class="home-final">
 <div>
-<p class="home-kicker">Put your first agent to work</p>
+<p class="home-kicker">Start small</p>
 
-## Give your first agent a teammate.
+## Hand off one recurring job first.
 
-Start with two anonymized customer messages. Ask one agent to find a question they have in common. Give the question and both messages to a second agent to draft an FAQ. Check the answer against the originals before you publish.
+Pick a repository check, a PR review loop, or a weekly docs audit you already do by hand. Create one role agent from a template, set what needs your approval, and let it follow the task while you focus elsewhere.
 
 </div>
 <div class="home-final__actions">
 <a class="home-button" href="/getting-started/first-agent">Create your first agent</a>
-<a href="/blog/">Read the practical guides →</a>
+<a href="/guides/">Read step-by-step guides →</a>
 <a href="https://groups.google.com/g/holon-pioneers" target="_blank" rel="noreferrer">Join Holon Pioneers →</a>
 </div>
 </section>

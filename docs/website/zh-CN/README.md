@@ -10,26 +10,13 @@ order: 1
 
 <p class="home-eyebrow">面向个人开发者和一人公司</p>
 
-# 一个人，<span class="home-nowrap">一支 AI 团队。</span>
+# 一个人，<span class="home-nowrap">一支常驻在岗的 AI 团队。</span>
 
-<p class="home-hero__lede"><strong>你离开电脑，团队依然在岗。</strong><br>用开源的 Holon 在自己的电脑或服务器上组建 AI 团队。让不同的 Agent 长期负责研发、测试、文档和运营，遇到需要你决定的事再来找你。</p>
+<p class="home-hero__lede">用开源的 Holon 在自己的电脑或服务器上组建 AI 团队。让不同的 Agent 长期负责研发、测试、文档和运营，离开电脑也能持续跟进，遇到需要你决定的事再来找你。</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">安装并开始</a>
 <a class="home-button home-button--quiet" href="#release-example">看团队如何协作 ↓</a>
-</div>
-
-<div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
-<div class="home-mobile__header">
-<h2 id="clients-title">客户端下载</h2>
-<span>连接电脑或服务器上的 Holon 服务</span>
-</div>
-<div class="home-client-pills">
-<a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">下载 Android APK ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS 菜单栏应用 (.dmg) ↗</a>
-</div>
-<p class="home-mobile__links"><a href="https://getholon.cn/">中国大陆下载镜像 ↗</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a> · <a href="/zh-CN/concepts/architecture-comparison">运行时架构对比 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
 </div>
 
 </div>
@@ -115,6 +102,19 @@ order: 1
 <div class="home-stage__callout"><span>03 · 由你决定</span><strong>现在就能审稿</strong><p>你在手机上看一眼 Holon Bot 的汇总，就可以先审稿，等检查结果出来再决定何时发布。</p></div>
 </div>
 <a href="#capabilities">了解团队如何等到结果再继续 ↓</a>
+</div>
+
+<div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
+<div class="home-mobile__header">
+<h2 id="clients-title">多端客户端</h2>
+<span>配对连接电脑或服务器上的 Holon 服务</span>
+</div>
+<div class="home-client-pills">
+<a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">下载 Android APK ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS 菜单栏应用 (.dmg) ↗</a>
+</div>
+<p class="home-mobile__links"><a href="https://getholon.cn/">中国大陆下载镜像 ↗</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a></p>
 </div>
 </section>
 
@@ -225,7 +225,7 @@ holon onboard && holon daemon start
 <div><h3>团队共享常驻 Agent</h3><p>部署到团队服务器后，成员可以向同一个 Agent 补充测试反馈或交接问题，沿着已有 WorkItem 继续推进。</p></div>
 <div><h3>工作区与权限边界清晰</h3><p>不同项目的文件与产物隔离在各自工作区中，Agent 可访问的目录与工具链完全由你的配置决定。</p></div>
 </div>
-<p class="home-product__caption">持续跟进需要运行 Holon 的电脑或服务器及后台服务保持开启。</p>
+<p class="home-product__caption">持续跟进需要运行 Holon 的电脑或服务器及后台服务保持开启。<a href="/zh-CN/concepts/architecture-comparison">运行时架构对比 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
 </section>
 
 <!-- TEMPLATES:START -->
@@ -269,16 +269,16 @@ holon onboard && holon daemon start
 
 <section class="home-final">
 <div>
-<p class="home-kicker">从这里继续</p>
+<p class="home-kicker">从一个角色开始</p>
 
-## 给你的第一个 Agent 找个搭档。
+## 先交出一件你不想反复盯着的事。
 
-找两份匿名用户反馈，请一个 Agent 找出大家都在问的问题。把问题和原文交给另一个 Agent 起草 FAQ，再由你对照原文核实，决定是否采用。
+选一件你平时要手动盯着的日常工作，比如跟进 PR 检查、核对文档变更或定期巡检仓库。从现成模板创建第一个常驻角色，写清哪些动作需要你拍板，剩下的跟进交给它。
 
 </div>
 <div class="home-final__actions">
 <a class="home-button" href="/zh-CN/getting-started/first-agent">创建第一个 Agent</a>
-<a href="/zh-CN/blog/">阅读实践文章 →</a>
+<a href="/zh-CN/guides/">查看任务实战指南 →</a>
 <a href="https://groups.google.com/g/holon-pioneers" target="_blank" rel="noreferrer">加入 Holon Pioneers 社区 →</a>
 </div>
 </section>
