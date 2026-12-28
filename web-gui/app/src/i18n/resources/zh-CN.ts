@@ -1089,6 +1089,7 @@ const zh: Record<string, any> = {
         instanceIdLabel: "连接器实例 ID",
         instanceIdHint: "如已有连接器使用同名，请改用其他 ID；不会接管已有实例。",
         noCredentialNote: "该包不需要认证，因此不得引用凭证配置。",
+        oauthProfileRequired: "请先在 Holon 宿主上完成 OAuth 登录，再选择对应的凭据配置。",
         apiProfileRequired: "请选择匹配的 api_key 凭证。使用同一 ID 的实例共享凭证，请核对目标及映射。",
         profileExists: "该 ID 已存在。请选择现有凭证，或使用新 ID。",
         fieldsRequired: "请填写所有凭证字段。",

@@ -434,6 +434,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "okx-mcp",
                 "playwright-mcp",
                 "slack",
+                "todoist-mcp",
                 "upbit-public",
             ],
         )

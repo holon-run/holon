@@ -15,6 +15,7 @@ use axum::{routing::get, Router};
 use holon_config::{
     ConnectorBindingConfigFile, ConnectorPackageSource, CredentialKind, CredentialProfileFile,
     HttpConnectorAuth, HttpCredentialBinding, HttpCredentialField, HttpCredentialHeader,
+    OAuthCredentialState,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -928,6 +929,166 @@ fn strict_branch_validation_rejects_cross_fields_openrpc_and_auth_violations() {
         .contains("bound to an HTTP target"));
     http_bound.http_binding = None;
     remote_lock.validate_credential(Some(&http_bound)).unwrap();
+}
+
+#[test]
+fn remote_mcp_oauth_package_requires_oauth_profile() {
+    let oauth_lock = PackageLock {
+        schema: 1,
+        source: ConnectorPackageSource::Official,
+        origin: "https://holon.run".to_owned(),
+        id: "demo-remote-mcp".to_owned(),
+        version: "1.0.0".to_owned(),
+        name: "Demo Remote MCP".to_owned(),
+        summary: "Test".to_owned(),
+        description: Some("README.md".to_owned()),
+        protocol: "mcp".to_owned(),
+        base_url: "https://mcp.example.com/v1/mcp".to_owned(),
+        api_schema: None,
+        auth_type: "oauth".to_owned(),
+        auth: Some(HttpConnectorAuth::OAuth {}),
+        capabilities: vec!["mcp".to_owned(), "mcp-streamable-http".to_owned()],
+        installed_at: chrono::Utc::now(),
+        files: Vec::new(),
+        mcp: None,
+        remote_mcp: Some(RemoteMcpPackageSpec {
+            transport: "streamable_http".to_owned(),
+            permissions: vec![McpPermission::Tools],
+        }),
+    };
+    let oauth_profile = CredentialProfileFile {
+        kind: CredentialKind::OAuth,
+        material: String::new(),
+        username: None,
+        password: None,
+        fields: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: Some(OAuthCredentialState {
+            token_endpoint: Some("https://todoist.com/oauth/access_token".to_owned()),
+            client_id: Some("cid".to_owned()),
+            client_secret: None,
+            token_endpoint_auth_method: None,
+            resource: Some("https://ai.todoist.net/mcp".to_owned()),
+            access_token: Some("access".to_owned()),
+            refresh_token: Some("refresh".to_owned()),
+            token_type: Some("Bearer".to_owned()),
+            scopes: vec!["data:read_write".to_owned()],
+            expires_at: Some(1_900_000_000),
+        }),
+    };
+    oauth_lock
+        .validate_credential(Some(&oauth_profile))
+        .unwrap();
+    let bearer_profile = CredentialProfileFile::new(CredentialKind::BearerToken, "tok".to_owned());
+    assert!(oauth_lock
+        .validate_credential(Some(&bearer_profile))
+        .unwrap_err()
+        .to_string()
+        .contains("OAuth credential profile"));
+    assert!(oauth_lock.validate_credential(None).is_err());
+}
+
+#[test]
+fn openapi3_catalog_entry_rejects_oauth_auth() {
+    let entry = CatalogVersionEntry {
+        version: "1.0.0".to_owned(),
+        protocol: "openapi3".to_owned(),
+        base_url: "https://api.example.com".to_owned(),
+        api_schema: Some("openapi.yaml".to_owned()),
+        auth: Some(HttpConnectorAuth::OAuth {}),
+        capabilities: vec!["http".to_owned(), "openapi3".to_owned()],
+        files: Vec::new(),
+        operations: Vec::new(),
+        methods: Vec::new(),
+        mcp: None,
+        remote_mcp: None,
+    };
+    assert!(entry
+        .check_compatibility()
+        .unwrap_err()
+        .to_string()
+        .contains("openapi3 packages do not support oauth auth"));
+}
+
+const REMOTE_MCP_OAUTH_MANIFEST: &str = r#"formatVersion: 1
+id: demo-remote-mcp-oauth
+version: 1.0.0
+name: Demo Remote MCP OAuth
+summary: Isolated Streamable HTTP MCP OAuth fixture.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://ai.todoist.net/mcp
+auth:
+  type: oauth
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
+"#;
+
+#[tokio::test]
+async fn remote_mcp_oauth_catalog_package_installs_and_locks_oauth_auth() {
+    let home = tempfile::tempdir().unwrap();
+    let files: Vec<(&'static str, Vec<u8>)> = vec![
+        (
+            "demo-remote-mcp-oauth/1.0.0/connector.yaml",
+            REMOTE_MCP_OAUTH_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "demo-remote-mcp-oauth/1.0.0/README.md",
+            FIXTURE_README_V1.as_bytes().to_vec(),
+        ),
+    ];
+    let entries = vec![json!({
+        "id": "demo-remote-mcp-oauth",
+        "name": "Demo Remote MCP OAuth",
+        "summary": "Isolated Streamable HTTP MCP OAuth fixture.",
+        "protocol": "mcp",
+        "versions": [
+            {
+                "version": "1.0.0",
+                "transport": "streamable_http",
+                "baseUrl": "https://ai.todoist.net/mcp",
+                "auth": {"type": "oauth"},
+                "permissions": ["tools"],
+                "requires": {"capabilities": ["mcp", "mcp-streamable-http"]},
+                "description": "README.md",
+                "files": file_records(&files),
+            }
+        ],
+    })];
+    let index_json = catalog_index_with(entries);
+    let (origin, _) = serve_catalog(index_json, files).await;
+    let http = catalog_http_client().unwrap();
+    let index = fetch_catalog_index(&http, &origin).await.unwrap();
+    let (connector, version, _) = index
+        .version("demo-remote-mcp-oauth", Some("1.0.0"))
+        .unwrap();
+    let (outcome, lock) = install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        connector,
+        version,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, InstallOutcome::Installed);
+    assert_eq!(lock.auth_type, "oauth");
+    assert!(matches!(lock.auth, Some(HttpConnectorAuth::OAuth {})));
+    let loaded = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "demo-remote-mcp-oauth",
+        "1.0.0",
+    )
+    .unwrap();
+    assert_eq!(loaded.lock.auth_type, "oauth");
 }
 
 #[tokio::test]

@@ -62,9 +62,9 @@
       "additionalProperties": false,
       "required": ["type"],
       "properties": {
-        "type": { "enum": ["none", "bearer"] }
+        "type": { "enum": ["none", "bearer", "oauth"] }
       },
-      "description": "First-version authentication for Remote MCP, GraphQL, and JSON-RPC packages: none or bearer only."
+      "description": "First-version authentication for Remote MCP, GraphQL, and JSON-RPC packages: none, bearer, or oauth (host-managed OAuth credential profile)."
     },
     "sensitiveName": {
       "type": "string",

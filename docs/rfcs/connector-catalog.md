@@ -141,8 +141,9 @@ keeping the existing index URL and structure (no dual index):
 | JSON-RPC | `protocol: jsonrpc`, `baseUrl`, `apiSchema` (self-contained OpenRPC JSON, e.g. `openrpc.json`) | `http`, `jsonrpc` | Verified version-local OpenRPC JSON document (at least one valid method), pinned by file digest and local lock; forbids external `$ref`, path traversal, and `servers` entries whose resolved endpoint (origin and path) differs from `baseUrl`; never fetched online or fallen back |
 
 - **Closed fields, auth, and identity**: all three new branches support only
-  `auth.type: none | bearer` in v1 (`none` forbids a credential profile;
-  `bearer` binds a token-only `bearer_token` profile on the instance). `baseUrl`
+  `auth.type: none | bearer | oauth` in v1 (`none` forbids a credential profile;
+  `bearer` binds a token-only `bearer_token` profile on the instance; `oauth`
+  binds a host-managed OAuth credential profile refreshed by the host). `baseUrl`
   is the full service endpoint preserving its path. Required capabilities must
   match the branch set exactly without duplicates. A connector `id` keeps one
   `protocol` across all versions, and an `mcp` `id` also keeps one `transport`

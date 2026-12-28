@@ -1088,6 +1088,7 @@ const en = {
         instanceIdLabel: "Connector instance ID",
         instanceIdHint: "Use another id if an existing connector already uses this name; existing instances are never taken over.",
         noCredentialNote: "This package requires no authentication, so it must not reference a credential profile.",
+        oauthProfileRequired: "Sign in with OAuth on the Holon host first, then select the matching profile.",
         apiProfileRequired: "Select a matching api_key profile. Instances sharing this ID use the same credentials. Check the target and mapping before saving.",
         profileExists: "That ID already exists. Select it or use a new ID.",
         fieldsRequired: "Complete every credential field.",

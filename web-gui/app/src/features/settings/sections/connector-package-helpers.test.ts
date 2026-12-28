@@ -17,6 +17,8 @@ import {
   buildSwitchRequest,
   canCommitSwitch,
   compatibleBearerProfiles,
+  compatibleHttpProfiles,
+  compatibleOAuthProfiles,
   compatibleMcpProfiles,
   defaultPackageInstanceId,
   emptySwitchConfirmationDraft,
@@ -137,22 +139,29 @@ describe("connector package helpers", () => {
   it("rejects auth types the GUI cannot configure instead of treating them as none", () => {
     expect(isSupportedPackageAuth("none")).toBe(true);
     expect(isSupportedPackageAuth("bearer")).toBe(true);
-    expect(isSupportedPackageAuth("oauth")).toBe(false);
+    expect(isSupportedPackageAuth("oauth")).toBe(true);
     expect(isSupportedPackageAuth("apikey")).toBe(false);
 
-    const pkg = installed({ authType: "oauth" });
+    const pkg = installed({
+      protocol: "mcp",
+      authType: "oauth",
+      capabilities: ["mcp", "mcp-streamable-http"],
+      remoteMcp: { transport: "streamable_http", permissions: ["tools"] },
+    });
     const withProfile = buildPackageInstanceDefinition({
       connectorId: "social",
       pkg,
       credentialProfile: "any-profile",
     });
-    expect(withProfile.error).toBe(UNSUPPORTED_PACKAGE_AUTH_ERROR);
-    expect(withProfile.definition).toBeUndefined();
+    expect(withProfile.error).toBeUndefined();
+    expect(withProfile.definition).toBeDefined();
 
-    // Without any profile the package still never registers as anonymous.
-    const anonymousLooking = buildPackageInstanceDefinition({ connectorId: "social", pkg });
-    expect(anonymousLooking.error).toBe(UNSUPPORTED_PACKAGE_AUTH_ERROR);
-    expect(anonymousLooking.definition).toBeUndefined();
+    // A remote MCP oauth package still requires a profile reference.
+    const missingProfile = buildPackageInstanceDefinition({ connectorId: "social", pkg });
+    expect(missingProfile.error).toBe(
+      "A credential profile is required for oauth packages.",
+    );
+    expect(missingProfile.definition).toBeUndefined();
 
     expect(
       buildPackageInstanceDefinition({
@@ -213,6 +222,21 @@ describe("connector package helpers", () => {
     expect(compatibleBearerProfiles(profiles).map((profile) => profile.profile)).toEqual([
       "billing-bearer",
     ]);
+  });
+
+  it("filters oauth profiles to configured host-managed OAuth entries", () => {
+    const profiles: CredentialProfileStatus[] = [
+      { profile: "todoist-oauth", kind: "oauth", configured: true, hasOauth: true },
+      { profile: "draft-oauth", kind: "oauth", configured: false, hasOauth: true },
+      { profile: "bearer-token", kind: "bearer_token", configured: true, hasMaterial: true },
+      { profile: "fielded-oauth", kind: "oauth", configured: true, hasOauth: true, fieldKeys: ["x"] },
+    ];
+    expect(compatibleOAuthProfiles(profiles).map((profile) => profile.profile)).toEqual([
+      "todoist-oauth",
+    ]);
+    expect(
+      compatibleHttpProfiles(profiles, "oauth").map((profile) => profile.profile),
+    ).toEqual(["todoist-oauth"]);
   });
 
   it("requires item-by-item confirmations before a commit request is built", () => {
@@ -295,9 +319,9 @@ describe("connector package helpers", () => {
     expect(unsupportedSwitchAuthType("none", "bearer")).toBeNull();
     expect(unsupportedSwitchAuthType(null, null)).toBeNull();
     // Same unsupported type on both sides: no authChange, still rejected.
-    expect(unsupportedSwitchAuthType("oauth", "oauth")).toBe("oauth");
-    expect(unsupportedSwitchAuthType("none", "oauth")).toBe("oauth");
-    expect(unsupportedSwitchAuthType("oauth", "none")).toBe("oauth");
+    expect(unsupportedSwitchAuthType("apikey", "apikey")).toBe("apikey");
+    expect(unsupportedSwitchAuthType("none", "apikey")).toBe("apikey");
+    expect(unsupportedSwitchAuthType("apikey", "none")).toBe("apikey");
 
     const confirmations: ConnectorSwitchConfirmations = {
       target: true,
@@ -330,8 +354,8 @@ describe("connector package helpers", () => {
         targetVersion: "2.0.0",
         confirm: false,
         draft,
-        currentAuthType: "oauth",
-        targetAuthType: "oauth",
+        currentAuthType: "apikey",
+        targetAuthType: "apikey",
       }),
     ).toEqual({ to: "2.0.0", latest: false, confirm: false });
 
@@ -343,8 +367,8 @@ describe("connector package helpers", () => {
         diff: sameTypeDiff,
         confirmations,
         draft: { ...draft, confirmTarget: true },
-        currentAuthType: "oauth",
-        targetAuthType: "oauth",
+        currentAuthType: "apikey",
+        targetAuthType: "apikey",
       }),
     ).toBeNull();
 

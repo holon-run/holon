@@ -216,6 +216,7 @@ pub fn validate_http_material(
     let basic = profile.username.is_some() || profile.password.is_some();
     let valid = match auth {
         HttpConnectorAuth::None {} => false,
+        HttpConnectorAuth::OAuth {} => false,
         HttpConnectorAuth::Bearer {} => {
             !basic && profile.fields.is_empty() && valid_value(&profile.material)
         }

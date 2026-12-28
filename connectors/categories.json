@@ -3,6 +3,7 @@
   "displayOrder": [
     "notion",
     "slack",
+    "todoist-mcp",
     "playwright-mcp",
     "chrome-devtools-mcp",
     "context7-mcp",
@@ -210,6 +211,9 @@
     ],
     "okx-mcp": [
       "blockchain"
+    ],
+    "todoist-mcp": [
+      "productivity"
     ]
   }
 }

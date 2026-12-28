@@ -550,6 +550,9 @@ fn prompt_binding(
     match &binding.auth {
         HttpConnectorAuth::Basic {} => writeln!(output, "Authorization: Basic")?,
         HttpConnectorAuth::Bearer {} => writeln!(output, "Authorization: Bearer")?,
+        HttpConnectorAuth::OAuth {} => {
+            writeln!(output, "Authorization: Bearer (OAuth access token)")?
+        }
         HttpConnectorAuth::Headers { headers, .. } => {
             for h in headers {
                 writeln!(output, "{}: {}", h.name, h.template)?;

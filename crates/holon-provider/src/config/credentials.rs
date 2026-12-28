@@ -109,6 +109,7 @@ pub struct HttpCredentialBinding {
 pub enum HttpConnectorAuth {
     None {},
     Bearer {},
+    OAuth {},
     Basic {},
     Headers {
         fields: Vec<HttpCredentialField>,

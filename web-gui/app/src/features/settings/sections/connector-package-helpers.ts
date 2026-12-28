@@ -22,7 +22,13 @@ export function isAnonymousPackageAuth(authType: string): boolean {
  * Any other auth type must be rejected explicitly instead of silently
  * behaving like an anonymous package.
  */
-export const SUPPORTED_PACKAGE_AUTH_TYPES: readonly string[] = ["none", "bearer", "basic", "headers"];
+export const SUPPORTED_PACKAGE_AUTH_TYPES: readonly string[] = [
+  "none",
+  "bearer",
+  "oauth",
+  "basic",
+  "headers",
+];
 
 export function isSupportedPackageAuth(authType: string): boolean {
   return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
@@ -360,12 +366,32 @@ export function packageCredentialFields(authType: string, auth?: ConnectorHttpAu
   return fields.every((field): field is string => !!field) ? fields : [];
 }
 
+/**
+ * Configured OAuth profiles (host-managed access/refresh token) an OAuth
+ * package instance may reference.
+ */
+export function compatibleOAuthProfiles(
+  profiles: readonly CredentialProfileStatus[],
+): CredentialProfileStatus[] {
+  return profiles.filter(
+    (profile) =>
+      profile.configured &&
+      profile.kind === "oauth" &&
+      profile.hasOauth === true &&
+      !profile.hasUsername &&
+      !profile.hasPassword &&
+      !profile.fieldKeys?.length &&
+      !profile.headerKeys?.length,
+  );
+}
+
 export function compatibleHttpProfiles(
   profiles: readonly CredentialProfileStatus[],
   authType: string,
   auth?: ConnectorHttpAuth,
 ): CredentialProfileStatus[] {
   if (authType === "bearer") return compatibleBearerProfiles(profiles);
+  if (authType === "oauth") return compatibleOAuthProfiles(profiles);
   const fields = packageCredentialFields(authType, auth);
   return profiles.filter((profile) => {
     if (!profile.configured || profile.kind !== "api_key" || profile.hasOauth || profile.hasMaterial) return false;
@@ -446,7 +472,10 @@ export function buildPackageInstanceDefinition(input: {
   // Unsupported auth must never fall through as an anonymous registration.
   if (
     !isSupportedPackageAuth(input.pkg.authType) ||
-    (simpleAuthOnly && input.pkg.authType !== "none" && input.pkg.authType !== "bearer") ||
+    (simpleAuthOnly &&
+      input.pkg.authType !== "none" &&
+      input.pkg.authType !== "bearer" &&
+      input.pkg.authType !== "oauth") ||
     (input.pkg.authType === "headers" && !packageCredentialFields("headers", input.pkg.httpAuth).length)
   ) {
     return { connectorId, error: UNSUPPORTED_PACKAGE_AUTH_ERROR };
