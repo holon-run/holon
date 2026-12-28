@@ -441,6 +441,7 @@ pub(crate) fn purge_private_history_with_batch_rows(
             );
             assert_execution_settled_tx(tx, agent_id)?;
             assert_no_live_resources_tx(tx, agent_id)?;
+            force_detach_shared_blocking_records_tx(tx, agent_id)?;
             if proof.purge_started && !proof.purged {
                 assert_safe_ownership_without_commands_tx(tx, agent_id)?;
             } else {
@@ -621,7 +622,9 @@ pub(crate) fn export_private_history(
     connection.pragma_update(None, "query_only", true)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
     fenced_identity_tx(&tx, agent_id, expected_incarnation)?;
-    assert_safe_ownership_tx(&tx, agent_id)?;
+    let is_force = is_active_force_delete_job_tx(&tx, agent_id)?;
+    assert_safe_ownership_inner(&tx, agent_id, true, None, is_force)
+        .map_err(mark_ownership_assert)?;
     assert_payload_ownership_tx(&tx, agent_id)?;
     assert_search_schema_tx(&tx)?;
     let mut tables = serde_json::Map::new();
@@ -690,10 +693,8 @@ pub(super) const SEALED_DERIVED_PRIVATE_TABLES: [&str; 5] = [
     "provider_queue_parking",
 ];
 
-pub(super) const SEALED_DERIVED_DEPENDENT_TABLES: [&str; 2] = [
-    "provider_recovery_requests",
-    "provider_recovery_episodes",
-];
+pub(super) const SEALED_DERIVED_DEPENDENT_TABLES: [&str; 2] =
+    ["provider_recovery_requests", "provider_recovery_episodes"];
 
 fn assert_sealed_projection_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     if table_exists(tx, "operator_notifications")? {
@@ -711,7 +712,10 @@ fn assert_sealed_projection_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -
             [agent_id],
             |r| r.get(0),
         )?;
-        ensure!(!invalid, "malformed or conflicting operator_notifications row");
+        ensure!(
+            !invalid,
+            "malformed or conflicting operator_notifications row"
+        );
     }
     if table_exists(tx, "operator_inbox_recent")? && table_exists(tx, "briefs")? {
         let foreign_brief: bool = tx.query_row(
@@ -723,7 +727,10 @@ fn assert_sealed_projection_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -
             [agent_id],
             |r| r.get(0),
         )?;
-        ensure!(!foreign_brief, "operator_inbox_recent references another agent's brief");
+        ensure!(
+            !foreign_brief,
+            "operator_inbox_recent references another agent's brief"
+        );
     }
     Ok(())
 }
@@ -778,6 +785,85 @@ pub(super) fn purge_sealed_projections_tx(
     finish_purge_tx(tx, agent_id, incarnation, now)
 }
 
+fn is_active_force_delete_job_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<bool> {
+    Ok(table_exists(tx, "agent_force_delete_audits")?
+        && table_exists(tx, "agent_deletion_jobs")?
+        && tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_deletion_jobs j
+                JOIN agent_force_delete_audits f USING(deletion_id)
+                WHERE j.agent_id = ?1
+            )",
+            [agent_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
+/// Read-only preflight equivalent of the pre-purge invariants enforced by
+/// [`purge_private_history_with_batch_rows`] at `Index`, so `deletion-repair`
+/// dry-run never reports `safe_to_repair = true` when re-queuing `Index` would
+/// immediately trip a deterministic live-resource, ownership, or schema check.
+pub(super) fn check_index_pre_purge_readiness_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    purge_started: bool,
+) -> Result<()> {
+    assert_no_live_resources_tx(tx, agent_id)?;
+    let is_force = is_active_force_delete_job_tx(tx, agent_id)?;
+    assert_safe_ownership_inner(tx, agent_id, !purge_started, None, is_force)
+        .map_err(mark_ownership_assert)?;
+    assert_payload_ownership_tx(tx, agent_id)?;
+    assert_search_schema_tx(tx)
+}
+
+fn force_detach_shared_blocking_records_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    let is_force = table_exists(tx, "agent_force_delete_audits")?
+        && table_exists(tx, "agent_deletion_jobs")?
+        && tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_deletion_jobs j
+                JOIN agent_force_delete_audits f USING(deletion_id)
+                WHERE j.agent_id = ?1
+            )",
+            [agent_id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if !is_force {
+        return Ok(());
+    }
+    let removed_reports = if table_exists(tx, "content_reports")? {
+        tx.execute(
+            "DELETE FROM content_reports WHERE agent_id = ?1",
+            [agent_id],
+        )?
+    } else {
+        0
+    };
+    let removed_delegations = if table_exists(tx, "work_item_delegations")? {
+        tx.execute(
+            "DELETE FROM work_item_delegations WHERE parent_agent_id = ?1 OR child_agent_id = ?1",
+            [agent_id],
+        )?
+    } else {
+        0
+    };
+    if removed_reports > 0 || removed_delegations > 0 {
+        super::evidence::append_audit_event_tx(
+            tx,
+            None,
+            &crate::types::AuditEvent::legacy(
+                "agent_force_delete_shared_records_detached",
+                serde_json::json!({
+                    "agent_id": agent_id,
+                    "removed_content_reports": removed_reports,
+                    "removed_work_item_delegations": removed_delegations,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// Atomic finalize convergence: sweeps any post-Index derived/projection
 /// stragglers (cursors, notifications, internal recovery accounting) and, if
 /// all exportable private/shared history is provably 0-row cleared, mints a
@@ -791,10 +877,11 @@ pub(crate) fn reconcile_and_verify_finalize_cleanup_tx(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let agent_id = &identity.agent_id;
+    force_detach_shared_blocking_records_tx(tx, agent_id)?;
     let existing_proof = proof_tx(tx, agent_id)?;
-    let has_current_purged_proof = existing_proof
-        .as_ref()
-        .is_some_and(|p| p.incarnation == identity.incarnation && p.settled && p.purged && !p.purge_started);
+    let has_current_purged_proof = existing_proof.as_ref().is_some_and(|p| {
+        p.incarnation == identity.incarnation && p.settled && p.purged && !p.purge_started
+    });
     let can_sweep_and_mint = has_current_purged_proof || job.archive_path.is_none() || {
         job.archive_path.as_ref().is_some_and(|p| p.exists())
             || job.cleanup_deferred.iter().any(|r| r == "unsafe_home")
@@ -1740,12 +1827,12 @@ fn assert_safe_ownership_with_auto_cache_tx(
     agent_id: &str,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id, true, precomputed_auto_mismatches)
+    assert_safe_ownership_inner(tx, agent_id, true, precomputed_auto_mismatches, false)
         .map_err(mark_ownership_assert)
 }
 
 fn assert_safe_ownership_without_commands_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id, false, None).map_err(mark_ownership_assert)
+    assert_safe_ownership_inner(tx, agent_id, false, None, false).map_err(mark_ownership_assert)
 }
 
 /// Mark an ownership invariant violation, but keep a storage/IO failure on the
@@ -1763,6 +1850,7 @@ fn assert_safe_ownership_inner(
     agent_id: &str,
     check_commands: bool,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
+    allow_force_detachable_shared_records: bool,
 ) -> Result<()> {
     if check_commands {
         assert_command_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
@@ -1783,16 +1871,27 @@ fn assert_safe_ownership_inner(
         );
     }
     // These records belong jointly to another principal, not just to this agent.
-    for sql in [
-        "SELECT EXISTS(SELECT 1 FROM content_reports WHERE agent_id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM work_item_delegations WHERE parent_agent_id = ?1 OR child_agent_id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM agent_supervisions s
-         JOIN agent_identities i ON i.agent_id = s.child_agent_id
-         WHERE s.supervisor_agent_id = ?1 AND s.state != 'closed'
-           AND i.status != 'deleted')",
-    ] {
-        ensure!(!exists(tx, sql, agent_id)?, "shared history requires explicit ownership resolution");
+    // On `--force` jobs, `content_reports` and `work_item_delegations` are
+    // detached with host audit at the start of `Index` purge.
+    if !allow_force_detachable_shared_records {
+        for sql in [
+            "SELECT EXISTS(SELECT 1 FROM content_reports WHERE agent_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM work_item_delegations WHERE parent_agent_id = ?1 OR child_agent_id = ?1)",
+        ] {
+            ensure!(!exists(tx, sql, agent_id)?, "shared history requires explicit ownership resolution");
+        }
     }
+    ensure!(
+        !exists(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM agent_supervisions s
+             JOIN agent_identities i ON i.agent_id = s.child_agent_id
+             WHERE s.supervisor_agent_id = ?1 AND s.state != 'closed'
+               AND i.status != 'deleted')",
+            agent_id,
+        )?,
+        "shared history requires explicit ownership resolution"
+    );
     for (table, owners) in unclassified_ownership_schema(tx)? {
         for owner in owners {
             let predicate = if owner == "seed_id" {
@@ -1882,7 +1981,9 @@ fn assert_message_wait_receipt_owner_tx(
     let caller = identity_tx(tx, &caller_scope.agent_id)
         .context("message wait caller identity is missing")?;
     let target = if purging_target {
-        let caller_reincarnated_after_purge = if caller.incarnation == caller_scope.identity_incarnation {
+        let caller_reincarnated_after_purge = if caller.incarnation
+            == caller_scope.identity_incarnation
+        {
             false
         } else if caller.incarnation > caller_scope.identity_incarnation {
             let old_task_exists = exists(
@@ -1890,21 +1991,23 @@ fn assert_message_wait_receipt_owner_tx(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1)",
                 task_id,
             )?;
-            let reservation_source: Option<String> = if table_exists(tx, "agent_identity_reservations")? {
-                tx.query_row(
-                    "SELECT source FROM agent_identity_reservations WHERE agent_id = ?1",
-                    [&caller.agent_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-            } else {
-                None
-            };
+            let reservation_source: Option<String> =
+                if table_exists(tx, "agent_identity_reservations")? {
+                    tx.query_row(
+                        "SELECT source FROM agent_identity_reservations WHERE agent_id = ?1",
+                        [&caller.agent_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
             let caller_proof_purged = proof_tx(tx, &caller.agent_id)?
                 .is_some_and(|p| p.incarnation >= caller_scope.identity_incarnation && p.purged);
             ensure!(
                 !old_task_exists
-                    && (reservation_source.as_deref() == Some("reincarnation") || caller_proof_purged),
+                    && (reservation_source.as_deref() == Some("reincarnation")
+                        || caller_proof_purged),
                 "message wait caller incarnation differs from original scope group"
             );
             true
@@ -2235,10 +2338,7 @@ fn assert_message_wait_receipt_owner_tx(
             "canonical terminal message wait Task target or recovery binding differs from original ACK"
         );
     } else {
-        ensure!(
-            caller_history_purged,
-            "message wait Task record is missing"
-        );
+        ensure!(caller_history_purged, "message wait Task record is missing");
     }
     if table_exists(tx, "dispatch_memory_auto_commands")? {
         ensure!(

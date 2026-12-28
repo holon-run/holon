@@ -531,7 +531,10 @@ async fn peer_message_wait_caller_first_deletion_fails_closed_preserving_target_
             [&fixture.receipt_nonce],
             |r| r.get(0),
         )?;
-        assert!(!receipt_exists, "shared receipt must be removed once target is deleted");
+        assert!(
+            !receipt_exists,
+            "shared receipt must be removed once target is deleted"
+        );
         Ok(())
     })
     .unwrap();

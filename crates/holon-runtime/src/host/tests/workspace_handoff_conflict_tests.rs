@@ -549,29 +549,23 @@ async fn handoff_conflict_retain_conflicting_root_recovers_idempotently_and_pres
         "removed_at_mismatch",
     );
 
-    // Existing quarantine-worktree must NOT relax its checks to accept a conflicting row,
-    // and force-delete must NOT bypass the parked #5574 job.
-    let force_err = host
-        .begin_force_delete_agent(
-            &target.agent_id,
-            crate::host::ForceDeleteSubmitOptions {
-                expected_incarnation: target.incarnation,
-                reason: "attempt bypass".into(),
-                confirm: true,
-                cascade_supervised_children: false,
-                archive: true,
-                confirmation_token: None,
-                control_principal: "trusted_local_operator".into(),
-                declared_caller_agent_id: None,
-            },
-        )
+    // Previewing force-delete on a parked #5574 job shows eligible in-place takeover
+    // without mutating the parked job during dry-run preview; explicit non-force
+    // `retain_conflicting_root` continues to resolve the original job directly.
+    let takeover_preview = host
+        .preview_force_delete_agent(&target.agent_id, Some(target.incarnation), false, true)
         .await
-        .expect_err("force delete must not bypass a parked #5574 job");
+        .unwrap();
     assert!(
-        force_err
-            .to_string()
-            .contains("force_delete_existing_job_conflict"),
-        "{force_err}"
+        takeover_preview.eligible,
+        "force-delete preview must offer in-place rescue for parked #5574 job: {takeover_preview:?}"
+    );
+    assert_eq!(
+        takeover_preview
+            .existing_job
+            .as_ref()
+            .map(|j| j.deletion_id.as_str()),
+        Some(parked.deletion_id.as_str())
     );
 
     let decision = AgentDeletionResolution::RetainConflictingRoot {
@@ -1102,24 +1096,13 @@ async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_an
     let before_a = raw_root_row(db, "canonical_root:ws-a");
     let before_b = raw_root_row(db, "canonical_root:ws-b");
 
-    // Force-delete target -> parks in Quarantined / Workspace / OwnershipResolution on root A.
-    let preview = host
-        .preview_force_delete_agent(&target.agent_id, Some(target.incarnation), false, false)
-        .await
-        .unwrap();
-    let (_, job, _) = host
-        .begin_force_delete_agent(
+    // Safe cleanup on target -> parks in NeedsAttention / Workspace / OwnershipResolution on root A.
+    let (_, job, _, _) = host
+        .begin_control_plane_agent_cleanup(
             &target.agent_id,
-            crate::host::ForceDeleteSubmitOptions {
-                expected_incarnation: target.incarnation,
-                reason: "multi-root-counterexample".into(),
-                confirm: true,
-                cascade_supervised_children: false,
-                archive: false,
-                confirmation_token: preview.confirmation_token,
-                control_principal: "operator".into(),
-                declared_caller_agent_id: None,
-            },
+            target.incarnation,
+            "authenticated_operator_control",
+            None,
         )
         .await
         .unwrap();
@@ -1129,7 +1112,7 @@ async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_an
         .operator_agent_deletion_status(&target.agent_id)
         .unwrap();
     let parked = parked.unwrap();
-    assert_eq!(parked.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
     assert_eq!(parked.phase, AgentDeletionPhase::Workspace);
     assert_eq!(
         parked
@@ -1188,7 +1171,7 @@ async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_an
         .operator_agent_deletion_status(&target.agent_id)
         .unwrap();
     let still_parked = still_parked.unwrap();
-    assert_eq!(still_parked.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(still_parked.status, AgentDeletionStatus::NeedsAttention);
     assert_eq!(still_parked.updated_at, parked.updated_at);
     assert!(still_parked.workspace_conflict_resolution.is_none());
 
@@ -1223,7 +1206,7 @@ async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_an
         1
     );
 
-    // Step 1: retain-conflicting-root on A -> keeps job Quarantined and advances active conflict to B!
+    // Step 1: retain-conflicting-root on A -> keeps job NeedsAttention and advances active conflict to B!
     let (_, after_a, _) = host
         .resolve_agent_deletion(
             &target.agent_id,
@@ -1236,21 +1219,13 @@ async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_an
         )
         .await
         .unwrap();
-    assert_eq!(after_a.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(after_a.status, AgentDeletionStatus::NeedsAttention);
     assert_eq!(
         after_a
             .workspace_conflict
             .as_ref()
             .and_then(|c| c.execution_root_id.as_deref()),
         Some("canonical_root:ws-b")
-    );
-    assert!(
-        after_a
-            .quarantine
-            .as_ref()
-            .is_some_and(|q| q.next_action.contains("canonical_root:ws-b")),
-        "quarantine next_action must advance to root B: {:?}",
-        after_a.quarantine
     );
 
     // Step 2: retain-conflicting-root on B -> transitions original job to Pending!
@@ -1325,6 +1300,61 @@ async fn handoff_multi_canonical_root_removed_at_mismatch_sequential_recovery_an
         .collect();
     assert_eq!(handoff_audits.len(), 1);
     assert_eq!(handoff_audits[0].data["isolated_conflict_count"], 2);
+
+    // And verify `--force` on a second agent attached to the same two conflicting
+    // canonical roots auto-isolates both roots in one pass without parking.
+    let force_target = retained_cleanup_fixture(&host, "multi-canonical-force-target");
+    db.transaction(|tx| {
+        let mut state = db
+            .agent_states()
+            .latest(&force_target.agent_id)?
+            .unwrap_or_else(|| crate::types::AgentState::new(force_target.agent_id.clone()));
+        state.attached_workspaces = vec!["ws-a".into(), "ws-b".into()];
+        crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)
+    })
+    .unwrap();
+    let force_preview = host
+        .preview_force_delete_agent(
+            &force_target.agent_id,
+            Some(force_target.incarnation),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(force_preview.eligible, "{force_preview:?}");
+    let (_, force_job, _) = host
+        .begin_force_delete_agent(
+            &force_target.agent_id,
+            crate::host::ForceDeleteSubmitOptions {
+                expected_incarnation: force_target.incarnation,
+                reason: "auto-isolate-multi-root-conflicts".into(),
+                confirm: true,
+                cascade_supervised_children: false,
+                archive: false,
+                confirmation_token: force_preview.confirmation_token,
+                control_principal: "operator".into(),
+                declared_caller_agent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(force_job.clone()).await.unwrap();
+    let (force_final_id, force_final_job) = host
+        .operator_agent_deletion_status(&force_target.agent_id)
+        .unwrap();
+    assert_eq!(force_final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(
+        force_final_job.unwrap().status,
+        AgentDeletionStatus::Completed
+    );
+    let force_resources = host
+        .operator_deletion_resources(Some((&force_job.deletion_id, force_target.incarnation)))
+        .unwrap();
+    assert_eq!(force_resources.len(), 2);
+    assert_eq!(raw_root_row(db, "canonical_root:ws-a"), before_a);
+    assert_eq!(raw_root_row(db, "canonical_root:ws-b"), before_b);
+
     host.shutdown().await.unwrap();
 }
 

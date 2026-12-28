@@ -227,6 +227,7 @@ impl RuntimeHost {
                 scope_token,
             } => {
                 let mut execution_blockers = Vec::new();
+                let mut unabortable_live_mutex = false;
                 let target_live = match self
                     .loaded_runtime_for_force_delete(&target.identity.agent_id)
                     .await
@@ -234,6 +235,14 @@ impl RuntimeHost {
                     Some(rt) => rt.peek_force_delete_live_execution(&mut target.execution).await,
                     None => None,
                 };
+                if target_live.as_ref().is_some_and(|l| {
+                    matches!(
+                        l.exiting_or_in_flight,
+                        Some("resource_refresh_exit_pending" | "in_flight_admission" | "runtime_exiting")
+                    ) && l.run_id.is_none()
+                }) {
+                    unabortable_live_mutex = true;
+                }
                 execution_blockers.extend(build_execution_blockers(
                     &target.execution,
                     target_live.as_ref(),
@@ -246,6 +255,14 @@ impl RuntimeHost {
                         Some(rt) => rt.peek_force_delete_live_execution(&mut desc.execution).await,
                         None => None,
                     };
+                    if desc_live.as_ref().is_some_and(|l| {
+                        matches!(
+                            l.exiting_or_in_flight,
+                            Some("resource_refresh_exit_pending" | "in_flight_admission" | "runtime_exiting")
+                        ) && l.run_id.is_none()
+                    }) {
+                        unabortable_live_mutex = true;
+                    }
                     execution_blockers.extend(build_execution_blockers(
                         &desc.execution,
                         desc_live.as_ref(),
@@ -300,16 +317,7 @@ impl RuntimeHost {
                             None,
                             vec![descendants_scope.next_step.clone().unwrap_or_default()],
                         )
-                    } else if execution_blockers.iter().any(|b| b.kind != "stale_projection") {
-                        let is_unknown_only = execution_blockers
-                            .iter()
-                            .filter(|b| b.kind != "stale_projection")
-                            .all(|b| b.kind == "unknown_execution");
-                        let verdict = if is_unknown_only {
-                            "blocked_unknown_execution"
-                        } else {
-                            "blocked_active_execution"
-                        };
+                    } else if unabortable_live_mutex {
                         let steps: Vec<String> = execution_blockers
                             .iter()
                             .flat_map(|b| b.recovery_steps.iter().cloned())
@@ -321,7 +329,7 @@ impl RuntimeHost {
                             .join("; ");
                         (
                             false,
-                            verdict.to_owned(),
+                            "blocked_active_execution".to_owned(),
                             "force_delete_active_execution".to_owned(),
                             summary,
                             None,
@@ -372,7 +380,7 @@ impl RuntimeHost {
                     descendants: descendants_scope,
                     archive: default_archive,
                     external_resources,
-                    existing_job: None,
+                    existing_job: target.existing_stopped_job,
                     next_steps,
                 })
             }
@@ -545,6 +553,7 @@ impl RuntimeHost {
         let mut loaded_runtimes = Vec::new();
         for (id, _) in &scope_ids {
             if let Some(runtime) = self.loaded_runtime_for_force_delete(id).await {
+                runtime.abort_live_run_for_force_delete().await;
                 loaded_runtimes.push((id.clone(), runtime));
             }
         }

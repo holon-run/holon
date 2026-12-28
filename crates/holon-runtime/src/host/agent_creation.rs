@@ -700,9 +700,60 @@ impl RuntimeHost {
                     .map_err(|error| named_agent_invalid_name_error(&agent_id, error))
             })
             .transpose()?;
-        ensure_agent_home_layout(&self.agent_data_dir(&agent_id)).map_err(|error| {
-            named_agent_create_failed_error(&agent_id, AgentCreateStage::Profiled, error)
-        })?;
+        {
+            let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+            let home_dir = self.agent_data_dir(&agent_id);
+            if home_dir.symlink_metadata().is_ok() {
+                let quarantine_root = self.config().data_dir.join("agents_quarantine");
+                std::fs::create_dir_all(&quarantine_root).map_err(|error| {
+                    named_agent_create_failed_error(
+                        &agent_id,
+                        AgentCreateStage::Profiled,
+                        anyhow::Error::new(error),
+                    )
+                })?;
+                let safe_name: String = agent_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let quarantine_dest = quarantine_root.join(format!(
+                    "{safe_name}-inc{}-{}",
+                    tombstone.incarnation,
+                    chrono::Utc::now().timestamp_millis()
+                ));
+                std::fs::rename(&home_dir, &quarantine_dest).map_err(|error| {
+                    named_agent_create_failed_error(
+                        &agent_id,
+                        AgentCreateStage::Profiled,
+                        anyhow::Error::new(error),
+                    )
+                })?;
+                let _ = self.runtime_db().transaction(|tx| {
+                    crate::runtime_db::evidence::append_audit_event_tx(
+                        tx,
+                        None,
+                        &crate::types::AuditEvent::legacy(
+                            "agent_home_quarantined_for_reincarnation",
+                            json!({
+                                "agent_id": agent_id,
+                                "previous_incarnation": tombstone.incarnation,
+                                "quarantine_path": quarantine_dest,
+                            }),
+                        ),
+                    )?;
+                    Ok(())
+                });
+            }
+            ensure_agent_home_layout(&home_dir).map_err(|error| {
+                named_agent_create_failed_error(&agent_id, AgentCreateStage::Profiled, error)
+            })?;
+        }
         let scope_count = reservations.len();
         let mut acknowledged = None;
         let committed = self

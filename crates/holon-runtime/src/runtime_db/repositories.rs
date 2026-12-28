@@ -9947,7 +9947,6 @@ pub(crate) fn finalize_deletion_job_tx(
     // A completed job carries no open operator ask; historical residue from a
     // pre-#6013 terminalizer must not survive finalization.
     completed_job.required_input = None;
-    completed_job.residue_verified_at = Some(now);
     completed_job.updated_at = now;
     completed_job.completed_at = Some(now);
     let payload_json = serde_json::to_string(&completed_job)?;

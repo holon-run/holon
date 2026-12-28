@@ -2299,10 +2299,14 @@ impl RuntimeHost {
             )? {
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Completed {
                     foreign_workspace,
+                    auto_isolated_resolutions,
                     conflict_resolution_consumed_at,
                     reverify_consumed_at,
                     policy_migration_consumed_at,
                 } => {
+                    for decision in auto_isolated_resolutions {
+                        job.record_workspace_conflict_resolution(decision);
+                    }
                     if foreign_workspace {
                         job.cleanup_deferred.push("foreign_workspace".into());
                     }
@@ -2365,8 +2369,51 @@ impl RuntimeHost {
         }
 
         for root in relatable {
-            self.process_relatable_worktree(&agent_id, root, Some(job))
-                .await?;
+            match self
+                .process_relatable_worktree(&agent_id, root.clone(), Some(job))
+                .await
+            {
+                Ok(()) => {}
+                Err(err)
+                    if (job.mode == AgentDeletionMode::CleanupRepair
+                        || job.force_delete_audit.is_some())
+                        && (crate::types::deletion_failure::is_ownership_unresolved(&err)
+                            || crate::types::deletion_failure::workspace_conflict_diagnostic(
+                                &err,
+                            )
+                            .is_some()) =>
+                {
+                    let _ = crate::runtime_db::agent_deletion_cleanup::detach_workspace_projection(
+                        self.runtime_db(),
+                        job,
+                        &root,
+                    );
+                    if !job
+                        .cleanup_deferred
+                        .iter()
+                        .any(|r| r == "worktree_retained")
+                    {
+                        job.cleanup_deferred.push("worktree_retained".into());
+                    }
+                    let _ = self.runtime_db().transaction(|tx| {
+                        crate::runtime_db::evidence::append_audit_event_tx(
+                            tx,
+                            None,
+                            &AuditEvent::legacy(
+                                "agent_deletion_worktree_retained",
+                                serde_json::json!({
+                                    "deletion_id": job.deletion_id,
+                                    "agent_id": agent_id,
+                                    "execution_root_id": root.execution_root_id,
+                                    "reason": err.to_string(),
+                                }),
+                            ),
+                        )?;
+                        Ok(())
+                    });
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok((None, unversioned_reverify_consumed_at, None))
     }
@@ -2496,11 +2543,11 @@ impl RuntimeHost {
         // job instead of removing unintended files.
         let agents_root = self.config().data_dir.join("agents");
         // Rename to a trash name first to avoid partial-state visibility.
-        if job.force_delete_audit.is_some() {
+        if job.force_delete_audit.is_some() || job.mode == AgentDeletionMode::CleanupRepair {
             if job
                 .cleanup_deferred
                 .iter()
-                .any(|reason| reason == "unsafe_home")
+                .any(|reason| reason == "unsafe_home" || reason == "linked_checkout")
             {
                 return Ok(());
             }
@@ -2514,7 +2561,43 @@ impl RuntimeHost {
                 } else {
                     "unsafe_home"
                 };
-                job.cleanup_deferred.push(reason.into());
+                if !job.cleanup_deferred.iter().any(|r| r == reason) {
+                    job.cleanup_deferred.push(reason.into());
+                }
+                return Ok(());
+            }
+            let has_registered_linked_checkout = self
+                .runtime_db()
+                .execution_root_entries()
+                .latest_all_file_roots()?
+                .into_iter()
+                .any(|root| {
+                    !root.removed
+                        && root.kind == WorkspaceProjectionKind::GitWorktreeRoot
+                        && root.filesystem_path.starts_with(&data_dir)
+                });
+            let has_unregistered_linked_checkout = agent_home_present(&data_dir)?
+                && (ensure_deletable_agent_home(&data_dir, &agents_root).is_err()
+                    || ensure_no_linked_checkout(&data_dir).is_err());
+            if has_registered_linked_checkout || has_unregistered_linked_checkout {
+                if !job.cleanup_deferred.iter().any(|r| r == "linked_checkout") {
+                    job.cleanup_deferred.push("linked_checkout".into());
+                }
+                let _ = self.runtime_db().transaction(|tx| {
+                    crate::runtime_db::evidence::append_audit_event_tx(
+                        tx,
+                        None,
+                        &AuditEvent::legacy(
+                            "agent_deletion_home_retained",
+                            serde_json::json!({
+                                "deletion_id": job.deletion_id,
+                                "agent_id": agent_id,
+                                "reason": "linked_checkout",
+                            }),
+                        ),
+                    )?;
+                    Ok(())
+                });
                 return Ok(());
             }
         }
