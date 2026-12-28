@@ -33,6 +33,10 @@ import type {
   ConnectorPackageInstallResult,
   ConnectorPackageImportInput,
   ConnectorPackageImportResult,
+  ConnectorPackageOAuthDeviceCancelResult,
+  ConnectorPackageOAuthDeviceCapabilities,
+  ConnectorPackageOAuthDeviceStartInput,
+  ConnectorPackageOAuthDeviceStartResult,
   ConnectorPackageUninstallResult,
   ConnectorRemoveResult,
   ConnectorSummary,
@@ -588,6 +592,14 @@ type ConnectorPackageListDto = components["schemas"]["ConnectorPackageListRespon
 type ConnectorPackageUninstallDto = components["schemas"]["ConnectorPackageUninstallResponse"];
 type ConnectorPackageSwitchRequestDto = components["schemas"]["ConnectorPackageSwitchRequest"];
 type ConnectorPackageSwitchDto = components["schemas"]["ConnectorPackageSwitchResponse"];
+type ConnectorPackageOAuthDeviceCapabilitiesDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceCapabilitiesResponse"];
+type ConnectorPackageOAuthDeviceStartRequestDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceStartRequest"];
+type ConnectorPackageOAuthDeviceStartResponseDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceStartResponse"];
+type ConnectorPackageOAuthDeviceCancelResponseDto =
+  components["schemas"]["ConnectorPackageOAuthDeviceCancelResponse"];
 type ConnectorBindingWriteDto = components["schemas"]["ConnectorBindingWriteResponse"];
 type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveResponse"];
 type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
@@ -2350,6 +2362,88 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         id: response.id,
         version: response.version,
         removed: response.removed,
+      };
+    },
+    async getConnectorPackageOAuthDeviceCapabilities(
+      source: string,
+      id: string,
+      version: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ConnectorPackageOAuthDeviceCapabilities> {
+      if (!baseUrl) {
+        return { supported: false };
+      }
+      const response = await getJson<ConnectorPackageOAuthDeviceCapabilitiesDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/device`,
+        {
+          headers: requestHeaders,
+          timeoutMs: MODEL_REFRESH_TIMEOUT_MS,
+          signal: options.signal,
+        },
+      );
+      return {
+        supported: Boolean(response.supported),
+        issuer: response.issuer ?? null,
+        scopesSupported: response.scopes_supported ?? undefined,
+      };
+    },
+    async startConnectorPackageOAuthDeviceLogin(
+      source: string,
+      id: string,
+      version: string,
+      input: ConnectorPackageOAuthDeviceStartInput,
+    ): Promise<ConnectorPackageOAuthDeviceStartResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageOAuthDeviceStartRequestDto = {
+        profile: input.profile,
+        scopes: input.scopes ?? [],
+        registration_redirect_uri: input.registrationRedirectUri?.trim() || null,
+      };
+      const response = await postJson<ConnectorPackageOAuthDeviceStartResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/device/start`,
+        request,
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return {
+        ok: response.ok ?? false,
+        loginId: response.login_id ?? "",
+        profile: response.profile ?? input.profile,
+        verificationUri: response.verification_uri ?? "",
+        verificationUriComplete: response.verification_uri_complete ?? null,
+        userCode: response.user_code ?? "",
+        interval: response.interval ?? 5,
+        expiresAt: response.expires_at ?? "",
+        jobId: response.job?.id ?? response.login_id ?? "",
+      };
+    },
+    async cancelConnectorPackageOAuthDeviceLogin(
+      jobId: string,
+    ): Promise<ConnectorPackageOAuthDeviceCancelResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageOAuthDeviceCancelResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/oauth/device/${encodeURIComponent(jobId)}/cancel`,
+        {},
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        ok: response.ok ?? false,
+        cancelled: response.cancelled ?? false,
+        jobId: response.job?.id ?? jobId,
+        status: response.job?.status,
+        phase: response.job?.phase,
+        error: response.job?.error ?? null,
       };
     },
     async upgradeConnectorPackage(

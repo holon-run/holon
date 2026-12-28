@@ -1024,6 +1024,39 @@ export interface ConnectorPackageUninstallResult {
   removed: boolean;
 }
 
+export interface ConnectorPackageOAuthDeviceCapabilities {
+  supported: boolean;
+  issuer?: string | null;
+  scopesSupported?: string[];
+}
+
+export interface ConnectorPackageOAuthDeviceStartInput {
+  profile: string;
+  scopes?: string[];
+  registrationRedirectUri?: string;
+}
+
+export interface ConnectorPackageOAuthDeviceStartResult {
+  ok: boolean;
+  loginId: string;
+  profile: string;
+  verificationUri: string;
+  verificationUriComplete?: string | null;
+  userCode: string;
+  interval: number;
+  expiresAt: string;
+  jobId: string;
+}
+
+export interface ConnectorPackageOAuthDeviceCancelResult {
+  ok: boolean;
+  cancelled: boolean;
+  jobId: string;
+  status?: "queued" | "running" | "completed" | "failed";
+  phase?: string;
+  error?: string | null;
+}
+
 export interface ConnectorSwitchRequest {
   to?: string;
   latest?: boolean;

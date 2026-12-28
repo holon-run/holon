@@ -42,6 +42,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod oauth_device;
+pub(crate) use oauth_device::{
+    oauth_device_cancel, oauth_device_capabilities, oauth_device_start, ConnectorOAuthDeviceJobs,
+};
+pub use oauth_device::{
+    PackageOAuthDeviceCancelResponse, PackageOAuthDeviceCapabilitiesResponse,
+    PackageOAuthDeviceStartRequest, PackageOAuthDeviceStartResponse,
+};
+
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
 const PACKAGE_AUDIT_KIND: &str = "connector_package_write";
@@ -1803,5 +1812,7 @@ mod categories_tests;
 mod mcp_stdio_tests;
 #[cfg(test)]
 mod multi_protocol_tests;
+#[cfg(test)]
+mod oauth_device_tests;
 #[cfg(test)]
 mod tests;

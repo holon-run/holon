@@ -19097,6 +19097,335 @@
         "title": "PackageListResponse",
         "type": "object"
       },
+      "ConnectorPackageOAuthDeviceCancelResponse": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "job": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "items": {
+                "items": {
+                  "properties": {
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "queued",
+                        "running",
+                        "completed",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    "summary": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status",
+                    "summary"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "progress": {
+                "properties": {
+                  "current": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "total": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "current",
+                  "total"
+                ],
+                "type": "object"
+              },
+              "result": true,
+              "status": {
+                "enum": [
+                  "queued",
+                  "running",
+                  "completed",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "status",
+              "phase",
+              "progress",
+              "summary",
+              "items",
+              "created_at",
+              "updated_at"
+            ],
+            "type": "object"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "cancelled",
+          "job"
+        ],
+        "title": "PackageOAuthDeviceCancelResponse",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthDeviceCapabilitiesResponse": {
+        "properties": {
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes_supported": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "supported": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "supported"
+        ],
+        "title": "PackageOAuthDeviceCapabilitiesResponse",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthDeviceStartRequest": {
+        "properties": {
+          "profile": {
+            "description": "New OAuth credential profile ID to create upon successful authorization.",
+            "type": "string"
+          },
+          "registration_redirect_uri": {
+            "default": null,
+            "description": "Optional registration-only redirect URI for providers whose dynamic\n client registration rejects device_code requests without redirect_uris.\n Never starts a callback listener.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes": {
+            "default": [],
+            "description": "Optional OAuth scopes to request during device authorization.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile"
+        ],
+        "title": "PackageOAuthDeviceStartRequest",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthDeviceStartResponse": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "interval": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "items": {
+                "items": {
+                  "properties": {
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "queued",
+                        "running",
+                        "completed",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    "summary": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status",
+                    "summary"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "phase": {
+                "type": "string"
+              },
+              "progress": {
+                "properties": {
+                  "current": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "total": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "current",
+                  "total"
+                ],
+                "type": "object"
+              },
+              "result": true,
+              "status": {
+                "enum": [
+                  "queued",
+                  "running",
+                  "completed",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "status",
+              "phase",
+              "progress",
+              "summary",
+              "items",
+              "created_at",
+              "updated_at"
+            ],
+            "type": "object"
+          },
+          "login_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "type": "string"
+          },
+          "verification_uri_complete": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "login_id",
+          "profile",
+          "verification_uri",
+          "user_code",
+          "interval",
+          "expires_at",
+          "job"
+        ],
+        "title": "PackageOAuthDeviceStartResponse",
+        "type": "object"
+      },
       "ConnectorPackageSwitchRequest": {
         "properties": {
           "allow_operations": {
@@ -58592,6 +58921,54 @@
         ]
       }
     },
+    "/api/control/connector-packages/oauth/device/{job_id}/cancel": {
+      "post": {
+        "description": "Cancel an active connector package OAuth Device Code login job so no credential profile is persisted and the profile ID can be retried immediately.",
+        "operationId": "cancelConnectorPackageOAuthDeviceLogin",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageOAuthDeviceCancelResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Cancel connector package OAuth Device Code login",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/connector-packages/{source}/{id}/{version}": {
       "delete": {
         "description": "Remove one installed package. Blocked with 409 package_in_use while any connector instance still references the exact version; credential profiles and other packages are never touched.",
@@ -58683,6 +59060,112 @@
           }
         ],
         "summary": "Export connector package files",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/device": {
+      "get": {
+        "description": "Discover whether an installed OAuth connector package's authorization server advertises device_authorization_endpoint for OAuth Device Code login. Read-only; never creates credentials or modifies configuration.",
+        "operationId": "getConnectorPackageOAuthDeviceCapabilities",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageOAuthDeviceCapabilitiesResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Check connector package OAuth Device Code support",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/device/start": {
+      "post": {
+        "description": "Start an OAuth Device Code login flow for an installed OAuth connector package, returning the verification URI, user code, expiry, and background polling job. Persists the new OAuth credential profile only after authorization succeeds.",
+        "operationId": "startConnectorPackageOAuthDeviceLogin",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageOAuthDeviceStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageOAuthDeviceStartResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Start connector package OAuth Device Code login",
         "tags": [
           "control"
         ]

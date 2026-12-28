@@ -3089,6 +3089,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connector-packages/oauth/device/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel connector package OAuth Device Code login
+         * @description Cancel an active connector package OAuth Device Code login job so no credential profile is persisted and the profile ID can be retried immediately.
+         */
+        post: operations["cancelConnectorPackageOAuthDeviceLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connector-packages/{source}/{id}/{version}": {
         parameters: {
             query?: never;
@@ -3123,6 +3143,46 @@ export interface paths {
         get: operations["exportConnectorPackage"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/device": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check connector package OAuth Device Code support
+         * @description Discover whether an installed OAuth connector package's authorization server advertises device_authorization_endpoint for OAuth Device Code login. Read-only; never creates credentials or modifies configuration.
+         */
+        get: operations["getConnectorPackageOAuthDeviceCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/device/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start connector package OAuth Device Code login
+         * @description Start an OAuth Device Code login flow for an installed OAuth connector package, returning the verification URI, user code, expiry, and background polling job. Persists the new OAuth credential profile only after authorization succeeds.
+         */
+        post: operations["startConnectorPackageOAuthDeviceLogin"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10028,6 +10088,101 @@ export interface components {
                 transport?: string | null;
                 version: string;
             }[];
+        };
+        /** PackageOAuthDeviceCancelResponse */
+        ConnectorPackageOAuthDeviceCancelResponse: {
+            cancelled: boolean;
+            job: {
+                /** Format: date-time */
+                created_at: string;
+                error?: string | null;
+                id: string;
+                items: {
+                    error?: string | null;
+                    id: string;
+                    /** @enum {string} */
+                    status: "queued" | "running" | "completed" | "failed";
+                    summary: string;
+                }[];
+                kind: string;
+                phase: string;
+                progress: {
+                    /** Format: uint */
+                    current: number;
+                    /** Format: uint */
+                    total: number;
+                };
+                result?: unknown;
+                /** @enum {string} */
+                status: "queued" | "running" | "completed" | "failed";
+                summary: string;
+                /** Format: date-time */
+                updated_at: string;
+            };
+            ok: boolean;
+        };
+        /** PackageOAuthDeviceCapabilitiesResponse */
+        ConnectorPackageOAuthDeviceCapabilitiesResponse: {
+            issuer?: string | null;
+            scopes_supported?: string[] | null;
+            supported: boolean;
+        };
+        /** PackageOAuthDeviceStartRequest */
+        ConnectorPackageOAuthDeviceStartRequest: {
+            /** @description New OAuth credential profile ID to create upon successful authorization. */
+            profile: string;
+            /**
+             * @description Optional registration-only redirect URI for providers whose dynamic
+             *      client registration rejects device_code requests without redirect_uris.
+             *      Never starts a callback listener.
+             * @default null
+             */
+            registration_redirect_uri: string | null;
+            /**
+             * @description Optional OAuth scopes to request during device authorization.
+             * @default []
+             */
+            scopes: string[];
+        };
+        /** PackageOAuthDeviceStartResponse */
+        ConnectorPackageOAuthDeviceStartResponse: {
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uint64 */
+            interval: number;
+            job: {
+                /** Format: date-time */
+                created_at: string;
+                error?: string | null;
+                id: string;
+                items: {
+                    error?: string | null;
+                    id: string;
+                    /** @enum {string} */
+                    status: "queued" | "running" | "completed" | "failed";
+                    summary: string;
+                }[];
+                kind: string;
+                phase: string;
+                progress: {
+                    /** Format: uint */
+                    current: number;
+                    /** Format: uint */
+                    total: number;
+                };
+                result?: unknown;
+                /** @enum {string} */
+                status: "queued" | "running" | "completed" | "failed";
+                summary: string;
+                /** Format: date-time */
+                updated_at: string;
+            };
+            login_id: string;
+            ok: boolean;
+            profile: string;
+            user_code: string;
+            verification_uri: string;
+            verification_uri_complete?: string | null;
         };
         /** PackageSwitchRequest */
         ConnectorPackageSwitchRequest: {
@@ -25294,6 +25449,44 @@ export interface operations {
             };
         };
     };
+    cancelConnectorPackageOAuthDeviceLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthDeviceCancelResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     uninstallConnectorPackage: {
         parameters: {
             query?: never;
@@ -25348,6 +25541,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorPackageExportResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnectorPackageOAuthDeviceCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthDeviceCapabilitiesResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startConnectorPackageOAuthDeviceLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageOAuthDeviceStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthDeviceStartResponse"];
                 };
             };
             /** @description Client error JSON response. */
