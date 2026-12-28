@@ -3078,86 +3078,71 @@ async fn deleted_cleanup_repair_finalize_diagnostics_explain_missing_proof_and_r
         Some(AgentDeletionRequiredInput::ManualIntervention)
     );
 
-    // Dry-run inspect returns structured read-only diagnostic (not 409 not_in_historical_limbo).
+    // Dry-run inspect recognizes a clean 0-row missing-proof Deleted tombstone
+    // (including orphan/derived provider_recovery_requests residue) as eligible
+    // for FinishDeletedCleanup instead of stranding it in ManualIntervention.
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO provider_recovery_episodes (
+                episode_key, binding_json, budget_kind, revision, epoch, state,
+                request_count, total_requests, candidate_cursor, failed_epochs,
+                side_effect_boundary, opened_at, updated_at
+             ) VALUES ('ep-missing-proof', json_object('agent_id', ?1), 'network', 1, 1, 'resolved',
+                       1, 1, 0, 0, 0, ?2, ?2)",
+            rusqlite::params![missing_proof_agent, now.to_rfc3339()],
+        )?;
+        tx.execute(
+            "INSERT INTO provider_recovery_requests (
+                request_id, episode_key, epoch, revision, scopes_json, outcome,
+                failed_scope_json, dispatched_at, settled_at
+             ) VALUES ('req-missing-proof', 'ep-missing-proof', 1, 1, '[]', 'available_response',
+                       NULL, ?1, ?1)",
+            rusqlite::params![now.to_rfc3339()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
     let inspect_missing = host
         .inspect_deletion_repair(missing_proof_agent)
         .await
         .expect("Deleted + cleanup_repair Finalize missing proof must return read-only diagnostic");
     assert!(inspect_missing.dry_run && !inspect_missing.applied);
-    assert!(!inspect_missing.diagnostic.safe_to_repair);
-    assert_eq!(
-        inspect_missing.diagnostic.verdict,
-        AgentDeletionRepairVerdict::ManualIntervention
+    assert!(
+        inspect_missing.diagnostic.safe_to_repair,
+        "blockers={:?}",
+        inspect_missing.diagnostic.blockers
     );
     assert_eq!(
         inspect_missing.diagnostic.next_action,
-        AgentDeletionRepairNextAction::ManualIntervention
-    );
-    assert!(inspect_missing.diagnostic.confirmation_token.is_none());
-    assert_eq!(inspect_missing.before, inspect_missing.after);
-    assert!(inspect_missing
-        .diagnostic
-        .blockers
-        .iter()
-        .any(|b| b == "identity_already_deleted"));
-    assert!(
-        inspect_missing
-            .diagnostic
-            .blockers
-            .iter()
-            .any(|b| b == "private_history_cleanup_proof_missing"),
-        "expected private_history_cleanup_proof_missing blocker, got {:?}",
-        inspect_missing.diagnostic.blockers
-    );
-    assert!(
-        !inspect_missing
-            .diagnostic
-            .blockers
-            .iter()
-            .any(|b| b.starts_with("private_history_residue:")),
-        "pure missing-proof fixture must not report residual private history, got {:?}",
-        inspect_missing.diagnostic.blockers
+        AgentDeletionRepairNextAction::FinishDeletedCleanup
     );
     assert!(inspect_missing
         .diagnostic
-        .missing_evidence
-        .iter()
-        .any(|m| m == "private_history_cleanup_proof_missing"));
+        .confirmation_token
+        .as_deref()
+        .is_some_and(|t| t.starts_with("deleted_cleanup_repair:")));
 
-    // Apply fails closed with explicit blockers; never forges proof or mutates identity/job.
-    let apply_missing_err = host
+    // Apply sweeps derived provider_recovery_* residue, mints verified CleanupProof,
+    // and converges the job to Completed.
+    let applied_missing = host
         .apply_deletion_repair(
             missing_proof_agent,
             "operator",
             &repair_request_from(&inspect_missing, true),
         )
         .await
-        .expect_err("apply must fail closed on Deleted cleanup_repair missing proof");
-    match apply_missing_err {
-        PublicAgentError::DeletionRepairBlocked { blockers, .. } => {
-            assert!(blockers.iter().any(|b| b == "identity_already_deleted"));
-            assert!(blockers
-                .iter()
-                .any(|b| b == "private_history_cleanup_proof_missing"));
-        }
-        other => panic!("expected DeletionRepairBlocked, got {other:?}"),
-    }
-    assert_eq!(
-        host.agent_identity_record(missing_proof_agent)
-            .unwrap()
-            .unwrap()
-            .status,
-        AgentRegistryStatus::Deleted
-    );
+        .expect("apply must converge clean missing-proof tombstone to Completed");
+    assert!(applied_missing.applied && !applied_missing.dry_run);
     assert_eq!(
         db.agent_deletions()
             .latest_for_agent(missing_proof_agent)
             .unwrap()
             .unwrap()
             .status,
-        AgentDeletionStatus::NeedsAttention
+        AgentDeletionStatus::Completed
     );
-    assert_eq!(repair_audit_count(&host, missing_proof_agent), 0);
+    assert_eq!(repair_audit_count(&host, missing_proof_agent), 1);
 
     // 2. Deleted + cleanup_repair stalled at Finalize with RESIDUAL private history
     //    (proof exists for current incarnation, but residual message row remains).

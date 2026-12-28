@@ -644,23 +644,22 @@ fn message_wait_target_purge_succeeds_for_peer_and_supervised_shapes() -> Result
 
 #[test]
 fn message_wait_caller_first_purge_fails_closed_for_peer_and_supervised() -> Result<()> {
-    for (label, shape) in [
-        ("independent_peer", TargetShape::IndependentNamed),
-        (
-            "supervised_followup",
-            TargetShape::SupervisedChildBySupervisor,
-        ),
-    ] {
-        let fixture = build_fixture(shape)?;
+    // 1. Independent peer caller-first purge (#6026): caller purges cleanly while
+    //    preserving target's immutable shared receipt and delivery record; later
+    //    target purge removes the shared receipt cleanly.
+    {
+        let fixture = build_fixture(TargetShape::IndependentNamed)?;
         fence_and_settle(&fixture.db, &fixture.caller_id)?;
-        assert_rejected_without_partial_purge(
-            &fixture.db,
-            &fixture.caller_id,
-            1,
-            "caller-first purge blocked",
-        )
-        .with_context(|| format!("caller-first purge case={label}"))?;
-        // Target delivery and shared receipt survive untouched.
+
+        let export = export_private_history(&fixture.db, &fixture.caller_id, 1)?;
+        assert!(
+            !serde_json::to_string(&export)?.contains("msg-wait-admit-nonce"),
+            "caller export must leave target-owned shared receipt with target"
+        );
+        purge_private_history(&fixture.db, &fixture.caller_id, 1, Utc::now())?;
+        assert_private_history_cleared(&fixture.db, &fixture.caller_id)?;
+
+        // Target delivery and shared receipt survive untouched while target lives.
         fixture.db.transaction(|tx| {
             assert!(exists(
                 tx,
@@ -674,6 +673,37 @@ fn message_wait_caller_first_purge_fails_closed_for_peer_and_supervised() -> Res
             )?);
             Ok(())
         })?;
+        assert!(fixture.db.tasks().latest(&fixture.task.id)?.is_none());
+
+        // Subsequent target purge cleans up both the delivery and the shared receipt.
+        fence_and_settle(&fixture.db, &fixture.target_id)?;
+        purge_private_history(&fixture.db, &fixture.target_id, 1, Utc::now())?;
+        assert_private_history_cleared(&fixture.db, &fixture.target_id)?;
+        fixture.db.transaction(|tx| {
+            assert!(!exists(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM input_mutation_receipts WHERE command_nonce = ?1)",
+                fixture.receipt.prepared.command_nonce(),
+            )?);
+            assert!(!exists(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM agent_message_deliveries WHERE delivery_id = ?1)",
+                &fixture.delivery_id,
+            )?);
+            Ok(())
+        })?;
+    }
+
+    // 2. Supervised follow-up while child supervision is still open still fails closed.
+    {
+        let fixture = build_fixture(TargetShape::SupervisedChildBySupervisor)?;
+        fence_and_settle(&fixture.db, &fixture.caller_id)?;
+        assert_rejected_without_partial_purge(
+            &fixture.db,
+            &fixture.caller_id,
+            1,
+            "cannot purge before supervised child",
+        )?;
     }
     Ok(())
 }

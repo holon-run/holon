@@ -786,6 +786,19 @@ impl RuntimeDb {
         let key = binding.key()?;
         let binding_json = serde_json::to_string(binding)?;
         self.transaction(|tx| {
+            let fenced: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM agent_identities
+                    WHERE agent_id = ?1 AND status IN ('deleting', 'deleted', 'archived')
+                )",
+                [&binding.agent_id],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !fenced,
+                "provider recovery episode rejected for deleting or deleted agent {}",
+                binding.agent_id
+            );
             tx.execute(
                 "INSERT OR IGNORE INTO provider_recovery_episodes (
                     episode_key, binding_json, budget_kind, revision, epoch, state,

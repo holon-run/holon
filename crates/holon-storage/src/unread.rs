@@ -120,7 +120,15 @@ fn state_for_connection(
             "INSERT OR IGNORE INTO agent_brief_read_cursors (
                 principal_id, visibility_scope_id, agent_id, event_log_epoch,
                 read_through_event_seq, revision, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+             )
+             SELECT ?1, ?2, ?3, ?4, ?5, 0, ?6
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'agent_identities'
+             ) OR NOT EXISTS (
+                 SELECT 1 FROM agent_identities
+                 WHERE agent_id = ?3 AND status IN ('deleting', 'deleted', 'archived')
+             )",
             params![
                 principal_id,
                 visibility_scope_id,
