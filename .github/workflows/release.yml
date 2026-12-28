@@ -233,12 +233,9 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: holon-linux-amd64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: holon-darwin-amd64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: holon-darwin-arm64
+    # macOS binaries and the macOS app are built by macos-build and attached
+    # by macos-backfill after publication, so a macOS runner queue never
+    # blocks the release path.
 
     steps:
       - uses: actions/checkout@v4
@@ -281,12 +278,14 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  macos-app:
-    name: Build macOS menu app
-    # Daily beta trains ship the CLI binaries only; signed desktop/mobile
-    # apps and their appcast stay on the stable channel.
-    if: ${{ !contains(github.ref_name, '-beta.') }}
-    runs-on: macos-latest
+  macos-build:
+    name: Build macOS assets
+    # macOS-hosted runners are scarce and queue-cancelled jobs must never
+    # block publication. Both darwin CLI targets and the stable menu app share
+    # one macOS job so each release queues at most one macOS runner. The
+    # published Release workflow never needs this job; macos-backfill attaches
+    # its output to the release once it succeeds.
+    runs-on: ${{ vars.HOLON_MACOS_RUNNER || 'macos-latest' }}
     needs: e2e-gate
     env:
       MACOS_DEVELOPER_ID_APPLICATION: ${{ secrets.MACOS_DEVELOPER_ID_APPLICATION }}
@@ -311,11 +310,50 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
 
-      - name: Install both macOS Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build release binaries
+        env:
+          # Report the full release identity (including beta date suffixes)
+          # in `holon --version`; stable tags match Cargo.toml exactly.
+          HOLON_PKG_VERSION_OVERRIDE: ${{ github.ref_name }}
+        run: cargo build --release --locked --features local-onnx --target x86_64-apple-darwin --target aarch64-apple-darwin
+
+      - name: Package macOS release archives
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for pair in "x86_64-apple-darwin:holon-darwin-amd64" "aarch64-apple-darwin:holon-darwin-arm64"; do
+            target="${pair%%:*}"
+            asset="${pair##*:}"
+            tmpdir="$(mktemp -d)"
+            cp "target/${target}/release/holon" "$tmpdir/holon"
+            mkdir -p "$tmpdir/agent_templates"
+            cp -R agent_templates/github-solver "$tmpdir/agent_templates/"
+            tar -czf "dist/${asset}.tar.gz" -C "$tmpdir" holon agent_templates
+            shasum -a 256 "dist/${asset}.tar.gz" > "dist/${asset}.tar.gz.sha256"
+          done
+
+      - name: Upload macOS CLI artifact (amd64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-holon-darwin-amd64
+          path: dist/holon-darwin-amd64.tar.gz*
+          if-no-files-found: error
+
+      - name: Upload macOS CLI artifact (arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-holon-darwin-arm64
+          path: dist/holon-darwin-arm64.tar.gz*
+          if-no-files-found: error
+
+      # Daily beta trains ship the CLI binaries only; signed desktop/mobile
+      # apps and their appcast stay on the stable channel.
 
       - name: Validate macOS release credentials
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           required=(
@@ -336,6 +374,7 @@ jobs:
           done
 
       - name: Import Developer ID certificate
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/holon-signing.keychain-db"
@@ -358,10 +397,8 @@ jobs:
             -k "$keychain_password" \
             "$keychain"
 
-      - name: Build bundled Holon runtime
-        run: cargo build --release --locked --features local-onnx --target aarch64-apple-darwin --target x86_64-apple-darwin
-
       - name: Merge universal Holon runtime
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           mkdir -p target/universal-macos/release
@@ -371,9 +408,11 @@ jobs:
             -output target/universal-macos/release/holon
 
       - name: Test macOS menu app
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: swift test --package-path apps/macos/HolonMenu
 
       - name: Package macOS app and DMG
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
@@ -383,6 +422,7 @@ jobs:
             "$version"
 
       - name: Generate signed Sparkle appcast
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         run: |
           set -euo pipefail
           scripts/generate-macos-appcast.sh \
@@ -391,6 +431,7 @@ jobs:
             "Holon-${GITHUB_REF_NAME#v}.dmg"
 
       - name: Upload macOS app artifact
+        if: ${{ !contains(github.ref_name, '-beta.') }}
         uses: actions/upload-artifact@v4
         with:
           name: release-holon-macos-app
@@ -418,22 +459,31 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - build
-      - macos-app
       - android-app
       - e2e-gate
-    # Beta trains skip the signed macOS/Android app jobs above; a skipped
-    # `needs` job would normally skip this one too, so re-gate explicitly.
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.e2e-gate.result == 'success' && (contains(github.ref_name, '-beta.') || (needs.macos-app.result == 'success' && needs.android-app.result == 'success')) }}
+    # Beta trains skip the signed Android app job above; a skipped `needs`
+    # job would normally skip this one too, so re-gate explicitly. macOS
+    # assets never gate publication: macos-build runs in parallel and
+    # macos-backfill attaches them once they exist.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.e2e-gate.result == 'success' && (contains(github.ref_name, '-beta.') || needs.android-app.result == 'success') }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download release artifacts
+      - name: Download Linux release artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
-          pattern: release-*
+          pattern: release-holon-linux-*
+          merge-multiple: true
+
+      - name: Download Android release artifacts
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          pattern: release-holon-android
           merge-multiple: true
 
       - name: Validate release version
@@ -461,9 +511,7 @@ jobs:
               ;;
           esac
 
-      - name: Prepare checksums and Homebrew formula
-        env:
-          IS_BETA: ${{ contains(github.ref_name, '-beta.') }}
+      - name: Prepare checksums
         run: |
           set -euo pipefail
           (
@@ -477,22 +525,6 @@ jobs:
             fi
             shasum -a 256 "${files[@]}" | sort -k2 > checksums.txt
           )
-          if [ "$IS_BETA" = "true" ]; then
-            echo "Beta train: keep the Homebrew tap on the latest stable only."
-          else
-            bash scripts/generate-homebrew-formula.sh \
-              "$GITHUB_REF_NAME" \
-              dist-artifacts/checksums.txt \
-              homebrew-tap/Formula/holon.rb
-          fi
-
-      - name: Upload Homebrew formula artifact
-        if: ${{ !contains(github.ref_name, '-beta.') }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: homebrew-formula
-          path: homebrew-tap/Formula/holon.rb
-          if-no-files-found: error
 
       - name: Download verified stable release notes
         if: ${{ !contains(github.ref_name, '-beta.') }}
@@ -554,13 +586,10 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist-artifacts/*.tar.gz
-            dist-artifacts/*.dmg
-            dist-artifacts/*.dmg.sha256
             dist-artifacts/*.apk
             dist-artifacts/*.aab
             dist-artifacts/*android*.json
             dist-artifacts/*android*.sha256
-            dist-artifacts/appcast.xml
             dist-artifacts/checksums.txt
             dist-artifacts/install.sh
             dist-artifacts/install.sh.sha256
@@ -591,6 +620,89 @@ jobs:
           files: |
             dist-artifacts/*.tar.gz
             dist-artifacts/checksums.txt
+
+  macos-backfill:
+    name: Attach macOS assets and finish macOS channels
+    # Runs once the macOS build succeeds. Refreshes checksums.txt (now with
+    # the darwin binaries and stable DMG), attaches the macOS assets to the
+    # already-published GitHub Release, and finishes the macOS-dependent
+    # channels (Homebrew formula). A capacity-cancelled macOS job never blocks
+    # publication: re-run the failed workflow jobs to retry this backfill.
+    needs:
+      - macos-build
+      - release
+    if: ${{ !cancelled() && needs.macos-build.result == 'success' && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: backfill-artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Recompute checksums with macOS assets
+        run: |
+          set -euo pipefail
+          (
+            cd backfill-artifacts
+            rm -f ./*.tar.gz.sha256
+            shopt -s nullglob
+            files=(./*.tar.gz ./*.dmg ./*.apk ./*.aab ./*android*.json)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "No release artifacts found to checksum." >&2
+              exit 1
+            fi
+            shasum -a 256 "${files[@]}" | sort -k2 > checksums.txt
+          )
+
+      - name: Upload macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=(
+            backfill-artifacts/holon-darwin-amd64.tar.gz
+            backfill-artifacts/holon-darwin-arm64.tar.gz
+            backfill-artifacts/checksums.txt
+          )
+          if [[ "$GITHUB_REF_NAME" != *-beta.* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            assets+=(
+              "backfill-artifacts/Holon-${version}.dmg"
+              "backfill-artifacts/Holon-${version}.dmg.sha256"
+              backfill-artifacts/appcast.xml
+            )
+          fi
+          for asset in "${assets[@]}"; do
+            if [ ! -f "${asset}" ]; then
+              echo "Missing backfill asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Generate Homebrew formula
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        run: |
+          set -euo pipefail
+          bash scripts/generate-homebrew-formula.sh \
+            "$GITHUB_REF_NAME" \
+            backfill-artifacts/checksums.txt \
+            homebrew-tap/Formula/holon.rb
+
+      - name: Upload Homebrew formula artifact
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: homebrew-tap/Formula/holon.rb
+          if-no-files-found: error
 
       - name: Push Homebrew formula
         if: ${{ !contains(github.ref_name, '-beta.') }}
@@ -624,13 +736,15 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - build
+      - macos-build
       - e2e-gate
-    # Independent channel: this job needs only the built release artifacts,
-    # so an npm publish failure cannot block the GitHub Release / Homebrew /
-    # DMG chain (the release job does not need this job), and a GitHub
-    # Release failure does not block npm either. Beta trains never publish
-    # npm: stable tags publish the meta and platform packages at `latest`.
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.e2e-gate.result == 'success' && !contains(github.ref_name, '-beta.') }}
+    # npm is a macOS-inclusive channel (the meta package pins the darwin
+    # platform packages), so it publishes once macos-build has produced every
+    # release artifact; it never gates the GitHub Release / container / smoke
+    # chain (the release job does not need this job). Beta trains never
+    # publish npm: stable tags publish the meta and platform packages at
+    # `latest`.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.macos-build.result == 'success' && needs.e2e-gate.result == 'success' && !contains(github.ref_name, '-beta.') }}
     permissions:
       contents: read
       # npm trusted publishing: exchange the GitHub Actions OIDC identity for

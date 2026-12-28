@@ -43,8 +43,16 @@ a separate signed feed, set both `HOLON_SPARKLE_FEED_URL` and
 `HOLON_SPARKLE_PUBLIC_KEY`. Keep the production Sparkle key stable across
 releases; already-installed copies use their embedded key to verify updates.
 
-The tag-based `Release` workflow already includes the macOS app job. It imports
-the certificate into a temporary keychain, signs the app and bundled runtime,
+The tag-based `Release` workflow builds the macOS CLI binaries and the stable
+app in its `macos-build` job. Both darwin targets and the menu app share one
+macOS job, and publication never waits for it: the GitHub Release, container,
+and smoke jobs depend only on the Linux builds and the E2E gate, while
+`macos-backfill` attaches the darwin binaries, DMG, appcast, refreshed
+`checksums.txt`, and Homebrew formula once `macos-build` succeeds. If a
+capacity-constrained runner queue cancels the macOS job, re-run the failed
+jobs of the same Release run; that retries `macos-build` and then runs the
+backfill without republishing anything else. `macos-build` imports the
+certificate into a temporary keychain, signs the app and bundled runtime,
 notarizes both the app archive and DMG, staples the notarization ticket,
 generates an appcast with the signed DMG enclosure, and refuses to publish if
 that entry is missing its Sparkle signature. The
@@ -159,14 +167,17 @@ history; the stable tag remains a separate tag on the same commit.
 No GitHub Release, Homebrew formula, or public container tag is published before
 that check passes.
 
-The release workflow builds and uploads:
+The release workflow publishes the GitHub Release with the Linux and Android
+assets first (`release` never waits for macOS), and `macos-backfill` attaches
+the macOS assets once `macos-build` succeeds:
 
-- `holon-linux-amd64.tar.gz`
-- `holon-darwin-amd64.tar.gz`
-- `holon-darwin-arm64.tar.gz`
+- `holon-linux-amd64.tar.gz` — published by `release` with `checksums.txt`
+- `holon-darwin-amd64.tar.gz` — attached by `macos-backfill`
+- `holon-darwin-arm64.tar.gz` — attached by `macos-backfill`
 - `Holon-<version>.dmg` (universal macOS app) with its SHA-256 file and the
-  signed Sparkle `appcast.xml`
-- `checksums.txt`
+  signed Sparkle `appcast.xml` — attached by `macos-backfill` on stable tags
+- `checksums.txt` — published by `release` for the Linux/Android assets and
+  rewritten by `macos-backfill` to include the macOS assets
 
 After the GitHub release is published successfully, the workflow publishes the
 public Linux amd64 container tags:
@@ -186,17 +197,20 @@ must provide one. The service also validates its configured model provider at
 startup, so deployments must provide `HOLON_MODEL` and the corresponding
 provider credentials.
 
-The workflow also generates `Formula/holon.rb`. If `HOMEBREW_TAP_TOKEN` is
-configured, it pushes the formula to `holon-run/homebrew-tap`; otherwise the
-formula is available as a workflow artifact.
+`macos-backfill` also generates `Formula/holon.rb` on stable tags. If
+`HOMEBREW_TAP_TOKEN` is configured, it pushes the formula to
+`holon-run/homebrew-tap`; otherwise the formula is available as a workflow
+artifact.
 
 ### npm platform packages
 
 Stable tags also publish the npm distribution channel. The `npm` job in the
-release workflow runs as a sibling of the GitHub Release job (it only needs
-the built release artifacts and the E2E gate), so an npm failure never
-blocks the GitHub Release, Homebrew, or DMG chain, and beta tags never
-publish npm.
+release workflow runs alongside the GitHub Release job (it needs the built
+Linux and macOS release artifacts plus the E2E gate), so an npm failure never
+blocks the GitHub Release, container, or smoke chain, and beta tags never
+publish npm. Because the meta package pins the darwin platform packages, npm
+waits for `macos-build` and belongs to the macOS backfill rather than the
+initial publication.
 
 The channel is a meta package plus platform binary packages, with no
 install-time scripts and no downloads:
