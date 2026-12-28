@@ -346,7 +346,7 @@ profile。这是一次显式导入，要求 `gh` 已针对该主机完成认证�
 
 - **桌面 / 交互式登录（`oauth login`）**：
   `holon config credentials oauth login <PROFILE> --endpoint <MCP_RESOURCE_URL>`
-  会从 `--endpoint` 发现 OAuth protected-resource 与授权服务器元数据，并在服务器支持时动态注册客户端。默认的 `authorization_code` 流程会在 `127.0.0.1` 上打开临时回环回调（随机端口），打印授权 URL 并尝试打开浏览器；传 `--redirect-uri` 会跳过回环监听，改为提示粘贴完整回调 URL。也可以使用 `--flow device_code` 和 `--flow client_credentials`（两者都不接受 `--redirect-uri`），以及 `--scope`、`--client-id`、`--client-secret-stdin`（从重定向的标准输入读取；拒绝交互式终端）、`--registration-redirect-uri`（当服务商的 device_code 动态注册要求 redirect URI 时，补充一条仅用于注册的 `redirect_uris`；不会打开回调监听）和发现覆盖项（`--issuer`、`--authorization-endpoint`、`--token-endpoint`、`--registration-endpoint`、`--resource-metadata-url`、`--device-authorization-endpoint`）。
+  会从 `--endpoint` 发现 OAuth protected-resource 与授权服务器元数据，并在服务器支持时动态注册客户端。默认的 `authorization_code` 流程会在 `127.0.0.1` 上打开临时回环回调（随机端口），打印授权 URL 并尝试打开浏览器；传 `--redirect-uri` 会跳过回环监听，改为提示粘贴完整回调 URL。也可以使用 `--flow device_code` 和 `--flow client_credentials`（两者都不接受 `--redirect-uri`），以及 `--scope`（省略时，`oauth login` 与 `oauth start` 默认请求 protected-resource metadata 声明的 `scopes_supported`，未声明时回退到授权服务器元数据的 `scopes_supported`，两处都未声明时不发送 `scope` 参数；显式传入 `--scope` 时仅请求指定的 scope，不与元数据 scope 合并）、`--client-id`、`--client-secret-stdin`（从重定向的标准输入读取；拒绝交互式终端）、`--registration-redirect-uri`（当服务商的 device_code 动态注册要求 redirect URI 时，补充一条仅用于注册的 `redirect_uris`；不会打开回调监听）和发现覆盖项（`--issuer`、`--authorization-endpoint`、`--token-endpoint`、`--registration-endpoint`、`--resource-metadata-url`、`--device-authorization-endpoint`）。
 - **无头 PKCE 登录（`oauth start` + `oauth complete`）**：
   `holon config credentials oauth start <PROFILE> --endpoint <URL> --redirect-uri <REGISTERED_URI>`
   会启动一个 15 分钟后过期的一次性会话，并输出

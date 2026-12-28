@@ -97,8 +97,9 @@ pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) 
                     Some(value) => Some(registration_redirect(&value)?),
                     None => None,
                 };
+                let explicit_scopes = scopes(&options.scope)?;
                 let provider = protocol::discover(&http, &options, flow).await?;
-                let scopes = scopes(&options.scope)?;
+                let scopes = resolve_scopes(&options.scope, explicit_scopes, &provider)?;
                 let secret = client_secret(&mut options)?;
                 let identity = provider
                     .identity(
@@ -209,6 +210,20 @@ fn scopes(values: &[String]) -> Result<Vec<String>> {
     Ok(result)
 }
 
+fn resolve_scopes(
+    raw_explicit: &[String],
+    explicit_scopes: Vec<String>,
+    provider: &Provider,
+) -> Result<Vec<String>> {
+    if !raw_explicit.is_empty() {
+        return Ok(explicit_scopes);
+    }
+    match provider.scopes_supported.as_deref() {
+        Some(advertised) => scopes(advertised),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn random() -> String {
     let mut bytes = [0; 32];
     bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -222,8 +237,9 @@ async fn start(
     mut options: Options,
     redirect: Url,
 ) -> Result<(Session, Url)> {
-    let scopes = scopes(&options.scope)?;
+    let explicit_scopes = scopes(&options.scope)?;
     let provider = protocol::discover(http, &options, Flow::AuthorizationCode).await?;
+    let scopes = resolve_scopes(&options.scope, explicit_scopes, &provider)?;
     let mut authorize = provider
         .authorize
         .clone()

@@ -60,6 +60,8 @@ struct ResourceMetadata {
     resource: String,
     #[serde(default)]
     authorization_servers: Vec<String>,
+    #[serde(default)]
+    scopes_supported: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -406,13 +408,16 @@ pub async fn discover(
         } else {
             None
         };
-    let advertised_issuer = if let Some(metadata) = metadata {
+    let (advertised_issuer, resource_scopes) = if let Some(metadata) = metadata {
         if validate_url(&metadata.resource, "advertised resource")? != resource {
             bail!("OAuth protected resource metadata does not match --endpoint");
         }
-        metadata.authorization_servers.into_iter().next()
+        (
+            metadata.authorization_servers.into_iter().next(),
+            metadata.scopes_supported,
+        )
     } else {
-        None
+        (None, None)
     };
     let issuer = options.issuer.as_ref().or(advertised_issuer.as_ref());
     let server = if let Some(issuer) = &issuer {
@@ -454,6 +459,13 @@ pub async fn discover(
             .map(|value| validate_url(value, label))
             .transpose()
     };
+    let scopes_supported = resource_scopes
+        .filter(|scopes| scopes.iter().any(|scope| !scope.trim().is_empty()))
+        .or_else(|| {
+            server
+                .scopes_supported
+                .filter(|scopes| scopes.iter().any(|scope| !scope.trim().is_empty()))
+        });
     Ok(OAuthProvider {
         require_issuer: server.authorization_response_iss_parameter_supported,
         issuer: issuer.cloned(),
@@ -481,7 +493,7 @@ pub async fn discover(
             server.device_authorization_endpoint,
             "device authorization endpoint",
         )?,
-        scopes_supported: server.scopes_supported,
+        scopes_supported,
         auth_methods: server.token_endpoint_auth_methods_supported,
     })
 }

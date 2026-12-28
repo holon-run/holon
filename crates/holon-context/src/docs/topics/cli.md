@@ -321,7 +321,10 @@ Treat the pending login output as private. The callback URL validates `state`
 and the issuer; a bare code does not carry either. Sessions expire after 15
 minutes and can only be used once.
 
-Use `--scope` if the server requires particular scopes. Holon discovers
+When `--scope` is omitted, Holon requests `scopes_supported` from
+protected-resource metadata (falling back to authorization-server metadata, or
+omitting `scope` when neither advertises scopes); pass `--scope` to request
+only the specified scopes without merging metadata scopes. Holon discovers
 OAuth metadata and dynamically registers a client when possible. For an
 existing registration, pass `--client-id` and, if needed, supply its secret via
 `--client-secret-stdin`. Providers can also opt into `login --flow device_code`

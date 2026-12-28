@@ -106,7 +106,11 @@ pub enum ConfigCredentialOauthFlow {
 pub struct ConfigCredentialOauthOptions {
     #[arg(long)]
     pub endpoint: String,
-    #[arg(long, num_args = 1..)]
+    #[arg(
+        long,
+        num_args = 1..,
+        help = "OAuth scopes to request (defaults to protected-resource metadata scopes_supported, falling back to authorization-server metadata when omitted)"
+    )]
     pub scope: Vec<String>,
     #[arg(long)]
     pub client_id: Option<String>,
