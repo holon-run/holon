@@ -236,6 +236,11 @@
         "summary": "使用 Bot Token 调用 Slack Web API，支持频道列表、消息历史读取、发送消息与表情回应。"
       }
     },
+    "todoist-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Todoist 远程托管 MCP 服务管理待办任务、项目、标签、过滤器与提醒事项（支持 OAuth 认证）。"
+      }
+    },
     "upbit-public": {
       "zh-CN": {
         "summary": "Upbit 公共市场接口，免认证读取现货行情报价、K 线与订单簿数据。"

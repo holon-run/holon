@@ -3635,8 +3635,26 @@ div:has(> .connector-back) .connector-heading {
 }
 
 .connector-install-box h2 {
-  margin: 0 0 0.75rem;
+  margin: 0 0 0.85rem;
   font-size: 1.05rem;
+}
+
+.connector-install-step + .connector-install-step {
+  margin-top: 1.05rem;
+  padding-top: 1rem;
+  border-top: 1px solid rgba(16, 35, 63, 0.075);
+}
+
+.connector-install-step h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.9rem;
+}
+
+.connector-install-note {
+  margin: 0 0 0.6rem;
+  color: var(--muted, #5a6a7b);
+  font-size: 0.83rem;
+  line-height: 1.6;
 }
 
 .connector-install-box pre {

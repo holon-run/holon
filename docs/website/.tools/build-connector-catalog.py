@@ -605,38 +605,153 @@ def _render_quick_install(
     base = "/zh-CN" if zh else ""
     cid = connector["id"]
     ver = latest["version"]
-    idle_ttl = connector_recommended_idle_ttl(connector, display_overrides)
-    add_flags = [f"--package {cid}@{ver}"]
-    if idle_ttl:
-        add_flags.append(f"--idle-ttl-secs {idle_ttl}")
-    lines = [
-        f"holon config connector install {cid} --version {ver}",
-        f"holon config connector add {' '.join(add_flags)} {cid}",
-    ]
-    if connector["protocol"] == "mcp" and latest.get("transport") == "stdio":
-        lines.append(f"holon config connector approve-launch {cid}")
-    lines.append(f"holon config connector sync {cid}")
-    commands = "\n".join(lines)
-
     is_mcp = connector["protocol"] == "mcp"
+    is_stdio = is_mcp and latest.get("transport") == "stdio"
+
+    req_configs = [field for field in latest.get("config", []) if field.get("required")]
+    req_creds = [slot for slot in latest.get("credentials", []) if slot.get("required", True)]
+    opt_creds = [slot for slot in latest.get("credentials", []) if not slot.get("required", True)]
+    http_auth_type = (
+        latest.get("auth", {}).get("type", "none")
+        if isinstance(latest.get("auth"), dict)
+        else "none"
+    )
+    needs_credential = bool(req_creds) or (not is_stdio and http_auth_type != "none")
+    idle_ttl = connector_recommended_idle_ttl(connector, display_overrides)
+
+    add_parts = [f"holon config connector add <CONNECTOR_ID>", f"  --package {cid}@{ver}"]
+    for field in req_configs:
+        add_parts.append(f"  --config {field['name']}=<{field['env']}>")
+    if needs_credential:
+        add_parts.append("  --credential <CREDENTIAL_PROFILE>")
+    if idle_ttl:
+        add_parts.append(f"  --idle-ttl-secs {idle_ttl}")
+
+    register_lines = [f"holon config connector install {cid} --version {ver}"]
+    if opt_creds and not needs_credential:
+        slot_list = ", ".join(slot["name"] for slot in opt_creds)
+        register_lines.append(
+            f"# 可选凭据槽 ({slot_list})：如需认证可追加 --credential <CREDENTIAL_PROFILE>"
+            if zh else
+            f"# Optional credential slot ({slot_list}): append --credential <CREDENTIAL_PROFILE> if needed"
+        )
+    register_lines.append(" \\\n".join(add_parts))
+    register_commands = "\n".join(register_lines)
+
+    req_cred_html = ", ".join(f"<code>{escape(slot['name'])}</code>" for slot in req_creds)
+    req_cfg_html = ", ".join(f"<code>{escape(field['name'])}</code>" for field in req_configs)
+
+    if zh:
+        overwrite_clause = (
+            "请将 <code>&lt;CONNECTOR_ID&gt;</code> 替换为新的实例 ID；对已有同名实例重新执行 "
+            "<code>add</code> 会覆盖原凭据绑定与配置"
+            + ("，并重置启动审批。" if is_stdio else "。")
+        )
+        if req_creds and req_configs:
+            req_clause = (
+                f"此包包含必填配置（{req_cfg_html}）与必填凭据槽（{req_cred_html}），"
+                "请先创建宿主机凭据配置并在注册时一并传入。"
+            )
+        elif req_creds:
+            req_clause = (
+                f"此包包含必填凭据槽（{req_cred_html}），请先在宿主机创建凭据配置并通过 "
+                "<code>--credential</code> 绑定。"
+            )
+        elif req_configs:
+            req_clause = f"此包包含必填类型化配置（{req_cfg_html}），请在注册时通过 <code>--config</code> 传入。"
+        elif needs_credential:
+            req_clause = (
+                f"此连接器需要 <code>{escape(http_auth_type)}</code> 凭据配置，请先在宿主机创建并通过 "
+                "<code>--credential</code> 绑定。"
+            )
+        else:
+            req_clause = "安装与注册不会直接启动本地命令或授予 Agent 权限。"
+        step1_title = "1. 安装包并注册新实例"
+        step1_note = f"{overwrite_clause}{req_clause}"
+    else:
+        overwrite_clause = (
+            "Replace <code>&lt;CONNECTOR_ID&gt;</code> with a new instance ID; re-running "
+            "<code>add</code> on an existing ID overwrites its stored credential binding and configuration"
+            + (" and resets launch approval." if is_stdio else ".")
+        )
+        if req_creds and req_configs:
+            req_clause = (
+                f" Create a host credential profile first and pass both the required configuration "
+                f"({req_cfg_html}) and required credential slots ({req_cred_html})."
+            )
+        elif req_creds:
+            req_clause = (
+                f" Create a host credential profile for the required credential slot ({req_cred_html}) "
+                "and bind it with <code>--credential</code>."
+            )
+        elif req_configs:
+            req_clause = (
+                f" Supply the required typed configuration ({req_cfg_html}) with <code>--config</code>."
+            )
+        elif needs_credential:
+            req_clause = (
+                f" Create a compatible <code>{escape(http_auth_type)}</code> credential profile first "
+                "and bind it with <code>--credential</code>."
+            )
+        else:
+            req_clause = " Installing and registering a package never launches commands or grants agent access."
+        step1_title = "1. Install package and register a new instance"
+        step1_note = f"{overwrite_clause}{req_clause}"
+
+    if is_stdio:
+        activate_commands = "\n".join([
+            "holon config connector show <CONNECTOR_ID>",
+            "holon config connector approve-launch <CONNECTOR_ID>",
+            "holon config connector sync <CONNECTOR_ID>",
+        ])
+        step2_title = "2. 核对启动命令、审批并同步" if zh else "2. Review command, approve launch, and sync"
+        step2_note = (
+            "确认必填凭据与配置均已绑定后，先用 <code>show</code> 核对包声明的启动命令、参数与环境变量映射，"
+            "再执行启动审批与同步（缺少必填凭据或配置时，<code>approve-launch</code> 会直接拒绝）："
+            if zh else
+            "Once required credentials and configuration are bound, run <code>show</code> to verify the "
+            "declared command, arguments, and environment mappings before approving local launch and syncing "
+            "(missing required slots cause <code>approve-launch</code> to fail closed):"
+        )
+    else:
+        activate_commands = "\n".join([
+            "holon config connector show <CONNECTOR_ID>",
+            "holon config connector sync <CONNECTOR_ID>",
+        ])
+        step2_title = "2. 核对配置并同步" if zh else "2. Review configuration and sync"
+        step2_note = (
+            "先用 <code>show</code> 核对端点与凭据绑定，再同步可用工具定义："
+            if zh else
+            "Run <code>show</code> to verify the endpoint and credential binding, then sync available tools:"
+        )
+
     guide_href = f"{base}/guides/connect-mcp-event-sources" if is_mcp else f"{base}/guides/connect-http-connectors"
     guide_label = (
         ("接入 MCP 事件源与工具指南" if zh else "Connect MCP event sources & tools")
         if is_mcp
         else ("接入 HTTP API 连接器指南" if zh else "Connect HTTP APIs as agent tools")
     )
-    heading = "快速安装与注册" if zh else "Quick install"
+    heading = "快速安装与启用" if zh else "Quick install and activation"
     hint = (
-        f'也可在 <strong>Web GUI → 设置 → 连接器</strong> 中安装并配置凭据槽与 Agent 绑定；完整步骤参见'
+        f'也可在 <strong>Web GUI → 设置 → 连接器</strong> 中按上述顺序完成安装、凭据绑定、启动审批与 Agent 授权；完整说明参见'
         f'<a href="{guide_href}">{escape(guide_label)}</a>。'
         if zh else
-        f'You can also install, configure credentials, and bind agents in <strong>Web GUI → Settings → Connectors</strong>. '
-        f'See <a href="{guide_href}">{escape(guide_label)}</a> for end-to-end setup.'
+        f'You can also complete installation, credential binding, launch approval, and agent access in '
+        f'<strong>Web GUI → Settings → Connectors</strong>. See <a href="{guide_href}">{escape(guide_label)}</a> for full setup.'
     )
     return (
         f'<section class="connector-install-box">'
         f'<h2>{heading}</h2>'
-        f'<pre><code>{escape(commands)}</code></pre>'
+        f'<div class="connector-install-step">'
+        f'<h3>{step1_title}</h3>'
+        f'<p class="connector-install-note">{step1_note}</p>'
+        f'<pre><code>{escape(register_commands)}</code></pre>'
+        f'</div>'
+        f'<div class="connector-install-step">'
+        f'<h3>{step2_title}</h3>'
+        f'<p class="connector-install-note">{step2_note}</p>'
+        f'<pre><code>{escape(activate_commands)}</code></pre>'
+        f'</div>'
         f'<p class="connector-install-hint">{hint}</p>'
         f'</section>'
     )
