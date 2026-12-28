@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" role="img" aria-labelledby="title desc">
+  <title id="title">Holon Runtime Architecture: Clients, Connectors, and Dual Execution</title>
+  <desc id="desc">Operators and teammates connect via Web, TUI, and mobile while external services stream events and tools through 40+ connectors. On your computer or server, the always-on Holon daemon coordinates Event Inbox, persistent Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces, with linked git worktrees for parallel edits.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#285fa7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-start" markerWidth="9" markerHeight="9" refX="1" refY="4.5" orient="auto">
+      <path d="M8 1 L1 4.5 L8 8" fill="none" stroke="#285fa7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="390" rx="20" fill="#fbfdff"/>
+
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif" fill="#10233f">
+    <!-- Host Machine Outer Boundary -->
+    <rect x="336" y="18" width="844" height="354" rx="22" fill="#f2f7fe" stroke="#c8daf0" stroke-width="1.4"/>
+    <circle cx="364" cy="44" r="4.5" fill="#1f63d5"/>
+    <text x="377" y="49" font-size="14" font-weight="700" fill="#1d4b96">Your Computer or Self-Hosted Server</text>
+
+    <!-- Left Top Card: Clients & Small Team -->
+    <rect x="22" y="54" width="248" height="126" rx="16" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
+    <text x="44" y="88" font-size="17" font-weight="700" fill="#10233f">Clients &amp; Small Team</text>
+    <text x="44" y="116" font-size="13.5" font-weight="600" fill="#285fa7">Web · TUI &amp; CLI · iOS / Android</text>
+    <text x="44" y="142" font-size="13" fill="#5b6c82">Review &amp; approve from any device</text>
+    <text x="44" y="162" font-size="13" fill="#5b6c82">Share live context with teammates</text>
+
+    <!-- Left Bottom Card: 40+ Connectors & External Events -->
+    <rect x="22" y="210" width="248" height="134" rx="16" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
+    <text x="44" y="244" font-size="17" font-weight="700" fill="#10233f">40+ Connectors &amp; Events</text>
+    <text x="44" y="272" font-size="13.5" font-weight="600" fill="#166544">MCP Events · Tools · OpenAPI</text>
+    <text x="44" y="298" font-size="13" fill="#5b6c82">GitHub · Gitea · Feishu · Telegram</text>
+    <text x="44" y="318" font-size="13" fill="#5b6c82">Email · Todoist · Slack · Browser</text>
+
+    <!-- Center Card: Holon Daemon -->
+    <rect x="358" y="68" width="464" height="282" rx="18" fill="#ffffff" stroke="#9ebce3" stroke-width="1.7"/>
+    <text x="384" y="106" font-size="22" font-weight="750" fill="#10233f">Holon</text>
+    <text x="458" y="105" font-size="13.5" fill="#5b6c82">Rust Agent Runtime</text>
+    <rect x="702" y="86" width="98" height="26" rx="13" fill="#e6f5ec"/>
+    <circle cx="717" cy="99" r="3.8" fill="#1d8348"/>
+    <text x="727" y="104" font-size="12" font-weight="700" fill="#1d6a3b">Always-on</text>
+
+    <!-- Row 1: Event Inbox -->
+    <rect x="382" y="128" width="416" height="58" rx="12" fill="#f4f8fe" stroke="#dce8f7" stroke-width="1"/>
+    <text x="400" y="154" font-size="15" font-weight="700" fill="#1d4b96">Event Inbox</text>
+    <text x="400" y="174" font-size="12.5" fill="#5b6c82">Durable intake · Scoped aggregation · 0-LLM coalesced wakes</text>
+
+    <!-- Row 2: Agents & WorkItems -->
+    <rect x="382" y="198" width="416" height="58" rx="12" fill="#f4f8fe" stroke="#dce8f7" stroke-width="1"/>
+    <text x="400" y="224" font-size="15" font-weight="700" fill="#1d4b96">Agents &amp; WorkItems</text>
+    <text x="400" y="244" font-size="12.5" fill="#5b6c82">Persistent roles, skills &amp; memory · 0-token sleep while waiting</text>
+
+    <!-- Row 3: Connectors Host -->
+    <rect x="382" y="268" width="416" height="58" rx="12" fill="#f4f8fe" stroke="#dce8f7" stroke-width="1"/>
+    <text x="400" y="294" font-size="15" font-weight="700" fill="#1d4b96">Connectors Host</text>
+    <text x="400" y="314" font-size="12.5" fill="#5b6c82">Embedded UXC engine · Host-stored credentials &amp; OAuth</text>
+
+    <!-- Right Top Card: Dual Execution Drivers -->
+    <rect x="886" y="68" width="272" height="134" rx="16" fill="#ffffff" stroke="#b9d0ee" stroke-width="1.5"/>
+    <text x="908" y="100" font-size="17" font-weight="700" fill="#10233f">Dual Execution Drivers</text>
+    <rect x="908" y="114" width="228" height="34" rx="8" fill="#f3f7fc"/>
+    <text x="920" y="136" font-size="12.8" font-weight="650" fill="#1d4b96">Native · Cloud APIs &amp; local Ollama</text>
+    <rect x="908" y="154" width="228" height="34" rx="8" fill="#eef6ff" stroke="#bfd6f6" stroke-width="1"/>
+    <text x="920" y="176" font-size="12.8" font-weight="700" fill="#164ba4">ACP · External coding harnesses</text>
+
+    <!-- Right Bottom Card: Workspaces & Git Worktrees -->
+    <rect x="886" y="216" width="272" height="134" rx="16" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
+    <text x="908" y="248" font-size="17" font-weight="700" fill="#10233f">Workspaces &amp; Toolchains</text>
+    <text x="908" y="276" font-size="13" fill="#5b6c82">• Project repos &amp; Git worktrees</text>
+    <text x="908" y="298" font-size="13" fill="#5b6c82">• Shell, compilers &amp; local tools</text>
+    <text x="908" y="320" font-size="13" fill="#5b6c82">• Pauses at agreed human gates</text>
+
+    <!-- Arrows Left <-> Center -->
+    <path d="M274 117 H352" fill="none" stroke="#285fa7" stroke-width="2" marker-start="url(#arrow-start)" marker-end="url(#arrow)"/>
+    <rect x="281" y="90" width="64" height="22" rx="11" fill="#eaf2ff"/>
+    <text x="313" y="105" font-size="11" font-weight="700" fill="#1d4b96" text-anchor="middle">Connect</text>
+
+    <path d="M274 276 H352" fill="none" stroke="#285fa7" stroke-width="2" marker-start="url(#arrow-start)" marker-end="url(#arrow)"/>
+    <rect x="275" y="248" width="76" height="22" rx="11" fill="#e6f5ec"/>
+    <text x="313" y="263" font-size="11" font-weight="700" fill="#166544" text-anchor="middle">Events/Tools</text>
+
+    <!-- Arrows Center -> Right -->
+    <path d="M822 136 H880" fill="none" stroke="#285fa7" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M822 282 H880" fill="none" stroke="#285fa7" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="826" y="198" width="56" height="22" rx="11" fill="#eaf2ff"/>
+    <text x="854" y="213" font-size="11" font-weight="700" fill="#1d4b96" text-anchor="middle">Drive</text>
+  </g>
+</svg>

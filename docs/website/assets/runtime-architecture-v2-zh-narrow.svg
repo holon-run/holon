@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="620" viewBox="0 0 480 620" role="img" aria-labelledby="title desc">
+  <title id="title">Holon 运行时架构（移动端视图）</title>
+  <desc id="desc">多端与小团队接入及 40+ 外部连接器连接至你的电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents &amp; WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在工作区中执行。</desc>
+  <defs>
+    <marker id="arrow-v" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+      <path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#285fa7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect width="480" height="620" rx="18" fill="#fbfdff"/>
+
+  <g font-family="Noto Sans CJK SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei, system-ui, sans-serif" fill="#10233f">
+    <!-- Top Row: Two Input Cards -->
+    <rect x="16" y="16" width="216" height="106" rx="14" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.4"/>
+    <text x="30" y="44" font-size="15" font-weight="700">多端与小团队接入</text>
+    <text x="30" y="68" font-size="12" font-weight="650" fill="#285fa7">Web · TUI · iOS / Android</text>
+    <text x="30" y="90" font-size="12" fill="#5b6c82">个人跨端接力 · 成员共享现场</text>
+
+    <rect x="248" y="16" width="216" height="106" rx="14" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.4"/>
+    <text x="262" y="44" font-size="15" font-weight="700">40+ 连接器与事件</text>
+    <text x="262" y="68" font-size="12" font-weight="650" fill="#166544">MCP Events · OpenAPI</text>
+    <text x="262" y="90" font-size="12" fill="#5b6c82">GitHub · 飞书 · Telegram · 邮件</text>
+
+    <!-- Arrows Down into Host -->
+    <path d="M124 124 V156" fill="none" stroke="#285fa7" stroke-width="2" marker-end="url(#arrow-v)"/>
+    <path d="M356 124 V156" fill="none" stroke="#285fa7" stroke-width="2" marker-end="url(#arrow-v)"/>
+
+    <!-- Host Machine Outer Boundary -->
+    <rect x="16" y="162" width="448" height="442" rx="18" fill="#f2f7fe" stroke="#c8daf0" stroke-width="1.4"/>
+    <circle cx="38" cy="186" r="4" fill="#1f63d5"/>
+    <text x="50" y="191" font-size="13" font-weight="700" fill="#1d4b96">你的电脑或自托管服务器</text>
+
+    <!-- Holon Daemon Card -->
+    <rect x="30" y="206" width="420" height="222" rx="15" fill="#ffffff" stroke="#9ebce3" stroke-width="1.6"/>
+    <text x="48" y="238" font-size="19" font-weight="750">Holon</text>
+    <text x="112" y="237" font-size="12.5" fill="#5b6c82">Rust 常驻运行时</text>
+    <rect x="350" y="220" width="82" height="24" rx="12" fill="#e6f5ec"/>
+    <text x="391" y="236" font-size="11.5" font-weight="700" fill="#1d6a3b" text-anchor="middle">● 常驻服务</text>
+
+    <rect x="46" y="254" width="388" height="48" rx="10" fill="#f4f8fe"/>
+    <text x="60" y="274" font-size="13.5" font-weight="700" fill="#1d4b96">Event Inbox</text>
+    <text x="60" y="292" font-size="11.8" fill="#5b6c82">事件落盘 · 聚合降噪 · 0 LLM 按需唤醒</text>
+
+    <rect x="46" y="310" width="388" height="48" rx="10" fill="#f4f8fe"/>
+    <text x="60" y="330" font-size="13.5" font-weight="700" fill="#1d4b96">Agents &amp; WorkItems</text>
+    <text x="60" y="348" font-size="11.8" fill="#5b6c82">长期身份与记忆 · 进度账本 · 等待期 0 Token</text>
+
+    <rect x="46" y="366" width="388" height="48" rx="10" fill="#f4f8fe"/>
+    <text x="60" y="386" font-size="13.5" font-weight="700" fill="#1d4b96">Connectors Host</text>
+    <text x="60" y="404" font-size="11.8" fill="#5b6c82">内嵌 UXC 多协议工具 · 宿主凭据代管</text>
+
+    <path d="M240 428 V456" fill="none" stroke="#285fa7" stroke-width="2" marker-end="url(#arrow-v)"/>
+
+    <!-- Bottom Execution Row -->
+    <rect x="30" y="462" width="204" height="126" rx="14" fill="#ffffff" stroke="#b9d0ee" stroke-width="1.4"/>
+    <text x="44" y="488" font-size="14.5" font-weight="700">双模执行引擎</text>
+    <text x="44" y="514" font-size="12" font-weight="650" fill="#1d4b96">• Native 云端 &amp; Ollama</text>
+    <text x="44" y="538" font-size="12" font-weight="700" fill="#164ba4">• ACP 外部编码 Harness</text>
+    <text x="44" y="562" font-size="11.5" fill="#5b6c82">按任务灵活选择执行引擎</text>
+
+    <rect x="246" y="462" width="204" height="126" rx="14" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.4"/>
+    <text x="260" y="488" font-size="14.5" font-weight="700">工作区与工具链</text>
+    <text x="260" y="514" font-size="12" fill="#5b6c82">• 独立仓库与 Git Worktree</text>
+    <text x="260" y="538" font-size="12" fill="#5b6c82">• Shell 与完整本地工具链</text>
+    <text x="260" y="562" font-size="11.5" fill="#5b6c82">关键节点按约定等你拍板</text>
+  </g>
+</svg>

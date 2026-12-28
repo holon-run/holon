@@ -1,6 +1,6 @@
 ---
 title: Your own always-on AI team
-summary: "Build an always-on AI team with Holon, an open-source workbench for solo developers and one-person companies. Self-host it on your computer or server."
+summary: "Build an always-on AI team with Holon, an open-source workbench for solo developers, one-person companies, and small teams. Self-host it to connect external events, tools, and ACP coding harnesses."
 order: 1
 ---
 
@@ -8,16 +8,23 @@ order: 1
 <section class="home-hero">
 <div class="home-hero__copy">
 
-<p class="home-eyebrow">Built for solo developers and one-person companies.</p>
+<p class="home-eyebrow">Built for solo developers, one-person companies, and small teams.</p>
 
 # Your own <span class="home-nowrap">always-on AI team.</span>
 
-<p class="home-hero__lede">Run Holon, an open-source workbench, on your own computer or server. Give agents ongoing roles in engineering, testing, docs, and operations. They follow up while you’re away and bring decisions back to you.</p>
+<p class="home-hero__lede">Run Holon, an open-source workbench, on your own computer or server. Give agents ongoing roles across engineering, review, research, docs, and operations so they keep following external updates and bring decisions back to you or your teammates.</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">Install and start</a>
 <a class="home-button home-button--quiet" href="#release-example">See the team at work ↓</a>
 </div>
+
+<ul class="home-trust-strip" aria-label="Core runtime capabilities">
+<li>Cloud APIs &amp; local Ollama / vLLM</li>
+<li>ACP external coding harnesses</li>
+<li>40+ connectors &amp; built-in Event Inbox</li>
+<li>Zero-token sleep while waiting</li>
+</ul>
 
 </div>
 <div class="home-stage" data-stage-tabs id="release-example">
@@ -83,9 +90,9 @@ order: 1
 <span class="home-mobile-stage__kicker">HOLON AGENT REMOTE · IOS &amp; ANDROID</span>
 <h3>Step away from your desk without pausing the team.</h3>
 <ul class="home-mobile-stage__list">
-<li><strong>QR code pairing</strong> — Scan once from Web UI or macOS menu bar; revocable credentials stay in system Keychain.</li>
-<li><strong>Result-first timeline</strong> — Read clean briefs and draft files from Holon Bot, Maya, or Nora while raw logs stay collapsed.</li>
-<li><strong>Approve on the go</strong> — Sign off on a launch post or steer an ongoing WorkItem in one reply from anywhere.</li>
+<li><strong>QR code pairing:</strong> Scan once from the Web UI or macOS menu bar. Revocable credentials stay in your system Keychain.</li>
+<li><strong>Result-first timeline:</strong> Read clean briefs and draft files from Holon Bot, Maya, or Nora while raw logs stay collapsed.</li>
+<li><strong>Approve on the go:</strong> Sign off on a launch post or steer an ongoing WorkItem in one reply from anywhere.</li>
 </ul>
 <div class="home-mobile-stage__links">
 <a href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS App Store ↗</a>
@@ -100,7 +107,6 @@ order: 1
 <div class="home-stage__callout"><span>02 · Docs and launch</span><strong>The drafts are ready</strong><p>While CI runs, Maya updates the guides and Nora drafts the announcement.</p></div>
 <div class="home-stage__callout"><span>03 · Your decision</span><strong>Review now, ship later</strong><p>Check Holon Bot’s summary on your phone. You can review the drafts now and decide when to ship.</p></div>
 </div>
-<a href="#capabilities">How the team picks up work after a wait ↓</a>
 </div>
 
 <div class="home-mobile" id="clients" role="group" aria-labelledby="clients-title">
@@ -117,16 +123,115 @@ order: 1
 </div>
 </section>
 
+<section class="home-section home-positioning-section" id="positioning">
+<div class="home-section__intro">
+<p class="home-kicker">Why Holon</p>
+
+## Keep work moving after a single session ends.
+
+Keep the coding tools you already like. When work spans hours or days, depends on external updates, or involves teammates, terminal sessions and local window switchers leave you acting as the router.
+
+</div>
+<div class="home-positioning-grid">
+<article class="home-positioning-card">
+<span class="home-positioning-card__tag">vs. Single-session coding CLIs</span>
+<h3>From terminal sessions to persistent roles</h3>
+<p>Coding CLIs excel inside one active terminal prompt, then stop when the window closes. Holon records goals and wait conditions in durable <code>WorkItem</code>s, keeps following up in the background, and can supervise ACP-compatible coding harnesses as subagents.</p>
+</article>
+<article class="home-positioning-card">
+<span class="home-positioning-card__tag">vs. Desktop multi-session panels</span>
+<h3>From manual tab switching to event-driven wakes</h3>
+<p>Multi-session panels help you view parallel coding threads on one desktop, yet you still relay updates by hand. Holon's built-in <strong>Event Inbox</strong> and 40+ connectors ingest GitHub, chat, and mail events, coalesce bursts, and wake the right role on demand.</p>
+</article>
+<article class="home-positioning-card">
+<span class="home-positioning-card__tag">vs. Ad-hoc chat bots &amp; closed cloud hosts</span>
+<h3>One self-hosted workspace for solo and small-team flow</h3>
+<p>Your repositories, local toolchains, model routes, and memory remain on your own machine or server. One background daemon serves Web, TUI, and mobile apps so you can approve decisions away from your desk or collaborate with teammates on shared WorkItems.</p>
+</article>
+</div>
+<p class="home-positioning-more"><a href="/concepts/architecture-comparison">Read the full runtime architecture comparison →</a></p>
+</section>
+
+<section class="home-section home-product" id="architecture">
+<div class="home-section__intro">
+<p class="home-kicker">Runtime loop</p>
+
+## Connect external events and tools. Drive native models and ACP harnesses.
+
+Run one background daemon on your workstation or shared Linux server. On the left, connect your devices, teammates, and 40+ external services. In the center, Holon manages the Event Inbox, persistent roles, and WorkItems. On the right, dispatch turns to native cloud or local models or to external ACP coding harnesses and run them in your project workspace, using linked Git worktrees for parallel edits.
+
+</div>
+<figure class="home-architecture-figure">
+<picture class="home-architecture">
+<source media="(max-width: 640px)" srcset="/assets/runtime-architecture-v2-en-narrow.svg" width="480" height="620">
+<img src="/assets/runtime-architecture-v2-en.svg" width="1200" height="390" alt="Holon runtime architecture: Web, TUI, mobile clients, teammates, and 40+ service connectors connect to the always-on Holon daemon on your host, coordinating Event Inbox, Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces (with linked Git worktrees for parallel edits)." loading="lazy" decoding="async">
+</picture>
+</figure>
+<div class="home-team-points">
+<div><h3>Bidirectional connectivity</h3><p>Call MCP, OpenAPI, GraphQL, and JSON-RPC tools through the embedded UXC engine, and subscribe to external updates through the built-in Event Inbox.</p></div>
+<div><h3>Dual execution drivers</h3><p>Run standing roles on cloud APIs or local Ollama models, and delegate heavy coding turns to external harnesses over the Agent Client Protocol (ACP).</p></div>
+<div><h3>Solo to small-team continuity</h3><p>Start alone across laptop and phone, or host on a shared team server so colleagues and persistent agents advance the same WorkItem together.</p></div>
+</div>
+<p class="home-product__caption">Ongoing work requires the host computer or server and the Holon background daemon to stay running. <a href="/guides/connect-mcp-event-sources">MCP events &amp; connectors guide →</a> · <a href="/assets/lite-paper/holon-lite-paper-en.pdf" type="application/pdf" hreflang="en" aria-label="Read the Holon lite paper in English (PDF)">Lite paper (PDF) ↗</a></p>
+</section>
+
+<!-- TEMPLATES:START -->
+<!-- Template cards are generated from agent_templates and template-display.json. -->
+<!-- TEMPLATES:END -->
+
+<section class="home-section home-features-section" id="capabilities">
+<div class="home-section__intro">
+<p class="home-kicker">Key capabilities</p>
+
+## Six runtime primitives built for ongoing work.
+
+Break long-running responsibilities into inspectable, recoverable runtime primitives instead of stretching a single chat transcript.
+
+</div>
+<div class="home-features-grid">
+<article class="home-feature-card">
+<span class="home-feature-card__num">01 · EVENT INBOX</span>
+<h3>Built-in Event Inbox with burst coalescing</h3>
+<p>Supports the open MCP Events specification and built-in Inbox Webhooks. Scoped rules such as <code>follow-pr</code> and quiet windows merge noisy CI runs and review comments into a single wake with bounded batch reads and ack cursors.</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">02 · 40+ CONNECTORS</span>
+<h3>Multi-protocol catalog &amp; host credentials</h3>
+<p>Install declarative packages for GitHub, Gitea, Feishu, Telegram, Email, Todoist, Playwright, and HTTP APIs. API keys and OAuth tokens stay in the host credential store and are proxied by the runtime.</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">03 · ACP HARNESS DRIVER</span>
+<h3>ACP driver for external coding harnesses</h3>
+<p>Supervise external coding harnesses over the Agent Client Protocol (built-in Antigravity <code>agy acp</code> profile plus custom ACP profiles) as bounded subagents with session reuse and idle process retirement.</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">04 · DURABLE WORKITEMS</span>
+<h3>WorkItems that survive disconnects &amp; restarts</h3>
+<p>Each WorkItem persists its goal, plan, artifacts, and blocking reason in runtime storage. Close your terminal, switch devices, or restart the daemon and pick up from the exact saved state.</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">05 · WORKTREES &amp; ROLES</span>
+<h3>On-demand Git worktrees &amp; role skill isolation</h3>
+<p>Each standing role loads only its own <code>agent_home</code>, durable memory, and focused skill set so unrelated instructions do not dilute context; parallel code edits use managed linked Git worktrees on demand.</p>
+</article>
+<article class="home-feature-card">
+<span class="home-feature-card__num">06 · SOLO TO SMALL TEAM</span>
+<h3>Multi-device &amp; shared team workbench</h3>
+<p>Connect from the Web UI, terminal TUI, macOS menu bar, or native iOS and Android apps. Shared team servers support OIDC single sign-on and prompt attribution across human and AI teammates.</p>
+</article>
+</div>
+</section>
+
 <section class="home-section home-start-section" id="install">
 <div class="home-start">
 <div class="home-start__copy">
 <p class="home-kicker">Quick start</p>
 
-## Start with one agent.
+## Start with one role, then grow your team.
 
-Install Holon, then run `holon onboard` to configure a model provider and `holon daemon start` to start the background service.
+You do not need to wire up a multi-agent graph upfront. Install Holon, run `holon onboard` to configure a cloud or local model, and run `holon daemon start`.
 
-Open `http://localhost:7878` or run `holon tui` to create your first assistant and assign a task.
+Open `http://localhost:7878` or run `holon tui` to create your first role agent from a template, bind a connector for one recurring job, and add teammates as needed.
 
 <p class="home-start__boundary">Recommended release: <a href="https://github.com/holon-run/holon/releases/tag/v0.64.0">v0.64.0</a></p>
 
@@ -179,88 +284,36 @@ holon onboard && holon daemon start
 </div>
 </section>
 
-<section class="home-section home-capability-section" id="capabilities">
-<div class="home-section__intro">
-<p class="home-kicker">How Holon works</p>
-
-## The same team handles your next release.
-
-Give each agent its own instructions, skills, and memory. Keep recurring work with the same agents and delegate a one-off check to a subagent.
-
-</div>
-<div class="home-capability-system">
-<article class="home-capability-main">
-<div class="home-capability-main__heading"><span>01</span><small>Roles and delegation</small></div>
-<h3>Decide who owns what.</h3>
-<p>Ask your reviewer to flag failing checks and your docs agent to verify the setup guide. Tell them what you want to review before anything goes out.</p>
-<div class="home-state-sequence" aria-label="Steps in an ongoing task"><span>Set a goal</span><i>→</i><span>Save progress</span><i>→</i><span>Wait</span><i>→</i><span>Resume</span><i>→</i><span>Deliver</span></div>
-<footer>WorkItem · goal · plan · progress · pending results · final summary</footer>
-</article>
-<div class="home-capability-support">
-<article class="home-capability-row"><span>02</span><div><small>WorkItem</small><h3>See what’s still open.</h3><p>Each work item keeps the goal, plan, progress, and pending results together. Check what’s ready and what still needs your input.</p></div></article>
-<article class="home-capability-row"><span>03</span><div><small>Events and schedules</small><h3>Pick up when CI finishes.</h3><p>Connect a webhook and configure which events should wake the reviewer. You can also schedule regular checks.</p></div></article>
-<article class="home-capability-row"><span>04</span><div><small>Always-on runtime</small><h3>Close the client without stopping work.</h3><p>Holon’s Rust runtime runs on your machine. Keep the host awake and the runtime running so agents can respond while you’re away.</p></div></article>
-</div>
-</div>
-</section>
-
-<section class="home-section home-product">
-<div class="home-section__intro home-section__intro--narrow">
-<p class="home-kicker">Shared access</p>
-
-## Share agents with colleagues.
-
-Run Holon on your laptop or a shared Linux server. Connect from the browser, terminal (TUI), or phone to inspect progress, supply context, and steer ongoing work without losing state.
-
-</div>
-<figure class="home-architecture-figure">
-<picture class="home-architecture">
-<source media="(max-width: 640px)" srcset="/assets/runtime-architecture-en-narrow.png" width="480" height="550">
-<img src="/assets/runtime-architecture-en.png" width="1200" height="350" alt="Holon runtime architecture: TUI, Web UI, and Mobile interfaces connect to the Holon service on your host machine, managing Agents, WorkItems, and Wait/Wake lifecycles while executing inside authorized project workspaces." loading="lazy" decoding="async">
-</picture>
-</figure>
-<div class="home-team-points">
-<div><h3>Switch interfaces freely</h3><p>Start a task in the terminal, check status from iOS or Android while away, and review diffs in the Web UI—all against the same live daemon.</p></div>
-<div><h3>Collaborate on shared agents</h3><p>On a team server, teammates can assign tasks to a shared agent, drop in test results, and continue from the saved WorkItem history.</p></div>
-<div><h3>Scoped project workspaces</h3><p>Keep repositories, files, and outputs separated per workspace. Your configuration controls which tools and directories each agent can touch.</p></div>
-</div>
-<p class="home-product__caption">Ongoing work requires the host computer or server and the Holon background daemon to stay running. <a href="/concepts/architecture-comparison">Architecture comparison →</a> · <a href="/assets/lite-paper/holon-lite-paper-en.pdf" type="application/pdf" hreflang="en" aria-label="Read the Holon lite paper in English (PDF)">Lite paper (PDF) ↗</a></p>
-</section>
-
-<!-- TEMPLATES:START -->
-<!-- Template cards are generated from agent_templates and template-display.json. -->
-<!-- TEMPLATES:END -->
-
 <section class="home-section home-proof">
 <div class="home-proof__intro">
 <p class="home-kicker">Featured articles</p>
 
-## See what you can do with Holon.
+## Architecture notes and practical workflows.
 
-Explore ongoing roles, set up a code reviewer, or see how colleagues share an agent.
+See how bidirectional event intake prevents notification floods, how to run a continuous PR reviewer, and how small teams collaborate with shared agents.
 
 </div>
 <div class="home-reading-grid">
+<a class="home-reading-card" href="/blog/from-tool-calls-to-events">
+<img class="home-reading-card__cover home-reading-card__cover--diagram" src="/assets/event-mcp-agent-loop-en.svg" width="1000" height="436" alt="" loading="lazy" decoding="async">
+<span class="home-reading-card__category">01 · ARCHITECTURE</span>
+<h3>Completing the Other Half of Agent Connectivity: From Tool Calls to Continuous Events</h3>
+<p>When a PR collects review comments and a dozen CI checks finish one after another, when should the agent wake up? Inside Holon's Connectors and Event Inbox loop.</p>
+<span class="home-reading-card__cta">Read the architecture post →</span>
+</a>
 <a class="home-reading-card" href="/blog/one-pr-one-work-item">
 <img class="home-reading-card__cover" src="/assets/continuous-pr-reviewer-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
-<span class="home-reading-card__category">01 · WORKFLOW</span>
+<span class="home-reading-card__category">02 · WORKFLOW</span>
 <h3>Build a reviewer that follows PRs through</h3>
-<p>Set up the code-reviewer template, agree on permissions, and follow revisions and CI checks through to the merge decision.</p>
+<p>Set up the code-reviewer template, agree on merge gates, and follow revisions and CI checks through to the final merge decision.</p>
 <span class="home-reading-card__cta">Set up continuous review →</span>
 </a>
 <a class="home-reading-card" href="/blog/agents-in-a-small-team">
 <img class="home-reading-card__cover" src="/assets/team-shared-agents-cover.webp" width="1536" height="1024" alt="" loading="lazy" decoding="async">
-<span class="home-reading-card__category">02 · TEAM</span>
+<span class="home-reading-card__category">03 · TEAM</span>
 <h3>Everyone has AI. How does the team work together?</h3>
-<p>Follow a team investigating a faulty digital piano. See how a shared agent uses teammates’ test results to continue the investigation.</p>
+<p>Follow a small team investigating a faulty digital piano, sharing one standing agent and feeding hardware test results into the same WorkItem.</p>
 <span class="home-reading-card__cta">Read the team story →</span>
-</a>
-<a class="home-reading-card" href="/blog/what-is-holon">
-<img class="home-reading-card__cover" src="/assets/holon-agent-workspace-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
-<span class="home-reading-card__category">03 · PRODUCT</span>
-<h3>Let multiple agents keep working in your environment</h3>
-<p>Move from asking AI for help each time to giving agents ongoing roles. Meet the local workbench that supports this way of working.</p>
-<span class="home-reading-card__cta">Meet Holon →</span>
 </a>
 </div>
 <a class="home-reading-all" href="/blog/">View all articles →</a>
@@ -272,7 +325,7 @@ Explore ongoing roles, set up a code reviewer, or see how colleagues share an ag
 
 ## Hand off one recurring job first.
 
-Pick a repository check, a PR review loop, or a weekly docs audit you already do by hand. Create one role agent from a template, set what needs your approval, and let it follow the task while you focus elsewhere.
+Pick a repository check, a PR review loop, or an ecosystem research topic you already track by hand. Create one role agent from a template, bind the connector it needs, set what requires your sign-off, and let it follow the task while you focus elsewhere.
 
 </div>
 <div class="home-final__actions">
