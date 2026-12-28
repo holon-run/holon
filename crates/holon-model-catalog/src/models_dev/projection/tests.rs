@@ -101,6 +101,7 @@ fn moonshot_k3_default_output_is_not_the_capability_ceiling() {
         "moonshot/kimi-k3",
         "moonshot/kimi-k3.1-pro",
         "moonshot/kimi-k3.1-pro-highspeed",
+        "moonshot/kimi-k3.2-flash",
     ] {
         let metadata = project_model(&ModelRef::parse(model_ref).unwrap(), &model);
         assert_eq!(metadata.context_window_tokens, Some(1_048_576));

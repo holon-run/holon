@@ -5,6 +5,61 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-29
+
+Pinned payload: SHA-256
+`6264aeff99b3c3feb767ae02c56b57eeb48aff536738eb8059bfebc78cc07245`,
+7,518,888 bytes, sampled December 28, 2026 20:32 UTC, against main
+`12bf112e4cee`. Pinned refresh (with `--supplement-path`): 17 drafted /
+65 retained / 1 removed / 137 deferred. Coverage: 627 → 628 routes (one
+addition, zero removals). The supplement ledger grows 66 → 67 models while
+the 17 explicit routes stay unchanged; the new model's default route is
+derived automatically. The coverage gate re-passed at the updated baseline
+(validate: 1087 models, stale=0; supplement 67 models).
+
+The upstream snapshot grew from the December 28 pin (10,873 → 10,876
+upstream model IDs across 330 providers; 23 mapped / 307 unmapped providers).
+Sixteen of the seventeen drafted candidates repeat previously declined
+classes (five Macaron V1.1 international variants, seven OpenAI healthcare
+variants, `gemini-4-argon`, `stepaudio-3-chat`, and the two Volcengine dated
+internal IDs); the `openai/gpt-realtime-2.1` MissingUpstream removal is
+rejected a nineteenth time, and the sole new candidate is adopted:
+
+- `moonshot@default/kimi-k3.2-flash`: Moonshot's official parameter reference
+  and K3.2 Flash quickstart confirm the exact `kimi-k3.2-flash` model ID,
+  1,048,576 context, `max_completion_tokens` defaulting to 131,072 with a
+  1,048,576 ceiling, native image/video input, tool calling, streaming,
+  structured output, always-on preserved reasoning, and five reasoning-effort
+  options (`low`/`medium`/`high`/`xhigh`/`max`, default `max`). Record
+  1,048,576 context (95% effective 996,147 prompt-budget/auto-compaction
+  threshold), 1,048,576 maximum output ceiling, and 131,072 default output
+  (`runtime_max_output_tokens` 131,072) instead of sending the full
+  capability ceiling by default; `default_verbosity` remains unset. Enable
+  the catalog's image-input and reasoning capability flags and retain the
+  five effort levels in `metadata-review.json`. Video input is documented by
+  the vendor but has no distinct catalog capability flag.
+- No other capacity fact changes. Tencent TokenHub's `hy4-flash` page now
+  labels the model Hy4.1 flash and publishes abbreviated 1M/960k/64k limits;
+  the existing route keeps unknown exact capacities rather than converting
+  shorthand. `deepseek-v4.1-flash-1214` on Tencent and StepFun's
+  `deepseek-v4.1-flash` keep their registered facts. Tencent `hy3` remains
+  active until its December 30 00:00 Beijing shutdown; Qianfan's six
+  December 31 retirements and Volcengine Coding Plan's January 5–6
+  retirements stay scheduled. Volcengine's `1024K`/`256K`/`384K` shorthand
+  is not converted to exact integers.
+- Moonshot `kimi-k2.6` / `kimi-k2.7-code` / `kimi-k2.7-code-highspeed`
+  remain on "late December 2026" without a firm API date. Kimi Code Plan's
+  January 12 retirement dates and `k3.2-flash` lack a registered endpoint and
+  an output limit, so no capacity route is added. DashScope
+  `glm-5.2-fast-preview` stays deferred for an unstated protocol despite its
+  1M/131,072 page. MiniMax M Plan confirms DeepSeek V4.1 Flash support and
+  OpenAI/Anthropic-compatible protocols but publishes no exact model-ID/limit
+  table, so existing routes are unchanged. Zhipu `glm-4.5v` keeps the
+  existing 64,000 capacity because the official page writes only `64K`; the
+  Coding Plan `glm-5.4` endpoint remains deferred without exact plan limits
+  or protocol. BytePlus new IDs, Xiaomi token plans, and DashScope Macaron
+  variants remain unconfirmed.
+
 ## Incremental review: 2026-12-28
 
 Pinned payload: SHA-256

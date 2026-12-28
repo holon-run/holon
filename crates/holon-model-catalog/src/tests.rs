@@ -3442,6 +3442,49 @@ fn moonshot_k3_family_resolves_documented_default_and_explicit_override() {
 }
 
 #[test]
+fn moonshot_k3_2_flash_resolves_documented_default_and_efforts() {
+    let catalog = BuiltInModelCatalog::new();
+    let model = "kimi-k3.2-flash";
+    let route = ModelRouteRef::parse(&format!("moonshot@default/{model}")).unwrap();
+    let policy = catalog.resolve_route_policy(
+        &route,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+        &base_context(),
+        8192,
+    );
+    assert_eq!(policy.context_window_tokens, Some(1_048_576));
+    assert_eq!(policy.runtime_max_output_tokens, 131_072);
+    assert_eq!(policy.max_output_tokens_upper_limit, Some(1_048_576));
+    assert_eq!(
+        policy.reasoning_effort_options,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    let overrides = HashMap::from([(
+        ModelRef::new(provider_id("moonshot"), model),
+        ModelRuntimeOverride {
+            runtime_max_output_tokens: Some(65_536),
+            ..Default::default()
+        },
+    )]);
+    let overridden = catalog.resolve_route_policy(
+        &route,
+        &overrides,
+        &HashMap::new(),
+        None,
+        &base_context(),
+        8192,
+    );
+    assert_eq!(overridden.runtime_max_output_tokens, 65_536);
+    for endpoint in ["code-plan", "coding-plan", "messages", "responses"] {
+        assert!(catalog
+            .get_route(&ModelRouteRef::parse(&format!("moonshot@{endpoint}/{model}")).unwrap())
+            .is_none());
+    }
+}
+
+#[test]
 fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
     let catalog = curated_catalog();
     let provider = provider_id("opencode-go");
