@@ -147,15 +147,17 @@ fn diagnostic_budget(term: &StructuredStreamTermination) -> usize {
     )
 }
 
-/// `McpError` is redacted by `uxc-mcp` and never retains the server's
-/// `error.message`, so terminations built here carry no message snippet.
+/// `McpError` is redacted by `uxc-mcp`; the only server text it retains is the
+/// `error.message` of an `events/stream` request rejected before the active
+/// confirmation. That untrusted message reaches the summary only through
+/// [`stream_error_message::sanitize`], exactly like a rejection after active.
 fn termination_from_mcp_error(err: &McpError) -> Option<StructuredStreamTermination> {
     if let Some(structured) = err.structured_remote_error() {
         let code = structured
             .code(ALL_KNOWN_STRUCTURED_CODES)
             .map(map_code_str)
             .unwrap_or(StructuredStreamErrorCode::Unknown);
-        return Some(StructuredStreamTermination {
+        let mut term = StructuredStreamTermination {
             json_rpc_code: err.json_rpc_code(),
             code,
             scope: Some(map_uxc_scope(structured.scope)),
@@ -164,20 +166,29 @@ fn termination_from_mcp_error(err: &McpError) -> Option<StructuredStreamTerminat
                 .retry_after_ms
                 .map(|ms| ms.min(MAX_RETRY_AFTER_MS)),
             message_snippet: None,
-        });
+        };
+        attach_rejection_message(&mut term, err);
+        return Some(term);
     }
     if let Some(category) = err.remote_category(ALL_KNOWN_STRUCTURED_CODES) {
         let code = map_code_str(category);
-        return Some(StructuredStreamTermination {
+        let mut term = StructuredStreamTermination {
             json_rpc_code: err.json_rpc_code(),
             code,
             scope: None,
             retryable: default_retryable_for_code(code),
             retry_after_ms: None,
             message_snippet: None,
-        });
+        };
+        attach_rejection_message(&mut term, err);
+        return Some(term);
     }
     None
+}
+
+fn attach_rejection_message(term: &mut StructuredStreamTermination, err: &McpError) {
+    term.message_snippet =
+        stream_error_message::sanitize(err.stream_rejection_message(), diagnostic_budget(term));
 }
 
 fn failure_kind_for_code(
@@ -367,6 +378,7 @@ fn map_client_error(
         McpError::Timeout
         | McpError::Protocol {
             json_rpc_code: None,
+            message: None,
         } if op != "events/stream" => EventTransportError::ConnectionLost { summary, kind },
         _ => EventTransportError::StreamRejected {
             summary,

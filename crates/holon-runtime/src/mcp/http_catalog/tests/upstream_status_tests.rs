@@ -78,7 +78,8 @@ fn classify_invoke_error_maps_only_openapi_3xx_to_5xx_upstream_statuses() {
             matches!(
                 error,
                 McpHostError::Client(McpError::Protocol {
-                    json_rpc_code: None
+                    json_rpc_code: None,
+                    ..
                 })
             ),
             "status={status:?} should stay Protocol(None), got {error:?}"
@@ -131,7 +132,8 @@ fn classify_invoke_error_maps_only_openapi_3xx_to_5xx_upstream_statuses() {
         assert!(matches!(
             err,
             McpHostError::Client(McpError::Protocol {
-                json_rpc_code: None
+                json_rpc_code: None,
+                ..
             })
         ));
         assert!(!format!("{err} {err:?}").contains(DIAG_SENTINEL));
@@ -151,7 +153,8 @@ fn classify_invoke_error_maps_only_openapi_3xx_to_5xx_upstream_statuses() {
                 matches!(
                     err,
                     McpHostError::Client(McpError::Protocol {
-                        json_rpc_code: None
+                        json_rpc_code: None,
+                        ..
                     })
                 ),
                 "protocol={protocol:?} status={status} must stay Protocol(None), got {err:?}"
@@ -422,7 +425,8 @@ async fn openapi_invoke_surfaces_upstream_status_for_direct_and_package_without_
             matches!(
                 rate_limited,
                 McpHostError::Client(McpError::Protocol {
-                    json_rpc_code: None
+                    json_rpc_code: None,
+                    ..
                 })
             ),
             "{label}: 429 must stay Protocol(None), got {rate_limited:?}"
@@ -449,7 +453,8 @@ async fn openapi_invoke_surfaces_upstream_status_for_direct_and_package_without_
     assert!(matches!(
         discover_err,
         McpHostError::Client(McpError::Protocol {
-            json_rpc_code: None
+            json_rpc_code: None,
+            ..
         })
     ));
 
@@ -472,7 +477,8 @@ async fn openapi_invoke_surfaces_upstream_status_for_direct_and_package_without_
     assert!(matches!(
         graphql_err,
         McpHostError::Client(McpError::Protocol {
-            json_rpc_code: None
+            json_rpc_code: None,
+            ..
         })
     ));
 
@@ -505,7 +511,8 @@ async fn openapi_invoke_surfaces_upstream_status_for_direct_and_package_without_
     assert!(matches!(
         jsonrpc_err,
         McpHostError::Client(McpError::Protocol {
-            json_rpc_code: None
+            json_rpc_code: None,
+            ..
         })
     ));
 

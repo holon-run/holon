@@ -41,7 +41,7 @@ use uxc_mcp::EventItem;
 
 const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
 
-const CONTROLLED_MULTIPLEX_STDIO_MCP_PY: &str = r#"
+pub(super) const CONTROLLED_MULTIPLEX_STDIO_MCP_PY: &str = r#"
 import http.server
 import json
 import os
@@ -1207,6 +1207,8 @@ async fn real_stdio_disconnect_unified_reconnect_independent_checkpoints_revocat
             );
 
             // Configure gen-2 server to reject D's cursor with OUT_OF_WINDOW (plus untrusted secret text).
+            // The cursor-expiry gap record keeps its closed constant in
+            // `last_error`; raw server text must never reach it.
             std::fs::write(
                 &behavior_path,
                 serde_json::to_string(&json!({

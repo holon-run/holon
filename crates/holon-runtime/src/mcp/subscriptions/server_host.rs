@@ -34,6 +34,8 @@ pub mod uxc_adapter;
 mod exclusive_push_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod real_multiplex_tests;
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod real_open_rejection_tests;
 mod stream_error_message;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;

@@ -5107,9 +5107,9 @@ dependencies = [
 
 [[package]]
 name = "uxc-client"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9a7bf5cc6a130dabf01f98d7fdc1a8f74ec079a6f423591f897e24016032c95"
+checksum = "0a65020c3472c3a085f1d4d0533b84900dc784e3d7c6f074e9dee12dda795c04"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5127,9 +5127,9 @@ dependencies = [
 
 [[package]]
 name = "uxc-mcp"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea9d86a45d56576a302c3b0c33a32b9048d12f1a4e2fe51ed6ec6b0a83c38459"
+checksum = "b3839512addde32181e8fcf214d13b665eba0abab40713910738e5cb28031452"
 dependencies = [
  "anyhow",
  "async-trait",
