@@ -17,6 +17,8 @@ If you are evaluating **self-hosted AI agent workbenches** or deciding how **Cla
 | **Desktop multi-session panels / ADEs** | `T3 Code`, `Orca`, `Cindy`, OpenMausBot | Wrapped local coding CLIs + desktop app | Run and inspect parallel coding CLI threads and Git worktree diffs side by side on one computer | Human-triggered desktop session multiplexers: lack a headless event-coalescing Inbox daemon and shared server collaboration across human and AI teammates |
 | **Closed cloud bot platforms** | Vendor-hosted SaaS agents & cloud bots | Vendor cloud host | Zero local setup with managed cloud sandboxes or chat entry points | Vendor lock-in; repositories, credentials, and memory live on third-party infrastructure outside your local toolchain |
 
+*Note: Third-party tool names are cited solely to illustrate representative architectural categories across different workflows.*
+
 ## Where Holon differs in runtime behavior
 
 When work spans hours or days on your own machine or server, the decisive differences live in the background runtime:

@@ -12,11 +12,11 @@ order: 1
 
 # 一个人，<span class="home-nowrap">一支常驻在岗的 AI 团队。</span>
 
-<p class="home-hero__lede">在自己的电脑或服务器上运行开源的 Holon。给不同 Agent 分配研发、审阅、调研、文档和运营等长期职责，通过内置收件箱持续感知外部事件、调用服务连接器与外部编码 Harness 推进工作，遇到需要拍板的事再来找你或团队成员。</p>
+<p class="home-hero__lede">在自己的电脑或服务器上运行开源的 Holon。给不同 Agent 分配研发、审阅、调研、文档和运营等长期职责，让它们持续感知外部变化并推进工作，遇到需要拍板的事再来找你或团队成员。</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">安装并开始</a>
-<a class="home-button home-button--quiet" href="#positioning">看它与编码 CLI 有何不同 ↓</a>
+<a class="home-button home-button--quiet" href="#release-example">看团队如何协作 ↓</a>
 </div>
 
 <ul class="home-trust-strip" aria-label="核心运行时特性">
@@ -127,19 +127,19 @@ order: 1
 <div class="home-section__intro">
 <p class="home-kicker">为什么选择 Holon</p>
 
-## 补齐单次编码会话之外的常驻外循环。
+## 让工作在单次会话结束之后继续推进。
 
-你不需要换掉顺手的编码工具。当工作跨越几个小时甚至几天、涉及外部消息变化或需要多人接力时，单靠终端会话或桌面多开窗口很难兜住全局。
+你不需要换掉顺手的编码工具。当一项工作跨越数小时甚至数天、依赖外部事件变化或需要多人接力时，单靠终端会话或本地多开窗口很难兜住全局。
 
 </div>
 <div class="home-positioning-grid">
 <article class="home-positioning-card">
-<span class="home-positioning-card__tag">对比单会话编码 CLI（Claude Code · Codex 等）</span>
+<span class="home-positioning-card__tag">对比单会话编码 CLI</span>
 <h3>从“人守着会话跑”到“角色常驻跟进”</h3>
 <p>编码 CLI 擅长单次对话内的读写代码与测试，但窗口一关推进就停。Holon 用持久化 <code>WorkItem</code> 记住目标与等待条件，关掉客户端照常跟进；还能通过标准 <strong>ACP 协议</strong>直接拉起外部专业编码 Harness 作为子 Agent 协同干活。</p>
 </article>
 <article class="home-positioning-card">
-<span class="home-positioning-card__tag">对比桌面多开面板（T3 Code · Orca · Cindy 等）</span>
+<span class="home-positioning-card__tag">对比桌面多会话编码面板</span>
 <h3>从“手动切窗口传话”到“事件降噪唤醒”</h3>
 <p>桌面多开面板方便在一台电脑上并排看多个编码线程，但仍要靠人盯着状态做中转。Holon 内置 <strong>Event Inbox</strong> 与 40+ 服务连接器，自动接收 GitHub PR/CI、飞书、Telegram 与邮件动态，去重聚合后再按需唤醒对应角色。</p>
 </article>
@@ -158,13 +158,13 @@ order: 1
 
 ## 向外连接事件与工具，向内<span class="home-nowrap">调度多模型</span>与<span class="home-nowrap">外部 Harness。</span>
 
-在开发机或团队 Linux 服务器上启动一个后台服务：左侧接入你和团队成员的多端界面与 40+ 外部服务事件，中间由常驻运行时统一管理收件箱、角色与工作项，右侧按任务特征灵活驱动原生大模型或 ACP 编码 Harness 在工作区落地执行。
+在开发机或团队 Linux 服务器上启动一个后台服务：左侧接入你和团队成员的多端界面与 40+ 外部服务事件，中间由常驻运行时统一管理收件箱、角色与工作项，右侧按任务特征灵活驱动原生大模型或 ACP 编码 Harness 在项目工作区落地（并行改码时按需使用受控 Git Worktree 隔离）。
 
 </div>
 <figure class="home-architecture-figure">
 <picture class="home-architecture">
 <source media="(max-width: 640px)" srcset="/assets/runtime-architecture-v2-zh-narrow.svg" width="480" height="620">
-<img src="/assets/runtime-architecture-v2-zh.svg" width="1200" height="390" alt="Holon 运行时架构：多端与小团队接入及 40+ 连接器输入事件连接至你的电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents & WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在独立工作区与 Git Worktree 中执行。" loading="lazy" decoding="async">
+<img src="/assets/runtime-architecture-v2-zh.svg" width="1200" height="390" alt="Holon 运行时架构：多端与小团队接入及 40+ 连接器输入事件连接至你的电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents & WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在项目工作区（并行修改时使用受控 Git Worktree 隔离）中执行。" loading="lazy" decoding="async">
 </picture>
 </figure>
 <div class="home-team-points">
@@ -174,6 +174,10 @@ order: 1
 </div>
 <p class="home-product__caption">持续跟进需要运行 Holon 的电脑或服务器及后台服务保持开启。<a href="/zh-CN/guides/connect-mcp-event-sources">MCP 事件与连接器指南 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
 </section>
+
+<!-- TEMPLATES:START -->
+<!-- 模板卡片由 agent_templates 与 template-display.json 生成。 -->
+<!-- TEMPLATES:END -->
 
 <section class="home-section home-features-section" id="capabilities">
 <div class="home-section__intro">
@@ -188,7 +192,7 @@ order: 1
 <article class="home-feature-card">
 <span class="home-feature-card__num">01 · EVENT INBOX</span>
 <h3>内置事件收件箱与聚合降噪</h3>
-<p>原生支持 MCP Events（<code>SEP-3415</code>）与内置收件箱 Webhook。利用 <code>follow-pr</code> 等聚合策略与静默窗口把并发 CI 和评论合并后再唤醒 Agent，挂起期间零 Token 消耗。</p>
+<p>支持开放 MCP Events 规范与内置收件箱 Webhook。利用 <code>follow-pr</code> 等聚合范围与静默窗口，把同一 PR 的并发 CI 和评审评论合并成一次有效唤醒，并提供有界分批读取与确认游标。</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">02 · 40+ CONNECTORS</span>
@@ -198,17 +202,17 @@ order: 1
 <article class="home-feature-card">
 <span class="home-feature-card__num">03 · ACP HARNESS DRIVER</span>
 <h3>ACP 驱动外部专业编码 Harness</h3>
-<p>通过 Agent Client Protocol（内置 Antigravity <code>agy acp</code>，支持自定义 ACP Profile）将外部编码 Harness 作为受监督子 Agent 拉起、复用会话上下文并在空闲时自动回收。</p>
+<p>通过 Agent Client Protocol（内置 Antigravity <code>agy acp</code>，支持自定义 ACP Profile）将外部编码 Harness 作为受监督子 Agent 拉起、复用会话上下文并在空闲时自动回收进程。</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">04 · DURABLE WORKITEMS</span>
 <h3>跨会话、跨重启存活的 WorkItem 账本</h3>
-<p>每个工作项独立记录目标、计划、阶段产物与待确认阻塞原因。无论关闭终端、切换设备还是重启守护进程，任务都能沿着落盘状态原地接着跑。</p>
+<p>每个工作项独立将目标、计划、阶段产物与待确认阻塞原因持久化到运行时存储中。无论关闭客户端、切换设备还是重启守护进程，任务都能沿着落盘状态原地接着推进。</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">05 · WORKTREES &amp; ROLES</span>
-<h3>Git Worktree 与角色级技能隔离</h3>
-<p>每个常驻角色拥有独立 <code>agent_home</code>、长期记忆与专属 Skills，避免单 Agent 塞满几十个技能导致指令冲突；并行改代码在受控 Git Worktree 分支中隔离验证。</p>
+<h3>按需 Git Worktree 与角色级技能隔离</h3>
+<p>每个常驻角色只加载专属的 <code>agent_home</code>、长期记忆与聚焦技能集，不被无关指令稀释上下文；同一仓库的并行代码修改可按需创建受控 Git Worktree 分支独立验证。</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">06 · SOLO TO SMALL TEAM</span>
@@ -217,10 +221,6 @@ order: 1
 </article>
 </div>
 </section>
-
-<!-- TEMPLATES:START -->
-<!-- 模板卡片由 agent_templates 与 template-display.json 生成。 -->
-<!-- TEMPLATES:END -->
 
 <section class="home-section home-start-section" id="install">
 <div class="home-start">

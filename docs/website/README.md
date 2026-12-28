@@ -12,11 +12,11 @@ order: 1
 
 # Your own <span class="home-nowrap">always-on AI team.</span>
 
-<p class="home-hero__lede">Run Holon, an open-source workbench, on your own computer or server. Give agents ongoing roles across engineering, review, research, docs, and operations. They track external events through a built-in inbox, invoke connectors and external coding harnesses, and bring decisions back to you or your teammates.</p>
+<p class="home-hero__lede">Run Holon, an open-source workbench, on your own computer or server. Give agents ongoing roles across engineering, review, research, docs, and operations so they keep following external updates and bring decisions back to you or your teammates.</p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="#install">Install and start</a>
-<a class="home-button home-button--quiet" href="#positioning">How it differs from coding CLIs ↓</a>
+<a class="home-button home-button--quiet" href="#release-example">See the team at work ↓</a>
 </div>
 
 <ul class="home-trust-strip" aria-label="Core runtime capabilities">
@@ -127,19 +127,19 @@ order: 1
 <div class="home-section__intro">
 <p class="home-kicker">Why Holon</p>
 
-## The always-on outer loop around your coding sessions.
+## Keep work moving after a single session ends.
 
 Keep the coding tools you already like. When work spans hours or days, depends on external updates, or involves teammates, terminal sessions and local window switchers leave you acting as the router.
 
 </div>
 <div class="home-positioning-grid">
 <article class="home-positioning-card">
-<span class="home-positioning-card__tag">vs. Single-session coding CLIs (Claude Code · Codex)</span>
+<span class="home-positioning-card__tag">vs. Single-session coding CLIs</span>
 <h3>From terminal sessions to persistent roles</h3>
 <p>Coding CLIs excel inside one active terminal prompt, then stop when the window closes. Holon records goals and wait conditions in durable <code>WorkItem</code>s, keeps following up in the background, and can supervise ACP-compatible coding harnesses as subagents.</p>
 </article>
 <article class="home-positioning-card">
-<span class="home-positioning-card__tag">vs. Desktop multi-agent panels (T3 Code · Orca · Cindy)</span>
+<span class="home-positioning-card__tag">vs. Desktop multi-session panels</span>
 <h3>From manual tab switching to event-driven wakes</h3>
 <p>Multi-session panels help you view parallel coding threads on one desktop, yet you still relay updates by hand. Holon's built-in <strong>Event Inbox</strong> and 40+ connectors ingest GitHub, chat, and mail events, coalesce bursts, and wake the right role on demand.</p>
 </article>
@@ -158,13 +158,13 @@ Keep the coding tools you already like. When work spans hours or days, depends o
 
 ## Connect external events and tools. Drive native models and ACP harnesses.
 
-Run one background daemon on your workstation or shared Linux server. On the left, connect your devices, teammates, and 40+ external services. In the center, Holon manages the Event Inbox, persistent roles, and WorkItems. On the right, dispatch turns to native cloud or local models or to external ACP coding harnesses inside isolated git worktrees.
+Run one background daemon on your workstation or shared Linux server. On the left, connect your devices, teammates, and 40+ external services. In the center, Holon manages the Event Inbox, persistent roles, and WorkItems. On the right, dispatch turns to native cloud or local models or to external ACP coding harnesses and run them in your project workspace, using linked Git worktrees for parallel edits.
 
 </div>
 <figure class="home-architecture-figure">
 <picture class="home-architecture">
 <source media="(max-width: 640px)" srcset="/assets/runtime-architecture-v2-en-narrow.svg" width="480" height="620">
-<img src="/assets/runtime-architecture-v2-en.svg" width="1200" height="390" alt="Holon runtime architecture: Web, TUI, mobile clients, teammates, and 40+ service connectors connect to the always-on Holon daemon on your host, coordinating Event Inbox, Agents, and WorkItems across Native models and ACP external coding harnesses in isolated git worktrees." loading="lazy" decoding="async">
+<img src="/assets/runtime-architecture-v2-en.svg" width="1200" height="390" alt="Holon runtime architecture: Web, TUI, mobile clients, teammates, and 40+ service connectors connect to the always-on Holon daemon on your host, coordinating Event Inbox, Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces (with linked Git worktrees for parallel edits)." loading="lazy" decoding="async">
 </picture>
 </figure>
 <div class="home-team-points">
@@ -174,6 +174,10 @@ Run one background daemon on your workstation or shared Linux server. On the lef
 </div>
 <p class="home-product__caption">Ongoing work requires the host computer or server and the Holon background daemon to stay running. <a href="/guides/connect-mcp-event-sources">MCP events &amp; connectors guide →</a> · <a href="/assets/lite-paper/holon-lite-paper-en.pdf" type="application/pdf" hreflang="en" aria-label="Read the Holon lite paper in English (PDF)">Lite paper (PDF) ↗</a></p>
 </section>
+
+<!-- TEMPLATES:START -->
+<!-- Template cards are generated from agent_templates and template-display.json. -->
+<!-- TEMPLATES:END -->
 
 <section class="home-section home-features-section" id="capabilities">
 <div class="home-section__intro">
@@ -188,7 +192,7 @@ Break long-running responsibilities into inspectable, recoverable runtime primit
 <article class="home-feature-card">
 <span class="home-feature-card__num">01 · EVENT INBOX</span>
 <h3>Built-in Event Inbox with burst coalescing</h3>
-<p>Supports MCP Events (<code>SEP-3415</code>) and built-in Inbox Webhooks. Scoped rules such as <code>follow-pr</code> and quiet windows merge noisy CI runs and comments into one wake, sleeping at zero token cost in between.</p>
+<p>Supports the open MCP Events specification and built-in Inbox Webhooks. Scoped rules such as <code>follow-pr</code> and quiet windows merge noisy CI runs and review comments into a single wake with bounded batch reads and ack cursors.</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">02 · 40+ CONNECTORS</span>
@@ -198,7 +202,7 @@ Break long-running responsibilities into inspectable, recoverable runtime primit
 <article class="home-feature-card">
 <span class="home-feature-card__num">03 · ACP HARNESS DRIVER</span>
 <h3>ACP driver for external coding harnesses</h3>
-<p>Supervise external coding harnesses over the Agent Client Protocol (built-in Antigravity <code>agy acp</code> profile plus custom ACP profiles) as bounded subagents with session reuse and idle retirement.</p>
+<p>Supervise external coding harnesses over the Agent Client Protocol (built-in Antigravity <code>agy acp</code> profile plus custom ACP profiles) as bounded subagents with session reuse and idle process retirement.</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">04 · DURABLE WORKITEMS</span>
@@ -207,8 +211,8 @@ Break long-running responsibilities into inspectable, recoverable runtime primit
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">05 · WORKTREES &amp; ROLES</span>
-<h3>Git worktree &amp; per-role skill isolation</h3>
-<p>Give each standing role its own <code>agent_home</code>, memory, and focused Skills to prevent prompt dilution. Isolate parallel repository changes in managed linked Git worktrees.</p>
+<h3>On-demand Git worktrees &amp; role skill isolation</h3>
+<p>Each standing role loads only its own <code>agent_home</code>, durable memory, and focused skill set so unrelated instructions do not dilute context; parallel code edits use managed linked Git worktrees on demand.</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">06 · SOLO TO SMALL TEAM</span>
@@ -217,10 +221,6 @@ Break long-running responsibilities into inspectable, recoverable runtime primit
 </article>
 </div>
 </section>
-
-<!-- TEMPLATES:START -->
-<!-- Template cards are generated from agent_templates and template-display.json. -->
-<!-- TEMPLATES:END -->
 
 <section class="home-section home-start-section" id="install">
 <div class="home-start">
