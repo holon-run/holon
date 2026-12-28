@@ -32,7 +32,7 @@ for (const selection of ["acp", "native", "auto"] as const) {
     await page.route("**/api/control/runtime/config", (route) => route.fulfill({ json: {
       runtime_surface: selection === "auto" ? {} : {
         available_acp_harness_profiles: ["codex", "claude-code"],
-        default_acp_harness_profile: "codex",
+        default_acp_harness_profile: selection === "acp" ? "codex" : undefined,
       },
     } }));
     const endpoint = "**/api/control/agents/driver-agent/create";
@@ -45,10 +45,14 @@ for (const selection of ["acp", "native", "auto"] as const) {
     const model = dialog.getByRole("textbox", { name: /ACP model/ });
     if (selection === "auto") {
       // Older runtimes do not advertise a profile list.
-      await dialog.getByRole("textbox", { name: "Harness profile" }).fill("codex");
+      const profile = dialog.getByRole("textbox", { name: "Harness profile" });
+      await expect(profile).toHaveAttribute("placeholder", "Enter a profile name");
+      await profile.fill("codex");
     } else {
       const profile = dialog.getByRole("combobox", { name: "Harness profile" });
-      await expect(profile.locator("option:checked")).toHaveText("Runtime default (codex)");
+      await expect(profile.locator("option:checked")).toHaveText(
+        selection === "acp" ? "Runtime default (codex)" : "No default set — select a profile",
+      );
       await model.fill("previous-model");
       await profile.selectOption("claude-code");
       await expect(model).toHaveValue("");

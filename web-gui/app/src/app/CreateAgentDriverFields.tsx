@@ -16,7 +16,7 @@ export function CreateAgentDriverFields({ driver, disabled, surface, loading, on
   const defaultProfile = surface?.defaultAcpHarnessProfile;
   const defaultLabel = defaultProfile
     ? t("app.runtimeDefaultProfile", { profile: defaultProfile })
-    : t("app.runtimeDefault");
+    : undefined;
 
   return (
     <>
@@ -45,12 +45,12 @@ export function CreateAgentDriverFields({ driver, disabled, surface, loading, on
                 disabled={disabled || loading}
                 onChange={(event) => onChange({ kind: "acp", harnessProfile: event.target.value })}
               >
-                <option value="">{loading ? t("common.loading") : defaultLabel}</option>
+                <option value="">{loading ? t("common.loading") : defaultLabel ?? t("app.selectHarnessProfile")}</option>
                 {profiles.map((name) => <option key={name} value={name}>{name}</option>)}
               </select>
             ) : (
               <input
-                placeholder={defaultLabel}
+                placeholder={defaultLabel ?? t("app.enterHarnessProfile")}
                 value={driver.harnessProfile ?? ""}
                 disabled={disabled}
                 onChange={(event) => onChange({ kind: "acp", harnessProfile: event.target.value })}
