@@ -36,12 +36,85 @@ fn deletion_repair_preserves_sealed_id_confirmation_and_finalize_evidence() {
     .unwrap();
     assert!(matches!(apply.command, Commands::Agent {
         command: Some(AgentCommands::DeletionRepair {
+            agent_id: Some(ref agent),
+            all_stopped: false,
             apply:true, observed_phase:Some(phase), expected_incarnation:Some(4),
             deletion_id:Some(id), identity_revision:Some(7),job_revision:Some(9),
             evidence_revision:Some(11), evidence_hash:Some(hash),confirmation_token:Some(token),
             ..
         })
-    } if phase=="finalize" && id=="original" && hash=="snapshot" && token=="deleted_cleanup_repair:opaque"));
+    } if agent == "sealed" && phase=="finalize" && id=="original" && hash=="snapshot" && token=="deleted_cleanup_repair:opaque"));
+
+    // Batch `--all-stopped` dry-run and `--apply --confirmation-token` parsing & mutual exclusion
+    let batch_dry = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "deletion-repair",
+        "--all-stopped",
+        "--reason-filter",
+        "cleanup proof",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        batch_dry.command,
+        Commands::Agent {
+            command: Some(AgentCommands::DeletionRepair {
+                agent_id: None,
+                all_stopped: true,
+                reason_filter: Some(ref filter),
+                apply: false,
+                confirmation_token: None,
+                ..
+            })
+        } if filter == "cleanup proof"
+    ));
+
+    let batch_apply = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "deletion-repair",
+        "--all-stopped",
+        "--apply",
+        "--confirmation-token",
+        "batch_deletion_repair:3:deadbeef",
+    ])
+    .unwrap();
+    assert!(matches!(
+        batch_apply.command,
+        Commands::Agent {
+            command: Some(AgentCommands::DeletionRepair {
+                agent_id: None,
+                all_stopped: true,
+                apply: true,
+                confirmation_token: Some(ref token),
+                ..
+            })
+        } if token == "batch_deletion_repair:3:deadbeef"
+    ));
+
+    assert!(Cli::try_parse_from(["holon", "agent", "deletion-repair"]).is_err());
+    assert!(
+        Cli::try_parse_from(["holon", "agent", "deletion-repair", "a", "--all-stopped"]).is_err()
+    );
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "deletion-repair",
+        "a",
+        "--reason-filter",
+        "finalize",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "deletion-repair",
+        "--all-stopped",
+        "--evidence-hash",
+        "abc",
+    ])
+    .is_err());
 }
 
 #[test]

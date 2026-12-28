@@ -19,9 +19,9 @@ use super::{
     agent_deletion_cleanup::{
         assert_execution_settled_tx, assert_no_live_resources_tx,
         assert_private_history_cleared_except_proven_repair_audits_tx,
-        assert_private_history_cleared_tx, handoff::sync_handoff_identity_state_tx,
-        inspect_private_history_cleanup_tx, is_storage_or_io_error, read_cleanup_proof_tx,
-        CleanupProofRead,
+        assert_private_history_cleared_tx, check_index_pre_purge_readiness_tx,
+        handoff::sync_handoff_identity_state_tx, inspect_private_history_cleanup_tx,
+        is_storage_or_io_error, read_cleanup_proof_tx, CleanupProofRead,
     },
     RuntimeDb,
 };
@@ -450,6 +450,23 @@ fn classify_private_history_blocker(error: &anyhow::Error) -> String {
     "private_history_not_cleared".to_owned()
 }
 
+fn classify_index_pre_purge_blocker(error: &anyhow::Error) -> String {
+    let message = format!("{error:#}");
+    if message.contains("live resources") {
+        return "live_resources_present".to_owned();
+    }
+    if message.contains("memory projection")
+        || message.contains("search")
+        || message.contains("fts")
+    {
+        return "private_history_search_schema_unresolved".to_owned();
+    }
+    if message.contains("ownership") {
+        return "private_history_ownership_unresolved".to_owned();
+    }
+    classify_private_history_blocker(error)
+}
+
 struct PostPurgeAssessment {
     blockers: Vec<String>,
     target_phase: Option<AgentDeletionPhase>,
@@ -499,6 +516,17 @@ fn assess_cleanup_proof_tx(
                         }
                         blockers.push("unsettled_execution".to_owned());
                     }
+                    if let Err(err) =
+                        check_index_pre_purge_readiness_tx(tx, &identity.agent_id, true)
+                    {
+                        if is_storage_or_io_error(&err) {
+                            return Err(err);
+                        }
+                        let blocker = classify_index_pre_purge_blocker(&err);
+                        if !blockers.contains(&blocker) {
+                            blockers.push(blocker);
+                        }
+                    }
                     target_phase = Some(AgentDeletionPhase::Index);
                 }
             } else if p.settled && !p.purged {
@@ -508,11 +536,26 @@ fn assess_cleanup_proof_tx(
                     if !workspace_unsettled {
                         blockers.push("private_history_purge_incomplete".to_owned());
                     }
-                } else if let Err(err) = assert_execution_settled_tx(tx, &identity.agent_id) {
-                    if is_storage_or_io_error(&err) {
-                        return Err(err);
+                } else {
+                    if let Err(err) = assert_execution_settled_tx(tx, &identity.agent_id) {
+                        if is_storage_or_io_error(&err) {
+                            return Err(err);
+                        }
+                        blockers.push("unsettled_execution".to_owned());
                     }
-                    blockers.push("unsettled_execution".to_owned());
+                    if job.phase == AgentDeletionPhase::Index {
+                        if let Err(err) =
+                            check_index_pre_purge_readiness_tx(tx, &identity.agent_id, false)
+                        {
+                            if is_storage_or_io_error(&err) {
+                                return Err(err);
+                            }
+                            let blocker = classify_index_pre_purge_blocker(&err);
+                            if !blockers.contains(&blocker) {
+                                blockers.push(blocker);
+                            }
+                        }
+                    }
                 }
             } else if p.settled && p.purged && !p.purge_started {
                 // Same-incarnation completed settlement & purge proof: re-verify

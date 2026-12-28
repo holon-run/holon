@@ -2801,12 +2801,40 @@ pub enum AgentCommands {
         agent_id: String,
     },
     /// Inspect or explicitly repair historical deletion limbo (default dry-run;
-    /// --apply requires the full evidence snapshot and confirmation token).
+    /// --apply requires the full evidence snapshot and confirmation token, or
+    /// --all-stopped --confirmation-token for short-transaction batch repair).
     /// finish_deleted_cleanup clears all local cursors, notifications and
     /// inbox entries for the sealed ID, across observers and incarnations.
     #[command(name = "deletion-repair")]
     DeletionRepair {
-        agent_id: String,
+        #[arg(
+            required_unless_present = "all_stopped",
+            conflicts_with = "all_stopped"
+        )]
+        agent_id: Option<String>,
+        /// Scan and repair all stopped deletion jobs (`needs_attention` and `quarantined`)
+        /// using independent per-agent short transactions
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "expected_incarnation",
+                "deletion_id",
+                "observed_phase",
+                "identity_revision",
+                "job_revision",
+                "evidence_revision",
+                "evidence_hash"
+            ]
+        )]
+        all_stopped: bool,
+        /// Optional case-insensitive substring filter over stopped job `last_error`, `phase`, or `required_input`
+        #[arg(
+            long,
+            requires = "all_stopped",
+            conflicts_with = "agent_id",
+            value_name = "SUBSTR"
+        )]
+        reason_filter: Option<String>,
         /// Apply the repair using the exact evidence printed by dry-run
         #[arg(long)]
         apply: bool,

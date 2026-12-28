@@ -3912,3 +3912,100 @@ async fn deleted_cleanup_repair_legacy_stale_abandon_decision_still_rejected() {
         inspect.diagnostic.blockers
     );
 }
+
+#[tokio::test]
+async fn deletion_repair_index_preflight_blocks_unresolved_ownership_until_cleared() {
+    let (_home, host) = test_host();
+    let target = host
+        .create_public_named_agent("index-repair-preflight", None, None, None)
+        .await
+        .unwrap()
+        .identity;
+    host.unload_runtime(&target.agent_id).await;
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&target.agent_id, false, "operator")
+        .await
+        .unwrap();
+    let now_ts = Utc::now().to_rfc3339();
+    host.runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO work_item_delegations
+                     (delegation_id, parent_agent_id, parent_work_item_id,
+                      child_agent_id, child_work_item_id, state,
+                      created_at, updated_at, payload_json)
+                 VALUES ('del-preflight-1', 'foreign-parent', 'wi-p1',
+                         ?1, 'wi-c1', 'open', ?2, ?2, '{}')",
+                rusqlite::params![&target.agent_id, &now_ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(host.execute_deletion_job(job.clone()).await.is_err());
+    let parked = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&target.agent_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(parked.phase, AgentDeletionPhase::Index);
+
+    // While the shared ownership blocker exists, dry-run inspect must NOT
+    // falsely report safe_to_repair = true.
+    let blocked_inspect = host
+        .inspect_deletion_repair(&target.agent_id)
+        .await
+        .unwrap();
+    assert!(
+        !blocked_inspect.diagnostic.safe_to_repair,
+        "Index ownership blocker must prevent false safe_to_repair: {:?}",
+        blocked_inspect.diagnostic
+    );
+    assert!(blocked_inspect.diagnostic.confirmation_token.is_none());
+    assert!(blocked_inspect
+        .diagnostic
+        .blockers
+        .iter()
+        .any(|b| b == "private_history_ownership_unresolved"));
+
+    // Once the foreign delegation is resolved, inspect becomes safe_to_repair
+    // and applying + executing converges the original job to Completed.
+    host.runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "DELETE FROM work_item_delegations WHERE delegation_id = 'del-preflight-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let clear_inspect = host
+        .inspect_deletion_repair(&target.agent_id)
+        .await
+        .unwrap();
+    assert!(
+        clear_inspect.diagnostic.safe_to_repair,
+        "cleared Index ownership must become repairable: {:?}",
+        clear_inspect.diagnostic.blockers
+    );
+    let req = repair_request_from(&clear_inspect, true);
+    let applied = host
+        .apply_deletion_repair(&target.agent_id, "operator", &req)
+        .await
+        .unwrap();
+    assert!(applied.applied && !applied.idempotent);
+    let resumed = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&target.agent_id)
+        .unwrap()
+        .unwrap();
+    host.execute_deletion_job(resumed).await.unwrap();
+    let (final_id, final_job) = host
+        .operator_agent_deletion_status(&target.agent_id)
+        .unwrap();
+    assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
+    host.shutdown().await.unwrap();
+}

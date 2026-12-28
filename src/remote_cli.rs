@@ -1263,11 +1263,23 @@ fn validate_remote_targets_and_inputs(
                 }
                 validate_remote_agent_id("--agent", target)?;
             }
+            Some(AgentCommands::DeletionRepair {
+                agent_id,
+                all_stopped,
+                ..
+            }) => {
+                if !*all_stopped {
+                    require_remote_agent_positional(
+                        profile_name,
+                        "holon agent deletion-repair",
+                        agent_id.as_deref(),
+                    )?;
+                }
+            }
             Some(
                 AgentCommands::Create { .. }
                 | AgentCommands::Delete { .. }
                 | AgentCommands::Repair { .. }
-                | AgentCommands::DeletionRepair { .. }
                 | AgentCommands::Promote { .. },
             ) => {}
         },
