@@ -1,3 +1,4 @@
+import { creationDriverFields, type AgentDriverOverride } from "./agent-creation";
 import { agentDetailFixtures } from "./fixtures";
 import { ApiClient, ApiHttpError, type ApiBinaryResponse } from "@holon/api-sdk";
 import { AGENT_AVATAR_VERSION, type AgentAvatarExpression } from "../lib/agent-avatar";
@@ -455,6 +456,8 @@ interface RuntimeConfigReloadStatusDto {
 }
 
 interface RuntimeConfigSurfaceDto {
+  available_acp_harness_profiles?: string[];
+  default_acp_harness_profile?: string | null;
   model_default?: string;
   model_fallbacks?: string[];
   vision_default?: string | null;
@@ -1876,6 +1879,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       template?: string,
       name?: string,
       initialResponseLanguage?: string,
+      driver?: AgentDriverOverride,
     ): Promise<import("./agent-creation").AgentCreateResponse> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
@@ -1888,6 +1892,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
           ...(template === undefined ? {} : { template }),
           ...(name === undefined ? {} : { name }),
           ...(initialResponseLanguage === undefined ? {} : { initial_response_language: initialResponseLanguage }),
+          ...creationDriverFields(driver),
         },
         requestHeaders,
       );
@@ -3569,6 +3574,8 @@ function projectRuntimeConfigSurface(surface: RuntimeConfigSurfaceDto): RuntimeC
   const decision = surface.decision;
 
   return {
+    availableAcpHarnessProfiles: surface.available_acp_harness_profiles ?? [],
+    defaultAcpHarnessProfile: surface.default_acp_harness_profile ?? undefined,
     modelDefault: surface.model_default ?? "",
     modelFallbacks: surface.model_fallbacks ?? [],
     visionDefault: surface.vision_default ?? undefined,

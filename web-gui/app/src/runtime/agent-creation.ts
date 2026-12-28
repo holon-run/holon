@@ -1,5 +1,22 @@
 import type { components } from "./generated/openapi";
 
+/** Omit the override to let the runtime resolve the template's driver. */
+export type AgentDriverOverride =
+  | { kind: "native" }
+  | { kind: "acp"; harnessProfile?: string; model?: string };
+
+export function creationDriverFields(driver?: AgentDriverOverride):
+  Pick<components["schemas"]["CreateAgentRequest"], "execution_driver" | "acp_model"> {
+  if (!driver) return {};
+  if (driver.kind === "native") return { execution_driver: { kind: "native" } };
+  const profile = driver.harnessProfile?.trim();
+  const model = driver.model?.trim();
+  return {
+    execution_driver: { kind: "acp", ...(profile ? { harness_profile: profile } : {}) },
+    ...(model ? { acp_model: model } : {}),
+  };
+}
+
 export type AgentCreationIdentity = Pick<components["schemas"]["AgentDetail"]["identity"], "agent_id" | "incarnation" | "status">;
 export type AgentBootstrap = NonNullable<components["schemas"]["AgentDetail"]["bootstrap"]>;
 export const BOOTSTRAP_STEPS = ["template", "runtime", "workspace", "model", "initial_message"] as const;

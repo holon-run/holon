@@ -259,6 +259,36 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
 }
 
 #[test]
+fn runtime_config_surface_reports_acp_profile_names_without_launch_settings() {
+    let mut config = test_config();
+    config.stored_config.runtime.acp.default_harness_profile = Some("codex".into());
+    config
+        .stored_config
+        .runtime
+        .acp
+        .profiles
+        .entry("codex".into())
+        .or_default()
+        .program = Some("/private/harness".into());
+    let surface = RuntimeConfigSurface::new(&config);
+    assert_eq!(
+        surface.default_acp_harness_profile.as_deref(),
+        Some("codex")
+    );
+    assert!(surface
+        .available_acp_harness_profiles
+        .iter()
+        .any(|name| name == "codex"));
+    assert!(surface
+        .available_acp_harness_profiles
+        .iter()
+        .any(|name| name == "antigravity"));
+    assert!(!serde_json::to_string(&surface)
+        .unwrap()
+        .contains("/private/harness"));
+}
+
+#[test]
 fn runtime_config_surface_reports_available_search_provider_capabilities() {
     let surface = RuntimeConfigSurface::new(&test_config());
 

@@ -16016,6 +16016,11 @@ export interface components {
                 state: "idle" | "applying" | "completed" | "failed";
             };
             runtime_surface: {
+                /**
+                 * @description Supported profile IDs, not a check of local installation or authentication.
+                 * @default []
+                 */
+                available_acp_harness_profiles: string[];
                 /** @default [] */
                 available_search_provider_kinds: {
                     capabilities: {
@@ -16110,6 +16115,7 @@ export interface components {
                     transport?: string | null;
                     unavailable_reason?: string | null;
                 };
+                default_acp_harness_profile?: string | null;
                 /** Format: uint32 */
                 default_tool_output_tokens: number;
                 disable_provider_fallback: boolean;
@@ -16249,6 +16255,11 @@ export interface components {
                 reason: string;
             }[];
             runtime_surface: {
+                /**
+                 * @description Supported profile IDs, not a check of local installation or authentication.
+                 * @default []
+                 */
+                available_acp_harness_profiles: string[];
                 /** @default [] */
                 available_search_provider_kinds: {
                     capabilities: {
@@ -16343,6 +16354,7 @@ export interface components {
                     transport?: string | null;
                     unavailable_reason?: string | null;
                 };
+                default_acp_harness_profile?: string | null;
                 /** Format: uint32 */
                 default_tool_output_tokens: number;
                 disable_provider_fallback: boolean;
