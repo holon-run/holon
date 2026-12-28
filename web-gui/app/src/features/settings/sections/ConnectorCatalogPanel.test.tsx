@@ -481,6 +481,26 @@ describe("ConnectorCatalogPanel", () => {
     expect(JSON.stringify(panel.requests)).not.toContain("fixture-");
   });
 
+  it.each([false, true])("uses host OAuth profiles only (configured: %s)", async (configured) => {
+    const panel = await mountPanel({
+      packages: [packageDto({ protocol: "mcp", transport: "streamable_http", auth_type: "oauth" })],
+      credentialStore: { profiles: configured
+        ? [{ profile: "host-login", kind: "oauth", configured: true, hasOauth: true }]
+        : [] },
+    });
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Sign in with OAuth on the Holon host");
+    expect(dialog.textContent).not.toContain("Save credential profile");
+    expect(dialog.textContent).not.toContain("api_key");
+    if (configured) await panel.select("host-login", dialog);
+    await panel.click("Register instance", dialog);
+    const request = panel.requests.find((r) => r.method === "PUT");
+    if (configured) expect(request?.body).toMatchObject({ credential_profile: "host-login" });
+    else expect(request).toBeUndefined();
+  });
+
   it("requires a bearer credential profile in a separate step before registration", async () => {
     const panel = await mountPanel({
       packages: [packageDto()],
