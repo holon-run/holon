@@ -193,7 +193,24 @@ struct PreparedProjection<'a> {
     suffix: String,
     body: Cow<'a, str>,
     body_chars: usize,
-    may_preview: bool,
+    // None requires the complete body. Some(0) permits only a source reference.
+    preview_limit: Option<usize>,
+}
+
+fn is_routed_agent_reply(message: &MessageEnvelope) -> bool {
+    message.effective_authority_class() == AuthorityClass::RuntimeInstruction
+        && matches!(&message.origin, MessageOrigin::System { subsystem } if subsystem == "agent_message")
+        && crate::wake_contract::is_agent_message(message)
+        && message.routing_context.as_ref().is_some_and(|route| {
+            route.message_id == message.id
+                && route.recipient_agent_id == message.agent_id
+                && route.sender_agent_id.is_some()
+                && route.original_sender_agent_id.is_none()
+                && route
+                    .in_reply_to_message_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+        })
 }
 
 impl<'a> PreparedProjection<'a> {
@@ -241,12 +258,23 @@ impl<'a> PreparedProjection<'a> {
             MessageBody::Json { value } => Cow::Owned(serialized_text(value)?),
         };
         let body_chars = body.chars().count();
-        let may_preview = !matches!(message.origin, MessageOrigin::Operator { .. })
-            && message.kind != MessageKind::OperatorPrompt
-            && (matches!(
-                message.effective_authority_class(),
-                AuthorityClass::ExternalEvidence | AuthorityClass::IntegrationSignal
-            ) || message.kind == MessageKind::TaskResult);
+        let preview_limit = if matches!(message.origin, MessageOrigin::Operator { .. })
+            || message.kind == MessageKind::OperatorPrompt
+        {
+            None
+        } else if matches!(
+            message.effective_authority_class(),
+            AuthorityClass::ExternalEvidence | AuthorityClass::IntegrationSignal
+        ) || message.kind == MessageKind::TaskResult
+        {
+            Some(body_chars)
+        } else if is_routed_agent_reply(message) {
+            // The route and retrieval notice can stand alone; a prefix of an
+            // instruction cannot. Apply the same limit on recovery.
+            Some(0)
+        } else {
+            None
+        };
         Ok(Self {
             message_id: &message.id,
             source_ref,
@@ -254,7 +282,7 @@ impl<'a> PreparedProjection<'a> {
             suffix,
             body,
             body_chars,
-            may_preview,
+            preview_limit,
         })
     }
 
@@ -272,10 +300,9 @@ impl<'a> PreparedProjection<'a> {
     }
 
     fn limited(&self, chars: usize) -> ProjectionView<'_> {
-        if !self.may_preview || chars >= self.body_chars {
-            self.full()
-        } else {
-            self.preview(chars)
+        match self.preview_limit {
+            Some(limit) if chars < self.body_chars => self.preview(chars.min(limit)),
+            _ => self.full(),
         }
     }
 
@@ -475,21 +502,19 @@ fn project_item_limited(
         Ok(bytes <= byte_limit && total_tokens <= token_limit)
     };
     let selected = if fits(source.full())?
-        && (preview_chars.is_none_or(|limit| limit >= source.body_chars) || !source.may_preview)
+        && (preview_chars.is_none_or(|limit| limit >= source.body_chars)
+            || source.preview_limit.is_none())
     {
         source.full()
     } else {
         // Instructions must not become partial executable requests.
-        if !source.may_preview {
+        let Some(limit) = source.preview_limit else {
             return Ok(None);
-        }
+        };
         if !fits(source.preview(0))? {
             return Ok(None);
         }
-        let (mut low, mut high) = (
-            0,
-            preview_chars.unwrap_or(usize::MAX).min(source.body_chars),
-        );
+        let (mut low, mut high) = (0, preview_chars.unwrap_or(usize::MAX).min(limit));
         while low < high {
             let mid = low + (high - low).div_ceil(2);
             if fits(source.preview(mid))? {
@@ -522,8 +547,11 @@ pub(crate) fn validate_projection(
         .and_then(|text| text.strip_suffix(&source.suffix));
     if item.message_id != message.id
         || item.source_ref != source.source_ref
-        || !source.may_preview
-        || preview.is_none_or(|text| !source.body.starts_with(text))
+        || !preview
+            .zip(source.preview_limit)
+            .is_some_and(|(text, limit)| {
+                source.body.starts_with(text) && text.chars().count() <= limit
+            })
     {
         anyhow::bail!(
             "source projection does not match original message {}",
@@ -588,7 +616,7 @@ fn fit_group(
             if fits(&items)? {
                 continue;
             }
-            let (mut low, mut high) = (0, source.body_chars);
+            let (mut low, mut high) = (0, source.preview_limit.unwrap_or(0));
             while low < high {
                 let mid = low + (high - low).div_ceil(2);
                 items[index] = source.limited(mid);

@@ -2585,9 +2585,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             {
                 return Ok(ControlFlow::Break(PrepareMessageOutcome::Replan));
             }
-            planning_guard = Some(guard);
             let Some(projection) = projection else {
-                self.runtime.inner.storage.append_event(&AuditEvent::legacy(
+                guard.append_observation_audit_event(AuditEvent::legacy(
                     "input_context_admission_rejected",
                     serde_json::json!({
                         "agent_id": persisted_message.agent_id,
@@ -2596,11 +2595,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         "reason": "source_minimum_over_budget_or_original_unavailable",
                         "action": "split the input or explicitly adjust the context budget; source remains unclaimed",
                     }),
-                ))?;
+                )).await?;
                 return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
                     RunLoopPoll::AuthorityBlocked,
                 )));
             };
+            planning_guard = Some(guard);
             for command in &mut plan.execution_protocol.commands {
                 if let crate::domain::execution_protocol::ExecutionProtocolCommand::Admit(admit) =
                     command
