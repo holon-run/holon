@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" role="img" aria-labelledby="title desc">
   <title id="title">Holon 运行时架构：多端接入、连接器与双模执行</title>
-  <desc id="desc">人类与小团队通过 Web、TUI、移动端接入，外部服务通过 40+ 连接器输入事件与提供工具；你的电脑或服务器上的 Holon 常驻服务通过 Event Inbox、常驻 Agents 与 WorkItems 统筹调度，驱动 Native 多模型与 ACP 外部编码 Harness 在隔离工作区中执行。</desc>
+  <desc id="desc">人类与小团队通过 Web、TUI、移动端接入，外部服务通过连接器输入事件与提供工具；你的电脑或服务器上的 Holon 常驻服务通过 Event Inbox、常驻 Agents 与 WorkItems 统筹调度，驱动 Native 多模型与 ACP 外部编码 Harness 在隔离工作区中执行。</desc>
   <defs>
     <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
       <path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#285fa7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -25,9 +25,9 @@
     <text x="44" y="142" font-size="13" fill="#5b6c82">一个人跨设备随时查看与拍板</text>
     <text x="44" y="162" font-size="13" fill="#5b6c82">小团队成员共享同一工作现场</text>
 
-    <!-- Left Bottom Card: 40+ Connectors & External Events -->
+    <!-- Left Bottom Card: Connectors & External Events -->
     <rect x="22" y="210" width="248" height="134" rx="16" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
-    <text x="44" y="244" font-size="17" font-weight="700" fill="#10233f">40+ 连接器与外部事件</text>
+    <text x="44" y="244" font-size="17" font-weight="700" fill="#10233f">连接器与外部事件</text>
     <text x="44" y="272" font-size="13.5" font-weight="600" fill="#166544">MCP Events · Tools · OpenAPI</text>
     <text x="44" y="298" font-size="13" fill="#5b6c82">GitHub · Gitea · 飞书 · Telegram</text>
     <text x="44" y="318" font-size="13" fill="#5b6c82">企微 · Email · Todoist · 浏览器</text>

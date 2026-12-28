@@ -22,7 +22,7 @@ order: 1
 <ul class="home-trust-strip" aria-label="核心运行时特性">
 <li>云端与本地模型（Ollama / vLLM）</li>
 <li>ACP 外部编码 Harness</li>
-<li>40+ 连接器与 Event Inbox</li>
+<li>连接器与事件收件箱</li>
 <li>等待期零 Token 消耗</li>
 </ul>
 
@@ -141,7 +141,7 @@ order: 1
 <article class="home-positioning-card">
 <span class="home-positioning-card__tag">对比桌面多会话编码面板</span>
 <h3>从“手动切窗口传话”到“事件降噪唤醒”</h3>
-<p>桌面多开面板方便在一台电脑上并排看多个编码线程，但仍要靠人盯着状态做中转。Holon 内置 <strong>Event Inbox</strong> 与 40+ 服务连接器，自动接收 GitHub PR/CI、飞书、Telegram 与邮件动态，去重聚合后再按需唤醒对应角色。</p>
+<p>桌面多开面板方便在一台电脑上并排看多个编码线程，但仍要靠人盯着状态做中转。Holon 通过连接器接收 GitHub PR 和 CI 状态更新、飞书和 Telegram 消息以及邮件。<strong>事件收件箱（Event Inbox）</strong>合并重复或相关的事件，按需唤醒对应的 Agent。</p>
 </article>
 <article class="home-positioning-card">
 <span class="home-positioning-card__tag">对比碎片化聊天流或封闭云端托管</span>
@@ -158,13 +158,13 @@ order: 1
 
 ## 向外连接事件与工具，向内<span class="home-nowrap">调度多模型</span>与<span class="home-nowrap">外部 Harness。</span>
 
-在开发机或团队 Linux 服务器上启动一个后台服务：左侧接入你和团队成员的多端界面与 40+ 外部服务事件，中间由常驻运行时统一管理收件箱、角色与工作项，右侧按任务特征灵活驱动原生大模型或 ACP 编码 Harness 在项目工作区落地（并行改码时按需使用受控 Git Worktree 隔离）。
+在开发机或团队 Linux 服务器上启动一个后台服务：左侧接入你和团队成员的多端界面与外部服务事件，中间由常驻运行时统一管理收件箱、角色与工作项，右侧按任务特征灵活驱动原生大模型或 ACP 编码 Harness 在项目工作区落地（并行改码时按需使用受控 Git Worktree 隔离）。
 
 </div>
 <figure class="home-architecture-figure">
 <picture class="home-architecture">
 <source media="(max-width: 640px)" srcset="/assets/runtime-architecture-v2-zh-narrow.svg" width="480" height="620">
-<img src="/assets/runtime-architecture-v2-zh.svg" width="1200" height="390" alt="Holon 运行时架构：多端与小团队接入及 40+ 连接器输入事件连接至你的电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents & WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在项目工作区（并行修改时使用受控 Git Worktree 隔离）中执行。" loading="lazy" decoding="async">
+<img src="/assets/runtime-architecture-v2-zh.svg" width="1200" height="390" alt="Holon 运行时架构：团队成员通过多端界面接入，外部服务通过连接器将事件发送到电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents & WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在项目工作区（并行修改时使用受控 Git Worktree 隔离）中执行。" loading="lazy" decoding="async">
 </picture>
 </figure>
 <div class="home-team-points">
@@ -195,9 +195,9 @@ order: 1
 <p>支持开放 MCP Events 规范与内置收件箱 Webhook。利用 <code>follow-pr</code> 等聚合范围与静默窗口，把同一 PR 的并发 CI 和评审评论合并成一次有效唤醒，并提供有界分批读取与确认游标。</p>
 </article>
 <article class="home-feature-card">
-<span class="home-feature-card__num">02 · 40+ CONNECTORS</span>
+<span class="home-feature-card__num">02 · CONNECTORS</span>
 <h3>多协议连接器目录与宿主凭据代管</h3>
-<p>官方目录提供 GitHub、Gitea、飞书、Telegram、企微、邮件、Todoist、Playwright 等 40+ 声明式包。API Key 与 OAuth 令牌保存在宿主机凭据库，由运行时代理调用。</p>
+<p>官方目录提供 GitHub、Gitea、飞书、Telegram、企微、邮件、Todoist、Playwright 等工具的声明式连接器包。API Key 与 OAuth 令牌保存在宿主机凭据库，由运行时代理调用。</p>
 </article>
 <article class="home-feature-card">
 <span class="home-feature-card__num">03 · ACP HARNESS DRIVER</span>

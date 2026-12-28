@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" role="img" aria-labelledby="title desc">
   <title id="title">Holon Runtime Architecture: Clients, Connectors, and Dual Execution</title>
-  <desc id="desc">Operators and teammates connect via Web, TUI, and mobile while external services stream events and tools through 40+ connectors. On your computer or server, the always-on Holon daemon coordinates Event Inbox, persistent Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces, with linked git worktrees for parallel edits.</desc>
+  <desc id="desc">Operators and teammates connect via Web, TUI, and mobile while external services stream events and tools through connectors. On your computer or server, the always-on Holon daemon coordinates Event Inbox, persistent Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces, with linked git worktrees for parallel edits.</desc>
   <defs>
     <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
       <path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#285fa7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -25,9 +25,9 @@
     <text x="44" y="142" font-size="13" fill="#5b6c82">Review &amp; approve from any device</text>
     <text x="44" y="162" font-size="13" fill="#5b6c82">Share live context with teammates</text>
 
-    <!-- Left Bottom Card: 40+ Connectors & External Events -->
+    <!-- Left Bottom Card: Connectors & External Events -->
     <rect x="22" y="210" width="248" height="134" rx="16" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.5"/>
-    <text x="44" y="244" font-size="17" font-weight="700" fill="#10233f">40+ Connectors &amp; Events</text>
+    <text x="44" y="244" font-size="17" font-weight="700" fill="#10233f">Connectors &amp; Events</text>
     <text x="44" y="272" font-size="13.5" font-weight="600" fill="#166544">MCP Events · Tools · OpenAPI</text>
     <text x="44" y="298" font-size="13" fill="#5b6c82">GitHub · Gitea · Feishu · Telegram</text>
     <text x="44" y="318" font-size="13" fill="#5b6c82">Email · Todoist · Slack · Browser</text>

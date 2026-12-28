@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="480" height="620" viewBox="0 0 480 620" role="img" aria-labelledby="title desc">
   <title id="title">Holon 运行时架构（移动端视图）</title>
-  <desc id="desc">多端与小团队接入及 40+ 外部连接器连接至你的电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents &amp; WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在工作区中执行。</desc>
+  <desc id="desc">团队成员通过多端界面接入，外部服务通过连接器将事件发送到电脑或服务器上的 Holon 常驻服务（Event Inbox、Agents &amp; WorkItems、Connectors Host），调度 Native 多模型与 ACP 外部编码 Harness 在工作区中执行。</desc>
   <defs>
     <marker id="arrow-v" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
       <path d="M1 1 L8 4.5 L1 8" fill="none" stroke="#285fa7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -17,7 +17,7 @@
     <text x="30" y="90" font-size="12" fill="#5b6c82">个人跨端接力 · 成员共享现场</text>
 
     <rect x="248" y="16" width="216" height="106" rx="14" fill="#ffffff" stroke="#d5e2f2" stroke-width="1.4"/>
-    <text x="262" y="44" font-size="15" font-weight="700">40+ 连接器与事件</text>
+    <text x="262" y="44" font-size="15" font-weight="700">连接器与事件</text>
     <text x="262" y="68" font-size="12" font-weight="650" fill="#166544">MCP Events · OpenAPI</text>
     <text x="262" y="90" font-size="12" fill="#5b6c82">GitHub · 飞书 · Telegram · 邮件</text>
 

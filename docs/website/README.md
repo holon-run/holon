@@ -22,7 +22,7 @@ order: 1
 <ul class="home-trust-strip" aria-label="Core runtime capabilities">
 <li>Cloud APIs &amp; local Ollama / vLLM</li>
 <li>ACP external coding harnesses</li>
-<li>40+ connectors &amp; built-in Event Inbox</li>
+<li>Connectors &amp; built-in Event Inbox</li>
 <li>Zero-token sleep while waiting</li>
 </ul>
 
@@ -141,7 +141,7 @@ Keep the coding tools you already like. When work spans hours or days, depends o
 <article class="home-positioning-card">
 <span class="home-positioning-card__tag">vs. Desktop multi-session panels</span>
 <h3>From manual tab switching to event-driven wakes</h3>
-<p>Multi-session panels help you view parallel coding threads on one desktop, yet you still relay updates by hand. Holon's built-in <strong>Event Inbox</strong> and 40+ connectors ingest GitHub, chat, and mail events, coalesce bursts, and wake the right role on demand.</p>
+<p>Multi-session panels help you view parallel coding threads on one desktop, yet you still relay updates by hand. Holon’s connectors bring updates from GitHub, Feishu, Telegram, and email into the <strong>Event Inbox</strong>. It groups related events and wakes the right agent when needed.</p>
 </article>
 <article class="home-positioning-card">
 <span class="home-positioning-card__tag">vs. Ad-hoc chat bots &amp; closed cloud hosts</span>
@@ -158,13 +158,13 @@ Keep the coding tools you already like. When work spans hours or days, depends o
 
 ## Connect external events and tools. Drive native models and ACP harnesses.
 
-Run one background daemon on your workstation or shared Linux server. On the left, connect your devices, teammates, and 40+ external services. In the center, Holon manages the Event Inbox, persistent roles, and WorkItems. On the right, dispatch turns to native cloud or local models or to external ACP coding harnesses and run them in your project workspace, using linked Git worktrees for parallel edits.
+Run one background daemon on your workstation or shared Linux server. On the left, connect your devices, teammates, and external services. In the center, Holon manages the Event Inbox, persistent roles, and WorkItems. On the right, dispatch turns to native cloud or local models or to external ACP coding harnesses and run them in your project workspace, using linked Git worktrees for parallel edits.
 
 </div>
 <figure class="home-architecture-figure">
 <picture class="home-architecture">
 <source media="(max-width: 640px)" srcset="/assets/runtime-architecture-v2-en-narrow.svg" width="480" height="620">
-<img src="/assets/runtime-architecture-v2-en.svg" width="1200" height="390" alt="Holon runtime architecture: Web, TUI, mobile clients, teammates, and 40+ service connectors connect to the always-on Holon daemon on your host, coordinating Event Inbox, Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces (with linked Git worktrees for parallel edits)." loading="lazy" decoding="async">
+<img src="/assets/runtime-architecture-v2-en.svg" width="1200" height="390" alt="Holon runtime architecture: Web, TUI, mobile clients, teammates, and service connectors connect to the always-on Holon daemon on your host, coordinating Event Inbox, Agents, and WorkItems across Native models and ACP external coding harnesses in your project workspaces (with linked Git worktrees for parallel edits)." loading="lazy" decoding="async">
 </picture>
 </figure>
 <div class="home-team-points">
@@ -195,7 +195,7 @@ Break long-running responsibilities into inspectable, recoverable runtime primit
 <p>Supports the open MCP Events specification and built-in Inbox Webhooks. Scoped rules such as <code>follow-pr</code> and quiet windows merge noisy CI runs and review comments into a single wake with bounded batch reads and ack cursors.</p>
 </article>
 <article class="home-feature-card">
-<span class="home-feature-card__num">02 · 40+ CONNECTORS</span>
+<span class="home-feature-card__num">02 · CONNECTORS</span>
 <h3>Multi-protocol catalog &amp; host credentials</h3>
 <p>Install declarative packages for GitHub, Gitea, Feishu, Telegram, Email, Todoist, Playwright, and HTTP APIs. API keys and OAuth tokens stay in the host credential store and are proxied by the runtime.</p>
 </article>
