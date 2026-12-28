@@ -18,9 +18,11 @@ manual runs use the full Rust test set when due. See [CI event responsibilities]
   `web-gui/app/src/` do not expand the Rust selection. Web changes retain
   their own Web checks and main image publication even alongside isolated
   crate tests. The embedded `runtime/session-events.ts` contract selects
-  its group c test explicitly. JSON snapshots and generated assets remain
-  shared inputs. Add any new embedded sources to the selector and Rust
-  workflow filter together.
+  its group c test explicitly. The six JSON files listed in `ROOT_SNAPSHOTS`
+  are read by root integration tests. They select the root suite and preserve
+  the standalone packages selected by other changed files. Unrecognized JSON
+  and generated assets remain shared inputs. Add any new embedded sources to
+  the selector and Rust workflow filter together.
 - Cargo manifests, lockfiles, and changes outside known ownership paths
   select all Rust packages. Runtime tests still default to Core.
 - Changes affecting the root package retain the existing checks and
@@ -35,12 +37,17 @@ manual runs use the full Rust test set when due. See [CI event responsibilities]
 Changes confined to `src/cli.rs`, `src/tail.rs`, and their Rust submodules
 build and check the application. The `lib-b` job runs the application
 library and binary unit tests in one Cargo invocation. The CLI integration job
-adds the tail and daemon CLI cases normally assigned to `misc`. The application
+runs `FOCUSED_CLI_TARGETS`, including tail and daemon recovery. The application
 still builds its runtime dependency and exercises the production binary
 through the existing downstream gates.
 
-The `cli` Rust Test job runs the five generated snapshot checks. Local
-snapshot validation is available through `make snapshots-check`.
+In the full integration matrix, `control` covers the control plane, daemon
+lifecycle and worktree tests. `cli` adds command-surface tests to its focused
+set. Both CLI selections run the six snapshot checks in `make snapshots-check`.
+Keep `http_apps` and `mcp_event_plugin` in `misc` with their SDK and plugin
+setup. New integration targets default to `misc`. Rebalance using both Cargo
+build time and per-target execution time because each test binary also costs
+link time. The serial suites keep one test thread per binary.
 
 Changes confined to runtime test files with a single explicit compile
 group select that group on PRs. Edited tests are resolved against its compiled

@@ -596,14 +596,33 @@ class CiTestShardsTests(unittest.TestCase):
             ],
         )
 
-    def test_cli_focus_includes_application_integrations_from_misc(self):
-        all_targets = sorted({*FAKE_TARGETS, *ci_test_shards.CLI_SHARD, *ci_test_shards.APP_CLI_TARGETS})
+    def test_cli_focus_preserves_application_checks_without_full_matrix_targets(self):
+        targets = sorted(ci_test_shards.EXPLICIT_TARGETS)
         with mock.patch.dict(ci_test_shards.os.environ, {"CI_CLI_ONLY": "true"}):
-            command = ci_test_shards.suite_command("cli", all_targets, None)
-        self.assertEqual(
-            command[3:-2:2],
-            [*ci_test_shards.CLI_SHARD, *ci_test_shards.APP_CLI_TARGETS],
+            command = ci_test_shards.suite_command("cli", targets, None)
+        self.assertCountEqual(command[3:-2:2], [
+            "cli_json_contract", "daemon_serve_profile", "run_once", "cli_snapshot",
+            "openapi_snapshot", "http_route_snapshot", "runtime_status_inventory_snapshot",
+            "prompt_topology_snapshot", "tool_schema_inventory_snapshot", "cli_exit_codes",
+            "release_version_contract", "agent_relation_backfill_cli", "daemon_provider_recovery",
+            "tail_observation", "tui_startup",
+        ])
+
+    def test_integration_commands_partition_cargo_targets_and_keep_fixture_owners(self):
+        targets = ci_test_shards.cargo_test_targets()
+        with mock.patch.dict(ci_test_shards.os.environ, {"CI_CLI_ONLY": "false"}):
+            jobs = {
+                job: ci_test_shards.suite_command(job, targets, None)[3:-2:2]
+                for job in ("control", "cli", "misc")
+            }
+        self.assertCountEqual(
+            [target for job in jobs.values() for target in job],
+            set(targets) - ci_test_shards.CONCURRENT_TEST_TARGETS,
         )
+        self.assertIn("peer_control", jobs["control"])
+        self.assertIn("remote_profile_cli", jobs["cli"])
+        self.assertIn("http_apps", jobs["misc"])
+        self.assertIn("mcp_event_plugin", jobs["misc"])
 
     def test_mismatched_runtime_group_fails_rather_than_running_no_tests(self):
         with mock.patch.dict(ci_test_shards.os.environ, {
