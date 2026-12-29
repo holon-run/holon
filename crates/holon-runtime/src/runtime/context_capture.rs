@@ -30,6 +30,12 @@ use crate::{
 mod preview;
 use preview::{ready_capture_outcome, ready_context_requires_preparation};
 pub(super) use preview::{ContextToolFamilies, ContextToolPolicy};
+pub(in crate::runtime) fn preview_durable_state_matches_publication(
+    persisted: &Arc<AgentState>,
+    published: &Arc<AgentState>,
+) -> bool {
+    preview::resolve_preview_effective_state(persisted, published).is_ok()
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("context configuration changed during acquisition")]
@@ -1088,3 +1094,6 @@ mod tests;
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod resource_read_tests;
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+mod preview_stage3_tests;

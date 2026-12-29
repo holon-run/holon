@@ -23,7 +23,8 @@ pub(crate) use render::work_items::COMPLETION_SUMMARY_CHAR_LIMIT;
 use replay_reference::{classify_message_reference, MessageReferenceClass};
 use resources::PlanArtifactLookup;
 pub(crate) use snapshot::{
-    acquire_durable_context_with_work_queue, completion_work_item_ids, ContextAdmissionPlan,
+    acquire_durable_context_with_work_queue, acquire_scoped_context_records,
+    completion_work_item_ids, observe_context_resources, ContextAdmissionPlan,
     ContextHistoryPreparation, ContextSnapshotSkills, FilesystemContextResources,
     HistorySelectionMetadata, PendingTaskResult,
 };

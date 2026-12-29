@@ -21,8 +21,6 @@
 //!   are attached, verifies `work_domain_current.revision` /
 //!   `task_domain_current.revision` inside the same `DEFERRED` transaction.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -96,8 +94,190 @@ pub(crate) enum ScopedEvidenceReadError {
         expected: u64,
         actual: Option<u64>,
     },
+    #[error("scoped evidence read Scheduling publication revision mismatch for {}#{}: expected={expected}, actual={actual:?}", scope.agent_id, scope.identity_incarnation)]
+    SchedulingPublicationMismatch {
+        scope: InputEvidenceScope,
+        expected: u64,
+        actual: Option<u64>,
+    },
     #[error("scoped evidence record {}:{} is unqualified or belongs to another incarnation of {}#{}", key.family.as_str(), key.id, scope.agent_id, scope.identity_incarnation)]
     UnqualifiedRecord { scope: InputEvidenceScope, key: Key },
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error(
+    "agent {}#{} entered deletion or retired before preview delivery (status={status:?}, deleting_in_progress={deleting_in_progress})",
+    scope.agent_id,
+    scope.identity_incarnation
+)]
+pub(crate) struct PreviewAgentDeletingOrRetiredError {
+    pub scope: InputEvidenceScope,
+    pub status: Option<AgentRegistryStatus>,
+    pub deleting_in_progress: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PreviewDeletionVerdict {
+    Valid,
+    AgentDeletingOrRetired {
+        status: Option<AgentRegistryStatus>,
+        deleting_in_progress: bool,
+    },
+    TurnOrEvidenceDeletedConcurrently,
+}
+
+/// Serializes prompt `Preview` delivery against concurrent whole-agent deletion,
+/// turn-content deletion (`delete_turn_content`), and evidence retention prunes.
+///
+/// Cache eviction alone cannot invalidate an already-captured `ContextSnapshot`
+/// or rendered `EffectivePrompt` held in local variables (`#6049`, Stage 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviewDeletionFence {
+    scope: InputEvidenceScope,
+    deleted_turn_count: u64,
+    max_deleted_turn_summary_revision: u64,
+    prune_tombstone_count: u64,
+    max_prune_revision: u64,
+}
+
+impl PreviewDeletionFence {
+    pub(crate) fn observe_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Self> {
+        let (status, matches_incarnation, deleting_in_progress) =
+            inspect_preview_identity_liveness_tx(tx, scope)?;
+        if deleting_in_progress
+            || !matches_incarnation
+            || status != Some(AgentRegistryStatus::Active)
+        {
+            return Err(PreviewAgentDeletingOrRetiredError {
+                scope: scope.clone(),
+                status,
+                deleting_in_progress,
+            }
+            .into());
+        }
+        let (deleted_turn_count, max_deleted_turn_summary_revision) =
+            deleted_turn_watermark_tx(tx, scope)?;
+        let (prune_tombstone_count, max_prune_revision) = prune_tombstone_watermark_tx(tx, scope)?;
+        Ok(Self {
+            scope: scope.clone(),
+            deleted_turn_count,
+            max_deleted_turn_summary_revision,
+            prune_tombstone_count,
+            max_prune_revision,
+        })
+    }
+
+    pub(crate) fn verify_before_return(
+        &self,
+        db: &super::RuntimeDb,
+        use_preparation_pool: bool,
+    ) -> Result<PreviewDeletionVerdict> {
+        let check = |tx: &Transaction<'_>| self.verify_tx(tx);
+        if use_preparation_pool {
+            db.read_for_preparation_labelled("context.preview_deletion_fence", check)
+        } else {
+            db.with_read(|connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+                let verdict = check(&tx)?;
+                tx.commit()?;
+                Ok(verdict)
+            })
+        }
+    }
+
+    fn verify_tx(&self, tx: &Transaction<'_>) -> Result<PreviewDeletionVerdict> {
+        let (status, matches_incarnation, deleting_in_progress) =
+            inspect_preview_identity_liveness_tx(tx, &self.scope)?;
+        if deleting_in_progress
+            || !matches_incarnation
+            || status != Some(AgentRegistryStatus::Active)
+        {
+            return Ok(PreviewDeletionVerdict::AgentDeletingOrRetired {
+                status,
+                deleting_in_progress,
+            });
+        }
+        let (deleted_turn_count, max_deleted_turn_summary_revision) =
+            deleted_turn_watermark_tx(tx, &self.scope)?;
+        let (prune_tombstone_count, max_prune_revision) =
+            prune_tombstone_watermark_tx(tx, &self.scope)?;
+        if deleted_turn_count != self.deleted_turn_count
+            || max_deleted_turn_summary_revision != self.max_deleted_turn_summary_revision
+            || prune_tombstone_count != self.prune_tombstone_count
+            || max_prune_revision != self.max_prune_revision
+        {
+            return Ok(PreviewDeletionVerdict::TurnOrEvidenceDeletedConcurrently);
+        }
+        Ok(PreviewDeletionVerdict::Valid)
+    }
+}
+
+fn inspect_preview_identity_liveness_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<(Option<AgentRegistryStatus>, bool, bool)> {
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+            [&scope.agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let identity = payload
+        .as_deref()
+        .map(super::repositories::decode_agent_identity_payload)
+        .transpose()?;
+    let deleting_in_progress: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_deletion_jobs
+             WHERE agent_id = ?1 AND status NOT IN ('completed', 'abandoned')
+         )",
+        [&scope.agent_id],
+        |row| row.get(0),
+    )?;
+    let matches_incarnation = identity
+        .as_ref()
+        .is_some_and(|record| record.incarnation == scope.identity_incarnation);
+    Ok((
+        identity.map(|record| record.status),
+        matches_incarnation,
+        deleting_in_progress,
+    ))
+}
+
+fn deleted_turn_watermark_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<(u64, u64)> {
+    let incarnation = i64::try_from(scope.identity_incarnation)?;
+    let (count, max_rev): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(COALESCE(r.summary_revision, 1)), 0)
+           FROM turn_records t
+           LEFT JOIN conversation_turn_revisions r
+             ON r.agent_id = t.agent_id AND r.turn_id = t.turn_id
+          WHERE t.agent_id = ?1
+            AND COALESCE(t.identity_incarnation, ?2) = ?2
+            AND t.content_deleted_at IS NOT NULL",
+        params![scope.agent_id, incarnation],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((u64::try_from(count)?, u64::try_from(max_rev)?))
+}
+
+fn prune_tombstone_watermark_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<(u64, u64)> {
+    let incarnation = i64::try_from(scope.identity_incarnation)?;
+    let (count, max_rev): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(prune_revision), 0)
+           FROM input_evidence_prune_tombstones
+          WHERE agent_id = ?1 AND identity_incarnation = ?2",
+        params![scope.agent_id, incarnation],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((u64::try_from(count)?, u64::try_from(max_rev)?))
 }
 
 /// Controls whether `ContextInputs::history_transcript*` filters to assistant
@@ -128,6 +308,7 @@ pub(crate) struct CachedScopedEvidenceReader<'a> {
     transcript_history_mode: TranscriptHistoryMode,
     attached_work: Option<AttachedWorkDomain<'a>>,
     attached_tasks: Option<&'a CapturedTasks>,
+    reference_warning_deduper: Option<&'a crate::context::RecentTurnReferenceWarningDeduper>,
     records_memo: RefCell<BTreeMap<Key, ScopedRecordLoadOutcome>>,
     present_turns_memo: RefCell<BTreeMap<String, bool>>,
 }
@@ -182,6 +363,7 @@ impl<'a> CachedScopedEvidenceReader<'a> {
             transcript_history_mode: TranscriptHistoryMode::LoadedAssistantAndToolsOnly,
             attached_work: None,
             attached_tasks: None,
+            reference_warning_deduper: None,
             records_memo: RefCell::new(BTreeMap::new()),
             present_turns_memo: RefCell::new(BTreeMap::new()),
         })
@@ -190,6 +372,20 @@ impl<'a> CachedScopedEvidenceReader<'a> {
     pub(crate) fn with_transcript_history_mode(mut self, mode: TranscriptHistoryMode) -> Self {
         self.transcript_history_mode = mode;
         self
+    }
+
+    pub(crate) fn with_reference_warning_deduper(
+        mut self,
+        deduper: &'a crate::context::RecentTurnReferenceWarningDeduper,
+    ) -> Self {
+        self.reference_warning_deduper = Some(deduper);
+        self
+    }
+
+    pub(crate) fn reference_warning_deduper(
+        &self,
+    ) -> Option<&'a crate::context::RecentTurnReferenceWarningDeduper> {
+        self.reference_warning_deduper
     }
 
     /// Attaches a resident [`CapturedWork`] snapshot after verifying inside
@@ -251,10 +447,47 @@ impl<'a> CachedScopedEvidenceReader<'a> {
         Ok(self)
     }
 
+    /// Verifies inside `self.tx` that `scheduling_scope == self.scope` and
+    /// `scheduling_domain_current` has `revision == Some(expected_revision)`.
+    pub(crate) fn with_scheduling_revision(
+        self,
+        scheduling_scope: &InputEvidenceScope,
+        expected_revision: u64,
+    ) -> Result<Self> {
+        ensure!(
+            scheduling_scope == &self.scope,
+            "scoped evidence reader Scheduling attachment scope mismatch"
+        );
+        let actual: Option<u64> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(coverage_json, '$.revision')
+                   FROM scheduling_domain_current
+                  WHERE agent_id = ?1",
+                [&self.scope.agent_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(u64::try_from)
+            .transpose()?;
+        if actual != Some(expected_revision) {
+            return Err(ScopedEvidenceReadError::SchedulingPublicationMismatch {
+                scope: self.scope,
+                expected: expected_revision,
+                actual,
+            }
+            .into());
+        }
+        Ok(self)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
         &self.scope
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn scope_read(&self) -> &ContextScopeRead<'a> {
         self.scope_read
     }

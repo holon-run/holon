@@ -120,6 +120,13 @@ impl AgentCanonicalRelationRepository<'_> {
             .read_for_preparation(|tx| RELATIONS.prepare_capability_policy(tx, identity))
     }
 
+    pub(crate) fn prepare_capability_policy_tx(
+        tx: &rusqlite::Transaction<'_>,
+        identity: &AgentIdentityRecord,
+    ) -> Result<Option<AgentCapabilityPolicyRecord>> {
+        RELATIONS.prepare_capability_policy(tx, identity)
+    }
+
     pub fn lineage_children(&self, parent_agent_id: &str) -> Result<AgentLineageChildrenSnapshot> {
         self.db.with_read(|connection| {
             let records = RELATIONS.lineage_children(connection, parent_agent_id)?;

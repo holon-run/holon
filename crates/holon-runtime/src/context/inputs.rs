@@ -587,6 +587,10 @@ fn legacy_completion_texts(
 }
 
 impl ContextInputs for CachedScopedEvidenceReader<'_> {
+    fn reference_warning_deduper(&self) -> Option<&super::RecentTurnReferenceWarningDeduper> {
+        CachedScopedEvidenceReader::reference_warning_deduper(self)
+    }
+
     fn anchor_messages(&self) -> Result<Vec<MessageEnvelope>> {
         CachedScopedEvidenceReader::anchor_messages(self)
     }

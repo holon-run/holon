@@ -1,4 +1,5 @@
 //! Explicit scheduler acquisition; pure decisions use resident Work/input facts.
+use super::super::context_capture;
 use super::*;
 use crate::runtime::resident_scheduling::CapturedScheduling;
 use crate::runtime_db::{
@@ -830,7 +831,7 @@ fn preview_scheduler_needs_domains(error: &anyhow::Error) -> bool {
 }
 
 impl RuntimeMutation {
-    async fn prepare_preview_scheduler_facts(
+    pub(in crate::runtime) async fn prepare_preview_scheduler_facts(
         &mut self,
         root: &Arc<super::super::resident_state::AgentSnapshot>,
     ) -> Result<Arc<super::super::resident_state::AgentSnapshot>> {
@@ -842,8 +843,12 @@ impl RuntimeMutation {
                 let id = &observed.state.id;
                 let facts = ContextDurableRead::new(&tx, id).scope_facts()?;
                 anyhow::ensure!(
-                    facts.state.as_deref() == Some(observed.state.as_ref())
-                        && facts.control_revision.is_some(),
+                    facts.state.as_ref().is_some_and(|durable| {
+                        context_capture::preview_durable_state_matches_publication(
+                            durable,
+                            &observed.state,
+                        )
+                    }) && facts.control_revision.is_some(),
                     "preview scheduler durable State differs from its publication"
                 );
                 let identity = facts

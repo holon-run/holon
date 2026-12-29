@@ -101,6 +101,30 @@ impl RuntimeMutation {
     }
 
     #[inline(never)]
+    pub(in crate::runtime) fn prepare_owner_scheduling_only_request<'a>(
+        &'a mut self,
+        capture: &'a SchedulingCaptureRequest,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let root = self.capture_published_root()?;
+            let scope = self.input_evidence_scope();
+            if let Some(scheduling) = &root.scheduling {
+                anyhow::ensure!(
+                    scheduling.scope() == &scope,
+                    "published Scheduling scope differs"
+                );
+                match scheduling.validate_capture_request(capture) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.downcast_ref::<SchedulingReadError>().is_some() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            drop(root);
+            self.reload_owner_scheduling_request(capture).await
+        })
+    }
+
+    #[inline(never)]
     pub(in crate::runtime) fn reload_owner_scheduling_request<'a>(
         &'a mut self,
         capture: &'a SchedulingCaptureRequest,

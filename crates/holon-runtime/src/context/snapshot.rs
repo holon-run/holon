@@ -174,7 +174,7 @@ pub(crate) struct ContextAdmissionPlan<'a> {
 }
 
 impl ContextSnapshotSkills {
-    fn owned(skills: &SkillsRuntimeView) -> Result<Self> {
+    pub(crate) fn owned(skills: &SkillsRuntimeView) -> Result<Self> {
         Ok(Self::Owned(Arc::new(skills.clone())))
     }
 
@@ -591,6 +591,104 @@ pub(crate) fn acquire_durable_context_with_work_queue(
     )
 }
 
+/// Pure SQLite-sourced context records captured inside one short `DEFERRED`
+/// read transaction before attaching filesystem/runtime environment (`execution`
+/// and `skills`). Holds no SQLite connection, transaction, or resident map.
+pub(crate) struct ScopedContextRecords {
+    agent: Arc<AgentState>,
+    admission_planning: bool,
+    current_message: MessageEnvelope,
+    continuation: Option<ContinuationResolution>,
+    config: ContextConfig,
+    history: Arc<HistorySnapshot>,
+    history_policy: ContextHistoryPreparation,
+    history_selection: HistorySelectionMetadata,
+    recovery_source: Option<ProviderRecoverySource>,
+    continuation_anchor_messages: Vec<MessageEnvelope>,
+    active_wait_conditions: Vec<WaitConditionRecord>,
+    episodes: Vec<Arc<ContextEpisodeRecord>>,
+    work_queue_projection: crate::work_item_scheduling::ContextWorkQueue,
+    current_work_item: Option<WorkItemRecord>,
+    active_task_count: usize,
+    active_tasks: Vec<TaskRecord>,
+    completion_reports: BTreeMap<String, CompletionReportProjection>,
+    pending_task_results: Vec<PendingTaskResult>,
+    current_turn: Option<ContextHistoryTurn>,
+    current_input_projection: Option<crate::types::IdleInputBatchItem>,
+    operator_inputs: BTreeMap<String, Vec<RecoveredOperatorInput>>,
+    pending_excluded_messages: BTreeSet<String>,
+    acquisition: ContextAcquisitionReport,
+}
+
+impl ScopedContextRecords {
+    pub(crate) fn into_durable_inputs(
+        self,
+        execution: Cow<'_, ExecutionSnapshot>,
+        skills: ContextSnapshotSkills,
+    ) -> DurableContextInputs {
+        DurableContextInputs {
+            data: ContextSnapshotData {
+                agent: self.agent,
+                admission_planning: self.admission_planning,
+                execution: execution.into_owned(),
+                skills,
+                current_message: self.current_message,
+                continuation: self.continuation,
+                config: self.config,
+                history: self.history,
+                history_policy: self.history_policy,
+                history_selection: self.history_selection,
+                recovery_source: self.recovery_source,
+                continuation_anchor_messages: self.continuation_anchor_messages,
+                active_wait_conditions: self.active_wait_conditions,
+                episodes: self.episodes,
+                work_queue_projection: self.work_queue_projection,
+                current_work_item: self.current_work_item,
+                active_task_count: self.active_task_count,
+                active_tasks: self.active_tasks,
+                completion_reports: self.completion_reports,
+                resource_views: ContextResourceViews::default(),
+                pending_task_results: self.pending_task_results,
+                current_turn: self.current_turn,
+                current_input_projection: self.current_input_projection,
+                operator_inputs: self.operator_inputs,
+                pending_excluded_messages: self.pending_excluded_messages,
+            },
+            acquisition: self.acquisition,
+        }
+    }
+}
+
+/// Acquires all SQLite-backed context records from a single-transaction
+/// [`ContextInputs`] reader (e.g. [`CachedScopedEvidenceReader`]) without
+/// holding `execution` or `skills` locks inside the SQLite read transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_scoped_context_records(
+    inputs: &impl ContextInputs,
+    agent: Arc<AgentState>,
+    current_message: &MessageEnvelope,
+    continuation: Option<&ContinuationResolution>,
+    config: &ContextConfig,
+    history_policy: ContextHistoryPreparation,
+    episodes: Vec<Arc<ContextEpisodeRecord>>,
+    report: ContextAcquisitionReport,
+    prepared_work_queue: Option<crate::work_item_scheduling::ContextWorkQueue>,
+    admission: Option<ContextAdmissionPlan<'_>>,
+) -> Result<ScopedContextRecords> {
+    acquire_scoped_context_records_inner(
+        inputs,
+        agent,
+        current_message,
+        continuation,
+        config,
+        history_policy,
+        episodes,
+        report,
+        prepared_work_queue,
+        admission,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn acquire_durable_context_inputs(
     inputs: &impl ContextInputs,
@@ -602,10 +700,38 @@ fn acquire_durable_context_inputs(
     config: &ContextConfig,
     history_policy: ContextHistoryPreparation,
     episodes: Vec<Arc<ContextEpisodeRecord>>,
-    mut report: ContextAcquisitionReport,
+    report: ContextAcquisitionReport,
     prepared_work_queue: Option<crate::work_item_scheduling::ContextWorkQueue>,
     admission: Option<ContextAdmissionPlan<'_>>,
 ) -> Result<DurableContextInputs> {
+    Ok(acquire_scoped_context_records_inner(
+        inputs,
+        agent,
+        current_message,
+        continuation,
+        config,
+        history_policy,
+        episodes,
+        report,
+        prepared_work_queue,
+        admission,
+    )?
+    .into_durable_inputs(execution, skills))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_scoped_context_records_inner(
+    inputs: &impl ContextInputs,
+    agent: Arc<AgentState>,
+    current_message: &MessageEnvelope,
+    continuation: Option<&ContinuationResolution>,
+    config: &ContextConfig,
+    history_policy: ContextHistoryPreparation,
+    episodes: Vec<Arc<ContextEpisodeRecord>>,
+    mut report: ContextAcquisitionReport,
+    prepared_work_queue: Option<crate::work_item_scheduling::ContextWorkQueue>,
+    admission: Option<ContextAdmissionPlan<'_>>,
+) -> Result<ScopedContextRecords> {
     anyhow::ensure!(
         history_policy.work_item_scoped_window > 0,
         "work-item history policy requires a positive frozen window before acquisition"
@@ -746,11 +872,9 @@ fn acquire_durable_context_inputs(
     } else {
         inputs.current_input_projection(&agent.id, &current_message.id)?
     };
-    let data = ContextSnapshotData {
+    Ok(ScopedContextRecords {
         agent,
         admission_planning: admission.is_some(),
-        execution: execution.into_owned(),
-        skills,
         current_message: current_message.clone(),
         continuation: continuation.cloned(),
         config: config.clone(),
@@ -766,15 +890,11 @@ fn acquire_durable_context_inputs(
         active_task_count,
         active_tasks,
         completion_reports,
-        resource_views: ContextResourceViews::default(),
         pending_task_results,
         current_turn,
         current_input_projection,
         operator_inputs,
         pending_excluded_messages,
-    };
-    Ok(DurableContextInputs {
-        data,
         acquisition: report,
     })
 }
