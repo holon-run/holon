@@ -58,6 +58,7 @@ used in existing `provider/model` refs and config shortcuts.
 | `litellm` | `default` | `litellm` | OpenAI Chat Completions | `http://localhost:4000` | `LITELLM_API_KEY` |
 | `llamacpp` | `default` | `llamacpp` | Anthropic Messages | `http://127.0.0.1:9931` | `—` |
 | `magpie` | `default` | `magpie` | Anthropic Messages | `http://127.0.0.1:3425` | `MAGPIE_API_KEY (optional)` |
+| `martllm` | `default` | `martllm` | OpenAI Chat Completions | `https://api.martllm.com/v1` | `MARTLLM_API_KEY` |
 | `minimax` | `default` | `minimax` | Anthropic Messages | `https://api.minimax.io/anthropic` | `MINIMAX_API_KEY` |
 | `minimax-cn` | `default` | `minimax-cn` | Anthropic Messages | `https://api.minimax.cn/anthropic` | `MINIMAX_CN_API_KEY` |
 | `minimax-cn` | `m-plan` | `minimax-cn-m-plan` | Anthropic Messages | `https://api.minimax.cn/anthropic` | `MINIMAX_CN_M_PLAN_API_KEY` |

@@ -64,6 +64,7 @@ const brands: Record<string, [string, string]> = {
   fireworks: ["Fireworks", ""],
   together: ["Together AI", ""],
   trustedrouter: ["TrustedRouter", "gateway 聚合"],
+  martllm: ["MartLLM", "gateway 聚合"],
   "vercel-ai-gateway": ["Vercel AI Gateway", ""],
 };
 
@@ -154,6 +155,7 @@ const brandCategories: Record<string, ProviderCatalogCategory> = {
   openrouter: "gateway",
   litellm: "gateway",
   trustedrouter: "gateway",
+  martllm: "gateway",
   "vercel-ai-gateway": "gateway",
   fireworks: "gateway",
   together: "gateway",
@@ -194,6 +196,7 @@ const catalogPriorityOrder: string[] = [
   "litellm",
   "vercel-ai-gateway",
   "trustedrouter",
+  "martllm",
   "fireworks",
   "together",
   "nvidia",

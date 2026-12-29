@@ -601,6 +601,9 @@ fn decode_discovered_models(
         ModelDiscoveryDecoder::Magpie => serde_json::from_slice::<MagpieModelsResponse>(raw)
             .context("failed to parse Magpie model discovery response")?
             .into_model_metadata(&provider.id),
+        ModelDiscoveryDecoder::Martllm => serde_json::from_slice::<MartllmModelsResponse>(raw)
+            .context("failed to parse MartLLM model discovery response")?
+            .into_model_metadata(&provider.id),
         ModelDiscoveryDecoder::OpenAiCompatible => {
             serde_json::from_slice::<OpenAiCompatibleModelsResponse>(raw)
                 .context("failed to parse OpenAI-compatible model discovery response")?
@@ -2264,6 +2267,115 @@ impl TrustedRouterModel {
                 ..ModelCapabilityFlags::default()
             },
             reasoning_effort_options,
+            source: ModelMetadataSource::RemoteDiscovered,
+            endpoint: None,
+        })
+    }
+}
+
+/// MartLLM's public `/v1/models` list. It is OpenRouter-shaped
+/// (`architecture`, `top_provider`, `supported_parameters`) but names a model
+/// with `display_name`, and marks a model that is out of service with
+/// `"available": false`.
+#[derive(Debug, Deserialize)]
+struct MartllmModelsResponse {
+    #[serde(default)]
+    data: Vec<MartllmModel>,
+}
+
+impl MartllmModelsResponse {
+    fn into_model_metadata(self, provider: &ProviderId) -> Vec<BuiltInModelMetadata> {
+        let mut models = self
+            .data
+            .into_iter()
+            .filter_map(|model| model.into_model_metadata(provider))
+            .collect::<Vec<_>>();
+        models.sort_by(|left, right| {
+            left.display_name
+                .cmp(&right.display_name)
+                .then_with(|| left.model_ref.as_string().cmp(&right.model_ref.as_string()))
+        });
+        models
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MartllmModel {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    available: Option<bool>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    context_length: Option<usize>,
+    #[serde(default)]
+    architecture: Option<OpenRouterArchitecture>,
+    #[serde(default)]
+    top_provider: Option<OpenRouterTopProvider>,
+    #[serde(default)]
+    supported_parameters: Vec<String>,
+}
+
+impl MartllmModel {
+    fn into_model_metadata(self, provider: &ProviderId) -> Option<BuiltInModelMetadata> {
+        let id = self.id.trim();
+        if id.is_empty() || self.available == Some(false) {
+            return None;
+        }
+        if self
+            .kind
+            .as_deref()
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("chat"))
+        {
+            return None;
+        }
+        let display_name = self
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let context_window_tokens = self.context_length.filter(|value| *value > 0);
+        let max_output_tokens_upper_limit = self
+            .top_provider
+            .as_ref()
+            .and_then(|provider| provider.max_completion_tokens)
+            .filter(|value| *value > 0);
+        let image_input = self
+            .architecture
+            .as_ref()
+            .map(|architecture| {
+                architecture
+                    .input_modalities
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case("image"))
+            })
+            .unwrap_or(false);
+        let supports_reasoning = self
+            .supported_parameters
+            .iter()
+            .any(|parameter| parameter == "reasoning");
+        Some(BuiltInModelMetadata {
+            advertised_metadata: None,
+            model_ref: ModelRef::new(provider.clone(), id.to_string()),
+            display_name,
+            description: "Remote discovered MartLLM model metadata.".to_string(),
+            context_window_tokens,
+            effective_context_window_percent: 95,
+            auto_compact_token_limit: None,
+            default_max_output_tokens: None,
+            max_output_tokens_upper_limit,
+            default_verbosity: None,
+            tool_output_truncation_estimated_tokens: None,
+            capabilities: ModelCapabilityFlags {
+                image_input,
+                supports_reasoning,
+                ..ModelCapabilityFlags::default()
+            },
+            reasoning_effort_options: Vec::new(),
             source: ModelMetadataSource::RemoteDiscovered,
             endpoint: None,
         })
