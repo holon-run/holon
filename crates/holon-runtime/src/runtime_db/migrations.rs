@@ -148,7 +148,8 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
     )?;
     if installed {
         connection.execute_batch(
-            "DROP INDEX IF EXISTS idx_messages_input_trusted_operator_scope;
+            "DROP INDEX IF EXISTS idx_tool_executions_cache_header;
+             DROP INDEX IF EXISTS idx_messages_input_trusted_operator_scope;
              DROP INDEX idx_tool_executions_input_evidence_recent;
              DROP INDEX idx_transcript_entries_input_evidence_recent;
              DROP INDEX idx_transcript_entries_input_evidence_turn;",
@@ -193,7 +194,8 @@ pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) 
         DROP INDEX IF EXISTS idx_agent_states_workspace_usage_candidates;
         DROP INDEX IF EXISTS idx_execution_root_entries_workspace_active;
         DROP INDEX IF EXISTS idx_execution_root_entries_registrar;
-        DROP INDEX IF EXISTS idx_execution_root_entries_malformed;",
+        DROP INDEX IF EXISTS idx_execution_root_entries_malformed;
+        DROP INDEX IF EXISTS idx_tool_executions_cache_header;",
     )?;
     Ok(())
 }

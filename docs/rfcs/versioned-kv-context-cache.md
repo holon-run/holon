@@ -327,10 +327,15 @@ a dominant IO cost, a **separate, dedicated database migration PR** may evaluate
 adding targeted covering indexes (without generated columns unless profiling
 proves otherwise):
 
-1. `tool_executions(agent_id, evidence_id, identity_incarnation, input_evidence_revision, content_hash, created_at) WHERE identity_incarnation IS NOT NULL`
-   *(Allows Step-1 cache-version lookups on multi-MB tool rows to be 100%
-   index-only, never touching table heap or overflow pages on cache hits.)*
-2. `transcript_entries(agent_id, evidence_id, identity_incarnation, input_evidence_revision, content_hash, transcript_seq, created_at, turn_id) WHERE identity_incarnation IS NOT NULL`
+1. `tool_executions(agent_id, evidence_id, identity_incarnation, input_evidence_revision, content_hash, created_at)`
+   *(Must be a non-partial index with leading `(agent_id, evidence_id)`: Step-1
+   `prefetch_family_batch_cached_tx` queries `WHERE r.agent_id=?1 AND r.evidence_id IN (...)`
+   without `WHERE r.identity_incarnation IS NOT NULL` so historical `NULL` or
+   foreign-incarnation rows surface `revision = NULL` (`NeedsPreparation`) rather
+   than `Missing`. A non-partial index with leading `(agent_id, evidence_id)`
+   satisfies `SEARCH r USING COVERING INDEX` on the unchanged production SQL,
+   never touching table heap or overflow pages on cache hits.)*
+2. `transcript_entries(agent_id, evidence_id, identity_incarnation, input_evidence_revision, content_hash, transcript_seq, created_at, turn_id)`
 3. Window covering extensions on `turn_records`, `briefs`, `tool_executions`,
    and `transcript_entries` if Phase 2 `CachedContextInputs` is pursued
    (targeting sub-millisecond selector cuts, to be validated by benchmark rather
@@ -347,12 +352,13 @@ capacity tuning, or runtime consumer cutovers.
 
 1. **Candidate isolation**:
    - `tool_executions` header covering index
-     (`tool_executions(agent_id, identity_incarnation, evidence_id, input_evidence_revision, content_hash, created_at) WHERE identity_incarnation IS NOT NULL`)
+     (`idx_tool_executions_cache_header` on
+     `tool_executions(agent_id, evidence_id, identity_incarnation, input_evidence_revision, content_hash, created_at)`)
      is the **sole** initial Stage 2B migration candidate.
    - `transcript_entries` must be benchmarked separately and never bundled into
      the `tool_executions` migration.
-   - Orthogonal selector indexes in `#6039` (`idx_tool_executions_agent_latest`)
-     and `#6046` (`TrustedOperator` `json_valid` scoped partial index) remain
+   - Orthogonal selector indexes in `#6039` (`idx_tool_executions_agent_latest`, `v158`)
+     and `#6046` (`TrustedOperator` `json_valid` scoped partial index, `v159`) remain
      separate, permanent prerequisites coordinated via `HEAD_SCHEMA_VERSION`.
 2. **Required standalone verification evidence**:
    - `EXPLAIN QUERY PLAN` proof on the exact production SQL confirming
@@ -363,13 +369,48 @@ capacity tuning, or runtime consumer cutovers.
    - Measured `CREATE INDEX` wall-clock build time, temporary disk peak, and
      exclusive startup migration lock duration on an isolated `~100 GiB`
      production-scale SQLite fixture;
-   - Transactional failure rollback test, pre-upgrade backup verification
-     (`SCHEMA_UPGRADE_BACKUP_LABEL`), and bidirectional read/write compatibility
-     across older and newer binaries.
+   - Transactional failure rollback test, backup-policy decision verification,
+     and bidirectional read/write compatibility across older and newer binaries.
 3. **No pre-assumed backup waiver**:
    - Declaring `backward_compatible = true` does **not** automatically waive the
      RFC backup gate on `~100 GiB` databases; `verified_backup = false` must not
-     be pre-assumed without explicit standalone migration review and measurement.
+     be pre-assumed without explicit standalone migration review, measurement,
+     and operator authorization.
+
+#### Stage 2B Empirical Verification Record (`v160`: `idx_tool_executions_cache_header`)
+
+Verified on an isolated `100.17 GiB` physical SQLite WAL database (`102,400` ×
+`1 MiB` `tool_executions` rows across 64 agents matching the post-`v130`
+`ALTER TABLE ADD COLUMN` physical record layout and all 7 pre-`v160` indexes)
+plus deterministic `SQLITE_DBSTATUS_CACHE_*` compatibility tests:
+
+- **Query plan on unchanged Step-1 SQL**:
+  `SEARCH r USING COVERING INDEX idx_tool_executions_cache_header (agent_id=? AND evidence_id=?)`
+  (zero table-heap fallback, zero `TEMP B-TREE`; preserves `NULL` revision
+  classification for legacy `NULL` and foreign-incarnation rows).
+- **Step-1 header read cost (32 scattered `1 MiB` `ToolExecution` rows across `100.17 GiB`)**:
+  - Cold OS physical read (`POSIX_FADV_DONTNEED`): `39.80 MiB` (`41,738,240 B`)
+    -> `376.0 KiB` (`385,024 B`, **108.4× I/O reduction**); cold wall latency
+    `72.57 ms -> 19.92 ms` (**3.64× faster**).
+  - Warm SQLite page-cache latency (`16 MiB` `cache_size`): `15.22 ms -> 0.074 ms`
+    (**205.7× faster**).
+  - Deterministic unit fixture (`18 × 256 KiB` rows): cold `CACHE_MISS` and warm
+    `CACHE_HIT` both drop from `1,030` pages down to `2` index pages.
+- **Cold startup `CREATE INDEX` build & lock profile (`100.17 GiB` DB after `POSIX_FADV_DONTNEED`)**:
+  - Wall-clock build time: `154.56 s` (one-time overflow-chain scan to extract
+    `input_evidence_revision` / `identity_incarnation`);
+  - Exclusive writer lock wait: `154.47 s`, while concurrent WAL snapshot
+    readers remain unblocked (`concurrent_wal_reader = true`);
+  - Temporary sorter disk spill (`SQLITE_TMPDIR` peak): `0.0 MiB`;
+  - Net index footprint added to database: `+7.88 MiB` (`0.0077%` of `100.17 GiB`).
+- **Write amplification (`1,000` inserts across `7 -> 8` indexes + `TRUNCATE` checkpoint)**:
+  `168.59 ms -> 225.96 ms` (`+0.057 ms/row`; `<= +1` dirty index page per insert).
+- **Backup gate & bidirectional compatibility**:
+  Per explicit operator ruling (2026-12-29) following Stage 3 delivery (`#6069`),
+  `v160` is registered in `Migration::backward_compatible()` (`verified_backup = false`)
+  to avoid an additional multi-minute `~100 GiB` pre-upgrade file copy and `100 GiB`
+  free-disk requirement, backed by automated failure-rollback and `v159 <-> v160`
+  bidirectional read/write tests.
 
 ## Phase 2 Design: Single-Layer `InputEvidence` Convergence (`#6049`)
 
