@@ -236,6 +236,7 @@ pub use waiting::TimerCreationFault;
 pub(crate) use waiting::{
     PrepareWaitForOutcome, PreparedWaitForSettlement, WaitForBriefPublicationScope,
     WaitForContinuation, WaitForRegistrationOutcome, WaitForScope, WaitForWakeKind,
+    TIMER_RANGE_INTERVAL,
 };
 pub use waiting::{TimerCreationPostCommitError, TimerCreationPostCommitStage};
 pub use workspace_control::{

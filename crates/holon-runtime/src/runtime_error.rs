@@ -409,6 +409,17 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         .chain()
         .any(|source| source.is::<holon_domain::TimerRangeError>())
     {
+        if error.chain().any(|source| {
+            source.downcast_ref::<holon_domain::TimerRangeError>()
+                == Some(&crate::runtime::TIMER_RANGE_INTERVAL)
+        }) {
+            return RuntimeError::validation(
+                "timer_interval_out_of_range",
+                "interval_ms leaves the supported timer range",
+            )
+            .descriptor()
+            .clone();
+        }
         return RuntimeError::validation(
             "timer_duration_out_of_range",
             "duration_ms leaves the supported timer range",

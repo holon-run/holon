@@ -1787,6 +1787,12 @@ impl RuntimeHandle {
     ) -> Result<TimerRecord> {
         let mutation = self.begin_mutation().await?;
         let created_at = self.now();
+        let next_fire_at = advance_time(created_at, duration_ms)?;
+        if let Some(interval_ms) = interval_ms {
+            // The first fire recomputes `first deadline + interval`; reject an
+            // unrepresentable one here instead of failing after the commit.
+            advance_time(next_fire_at, interval_ms).map_err(|_| TIMER_RANGE_INTERVAL)?;
+        }
         let timer = TimerRecord {
             id: crate::ids::timer_id(),
             agent_id: mutation.state.id.clone(),
@@ -1796,7 +1802,7 @@ impl RuntimeHandle {
             repeat: interval_ms.is_some(),
             status: TimerStatus::Active,
             content,
-            next_fire_at: Some(advance_time(created_at, duration_ms)?),
+            next_fire_at: Some(next_fire_at),
             last_fired_at: None,
             fire_count: 0,
             paused_remaining_ms: None,
@@ -2976,6 +2982,8 @@ const TIMER_RANGE_DURATION: holon_domain::TimerRangeError =
     holon_domain::TimerRangeError("duration_ms exceeds supported timer range");
 const TIMER_RANGE_DEADLINE: holon_domain::TimerRangeError =
     holon_domain::TimerRangeError("timer deadline exceeds supported date range");
+pub(crate) const TIMER_RANGE_INTERVAL: holon_domain::TimerRangeError =
+    holon_domain::TimerRangeError("interval_ms leaves the supported timer range");
 
 fn next_repeating_fire_at(
     scheduled_fire_at: DateTime<Utc>,

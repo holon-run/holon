@@ -126,6 +126,16 @@ async fn predictable_request_errors_are_400_with_stable_codes_and_no_timer_row()
             "timer_schedule_conflict",
         ),
         (
+            "i64::MAX interval",
+            json!({"duration_ms": QUIET_DURATION_MS, "interval_ms": i64::MAX}),
+            "timer_interval_out_of_range",
+        ),
+        (
+            "u64::MAX interval",
+            json!({"duration_ms": QUIET_DURATION_MS, "interval_ms": u64::MAX}),
+            "timer_interval_out_of_range",
+        ),
+        (
             "invalid content",
             json!({"duration_ms": QUIET_DURATION_MS, "title": "", "instruction": "x"}),
             "invalid_timer_content",
