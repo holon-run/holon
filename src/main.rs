@@ -8554,24 +8554,62 @@ async fn handle_agent_deletions(
     Ok(())
 }
 
+fn serialized_enum_label<T: serde::Serialize>(value: T) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
 fn batch_deletion_repair_matches_filter(
     job: &holon::types::AgentDeletionJob,
     needle_lower: &str,
 ) -> bool {
-    let last_error = job.last_error.as_deref().unwrap_or_default();
-    let phase = format!("{:?}", job.phase);
-    let required_input = job
+    let matches_field = |text: &str| text.to_ascii_lowercase().contains(needle_lower);
+    if job.last_error.as_deref().is_some_and(matches_field) {
+        return true;
+    }
+    if serialized_enum_label(job.phase)
+        .as_deref()
+        .is_some_and(matches_field)
+    {
+        return true;
+    }
+    if job
         .required_input
-        .map(|input| format!("{input:?}"))
-        .unwrap_or_default();
-    let failure_kind = job
+        .and_then(serialized_enum_label)
+        .as_deref()
+        .is_some_and(matches_field)
+    {
+        return true;
+    }
+    if job
         .failure_kind
-        .map(|kind| format!("{kind:?}"))
-        .unwrap_or_default();
-    last_error.to_ascii_lowercase().contains(needle_lower)
-        || phase.to_ascii_lowercase().contains(needle_lower)
-        || required_input.to_ascii_lowercase().contains(needle_lower)
-        || failure_kind.to_ascii_lowercase().contains(needle_lower)
+        .and_then(serialized_enum_label)
+        .as_deref()
+        .is_some_and(matches_field)
+    {
+        return true;
+    }
+    if let Some(quarantine) = job.quarantine.as_ref() {
+        if matches_field(&quarantine.reason)
+            || serialized_enum_label(quarantine.phase)
+                .as_deref()
+                .is_some_and(matches_field)
+            || quarantine
+                .required_input
+                .and_then(serialized_enum_label)
+                .as_deref()
+                .is_some_and(matches_field)
+            || quarantine
+                .failure_kind
+                .and_then(serialized_enum_label)
+                .as_deref()
+                .is_some_and(matches_field)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn compute_batch_deletion_repair_token(
@@ -8695,7 +8733,8 @@ async fn handle_batch_agent_deletion_repair(
         let eligible_items: Vec<serde_json::Value> = eligible
             .iter()
             .map(|(agent_id, job, inspect)| {
-                let action_key = format!("{:?}", inspect.diagnostic.next_action);
+                let action_key = serialized_enum_label(inspect.diagnostic.next_action)
+                    .unwrap_or_else(|| format!("{:?}", inspect.diagnostic.next_action));
                 *by_next_action.entry(action_key).or_insert(0) += 1;
                 serde_json::json!({
                     "agent_id": agent_id,

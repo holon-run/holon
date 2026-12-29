@@ -690,6 +690,59 @@ async fn cli_batch_deletion_repair_all_stopped_and_force_takeover_converge_to_ze
         .to_owned();
     assert!(token.starts_with("batch_deletion_repair:2:"), "{token}");
 
+    // 1b. `--reason-filter` matches public snake_case enum values (case-insensitively)
+    //     even when `last_error` does not contain the serialized enum text.
+    let ownership_filter_out = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            "--all-stopped",
+            "--reason-filter",
+            "Ownership_Resolution",
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        ownership_filter_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ownership_filter_out.stderr)
+    );
+    let ownership_val: Value = serde_json::from_slice(&ownership_filter_out.stdout)?;
+    assert_eq!(ownership_val["total_stopped"], 3, "{ownership_val}");
+    assert_eq!(ownership_val["matched_filter"], 1, "{ownership_val}");
+    assert_eq!(ownership_val["eligible_count"], 0, "{ownership_val}");
+    assert_eq!(ownership_val["blocked_count"], 1, "{ownership_val}");
+    assert_eq!(
+        ownership_val["blocked"][0]["agent_id"], blocked_name,
+        "{ownership_val}"
+    );
+
+    let manual_filter_out = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            "--all-stopped",
+            "--reason-filter",
+            "MANUAL_INTERVENTION",
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        manual_filter_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&manual_filter_out.stderr)
+    );
+    let manual_val: Value = serde_json::from_slice(&manual_filter_out.stdout)?;
+    assert_eq!(manual_val["matched_filter"], 2, "{manual_val}");
+    assert_eq!(manual_val["eligible_count"], 2, "{manual_val}");
+    assert_eq!(manual_val["blocked_count"], 0, "{manual_val}");
+    assert_eq!(
+        manual_val["eligible_by_next_action"]["finish_deleted_cleanup"], 2,
+        "{manual_val}"
+    );
+
     // 2. Mismatched token fails closed without mutating stopped jobs.
     let bad_apply = f
         .cli(&[
