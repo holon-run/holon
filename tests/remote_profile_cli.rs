@@ -70,6 +70,7 @@ struct NodeFixture {
     base: String,
     _server: AbortOnDrop,
     request_count: Arc<AtomicUsize>,
+    prompt_posts: Arc<AtomicUsize>,
     _runtime_service: RuntimeServiceHandle,
 }
 
@@ -85,12 +86,17 @@ impl NodeFixture {
         runtime_service.mark_healthy();
         let request_count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&request_count);
+        let prompt_posts = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::clone(&prompt_posts);
         let router = http::router(AppState::for_tcp_with_runtime_service(
             host.clone(),
             Some(runtime_service.clone()),
         ))
         .layer(middleware::from_fn(
             move |req: Request<Body>, next: Next| {
+                if req.method() == "POST" && req.uri().path().ends_with("/prompt") {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
                 let counter = Arc::clone(&counter);
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
@@ -112,6 +118,7 @@ impl NodeFixture {
             base: format!("http://127.0.0.1:{}", addr.port()),
             _server: AbortOnDrop(server),
             request_count,
+            prompt_posts,
             _runtime_service: runtime_service,
         })
     }
@@ -188,7 +195,7 @@ impl CliHome {
         profile: &str,
         remote_base: &str,
         remote_control_token: &str,
-    ) -> Result<String> {
+    ) -> Result<(String, String)> {
         let http = reqwest::Client::new();
         let issued: Value = http
             .post(format!("{remote_base}/api/auth/pairing/issue"))
@@ -229,14 +236,14 @@ impl CliHome {
             profile: profile.to_string(),
             origin: parsed.origin.canonical,
             profile_instance_id: instance_id,
-            credential: session.credential,
+            credential: session.credential.clone(),
             user_id: session.user_id.clone(),
             display_name: None,
             auth_method: "pairing".to_string(),
             created_at: chrono::Utc::now(),
             expires_at: session.expires_at,
         })?;
-        Ok(session.user_id)
+        Ok((session.user_id, session.credential))
     }
 
     fn command(&self, caller: Option<&str>, authority: &str, args: &[&str]) -> Command {
@@ -302,7 +309,7 @@ async fn two_node_reads_writes_and_caller_matrix_never_cross_nodes() -> Result<(
 
     let home = CliHome::new(&local.base, LOCAL_TOKEN)?;
     home.add_token_profile("remote", &remote.base, "remote-tok", REMOTE_TOKEN)?;
-    let paired_user_id = home
+    let (paired_user_id, _) = home
         .add_paired_session_profile("remote-paired", &remote.base, REMOTE_TOKEN)
         .await?;
     assert!(!paired_user_id.is_empty());
@@ -664,35 +671,68 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
     let remote = NodeFixture::spawn(REMOTE_TOKEN).await?;
     let home = CliHome::new(&local.base, LOCAL_TOKEN)?;
     home.add_token_profile("remote", &remote.base, "remote-tok", REMOTE_TOKEN)?;
-    let paired_user_id = home
+    let (paired_user_id, credential) = home
         .add_paired_session_profile("remote-paired", &remote.base, REMOTE_TOKEN)
         .await?;
 
-    // 1. Agent context calling remote `prompt` -> exit 2, empty stdout, channel guidance, ZERO requests.
+    // 1. Local sender rules and malformed remote inputs still fail before networking.
     local.reset_requests();
     remote.reset_requests();
-    let denied_prompt = home
-        .command(
-            Some(A),
-            "runtime_instruction",
-            &["--profile", "remote", "prompt", "--agent", B, "hello"],
-        )
-        .output()
-        .await?;
-    assert_eq!(denied_prompt.status.code(), Some(2));
-    assert!(denied_prompt.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&denied_prompt.stderr);
-    assert!(
-        stderr.contains("agent send")
-            && stderr.contains("agent invoke")
-            && stderr.contains("agent enqueue")
-    );
+    let prompt = ["--profile", "remote", "prompt", "--agent", B, "hello"];
+    for (caller, authority) in [(A, "bogus"), ("bad/id", "runtime_instruction"), (A, "")] {
+        let out = home
+            .command(Some(caller), authority, &prompt)
+            .output()
+            .await?;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+    }
+    for prefix in [&[][..], &["--profile", "local"][..]] {
+        let mut args = prefix.to_vec();
+        args.extend(["agent", "send", C, "hi"]);
+        let out = home
+            .command(None, "operator_instruction", &args)
+            .output()
+            .await?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--from"));
+    }
     assert_eq!(local.requests(), 0);
     assert_eq!(remote.requests(), 0);
 
     // 2. Missing `--from` on remote send/invoke or missing `--agent` on remote enqueue,
     // and malformed/partial caller env -> exit 2, empty stdout, ZERO requests.
     for bad in [
+        vec!["--profile", "remote", "prompt", "hi"],
+        vec![
+            "--profile",
+            "remote",
+            "prompt",
+            "--agent",
+            "../worker",
+            "hi",
+        ],
+        vec![
+            "--profile",
+            "remote",
+            "agent",
+            "send",
+            "--from",
+            "self",
+            B,
+            "hi",
+        ],
+        vec![
+            "--profile",
+            "remote",
+            "agent",
+            "invoke",
+            "--from",
+            "self",
+            "--agent",
+            B,
+            "hi",
+        ],
         vec!["--profile", "remote", "agent", "send", B, "hi"],
         vec!["--profile", "remote", "agent", "invoke", "--agent", B, "hi"],
         vec![
@@ -711,6 +751,13 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
             .await?;
         assert_eq!(out.status.code(), Some(2), "bad={bad:?}");
         assert!(out.stdout.is_empty(), "bad={bad:?}");
+        if bad.contains(&"send") || bad.contains(&"invoke") {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("--from") && err.contains("prompt --agent"),
+                "{err}"
+            );
+        }
     }
     // Partial caller env (agent ID without authority class) -> exit 2, empty stdout, zero requests.
     let mut partial = Command::new(env!("CARGO_BIN_EXE_holon"));
@@ -720,46 +767,82 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
         .env("HOLON_HOME", home.path())
         .env("HOLON_SESSION_STORE", "file")
         .env(HOLON_CALLER_AGENT_ID_ENV, A)
-        .args(["--profile", "remote", "agent", "send", "--from", B, C, "hi"]);
+        .args(prompt);
     let partial_out = partial.output().await?;
     assert_eq!(partial_out.status.code(), Some(2));
     assert!(partial_out.stdout.is_empty());
     assert_eq!(local.requests(), 0);
     assert_eq!(remote.requests(), 0);
 
-    // 3. Operator `prompt --agent B` succeeds on remote with both Token and Paired Session.
-    let prompt_tok = home
-        .cli_json(
-            None,
-            "operator_instruction",
-            &[
-                "--profile",
-                "remote",
-                "prompt",
-                "--agent",
-                B,
-                "operator prompt via token",
-            ],
-        )
-        .await?;
-    assert_eq!(prompt_tok["ok"], true);
-    assert_eq!(prompt_tok["agent_id"], B);
-    let prompt_sess = home
-        .cli_json(
-            None,
-            "operator_instruction",
-            &[
-                "--profile",
-                "remote-paired",
-                "prompt",
-                "--agent",
-                B,
-                "operator prompt via session",
-            ],
-        )
-        .await?;
-    assert_eq!(prompt_sess["ok"], true);
-    assert_eq!(local.requests(), 0);
+    // 3. A terminal, Holon and external processes share each login. Neither
+    // process markers nor inherited authority determine operator identity.
+    for (profile, principal) in [
+        ("remote", "static_control_operator".to_string()),
+        ("remote-paired", format!("user:{paired_user_id}")),
+    ] {
+        for (caller, codex) in [
+            (None, false),
+            (Some(A), false),
+            (Some(B), false),
+            (None, true),
+            (Some(A), true),
+        ] {
+            let text = format!("prompt-{profile}-{caller:?}-{codex}");
+            let mut command = home.command(
+                caller,
+                if codex {
+                    "external_evidence"
+                } else {
+                    "runtime_instruction"
+                },
+                &["--profile", profile, "prompt", "--agent", B, &text],
+            );
+            if codex {
+                command.env("CODEX_THREAD_ID", "local-thread");
+            }
+            let before = remote.prompt_posts.load(Ordering::SeqCst);
+            let out = command.output().await?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(remote.prompt_posts.load(Ordering::SeqCst), before + 1);
+            let receipt: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(receipt["ok"], true);
+            assert_eq!(receipt["agent_id"], B);
+            let messages = remote.host.runtime_db().messages().recent(Some(B), 50)?;
+            let mut matching = messages
+                .iter()
+                .filter(|m| m.body == MessageBody::Text { text: text.clone() });
+            let msg = matching.next().expect("prompt on remote B");
+            assert!(matching.next().is_none());
+            assert_eq!(receipt["message_id"], msg.id);
+            assert_eq!(msg.agent_id, B);
+            assert_eq!(msg.kind, MessageKind::OperatorPrompt);
+            assert_eq!(msg.authority_class, AuthorityClass::OperatorInstruction);
+            assert!(matches!(msg.origin, MessageOrigin::Operator { .. }));
+            let meta = msg.metadata.as_ref().unwrap();
+            assert_eq!(meta["operator_principal"], principal);
+            assert_eq!(
+                meta.get("declared_caller_agent_id").and_then(Value::as_str),
+                caller
+            );
+            let audit = meta.to_string();
+            for forbidden in [
+                LOCAL_TOKEN,
+                REMOTE_TOKEN,
+                "local_",
+                "local-thread",
+                "source_",
+                "sender_agent_id",
+                "human",
+            ] {
+                assert!(!audit.contains(forbidden));
+            }
+            assert_eq!(local.requests(), 0);
+        }
+    }
 
     // 4. `agent send --from B C`, `agent invoke --from B --agent C / --new-subagent`,
     // and `agent enqueue --agent B` across (None, Some(A), Some(B)):
@@ -917,8 +1000,64 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
     assert_eq!(tui_prompt.agent_id, B);
     assert_eq!(local.requests(), 0);
 
-    // 6. Old/indistinguishable daemon compatibility guard for `agent enqueue`:
-    // rejects BEFORE sending POST `/api/control/agents/{id}/enqueue` (0 write requests!).
+    // Revoke only on the server: the profile still has a stored credential.
+    reqwest::Client::new()
+        .post(format!("{}/api/auth/session/logout", remote.base))
+        .bearer_auth(&credential)
+        .send()
+        .await?
+        .error_for_status()?;
+    let before = remote.prompt_posts.load(Ordering::SeqCst);
+    {
+        let tx = ProfilesConfigTransaction::begin(&profiles_config_path(home.path()))?;
+        let mut doc = tx.load()?;
+        let origin = normalize_profile_origin(&remote.base)?;
+        doc.profiles.insert(
+            "signed-out".into(),
+            ConnectionProfileEntry::new(&origin, None, false)?,
+        );
+        tx.save(&doc)?;
+    }
+    for profile in ["unknown-profile", "signed-out", "remote-paired"] {
+        let out = home
+            .command(
+                Some(A),
+                "operator_instruction",
+                &["--profile", profile, "prompt", "--agent", B, "denied"],
+            )
+            .output()
+            .await?;
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("profile") && !err.contains(&credential));
+        assert_eq!(remote.prompt_posts.load(Ordering::SeqCst), before);
+        assert_eq!(local.requests(), 0);
+    }
+    let out = home
+        .command(
+            Some(A),
+            "runtime_instruction",
+            &[
+                "--profile",
+                "remote",
+                "prompt",
+                "--agent",
+                "missing-agent",
+                "denied",
+            ],
+        )
+        .output()
+        .await?;
+    assert!(!out.status.success());
+    assert_eq!(remote.prompt_posts.load(Ordering::SeqCst), before + 1);
+    assert!(remote
+        .host
+        .runtime_db()
+        .messages()
+        .recent(Some("missing-agent"), 1)?
+        .is_empty());
+
+    // 6. Older daemons cannot retain declared prompt or enqueue provenance.
     for (label, old_version, proto_ver) in [
         ("old-beta", "0.64.0-beta.20261223 (oldsha)", 1u32),
         ("indistinguishable-064", "0.64.0 (0000000)", 1u32),
@@ -927,6 +1066,10 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
     ] {
         let enqueue_posts = Arc::new(AtomicUsize::new(0));
         let posts_ref = Arc::clone(&enqueue_posts);
+        let prompt_posts = Arc::new(AtomicUsize::new(0));
+        let prompt_counter = Arc::clone(&prompt_posts);
+        let status_reads = Arc::new(AtomicUsize::new(0));
+        let status_counter = Arc::clone(&status_reads);
         let ver_str = old_version.to_string();
         let app = Router::new()
             .route(
@@ -954,6 +1097,7 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
             .route(
                 "/api/control/runtime/status",
                 get(move || {
+                    status_counter.fetch_add(1, Ordering::SeqCst);
                     let ver = ver_str.clone();
                     async move {
                         Json(json!({
@@ -969,6 +1113,13 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
                             "control_protocol_version": proto_ver
                         }))
                     }
+                }),
+            )
+            .route(
+                "/api/control/agents/{agent_id}/prompt",
+                post(move || {
+                    prompt_counter.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::BAD_GATEWAY }
                 }),
             )
             .route(
@@ -993,6 +1144,25 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
             &format!("tok-{label}"),
             "t",
         )?;
+        let args = ["--profile", &prof_name, "prompt", "--agent", B, "hi"];
+        let refused = home
+            .command(Some(A), "runtime_instruction", &args)
+            .output()
+            .await?;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("upgrade"));
+        assert_eq!(status_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(prompt_posts.load(Ordering::SeqCst), 0);
+        // Without a declaration an older server is usable. Never retry a
+        // write after a gateway error with an unknown delivery outcome.
+        let uncertain = home
+            .command(None, "operator_instruction", &args)
+            .output()
+            .await?;
+        assert!(!uncertain.status.success());
+        assert!(String::from_utf8_lossy(&uncertain.stderr).contains("uncertain"));
+        assert_eq!(status_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(prompt_posts.load(Ordering::SeqCst), 1);
         let out = home
             .command(
                 None,

@@ -429,7 +429,15 @@ async fn run_runtime_command(
     };
     let remote_client = match remote_profile {
         Some(profile_name) => {
-            Some(holon::profile_cli::build_remote_profile_client(&config, profile_name).await?)
+            let client =
+                holon::profile_cli::build_remote_profile_client(&config, profile_name).await;
+            Some(if matches!(&command, Commands::Prompt { .. }) {
+                client.with_context(|| format!(
+                    "cannot open remote prompt session; check `holon profile check {profile_name}` and renew the profile credentials if needed"
+                ))?
+            } else {
+                client?
+            })
         }
         None => None,
     };
@@ -462,12 +470,29 @@ async fn run_runtime_command(
             handle_daemon_command(config, remote_client, json, command).await
         }
         Commands::Prompt { text, agent } => {
-            let client = make_client(None)?;
+            // The profile authenticates the operator. Only the caller ID travels
+            // as a trace header, never its inherited authority or source bindings.
+            let caller = if remote_client.is_some() {
+                control_caller()?
+            } else {
+                None
+            };
+            let declared = caller.is_some();
+            let client = make_client(caller)?;
+            if declared {
+                holon::remote_cli::verify_remote_prompt_provenance(&client).await?;
+            }
             let agent = resolve_agent_id(&client, agent).await?;
             let response = client
                 .control_prompt(&agent, text)
                 .await
                 .map_err(|error| {
+                    if client.is_remote() && error.downcast_ref::<LocalHttpError>()
+                        .is_some_and(|http| (400..500).contains(&http.status_code)) {
+                        return error.context(format!(
+                            "remote prompt rejected; check the profile credentials, operator permissions and availability of agent `{agent}`"
+                        ));
+                    }
                     annotate_remote_write_ambiguity(
                         &client,
                         "prompt",

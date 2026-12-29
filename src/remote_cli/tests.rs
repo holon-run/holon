@@ -187,7 +187,7 @@ fn remote_static_outputs_remain_local_and_local_only_modes_fail_with_exit_2() {
 }
 
 #[test]
-fn remote_requires_explicit_targets_and_rejects_self_filters_and_agent_prompt() {
+fn remote_requires_explicit_targets_and_rejects_self_filters() {
     let caller_a = caller("peer-a");
 
     // Missing explicit target or `self` selector rejected with exit 2 even when caller A exists.
@@ -366,7 +366,7 @@ fn remote_requires_explicit_targets_and_rejects_self_filters_and_agent_prompt() 
         assert_eq!(clap_err.exit_code(), 2, "for {rejected:?}");
     }
 
-    // Agent context calling remote `prompt --agent peer-b` MUST be rejected with exit 2 and channel guidance.
+    // The shared remote login, not the declared caller, determines prompt admission.
     let prompt_cli = Cli::try_parse_from([
         "holon",
         "--profile",
@@ -377,18 +377,12 @@ fn remote_requires_explicit_targets_and_rejects_self_filters_and_agent_prompt() 
         "hi",
     ])
     .unwrap();
-    let err = validate_cli_profile_matrix_with_caller(
+    validate_cli_profile_matrix_with_caller(
         prompt_cli.profile.as_deref(),
         &prompt_cli.command,
         Some(&caller_a),
     )
-    .expect_err("agent context remote prompt must fail");
-    let clap_err = err.downcast_ref::<clap::Error>().expect("clap exit 2");
-    assert_eq!(clap_err.exit_code(), 2);
-    let msg = err.to_string();
-    assert!(
-        msg.contains("agent send") && msg.contains("agent invoke") && msg.contains("agent enqueue")
-    );
+    .unwrap();
 
     // Operator (no caller) remote `prompt --agent peer-b` succeeds validation.
     validate_cli_profile_matrix_with_caller(
@@ -592,6 +586,37 @@ fn sanitize_remote_invocation_context_strips_local_bindings_only() {
     assert!(sanitized.source_turn_id.is_none());
     assert!(sanitized.source_work_item_id.is_none());
     assert!(sanitized.source_activation_id.is_none());
+}
+
+#[test]
+fn prompt_provenance_requires_a_matching_git_build_or_stable_baseline() {
+    let client = "0.65.0 (abc1234)";
+    for version in [client, "0.66.0", "v0.66.1 (abcdef1)", "1.0.0"] {
+        assert!(
+            super::supports_prompt_provenance(version, client),
+            "{version}"
+        );
+    }
+    for version in [
+        "",
+        "0.65.0",
+        "0.65.9",
+        "0.65.0 (badsha)",
+        "0.65.0-beta.20261229",
+        "0.65.0-nightly",
+        "0.66.0-beta.1",
+        "0.66.0 unknown",
+        "1.0",
+    ] {
+        assert!(
+            !super::supports_prompt_provenance(version, version),
+            "{version}"
+        );
+    }
+    assert!(!super::supports_prompt_provenance(
+        "0.65.0 (1234567)",
+        client
+    ));
 }
 
 #[test]

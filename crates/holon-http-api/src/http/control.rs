@@ -2969,8 +2969,10 @@ pub async fn control_prompt(
     headers: HeaderMap,
     ApiJson(request): ApiJson<ControlPromptRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
     let actor = control_actor(&headers, &state).map_err(authentication_error_response)?;
+    let declared_caller = declared_control_caller(&headers)?;
     let runtime = state
         .host
         .get_agent_for_operator_prompt(&agent_id)
@@ -3048,6 +3050,7 @@ pub async fn control_prompt(
         client_request_id.clone(),
         caption_utf8_bytes,
         materialized_attachments,
+        (operator_principal(admission), declared_caller),
     );
     let prepared = match preparation {
         Ok(prepared) => prepared,

@@ -150,6 +150,23 @@ Phase 1 and Phase 2 cover:
 Agent lifecycle, model override, destructive workspace control, and unrestricted
 recursive `holon run`/`holon prompt` remain outside this scope.
 
+## Explicit remote profiles (#6050)
+
+With a non-local profile, `prompt --agent B` is a new, independently
+authenticated control request using the [shared remote login](remote-tui-access.md#shared-remote-login-6050).
+Caller A, caller B and an undeclared client have the same remote admission
+checks. As in the [peer control plane](agent-control-plane-model.md#peer-control-plane-access),
+declaring an ID grants no permissions. Only the ID is traced, not inherited
+authority or local source bindings. No declaration implies no known caller,
+not a human operator at the keyboard.
+
+This does not reclassify events, runtime instructions, or agent messages.
+It neither changes [operator transport ingress](remote-operator-transport-and-delivery.md)
+nor permits selecting operator authority via a message field. Use explicit
+remote `--from` for `agent send` or `agent invoke`; the CLI never substitutes
+one channel for another. Omitted profiles and `--profile local` retain local
+caller and sender rules.
+
 ## Local self-operation and non-interactive confirmation (#5470)
 
 Local maintenance and credential commands follow the same caller-independent
