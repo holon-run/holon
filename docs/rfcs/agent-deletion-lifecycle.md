@@ -1159,7 +1159,7 @@ operator-admitted `DeleteAgentData` job.
 
 See [subagent residency and reclamation](./subagent-residency-and-reclamation.md).
 
-## Finishing a stalled cleanup for a sealed ID (#6007, #6024, #6047)
+## Finishing a stalled cleanup for a sealed ID (#6007, #6024, #6047, #6083)
 
 `holon agent deletion-repair <id> --json` (`GET
 /api/control/agents/{agent_id}/deletion/repair`, or `POST` the same endpoint
@@ -1181,29 +1181,49 @@ reports `safe_to_repair=true` and `safe_to_delete=false` only when:
   the job writes the fresh `completed_at` and clears `required_input`.
 - There is no runtime, live execution, outstanding delivery, open supervision,
   unsettled handoff or other live resource. Ownership and cascade checks pass.
-- **Sealed-ID lifecycle audit retention exception (#6047)**: the remaining
-  private state contains only derived sealed projections below and/or
-  target-scoped (`audit_events.agent_id = <agent_id>`) lifecycle audit rows
-  whose `kind` is `deletion_quiesce` or `agent_recreated` across incarnations
-  (including legacy rows whose payload lacks `incarnation` or `deletion_id`).
-  No payload parsing, time-window inference, per-row attribution to the current
-  job, or row-by-row host re-homing is performed for those two kinds: they are
-  deleted directly by exact `(agent_id, kind)` match as part of the sealed ID's
-  single private store. Any other target-scoped `audit_events` `kind` (or any
-  other private history table residue, including retained briefs or messages)
-  blocks this action (`private_history_residue:audit_events` /
-  `manual_intervention`) with no confirmation token and zero partial cleanup.
-  Ordinary deletion (`Finalize`), other repair actions, host-scoped
-  (`agent_id IS NULL`) audits, and other agents' `audit_events` rows are never
-  changed or touched by this exception.
+- **Sealed-ID lifecycle audit and passive canonical state/policy retention
+  exception (#6047, #6083)**: the remaining private state contains only:
+  1. derived sealed projections below,
+  2. target-scoped (`audit_events.agent_id = <agent_id>`) lifecycle audit rows
+     whose `kind` is `deletion_quiesce` or `agent_recreated` across incarnations
+     (including legacy rows whose payload lacks `incarnation` or `deletion_id`),
+     and/or
+  3. the 8 passive canonical state/policy tables across revisions and
+     incarnations: `agent_states` (strictly verified as passive `Stopped` in
+     both column and decoded JSON payload, with no active run/turn/work/binding,
+     sleep, wake hint, worktree session, or unarchived `GitWorktreeRoot`),
+     `agent_bootstraps`, `agent_capability_policy_rules`,
+     `agent_capability_policy_records`, `agent_message_policy_rules`,
+     `agent_message_policy_records`, `agent_durability_records`, and
+     `agent_lifecycle_attachment_records`.
+  Active, conflicting, or undecodable `agent_states` rows, any other
+  target-scoped `audit_events` `kind`, or any conversational/business private
+  table residue (`messages`, `turn_records`, `conversation_input_assignments`,
+  `tasks`, `queue_entries`, etc.) blocks this action (`manual_intervention`,
+  enumerating all remaining non-sealed `private_history_residue:<table>`
+  blockers via indexed checks before scanning unindexed recovery/command tables)
+  with no confirmation token and zero partial cleanup; conversational tombstones
+  use `holon agent delete <id> --force --no-archive`. Ordinary deletion
+  (`Finalize`), other repair actions, host-scoped (`agent_id IS NULL`) audits,
+  and other agents' rows are never changed or touched by this exception.
+- **Transaction-level `agent_states` write fence (#6083)**: `upsert_agent_state_at_tx`
+  rejects all writes once private-history purge has started or completed for the
+  identity's current incarnation, rejects inserting any new `agent_states` row
+  while the identity is `Deleted`, and rejects updating an unpurged legacy
+  `agent_states` row on a `Deleted` identity outside passive settlement by an
+  active (`pending` / `running`) deletion job. Projection recovery and offline
+  turn-settlement repair likewise require an `Active` identity (and matching
+  incarnation), preventing post-deletion backfills and stale-incarnation
+  overwrites after same-ID reincarnation.
 
 As with normal deletion, **one ID owns one private store**. This action clears
-all its local projections and the two allowed target-scoped lifecycle audit
-kinds across observers and generations, including imported rows. It does not
-infer a row's generation from its epoch, age, or surviving history. Once
-committed, deleted `deletion_quiesce` and `agent_recreated` raw payloads are
-permanently unrecoverable (rolling back code cannot restore erased rows), and
-it cannot retract notifications sent outside the runtime.
+all its local projections, the two allowed target-scoped lifecycle audit kinds,
+and the 8 passive canonical state/policy tables across observers and
+generations, including imported rows. It does not infer a row's generation from
+its epoch, age, or surviving history. Once committed, deleted lifecycle audit
+and canonical state/policy raw payloads are permanently unrecoverable (rolling
+back code cannot restore erased rows), and it cannot retract notifications sent
+outside the runtime.
 `diagnostic.sealed_id_cleanup` describes the exact scope by count and surfaces
 explicit irreversibility during dry-run preview:
 
@@ -1218,8 +1238,18 @@ explicit irreversibility during dry-run preview:
 | `agent_recreated_audits` | `audit_events` where `agent_id = <id>` and `kind = 'agent_recreated'` |
 | `irreversible_audit_erasure` | `true` when `deletion_quiesce_audits + agent_recreated_audits > 0` |
 | `audit_erasure_notice` | Explicit warning (when `irreversible_audit_erasure = true`) that those target-scoped audit rows will be permanently deleted without payload archival and only the host-scoped summary will be retained |
+| `agent_states` | Passive stopped `agent_states` rows for `agent_id` |
+| `agent_bootstraps` | `agent_bootstraps.agent_id` |
+| `agent_capability_policy_rules` | `agent_capability_policy_rules.agent_id` across revisions |
+| `agent_capability_policy_records` | `agent_capability_policy_records.agent_id` across revisions |
+| `agent_message_policy_rules` | `agent_message_policy_rules.agent_id` across revisions |
+| `agent_message_policy_records` | `agent_message_policy_records.agent_id` across revisions |
+| `agent_durability_records` | `agent_durability_records.agent_id` across revisions |
+| `agent_lifecycle_attachment_records` | `agent_lifecycle_attachment_records.agent_id` across revisions |
+| `irreversible_state_and_policy_erasure` | `true` when any of the 8 passive canonical state/policy tables has `> 0` rows |
+| `state_and_policy_erasure_notice` | Explicit warning (when `irreversible_state_and_policy_erasure = true`) that those state/policy rows will be permanently deleted without payload archival and only the host-scoped summary will be retained |
 
-Review the counts and irreversibility notice before explicit `--apply` (`POST
+Review the counts and irreversibility notices before explicit `--apply` (`POST
 /api/control/agents/{agent_id}/deletion/repair` with `apply=true`, or batch
 `holon agent deletion-repair --all-stopped --apply --confirmation-token <token>`).
 Supply the returned `expected_incarnation`, `deletion_id`, `observed_phase`,
@@ -1228,25 +1258,26 @@ Supply the returned `expected_incarnation`, `deletion_id`, `observed_phase`,
 action-specific `deleted_cleanup_repair:` token binds the target ID,
 incarnation, original job, tombstone, resource and proof assessment, and the
 complete typed row snapshot (including SQLite row identity and all columns of
-both lifecycle audit kinds, projections, and cascades—never counts alone, so a
-same-count row swap after preview invalidates the token). It does not confer
-authority or expire by time. On any drift, inspect again. A blocked diagnostic
-provides reasons, not a token.
+both lifecycle audit kinds, all 8 passive state/policy tables, projections, and
+cascades—never counts alone, so a same-count row swap after preview invalidates
+the token). It does not confer authority or expire by time. On any drift,
+inspect again. A blocked diagnostic provides reasons, not a token.
 
 Apply takes the lifecycle locks and rechecks every gate and the complete purge
-set inside one write transaction. It checks settlement, purges the two
-confirmed target-scoped lifecycle audit kinds and confirmed projections, runs
-the full unmodified private-history empty check, records `CleanupProof`,
-finalizes the original job, and retains only the sanitized host-scoped cleanup
-summary (`agent_deletion_repair` with `agent_id IS NULL`: operator, job,
-incarnation, sealed-ID scope, counts, digest and result—never purged raw
-payloads or the confirmation token). Verification or audit failure rolls back
-the entire transaction with zero partial cleanup. No Index/Home replay,
-identity restoration or automatic recreation occurs. A verified identical retry
-returns the completed result without another purge or audit. The `Deleted`
-tombstone remains until a separate ordinary create passes the unchanged
-recreation gate; a stale request or old confirmation token cannot act on the
-new incarnation.
+set inside one write transaction. It checks settlement and known FK cascades,
+purges the two confirmed target-scoped lifecycle audit kinds, the 8 confirmed
+passive state/policy tables in dependency order (`*_rules` before `*_records`),
+and confirmed projections, runs the full unmodified private-history empty check,
+records `CleanupProof`, finalizes the original job, and retains only the
+sanitized host-scoped cleanup summary (`agent_deletion_repair` with `agent_id IS
+NULL`: operator, job, incarnation, sealed-ID scope, counts, digest and
+result—never purged raw payloads or the confirmation token). Verification or
+audit failure rolls back the entire transaction with zero partial cleanup. No
+Index/Home replay, identity restoration or automatic recreation occurs. A
+verified identical retry returns the completed result without another purge or
+audit. The `Deleted` tombstone remains until a separate ordinary create passes
+the unchanged recreation gate; a stale request or old confirmation token cannot
+act on the new incarnation.
 
 ## Convergent Post-Admission Deletion, Full-State Force Takeover, and Batch Repair (#6026)
 
@@ -1254,29 +1285,39 @@ To prevent admitted deletions from stalling indefinitely without introducing a
 new bad-debt job status or schema migration, the deletion engine and
 control-plane escape hatches enforce convergent post-admission semantics:
 
-1. **Bidirectional peer `message-wait` receipt convergence (#6026)**:
-   two-scope `input_mutation_receipts` created by peer `AgentMessageWait`
-   admission (`route = transition`) bind both caller and target scopes. When
-   the caller is deleted while the target remains alive, `Index` verifies the
-   immutable checksum-protected receipt and delivery correlation, purges the
-   caller's private rows, and retains the shared receipt for the living target
-   (including across caller same-ID reincarnation); when the target is later
-   deleted, the shared receipt is purged cleanly. Open parent-supervised waits
-   still fail closed if a parent attempts to purge before closing child
+1. **Bidirectional `message-wait` receipt convergence (accepted and rejected, #6026)**:
+   two-scope `input_mutation_receipts` created by `AgentMessageWait` admission
+   (`route = transition`) bind both caller and target scopes. For accepted
+   peer deliveries, caller-first deletion preserves the shared receipt for the
+   living target and target deletion purges it cleanly. For rejected admissions
+   (such as `agent_stopped` or `message_not_authorized`, where zero message was
+   queued and neither scope installed task/queue mutations), both target-first
+   deletion (while the caller remains `Active`) and caller-first deletion verify
+   the checksum-protected receipt, rejected delivery record, and unbound
+   terminal caller wait task before converging cleanly. Open parent-supervised
+   waits still fail closed if a parent attempts to purge before closing child
    supervision.
-2. **`Finalize` derived-table straggler sweep & clean missing-proof minting**:
-   write paths for `agent_brief_read_cursors`, `operator_notifications`, and
-   `provider_recovery_episodes` enforce `Deleting`/`Deleted` identity fences.
-   During `Finalize` (and `finish_deleted_cleanup` on `Deleted` tombstones,
-   including legacy 0-row missing-proof tombstones and `Delete`-mode
-   tombstones), the runtime sweeps derived non-exportable stragglers
+2. **Host-scoped `deletion_quiesce`, post-purge control-plane audit migration, and `Finalize` straggler sweep**:
+   `deletion_phase_quiesce` emits `deletion_quiesce` to host scope (`agent_id =
+   NULL`), and write paths for `agent_brief_read_cursors`,
+   `operator_notifications`, `provider_recovery_episodes`, and `agent_states`
+   enforce `Deleting`/`Deleted` identity fences. For jobs that already hold a
+   same-incarnation completed purge proof (`purged = true`), pre-#5855
+   target-scoped `agent_deletion_repair` rows and pre-#5939 target-scoped
+   control-plane connector audits (`connector_binding_write`, correlated
+   `connector_write_outcome`, and `connector_sync`) are validated against target
+   provenance and losslessly re-homed to host scope (`agent_id = NULL`), while
+   regressed `Fence`/`Quiesce` jobs across all deletion modes fast-forward
+   directly to `Index`. During `Finalize` (and `finish_deleted_cleanup` on
+   `Deleted` tombstones), the runtime sweeps derived non-exportable stragglers
    (`SEALED_PROJECTIONS`, `provider_queue_parking`,
    `provider_recovery_requests`, `provider_recovery_episodes`, and
    `PURGE_ONLY_TABLES`; explicit `finish_deleted_cleanup` additionally deletes
-   confirmed target-scoped `deletion_quiesce` and `agent_recreated` audit rows
-   per #6047, whereas ordinary `Finalize` never erases audit rows) and mints a
-   verified `CleanupProof` once all exportable private history tables are
-   provably empty.
+   confirmed target-scoped `deletion_quiesce`/`agent_recreated` audit rows per
+   #6047 and the 8 confirmed passive state/policy tables per #6083, whereas
+   ordinary `Finalize` never erases audit or canonical state/policy rows) and
+   mints a verified `CleanupProof` once all exportable private history tables
+   are provably empty.
 3. **Full-state `--force` takeover & `agents_quarantine` reincarnation safety**:
    `holon agent delete <id> --force` accepts any non-default target even when
    `canonical_relations` are missing/unresolved, validates target eligibility,
@@ -1301,11 +1342,12 @@ control-plane escape hatches enforce convergent post-admission semantics:
    `<data_dir>/agents_quarantine/<agent>-inc<n>-<ts>` with host audit
    `agent_home_quarantined_for_reincarnation` before bootstrapping the new
    incarnation.
-4. **Single-source `Index` repair preflight & short-transaction batch CLI**:
-   `inspect_deletion_repair` runs the same `check_index_pre_purge_readiness_tx`
-   checks as `Index` private-history purge, preventing false
-   `safe_to_repair = true` previews when DB-resident `Index` ownership is still
-   blocked. `holon agent deletion-repair --all-stopped [--reason-filter <substr>]`
+4. **Symmetric `Archive`/`Index` repair preflight & short-transaction batch CLI**:
+   `inspect_deletion_repair` runs `check_index_pre_purge_readiness_tx` across
+   all post-handoff `!purged` jobs (`Workspace` after handoff, `Archive`, and
+   `Index`), preventing false `safe_to_repair = true` previews when DB-resident
+   `Archive` export or `Index` purge ownership is still blocked.
+   `holon agent deletion-repair --all-stopped [--reason-filter <substr>]`
    inspects all stopped deletion jobs (`needs_attention` and `quarantined`),
    mints a snapshot-bound `batch_deletion_repair:<count>:<sha256>` token, and
    with `--apply --confirmation-token <token>` applies each eligible repair in

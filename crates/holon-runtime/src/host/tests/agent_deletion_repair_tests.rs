@@ -3415,6 +3415,15 @@ async fn deleted_cleanup_repair_scopes_projection_snapshot_and_cascades() {
             "deletion_quiesce_audits": 0,
             "agent_recreated_audits": 0,
             "irreversible_audit_erasure": false,
+            "agent_states": 0,
+            "agent_bootstraps": 0,
+            "agent_capability_policy_rules": 0,
+            "agent_capability_policy_records": 0,
+            "agent_message_policy_rules": 0,
+            "agent_message_policy_records": 0,
+            "agent_durability_records": 0,
+            "agent_lifecycle_attachment_records": 0,
+            "irreversible_state_and_policy_erasure": false,
         })
     );
     assert!(!wire.to_string().contains("private-text"));
@@ -4793,5 +4802,903 @@ async fn deleted_cleanup_repair_rejects_same_count_audit_row_swap_and_rolls_back
                 .status,
             AgentDeletionStatus::NeedsAttention
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #6083: Sealed-ID `finish_deleted_cleanup` clears the 8 passive canonical
+// state/policy tables across incarnations under full row-set confirmation,
+// passive `agent_states` validation, fast-fail indexed non-sealed table
+// enumeration, and late `agent_states` write fencing.
+// ---------------------------------------------------------------------------
+
+fn seed_isomorphic_6083_server_ops_fixture(
+    host: &RuntimeHost,
+    agent_id: &str,
+    deletion_id: &str,
+) -> IsomorphicSealedAuditFixture {
+    let fx = seed_isomorphic_sealed_lifecycle_audit_fixture(host, agent_id, deletion_id);
+    let data_dir = host.config().data_dir.clone();
+    let mut passive_state = crate::types::AgentState::new(agent_id);
+    passive_state.status = crate::types::AgentStatus::Stopped;
+    passive_state.attached_workspaces = vec![crate::types::agent_home_workspace_id(agent_id)];
+    passive_state.active_workspace_entry = Some(
+        crate::runtime::workspace::canonical_agent_home_active_entry(
+            &data_dir,
+            agent_id,
+            crate::system::WorkspaceAccessMode::ExclusiveWrite,
+        )
+        .unwrap(),
+    );
+    let active_ws_id = passive_state
+        .active_workspace_entry
+        .as_ref()
+        .unwrap()
+        .workspace_id
+        .clone();
+    let state_json = serde_json::to_string(&passive_state).unwrap();
+    let bootstrap = AgentBootstrapRecord::legacy_ready(agent_id);
+    let bootstrap_json = serde_json::to_string(&bootstrap).unwrap();
+
+    host.runtime_db()
+        .transaction(|tx| {
+            // 1 passive stopped agent_states row (timestamp after deleted_at, matching #6083).
+            tx.execute(
+                "INSERT INTO agent_states
+                   (agent_id, status, turn_index, current_run_id, current_work_item_id,
+                    active_workspace_id, updated_at, payload_json, control_revision)
+                 VALUES (?1, 'stopped', 0, NULL, NULL, ?2, '2026-11-06T00:18:27.545Z', ?3, 1)",
+                rusqlite::params![agent_id, active_ws_id, state_json],
+            )?;
+            // 1 agent_bootstraps row.
+            tx.execute(
+                "INSERT INTO agent_bootstraps
+                   (agent_id, status, revision, created_at, updated_at, payload_json)
+                 VALUES (?1, 'ready', 0, '2026-10-22T04:00:00.000Z', '2026-10-22T04:00:00.000Z', ?2)",
+                rusqlite::params![agent_id, bootstrap_json],
+            )?;
+            // 2 capability policy records (rev 0 & 3) + 12 rules (6 per revision).
+            let cap_families = [
+                crate::types::AgentCapabilityFamily::CoreAgent,
+                crate::types::AgentCapabilityFamily::LocalEnvironment,
+                crate::types::AgentCapabilityFamily::Web,
+                crate::types::AgentCapabilityFamily::AgentCreation,
+                crate::types::AgentCapabilityFamily::AuthorityExpanding,
+                crate::types::AgentCapabilityFamily::ExternalTrigger,
+            ];
+            let created_at = chrono::DateTime::parse_from_rfc3339("2026-10-22T04:00:00.000Z")
+                .unwrap()
+                .with_timezone(&Utc);
+            for rev in [0_u64, 3_u64] {
+                let cap_rules: Vec<crate::types::AgentCapabilityPolicyRule> = cap_families
+                    .iter()
+                    .map(|&family| crate::types::AgentCapabilityPolicyRule {
+                        family,
+                        effect: crate::types::AgentPolicyEffect::Allow,
+                    })
+                    .collect();
+                let cap_record = crate::types::AgentCapabilityPolicyRecord {
+                    agent_id: agent_id.to_owned(),
+                    revision: rev,
+                    rules: cap_rules,
+                    created_at,
+                };
+                tx.execute(
+                    "INSERT INTO agent_capability_policy_records
+                       (agent_id, revision, created_at, payload_json)
+                     VALUES (?1, ?2, '2026-10-22T04:00:00.000Z', ?3)",
+                    rusqlite::params![
+                        agent_id,
+                        rev as i64,
+                        serde_json::to_string(&cap_record)?
+                    ],
+                )?;
+                for (idx, family_str) in [
+                    "core_agent",
+                    "local_environment",
+                    "web",
+                    "agent_creation",
+                    "authority_expanding",
+                    "external_trigger",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    tx.execute(
+                        "INSERT INTO agent_capability_policy_rules
+                           (agent_id, revision, rule_index, capability_family, effect)
+                         VALUES (?1, ?2, ?3, ?4, 'allow')",
+                        rusqlite::params![agent_id, rev as i64, idx as i64, family_str],
+                    )?;
+                }
+                // 2 message policy records (rev 0 & 3) + 4 rules (2 per revision).
+                let msg_rules = vec![
+                    crate::types::AgentMessagePolicyRule {
+                        principal_kind: crate::types::AgentMessagePrincipalKind::Operator,
+                        principal_id: Some("SECRET_PRINCIPAL_6083".into()),
+                        route: Some("prompt".into()),
+                        effect: crate::types::AgentPolicyEffect::Allow,
+                    },
+                    crate::types::AgentMessagePolicyRule {
+                        principal_kind: crate::types::AgentMessagePrincipalKind::PeerAgent,
+                        principal_id: Some("SECRET_PEER_6083".into()),
+                        route: Some("agent_invocation".into()),
+                        effect: crate::types::AgentPolicyEffect::Allow,
+                    },
+                ];
+                let msg_record = crate::types::AgentMessagePolicyRecord {
+                    agent_id: agent_id.to_owned(),
+                    revision: rev,
+                    default_effect: crate::types::AgentPolicyEffect::Deny,
+                    rules: msg_rules,
+                    created_at,
+                };
+                tx.execute(
+                    "INSERT INTO agent_message_policy_records
+                       (agent_id, revision, default_effect, created_at, payload_json)
+                     VALUES (?1, ?2, 'deny', '2026-10-22T04:00:00.000Z', ?3)",
+                    rusqlite::params![
+                        agent_id,
+                        rev as i64,
+                        serde_json::to_string(&msg_record)?
+                    ],
+                )?;
+                for (idx, (p_kind, p_id, route)) in [
+                    ("operator", "SECRET_PRINCIPAL_6083", "prompt"),
+                    ("peer_agent", "SECRET_PEER_6083", "agent_invocation"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    tx.execute(
+                        "INSERT INTO agent_message_policy_rules
+                           (agent_id, revision, rule_index, principal_kind, principal_id, route, effect)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'allow')",
+                        rusqlite::params![agent_id, rev as i64, idx as i64, p_kind, p_id, route],
+                    )?;
+                }
+                // 2 durability records (rev 0 & 3).
+                let dur_record = crate::types::AgentDurabilityRecord {
+                    agent_id: agent_id.to_owned(),
+                    durability: crate::types::AgentCanonicalDurability::Persistent,
+                    revision: rev,
+                    created_at,
+                };
+                tx.execute(
+                    "INSERT INTO agent_durability_records
+                       (agent_id, revision, durability, created_at, payload_json)
+                     VALUES (?1, ?2, 'persistent', '2026-10-22T04:00:00.000Z', ?3)",
+                    rusqlite::params![
+                        agent_id,
+                        rev as i64,
+                        serde_json::to_string(&dur_record)?
+                    ],
+                )?;
+                // 2 lifecycle attachment records (rev 0 & 3).
+                let att_record = crate::types::AgentLifecycleAttachmentRecord {
+                    agent_id: agent_id.to_owned(),
+                    attachment: crate::types::AgentLifecycleAttachment::Independent,
+                    revision: rev,
+                    created_at,
+                };
+                tx.execute(
+                    "INSERT INTO agent_lifecycle_attachment_records
+                       (agent_id, revision, attachment, created_at, payload_json)
+                     VALUES (?1, ?2, 'independent', '2026-10-22T04:00:00.000Z', ?3)",
+                    rusqlite::params![
+                        agent_id,
+                        rev as i64,
+                        serde_json::to_string(&att_record)?
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    fx
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_purges_passive_state_and_policy_tables_and_allows_recreate() {
+    let (_home, host) = test_host();
+    let agent = "server-ops";
+    let other = "other-agent-6083";
+    seed_isomorphic_6083_server_ops_fixture(&host, agent, "agentdel_085543b698c9c7d");
+
+    // Seed an active peer with its own state/bootstrap/policy rows that must stay intact.
+    let other_identity = AgentIdentityRecord::new(
+        other,
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(
+            &other_identity,
+            &crate::runtime_db::agent_relations::independent_creation_records(
+                &other_identity,
+                None,
+                crate::types::AgentCanonicalDurability::Persistent,
+            ),
+        )
+        .unwrap();
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&crate::types::AgentState::new(other))
+        .unwrap();
+    host.runtime_db()
+        .agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(other))
+        .unwrap();
+
+    let inspect = host
+        .inspect_deletion_repair(agent)
+        .await
+        .expect("#6083 server-ops fixture must produce diagnostic");
+    assert!(inspect.dry_run && !inspect.applied && inspect.audit_id.is_none());
+    assert!(
+        inspect.diagnostic.safe_to_repair,
+        "blockers={:?}",
+        inspect.diagnostic.blockers
+    );
+    assert!(!inspect.diagnostic.safe_to_delete);
+    assert_eq!(
+        inspect.diagnostic.next_action,
+        AgentDeletionRepairNextAction::FinishDeletedCleanup
+    );
+    let counts = inspect
+        .diagnostic
+        .sealed_id_cleanup
+        .as_ref()
+        .expect("sealed_id_cleanup");
+    assert_eq!(counts.read_cursors, 1);
+    assert_eq!(counts.deletion_quiesce_audits, 2);
+    assert_eq!(counts.agent_recreated_audits, 1);
+    assert_eq!(counts.agent_states, 1);
+    assert_eq!(counts.agent_bootstraps, 1);
+    assert_eq!(counts.agent_capability_policy_rules, 12);
+    assert_eq!(counts.agent_capability_policy_records, 2);
+    assert_eq!(counts.agent_message_policy_rules, 4);
+    assert_eq!(counts.agent_message_policy_records, 2);
+    assert_eq!(counts.agent_durability_records, 2);
+    assert_eq!(counts.agent_lifecycle_attachment_records, 2);
+    assert!(counts.irreversible_audit_erasure);
+    assert!(counts.irreversible_state_and_policy_erasure);
+    assert!(counts
+        .state_and_policy_erasure_notice
+        .as_deref()
+        .is_some_and(|s| s.contains("permanently deleted") && s.contains("cannot be recovered")));
+
+    let preview_serialized = serde_json::to_string(&inspect).unwrap();
+    for secret in ["SECRET_PRINCIPAL_6083", "SECRET_PEER_6083"] {
+        assert!(
+            !preview_serialized.contains(secret),
+            "preview leaked {secret}"
+        );
+    }
+
+    let req = repair_request_from(&inspect, true);
+    let applied = host
+        .apply_deletion_repair(agent, "operator", &req)
+        .await
+        .expect("confirmed #6083 apply must succeed");
+    assert!(applied.applied && !applied.dry_run && !applied.idempotent);
+    let applied_serialized = serde_json::to_string(&applied).unwrap();
+    for secret in ["SECRET_PRINCIPAL_6083", "SECRET_PEER_6083"] {
+        assert!(
+            !applied_serialized.contains(secret),
+            "apply response leaked {secret}"
+        );
+    }
+
+    // All 8 state/policy tables + cursors + target audits are strictly 0 rows;
+    // peer rows and host audits remain untouched; only 1 sanitized host summary added.
+    let conn = host.runtime_db().connection().unwrap();
+    for table in [
+        "agent_states",
+        "agent_bootstraps",
+        "agent_capability_policy_rules",
+        "agent_capability_policy_records",
+        "agent_message_policy_rules",
+        "agent_message_policy_records",
+        "agent_durability_records",
+        "agent_lifecycle_attachment_records",
+        "agent_brief_read_cursors",
+        "audit_events",
+    ] {
+        let remaining: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE agent_id = ?1"),
+                [agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "{table} must be 0 rows after apply");
+    }
+    assert!(host
+        .runtime_db()
+        .agent_states()
+        .latest(other)
+        .unwrap()
+        .is_some());
+    let other_bootstraps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_bootstraps WHERE agent_id = ?1",
+            [other],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(other_bootstraps, 1);
+    assert_eq!(repair_audit_count(&host, agent), 1);
+
+    let completed_job = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed_job.status, AgentDeletionStatus::Completed);
+    assert_eq!(
+        host.agent_identity_record(agent).unwrap().unwrap().status,
+        AgentRegistryStatus::Deleted
+    );
+
+    // Idempotent replay adds zero extra audit rows.
+    let replay = host
+        .apply_deletion_repair(agent, "operator", &req)
+        .await
+        .expect("idempotent replay must succeed");
+    assert!(replay.applied && replay.idempotent);
+    assert_eq!(repair_audit_count(&host, agent), 1);
+
+    // Same-name `create` now succeeds as incarnation 3!
+    let recreated = host
+        .create_public_named_agent(agent, None, None, None)
+        .await
+        .expect("same-name create after #6083 finish_deleted_cleanup must succeed");
+    assert_eq!(recreated.identity.incarnation, 3);
+    assert_eq!(recreated.identity.status, AgentRegistryStatus::Active);
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_rejects_active_state_row_swap_and_mixed_history_with_zero_partial_writes(
+) {
+    // 1. Conflicting/non-passive `agent_states` (even when status column says 'stopped')
+    //    must reject without issuing a confirmation token or deleting any rows.
+    for (case, mutate_sql) in [
+        (
+            "column_stopped_payload_running",
+            "UPDATE agent_states SET payload_json = json_set(payload_json, '$.status', 'awake_running') WHERE agent_id = 'active-state-6083'",
+        ),
+        (
+            "active_run_id",
+            "UPDATE agent_states SET payload_json = json_set(payload_json, '$.current_run_id', 'run-live') WHERE agent_id = 'active-state-6083'",
+        ),
+        (
+            "sleeping_until",
+            "UPDATE agent_states SET payload_json = json_set(payload_json, '$.sleeping_until', '2099-01-01T00:00:00Z') WHERE agent_id = 'active-state-6083'",
+        ),
+        (
+            "corrupt_payload",
+            "UPDATE agent_states SET payload_json = '{not-valid-json' WHERE agent_id = 'active-state-6083'",
+        ),
+    ] {
+        let (_home, host) = test_host();
+        let agent = "active-state-6083";
+        seed_isomorphic_6083_server_ops_fixture(&host, agent, "del-active-state-6083");
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute(mutate_sql, [])
+            .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(
+            !inspect.diagnostic.safe_to_repair,
+            "case={case} must not be safe_to_repair"
+        );
+        assert!(inspect.diagnostic.confirmation_token.is_none());
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == "deleted_cleanup_unsettled_agent_state"),
+            "case={case} blockers={:?}",
+            inspect.diagnostic.blockers
+        );
+        let req = repair_request_from(&inspect, true);
+        assert!(host
+            .apply_deletion_repair(agent, "operator", &req)
+            .await
+            .is_err());
+        let cap_rules_still: i64 = host
+            .runtime_db()
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_capability_policy_rules WHERE agent_id = ?1",
+                [agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cap_rules_still, 12, "case={case} must leave 0 partial writes");
+    }
+
+    // 2. Same-count replacement of a policy rule row after preview invalidates token.
+    {
+        let (_home, host) = test_host();
+        let agent = "swap-policy-6083";
+        seed_isomorphic_6083_server_ops_fixture(&host, agent, "del-swap-policy-6083");
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(inspect.diagnostic.safe_to_repair);
+        let stale_req = repair_request_from(&inspect, true);
+
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE agent_capability_policy_rules
+                 SET effect = 'deny'
+                 WHERE agent_id = ?1 AND revision = 3 AND rule_index = 5",
+                [agent],
+            )
+            .unwrap();
+        let err = host
+            .apply_deletion_repair(agent, "operator", &stale_req)
+            .await
+            .expect_err("same-count policy rule mutation must invalidate token");
+        assert!(matches!(err, PublicAgentError::StaleRepairEvidence { .. }));
+        let still_12: i64 = host
+            .runtime_db()
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_capability_policy_rules WHERE agent_id = ?1",
+                [agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_12, 12);
+    }
+
+    // 3. Mixed non-sealed residue (`messages` + `conversation_input_assignments` +
+    //    disallowed `audit_events`) lists ALL hit blocking tables in one preview
+    //    and fast-fails before scanning `provider_recovery_episodes` / `dispatch_memory_auto_commands`.
+    {
+        let (_home, host) = test_host();
+        let agent = "mixed-fast-fail-6083";
+        seed_isomorphic_6083_server_ops_fixture(&host, agent, "del-mixed-6083");
+        host.runtime_db()
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO messages
+                       (evidence_id, agent_id, created_at, kind, preview, payload_json)
+                     VALUES ('msg-6083', ?1, '2026-10-22T04:00:00Z', 'user_input',
+                             'CONVERSATION_SECRET_6083', json_object('agent_id', ?1))",
+                    [agent],
+                )?;
+                tx.execute(
+                    "INSERT INTO conversation_input_assignments
+                       (message_id, agent_id, turn_id, revision, assigned_at)
+                     VALUES ('msg-6083', ?1, 'turn-1', 1, '2026-10-22T04:00:00Z')",
+                    [agent],
+                )?;
+                tx.execute(
+                    "INSERT INTO audit_events
+                       (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                     VALUES ('evt_turn_done', 99, ?1, 'turn_completed', '2026-10-22T04:00:00Z', '{}')",
+                    [agent],
+                )?;
+                // Rename `provider_recovery_episodes` temporarily to prove fast-fail
+                // never touches unindexed recovery/auto-command scans when indexed
+                // private tables already block `finish_deleted_cleanup`.
+                tx.execute_batch(
+                    "ALTER TABLE provider_recovery_episodes RENAME TO provider_recovery_episodes_must_not_scan;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(!inspect.diagnostic.safe_to_repair);
+        assert!(inspect.diagnostic.confirmation_token.is_none());
+        for expected_blocker in [
+            "private_history_residue:messages",
+            "private_history_residue:conversation_input_assignments",
+            "private_history_residue:audit_events",
+        ] {
+            assert!(
+                inspect
+                    .diagnostic
+                    .blockers
+                    .iter()
+                    .any(|b| b == expected_blocker),
+                "missing {expected_blocker} in {:?}",
+                inspect.diagnostic.blockers
+            );
+        }
+        assert!(!serde_json::to_string(&inspect)
+            .unwrap()
+            .contains("CONVERSATION_SECRET_6083"));
+    }
+}
+
+#[tokio::test]
+async fn agent_state_writes_fenced_after_deleted_and_across_reincarnation() {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let agent = "fenced-state-6083";
+
+    seed_isomorphic_6083_server_ops_fixture(&host, agent, "del-fence-6083");
+
+    // 1. Even while a legacy `agent_states` row still exists on a `Deleted`
+    //    tombstone with a stopped (`NeedsAttention`) job, ordinary writers
+    //    cannot update `agent_states` after `deleted_at`.
+    let mut late_update = crate::types::AgentState::new(agent);
+    late_update.status = crate::types::AgentStatus::Stopped;
+    late_update.turn_index = 5;
+    let err = db
+        .transaction(|tx| crate::runtime_db::evidence::upsert_agent_state_tx(tx, &late_update))
+        .expect_err("must reject agent_states update on stopped Deleted tombstone");
+    assert!(
+        err.to_string().contains("agent_cleanup_fenced"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. Finish sealed cleanup so `agent_states` is purged and `CleanupProof` is minted.
+    let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+    let req = repair_request_from(&inspect, true);
+    host.apply_deletion_repair(agent, "operator", &req)
+        .await
+        .unwrap();
+    assert!(db.agent_states().latest(agent).unwrap().is_none());
+
+    // 3. After `Deleted` + `CleanupProof`, inserting/backfilling `agent_states`
+    //    is strictly rejected.
+    let err_insert = db
+        .transaction(|tx| crate::runtime_db::evidence::upsert_agent_state_tx(tx, &late_update))
+        .expect_err("must reject post-Deleted agent_states backfill");
+    assert!(err_insert.to_string().contains("agent_cleanup_fenced"));
+    assert!(db.agent_states().latest(agent).unwrap().is_none());
+
+    // 4. Recreate same ID (`incarnation = 3`, `turn_index = 0`); a stale writer
+    //    carrying old `incarnation = 2` (even with higher `turn_index = 42`)
+    //    cannot overwrite the reincarnated incarnation's `AgentState`.
+    let recreated = host
+        .create_public_named_agent(agent, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recreated.identity.incarnation, 3);
+    let fresh_state = db.agent_states().latest(agent).unwrap().unwrap();
+    assert_eq!(fresh_state.turn_index, 0);
+
+    let stale_cmd = crate::runtime_db::projection_recovery::ProjectionRecoveryCommand {
+        agent_id: agent.to_owned(),
+        expected_incarnation: Some(2),
+        expected_agent_state: Box::new(fresh_state.clone()),
+        old_execution_root_id: "git_worktree_root:ws:missing".into(),
+        data_dir: host.config().data_dir.clone(),
+        unavailable_reason: Some("directory_missing".into()),
+        audit_event: crate::types::AuditEvent::legacy(
+            "projection_recovered_to_agent_home",
+            serde_json::json!({}),
+        ),
+    };
+    let stale_err = db
+        .commit_projection_recovery(&stale_cmd)
+        .expect_err("stale incarnation projection recovery must fail closed");
+    assert!(stale_err
+        .to_string()
+        .contains("incarnation is no longer current"));
+    assert_eq!(db.agent_states().latest(agent).unwrap(), Some(fresh_state));
+}
+
+async fn park_child_at_post_index_home(
+    host: &RuntimeHost,
+    agent_id: &str,
+) -> (AgentIdentityRecord, AgentDeletionJob) {
+    let parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(host, agent_id);
+    let tmp_checkout = host.agent_data_dir(agent_id).join("tmp/linked");
+    fs::create_dir_all(&tmp_checkout).unwrap();
+    fs::write(tmp_checkout.join(".git"), "gitdir: /tmp/external-gitdir\n").unwrap();
+    let job = host
+        .begin_parent_agent_deletion(&parent, agent_id, child.incarnation)
+        .await
+        .unwrap();
+    assert!(host.execute_deletion_job(job.clone()).await.is_err());
+    (child, job)
+}
+
+#[tokio::test]
+async fn deletion_repair_preflights_archive_and_converges_pre_5939_connector_audits_and_purged_quiesce(
+) {
+    // Part 1: `Archive`-stopped job (`settled=true, purged=false`, like 36a32b)
+    // runs `check_index_pre_purge_readiness_tx` during dry-run instead of returning
+    // false `safe_to_repair = true` when ownership is broken.
+    {
+        let (_home, host) = test_host();
+        let db = host.runtime_db();
+        let agent = "archive-preflight-36a32b";
+        let child = retained_cleanup_fixture(&host, agent);
+        let (_, mut job, _) = host
+            .begin_public_agent_deletion(agent, false, "operator")
+            .await
+            .unwrap();
+        crate::runtime_db::agent_deletion_cleanup::settle_execution(
+            db,
+            agent,
+            child.incarnation,
+            Utc::now(),
+        )
+        .unwrap();
+        job.phase = AgentDeletionPhase::Archive;
+        job.status = AgentDeletionStatus::Quarantined;
+        job.archive_path = Some(host.config().data_dir.join("archives/36a32b.tar.gz"));
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO deletion_handoffs
+                   (deletion_id, agent_id, incarnation, policy_version, handed_off_at,
+                    identity_status, identity_phase)
+                 VALUES (?1, ?2, ?3, 2, ?4, 'quarantined', 'archive')",
+                rusqlite::params![
+                    job.deletion_id,
+                    agent,
+                    child.incarnation,
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+            // Inject shared ownership residue (`work_item_delegations`) that blocks `export_private_history` at Archive.
+            tx.execute(
+                "INSERT INTO work_item_delegations
+                   (delegation_id, parent_agent_id, parent_work_item_id,
+                    child_agent_id, child_work_item_id, state,
+                    created_at, updated_at, payload_json)
+                 VALUES ('del-archive-36a32b', 'foreign-parent', 'wi-p1',
+                         ?1, 'wi-c1', 'open', ?2, ?2, '{}')",
+                rusqlite::params![agent, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.agent_deletions().update(&job).unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(
+            !inspect.diagnostic.safe_to_repair,
+            "Archive job with unresolved ownership must not report safe_to_repair=true: {:?}",
+            inspect.diagnostic
+        );
+        assert!(inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "private_history_ownership_unresolved"));
+    }
+
+    // Part 2: Pre-#5939 target-scoped control-plane connector audits (`connector_binding_write`,
+    // `connector_write_outcome`, `connector_sync`) on `purged=true` jobs (`925bca` / `3fb1ca`)
+    // re-home losslessly to host scope (`agent_id IS NULL`), while uncorrelated
+    // `connector_write_outcome` fails closed.
+    {
+        let (_home, host) = test_host();
+        let db = host.runtime_db();
+        let agent = "connector-audit-925bca";
+        let (child, job) = park_child_at_post_index_home(&host, agent).await;
+        let now = Utc::now();
+
+        let mut bind_evt = crate::types::AuditEvent::legacy(
+            "connector_binding_write",
+            serde_json::json!({
+                "source": "operator",
+                "agent_id": agent,
+                "connector_id": "github-inbox",
+                "operation": "unbind",
+                "tools": ["*"],
+                "events": [],
+                "event_scopes": [],
+                "result": "prepared",
+            }),
+        );
+        bind_evt.id = "evt_conn_unbind_925bca".into();
+        bind_evt.created_at = now;
+
+        let mut outcome_evt = crate::types::AuditEvent::legacy(
+            "connector_write_outcome",
+            serde_json::json!({
+                "prepared_event_id": bind_evt.id,
+                "result": "applied",
+                "durability": "confirmed",
+            }),
+        );
+        outcome_evt.id = "evt_conn_outcome_925bca".into();
+        outcome_evt.created_at = now;
+
+        let mut sync_evt = crate::types::AuditEvent::legacy(
+            "connector_sync",
+            serde_json::json!({
+                "source": "operator",
+                "agent_id": agent,
+                "connector_id": "github-inbox",
+                "operation": "sync",
+                "result": "started",
+            }),
+        );
+        sync_evt.id = "evt_conn_sync_925bca".into();
+        sync_evt.created_at = now;
+
+        db.transaction(|tx| {
+            for (seq, evt) in [(1_i64, &bind_evt), (2_i64, &outcome_evt), (3_i64, &sync_evt)] {
+                let mut stored = evt.clone();
+                stored.event_seq = seq as u64;
+                tx.execute(
+                    "INSERT INTO audit_events
+                       (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    rusqlite::params![
+                        stored.id,
+                        seq,
+                        agent,
+                        stored.kind,
+                        stored.created_at.to_rfc3339(),
+                        serde_json::to_string(&stored)?,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(
+            inspect.diagnostic.safe_to_repair,
+            "blockers={:?}",
+            inspect.diagnostic.blockers
+        );
+        let req = repair_request_from(&inspect, true);
+        let applied = host
+            .apply_deletion_repair(agent, "operator", &req)
+            .await
+            .unwrap();
+        assert!(applied.applied);
+
+        let (target_rows, host_rehomed): (i64, i64) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1),
+                    (SELECT COUNT(*) FROM audit_events
+                     WHERE agent_id IS NULL
+                       AND audit_event_id IN ('evt_conn_unbind_925bca', 'evt_conn_outcome_925bca', 'evt_conn_sync_925bca'))",
+                [agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(target_rows, 0);
+        assert_eq!(host_rehomed, 3);
+
+        // Remove the linked checkout blocking Home and drive the job to completion.
+        let _ = fs::remove_dir_all(host.agent_data_dir(agent).join("tmp/linked"));
+        let pending = db
+            .agent_deletions()
+            .latest_for_agent(agent)
+            .unwrap()
+            .unwrap();
+        host.execute_deletion_job(pending).await.unwrap();
+        assert_eq!(
+            db.agent_deletions()
+                .latest_for_agent(agent)
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentDeletionStatus::Completed
+        );
+        let _ = (child, job);
+    }
+
+    // Part 3: Uncorrelated `connector_write_outcome` fails closed with `unproven_private_audit_residue`,
+    // and a `Delete`-mode job regressed to `Quiesce` with `purged=true` (`96a921`) fast-forwards
+    // cleanly to `Index -> Home -> Finalize -> Completed` without writing new target-scoped
+    // `deletion_quiesce` rows.
+    {
+        let (_home, host) = test_host();
+        let db = host.runtime_db();
+        let bad_agent = "uncorrelated-outcome-925bca";
+        let (_bad_child, _bad_job) = park_child_at_post_index_home(&host, bad_agent).await;
+        let mut orphan_outcome = crate::types::AuditEvent::legacy(
+            "connector_write_outcome",
+            serde_json::json!({
+                "prepared_event_id": "nonexistent_prepared_id",
+                "result": "applied",
+                "durability": "confirmed",
+            }),
+        );
+        orphan_outcome.id = "evt_orphan_outcome".into();
+        orphan_outcome.event_seq = 1;
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES (?1, 1, ?2, 'connector_write_outcome', ?3, ?4, NULL)",
+                rusqlite::params![
+                    orphan_outcome.id,
+                    bad_agent,
+                    orphan_outcome.created_at.to_rfc3339(),
+                    serde_json::to_string(&orphan_outcome)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let bad_inspect = host.inspect_deletion_repair(bad_agent).await.unwrap();
+        assert!(!bad_inspect.diagnostic.safe_to_repair);
+        assert!(bad_inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "unproven_private_audit_residue"));
+
+        // Regressed `Delete`-mode job at `Quiesce` with `purged=true` + proven connector audits (`96a921`).
+        let q_agent = "quiesce-purged-96a921";
+        let (_q_child, mut q_job) = park_child_at_post_index_home(&host, q_agent).await;
+        let _ = fs::remove_dir_all(host.agent_data_dir(q_agent).join("tmp/linked"));
+        let mut q_bind = crate::types::AuditEvent::legacy(
+            "connector_binding_write",
+            serde_json::json!({
+                "source": "operator",
+                "agent_id": q_agent,
+                "connector_id": "github-inbox",
+                "operation": "unbind",
+                "tools": ["*"],
+                "events": [],
+                "event_scopes": [],
+                "result": "prepared",
+            }),
+        );
+        q_bind.id = "evt_q_bind_96a921".into();
+        q_bind.event_seq = 1;
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES (?1, 1, ?2, 'connector_binding_write', ?3, ?4, NULL)",
+                rusqlite::params![
+                    q_bind.id,
+                    q_agent,
+                    q_bind.created_at.to_rfc3339(),
+                    serde_json::to_string(&q_bind)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        q_job.mode = crate::types::AgentDeletionMode::Delete;
+        q_job.phase = AgentDeletionPhase::Quiesce;
+        q_job.status = AgentDeletionStatus::Pending;
+        db.agent_deletions().update(&q_job).unwrap();
+
+        host.execute_deletion_job(q_job).await.unwrap();
+        let finished = db
+            .agent_deletions()
+            .latest_for_agent(q_agent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, AgentDeletionStatus::Completed);
+        let q_target_audits: i64 = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+                [q_agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_target_audits, 0);
     }
 }

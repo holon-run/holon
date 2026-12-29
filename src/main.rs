@@ -8822,7 +8822,20 @@ async fn handle_batch_agent_deletion_repair(
                 {
                     eligible.push((agent_id, job, inspect));
                 } else {
-                    blocked.push(serde_json::json!({
+                    let has_non_sealed_tombstone_history = inspect.diagnostic.identity_status
+                        == holon::types::AgentRegistryStatus::Deleted
+                        && inspect.diagnostic.blockers.iter().any(|b| {
+                            b.starts_with("private_history_residue:")
+                                || b.starts_with("residual_queue_entries:")
+                                || b.starts_with("residual_tasks:")
+                        })
+                        && !inspect.diagnostic.blockers.iter().any(|b| {
+                            b == "deleted_cleanup_live_holder"
+                                || b == "active_runtime"
+                                || b == "live_execution_active"
+                                || b == "execution_exit_unknown"
+                        });
+                    let mut entry = serde_json::json!({
                         "agent_id": agent_id,
                         "deletion_id": job.deletion_id,
                         "status": job.status,
@@ -8832,7 +8845,13 @@ async fn handle_batch_agent_deletion_repair(
                         "next_action": inspect.diagnostic.next_action,
                         "blockers": inspect.diagnostic.blockers,
                         "missing_evidence": inspect.diagnostic.missing_evidence,
-                    }));
+                    });
+                    if has_non_sealed_tombstone_history {
+                        entry["recommended_command"] = serde_json::json!(format!(
+                            "holon agent delete {agent_id} --force --no-archive"
+                        ));
+                    }
+                    blocked.push(entry);
                 }
             }
             Err(err) => {

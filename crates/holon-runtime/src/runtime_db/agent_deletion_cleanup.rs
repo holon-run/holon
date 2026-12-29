@@ -208,6 +208,10 @@ pub(crate) fn settle_execution(
         if proof_tx(tx, agent_id)?
             .is_some_and(|proof| proof.incarnation == expected_incarnation && proof.purged)
         {
+            let _ =
+                super::agent_deletion_repair::rehome_proven_post_purge_target_audits_for_agent_tx(
+                    tx, agent_id,
+                )?;
             return assert_private_history_cleared_tx(tx, agent_id);
         }
         for mut wait in payloads::<WaitConditionRecord>(tx, "wait_conditions", agent_id)? {
@@ -696,6 +700,215 @@ pub(super) const SEALED_DERIVED_PRIVATE_TABLES: [&str; 5] = [
 pub(super) const SEALED_DERIVED_DEPENDENT_TABLES: [&str; 2] =
     ["provider_recovery_requests", "provider_recovery_episodes"];
 
+/// Canonical passive state and policy tables cleared across incarnations ONLY
+/// during explicit `finish_deleted_cleanup` on a sealed `Deleted` tombstone
+/// (#6083). Dependency children (`*_rules`) precede their parent `*_records`
+/// tables so explicit per-table deletes verify exact row counts before parent
+/// deletion.
+pub(super) const SEALED_PASSIVE_STATE_AND_POLICY_TABLES: [&str; 8] = [
+    "agent_states",
+    "agent_bootstraps",
+    "agent_capability_policy_rules",
+    "agent_capability_policy_records",
+    "agent_message_policy_rules",
+    "agent_message_policy_records",
+    "agent_durability_records",
+    "agent_lifecycle_attachment_records",
+];
+
+pub(super) fn assert_sealed_passive_agent_state_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<()> {
+    if !table_exists(tx, "agent_states")? {
+        return Ok(());
+    }
+    let has_active_workspace_col = columns(tx, "agent_states")?
+        .iter()
+        .any(|c| c == "active_workspace_id");
+    let sql = if has_active_workspace_col {
+        "SELECT status, current_run_id, current_work_item_id, active_workspace_id, payload_json
+         FROM agent_states WHERE agent_id = ?1"
+    } else {
+        "SELECT status, current_run_id, current_work_item_id, NULL, payload_json
+         FROM agent_states WHERE agent_id = ?1"
+    };
+    let mut statement = tx.prepare(sql)?;
+    let mut rows = statement.query([agent_id])?;
+    while let Some(row) = rows.next()? {
+        let status_col: String = row.get(0)?;
+        let current_run_id_col: Option<String> = row.get(1)?;
+        let current_work_item_id_col: Option<String> = row.get(2)?;
+        let active_workspace_id_col: Option<String> = row.get(3)?;
+        let payload_json: String = row.get(4)?;
+        let state: AgentState = serde_json::from_str(&payload_json)
+            .context("undecodable agent_states payload on sealed tombstone")?;
+        let expected_active_ws = state
+            .active_workspace_entry
+            .as_ref()
+            .map(|entry| entry.workspace_id.as_str());
+        let active_ws_col_matches =
+            !has_active_workspace_col || active_workspace_id_col.as_deref() == expected_active_ws;
+        ensure!(
+            state.id == agent_id
+                && status_col == "stopped"
+                && state.status == AgentStatus::Stopped
+                && current_run_id_col.is_none()
+                && state.current_run_id.is_none()
+                && current_work_item_id_col.is_none()
+                && state.current_work_item_id.is_none()
+                && active_ws_col_matches
+                && state.current_turn_id.is_none()
+                && state.current_turn_work_item_id.is_none()
+                && state.current_execution_binding.is_none()
+                && state.sleeping_until.is_none()
+                && state.pending_wake_hint.is_none()
+                && state.inbox_wake.is_none()
+                && state.worktree_session.is_none(),
+            "agent_states is not a passive stopped state"
+        );
+        if let Some(active) = &state.active_workspace_entry {
+            if active.projection_kind == crate::system::WorkspaceProjectionKind::GitWorktreeRoot
+                && table_exists(tx, "execution_root_entries")?
+            {
+                let live_worktree: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM execution_root_entries
+                        WHERE execution_root_id = ?1 AND removed_at IS NULL
+                    )",
+                    [&active.execution_root_id],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    !live_worktree,
+                    "agent_states still binds an unarchived git worktree root"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn purge_sealed_passive_state_and_policy_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    expected: &holon_domain::SealedIdCleanup,
+) -> Result<()> {
+    for (table, expected_count) in [
+        ("agent_states", expected.agent_states),
+        ("agent_bootstraps", expected.agent_bootstraps),
+        (
+            "agent_capability_policy_rules",
+            expected.agent_capability_policy_rules,
+        ),
+        (
+            "agent_capability_policy_records",
+            expected.agent_capability_policy_records,
+        ),
+        (
+            "agent_message_policy_rules",
+            expected.agent_message_policy_rules,
+        ),
+        (
+            "agent_message_policy_records",
+            expected.agent_message_policy_records,
+        ),
+        (
+            "agent_durability_records",
+            expected.agent_durability_records,
+        ),
+        (
+            "agent_lifecycle_attachment_records",
+            expected.agent_lifecycle_attachment_records,
+        ),
+    ] {
+        let deleted = if table_exists(tx, table)? {
+            u64::try_from(tx.execute(
+                &format!("DELETE FROM {} WHERE agent_id = ?1", quoted(table)),
+                [agent_id],
+            )?)
+            .with_context(|| format!("deleted {table} count overflow"))?
+        } else {
+            0
+        };
+        ensure!(
+            deleted == expected_count,
+            "sealed {table} row set drifted before purge"
+        );
+    }
+    Ok(())
+}
+
+/// Fast-fail indexed scan of non-sealed private tables for `sealed::inspect` so
+/// conversational tombstones list all remaining private-table blockers in <1 ms
+/// without scanning unindexed JSON expressions (`provider_recovery_*` and
+/// `dispatch_memory_auto_commands`).
+pub(super) fn collect_non_sealed_private_table_blockers_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<Vec<String>> {
+    let mut blockers = Vec::new();
+    for &(table, owner) in PRIVATE_TABLES {
+        if SEALED_DERIVED_PRIVATE_TABLES.contains(&table)
+            || SEALED_PASSIVE_STATE_AND_POLICY_TABLES.contains(&table)
+        {
+            continue;
+        }
+        if !table_exists(tx, table)? {
+            continue;
+        }
+        if table == "audit_events" {
+            if exists(
+                tx,
+                "SELECT EXISTS(
+                    SELECT 1 FROM audit_events
+                    WHERE agent_id = ?1
+                      AND (kind IS NULL OR kind NOT IN ('deletion_quiesce', 'agent_recreated'))
+                )",
+                agent_id,
+            )? {
+                blockers.push("private_history_residue:audit_events".to_owned());
+            }
+            continue;
+        }
+        if exists(
+            tx,
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {owner} = ?1)"),
+            agent_id,
+        )? {
+            blockers.push(format!("private_history_residue:{table}"));
+        }
+    }
+    for (table, owner) in [
+        ("subagent_cleanup_outbox", "parent_agent_id"),
+        ("subagent_cleanup_observations", "parent_agent_id"),
+        ("workspace_occupancies", "holder_agent_id"),
+    ] {
+        if table_exists(tx, table)?
+            && exists(
+                tx,
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {owner} = ?1)"),
+                agent_id,
+            )?
+        {
+            blockers.push(format!("private_history_residue:{table}"));
+        }
+    }
+    if table_exists(tx, "scheduler_protocol_command_conflict_attempts")?
+        && exists(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM scheduler_protocol_command_conflict_attempts
+                     WHERE partition_kind = 'agent' AND partition_key = ?1)",
+            agent_id,
+        )?
+    {
+        blockers.push(
+            "private_history_residue:scheduler_protocol_command_conflict_attempts".to_owned(),
+        );
+    }
+    Ok(blockers)
+}
+
 fn purge_sealed_lifecycle_audits_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(u64, u64)> {
     if !table_exists(tx, "audit_events")? {
         return Ok((0, 0));
@@ -786,6 +999,7 @@ pub(super) fn check_sealed_projections_tx(
     assert_no_live_resources_tx(tx, agent_id)?;
     assert_payload_ownership_tx(tx, agent_id)?;
     assert_sealed_projection_ownership_tx(tx, agent_id)?;
+    assert_sealed_passive_agent_state_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
         tx,
         agent_id,
@@ -799,17 +1013,17 @@ pub(super) fn purge_sealed_projections_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     incarnation: u64,
-    expected_deletion_quiesce_audits: u64,
-    expected_agent_recreated_audits: u64,
+    expected_counts: &holon_domain::SealedIdCleanup,
     now: DateTime<Utc>,
 ) -> Result<()> {
     check_sealed_projections_tx(tx, agent_id, incarnation)?;
     let (deleted_quiesce, deleted_recreated) = purge_sealed_lifecycle_audits_tx(tx, agent_id)?;
     ensure!(
-        deleted_quiesce == expected_deletion_quiesce_audits
-            && deleted_recreated == expected_agent_recreated_audits,
+        deleted_quiesce == expected_counts.deletion_quiesce_audits
+            && deleted_recreated == expected_counts.agent_recreated_audits,
         "sealed lifecycle audit set drifted before purge"
     );
+    purge_sealed_passive_state_and_policy_tx(tx, agent_id, expected_counts)?;
     sweep_sealed_derived_tables_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_tx(tx, agent_id, None)?;
     finish_purge_tx(tx, agent_id, incarnation, now)
@@ -829,10 +1043,24 @@ fn is_active_force_delete_job_tx(tx: &Transaction<'_>, agent_id: &str) -> Result
         )?)
 }
 
+/// Read-only preflight equivalent of the ownership, payload, and search-schema
+/// invariants enforced by [`export_private_history`] at `Archive`.
+pub(super) fn check_archive_ownership_readiness_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<()> {
+    let is_force = is_active_force_delete_job_tx(tx, agent_id)?;
+    assert_safe_ownership_inner(tx, agent_id, true, None, is_force)
+        .map_err(mark_ownership_assert)?;
+    assert_payload_ownership_tx(tx, agent_id)?;
+    assert_search_schema_tx(tx)
+}
+
 /// Read-only preflight equivalent of the pre-purge invariants enforced by
 /// [`purge_private_history_with_batch_rows`] at `Index`, so `deletion-repair`
-/// dry-run never reports `safe_to_repair = true` when re-queuing `Index` would
-/// immediately trip a deterministic live-resource, ownership, or schema check.
+/// dry-run never reports `safe_to_repair = true` when re-queuing `Archive` or
+/// `Index` would immediately trip a deterministic live-resource, ownership, or
+/// schema check.
 pub(super) fn check_index_pre_purge_readiness_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -912,6 +1140,11 @@ pub(crate) fn reconcile_and_verify_finalize_cleanup_tx(
     let has_current_purged_proof = existing_proof.as_ref().is_some_and(|p| {
         p.incarnation == identity.incarnation && p.settled && p.purged && !p.purge_started
     });
+    if has_current_purged_proof {
+        let _ = super::agent_deletion_repair::rehome_proven_post_purge_target_audits_tx(
+            tx, identity, job,
+        )?;
+    }
     let can_sweep_and_mint = has_current_purged_proof || job.archive_path.is_none() || {
         job.archive_path.as_ref().is_some_and(|p| p.exists())
             || job.cleanup_deferred.iter().any(|r| r == "unsafe_home")
@@ -1301,10 +1534,11 @@ pub(crate) fn check_deletion_phase_recovery(
     agent_id: &str,
     phase: AgentDeletionPhase,
     mode: crate::types::AgentDeletionMode,
+    has_command_leases: bool,
 ) -> Result<DeletionPhaseRecoveryCheck> {
     db.with_read(|connection| {
         let tx = connection.transaction()?;
-        check_deletion_phase_recovery_tx(&tx, agent_id, phase, mode)
+        check_deletion_phase_recovery_tx(&tx, agent_id, phase, mode, has_command_leases)
     })
 }
 
@@ -1312,11 +1546,12 @@ fn check_deletion_phase_recovery_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     phase: AgentDeletionPhase,
-    mode: crate::types::AgentDeletionMode,
+    _mode: crate::types::AgentDeletionMode,
+    has_command_leases: bool,
 ) -> Result<DeletionPhaseRecoveryCheck> {
     if phase <= AgentDeletionPhase::Quiesce {
-        if mode == crate::types::AgentDeletionMode::CleanupRepair
-            && phase == AgentDeletionPhase::Quiesce
+        if phase == AgentDeletionPhase::Quiesce
+            || (phase == AgentDeletionPhase::Fence && !has_command_leases)
         {
             let identity = match optional_identity_tx(tx, agent_id)? {
                 Ok(Some(identity)) => identity,
@@ -1327,9 +1562,10 @@ fn check_deletion_phase_recovery_tx(
                     && proof.settled
                     && proof.purged
                     && !proof.purge_started
+                    && fenced_identity_tx(tx, agent_id, identity.incarnation).is_ok()
                 {
                     return Ok(DeletionPhaseRecoveryCheck::ResumeAtIndex {
-                        reason: "cleanup repair already has a current same-incarnation purge proof"
+                        reason: "deletion job already has a current same-incarnation purge proof"
                             .to_owned(),
                     });
                 }
@@ -1502,6 +1738,18 @@ pub(crate) fn inspect_private_history_cleanup_tx(
         }
         Some(_) => {}
     }
+    for &(table, owner) in PRIVATE_TABLES {
+        if table_exists(tx, table)?
+            && exists(
+                tx,
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {owner} = ?1)"),
+                &identity.agent_id,
+            )?
+        {
+            diag.residual_table = Some(table.to_owned());
+            return Ok(diag);
+        }
+    }
     if let Err(err) = assert_private_history_cleared_after_proof_tx(tx, &identity.agent_id, None) {
         let msg = format!("{err:#}");
         if let Some(table) = msg.strip_prefix("private history remains in ") {
@@ -1587,7 +1835,10 @@ fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
     assert_safe_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     assert_search_schema_tx(tx)?;
     for (table, owner) in PRIVATE_TABLES {
-        if sealed_mode.skips_derived_projections() && SEALED_DERIVED_PRIVATE_TABLES.contains(table)
+        if (sealed_mode.skips_derived_projections()
+            && SEALED_DERIVED_PRIVATE_TABLES.contains(table))
+            || (sealed_mode == SealedInspectionMode::FinishDeletedCleanup
+                && SEALED_PASSIVE_STATE_AND_POLICY_TABLES.contains(table))
         {
             continue;
         }
@@ -2004,9 +2255,9 @@ fn assert_message_wait_receipt_owner_tx(
     use crate::types::{
         AgentCanonicalDurability, AgentCanonicalResolution, AgentIdentityLifecycle, AgentKind,
         AgentLifecycleAttachment, AgentMessageDeliveryOutcome, AgentMessageDeliveryRecord,
-        AgentMessageDeliveryState, AgentMessageDerivedGrant, AgentMessagePrincipalKind,
-        AgentOwnership, AgentSupervisionState, MessageOrigin, TaskKind, TaskRecoverySpec,
-        TaskTargetKind,
+        AgentMessageDeliveryRejectionCode, AgentMessageDeliveryState, AgentMessageDerivedGrant,
+        AgentMessagePrincipalKind, AgentOwnership, AgentSupervisionState, MessageOrigin, TaskKind,
+        TaskRecoverySpec, TaskTargetKind,
     };
     let original = receipt
         .outcome
@@ -2016,15 +2267,33 @@ fn assert_message_wait_receipt_owner_tx(
     ensure!(
         prepared.family() == InputMutationFamily::Queue
             && receipt.outcome.applied
-            && original.outcome == AgentMessageDeliveryOutcome::Accepted
-            && original.state == AgentMessageDeliveryState::Queued
-            && original.message_id.is_some()
-            && original.accepted_at.is_some()
-            && !original.idempotent_replay
             && prepared.scopes().len() == 2
             && receipt.outcome.scopes.len() == 2,
-        "message wait receipt is not an exact original accepted Queue admission"
+        "message wait receipt is not an exact original two-scope Queue transition"
     );
+    let is_rejected_admission = match original.outcome {
+        AgentMessageDeliveryOutcome::Accepted => {
+            ensure!(
+                original.state == AgentMessageDeliveryState::Queued
+                    && original.message_id.is_some()
+                    && original.accepted_at.is_some()
+                    && !original.idempotent_replay,
+                "message wait receipt is not an exact original accepted Queue admission"
+            );
+            false
+        }
+        AgentMessageDeliveryOutcome::Rejected => {
+            ensure!(
+                original.state == AgentMessageDeliveryState::Rejected
+                    && original.rejection_code.is_some()
+                    && original.message_id.is_none()
+                    && original.accepted_at.is_none()
+                    && original.terminal_at.is_some(),
+                "message wait rejected receipt is malformed or incomplete"
+            );
+            true
+        }
+    };
     let target_scope = prepared
         .scopes()
         .iter()
@@ -2097,16 +2366,190 @@ fn assert_message_wait_receipt_owner_tx(
         target
     };
 
-    // Classify from immutable admission evidence captured in the checksum-validated
-    // receipt rather than current display identity or a single route field.
     let admission = &original.lifecycle_snapshot;
-    ensure!(
-        admission.identity_status == Some(AgentIdentityLifecycle::Active),
-        "message wait immutable admission did not observe an active target identity"
-    );
     ensure!(
         admission.principal_id.as_deref() == Some(caller.agent_id.as_str()),
         "message wait immutable admission principal does not match caller scope"
+    );
+
+    if is_rejected_admission {
+        ensure!(
+            matches!(
+                (admission.principal_kind, admission.route.as_str()),
+                (
+                    AgentMessagePrincipalKind::SupervisingParent,
+                    "supervision_follow_up"
+                ) | (AgentMessagePrincipalKind::PeerAgent, "agent_invocation")
+            ),
+            "message wait immutable admission principal/route ({:?}/{}) is unsupported",
+            admission.principal_kind,
+            admission.route
+        );
+        let expected_identity_status = match original.rejection_code {
+            Some(
+                AgentMessageDeliveryRejectionCode::AgentStopped
+                | AgentMessageDeliveryRejectionCode::MessageNotAuthorized
+                | AgentMessageDeliveryRejectionCode::MessageChainBudgetExhausted,
+            ) => Some(AgentIdentityLifecycle::Active),
+            Some(AgentMessageDeliveryRejectionCode::AgentDeleting) => {
+                Some(AgentIdentityLifecycle::Deleting)
+            }
+            Some(AgentMessageDeliveryRejectionCode::AgentDeleted) => {
+                Some(AgentIdentityLifecycle::Deleted)
+            }
+            Some(AgentMessageDeliveryRejectionCode::TargetNotFound) => None,
+            _ => bail!("message wait rejected receipt carries unsupported rejection code"),
+        };
+        ensure!(
+            admission.identity_status == expected_identity_status,
+            "message wait rejected admission identity status differs from rejection code"
+        );
+        let empty_keys = super::input_recovery_install::InputMutationInstallKeys::default();
+        for scope_expected in [target_scope, caller_scope] {
+            let scope_ack = receipt
+                .outcome
+                .scopes
+                .iter()
+                .find(|s| &s.scope == scope_expected)
+                .context("message wait rejected receipt omitted scope ACK")?;
+            ensure!(
+                scope_ack.install_keys == empty_keys
+                    && scope_ack.audit_events.is_empty()
+                    && !scope_ack.notify_memory_index
+                    && !scope_ack.notify_scheduler,
+                "message wait rejected receipt unexpectedly mutated scope history"
+            );
+        }
+
+        let payload: String = tx
+            .query_row(
+                "SELECT payload_json FROM agent_message_deliveries WHERE delivery_id=?1",
+                [&original.delivery_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("message wait delivery record is missing")?;
+        let delivery: AgentMessageDeliveryRecord = serde_json::from_str(&payload)?;
+        let frozen_fields = delivery.receipt(original.idempotent_replay);
+        let immutable_ok = frozen_fields == *original
+            && delivery.target_agent_id == target.agent_id
+            && delivery.outcome == AgentMessageDeliveryOutcome::Rejected
+            && delivery.state == AgentMessageDeliveryState::Rejected
+            && delivery.message_id.is_none()
+            && delivery.accepted_at.is_none();
+        let incarnation_ok = delivery
+            .expected_incarnation
+            .is_none_or(|inc| inc == target_scope.identity_incarnation);
+        let caller_ok = delivery.caller.caller_agent_id.as_deref()
+            == Some(caller.agent_id.as_str())
+            && delivery.caller.caller_principal == format!("agent:{}", caller.agent_id)
+            && delivery.caller.principal_kind == admission.principal_kind
+            && delivery.caller.route == admission.route
+            && delivery.routing_context.as_ref().is_none_or(|rc| {
+                rc.recipient_agent_id == target.agent_id
+                    && rc.sender_agent_id.as_deref() == Some(caller.agent_id.as_str())
+            });
+        let task_ok = delivery.caller.current_task_id.as_deref() == Some(task_id)
+            && matches!(&delivery.caller.origin, MessageOrigin::Task { task_id: id } if id == task_id);
+        ensure!(
+            immutable_ok && incarnation_ok && caller_ok && task_ok,
+            "message wait rejected delivery differs from its original ACK: immutable={}, incarnation={}, caller={}, task={}",
+            immutable_ok,
+            incarnation_ok,
+            caller_ok,
+            task_ok
+        );
+
+        let caller_task_row: Option<(String, Option<String>, String, String, String)> = tx
+            .query_row(
+                "SELECT owner_agent_id,child_agent_id,kind,status,payload_json FROM tasks WHERE task_id=?1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let caller_history_purged = caller.incarnation > caller_scope.identity_incarnation
+            || (matches!(
+                caller.status,
+                AgentRegistryStatus::Deleting | AgentRegistryStatus::Deleted
+            ) && proof_tx(tx, &caller.agent_id)?.is_some_and(|p| {
+                p.incarnation == caller_scope.identity_incarnation && (p.purge_started || p.purged)
+            }));
+        if let Some((owner, _linked_child, kind, status, payload)) = caller_task_row {
+            let task = super::repositories::decode_task_payload(&payload)?;
+            ensure!(
+                task.id == task_id
+                    && task.agent_id == caller.agent_id
+                    && owner == task.agent_id
+                    && task.kind == TaskKind::AgentMessageWait
+                    && task.kind.as_str() == kind
+                    && serde_json::to_value(&task.status)?.as_str() == Some(status.as_str()),
+                "message wait Task ownership or kind differs from original ACK"
+            );
+            ensure!(
+                super::repositories::is_terminal_task_status(&task.status),
+                "message wait Task is not terminal"
+            );
+            let typed_target_ok = task.target().is_none_or(|target_ref| {
+                target_ref.kind == TaskTargetKind::AgentMessageWait
+                    && target_ref.agent_id == target.agent_id
+                    && target_ref
+                        .incarnation
+                        .is_none_or(|inc| inc == target_scope.identity_incarnation)
+            });
+            let detail_ok = task.detail.as_ref().is_none_or(|detail| {
+                detail
+                    .get("target_agent_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|id| id == target.agent_id)
+                    && detail
+                        .get("target_identity_incarnation")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_none_or(|inc| inc == target_scope.identity_incarnation)
+                    && detail
+                        .get("request_delivery_id")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(original.delivery_id.as_str())
+            });
+            let recovery_ok = match &task.recovery {
+                Some(TaskRecoverySpec::AgentMessageWait {
+                    target_agent_id,
+                    delivery_id,
+                    requester_incarnation,
+                    ..
+                }) => {
+                    target_agent_id == &target.agent_id
+                        && delivery_id.as_deref() != Some(original.delivery_id.as_str())
+                        && requester_incarnation
+                            .is_none_or(|inc| inc == caller_scope.identity_incarnation)
+                }
+                None => true,
+                Some(_) => false,
+            };
+            ensure!(
+                typed_target_ok && detail_ok && recovery_ok,
+                "canonical terminal message wait Task conflicts with rejected delivery ACK"
+            );
+        } else {
+            ensure!(caller_history_purged, "message wait Task record is missing");
+        }
+        if table_exists(tx, "dispatch_memory_auto_commands")? {
+            ensure!(
+                !exists(
+                    tx,
+                    "SELECT EXISTS(SELECT 1 FROM dispatch_memory_auto_commands WHERE command_nonce=?1)",
+                    prepared.command_nonce()
+                )?,
+                "message wait receipt unexpectedly owns automatic command history"
+            );
+        }
+        return Ok(());
+    }
+
+    // Classify from immutable admission evidence captured in the checksum-validated
+    // receipt rather than current display identity or a single route field.
+    ensure!(
+        admission.identity_status == Some(AgentIdentityLifecycle::Active),
+        "message wait immutable admission did not observe an active target identity"
     );
     let mode = match (admission.principal_kind, admission.route.as_str()) {
         (AgentMessagePrincipalKind::SupervisingParent, "supervision_follow_up") => {

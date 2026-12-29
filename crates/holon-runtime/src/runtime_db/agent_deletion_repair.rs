@@ -19,9 +19,10 @@ use super::{
     agent_deletion_cleanup::{
         assert_execution_settled_tx, assert_no_live_resources_tx,
         assert_private_history_cleared_except_proven_repair_audits_tx,
-        assert_private_history_cleared_tx, check_index_pre_purge_readiness_tx,
-        handoff::sync_handoff_identity_state_tx, inspect_private_history_cleanup_tx,
-        is_storage_or_io_error, read_cleanup_proof_tx, CleanupProofRead,
+        assert_private_history_cleared_tx, check_archive_ownership_readiness_tx,
+        check_index_pre_purge_readiness_tx, handoff::sync_handoff_identity_state_tx,
+        inspect_private_history_cleanup_tx, is_storage_or_io_error, read_cleanup_proof_tx,
+        CleanupProofRead,
     },
     RuntimeDb,
 };
@@ -231,6 +232,7 @@ fn live_execution_blockers_for_target(
 #[derive(Clone)]
 struct ProvenLegacyRepairAudit {
     audit_event_id: String,
+    kind: String,
     parsed_envelope: Option<AuditEvent>,
     raw_data_json: String,
 }
@@ -258,6 +260,42 @@ fn parse_repair_audit_json(raw: &str) -> Option<ParsedRepairAudit> {
     Some(ParsedRepairAudit::Envelope { event, audit })
 }
 
+fn has_exact_json_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    expected: &[&str],
+) -> bool {
+    obj.len() == expected.len() && expected.iter().all(|key| obj.contains_key(*key))
+}
+
+fn is_proven_host_connector_binding_write_tx(
+    tx: &Transaction<'_>,
+    prepared_event_id: &str,
+    expected_agent_id: &str,
+) -> Result<bool> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT data_json FROM audit_events
+             WHERE audit_event_id = ?1
+               AND agent_id IS NULL
+               AND kind = 'connector_binding_write'",
+            [prepared_event_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let Ok(event) = serde_json::from_str::<AuditEvent>(&raw) else {
+        return Ok(false);
+    };
+    let Some(obj) = event.data.as_object() else {
+        return Ok(false);
+    };
+    Ok(event.id == prepared_event_id
+        && event.kind == "connector_binding_write"
+        && obj.get("agent_id").and_then(serde_json::Value::as_str) == Some(expected_agent_id))
+}
+
 fn table_has_column_tx(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
     if !table_exists_tx(tx, table)? {
         return Ok(false);
@@ -274,10 +312,14 @@ fn is_sha256_hex(value: &str) -> bool {
 }
 
 /// Inspect all target-scoped `audit_events` rows (`agent_id = target`).
-/// Returns `Ok(Ok(rows))` ONLY when every single row is proven to be a legacy
-/// `agent_deletion_repair` audit belonging to this exact `(agent_id,
-/// incarnation, deletion_id)`. Any non-repair, malformed, foreign, wrong-job,
-/// or wrong-incarnation row fails closed with `Ok(Err(blocker))`.
+/// Returns `Ok(Ok(rows))` ONLY when every single row is proven to be either:
+/// 1. a legacy pre-#5855 `agent_deletion_repair` audit belonging to this exact
+///    `(agent_id, incarnation, deletion_id)`, or
+/// 2. a pre-#5939 control-plane connector audit (`connector_binding_write`,
+///    `connector_write_outcome`, `connector_sync`) belonging to this exact
+///    target `agent_id` (and correlated `prepared_event_id`).
+/// Any runtime/business, malformed, foreign, wrong-job, or wrong-incarnation
+/// row fails closed with `Ok(Err(blocker))`.
 fn inspect_target_repair_audits_tx(
     tx: &Transaction<'_>,
     identity: &AgentIdentityRecord,
@@ -309,63 +351,200 @@ fn inspect_target_repair_audits_tx(
     })?;
     let expected_scope_prefix = format!("deletion_repair:{}:", job.deletion_id);
     let mut proven = Vec::new();
+    let mut proven_binding_write_ids = BTreeSet::new();
+    let mut pending_outcome_prepared_ids = Vec::new();
     for row in rows {
         let (audit_event_id, kind, data_json, row_incarnation) = row?;
-        if kind != "agent_deletion_repair" {
-            return Ok(Err("unproven_private_audit_residue".to_owned()));
-        }
         if let Some(inc) = row_incarnation {
             if u64::try_from(inc).ok() != Some(identity.incarnation) {
                 return Ok(Err("unproven_private_audit_residue".to_owned()));
             }
         }
-        let Some(parsed) = parse_repair_audit_json(&data_json) else {
-            return Ok(Err("unproven_private_audit_residue".to_owned()));
-        };
-        let (parsed_envelope, audit) = match parsed {
-            ParsedRepairAudit::Direct(audit) => (None, audit),
-            ParsedRepairAudit::Envelope { event, audit } => {
-                if event.id != audit_event_id || event.kind != "agent_deletion_repair" {
+        match kind.as_str() {
+            "agent_deletion_repair" => {
+                let Some(parsed) = parse_repair_audit_json(&data_json) else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let (parsed_envelope, audit) = match parsed {
+                    ParsedRepairAudit::Direct(audit) => (None, audit),
+                    ParsedRepairAudit::Envelope { event, audit } => {
+                        if event.id != audit_event_id || event.kind != "agent_deletion_repair" {
+                            return Ok(Err("unproven_private_audit_residue".to_owned()));
+                        }
+                        (Some(event), audit)
+                    }
+                };
+                let provenance_matches = audit.audit_id == audit_event_id
+                    && audit.agent_id == identity.agent_id
+                    && audit.before.deletion_id.as_deref() == Some(job.deletion_id.as_str())
+                    && audit.after.deletion_id.as_deref() == Some(job.deletion_id.as_str())
+                    && audit.scope.starts_with(&expected_scope_prefix)
+                    && audit.created_at >= job.created_at
+                    && is_sha256_hex(&audit.evidence_hash);
+                if !provenance_matches {
                     return Ok(Err("unproven_private_audit_residue".to_owned()));
                 }
-                (Some(event), audit)
+                let result_matches = match audit.result.as_str() {
+                    "applied" => audit.repair_response.as_ref().is_some_and(|response| {
+                        response.agent_id == identity.agent_id
+                            && response.diagnostic.agent_id == identity.agent_id
+                            && response.diagnostic.expected_incarnation == identity.incarnation
+                            && response.diagnostic.deletion_id.as_deref()
+                                == Some(job.deletion_id.as_str())
+                    }),
+                    "dry_run" => {
+                        audit.repair_response.is_none() && audit.created_at >= identity.created_at
+                    }
+                    _ => false,
+                };
+                if !result_matches {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                }
+                proven.push(ProvenLegacyRepairAudit {
+                    audit_event_id,
+                    kind,
+                    parsed_envelope,
+                    raw_data_json: data_json,
+                });
             }
-        };
-        let provenance_matches = audit.audit_id == audit_event_id
-            && audit.agent_id == identity.agent_id
-            && audit.before.deletion_id.as_deref() == Some(job.deletion_id.as_str())
-            && audit.after.deletion_id.as_deref() == Some(job.deletion_id.as_str())
-            && audit.scope.starts_with(&expected_scope_prefix)
-            && audit.created_at >= job.created_at
-            && is_sha256_hex(&audit.evidence_hash);
-        if !provenance_matches {
+            "connector_binding_write" => {
+                let Ok(event) = serde_json::from_str::<AuditEvent>(&data_json) else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let Some(obj) = event.data.as_object() else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let shape_ok = event.id == audit_event_id
+                    && event.kind == "connector_binding_write"
+                    && event.created_at >= identity.created_at
+                    && has_exact_json_keys(
+                        obj,
+                        &[
+                            "source",
+                            "agent_id",
+                            "connector_id",
+                            "operation",
+                            "tools",
+                            "events",
+                            "event_scopes",
+                            "result",
+                        ],
+                    )
+                    && obj.get("agent_id").and_then(serde_json::Value::as_str)
+                        == Some(identity.agent_id.as_str())
+                    && obj
+                        .get("connector_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    && matches!(
+                        obj.get("operation").and_then(serde_json::Value::as_str),
+                        Some("bind" | "unbind")
+                    )
+                    && obj.get("result").and_then(serde_json::Value::as_str) == Some("prepared")
+                    && obj.get("source").is_some_and(serde_json::Value::is_string)
+                    && obj.get("tools").is_some_and(serde_json::Value::is_array)
+                    && obj.get("events").is_some_and(serde_json::Value::is_array)
+                    && obj
+                        .get("event_scopes")
+                        .is_some_and(serde_json::Value::is_array);
+                if !shape_ok {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                }
+                proven_binding_write_ids.insert(audit_event_id.clone());
+                proven.push(ProvenLegacyRepairAudit {
+                    audit_event_id,
+                    kind,
+                    parsed_envelope: Some(event),
+                    raw_data_json: data_json,
+                });
+            }
+            "connector_sync" => {
+                let Ok(event) = serde_json::from_str::<AuditEvent>(&data_json) else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let Some(obj) = event.data.as_object() else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let shape_ok = event.id == audit_event_id
+                    && event.kind == "connector_sync"
+                    && event.created_at >= identity.created_at
+                    && has_exact_json_keys(
+                        obj,
+                        &["source", "agent_id", "connector_id", "operation", "result"],
+                    )
+                    && obj.get("agent_id").and_then(serde_json::Value::as_str)
+                        == Some(identity.agent_id.as_str())
+                    && obj
+                        .get("connector_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    && obj.get("operation").and_then(serde_json::Value::as_str) == Some("sync")
+                    && obj.get("result").and_then(serde_json::Value::as_str) == Some("started")
+                    && obj.get("source").is_some_and(serde_json::Value::is_string);
+                if !shape_ok {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                }
+                proven.push(ProvenLegacyRepairAudit {
+                    audit_event_id,
+                    kind,
+                    parsed_envelope: Some(event),
+                    raw_data_json: data_json,
+                });
+            }
+            "connector_write_outcome" => {
+                let Ok(event) = serde_json::from_str::<AuditEvent>(&data_json) else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let Some(obj) = event.data.as_object() else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let Some(prepared_id) = obj
+                    .get("prepared_event_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                };
+                let shape_ok = event.id == audit_event_id
+                    && event.kind == "connector_write_outcome"
+                    && event.created_at >= identity.created_at
+                    && has_exact_json_keys(obj, &["prepared_event_id", "result", "durability"])
+                    && matches!(
+                        obj.get("result").and_then(serde_json::Value::as_str),
+                        Some("applied" | "not_applied")
+                    )
+                    && matches!(
+                        obj.get("durability").and_then(serde_json::Value::as_str),
+                        Some("confirmed" | "unconfirmed" | "not_applicable")
+                    );
+                if !shape_ok {
+                    return Ok(Err("unproven_private_audit_residue".to_owned()));
+                }
+                pending_outcome_prepared_ids.push(prepared_id.to_owned());
+                proven.push(ProvenLegacyRepairAudit {
+                    audit_event_id,
+                    kind,
+                    parsed_envelope: Some(event),
+                    raw_data_json: data_json,
+                });
+            }
+            _ => return Ok(Err("unproven_private_audit_residue".to_owned())),
+        }
+    }
+    for prepared_id in pending_outcome_prepared_ids {
+        if !proven_binding_write_ids.contains(&prepared_id)
+            && !is_proven_host_connector_binding_write_tx(tx, &prepared_id, &identity.agent_id)?
+        {
             return Ok(Err("unproven_private_audit_residue".to_owned()));
         }
-        let result_matches = match audit.result.as_str() {
-            "applied" => audit.repair_response.as_ref().is_some_and(|response| {
-                response.agent_id == identity.agent_id
-                    && response.diagnostic.agent_id == identity.agent_id
-                    && response.diagnostic.expected_incarnation == identity.incarnation
-                    && response.diagnostic.deletion_id.as_deref() == Some(job.deletion_id.as_str())
-            }),
-            "dry_run" => audit.repair_response.is_none() && audit.created_at >= identity.created_at,
-            _ => false,
-        };
-        if !result_matches {
-            return Ok(Err("unproven_private_audit_residue".to_owned()));
-        }
-        proven.push(ProvenLegacyRepairAudit {
-            audit_event_id,
-            parsed_envelope,
-            raw_data_json: data_json,
-        });
     }
     Ok(Ok(proven))
 }
 
-/// Atomically re-home proven legacy target-scoped `agent_deletion_repair` rows
-/// to host scope (`agent_id IS NULL`) with fresh host `event_seq` values while
-/// preserving `audit_event_id`, `created_at`, and audit payload traceability.
+/// Atomically re-home proven legacy target-scoped control-plane rows
+/// (`agent_deletion_repair` and pre-#5939 `connector_*`) to host scope
+/// (`agent_id IS NULL`) with fresh host `event_seq` values while preserving
+/// `audit_event_id`, `created_at`, and audit payload traceability.
 fn rehome_legacy_repair_audits_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -389,7 +568,7 @@ fn rehome_legacy_repair_audits_tx(
                 let mut updated = envelope.clone();
                 updated.event_seq = host_seq;
                 serde_json::to_string(&updated)
-                    .context("serializing re-homed deletion repair audit envelope")?
+                    .context("serializing re-homed control-plane audit envelope")?
             }
             None => row.raw_data_json.clone(),
         };
@@ -403,8 +582,14 @@ fn rehome_legacy_repair_audits_tx(
                      current_read_revision = NULL
                  WHERE audit_event_id = ?3
                    AND agent_id = ?4
-                   AND kind = 'agent_deletion_repair'",
-                params![host_seq_i64, data_json, row.audit_event_id, agent_id],
+                   AND kind = ?5",
+                params![
+                    host_seq_i64,
+                    data_json,
+                    row.audit_event_id,
+                    agent_id,
+                    row.kind
+                ],
             )?
         } else {
             tx.execute(
@@ -414,17 +599,144 @@ fn rehome_legacy_repair_audits_tx(
                      data_json = ?2
                  WHERE audit_event_id = ?3
                    AND agent_id = ?4
-                   AND kind = 'agent_deletion_repair'",
-                params![host_seq_i64, data_json, row.audit_event_id, agent_id],
+                   AND kind = ?5",
+                params![
+                    host_seq_i64,
+                    data_json,
+                    row.audit_event_id,
+                    agent_id,
+                    row.kind
+                ],
             )?
         };
         ensure!(
             updated == 1,
-            "legacy deletion repair audit {} changed before host-scope migration",
+            "legacy control-plane audit {} changed before host-scope migration",
             row.audit_event_id
         );
     }
     Ok(())
+}
+
+/// When an agent already carries a current same-incarnation completed purge
+/// proof (`settled && purged && !purge_started`) and EVERY target-scoped
+/// `audit_events` row is a proven pre-#5855 `agent_deletion_repair` or
+/// pre-#5939 `connector_*` control-plane audit, losslessly re-home those rows
+/// to host scope (`agent_id IS NULL`). Any unproven row leaves `audit_events`
+/// completely untouched (`Ok(false)`).
+pub(crate) fn rehome_proven_post_purge_target_audits_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+) -> Result<bool> {
+    let CleanupProofRead::Present(proof) = read_cleanup_proof_tx(tx, &identity.agent_id)? else {
+        return Ok(false);
+    };
+    if proof.incarnation != identity.incarnation
+        || !proof.settled
+        || !proof.purged
+        || proof.purge_started
+    {
+        return Ok(false);
+    }
+    if !table_exists_tx(tx, "audit_events")?
+        || scalar_tx(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM audit_events WHERE agent_id = ?1)",
+            &identity.agent_id,
+        )? == 0
+    {
+        return Ok(false);
+    }
+    let Ok(proven) = inspect_target_repair_audits_tx(tx, identity, job)? else {
+        return Ok(false);
+    };
+    if proven.is_empty() {
+        return Ok(false);
+    }
+    let allowed_ids: BTreeSet<String> = proven
+        .iter()
+        .map(|row| row.audit_event_id.clone())
+        .collect();
+    if assert_private_history_cleared_except_proven_repair_audits_tx(
+        tx,
+        &identity.agent_id,
+        &allowed_ids,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    rehome_legacy_repair_audits_tx(tx, &identity.agent_id, &proven)?;
+    Ok(true)
+}
+
+pub(crate) fn rehome_proven_post_purge_target_audits_for_agent_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<bool> {
+    let Some(identity) = identity_tx(tx, agent_id)? else {
+        return Ok(false);
+    };
+    let Some(job) = latest_job_tx(tx, agent_id)? else {
+        return Ok(false);
+    };
+    rehome_proven_post_purge_target_audits_tx(tx, &identity, &job)
+}
+
+pub(crate) fn rehome_proven_post_purge_target_audits(
+    db: &RuntimeDb,
+    agent_id: &str,
+) -> Result<bool> {
+    let needs_rehome = read_deferred_tx(db, |tx| {
+        let Some(identity) = identity_tx(tx, agent_id)? else {
+            return Ok(false);
+        };
+        let CleanupProofRead::Present(proof) = read_cleanup_proof_tx(tx, agent_id)? else {
+            return Ok(false);
+        };
+        if proof.incarnation != identity.incarnation
+            || !proof.settled
+            || !proof.purged
+            || proof.purge_started
+        {
+            return Ok(false);
+        }
+        if !table_exists_tx(tx, "audit_events")?
+            || scalar_tx(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM audit_events WHERE agent_id = ?1)",
+                agent_id,
+            )? == 0
+        {
+            return Ok(false);
+        }
+        let Some(job) = latest_job_tx(tx, agent_id)? else {
+            return Ok(false);
+        };
+        let Ok(proven) = inspect_target_repair_audits_tx(tx, &identity, &job)? else {
+            return Ok(false);
+        };
+        if proven.is_empty() {
+            return Ok(false);
+        }
+        let allowed_ids: BTreeSet<String> = proven
+            .iter()
+            .map(|row| row.audit_event_id.clone())
+            .collect();
+        Ok(
+            assert_private_history_cleared_except_proven_repair_audits_tx(
+                tx,
+                agent_id,
+                &allowed_ids,
+            )
+            .is_ok(),
+        )
+    })?;
+    if !needs_rehome {
+        return Ok(false);
+    }
+    db.transaction(|tx| rehome_proven_post_purge_target_audits_for_agent_tx(tx, agent_id))
 }
 
 fn classify_private_history_blocker(error: &anyhow::Error) -> String {
@@ -543,7 +855,11 @@ fn assess_cleanup_proof_tx(
                         }
                         blockers.push("unsettled_execution".to_owned());
                     }
-                    if job.phase == AgentDeletionPhase::Index {
+                    if matches!(
+                        job.phase,
+                        AgentDeletionPhase::Archive | AgentDeletionPhase::Index
+                    ) || (job.phase == AgentDeletionPhase::Workspace && !workspace_unsettled)
+                    {
                         if let Err(err) =
                             check_index_pre_purge_readiness_tx(tx, &identity.agent_id, false)
                         {
@@ -612,7 +928,24 @@ fn assess_cleanup_proof_tx(
                 }
             }
         }
-        CleanupProofRead::Missing => {}
+        CleanupProofRead::Missing => {
+            if identity.status != AgentRegistryStatus::Deleted
+                && matches!(
+                    job.phase,
+                    AgentDeletionPhase::Archive | AgentDeletionPhase::Index
+                )
+            {
+                if let Err(err) = check_archive_ownership_readiness_tx(tx, &identity.agent_id) {
+                    if is_storage_or_io_error(&err) {
+                        return Err(err);
+                    }
+                    let blocker = classify_index_pre_purge_blocker(&err);
+                    if !blockers.contains(&blocker) {
+                        blockers.push(blocker);
+                    }
+                }
+            }
+        }
     }
 
     Ok(PostPurgeAssessment {
@@ -732,7 +1065,9 @@ fn finish_facts_tx(
         if live_executions.iter().any(|obs| {
             obs.holder_agent_id == agent_id && obs.state != WorkspaceExecutionState::Exited
         }) {
-            finish.blocker = Some("deleted_cleanup_live_holder".into());
+            finish
+                .blockers
+                .insert(0, "deleted_cleanup_live_holder".into());
         }
     }
     let sealed_suffix = deleted_finish
@@ -917,10 +1252,28 @@ fn blockers_and_missing_evidence_tx(
     blockers.extend(facts.proof_blockers.iter().cloned());
     let _ = &facts.proof;
     if let Some(finish) = &facts.deleted_finish {
-        if let Some(reason) = &finish.blocker {
-            blockers.push(reason.clone());
+        for reason in &finish.blockers {
+            if !blockers.contains(reason) {
+                blockers.push(reason.clone());
+            }
         }
-        if finish.blocker.is_none() && blockers.is_empty() {
+        if finish.blockers.is_empty() && blockers.is_empty() {
+            return Ok((blockers, missing_evidence));
+        }
+        if matches!(facts.proof, CleanupProofRead::Missing)
+            && finish
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("private_history_residue:"))
+        {
+            blockers.push("identity_already_deleted".to_owned());
+            if !blockers
+                .iter()
+                .any(|b| b == "private_history_cleanup_proof_missing")
+            {
+                blockers.push("private_history_cleanup_proof_missing".to_owned());
+            }
+            missing_evidence.push("private_history_cleanup_proof_missing".to_owned());
             return Ok((blockers, missing_evidence));
         }
     }

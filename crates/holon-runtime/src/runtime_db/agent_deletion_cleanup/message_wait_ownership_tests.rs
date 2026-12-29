@@ -1108,3 +1108,301 @@ fn message_wait_rejects_incarnation_forged_ack_nonterminal_and_relation_conflict
 
     Ok(())
 }
+
+fn build_rejected_stopped_message_wait_fixture() -> Result<MessageWaitFixture> {
+    let dir = tempfile::tempdir()?;
+    let db = RuntimeDb::open_and_migrate(
+        dir.path().join("runtime.sqlite"),
+        dir.path().join("runtime.lock"),
+    )?;
+    let now = Utc::now();
+    let caller_id = "holon-dev-manager".to_string();
+    let target_id = "subagent_ea6d40f83e25fba".to_string();
+
+    let caller = AgentIdentityRecord::new(
+        &caller_id,
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    db.agent_identities().create_with_relations(
+        &caller,
+        &independent_creation_records(&caller, None, AgentCanonicalDurability::Persistent),
+    )?;
+    db.agent_states()
+        .upsert_for_fixture(&AgentState::new(&caller_id))?;
+
+    let target = AgentIdentityRecord::new(
+        &target_id,
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(caller_id.clone()),
+        Some("task-spawn-ea6d".into()),
+    )
+    .with_lineage_parent_agent_id(Some(caller_id.clone()));
+    db.agent_identities().create_with_relations(
+        &target,
+        &supervised_creation_records(&target, &caller_id, "task-spawn-ea6d", None),
+    )?;
+    let mut stopped_target_state = AgentState::new(&target_id);
+    stopped_target_state.status = AgentStatus::Stopped;
+    db.agent_states()
+        .upsert_for_fixture(&stopped_target_state)?;
+
+    let task_id = "task_e9b3f22ed500ce2".to_string();
+    let initial_task = TaskRecord {
+        id: task_id.clone(),
+        agent_id: caller_id.clone(),
+        kind: TaskKind::AgentMessageWait,
+        status: TaskStatus::Queued,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("follow-up to stopped child".into()),
+        detail: Some(json!({
+            "target_agent_id": target_id,
+            "business_completion": false,
+        })),
+        recovery: Some(TaskRecoverySpec::AgentMessageWait {
+            summary: "follow-up to stopped child".into(),
+            message: "ping".into(),
+            target_agent_id: target_id.clone(),
+            authority_class: AuthorityClass::OperatorInstruction,
+            delivery_id: None,
+            after_delivery_rowid: None,
+            reply_deadline_at: None,
+            requester_incarnation: Some(1),
+        }),
+    };
+    write_caller_task(&db, &initial_task)?;
+
+    let prepared_delivery = AgentMessageDeliveryService::prepare(
+        AgentMessageSendRequest {
+            target_agent_id: target_id.clone(),
+            content: MessageBody::Text {
+                text: "ping stopped child".into(),
+            },
+            client_idempotency_key: task_id.clone(),
+            correlation_id: Some(task_id.clone()),
+            causation_id: None,
+            requested_priority: Some(Priority::Normal),
+            forward: false,
+            reply_context_id: None,
+        },
+        AgentMessageCallerContext {
+            caller_principal: format!("agent:{caller_id}"),
+            caller_agent_id: Some(caller_id.clone()),
+            principal_kind: AgentMessagePrincipalKind::SupervisingParent,
+            route: "supervision_follow_up".into(),
+            origin: MessageOrigin::Task {
+                task_id: task_id.clone(),
+            },
+            authority_class: AuthorityClass::OperatorInstruction,
+            delivery_surface: MessageDeliverySurface::RuntimeSystem,
+            admission_context: AdmissionContext::RuntimeOwned,
+            current_turn_id: None,
+            current_task_id: Some(task_id.clone()),
+            current_work_item_id: None,
+            inherited_routing_context: None,
+            routing_activation_id: None,
+        },
+    )?;
+    let delivery_id = prepared_delivery.record.delivery_id.clone();
+
+    let caller_scope = InputEvidenceScope {
+        agent_id: caller_id.clone(),
+        identity_incarnation: 1,
+    };
+    let target_scope = InputEvidenceScope {
+        agent_id: target_id.clone(),
+        identity_incarnation: 1,
+    };
+    let mut queue = PreparedQueueTransition::new(QueueTransitionCommand {
+        agent_id: target_id.clone(),
+        operation: QueueOperation::Admit,
+        mutation: QueueMutation::Upsert(QueueEntryRecord {
+            message_id: prepared_delivery.message.id.clone(),
+            agent_id: target_id.clone(),
+            priority: prepared_delivery.message.priority.clone(),
+            status: QueueEntryStatus::Queued,
+            created_at: prepared_delivery.message.created_at,
+            updated_at: prepared_delivery.message.created_at,
+        }),
+        scheduler_claim_work_item: None,
+        agent_state: None,
+        message_evidence: vec![prepared_delivery.message.clone()],
+        transcript_entries: Vec::new(),
+        turn_record: None,
+        audit_events: Vec::new(),
+        notify_scheduler: true,
+        fault: None,
+        brief_evidence: Vec::new(),
+    });
+    queue.delivery = Some(prepared_delivery.record);
+    queue.message_wait_scope = Some(caller_scope.clone());
+    let prepared = PreparedInputTransition::queue(
+        target_scope.clone(),
+        "msg-wait-rejected-stopped-nonce".into(),
+        now,
+        queue,
+    )?
+    .with_scope_group(vec![caller_scope, target_scope.clone()])?;
+
+    let InputMutationExecution::Committed { receipt, value } = db
+        .transitions_in_scope(&target_scope)
+        .commit_prepared_transition(&prepared)?
+    else {
+        bail!("rejected message wait transition must commit its rejection receipt");
+    };
+    assert!(value.applied);
+    let ack = receipt.outcome.delivery_receipt.as_ref().unwrap();
+    assert_eq!(
+        ack.outcome,
+        crate::types::AgentMessageDeliveryOutcome::Rejected
+    );
+    assert_eq!(ack.state, AgentMessageDeliveryState::Rejected);
+    assert!(ack.message_id.is_none());
+
+    // Caller immediately fails its unbound wait task (`request_delivery_id` stays unset).
+    let mut failed_task = db.tasks().latest(&task_id)?.unwrap();
+    failed_task.status = TaskStatus::Failed;
+    failed_task.updated_at = now + chrono::Duration::milliseconds(5);
+    write_caller_task(&db, &failed_task)?;
+    let failed_task = db.tasks().latest(&task_id)?.unwrap();
+
+    let mut caller_result = MessageEnvelope::new(
+        &caller_id,
+        MessageKind::TaskResult,
+        MessageOrigin::Task {
+            task_id: failed_task.id.clone(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "delivery rejected: target agent is stopped".into(),
+        },
+    );
+    caller_result.id = format!("message:agent-message-wait:{}", failed_task.id);
+    caller_result.task_id = Some(failed_task.id.clone());
+    db.transaction(|tx| {
+        append_message_tx(tx, &caller_result)?;
+        Ok(())
+    })?;
+    let caller_result = db
+        .messages()
+        .by_id(Some(&caller_id), &caller_result.id)?
+        .unwrap();
+
+    Ok(MessageWaitFixture {
+        _dir: dir,
+        db,
+        caller_id,
+        target_id,
+        receipt,
+        delivery_id,
+        task: failed_task,
+        caller_result,
+    })
+}
+
+#[test]
+fn rejected_two_scope_message_wait_receipt_converges_in_both_deletion_orders_and_rejects_tampering(
+) -> Result<()> {
+    // 1. Target-first deletion while caller (`holon-dev-manager`) stays Active (36a32b exact case):
+    //    Archive export and Index purge both succeed; caller's terminal task survives untouched;
+    //    subsequent caller deletion also succeeds cleanly.
+    {
+        let fixture = build_rejected_stopped_message_wait_fixture()?;
+        fence_and_settle(&fixture.db, &fixture.target_id)?;
+
+        let export = export_private_history(&fixture.db, &fixture.target_id, 1)?;
+        assert!(serde_json::to_string(&export)?.contains("msg-wait-rejected-stopped-nonce"));
+
+        purge_private_history(&fixture.db, &fixture.target_id, 1, Utc::now())?;
+        assert_private_history_cleared(&fixture.db, &fixture.target_id)?;
+
+        assert_eq!(
+            fixture.db.tasks().latest(&fixture.task.id)?,
+            Some(fixture.task.clone())
+        );
+        assert_eq!(
+            fixture
+                .db
+                .messages()
+                .by_id(Some(&fixture.caller_id), &fixture.caller_result.id)?,
+            Some(fixture.caller_result.clone())
+        );
+
+        // Close supervision as finalize does, then verify caller can also purge later.
+        fixture.db.transaction(|tx| {
+            tx.execute(
+                "UPDATE agent_supervisions SET state = 'closed' WHERE child_agent_id = ?1",
+                [&fixture.target_id],
+            )?;
+            Ok(())
+        })?;
+        fence_and_settle(&fixture.db, &fixture.caller_id)?;
+        purge_private_history(&fixture.db, &fixture.caller_id, 1, Utc::now())?;
+        assert_private_history_cleared(&fixture.db, &fixture.caller_id)?;
+    }
+
+    // 2. Caller-first deletion while target stays Active (once supervision is closed / peer shape):
+    //    caller purges cleanly while leaving target's rejected delivery + shared receipt intact,
+    //    and subsequent target deletion purges both cleanly.
+    {
+        let fixture = build_rejected_stopped_message_wait_fixture()?;
+        fixture.db.transaction(|tx| {
+            tx.execute(
+                "UPDATE agent_supervisions SET state = 'closed' WHERE child_agent_id = ?1",
+                [&fixture.target_id],
+            )?;
+            Ok(())
+        })?;
+        fence_and_settle(&fixture.db, &fixture.caller_id)?;
+        purge_private_history(&fixture.db, &fixture.caller_id, 1, Utc::now())?;
+        assert_private_history_cleared(&fixture.db, &fixture.caller_id)?;
+
+        fixture.db.transaction(|tx| {
+            assert!(exists(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM input_mutation_receipts WHERE command_nonce = ?1)",
+                fixture.receipt.prepared.command_nonce(),
+            )?);
+            assert!(exists(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM agent_message_deliveries WHERE delivery_id = ?1)",
+                &fixture.delivery_id,
+            )?);
+            Ok(())
+        })?;
+
+        fence_and_settle(&fixture.db, &fixture.target_id)?;
+        purge_private_history(&fixture.db, &fixture.target_id, 1, Utc::now())?;
+        assert_private_history_cleared(&fixture.db, &fixture.target_id)?;
+    }
+
+    // 3. Forged rejected receipt carrying non-empty scope mutation keys fails closed.
+    {
+        let mut fixture = build_rejected_stopped_message_wait_fixture()?;
+        fixture.receipt.outcome.scopes[0]
+            .install_keys
+            .tasks
+            .insert("forged-task".into());
+        rewrite_receipt(&fixture.db, &fixture.receipt)?;
+        fence_and_settle(&fixture.db, &fixture.target_id)?;
+        assert_rejected_without_partial_purge(
+            &fixture.db,
+            &fixture.target_id,
+            1,
+            "unexpectedly mutated scope history",
+        )?;
+    }
+
+    Ok(())
+}
