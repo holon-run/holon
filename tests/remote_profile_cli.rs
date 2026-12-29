@@ -93,14 +93,31 @@ impl NodeFixture {
             Some(runtime_service.clone()),
         ))
         .layer(middleware::from_fn(
-            move |req: Request<Body>, next: Next| {
+            move |mut req: Request<Body>, next: Next| {
+                let status_read = req.uri().path() == "/api/control/runtime/status";
+                if status_read {
+                    // The fixture edits the uncompressed status JSON below.
+                    req.headers_mut()
+                        .remove(axum::http::header::ACCEPT_ENCODING);
+                }
                 if req.method() == "POST" && req.uri().path().ends_with("/prompt") {
                     writes.fetch_add(1, Ordering::SeqCst);
                 }
                 let counter = Arc::clone(&counter);
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    next.run(req).await
+                    let response = next.run(req).await;
+                    if status_read && response.status().is_success() {
+                        // Keep real authentication and status checks, but don't
+                        // depend on a developer's working tree being clean.
+                        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        let mut status: Value = serde_json::from_slice(&body).unwrap();
+                        status["product_version"] = json!("0.66.0");
+                        return Json(status).into_response();
+                    }
+                    response
                 }
             },
         ));
@@ -1058,7 +1075,12 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
         .is_empty());
 
     // 6. Older daemons cannot retain declared prompt or enqueue provenance.
+    let dirty_version = match env!("HOLON_VERSION") {
+        version if version.ends_with("-dirty)") => version,
+        _ => "0.65.0 (abc1234-dirty)",
+    };
     for (label, old_version, proto_ver) in [
+        ("dirty", dirty_version, 1u32),
         ("old-beta", "0.64.0-beta.20261223 (oldsha)", 1u32),
         ("indistinguishable-064", "0.64.0 (0000000)", 1u32),
         ("missing-version", "", 1u32),
@@ -1163,6 +1185,11 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
         assert!(String::from_utf8_lossy(&uncertain.stderr).contains("uncertain"));
         assert_eq!(status_reads.load(Ordering::SeqCst), 1);
         assert_eq!(prompt_posts.load(Ordering::SeqCst), 1);
+        if label == "dirty" {
+            // Enqueue has its own, earlier compatibility baseline.
+            server.abort();
+            continue;
+        }
         let out = home
             .command(
                 None,

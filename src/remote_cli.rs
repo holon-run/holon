@@ -1346,7 +1346,7 @@ pub async fn verify_remote_prompt_provenance(client: &LocalClient) -> Result<()>
         || !supports_prompt_provenance(&status.product_version, env!("HOLON_VERSION"))
     {
         return Err(anyhow!(
-            "remote daemon cannot confirm prompt provenance; upgrade to the same Git build or a stable remote daemon >= 0.66.0 before sending a prompt with a declared caller"
+            "remote daemon cannot confirm prompt provenance; upgrade to the same clean Git build or a stable remote daemon >= 0.66.0 before sending a prompt with a declared caller"
         ));
     }
     Ok(())
@@ -1356,10 +1356,10 @@ fn supports_prompt_provenance(version: &str, client: &str) -> bool {
     // build.rs appends the Git revision when available. Identical bare
     // manifest versions alone do not distinguish pre- and post-fix builds.
     let release = if let Some((release, suffix)) = version.split_once(" (") {
-        let Some(revision) = suffix.strip_suffix(')') else {
+        let Some(sha) = suffix.strip_suffix(')') else {
             return false;
         };
-        let sha = revision.strip_suffix("-dirty").unwrap_or(revision);
+        // Different uncommitted changes can produce the same `-dirty` ID.
         if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return false;
         }

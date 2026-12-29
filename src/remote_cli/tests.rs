@@ -589,7 +589,7 @@ fn sanitize_remote_invocation_context_strips_local_bindings_only() {
 }
 
 #[test]
-fn prompt_provenance_requires_a_matching_git_build_or_stable_baseline() {
+fn prompt_provenance_requires_a_matching_clean_git_build_or_stable_baseline() {
     let client = "0.65.0 (abc1234)";
     for version in [client, "0.66.0", "v0.66.1 (abcdef1)", "1.0.0"] {
         assert!(
@@ -602,6 +602,8 @@ fn prompt_provenance_requires_a_matching_git_build_or_stable_baseline() {
         "0.65.0",
         "0.65.9",
         "0.65.0 (badsha)",
+        "0.65.0 (abc1234-dirty)",
+        "0.66.0 (abc1234-dirty)",
         "0.65.0-beta.20261229",
         "0.65.0-nightly",
         "0.66.0-beta.1",

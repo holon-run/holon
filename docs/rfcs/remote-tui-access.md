@@ -295,8 +295,9 @@ binding. Its absence says nothing about human authorship. Never put credentials
 in message metadata. With a declaration, the CLI checks
 `GET /api/control/runtime/status` before writing. It requires `ok: true`,
 a nonzero control protocol version and either an exact product version match
-including the Git build ID or a stable release >= `0.66.0`. Bare `0.65.x`
-versions and unverified beta/nightly builds are insufficient. Upgrade an
+including a clean Git build ID or a stable release >= `0.66.0`. Reject
+`-dirty` IDs even when identical: the uncommitted changes can differ. Bare
+`0.65.x` versions and unverified beta/nightly builds are insufficient. Upgrade an
 older daemon rather than dropping the declaration or retrying the write.
 
 Use `agent send --from peer-a` for asynchronous acceptance (not completion)
