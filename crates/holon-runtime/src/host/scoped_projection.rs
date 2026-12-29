@@ -3,6 +3,14 @@
 use super::*;
 use tokio::runtime::Handle;
 
+#[derive(Debug, Clone, Copy)]
+pub enum StateReadStage {
+    ReadScope,
+    Lookup,
+    Loaded,
+    Cold,
+}
+
 impl RuntimeHost {
     fn agent_storage_read_only_scoped(&self, agent_id: &str, db: &RuntimeDb) -> Result<AppStorage> {
         AppStorage::open_read_only_for_agent(
@@ -20,13 +28,34 @@ impl RuntimeHost {
         db: &RuntimeDb,
         handle: &Handle,
     ) -> std::result::Result<AgentStateReadProjection, PublicAgentError> {
+        self.operator_agent_state_projection_with_stage(
+            agent_id,
+            task_limit,
+            timer_limit,
+            db,
+            handle,
+        )
+        .map_err(|(_, error)| error)
+    }
+
+    pub fn operator_agent_state_projection_with_stage(
+        &self,
+        agent_id: &str,
+        task_limit: usize,
+        timer_limit: usize,
+        db: &RuntimeDb,
+        handle: &Handle,
+    ) -> std::result::Result<AgentStateReadProjection, (StateReadStage, PublicAgentError)> {
         for attempt in 0..2 {
+            // A cold publication retry can select a different source on the next attempt.
+            let mut stage = StateReadStage::ReadScope;
             match self.operator_agent_state_projection_scoped_once(
                 agent_id,
                 task_limit,
                 timer_limit,
                 db,
                 handle,
+                &mut stage,
             ) {
                 Ok(projection) => return Ok(projection),
                 Err(PublicAgentError::Runtime(error))
@@ -37,10 +66,11 @@ impl RuntimeHost {
                                 retry.operation() == "cold observer publication"
                             }) =>
                 {
-                    db.check_read_scope().map_err(PublicAgentError::Runtime)?;
+                    db.check_read_scope()
+                        .map_err(|e| (StateReadStage::ReadScope, PublicAgentError::Runtime(e)))?;
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err((stage, error)),
             }
         }
         unreachable!("bounded cold-to-loaded state projection retry loop")
@@ -53,12 +83,15 @@ impl RuntimeHost {
         timer_limit: usize,
         db: &RuntimeDb,
         handle: &Handle,
+        stage: &mut StateReadStage,
     ) -> std::result::Result<AgentStateReadProjection, PublicAgentError> {
         db.check_read_scope().map_err(PublicAgentError::Runtime)?;
+        *stage = StateReadStage::Lookup;
         let runtime = handle
             .block_on(self.try_get_loaded_runtime_scoped(agent_id, db))
             .map_err(PublicAgentError::Runtime)?;
         if let Some(runtime) = runtime {
+            *stage = StateReadStage::Loaded;
             crate::diagnostics::record_projection_state_source_loaded();
             let mut projection = runtime
                 .acquire_operator_state_read_projection_scoped(task_limit, timer_limit, db, handle)
@@ -76,6 +109,7 @@ impl RuntimeHost {
             }
             return Ok(projection);
         }
+        *stage = StateReadStage::Cold;
         let identity = self.active_agent_identity(agent_id)?;
         crate::diagnostics::record_projection_state_source_storage();
         crate::diagnostics::record_projection_state_runtime_spawn_avoided();
@@ -187,6 +221,7 @@ impl RuntimeHost {
             .map_err(PublicAgentError::Runtime)?;
         crate::diagnostics::record_projection_state_agent(agent_started.elapsed());
         let material = crate::runtime::StateProjectionMaterial::default();
+        *stage = StateReadStage::ReadScope;
         db.check_read_scope().map_err(PublicAgentError::Runtime)?;
         Ok(AgentStateReadProjection {
             observation: None,

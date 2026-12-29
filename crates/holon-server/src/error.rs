@@ -65,6 +65,7 @@ pub fn runtime_error_domain_str(domain: RuntimeErrorDomain) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpServerErrorMetadata {
     pub stage: String,
+    pub category: Option<&'static str>,
     pub domain: RuntimeErrorDomain,
     pub reason_code: String,
     pub retryable: bool,
@@ -85,6 +86,7 @@ impl HttpServerErrorMetadata {
     ) -> Self {
         Self {
             stage: sanitize_safe_log_token(&stage.into()).unwrap_or_else(|| "unknown".into()),
+            category: None,
             domain,
             reason_code: sanitize_safe_log_token(&reason_code.into())
                 .unwrap_or_else(|| "unclassified_server_error".into()),
@@ -153,6 +155,7 @@ impl HttpServerErrorMetadata {
             .and_then(sanitize_safe_log_token);
         Self {
             stage,
+            category: None,
             domain: envelope.domain.unwrap_or(RuntimeErrorDomain::Unknown),
             reason_code: sanitize_safe_log_token(&envelope.code)
                 .unwrap_or_else(|| "unclassified_server_error".into()),
@@ -174,6 +177,7 @@ impl HttpServerErrorMetadata {
         };
         Self {
             stage: "unknown".into(),
+            category: None,
             domain: RuntimeErrorDomain::Unknown,
             reason_code: reason_code.into(),
             retryable: false,

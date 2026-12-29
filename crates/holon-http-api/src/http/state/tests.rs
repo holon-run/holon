@@ -61,6 +61,11 @@ fn workspace_enrichment_propagates_scope_failure_but_preserves_ordinary_fallback
     let mut agent = crate::types::AgentState::new("workspace-agent");
     agent.attached_workspaces.push("workspace-a".into());
     let failure = super::state_workspace_snapshot(&agent, &db).unwrap_err();
+    let diagnostic = failure.state_diagnostic.unwrap();
+    assert_eq!(
+        (diagnostic.stage, diagnostic.category),
+        ("workspace", "db_busy")
+    );
     assert_eq!(
         failure.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -88,6 +93,11 @@ fn workspace_enrichment_propagates_scope_failure_but_preserves_ordinary_fallback
     // Cancellation happens after earlier state phases, at workspace enrichment.
     scope.cancel();
     let failure = super::state_workspace_snapshot(&agent, &scoped).unwrap_err();
+    let diagnostic = failure.state_diagnostic.unwrap();
+    assert_eq!(
+        (diagnostic.stage, diagnostic.category),
+        ("read_scope", "db_busy")
+    );
     assert_eq!(
         failure.status(),
         axum::http::StatusCode::SERVICE_UNAVAILABLE

@@ -110,6 +110,7 @@ fn cancelled(deadline: Instant) -> ProjectionFailure {
 
 fn saturated() -> ProjectionFailure {
     ProjectionFailure {
+        state_diagnostic: None,
         status: StatusCode::SERVICE_UNAVAILABLE,
         body: json!({
             "ok": false,
@@ -191,6 +192,7 @@ impl ProjectionGate {
         let result = tokio::select! {
             biased;
             result = receiver => result.unwrap_or_else(|_| Err(ProjectionFailure {
+                state_diagnostic: None,
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: json!({
                     "ok": false,

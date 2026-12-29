@@ -1428,12 +1428,32 @@ pub(crate) fn projection_gate_error_response(
     route: &'static str,
     error: ProjectionGateError,
 ) -> AxumResponse {
+    // Owned builds do not run in any waiter's request-local metadata scope.
+    let diagnostic = (route == state::STATE_ROUTE).then(|| match &error {
+        ProjectionGateError::Build(failure) => failure
+            .state_diagnostic
+            .unwrap_or(state::StateDiagnostic::GATE),
+        _ => state::StateDiagnostic::GATE,
+    });
     match error {
         ProjectionGateError::Build(failure) => {
             let code = failure.error_code().unwrap_or("unknown");
+            if let Some(diagnostic) = diagnostic.filter(|_| failure.status().is_server_error()) {
+                let mut metadata = HttpServerErrorMetadata::new(
+                    diagnostic.stage,
+                    diagnostic.domain,
+                    code,
+                    failure.retryable().unwrap_or(false),
+                    HttpErrorCommitState::NotApplicable,
+                );
+                metadata.category = Some(diagnostic.category);
+                holon_server::error::record_http_error_metadata(metadata);
+            }
             warn!(
                 route,
                 status = failure.status().as_u16(),
+                stage = diagnostic.map(|d| d.stage),
+                category = diagnostic.map(|d| d.category),
                 code,
                 retryable = ?failure.retryable(),
                 "projection request failed"
@@ -1443,6 +1463,8 @@ pub(crate) fn projection_gate_error_response(
         ProjectionGateError::Rejected => {
             warn!(
                 route,
+                stage = diagnostic.map(|d| d.stage),
+                category = diagnostic.map(|d| d.category),
                 status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
                 code = "projection_busy",
                 retryable = true,
