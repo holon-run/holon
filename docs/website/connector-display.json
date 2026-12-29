@@ -61,6 +61,16 @@
         "note": "Supports MCP Events: WeCom office gateway tools remain disabled until explicitly granted through wecomGatewayTools."
       }
     },
+    "battle-training-mcp": {
+      "zh-CN": {
+        "summary": "接入 battle.training 官方远程 MCP 服务，查询多战区规则、实时天梯与对局回放，并管理 AI 战术控制器。",
+        "note": "该端点同时暴露公开只读查询工具（get_started / get_rules / get_ladder / get_live 等）与需账号密钥的写操作工具（create_account / upload_version / enrol_ladder / set_payout_wallet 等），执行写操作前请显式确认。"
+      },
+      "en": {
+        "summary": "Inspect battle.training rules, live ladders, and match replays, or manage AI bot controllers through the hosted remote MCP server.",
+        "note": "This endpoint exposes both public read-only tools (get_started, get_rules, get_ladder, get_live) and account-scoped write tools (create_account, upload_version, enrol_ladder, set_payout_wallet). Require explicit confirmation before calling state-changing tools."
+      }
+    },
     "billing": {
       "zh-CN": {
         "summary": "用于演示连接器打包规范与版本升级契约的示例账单 OpenAPI 服务（含 Bearer 认证与发票读写操作）。"

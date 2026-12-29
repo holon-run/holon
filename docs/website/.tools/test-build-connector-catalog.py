@@ -402,6 +402,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "agentinbox-github-mcp",
                 "agentinbox-telegram-mcp",
                 "agentinbox-wecom-mcp",
+                "battle-training-mcp",
                 "billing",
                 "bitget-public",
                 "blockscout",

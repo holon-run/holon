@@ -1,0 +1,17 @@
+formatVersion: 1
+id: battle-training-mcp
+version: 0.1.0
+name: battle.training MCP
+summary: Tactical AI coding arena rules, live ladders, match replays, and bot controller tools through the hosted battle.training remote MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://api.battle.training/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
