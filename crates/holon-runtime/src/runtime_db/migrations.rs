@@ -148,7 +148,8 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
     )?;
     if installed {
         connection.execute_batch(
-            "DROP INDEX idx_tool_executions_input_evidence_recent;
+            "DROP INDEX IF EXISTS idx_messages_input_trusted_operator_scope;
+             DROP INDEX idx_tool_executions_input_evidence_recent;
              DROP INDEX idx_transcript_entries_input_evidence_recent;
              DROP INDEX idx_transcript_entries_input_evidence_turn;",
         )?;
