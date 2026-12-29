@@ -59,6 +59,7 @@ pub(crate) enum HandoffOutcome {
     /// Versioned handoff completed (or was already handed off).
     Completed {
         foreign_workspace: bool,
+        auto_isolated_resolutions: Vec<RetainedConflictRootDecision>,
         conflict_resolution_consumed_at: Option<DateTime<Utc>>,
         reverify_consumed_at: Option<DateTime<Utc>>,
         policy_migration_consumed_at: Option<DateTime<Utc>>,
@@ -546,7 +547,10 @@ pub(crate) fn complete_tx(
         ensure!(
             policy.handed_off
                 && policy.incarnation == identity.incarnation
-                && identity.status == AgentRegistryStatus::Deleting,
+                && matches!(
+                    identity.status,
+                    AgentRegistryStatus::Deleting | AgentRegistryStatus::Deleted
+                ),
             "deletion requires the original incarnation's workspace handoff"
         );
         let approved_conflict_roots = approved_conflict_roots_for_job(job, policy.incarnation);
@@ -561,11 +565,11 @@ pub(crate) fn complete_tx(
         ensure!(
             tx.execute(
                 "UPDATE deletion_handoffs
-                 SET completed_at = ?2,
+                 SET completed_at = COALESCE(completed_at, ?2),
                      identity_status = 'completed',
                      identity_phase = 'finalize',
                      identity_blocker = NULL
-                 WHERE deletion_id = ?1 AND completed_at IS NULL",
+                 WHERE deletion_id = ?1",
                 params![job.deletion_id, timestamp(Utc::now())]
             )? == 1,
             "invalid handoff completion"
@@ -1377,7 +1381,8 @@ pub(crate) fn plan_handoff_collecting_conflicts_tx(
         };
         let payload_root_id = row.id_mismatch.then(|| row.root.execution_root_id.clone());
 
-        if pending_isolation_root_ids.contains(&row.raw.col_id) {
+        if pending_isolation_root_ids.contains(&row.raw.col_id) || job.force_delete_audit.is_some()
+        {
             isolated_conflict_rows.push(row);
             continue;
         }
@@ -1733,6 +1738,7 @@ pub(crate) fn transfer_with_live_executions(
             validate_post_commit_handoff_tx(tx, job, policy)?;
             return Ok(HandoffOutcome::Completed {
                 foreign_workspace,
+                auto_isolated_resolutions: Vec::new(),
                 conflict_resolution_consumed_at: job
                     .workspace_conflict_resolution
                     .as_ref()
@@ -2036,10 +2042,58 @@ pub(crate) fn transfer_with_live_executions(
             ),
         )?;
 
-        let record_conflict_consumed = !isolated_root_ids.is_empty() && !active_resolutions.is_empty();
+        let mut auto_isolated_resolutions = Vec::new();
+        if let Some(force_audit) = &job.force_delete_audit {
+            for isolated in &plan.isolated_conflict_rows {
+                let already_approved = active_resolutions
+                    .iter()
+                    .any(|r| r.execution_root_id == isolated.raw.col_id);
+                if !already_approved {
+                    let conflict_label = if isolated.associated {
+                        isolated.conflict_type().to_owned()
+                    } else {
+                        format!("ambiguous_{}", isolated.conflict_type())
+                    };
+                    let digest = conflict_evidence_digest(
+                        &identity,
+                        job,
+                        now,
+                        &isolated.raw,
+                        &plan.occupancy_evidence,
+                    )?;
+                    auto_isolated_resolutions.push(RetainedConflictRootDecision {
+                        incarnation,
+                        execution_root_id: isolated.raw.col_id.clone(),
+                        conflict_type: conflict_label,
+                        stopped_at: now,
+                        decided_at: now,
+                        evidence_sha256: digest,
+                        consumed_at: Some(now),
+                        invalidated_at: None,
+                    });
+                    super::conflict_resolution::record_force_delete_recovery_decision_tx(
+                        tx,
+                        &job.deletion_id,
+                        job,
+                        crate::types::ForceDeleteRecoveryDecisionSummary {
+                            decision: "retain_conflicting_root".into(),
+                            operator: force_audit.control_principal.clone(),
+                            decided_at: now,
+                            execution_root_id: Some(isolated.raw.col_id.clone()),
+                        },
+                    )?;
+                }
+            }
+        }
+
+        let record_conflict_consumed =
+            !isolated_root_ids.is_empty() && (!active_resolutions.is_empty() || !auto_isolated_resolutions.is_empty());
         let record_reverify_consumed = active_reverify.is_some();
         let record_policy_migration_consumed = active_policy_migration.is_some();
         let mut updated_job_after_consumption = job.clone();
+        for decision in &auto_isolated_resolutions {
+            updated_job_after_consumption.record_workspace_conflict_resolution(decision.clone());
+        }
         let (conflict_resolution_consumed_at, reverify_consumed_at, policy_migration_consumed_at) =
             if record_conflict_consumed
                 || record_reverify_consumed
@@ -2109,6 +2163,7 @@ pub(crate) fn transfer_with_live_executions(
 
         Ok(HandoffOutcome::Completed {
             foreign_workspace,
+            auto_isolated_resolutions,
             conflict_resolution_consumed_at,
             reverify_consumed_at,
             policy_migration_consumed_at,

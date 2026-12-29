@@ -584,3 +584,236 @@ async fn cli_deletion_record_human_output_renders_quarantine_evidence() -> Resul
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_batch_deletion_repair_all_stopped_and_force_takeover_converge_to_zero() -> Result<()> {
+    let f = CliFixture::new(true).await?;
+    let db = f.host.runtime_db();
+
+    // Seed two clean 0-row missing-proof Deleted tombstones parked in
+    // NeedsAttention / Finalize (production 1,783 shape).
+    for name in ["batch-missing-proof-a", "batch-missing-proof-b"] {
+        let _id = f.host.create_named_agent(name, None).await?;
+        let (_, _, _) = f
+            .host
+            .begin_public_agent_deletion(name, false, "operator")
+            .await?;
+        let mut completed_job = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(name) {
+                    if j.status == AgentDeletionStatus::Completed {
+                        break j;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let now = Utc::now();
+        let tombstone_rev = f
+            .host
+            .agent_identity_record(name)?
+            .expect("deleted tombstone")
+            .revision;
+        completed_job.mode = holon::types::AgentDeletionMode::CleanupRepair;
+        completed_job.expected_identity_revision = tombstone_rev;
+        completed_job.phase = AgentDeletionPhase::Finalize;
+        completed_job.completed_at = None;
+        completed_job.residue_verified_at = None;
+        completed_job.park_for_attention(
+            AgentDeletionFailureKind::TerminalInvariant,
+            "private history cleanup proof is missing".into(),
+            now,
+        );
+        db.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?1",
+                [format!("agent_deletion_cleanup:{name}")],
+            )?;
+            Ok(())
+        })?;
+        db.agent_deletions().update(&completed_job)?;
+    }
+
+    // Seed one genuinely blocked NeedsAttention / Index job (foreign work_item_delegations).
+    let blocked_name = "batch-index-blocked";
+    let blocked_id = f.host.create_named_agent(blocked_name, None).await?;
+    let now_ts = Utc::now().to_rfc3339();
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO work_item_delegations
+                 (delegation_id, parent_agent_id, parent_work_item_id,
+                  child_agent_id, child_work_item_id, state,
+                  created_at, updated_at, payload_json)
+             VALUES ('del-cli-batch-1', 'foreign-parent', 'wi-p1',
+                     ?1, 'wi-c1', 'open', ?2, ?2, '{}')",
+            rusqlite::params![blocked_name, &now_ts],
+        )?;
+        Ok(())
+    })?;
+    let (_, _, _) = f
+        .host
+        .begin_public_agent_deletion(blocked_name, false, "operator")
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(blocked_name) {
+                if j.status == AgentDeletionStatus::NeedsAttention
+                    && j.phase == AgentDeletionPhase::Index
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    // 1. Batch dry-run accurately separates the 2 repairable tombstones from the
+    //    1 blocked Index job (no false safe_to_repair = true!).
+    let dry_out = f
+        .cli(&["agent", "deletion-repair", "--all-stopped", "--json"])
+        .output()
+        .await?;
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_val: Value = serde_json::from_slice(&dry_out.stdout)?;
+    assert_eq!(dry_val["total_stopped"], 3, "{dry_val}");
+    assert_eq!(dry_val["eligible_count"], 2, "{dry_val}");
+    assert_eq!(dry_val["blocked_count"], 1, "{dry_val}");
+    let token = dry_val["confirmation_token"]
+        .as_str()
+        .expect("batch confirmation token")
+        .to_owned();
+    assert!(token.starts_with("batch_deletion_repair:2:"), "{token}");
+
+    // 1b. `--reason-filter` matches public snake_case enum values (case-insensitively)
+    //     even when `last_error` does not contain the serialized enum text.
+    let ownership_filter_out = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            "--all-stopped",
+            "--reason-filter",
+            "Ownership_Resolution",
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        ownership_filter_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ownership_filter_out.stderr)
+    );
+    let ownership_val: Value = serde_json::from_slice(&ownership_filter_out.stdout)?;
+    assert_eq!(ownership_val["total_stopped"], 3, "{ownership_val}");
+    assert_eq!(ownership_val["matched_filter"], 1, "{ownership_val}");
+    assert_eq!(ownership_val["eligible_count"], 0, "{ownership_val}");
+    assert_eq!(ownership_val["blocked_count"], 1, "{ownership_val}");
+    assert_eq!(
+        ownership_val["blocked"][0]["agent_id"], blocked_name,
+        "{ownership_val}"
+    );
+
+    let manual_filter_out = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            "--all-stopped",
+            "--reason-filter",
+            "MANUAL_INTERVENTION",
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        manual_filter_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&manual_filter_out.stderr)
+    );
+    let manual_val: Value = serde_json::from_slice(&manual_filter_out.stdout)?;
+    assert_eq!(manual_val["matched_filter"], 2, "{manual_val}");
+    assert_eq!(manual_val["eligible_count"], 2, "{manual_val}");
+    assert_eq!(manual_val["blocked_count"], 0, "{manual_val}");
+    assert_eq!(
+        manual_val["eligible_by_next_action"]["finish_deleted_cleanup"], 2,
+        "{manual_val}"
+    );
+
+    // 2. Mismatched token fails closed without mutating stopped jobs.
+    let bad_apply = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            "--all-stopped",
+            "--apply",
+            "--confirmation-token",
+            "batch_deletion_repair:2:0000",
+        ])
+        .output()
+        .await?;
+    assert!(!bad_apply.status.success());
+
+    // 3. Matching `--apply --confirmation-token` converges the 2 missing-proof
+    //    tombstones to Completed in short transactions.
+    let apply_out = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            "--all-stopped",
+            "--apply",
+            "--confirmation-token",
+            &token,
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        apply_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_val: Value = serde_json::from_slice(&apply_out.stdout)?;
+    assert_eq!(apply_val["applied_count"], 2, "{apply_val}");
+    assert_eq!(apply_val["blocked_count"], 1, "{apply_val}");
+    assert_eq!(apply_val["failed_count"], 0, "{apply_val}");
+
+    // 4. Rescue the remaining blocked Index job via `--force` takeover and verify
+    //    needs_attention converges to 0.
+    let inc_s = blocked_id.incarnation.to_string();
+    let force_out = f
+        .cli(&[
+            "agent",
+            "delete",
+            blocked_name,
+            "--force",
+            "--expected-incarnation",
+            &inc_s,
+            "--no-archive",
+            "--yes",
+            "--reason",
+            "converge blocked index job",
+            "--wait",
+        ])
+        .output()
+        .await?;
+    assert!(
+        force_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&force_out.stderr)
+    );
+
+    let list_out = f.cli(&["agent", "deletions", "--json"]).output().await?;
+    assert!(list_out.status.success());
+    let list_val: Value = serde_json::from_slice(&list_out.stdout)?;
+    assert_eq!(
+        list_val["deletions"].as_array().unwrap().len(),
+        0,
+        "all stopped deletions must converge to 0: {list_val}"
+    );
+
+    Ok(())
+}

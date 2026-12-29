@@ -4,7 +4,7 @@ use super::super::agent_deletion_cleanup::{
     check_sealed_projections_tx, purge_sealed_projections_tx, SEALED_PROJECTIONS,
 };
 use super::*;
-use crate::types::AgentDeletionRequiredInput;
+use crate::types::{AgentDeletionMode, AgentDeletionRequiredInput};
 use holon_domain::SealedIdCleanup;
 use rusqlite::types::ValueRef;
 
@@ -141,9 +141,10 @@ pub(super) fn inspect(
     identity: &AgentIdentityRecord,
     job: &AgentDeletionJob,
 ) -> Result<Option<Assessment>> {
-    if job.mode != AgentDeletionMode::CleanupRepair
-        || job.status != AgentDeletionStatus::NeedsAttention
-        || job.phase != AgentDeletionPhase::Finalize
+    if !matches!(
+        job.status,
+        AgentDeletionStatus::NeedsAttention | AgentDeletionStatus::Quarantined
+    ) || job.phase != AgentDeletionPhase::Finalize
     {
         return Ok(None);
     }
@@ -175,6 +176,48 @@ pub(super) fn inspect(
         inbox_records,
         inbox_causes,
     };
+    for (table, sql) in [
+        (
+            "provider_queue_parking",
+            "SELECT * FROM provider_queue_parking WHERE agent_id=?1 ORDER BY rowid",
+        ),
+        (
+            "provider_recovery_episodes",
+            "SELECT * FROM provider_recovery_episodes WHERE CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.agent_id')=?1 ELSE 0 END ORDER BY episode_key",
+        ),
+        (
+            "provider_recovery_requests",
+            "SELECT * FROM provider_recovery_requests WHERE episode_key IN (SELECT episode_key FROM provider_recovery_episodes WHERE CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.agent_id')=?1 ELSE 0 END) OR (NOT EXISTS (SELECT 1 FROM provider_recovery_episodes e WHERE e.episode_key=provider_recovery_requests.episode_key) AND CASE WHEN json_valid(scopes_json) THEN EXISTS (SELECT 1 FROM json_each(scopes_json) s WHERE json_extract(s.value,'$.scope.agent_id')=?1 OR json_extract(s.value,'$.agent_id')=?1) ELSE 0 END) ORDER BY request_id",
+        ),
+        (
+            "source_revision_repair_block_sources",
+            "SELECT * FROM source_revision_repair_block_sources WHERE agent_id=?1 OR episode_id IN (SELECT episode_id FROM source_revision_repair_blocks WHERE agent_id=?1) ORDER BY agent_id, incarnation, message_id, episode_id",
+        ),
+        (
+            "provider_recovery_budget_baselines",
+            "SELECT * FROM provider_recovery_budget_baselines WHERE agent_id=?1 ORDER BY agent_id, root_message_id",
+        ),
+        (
+            "provider_recovery_successors",
+            "SELECT * FROM provider_recovery_successors WHERE agent_id=?1 ORDER BY agent_id, root_message_id, source_turn_id",
+        ),
+        (
+            "queue_dispatch_order",
+            "SELECT * FROM queue_dispatch_order WHERE agent_id=?1 ORDER BY agent_id, message_id",
+        ),
+        (
+            "queue_injection_requests",
+            "SELECT * FROM queue_injection_requests WHERE agent_id=?1 ORDER BY agent_id, message_id",
+        ),
+        (
+            "queue_message_dispositions",
+            "SELECT * FROM queue_message_dispositions WHERE agent_id=?1 ORDER BY agent_id, identity_incarnation, message_id",
+        ),
+    ] {
+        if table_exists_tx(tx, table)? {
+            snapshot(tx, id, &mut hash, sql)?;
+        }
+    }
     for sql in [
         "SELECT * FROM agent_identities WHERE agent_id=?1",
         "SELECT * FROM agent_deletion_jobs WHERE agent_id=?1",
@@ -186,25 +229,33 @@ pub(super) fn inspect(
     }
     a.digest = format!("{:x}", hash.finalize());
     a.legacy_metadata = legacy_job_metadata(job);
-    // Reincarnation is strictly revision-increasing. The cleanup job pins
-    // the exact tombstone revision; no first-generation assumption is needed.
+    // Reincarnation is strictly revision-increasing. A `cleanup_repair` job
+    // pins the exact tombstone revision; a legacy `delete` / `parent_cleanup`
+    // job that already tombstoned the identity recorded the pre-fence revision
+    // (`expected_identity_revision <= identity.revision`).
     let aligned: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_identities i JOIN agent_deletion_jobs j USING(agent_id)
          JOIN agent_identity_reservations r USING(agent_id)
          WHERE i.agent_id=?1 AND i.status='deleted' AND j.deletion_id=?2
            AND r.reservation_state='retired' AND r.retired_at IS NOT NULL
-           AND j.status='needs_attention' AND j.phase='finalize')",
+           AND j.status IN ('needs_attention','quarantined') AND j.phase='finalize')",
         params![id, job.deletion_id],
         |r| r.get(0),
     )?;
+    let revision_ok = if job.mode == AgentDeletionMode::CleanupRepair {
+        job.expected_identity_revision == identity.revision
+    } else {
+        job.expected_identity_revision <= identity.revision
+    };
+    let timestamp_ok = identity.incarnation == 1
+        || job.mode == AgentDeletionMode::CleanupRepair
+        || job.created_at >= identity.created_at;
     if !aligned || job.agent_id != *id || job.deletion_id.is_empty() || identity.incarnation == 0
-        || identity.deleted_at.is_none() || job.created_at < identity.created_at
-        || job.expected_identity_revision != identity.revision
+        || identity.deleted_at.is_none() || !timestamp_ok
+        || !revision_ok
         || job.required_input == Some(AgentDeletionRequiredInput::AbandonDecision)
         || job.workspace_conflict.is_some() {
         a.blocker = Some("deleted_cleanup_job_mismatch".into());
-    } else if counts == [0;4] {
-        return Ok(None);
     } else if scalar_tx(tx, "SELECT EXISTS(SELECT 1 FROM agent_supervisions WHERE (supervisor_agent_id=?1 OR child_agent_id=?1) AND state!='closed') OR EXISTS(SELECT 1 FROM pending_artifact_deletions WHERE agent_id=?1)",id)? != 0 {
         a.blocker = Some("deleted_cleanup_unsettled".into());
     } else if scalar_tx(tx, "SELECT EXISTS(SELECT 1 FROM operator_notifications WHERE agent_id=?1 AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.agent_id') IS NOT agent_id OR json_extract(payload_json,'$.notification_id') IS NOT notification_id ELSE 1 END)

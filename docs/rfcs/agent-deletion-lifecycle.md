@@ -1216,3 +1216,64 @@ identity restoration or recreation occurs. A verified identical retry returns
 the completed result without another purge or audit. The `Deleted` tombstone
 remains until a separate ordinary create passes the unchanged recreation gate;
 a stale request cannot act on the new incarnation.
+
+## Convergent Post-Admission Deletion, Full-State Force Takeover, and Batch Repair (#6026)
+
+To prevent admitted deletions from stalling indefinitely without introducing a
+new bad-debt job status or schema migration, the deletion engine and
+control-plane escape hatches enforce convergent post-admission semantics:
+
+1. **Bidirectional peer `message-wait` receipt convergence (#6026)**:
+   two-scope `input_mutation_receipts` created by peer `AgentMessageWait`
+   admission (`route = transition`) bind both caller and target scopes. When
+   the caller is deleted while the target remains alive, `Index` verifies the
+   immutable checksum-protected receipt and delivery correlation, purges the
+   caller's private rows, and retains the shared receipt for the living target
+   (including across caller same-ID reincarnation); when the target is later
+   deleted, the shared receipt is purged cleanly. Open parent-supervised waits
+   still fail closed if a parent attempts to purge before closing child
+   supervision.
+2. **`Finalize` derived-table straggler sweep & clean missing-proof minting**:
+   write paths for `agent_brief_read_cursors`, `operator_notifications`, and
+   `provider_recovery_episodes` enforce `Deleting`/`Deleted` identity fences.
+   During `Finalize` (and `finish_deleted_cleanup` on `Deleted` tombstones,
+   including legacy 0-row missing-proof tombstones and `Delete`-mode
+   tombstones), the runtime sweeps derived non-exportable stragglers
+   (`SEALED_PROJECTIONS`, `provider_queue_parking`,
+   `provider_recovery_requests`, `provider_recovery_episodes`, and
+   `PURGE_ONLY_TABLES`) and mints a verified `CleanupProof` once all exportable
+   private history tables are provably empty.
+3. **Full-state `--force` takeover & `agents_quarantine` reincarnation safety**:
+   `holon agent delete <id> --force` accepts any non-default target even when
+   `canonical_relations` are missing/unresolved, validates target eligibility,
+   cascade requirements, existing-job policy conflicts, confirmation-token
+   scope, and non-abortable live blockers under admission locks before aborting
+   live turns on the confirmed scope (never aborting runs on rejected requests),
+   reconciles unloaded `unknown_execution` running projections, and takes over
+   stopped/stuck deletion jobs (`NeedsAttention`, `Quarantined`,
+   `RetryableFailed`, or missing-job `Deleting`/`Deleted`) in place on the
+   original `deletion_id` (recording `"force_delete_takeover"`, while keeping
+   mutual exclusion for in-flight jobs with a different policy, preserving
+   matching in-flight cascaded force-delete jobs untouched, and rejecting
+   bypasses of stopped archive-enabled `Archive` jobs or `--no-archive` strips
+   on existing archive-enabled jobs). On `--force` jobs, `#5574` conflicting
+   `execution_root_entries` rows are isolated automatically as
+   `registration_conflict_retained` in `deletion_resources`, shared blocking
+   records (`content_reports`, `work_item_delegations`) are detached with host
+   audit, and `AgentHome` directories containing linked Git checkouts are
+   retained (`cleanup_deferred = ["linked_checkout"]`) rather than deleted. If
+   a retained `AgentHome` still exists on disk when the released ID is
+   recreated, `reincarnate_deleted_agent` atomically renames it into
+   `<data_dir>/agents_quarantine/<agent>-inc<n>-<ts>` with host audit
+   `agent_home_quarantined_for_reincarnation` before bootstrapping the new
+   incarnation.
+4. **Single-source `Index` repair preflight & short-transaction batch CLI**:
+   `inspect_deletion_repair` runs the same `check_index_pre_purge_readiness_tx`
+   checks as `Index` private-history purge, preventing false
+   `safe_to_repair = true` previews when DB-resident `Index` ownership is still
+   blocked. `holon agent deletion-repair --all-stopped [--reason-filter <substr>]`
+   inspects all stopped deletion jobs (`needs_attention` and `quarantined`),
+   mints a snapshot-bound `batch_deletion_repair:<count>:<sha256>` token, and
+   with `--apply --confirmation-token <token>` applies each eligible repair in
+   its own independent short transaction without holding a monolithic write
+   lock across the queue.

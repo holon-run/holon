@@ -6938,6 +6938,8 @@ async fn handle_agent_command(
         }
         Some(AgentCommands::DeletionRepair {
             agent_id,
+            all_stopped,
+            reason_filter,
             apply,
             expected_incarnation,
             deletion_id,
@@ -6954,6 +6956,17 @@ async fn handle_agent_command(
                 None
             };
             let client = client_or_local(config, remote_client, caller)?;
+            if all_stopped {
+                return handle_batch_agent_deletion_repair(
+                    &client,
+                    reason_filter.as_deref(),
+                    apply,
+                    confirmation_token.as_deref(),
+                )
+                .await;
+            }
+            let agent_id =
+                agent_id.context("missing <AGENT_ID> (or pass --all-stopped for batch repair)")?;
             if !apply {
                 let response = client.inspect_agent_deletion_repair(&agent_id).await?;
                 return print_json(&serde_json::to_value(response)?);
@@ -8537,6 +8550,320 @@ async fn handle_agent_deletions(
                 job.agent_id, job.deletion_id
             );
         }
+    }
+    Ok(())
+}
+
+fn serialized_enum_label<T: serde::Serialize>(value: T) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+fn batch_deletion_repair_matches_filter(
+    job: &holon::types::AgentDeletionJob,
+    needle_lower: &str,
+) -> bool {
+    let matches_field = |text: &str| text.to_ascii_lowercase().contains(needle_lower);
+    if job.last_error.as_deref().is_some_and(matches_field) {
+        return true;
+    }
+    if serialized_enum_label(job.phase)
+        .as_deref()
+        .is_some_and(matches_field)
+    {
+        return true;
+    }
+    if job
+        .required_input
+        .and_then(serialized_enum_label)
+        .as_deref()
+        .is_some_and(matches_field)
+    {
+        return true;
+    }
+    if job
+        .failure_kind
+        .and_then(serialized_enum_label)
+        .as_deref()
+        .is_some_and(matches_field)
+    {
+        return true;
+    }
+    if let Some(quarantine) = job.quarantine.as_ref() {
+        if matches_field(&quarantine.reason)
+            || serialized_enum_label(quarantine.phase)
+                .as_deref()
+                .is_some_and(matches_field)
+            || quarantine
+                .required_input
+                .and_then(serialized_enum_label)
+                .as_deref()
+                .is_some_and(matches_field)
+            || quarantine
+                .failure_kind
+                .and_then(serialized_enum_label)
+                .as_deref()
+                .is_some_and(matches_field)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_batch_deletion_repair_token(
+    reason_filter: Option<&str>,
+    eligible: &[(
+        String,
+        holon::types::AgentDeletionJob,
+        holon::types::AgentDeletionRepairResponse,
+    )],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"batch-deletion-repair-v1|filter=");
+    hasher.update(reason_filter.unwrap_or("").as_bytes());
+    for (agent_id, job, inspect) in eligible {
+        hasher.update(b"|item=");
+        hasher.update(agent_id.as_bytes());
+        hasher.update(b":");
+        hasher.update(job.deletion_id.as_bytes());
+        hasher.update(b":");
+        hasher.update(inspect.diagnostic.evidence_hash.as_bytes());
+        if let Some(item_token) = inspect.diagnostic.confirmation_token.as_deref() {
+            hasher.update(b":");
+            hasher.update(item_token.as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("batch_deletion_repair:{}:{hex}", eligible.len())
+}
+
+async fn handle_batch_agent_deletion_repair(
+    client: &LocalClient,
+    reason_filter: Option<&str>,
+    apply: bool,
+    confirmation_token: Option<&str>,
+) -> Result<()> {
+    if !apply && confirmation_token.is_some() {
+        anyhow::bail!(
+            "--confirmation-token with --all-stopped is only valid together with --apply"
+        );
+    }
+    let needs_attention = client.list_agent_deletions_needing_attention().await?;
+    let quarantined = client.list_agent_deletions_quarantined().await?;
+    let mut stopped_by_agent = BTreeMap::<String, holon::types::AgentDeletionJob>::new();
+    for job in needs_attention
+        .deletions
+        .into_iter()
+        .chain(quarantined.deletions.into_iter())
+    {
+        stopped_by_agent.insert(job.agent_id.clone(), job);
+    }
+    let total_stopped = stopped_by_agent.len();
+    let needle_lower = reason_filter.map(str::to_ascii_lowercase);
+    let filtered_jobs: Vec<(String, holon::types::AgentDeletionJob)> = stopped_by_agent
+        .into_iter()
+        .filter(|(_, job)| {
+            needle_lower
+                .as_deref()
+                .is_none_or(|needle| batch_deletion_repair_matches_filter(job, needle))
+        })
+        .collect();
+    let matched_filter = filtered_jobs.len();
+
+    let mut eligible = Vec::new();
+    let mut blocked = Vec::new();
+    let mut skipped_drifted = Vec::new();
+
+    for (agent_id, job) in filtered_jobs {
+        match client.inspect_agent_deletion_repair(&agent_id).await {
+            Ok(inspect) => {
+                if inspect.diagnostic.safe_to_repair
+                    && inspect.diagnostic.confirmation_token.is_some()
+                    && inspect.diagnostic.observed_phase.is_some()
+                    && inspect.diagnostic.job_revision.is_some()
+                {
+                    eligible.push((agent_id, job, inspect));
+                } else {
+                    blocked.push(serde_json::json!({
+                        "agent_id": agent_id,
+                        "deletion_id": job.deletion_id,
+                        "status": job.status,
+                        "phase": job.phase,
+                        "last_error": job.last_error,
+                        "verdict": inspect.diagnostic.verdict,
+                        "next_action": inspect.diagnostic.next_action,
+                        "blockers": inspect.diagnostic.blockers,
+                        "missing_evidence": inspect.diagnostic.missing_evidence,
+                    }));
+                }
+            }
+            Err(err) => {
+                if err
+                    .downcast_ref::<LocalHttpError>()
+                    .is_some_and(|http| http.status_code == 404)
+                {
+                    skipped_drifted.push(serde_json::json!({
+                        "agent_id": agent_id,
+                        "deletion_id": job.deletion_id,
+                        "stage": "inspect",
+                        "reason": format!("{err:#}"),
+                    }));
+                } else {
+                    return Err(err).with_context(|| {
+                        format!("failed to inspect deletion repair for `{agent_id}`")
+                    });
+                }
+            }
+        }
+    }
+
+    let expected_token = (!eligible.is_empty())
+        .then(|| compute_batch_deletion_repair_token(reason_filter, &eligible));
+
+    if !apply {
+        let mut by_next_action = BTreeMap::<String, usize>::new();
+        let eligible_items: Vec<serde_json::Value> = eligible
+            .iter()
+            .map(|(agent_id, job, inspect)| {
+                let action_key = serialized_enum_label(inspect.diagnostic.next_action)
+                    .unwrap_or_else(|| format!("{:?}", inspect.diagnostic.next_action));
+                *by_next_action.entry(action_key).or_insert(0) += 1;
+                serde_json::json!({
+                    "agent_id": agent_id,
+                    "deletion_id": job.deletion_id,
+                    "expected_incarnation": inspect.diagnostic.expected_incarnation,
+                    "observed_phase": inspect.diagnostic.observed_phase,
+                    "next_action": inspect.diagnostic.next_action,
+                    "evidence_hash": inspect.diagnostic.evidence_hash,
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({
+            "mode": "batch_all_stopped",
+            "dry_run": true,
+            "applied": false,
+            "reason_filter": reason_filter,
+            "total_stopped": total_stopped,
+            "matched_filter": matched_filter,
+            "eligible_count": eligible_items.len(),
+            "blocked_count": blocked.len(),
+            "skipped_drifted_count": skipped_drifted.len(),
+            "eligible_by_next_action": by_next_action,
+            "confirmation_token": expected_token,
+            "eligible": eligible_items,
+            "blocked": blocked,
+            "skipped_drifted": skipped_drifted,
+        }));
+    }
+
+    let provided_token = confirmation_token.context(
+        "--all-stopped --apply requires --confirmation-token from a matching dry-run (`holon agent deletion-repair --all-stopped`)",
+    )?;
+    let Some(expected_token) = expected_token else {
+        anyhow::bail!(
+            "no stopped deletion jobs are currently eligible for batch deletion-repair (matched_filter={matched_filter}, blocked={})",
+            blocked.len()
+        );
+    };
+    anyhow::ensure!(
+        provided_token == expected_token,
+        "batch deletion-repair confirmation token is stale or does not match current stopped-job snapshot; re-run `holon agent deletion-repair --all-stopped{}` to inspect fresh evidence",
+        reason_filter
+            .map(|f| format!(" --reason-filter {f:?}"))
+            .unwrap_or_default()
+    );
+
+    let mut applied_items = Vec::new();
+    let mut idempotent_items = Vec::new();
+    let mut failed_items = Vec::new();
+
+    for (agent_id, job, inspect) in eligible {
+        let request = AgentDeletionRepairRequest {
+            apply: true,
+            expected_incarnation: inspect.diagnostic.expected_incarnation,
+            deletion_id: inspect.diagnostic.deletion_id.clone(),
+            observed_phase: inspect
+                .diagnostic
+                .observed_phase
+                .expect("eligible item checked for observed_phase"),
+            identity_revision: inspect.diagnostic.identity_revision,
+            job_revision: inspect
+                .diagnostic
+                .job_revision
+                .expect("eligible item checked for job_revision"),
+            evidence_revision: inspect.diagnostic.evidence_revision,
+            evidence_hash: inspect.diagnostic.evidence_hash.clone(),
+            confirmation_token: inspect.diagnostic.confirmation_token.clone(),
+        };
+        match client
+            .apply_agent_deletion_repair(&agent_id, &request)
+            .await
+        {
+            Ok(resp) => {
+                let entry = serde_json::json!({
+                    "agent_id": agent_id,
+                    "deletion_id": job.deletion_id,
+                    "next_action": resp.diagnostic.next_action,
+                    "after": resp.after,
+                    "audit_id": resp.audit_id,
+                    "idempotent": resp.idempotent,
+                });
+                if resp.idempotent {
+                    idempotent_items.push(entry);
+                } else {
+                    applied_items.push(entry);
+                }
+            }
+            Err(err) => {
+                if err
+                    .downcast_ref::<LocalHttpError>()
+                    .is_some_and(|http| matches!(http.status_code, 404 | 409))
+                {
+                    skipped_drifted.push(serde_json::json!({
+                        "agent_id": agent_id,
+                        "deletion_id": job.deletion_id,
+                        "stage": "apply",
+                        "reason": format!("{err:#}"),
+                    }));
+                } else {
+                    failed_items.push(serde_json::json!({
+                        "agent_id": agent_id,
+                        "deletion_id": job.deletion_id,
+                        "error": format!("{err:#}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    print_json(&serde_json::json!({
+        "mode": "batch_all_stopped",
+        "dry_run": false,
+        "applied": failed_items.is_empty(),
+        "reason_filter": reason_filter,
+        "total_stopped": total_stopped,
+        "matched_filter": matched_filter,
+        "applied_count": applied_items.len(),
+        "idempotent_count": idempotent_items.len(),
+        "blocked_count": blocked.len(),
+        "skipped_drifted_count": skipped_drifted.len(),
+        "failed_count": failed_items.len(),
+        "applied_items": applied_items,
+        "idempotent_items": idempotent_items,
+        "blocked": blocked,
+        "skipped_drifted": skipped_drifted,
+        "failed": failed_items,
+    }))?;
+    if !failed_items.is_empty() {
+        return Err(CliDiagnosticReported.into());
     }
     Ok(())
 }

@@ -106,12 +106,36 @@ macro_rules! receipt_member {
 const RECEIPT_MEMBER: &str = receipt_member!();
 // Exact readonly Stop groups are validated by assert_command_ownership_tx in
 // the same transaction. Their whole receipt stays with the parent writer.
+// Likewise, accepted two-scope message-wait Queue receipts stay with their
+// target receiver (`delivery_receipt.target_agent_id`) so caller-first deletion
+// preserves the live target's immutable delivery receipt (#6026).
 const RECEIPT_OWNER: &str = concat!(
     receipt_member!(),
     " AND NOT COALESCE(json_extract(outcome_json,'$.result.kind')='task'
       AND json_type(outcome_json,'$.result.stop')='object'
-      AND json_extract(outcome_json,'$.result.stop.scope.agent_id') != ?1,0)"
+      AND json_extract(outcome_json,'$.result.stop.scope.agent_id') != ?1,0)",
+    " AND NOT COALESCE(json_extract(outcome_json,'$.result.kind')='transition'
+      AND json_type(outcome_json,'$.delivery_receipt')='object'
+      AND json_extract(outcome_json,'$.delivery_receipt.target_agent_id') != ?1,0)"
 );
+
+const ORPHAN_PROVIDER_RECOVERY_REQUESTS: &str = "episode_key IN (
+    SELECT episode_key FROM provider_recovery_episodes
+    WHERE CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.agent_id') = ?1 ELSE 0 END
+  ) OR (
+    NOT EXISTS (
+      SELECT 1 FROM provider_recovery_episodes e
+      WHERE e.episode_key = provider_recovery_requests.episode_key
+    )
+    AND CASE
+      WHEN json_valid(scopes_json) THEN EXISTS (
+        SELECT 1 FROM json_each(scopes_json) s
+        WHERE json_extract(s.value,'$.scope.agent_id') = ?1
+           OR json_extract(s.value,'$.agent_id') = ?1
+      )
+      ELSE 0
+    END
+  )";
 
 // Private dependent projections, child-before-source for both archive/purge.
 // Original seed ownership, not today's binding, owns legacy/unbound captures.
@@ -125,11 +149,11 @@ const DOMAIN_DEPENDENT_TABLES: &[(&str, &str)] = &[
     ),
     (
         "provider_recovery_requests",
-        "episode_key IN (SELECT episode_key FROM provider_recovery_episodes WHERE json_extract(binding_json,'$.agent_id') = ?1)",
+        ORPHAN_PROVIDER_RECOVERY_REQUESTS,
     ),
     (
         "provider_recovery_episodes",
-        "json_extract(binding_json,'$.agent_id') = ?1",
+        "CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.agent_id') = ?1 ELSE 0 END",
     ),
 ];
 
@@ -148,10 +172,10 @@ const COMMAND_DEPENDENT_TABLES: &[(&str, &str)] = &[
 
 // Internal records and derived projections are purged at Index, not exported.
 // Children precede their sources, including queue_entries and repair blocks.
-const PURGE_ONLY_TABLES: &[(&str, &str)] = &[
+pub(super) const PURGE_ONLY_TABLES: &[(&str, &str)] = &[
     (
         "source_revision_repair_block_sources",
-        "episode_id IN (SELECT episode_id FROM source_revision_repair_blocks WHERE agent_id = ?1)",
+        "agent_id = ?1 OR episode_id IN (SELECT episode_id FROM source_revision_repair_blocks WHERE agent_id = ?1)",
     ),
     ("provider_recovery_budget_baselines", "agent_id = ?1"),
     ("provider_recovery_successors", "agent_id = ?1"),
@@ -417,6 +441,7 @@ pub(crate) fn purge_private_history_with_batch_rows(
             );
             assert_execution_settled_tx(tx, agent_id)?;
             assert_no_live_resources_tx(tx, agent_id)?;
+            force_detach_shared_blocking_records_tx(tx, agent_id)?;
             if proof.purge_started && !proof.purged {
                 assert_safe_ownership_without_commands_tx(tx, agent_id)?;
             } else {
@@ -597,7 +622,9 @@ pub(crate) fn export_private_history(
     connection.pragma_update(None, "query_only", true)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
     fenced_identity_tx(&tx, agent_id, expected_incarnation)?;
-    assert_safe_ownership_tx(&tx, agent_id)?;
+    let is_force = is_active_force_delete_job_tx(&tx, agent_id)?;
+    assert_safe_ownership_inner(&tx, agent_id, true, None, is_force)
+        .map_err(mark_ownership_assert)?;
     assert_payload_ownership_tx(&tx, agent_id)?;
     assert_search_schema_tx(&tx)?;
     let mut tables = serde_json::Map::new();
@@ -658,6 +685,79 @@ pub(super) const SEALED_PROJECTIONS: [&str; 4] = [
     "operator_inbox_recent",
 ];
 
+pub(super) const SEALED_DERIVED_PRIVATE_TABLES: [&str; 5] = [
+    "agent_brief_read_cursors",
+    "memory_index_cursors",
+    "operator_notifications",
+    "operator_inbox_recent",
+    "provider_queue_parking",
+];
+
+pub(super) const SEALED_DERIVED_DEPENDENT_TABLES: [&str; 2] =
+    ["provider_recovery_requests", "provider_recovery_episodes"];
+
+fn assert_sealed_projection_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    if table_exists(tx, "operator_notifications")? {
+        let invalid: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM operator_notifications
+                WHERE agent_id = ?1
+                  AND CASE
+                      WHEN json_valid(payload_json) THEN
+                          json_extract(payload_json, '$.agent_id') IS NOT agent_id
+                          OR json_extract(payload_json, '$.notification_id') IS NOT notification_id
+                      ELSE 1
+                  END
+            )",
+            [agent_id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !invalid,
+            "malformed or conflicting operator_notifications row"
+        );
+    }
+    if table_exists(tx, "operator_inbox_recent")? && table_exists(tx, "briefs")? {
+        let foreign_brief: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM operator_inbox_recent r
+                JOIN briefs b ON b.evidence_id = r.brief_id
+                WHERE r.agent_id = ?1 AND b.agent_id != ?1
+            )",
+            [agent_id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !foreign_brief,
+            "operator_inbox_recent references another agent's brief"
+        );
+    }
+    Ok(())
+}
+
+fn sweep_sealed_derived_tables_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    assert_sealed_projection_ownership_tx(tx, agent_id)?;
+    for &(table, predicate) in PURGE_ONLY_TABLES {
+        if table_exists(tx, table)? {
+            tx.execute(
+                &batched_delete_sql(table, predicate),
+                params![agent_id, i64::MAX],
+            )?;
+        }
+    }
+    for (table, predicate) in private_history_selections_tx(tx)? {
+        if SEALED_DERIVED_PRIVATE_TABLES.contains(&table)
+            || SEALED_DERIVED_DEPENDENT_TABLES.contains(&table)
+        {
+            tx.execute(
+                &batched_delete_sql(table, &predicate),
+                params![agent_id, i64::MAX],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_sealed_projections_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -667,6 +767,7 @@ pub(super) fn check_sealed_projections_tx(
     assert_execution_settled_tx(tx, agent_id)?;
     assert_no_live_resources_tx(tx, agent_id)?;
     assert_payload_ownership_tx(tx, agent_id)?;
+    assert_sealed_projection_ownership_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
         tx, agent_id, None, None, true,
     )
@@ -679,16 +780,131 @@ pub(super) fn purge_sealed_projections_tx(
     now: DateTime<Utc>,
 ) -> Result<()> {
     check_sealed_projections_tx(tx, agent_id, incarnation)?;
-    for (table, predicate) in private_history_selections_tx(tx)? {
-        if SEALED_PROJECTIONS.contains(&table) {
-            tx.execute(
-                &batched_delete_sql(table, &predicate),
-                params![agent_id, i64::MAX],
-            )?;
-        }
-    }
+    sweep_sealed_derived_tables_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_tx(tx, agent_id, None)?;
     finish_purge_tx(tx, agent_id, incarnation, now)
+}
+
+fn is_active_force_delete_job_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<bool> {
+    Ok(table_exists(tx, "agent_force_delete_audits")?
+        && table_exists(tx, "agent_deletion_jobs")?
+        && tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_deletion_jobs j
+                JOIN agent_force_delete_audits f USING(deletion_id)
+                WHERE j.agent_id = ?1
+            )",
+            [agent_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
+/// Read-only preflight equivalent of the pre-purge invariants enforced by
+/// [`purge_private_history_with_batch_rows`] at `Index`, so `deletion-repair`
+/// dry-run never reports `safe_to_repair = true` when re-queuing `Index` would
+/// immediately trip a deterministic live-resource, ownership, or schema check.
+pub(super) fn check_index_pre_purge_readiness_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    purge_started: bool,
+) -> Result<()> {
+    assert_no_live_resources_tx(tx, agent_id)?;
+    let is_force = is_active_force_delete_job_tx(tx, agent_id)?;
+    assert_safe_ownership_inner(tx, agent_id, !purge_started, None, is_force)
+        .map_err(mark_ownership_assert)?;
+    assert_payload_ownership_tx(tx, agent_id)?;
+    assert_search_schema_tx(tx)
+}
+
+fn force_detach_shared_blocking_records_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    let is_force = table_exists(tx, "agent_force_delete_audits")?
+        && table_exists(tx, "agent_deletion_jobs")?
+        && tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_deletion_jobs j
+                JOIN agent_force_delete_audits f USING(deletion_id)
+                WHERE j.agent_id = ?1
+            )",
+            [agent_id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if !is_force {
+        return Ok(());
+    }
+    let removed_reports = if table_exists(tx, "content_reports")? {
+        tx.execute(
+            "DELETE FROM content_reports WHERE agent_id = ?1",
+            [agent_id],
+        )?
+    } else {
+        0
+    };
+    let removed_delegations = if table_exists(tx, "work_item_delegations")? {
+        tx.execute(
+            "DELETE FROM work_item_delegations WHERE parent_agent_id = ?1 OR child_agent_id = ?1",
+            [agent_id],
+        )?
+    } else {
+        0
+    };
+    if removed_reports > 0 || removed_delegations > 0 {
+        super::evidence::append_audit_event_tx(
+            tx,
+            None,
+            &crate::types::AuditEvent::legacy(
+                "agent_force_delete_shared_records_detached",
+                serde_json::json!({
+                    "agent_id": agent_id,
+                    "removed_content_reports": removed_reports,
+                    "removed_work_item_delegations": removed_delegations,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Atomic finalize convergence: sweeps any post-Index derived/projection
+/// stragglers (cursors, notifications, internal recovery accounting) and, if
+/// all exportable private/shared history is provably 0-row cleared, mints a
+/// missing `CleanupProof` before enforcing the unmodified clearance assertion.
+/// Never erases unpurged conversational content when an archive was requested
+/// and never bypasses `assert_private_history_cleared_tx`.
+pub(crate) fn reconcile_and_verify_finalize_cleanup_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: &AgentDeletionJob,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let agent_id = &identity.agent_id;
+    force_detach_shared_blocking_records_tx(tx, agent_id)?;
+    let existing_proof = proof_tx(tx, agent_id)?;
+    let has_current_purged_proof = existing_proof.as_ref().is_some_and(|p| {
+        p.incarnation == identity.incarnation && p.settled && p.purged && !p.purge_started
+    });
+    let can_sweep_and_mint = has_current_purged_proof || job.archive_path.is_none() || {
+        job.archive_path.as_ref().is_some_and(|p| p.exists())
+            || job.cleanup_deferred.iter().any(|r| r == "unsafe_home")
+    };
+    if can_sweep_and_mint
+        && fenced_identity_tx(tx, agent_id, identity.incarnation).is_ok()
+        && assert_execution_settled_tx(tx, agent_id).is_ok()
+        && assert_no_live_resources_tx(tx, agent_id).is_ok()
+        && assert_payload_ownership_tx(tx, agent_id).is_ok()
+        && assert_sealed_projection_ownership_tx(tx, agent_id).is_ok()
+        && assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
+            tx, agent_id, None, None, true,
+        )
+        .is_ok()
+    {
+        sweep_sealed_derived_tables_tx(tx, agent_id)?;
+        if !has_current_purged_proof
+            && assert_private_history_cleared_after_proof_tx(tx, agent_id, None).is_ok()
+        {
+            write_proof_with_state_tx(tx, agent_id, identity.incarnation, true, false, now)?;
+        }
+    }
+    assert_private_history_cleared_tx(tx, agent_id)
 }
 
 fn private_history_selections_tx(tx: &Transaction<'_>) -> Result<Vec<(&'static str, String)>> {
@@ -1318,7 +1534,7 @@ fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
     assert_safe_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     assert_search_schema_tx(tx)?;
     for (table, owner) in PRIVATE_TABLES {
-        if inspecting_sealed_projections && SEALED_PROJECTIONS.contains(table) {
+        if inspecting_sealed_projections && SEALED_DERIVED_PRIVATE_TABLES.contains(table) {
             continue;
         }
         if !table_exists(tx, table)? {
@@ -1351,6 +1567,12 @@ fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
         .chain(COMMAND_DEPENDENT_TABLES)
         .chain(PURGE_ONLY_TABLES)
     {
+        if inspecting_sealed_projections
+            && (SEALED_DERIVED_DEPENDENT_TABLES.contains(&table)
+                || PURGE_ONLY_TABLES.iter().any(|(name, _)| *name == table))
+        {
+            continue;
+        }
         if table_exists(tx, table)? {
             ensure!(
                 !exists(
@@ -1605,12 +1827,12 @@ fn assert_safe_ownership_with_auto_cache_tx(
     agent_id: &str,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id, true, precomputed_auto_mismatches)
+    assert_safe_ownership_inner(tx, agent_id, true, precomputed_auto_mismatches, false)
         .map_err(mark_ownership_assert)
 }
 
 fn assert_safe_ownership_without_commands_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id, false, None).map_err(mark_ownership_assert)
+    assert_safe_ownership_inner(tx, agent_id, false, None, false).map_err(mark_ownership_assert)
 }
 
 /// Mark an ownership invariant violation, but keep a storage/IO failure on the
@@ -1628,6 +1850,7 @@ fn assert_safe_ownership_inner(
     agent_id: &str,
     check_commands: bool,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
+    allow_force_detachable_shared_records: bool,
 ) -> Result<()> {
     if check_commands {
         assert_command_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
@@ -1648,16 +1871,27 @@ fn assert_safe_ownership_inner(
         );
     }
     // These records belong jointly to another principal, not just to this agent.
-    for sql in [
-        "SELECT EXISTS(SELECT 1 FROM content_reports WHERE agent_id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM work_item_delegations WHERE parent_agent_id = ?1 OR child_agent_id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM agent_supervisions s
-         JOIN agent_identities i ON i.agent_id = s.child_agent_id
-         WHERE s.supervisor_agent_id = ?1 AND s.state != 'closed'
-           AND i.status != 'deleted')",
-    ] {
-        ensure!(!exists(tx, sql, agent_id)?, "shared history requires explicit ownership resolution");
+    // On `--force` jobs, `content_reports` and `work_item_delegations` are
+    // detached with host audit at the start of `Index` purge.
+    if !allow_force_detachable_shared_records {
+        for sql in [
+            "SELECT EXISTS(SELECT 1 FROM content_reports WHERE agent_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM work_item_delegations WHERE parent_agent_id = ?1 OR child_agent_id = ?1)",
+        ] {
+            ensure!(!exists(tx, sql, agent_id)?, "shared history requires explicit ownership resolution");
+        }
     }
+    ensure!(
+        !exists(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM agent_supervisions s
+             JOIN agent_identities i ON i.agent_id = s.child_agent_id
+             WHERE s.supervisor_agent_id = ?1 AND s.state != 'closed'
+               AND i.status != 'deleted')",
+            agent_id,
+        )?,
+        "shared history requires explicit ownership resolution"
+    );
     for (table, owners) in unclassified_ownership_schema(tx)? {
         for owner in owners {
             let predicate = if owner == "seed_id" {
@@ -1723,30 +1957,77 @@ fn assert_message_wait_receipt_owner_tx(
             && receipt.outcome.scopes.len() == 2,
         "message wait receipt is not an exact original accepted Queue admission"
     );
-    ensure!(
-        original.target_agent_id == purge_agent_id,
-        "message wait receipt targets agent {}, not purge agent {} (caller-first purge blocked)",
-        original.target_agent_id,
-        purge_agent_id
-    );
     let target_scope = prepared
         .scopes()
         .iter()
-        .find(|s| s.agent_id == purge_agent_id)
+        .find(|s| s.agent_id == original.target_agent_id)
         .context("message wait ACK omitted target scope")?;
     let caller_scope = prepared
         .scopes()
         .iter()
-        .find(|s| s.agent_id != purge_agent_id)
+        .find(|s| s.agent_id != original.target_agent_id)
         .context("message wait ACK omitted caller scope")?;
+    ensure!(
+        purge_agent_id == target_scope.agent_id || purge_agent_id == caller_scope.agent_id,
+        "message wait receipt does not belong to purge agent {purge_agent_id}"
+    );
+    let purging_target = purge_agent_id == target_scope.agent_id;
+    let task_id = original
+        .correlation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .context("original message wait receipt omitted Task correlation")?;
+
     let caller = identity_tx(tx, &caller_scope.agent_id)
         .context("message wait caller identity is missing")?;
-    ensure!(
-        caller.incarnation == caller_scope.identity_incarnation,
-        "message wait caller incarnation differs from original scope group"
-    );
-    let target = fenced_identity_tx(tx, purge_agent_id, target_scope.identity_incarnation)
-        .context("message wait target incarnation differs from original scope group")?;
+    let target = if purging_target {
+        let caller_reincarnated_after_purge = if caller.incarnation
+            == caller_scope.identity_incarnation
+        {
+            false
+        } else if caller.incarnation > caller_scope.identity_incarnation {
+            let old_task_exists = exists(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1)",
+                task_id,
+            )?;
+            let reservation_source: Option<String> =
+                if table_exists(tx, "agent_identity_reservations")? {
+                    tx.query_row(
+                        "SELECT source FROM agent_identity_reservations WHERE agent_id = ?1",
+                        [&caller.agent_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
+            let caller_proof_purged = proof_tx(tx, &caller.agent_id)?
+                .is_some_and(|p| p.incarnation >= caller_scope.identity_incarnation && p.purged);
+            ensure!(
+                !old_task_exists
+                    && (reservation_source.as_deref() == Some("reincarnation")
+                        || caller_proof_purged),
+                "message wait caller incarnation differs from original scope group"
+            );
+            true
+        } else {
+            bail!("message wait caller incarnation differs from original scope group");
+        };
+        let _ = caller_reincarnated_after_purge;
+        fenced_identity_tx(tx, purge_agent_id, target_scope.identity_incarnation)
+            .context("message wait target incarnation differs from original scope group")?
+    } else {
+        fenced_identity_tx(tx, purge_agent_id, caller_scope.identity_incarnation)
+            .context("message wait caller incarnation differs from original scope group")?;
+        let target = identity_tx(tx, &target_scope.agent_id)
+            .context("message wait target identity is missing")?;
+        ensure!(
+            target.incarnation == target_scope.identity_incarnation,
+            "message wait target incarnation differs from original scope group"
+        );
+        target
+    };
 
     // Classify from immutable admission evidence captured in the checksum-validated
     // receipt rather than current display identity or a single route field.
@@ -1789,7 +2070,7 @@ fn assert_message_wait_receipt_owner_tx(
     };
 
     let relations =
-        super::agent_relations::canonical_relations_from_connection(tx, purge_agent_id)?
+        super::agent_relations::canonical_relations_from_connection(tx, &target.agent_id)?
             .context("message wait target has no canonical relations")?;
     ensure!(
         relations.resolution == AgentCanonicalResolution::Resolved,
@@ -1887,11 +2168,17 @@ fn assert_message_wait_receipt_owner_tx(
         }
     }
 
-    let task_id = original
-        .correlation_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .context("original message wait receipt omitted Task correlation")?;
+    if !purging_target && mode == MessageWaitAdmissionMode::SupervisedFollowUp {
+        ensure!(
+            relations
+                .supervision
+                .as_ref()
+                .is_some_and(|s| s.state == AgentSupervisionState::Closed)
+                || target.status == AgentRegistryStatus::Deleted,
+            "supervised message wait parent cannot purge before supervised child {} closes supervision",
+            target.agent_id
+        );
+    }
     ensure!(
         receipt
             .outcome
@@ -1938,7 +2225,10 @@ fn assert_message_wait_receipt_owner_tx(
     let incarnation_ok = delivery
         .expected_incarnation
         .is_none_or(|inc| inc == target_scope.identity_incarnation);
-    let terminal_ok = delivery.state.is_terminal();
+    // Target's fence cancels active deliveries to target; when purging caller
+    // first while target stays active, target's inbound delivery may still be
+    // queued/dispatched or already terminal.
+    let terminal_ok = !purging_target || delivery.state.is_terminal();
     let caller_ok = delivery.caller.caller_agent_id.as_deref() == Some(caller.agent_id.as_str())
         && delivery.caller.caller_principal == format!("agent:{}", caller.agent_id)
         && delivery.caller.principal_kind == admission.principal_kind
@@ -1959,93 +2249,97 @@ fn assert_message_wait_receipt_owner_tx(
         task_ok
     );
 
-    let (owner, linked_child, kind, status, payload): (
-        String,
-        Option<String>,
-        String,
-        String,
-        String,
-    ) = tx
+    let caller_task_row: Option<(String, Option<String>, String, String, String)> = tx
         .query_row(
             "SELECT owner_agent_id,child_agent_id,kind,status,payload_json FROM tasks WHERE task_id=?1",
             [task_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .optional()?
-        .context("message wait Task record is missing")?;
-    let task = super::repositories::decode_task_payload(&payload)?;
-    let target_ref = task
-        .target()
-        .context("message wait Task has no typed target")?;
-    let detail = task
-        .detail
-        .as_ref()
-        .context("message wait Task has no admission binding")?;
-    ensure!(
-        task.id == task_id
-            && task.agent_id == caller.agent_id
-            && owner == task.agent_id
-            && task.kind == TaskKind::AgentMessageWait
-            && task.kind.as_str() == kind
-            && serde_json::to_value(&task.status)?.as_str() == Some(status.as_str()),
-        "message wait Task ownership or kind differs from original ACK"
-    );
-    ensure!(
-        super::repositories::is_terminal_task_status(&task.status),
-        "message wait Task is not terminal"
-    );
-    let detail_child_id = detail.get("child_agent_id");
-    match mode {
-        MessageWaitAdmissionMode::SupervisedFollowUp => {
-            ensure!(
-                linked_child.as_deref() == Some(target.agent_id.as_str())
-                    && detail_child_id.and_then(serde_json::Value::as_str)
-                        == Some(target.agent_id.as_str()),
-                "supervised message wait Task child link differs from original target"
-            );
-        }
-        MessageWaitAdmissionMode::PeerInvocation => {
-            if target.kind == AgentKind::Child {
-                let detail_child_str = match detail_child_id {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
-                    Some(_) => bail!("peer message wait Task child_agent_id is malformed"),
-                };
+        .optional()?;
+    let caller_history_purged = caller.incarnation > caller_scope.identity_incarnation
+        || (matches!(
+            caller.status,
+            AgentRegistryStatus::Deleting | AgentRegistryStatus::Deleted
+        ) && proof_tx(tx, &caller.agent_id)?.is_some_and(|p| {
+            p.incarnation == caller_scope.identity_incarnation && (p.purge_started || p.purged)
+        }));
+    if let Some((owner, linked_child, kind, status, payload)) = caller_task_row {
+        let task = super::repositories::decode_task_payload(&payload)?;
+        let target_ref = task
+            .target()
+            .context("message wait Task has no typed target")?;
+        let detail = task
+            .detail
+            .as_ref()
+            .context("message wait Task has no admission binding")?;
+        ensure!(
+            task.id == task_id
+                && task.agent_id == caller.agent_id
+                && owner == task.agent_id
+                && task.kind == TaskKind::AgentMessageWait
+                && task.kind.as_str() == kind
+                && serde_json::to_value(&task.status)?.as_str() == Some(status.as_str()),
+            "message wait Task ownership or kind differs from original ACK"
+        );
+        ensure!(
+            super::repositories::is_terminal_task_status(&task.status),
+            "message wait Task is not terminal"
+        );
+        let detail_child_id = detail.get("child_agent_id");
+        match mode {
+            MessageWaitAdmissionMode::SupervisedFollowUp => {
                 ensure!(
-                    linked_child.as_deref() == detail_child_str
-                        && detail_child_str.is_none_or(|id| id == target.agent_id),
-                    "peer message wait Task child link conflicts with target"
-                );
-            } else {
-                ensure!(
-                    linked_child.is_none()
-                        && matches!(detail_child_id, None | Some(serde_json::Value::Null)),
-                    "peer message wait Task for non-child target unexpectedly sets child_agent_id"
+                    linked_child.as_deref() == Some(target.agent_id.as_str())
+                        && detail_child_id.and_then(serde_json::Value::as_str)
+                            == Some(target.agent_id.as_str()),
+                    "supervised message wait Task child link differs from original target"
                 );
             }
+            MessageWaitAdmissionMode::PeerInvocation => {
+                if target.kind == AgentKind::Child {
+                    let detail_child_str = match detail_child_id {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                        Some(_) => bail!("peer message wait Task child_agent_id is malformed"),
+                    };
+                    ensure!(
+                        linked_child.as_deref() == detail_child_str
+                            && detail_child_str.is_none_or(|id| id == target.agent_id),
+                        "peer message wait Task child link conflicts with target"
+                    );
+                } else {
+                    ensure!(
+                        linked_child.is_none()
+                            && matches!(detail_child_id, None | Some(serde_json::Value::Null)),
+                        "peer message wait Task for non-child target unexpectedly sets child_agent_id"
+                    );
+                }
+            }
         }
+        ensure!(
+            detail.get("target").is_some()
+                && detail
+                    .get("target_agent_id")
+                    .is_none_or(|value| value.as_str() == Some(target.agent_id.as_str()))
+                && detail
+                    .get("target_identity_incarnation")
+                    .is_none_or(|value| value.as_u64() == Some(target_scope.identity_incarnation))
+                && target_ref.kind == TaskTargetKind::AgentMessageWait
+                && target_ref.agent_id == target.agent_id
+                && target_ref.incarnation == Some(target_scope.identity_incarnation)
+                && detail
+                    .get("request_delivery_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(original.delivery_id.as_str())
+                && matches!(&task.recovery, Some(TaskRecoverySpec::AgentMessageWait {
+                    target_agent_id, delivery_id: Some(delivery_id), requester_incarnation: Some(inc), ..
+                }) if target_agent_id == &target.agent_id && delivery_id == &original.delivery_id
+                    && *inc == caller_scope.identity_incarnation),
+            "canonical terminal message wait Task target or recovery binding differs from original ACK"
+        );
+    } else {
+        ensure!(caller_history_purged, "message wait Task record is missing");
     }
-    ensure!(
-        detail.get("target").is_some()
-            && detail
-                .get("target_agent_id")
-                .is_none_or(|value| value.as_str() == Some(target.agent_id.as_str()))
-            && detail
-                .get("target_identity_incarnation")
-                .is_none_or(|value| value.as_u64() == Some(target_scope.identity_incarnation))
-            && target_ref.kind == TaskTargetKind::AgentMessageWait
-            && target_ref.agent_id == target.agent_id
-            && target_ref.incarnation == Some(target_scope.identity_incarnation)
-            && detail
-                .get("request_delivery_id")
-                .and_then(serde_json::Value::as_str)
-                == Some(original.delivery_id.as_str())
-            && matches!(&task.recovery, Some(TaskRecoverySpec::AgentMessageWait {
-                target_agent_id, delivery_id: Some(delivery_id), requester_incarnation: Some(inc), ..
-            }) if target_agent_id == &target.agent_id && delivery_id == &original.delivery_id
-                && *inc == caller_scope.identity_incarnation),
-        "canonical terminal message wait Task target or recovery binding differs from original ACK"
-    );
     if table_exists(tx, "dispatch_memory_auto_commands")? {
         ensure!(
             !exists(

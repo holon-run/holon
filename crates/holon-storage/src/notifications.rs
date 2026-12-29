@@ -75,6 +75,16 @@ pub fn record_cause(
              SELECT 1 FROM operator_inbox_causes
              WHERE principal_id = ?1 AND priority = ?5 AND cause_id = ?7
          )
+         AND (
+             NOT EXISTS (
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'agent_identities'
+             )
+             OR NOT EXISTS (
+                 SELECT 1 FROM agent_identities
+                 WHERE agent_id = ?3 AND status IN ('deleted', 'archived')
+             )
+         )
          ON CONFLICT(principal_id, brief_id) DO UPDATE SET
              priority = max(priority, excluded.priority),
              work_item_id = CASE WHEN excluded.priority > priority

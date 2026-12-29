@@ -195,6 +195,36 @@ impl RuntimeHandle {
         }
     }
 
+    /// Best-effort pre-fence abort of an active in-memory LLM run so `--force`
+    /// can converge live turns without weakening the atomic admission gate.
+    pub(crate) async fn abort_live_run_for_force_delete(&self) {
+        let has_live_run = {
+            let guard = self.inner.agent.lock().await;
+            guard.current_run_abort.is_some() || guard.state.status == AgentStatus::AwakeRunning
+        };
+        if !has_live_run {
+            return;
+        }
+        let _ = self
+            .abort_current_run(crate::runtime::CurrentRunAbortRequest {
+                run_id: None,
+                mode: crate::runtime::CurrentRunAbortMode::StopAfterAbort,
+            })
+            .await;
+        for _ in 0..40 {
+            let settled = {
+                let guard = self.inner.agent.lock().await;
+                guard.current_run_abort.is_none()
+                    && guard.state.status != AgentStatus::AwakeRunning
+                    && !self.inner.execution_admission.has_in_flight_or_closed()
+            };
+            if settled {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     /// Atomically fence execution admission across all loaded affected runtimes
     /// while executing `admit`. Every acquired admission close is rolled back on
     /// error; only on `Ok` are all runtimes permanently closed and retired.

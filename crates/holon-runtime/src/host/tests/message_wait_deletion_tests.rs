@@ -459,32 +459,29 @@ async fn peer_message_wait_caller_first_deletion_fails_closed_preserving_target_
         .begin_public_agent_deletion(&fixture.caller_id, false, "operator")
         .await
         .unwrap();
-    let err = fixture.host.execute_deletion_job(job).await.unwrap_err();
-    let err_text = format!("{err:#}");
-    assert!(
-        err_text.contains("shared command history")
-            && err_text.contains("caller-first purge blocked"),
-        "expected caller-first ownership rejection, got: {err_text}"
-    );
+    fixture
+        .host
+        .execute_deletion_job(job)
+        .await
+        .expect("peer caller-first deletion must converge while preserving target receipt (#6026)");
 
-    let parked = db
+    let completed = db
         .agent_deletions()
         .latest_for_agent(&fixture.caller_id)
         .unwrap()
-        .expect("parked caller deletion job must exist");
-    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
-    assert_eq!(parked.phase, AgentDeletionPhase::Index);
+        .expect("completed caller deletion job must exist");
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
     assert_eq!(
-        parked.failure_kind,
-        Some(AgentDeletionFailureKind::TerminalInvariant)
+        fixture
+            .host
+            .agent_identity_record(&fixture.caller_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
     );
-    assert_eq!(
-        parked.required_input,
-        Some(AgentDeletionRequiredInput::OwnershipResolution)
-    );
-    assert!(parked.next_attempt_at.is_none());
 
-    // Target's shared receipt, delivery record, and caller's task remain intact (no partial purge).
+    // Target's shared receipt and delivery record remain intact while caller's private task is purged.
     db.with_read(|conn| {
         let receipt_exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM input_mutation_receipts WHERE command_nonce = ?1)",
@@ -493,7 +490,7 @@ async fn peer_message_wait_caller_first_deletion_fails_closed_preserving_target_
         )?;
         assert!(
             receipt_exists,
-            "caller-first block must preserve target's shared receipt"
+            "caller-first deletion must preserve target's shared receipt"
         );
         let delivery_exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_message_deliveries WHERE delivery_id = ?1)",
@@ -502,15 +499,45 @@ async fn peer_message_wait_caller_first_deletion_fails_closed_preserving_target_
         )?;
         assert!(
             delivery_exists,
-            "caller-first block must preserve target's delivery record"
+            "caller-first deletion must preserve target's delivery record"
         );
         Ok(())
     })
     .unwrap();
-    assert_eq!(
-        db.tasks().latest(&fixture.wait_task.id).unwrap().unwrap(),
-        fixture.wait_task
-    );
+    assert!(db.tasks().latest(&fixture.wait_task.id).unwrap().is_none());
+
+    // Caller can reincarnate cleanly under the same name while target is still alive.
+    let recreated = fixture
+        .host
+        .create_public_named_agent(&fixture.caller_id, None, None, None)
+        .await
+        .expect("caller must be reincarnatable after caller-first deletion");
+    assert_eq!(recreated.identity.incarnation, 2);
+
+    // Later deleting target also converges and removes the shared receipt cleanly.
+    let (_, target_job, _) = fixture
+        .host
+        .begin_public_agent_deletion(&fixture.target_id, false, "operator")
+        .await
+        .unwrap();
+    fixture
+        .host
+        .execute_deletion_job(target_job)
+        .await
+        .expect("subsequent target deletion must converge after caller reincarnation");
+    db.with_read(|conn| {
+        let receipt_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM input_mutation_receipts WHERE command_nonce = ?1)",
+            [&fixture.receipt_nonce],
+            |r| r.get(0),
+        )?;
+        assert!(
+            !receipt_exists,
+            "shared receipt must be removed once target is deleted"
+        );
+        Ok(())
+    })
+    .unwrap();
 
     fixture.host.shutdown().await.unwrap();
 }

@@ -8093,7 +8093,12 @@ fn insert_operator_notification_tx(
     tx.execute(
         "INSERT OR IGNORE INTO operator_notifications (
             notification_id, agent_id, created_at, payload_json
-         ) VALUES (?1, ?2, ?3, ?4)",
+         )
+         SELECT ?1, ?2, ?3, ?4
+         WHERE NOT EXISTS (
+             SELECT 1 FROM agent_identities
+             WHERE agent_id = ?2 AND status IN ('deleted', 'archived')
+         )",
         params![
             record.notification_id,
             agent_id,
@@ -9906,7 +9911,17 @@ pub(crate) fn finalize_deletion_job_tx(
             identity.status
         );
     }
-    super::agent_deletion_cleanup::assert_private_history_cleared_tx(tx, &completed_job.agent_id)?;
+    let now = std::cmp::max(
+        Utc::now(),
+        std::cmp::max(identity.updated_at, completed_job.updated_at)
+            + chrono::Duration::nanoseconds(1),
+    );
+    super::agent_deletion_cleanup::reconcile_and_verify_finalize_cleanup_tx(
+        tx,
+        &identity,
+        &completed_job,
+        now,
+    )?;
     super::agent_deletion_cleanup::handoff::complete_tx(tx, &completed_job, &identity)?;
     // Home has reclaimed this generation's directories. Until now
     // these rows have been the commit-time read fence for its files.
@@ -9917,11 +9932,6 @@ pub(crate) fn finalize_deletion_job_tx(
         ),
         [&completed_job.agent_id],
     )?;
-    let now = std::cmp::max(
-        Utc::now(),
-        std::cmp::max(identity.updated_at, completed_job.updated_at)
-            + chrono::Duration::nanoseconds(1),
-    );
     ensure_deleted_tombstone_tx(tx, &mut identity, &stored_status, now)?;
     transition_supervision_state_tx(
         tx,

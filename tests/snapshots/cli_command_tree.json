@@ -318,10 +318,20 @@
         "name": "agent_id",
         "value_name": "AGENT_ID",
         "index": null,
-        "required": true
+        "required": false
       }
     ],
     "flags": [
+      {
+        "long": "all-stopped",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
       {
         "long": "apply",
         "short": null,
@@ -383,6 +393,13 @@
       },
       {
         "long": "observed-phase",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "reason-filter",
         "short": null,
         "default_value": null,
         "possible_values": null,
