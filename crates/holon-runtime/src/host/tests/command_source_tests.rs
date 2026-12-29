@@ -266,6 +266,33 @@ async fn command_host_source_after_failure(reader_pressure: bool) -> Result<()> 
                 .into_iter()
                 .find(|message| message.task_id.as_deref() == Some(task.id.as_str()))
                 .context("original Command result missing")?;
+            let published_tasks = root
+                .tasks
+                .as_ref()
+                .context("Host publication omitted Task")?;
+            let mandatory_roots =
+                crate::runtime_db::task_recovery::current_input_dependencies_for_published_tasks(
+                    published_tasks,
+                )?;
+            assert!(
+                mandatory_roots.contains(&InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &result.id,
+                )),
+                "first Host Task publication must expose unsettled Command result root"
+            );
+            assert!(
+                !mandatory_roots.contains(&InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &source.id,
+                )),
+                "old Command source must resolve via first Host Task publication QualifiedCurrent parent Turn closure"
+            );
+            let interrupted_sources = mandatory_roots
+                .iter()
+                .filter(|key| key.family == InputEvidenceFamily::Message)
+                .map(|key| key.id.clone())
+                .collect();
             let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
                 agent_id: owner.agent_id().to_owned(),
                 identity_incarnation: root.token.identity_incarnation,
@@ -273,16 +300,23 @@ async fn command_host_source_after_failure(reader_pressure: bool) -> Result<()> 
             let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
                 query: None,
                 windows: Vec::new(),
-                mandatory_roots: std::collections::BTreeSet::from([InputEvidenceKey::new(
-                    InputEvidenceFamily::Message,
-                    &source.id,
-                )]),
-                interrupted_sources: std::collections::BTreeSet::from([result.id.clone()]),
+                mandatory_roots,
+                interrupted_sources,
                 selected_completion_brief_ids: Default::default(),
                 record_limit: 4096,
                 byte_limit: 4 * 1024 * 1024,
             };
             let inputs = runtime.runtime_db().read_for_preparation(|tx| {
+                let scope_read = crate::runtime_db::context_inputs::ContextDurableRead::new(
+                    tx,
+                    &scope.agent_id,
+                )
+                .scope_read()?;
+                anyhow::ensure!(
+                    scope_read.facts().state.as_deref() == Some(root.state.as_ref())
+                        && scope_read.facts().control_revision.is_some(),
+                    "first Host publication State drifted before scoped input verification"
+                );
                 let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
                     snapshot,
                 ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
